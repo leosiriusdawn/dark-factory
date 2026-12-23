@@ -37,7 +37,7 @@ DESIGN.
 
 References:
   - shared/tests/test_verify_admission.py:188 (``python -c`` child pattern)
-  - shared/tests/silent_fallthrough_scan.py (stdlib AST scanner + contract)
+  - tests/repo_guards/silent_fallthrough_scan.py (stdlib AST scanner + contract)
 """
 
 from __future__ import annotations
@@ -52,6 +52,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # Same src-root expression as shared/tests/conftest.py and
 # test_public_api.py:255 — read the LOCAL tree, never an installed copy.
 _SRC = Path(__file__).resolve().parent.parent / 'src'
@@ -60,49 +62,114 @@ _SRC = Path(__file__).resolve().parent.parent / 'src'
 #: See the module docstring: this list is a contract, not a snapshot.
 PURE_STDLIB_LEAVES = (
     'agent_result',
+    'agentic_turns',
     'asyncio_tasks',
+    'backends',
     'branch_names',
+    'cgroup_slice',
+    'cgroup_stats',
+    'chain_telemetry',
+    'claude_executable',
     'cli_boundary',
     'config_dir',
+    'durability',
+    'escalation_layout',
     'eval_lane',
     'git_async',
     'governed_exceptions',
+    'host_half',
+    'invocation_attempts',
+    'junit_cases',
     'locking',
     'mcp_envelope',
     'mcp_idempotency',
     'merge_subject',
     'neutral_cwd',
+    'pidfd',
     'plan_deviation',
     'proc_group',
+    'proc_liveness',
     'process_cost',
     'process_identity',
     'project_id',
     'project_layout',
     'psi',
-    'pytest_jobserver',
     'pytest_mark_grammar',
     'python_env',
+    'quality_series',
+    'quality_series.cli',
+    'quality_series.git_lines',
+    'quality_series.landings',
+    'quality_series.rows',
+    'quality_series.stats',
+    'quality_series.summary',
     'ratchet',
     'reify_checkout',
+    'route_rejection',
+    'runs_read',
+    'runs_read.events',
+    'runs_read.fixture',
+    'runs_read.flake',
+    'runs_read.markers',
+    'runs_read.quality',
+    'runs_read.query',
+    'runs_read.scheduler',
+    'runs_read.task_results',
     'safe_io',
+    'sandbox',
+    'sandbox.backends',
+    'sandbox.bwrap',
+    'sandbox.landlock',
+    'sandbox.landlock_exec',
     'secret_env',
     'secret_redaction',
+    'session',
+    'session.decisions',
+    'session.fleet_files',
+    'session.identity',
+    'session.leases',
+    'session.liveness',
+    'session.reaper',
+    'session.records',
+    'session.windows',
+    'spawned_from',
+    'sqlite_durability',
     'streak',
     'task_claimant',
+    'task_created_at',
+    'task_fields',
     'task_metadata_wire',
     'task_statuses',
     'task_store_schema',
     'task_text_fingerprint',
+    'task_timestamp',
     'task_transitions',
+    'tasks_db_readonly',
+    'testing_ceiling_anchors',
+    'testing_code_writer_contract',
     'testing_fake_claude',
+    'testing_fake_clock',
+    'testing_fsync',
+    'testing_held_loop_clock',
     'testing_mcp_stub',
-    'testing_reify_layout',
+    'testing_own_time',
+    'testing_repo_wide_tests',
+    'testing_sandbox',
+    'testing_sockets',
     'testing_streams',
+    'testing_timeout_headroom',
     'testing_timeout_markers',
     'testing_virtual_clock',
     'timestamps',
+    'transcript',
     'transcript_archive',
+    'transcript_fields',
     'verify_admission',
+    'verify_scope_tag',
+    'wait_ledger',
+    'watchdog_bounds',
+    'whole_tree_guard_family',
+    'write_queue_statuses',
 )
 
 # Child program: snapshot sys.modules, import argv[1], report the top-level
@@ -305,9 +372,15 @@ def test_init_has_no_runtime_submodule_imports():
     )
 
 
+def _leaf_source(leaf: str) -> Path:
+    """The file defining ``shared.<leaf>``: a dotted leaf is a subpackage module, a package its __init__."""
+    module = _SRC.joinpath('shared', *leaf.split('.'))
+    return module / '__init__.py' if module.is_dir() else module.with_suffix('.py')
+
+
 def test_designated_leaves_exist():
     """Every name in PURE_STDLIB_LEAVES names a real module (rename hygiene)."""
-    missing = [leaf for leaf in PURE_STDLIB_LEAVES if not (_SRC / 'shared' / f'{leaf}.py').is_file()]
+    missing = [leaf for leaf in PURE_STDLIB_LEAVES if not _leaf_source(leaf).is_file()]
     assert missing == [], (
         f'PURE_STDLIB_LEAVES names module(s) that do not exist: {missing}.\n'
         'Update the list when a module is renamed or removed.'

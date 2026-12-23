@@ -19,10 +19,19 @@ from _mem0_intent_fixtures import (
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
 from fused_memory.config.schema import WriteJournalConfig
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.services.write_journal import (
     OPERATOR_TELEMETRY_QUERY,
+    JournaledAdd,
+    JournaledIntent,
     Mem0IntentStatus,
+    Mem0RetryBacklog,
+    Mem0WriteMethod,
+    Mem0WriteReceipt,
+    UndecodableJournalRow,
     WriteJournal,
+    decode_mem0_intent_metadata,
+    decode_mem0_intent_write_method,
 )
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_verification import ReferentFinding
@@ -163,6 +172,38 @@ async def test_log_backend_op_journals_measured_tokens_even_without_a_result(jou
     assert json.loads(row['result_summary']) == {
         'result': None,
         'tokens': {'input_tokens': 10, 'output_tokens': 2, 'total_tokens': 12, 'llm_calls': 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_log_backend_op_splits_measured_tokens_by_model(journal):
+    write_op_id = str(uuid.uuid4())
+    await journal.log_backend_op(
+        write_op_id=write_op_id,
+        backend='graphiti',
+        operation='add_episode',
+        llm_tokens=LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1),
+        llm_tokens_by_model={'gpt-6.1-sol': LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1)},
+    )
+    [row] = await journal.get_backend_ops_for_write_op(write_op_id)
+    assert json.loads(row['result_summary'])['tokens']['by_model'] == {
+        'gpt-6.1-sol': {'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, 'llm_calls': 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_log_backend_op_with_an_empty_model_split_journals_no_by_model(journal):
+    write_op_id = str(uuid.uuid4())
+    await journal.log_backend_op(
+        write_op_id=write_op_id,
+        backend='graphiti',
+        operation='add_episode',
+        llm_tokens=LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1),
+        llm_tokens_by_model={},
+    )
+    [row] = await journal.get_backend_ops_for_write_op(write_op_id)
+    assert json.loads(row['result_summary'])['tokens'] == {
+        'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, 'llm_calls': 1,
     }
 
 
@@ -644,6 +685,7 @@ async def test_log_mem0_intent_roundtrip_pending(journal):
         content=long_content,
         metadata=metadata,
         payload_digest='digest-abc',
+        write_method=Mem0WriteMethod.ADD,
     )
     incomplete = await journal.get_incomplete_mem0_intents()
     assert len(incomplete) == 1
@@ -674,6 +716,7 @@ async def test_resolve_mem0_intent_completed_removes_from_incomplete(journal):
         content='hi',
         metadata={},
         payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
     )
     await journal.resolve_mem0_intent(intent_id, 'completed')
 
@@ -695,6 +738,7 @@ async def test_resolve_mem0_intent_dead_persists_reason(journal):
         content='hi',
         metadata={},
         payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
     )
     reason = 'no backend_op: unknown outcome (not auto-re-issued)'
     await journal.resolve_mem0_intent(intent_id, 'dead', reason=reason)
@@ -720,6 +764,7 @@ async def test_get_mem0_intents_status_filter(journal):
             content=f'content-{status}',
             metadata={},
             payload_digest='d',
+            write_method=Mem0WriteMethod.ADD,
         )
         if status != 'pending':
             await journal.resolve_mem0_intent(iid, status)
@@ -744,6 +789,7 @@ async def test_get_incomplete_returns_only_pending(journal):
         content='pending-one',
         metadata={},
         payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
     )
     for status in ['completed', 'failed', 'dead']:
         iid = str(uuid.uuid4())
@@ -753,6 +799,7 @@ async def test_get_incomplete_returns_only_pending(journal):
             content=f'c-{status}',
             metadata={},
             payload_digest='d',
+            write_method=Mem0WriteMethod.ADD,
         )
         await journal.resolve_mem0_intent(iid, status)
 
@@ -774,6 +821,7 @@ async def test_prune_mem0_intents_ages_out_terminal_rows(journal):
             content=f'c-{status}',
             metadata={},
             payload_digest='d',
+            write_method=Mem0WriteMethod.ADD,
         )
         if status != 'pending':
             await journal.resolve_mem0_intent(iid, status)
@@ -816,6 +864,7 @@ async def test_prune_mem0_intents_can_include_dead_explicitly(journal):
         content='c',
         metadata={},
         payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
     )
     await journal.resolve_mem0_intent(iid, 'dead', reason='unknown outcome')
     await journal._require_access().connection.execute(
@@ -838,7 +887,9 @@ async def test_prune_mem0_intents_can_include_dead_explicitly(journal):
 async def test_prune_mem0_intents_never_raises(journal):
     """A prune hiccup must not crash startup — returns 0, no raise."""
     await journal.close()
-    assert await journal.prune_mem0_intents() == 0
+    assert await journal.prune_mem0_intents(
+        older_than_days=WriteJournalConfig().mem0_intents_retention_days,
+    ) == 0
 
 
 # The mem0_intents DDL as it stood before task 7397 added attempts and
@@ -885,6 +936,19 @@ class TestMem0IntentRetrySchedule:
         assert row['next_attempt_at'] is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('method', list(Mem0WriteMethod))
+    async def test_an_intent_records_the_method_it_writes_through(self, journal, method):
+        row = await mem0_intent_row(
+            journal, await seed_mem0_intent(journal, write_method=method)
+        )
+        assert row['write_method'] == method.value
+        assert decode_mem0_intent_write_method(row) is method
+
+    def test_an_unknown_write_method_does_not_decode(self):
+        with pytest.raises(ValueError, match='bogus'):
+            decode_mem0_intent_write_method({'write_method': 'bogus'})
+
+    @pytest.mark.asyncio
     async def test_migration_adds_columns_to_a_pre_change_database(self, tmp_path):
         data_dir = tmp_path / 'wj'
         data_dir.mkdir()
@@ -901,6 +965,9 @@ class TestMem0IntentRetrySchedule:
             row = await mem0_intent_row(j, 'old-1')
             assert row['attempts'] == 0
             assert row['next_attempt_at'] is None
+            # Every pre-change intent was journaled by add_memory: add_system_record
+            # journaled none before task 7401.
+            assert row['write_method'] == 'add'
             assert await j.schedule_mem0_retry(
                 'old-1', reason='rate_limited', retry_at=datetime.now(UTC)
             )
@@ -1047,6 +1114,100 @@ class TestMem0IntentRetrySchedule:
         assert row['resolved_at'] is None
 
 
+class TestDecodeMem0IntentMetadata:
+    @pytest.mark.asyncio
+    async def test_round_trips_what_log_mem0_intent_journaled(self, journal):
+        metadata = {
+            'topic': 'x',
+            'supersedes': ['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'],
+            'nested': {'tags': ['a', 'b']},
+        }
+        intent_id = await seed_mem0_intent(journal, metadata=metadata)
+
+        row = await mem0_intent_row(journal, intent_id)
+
+        assert decode_mem0_intent_metadata(row) == metadata
+
+    @pytest.mark.asyncio
+    async def test_a_row_journaled_without_metadata_decodes_empty(self, journal):
+        intent_id = await seed_mem0_intent(journal, metadata=None)
+
+        row = await mem0_intent_row(journal, intent_id)
+
+        assert row['metadata'] == '{}'
+        assert decode_mem0_intent_metadata(row) == {}
+
+    def test_a_null_metadata_column_decodes_empty(self):
+        assert decode_mem0_intent_metadata({'metadata': None}) == {}
+
+
+class TestMem0RetryBacklog:
+    @pytest.mark.asyncio
+    async def test_no_retrying_rows_is_no_backlog(self, journal):
+        for status in (
+            Mem0IntentStatus.PENDING,
+            Mem0IntentStatus.COMPLETED,
+            Mem0IntentStatus.FAILED,
+            Mem0IntentStatus.DEAD,
+        ):
+            await seed_mem0_intent(journal, status=status, project_id='p')
+
+        assert await journal.get_mem0_retry_backlog() == []
+
+    @pytest.mark.asyncio
+    async def test_one_frozen_summary_per_project_of_its_retrying_rows(self, journal):
+        oldest_a = datetime(2026, 10, 22, 17, 38, tzinfo=UTC)
+        oldest_b = datetime(2026, 10, 22, 18, 0, tzinfo=UTC)
+        await seed_mem0_intent(
+            journal, status=Mem0IntentStatus.RETRYING, project_id='a',
+            created_at=oldest_a,
+        )
+        thrice = await seed_mem0_intent(
+            journal, status=Mem0IntentStatus.RETRYING, project_id='a',
+            created_at=oldest_a + timedelta(minutes=5),
+        )
+        for _ in range(2):
+            assert await journal.schedule_mem0_retry(
+                thrice, reason='rate_limited', retry_at=datetime.now(UTC)
+            )
+        await seed_mem0_intent(
+            journal, status=Mem0IntentStatus.RETRYING, project_id='b',
+            created_at=oldest_b,
+        )
+        for status in (
+            Mem0IntentStatus.PENDING,
+            Mem0IntentStatus.COMPLETED,
+            Mem0IntentStatus.FAILED,
+            Mem0IntentStatus.DEAD,
+        ):
+            await seed_mem0_intent(
+                journal, status=status, project_id='a',
+                created_at=oldest_a - timedelta(days=1),
+            )
+
+        backlog = await journal.get_mem0_retry_backlog()
+
+        assert backlog == [
+            Mem0RetryBacklog(
+                project_id='a', count=2, oldest_created_at=oldest_a, max_attempts=3
+            ),
+            Mem0RetryBacklog(
+                project_id='b', count=1, oldest_created_at=oldest_b, max_attempts=1
+            ),
+        ]
+        assert backlog[0].oldest_created_at.tzinfo is not None
+        assert len(set(backlog)) == 2, 'a frozen summary is hashable'
+
+    def test_age_is_measured_from_the_oldest_retrying_row(self):
+        oldest = datetime(2026, 10, 22, 17, 38, tzinfo=UTC)
+        backlog = Mem0RetryBacklog(
+            project_id='a', count=1, oldest_created_at=oldest, max_attempts=1
+        )
+        now = oldest + timedelta(hours=2)
+
+        assert backlog.age(now) == timedelta(hours=2)
+
+
 # ------------------------------------------------------------------
 # idempotent_ops: client-supplied idempotency keys (task 2712)
 # ------------------------------------------------------------------
@@ -1076,6 +1237,81 @@ async def test_record_idempotent_result_first_write_wins(journal):
     await journal.record_idempotent_result('op-dup', 'update_task', {'v': 'second'})
     got = await journal.get_idempotent_result('op-dup')
     assert got == {'v': 'first'}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_inside_the_window_is_returned(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    got = await journal.get_idempotent_result(
+        'op-w', recorded_since=datetime.now(UTC) - timedelta(hours=1)
+    )
+    assert got == {'ok': True}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_before_the_window_is_not_returned(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    got = await journal.get_idempotent_result(
+        'op-w', recorded_since=datetime.now(UTC) + timedelta(hours=1)
+    )
+    assert got is None
+
+
+@pytest.mark.asyncio
+async def test_no_window_returns_the_row_whenever_recorded(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    assert await journal.get_idempotent_result('op-w', recorded_since=None) == {
+        'ok': True
+    }
+
+
+@pytest.mark.asyncio
+async def test_recorded_at_stamps_the_row(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result(
+        'op-s', 'add_memory', {'ok': True}, recorded_at=now - timedelta(hours=2)
+    )
+    assert (
+        await journal.get_idempotent_result(
+            'op-s', recorded_since=now - timedelta(hours=1)
+        )
+        is None
+    )
+    assert await journal.get_idempotent_result(
+        'op-s', recorded_since=now - timedelta(hours=3)
+    ) == {'ok': True}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_before_the_replace_bound_is_replaced(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result(
+        'op-r', 'add_memory', {'v': 'stale'}, recorded_at=now - timedelta(hours=2)
+    )
+    await journal.record_idempotent_result(
+        'op-r',
+        'add_memory',
+        {'v': 'fresh'},
+        recorded_at=now,
+        replace_recorded_before=now - timedelta(hours=1),
+    )
+    assert await journal.get_idempotent_result(
+        'op-r', recorded_since=now - timedelta(hours=1)
+    ) == {'v': 'fresh'}
+
+
+@pytest.mark.asyncio
+async def test_a_row_inside_the_replace_bound_is_left_alone(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result('op-k', 'add_memory', {'v': 'first'})
+    await journal.record_idempotent_result(
+        'op-k',
+        'add_memory',
+        {'v': 'second'},
+        recorded_at=now,
+        replace_recorded_before=now - timedelta(hours=1),
+    )
+    assert await journal.get_idempotent_result('op-k') == {'v': 'first'}
 
 
 @pytest.mark.asyncio
@@ -1116,7 +1352,9 @@ async def test_prune_idempotent_ops_ages_out_old_rows(journal):
 async def test_prune_idempotent_ops_never_raises(journal):
     """A prune hiccup must not crash startup — returns 0, no raise."""
     await journal.close()
-    assert await journal.prune_idempotent_ops() == 0
+    assert await journal.prune_idempotent_ops(
+        older_than_days=WriteJournalConfig().idempotent_ops_retention_days,
+    ) == 0
 
 
 # --- write_ops(created_at) seekability (task 3304) -------------------------
@@ -1837,7 +2075,8 @@ def test_prune_write_ops_takes_every_bound_from_its_caller():
     assert defaulted == [], (
         'RED: prune_write_ops re-grew a default for '
         f'{defaulted} — that is a second copy of a number whose home is '
-        'config/schema.py::WriteJournalConfig, and server/main.py already '
+        'config/schema.py::WriteJournalConfig, and '
+        'services/write_ops_retention.py::prune_write_ops_pass already '
         'passes all six from there.'
     )
 
@@ -2583,3 +2822,232 @@ async def test_count_only_read_on_a_closed_journal_never_raises_and_counts_a_dro
     )
 
     assert journal.journal_drop_stats()['by_operation'] == {'get_task': 1}
+
+
+# ---------------------------------------------------------------------------
+# Durable receipts per write_op_id (task 14596, write-triage shadow leaf gamma)
+# ---------------------------------------------------------------------------
+
+
+async def _log_add(
+    journal: WriteJournal,
+    write_op_id: str,
+    *,
+    source: str = 'mcp_tool',
+    operation: str = 'add_memory',
+    category_source: str = 'explicit',
+    success: bool = True,
+    project_id: str = 'proj',
+    category: str = 'procedural_knowledge',
+) -> None:
+    await journal.log_write_op(
+        write_op_id=write_op_id,
+        source=source,
+        operation=operation,
+        project_id=project_id,
+        params={'content': 'c', 'category': category, 'category_source': category_source},
+        success=success,
+    )
+
+
+@pytest.mark.asyncio
+class TestMem0WriteReceipt:
+    """The journal is a typed source of durable receipts keyed by write_op_id."""
+
+    async def test_a_completed_stamp_persists_its_landed_ids(self, journal):
+        intent_id = await seed_mem0_intent(
+            journal, write_op_id='op-1', metadata={PARENT_ID_KEY: 'parent-1'},
+        )
+        assert await journal.resolve_mem0_intent(
+            intent_id, Mem0IntentStatus.COMPLETED, memory_ids=['m-1'],
+        )
+        await _log_add(journal, 'op-1')
+
+        receipt = await journal.mem0_receipt('op-1')
+
+        assert receipt == Mem0WriteReceipt(
+            write_op_id='op-1',
+            intents=(JournaledIntent(Mem0IntentStatus.COMPLETED, ('m-1',), 'parent-1'),),
+            write_op_logged=True,
+            write_op_success=True,
+        )
+
+    async def test_a_completed_stamp_naming_no_ids_reads_none(self, journal):
+        intent_id = await seed_mem0_intent(journal, write_op_id='op-2')
+        assert await journal.resolve_mem0_intent(intent_id, Mem0IntentStatus.COMPLETED)
+
+        receipt = await journal.mem0_receipt('op-2')
+
+        assert receipt.intents == (JournaledIntent(Mem0IntentStatus.COMPLETED, None, None),)
+        assert receipt.write_op_logged is False
+        assert receipt.write_op_success is None
+
+    async def test_every_intent_under_one_write_op_is_returned(self, journal):
+        first = await seed_mem0_intent(journal, write_op_id='op-3')
+        await seed_mem0_intent(journal, write_op_id='op-3', status=Mem0IntentStatus.FAILED)
+        await seed_mem0_intent(journal, write_op_id='other-op')
+        assert await journal.resolve_mem0_intent(
+            first, Mem0IntentStatus.COMPLETED, memory_ids=['m-a'],
+        )
+
+        receipt = await journal.mem0_receipt('op-3')
+
+        assert sorted(i.status for i in receipt.intents) == sorted(
+            [Mem0IntentStatus.COMPLETED, Mem0IntentStatus.FAILED],
+        )
+
+    async def test_an_unknown_write_op_reads_empty(self, journal):
+        receipt = await journal.mem0_receipt('never-written')
+        assert receipt.intents == ()
+        assert receipt.write_op_logged is False
+
+    async def test_a_failed_write_op_row_reads_unsuccessful(self, journal):
+        await _log_add(journal, 'op-f', success=False)
+        receipt = await journal.mem0_receipt('op-f')
+        assert (receipt.write_op_logged, receipt.write_op_success) == (True, False)
+
+    async def test_a_journal_from_before_the_column_gains_it_and_reads_none(self, tmp_path):
+        old = WriteJournal(tmp_path / 'old_wj')
+        await old.initialize()
+        intent_id = await seed_mem0_intent(old, write_op_id='op-old')
+        assert await old.resolve_mem0_intent(intent_id, Mem0IntentStatus.COMPLETED)
+        await old.close()
+        with closing(sqlite3.connect(old.db_path)) as conn, conn:
+            conn.execute('ALTER TABLE mem0_intents DROP COLUMN memory_ids')
+
+        reopened = WriteJournal(tmp_path / 'old_wj')
+        await reopened.initialize()
+        try:
+            with closing(sqlite3.connect(reopened.db_path)) as conn:
+                columns = {row[1] for row in conn.execute('PRAGMA table_info(mem0_intents)')}
+            assert 'memory_ids' in columns
+            receipt = await reopened.mem0_receipt('op-old')
+            assert receipt.intents == (JournaledIntent(Mem0IntentStatus.COMPLETED, None, None),)
+        finally:
+            await reopened.close()
+
+    async def test_the_receipt_survives_a_restart(self, tmp_path):
+        first = WriteJournal(tmp_path / 'restart_wj')
+        await first.initialize()
+        intent_id = await seed_mem0_intent(first, write_op_id='op-r')
+        assert await first.resolve_mem0_intent(
+            intent_id, Mem0IntentStatus.COMPLETED, memory_ids=['m-r'],
+        )
+        await _log_add(first, 'op-r')
+        before = await first.mem0_receipt('op-r')
+        await first.close()
+
+        second = WriteJournal(tmp_path / 'restart_wj')
+        await second.initialize()
+        try:
+            assert await second.mem0_receipt('op-r') == before
+        finally:
+            await second.close()
+
+    @pytest.mark.parametrize(('column', 'raw'), [
+        ('memory_ids', 'not json'),
+        ('memory_ids', '"m-1"'),
+        ('metadata', '[1, 2]'),
+        ('status', 'mystery'),
+    ])
+    async def test_an_undecodable_row_names_its_write_and_not_its_text(self, journal, column, raw):
+        """One row that cannot decode is that row's fault: a distinct ValueError a caller can skip on."""
+        intent_id = await seed_mem0_intent(journal, write_op_id='op-bad', content='secret body')
+        with closing(sqlite3.connect(journal.db_path)) as conn, conn:
+            conn.execute(f'UPDATE mem0_intents SET {column} = ? WHERE id = ?', (raw, intent_id))
+
+        with pytest.raises(UndecodableJournalRow) as caught:
+            await journal.mem0_receipt('op-bad')
+
+        assert caught.value.write_op_id == 'op-bad'
+        assert 'secret body' not in str(caught.value)
+        assert isinstance(caught.value, ValueError)
+
+    async def test_a_receipt_read_on_a_closed_journal_raises(self, tmp_path):
+        """Unlike the fire-and-forget writers, an unreadable receipt is not "absent"."""
+        closed = WriteJournal(tmp_path / 'closed_wj')
+        await closed.initialize()
+        await closed.close()
+        with pytest.raises(RuntimeError):
+            await closed.mem0_receipt('op-x')
+
+
+@pytest.mark.asyncio
+class TestScanMcpAndInterruptedAdds:
+    """A bounded scan of MCP explicit-category add intents plus interrupted adds, for the journal audit."""
+
+    async def test_only_mcp_explicit_add_memory_intents_are_returned_in_rowid_order(
+        self, journal,
+    ):
+        await seed_mem0_intent(journal, write_op_id='keep-1', project_id='proj',
+                               category='procedural_knowledge')
+        await _log_add(journal, 'keep-1')
+        await seed_mem0_intent(journal, write_op_id='auto', project_id='proj')
+        await _log_add(journal, 'auto', category_source='auto')
+        await seed_mem0_intent(journal, write_op_id='queue', project_id='proj')
+        await _log_add(journal, 'queue', source='durable_queue')
+        await seed_mem0_intent(journal, write_op_id='sysrec', project_id='proj',
+                               write_method=Mem0WriteMethod.ADD_SYSTEM_RECORD)
+        await _log_add(journal, 'sysrec')
+        await seed_mem0_intent(journal, write_op_id='other-op', project_id='proj')
+        await _log_add(journal, 'other-op', operation='add_system_record')
+        await seed_mem0_intent(journal, write_op_id='unlogged', project_id='proj')
+        await seed_mem0_intent(journal, write_op_id='keep-2', project_id='proj',
+                               category='preferences_and_norms')
+        await _log_add(journal, 'keep-2', category='preferences_and_norms')
+
+        rows = await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=0, created_before=datetime.now(UTC) + timedelta(seconds=5), limit=50,
+        )
+
+        assert [r.write_op_id for r in rows] == ['keep-1', 'keep-2']
+        assert all(isinstance(r, JournaledAdd) for r in rows)
+        assert rows[0].rowid < rows[1].rowid
+        assert (rows[0].project_id, rows[0].category) == ('proj', 'procedural_knowledge')
+        assert rows[1].category == 'preferences_and_norms'
+        assert isinstance(rows[0].created_at, datetime)
+        assert all(r.write_op_logged is True for r in rows)
+
+    async def test_an_add_intent_with_no_write_ops_row_is_read_by_its_own_scope(self, journal):
+        """A write a process death interrupted has its intent and no write_ops row; the audit must still see it."""
+        await seed_mem0_intent(journal, write_op_id='orphan', project_id='proj',
+                               category='procedural_knowledge', status=Mem0IntentStatus.COMPLETED)
+        await seed_mem0_intent(journal, write_op_id='no-category', project_id='proj')
+        await seed_mem0_intent(journal, write_op_id='no-project', category='procedural_knowledge')
+        await seed_mem0_intent(journal, write_op_id='orphan-sysrec', project_id='proj',
+                               category='procedural_knowledge',
+                               write_method=Mem0WriteMethod.ADD_SYSTEM_RECORD)
+        await seed_mem0_intent(journal, write_op_id='queued', project_id='proj',
+                               category='procedural_knowledge')
+        await _log_add(journal, 'queued', source='durable_queue')
+
+        rows = await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=0, created_before=datetime.now(UTC) + timedelta(seconds=5), limit=50,
+        )
+
+        assert [(r.write_op_id, r.project_id, r.category) for r in rows] == [
+            ('orphan', 'proj', 'procedural_knowledge'),
+        ]
+        assert rows[0].write_op_logged is False
+
+    async def test_the_scan_is_bounded_and_resumes_after_a_rowid(self, journal):
+        for n in range(3):
+            await seed_mem0_intent(journal, write_op_id=f'op-{n}')
+            await _log_add(journal, f'op-{n}')
+        horizon = datetime.now(UTC) + timedelta(seconds=5)
+
+        first = await journal.scan_mcp_and_interrupted_adds(after_rowid=0, created_before=horizon, limit=2)
+        rest = await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=first[-1].rowid, created_before=horizon, limit=2,
+        )
+
+        assert [r.write_op_id for r in first] == ['op-0', 'op-1']
+        assert [r.write_op_id for r in rest] == ['op-2']
+
+    async def test_an_intent_younger_than_the_horizon_is_not_returned(self, journal):
+        await seed_mem0_intent(journal, write_op_id='young')
+        await _log_add(journal, 'young')
+        rows = await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=0, created_before=datetime.now(UTC) - timedelta(hours=1), limit=10,
+        )
+        assert rows == []

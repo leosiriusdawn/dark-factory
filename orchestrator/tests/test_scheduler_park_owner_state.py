@@ -24,9 +24,13 @@ from _park_test_helpers import (
     make_withheld_task,
     park_world,
 )
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import ParkEvictionRequestStore
 
 from orchestrator.delivered_checks import DeliveredCheckResult
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+
+pytestmark = pytest.mark.medium
 
 EXTERNAL_DEP = 'other_project:99'
 
@@ -43,17 +47,20 @@ def _stack_owners(scheduler, module: str) -> list[str]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status', ['blocked', 'deferred', 'review', 'merge-deferred', 'in-progress'])
-async def test_an_owner_that_leaves_pending_loses_its_parks_and_its_skip_count(tmp_path, status):
-    w = park_world(tmp_path)
+async def test_an_owner_that_leaves_pending_loses_its_parks_and_its_skip_count(schedulers: Schedulers, tmp_path, status):
+    w = park_world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('H', ['m.py'])
     w.scheduler.lock_table.install_parks('L', ['m.py'], 'low')
+    w.overrides.set_override(w.root, 'X', reserve_now=True)
     holder = make_task('H', 'low', ['m.py'], status='in-progress')
     shadowed = make_withheld_task('L', 'low', ['m.py'])
     w.scheduler.get_tasks = AsyncMock(
         return_value=[make_task('X', 'high', ['m.py']), shadowed, holder]
     )
     assert await w.scheduler.acquire_next() is None
-    assert _stack_owners(w.scheduler, 'm.py') == ['L', 'X'], 'premise: X parks m above L'
+    assert _stack_owners(w.scheduler, 'm.py') == ['L', 'X'], (
+        'premise: reserve_now parks X on m above L'
+    )
     assert 'X' in w.scheduler.get_state_snapshot().skip_counts, 'premise: X was skipped'
     w.store.events.clear()
 
@@ -81,9 +88,9 @@ async def test_an_owner_that_leaves_pending_loses_its_parks_and_its_skip_count(t
 # cross-project resolver and the delivered-check runner.
 
 
-def _dep_world(tmp_path, owner: dict, *others: dict, resolved=({}, None)) -> ParkWorld:
+def _dep_world(schedulers: Schedulers, tmp_path, owner: dict, *others: dict, resolved=({}, None)) -> ParkWorld:
     """A one-tick world around *owner*; *resolved* is the cross-project resolver's answer."""
-    w = park_world(tmp_path)
+    w = park_world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('H', ['m.py'])
     w.scheduler.lock_table.install_parks('A', ['m.py'], 'high')
     w.scheduler.get_tasks = AsyncMock(return_value=[
@@ -118,9 +125,10 @@ def _external_owner() -> dict:
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reported', ['in-progress', 'cancelled', 'unknown_task'])
 async def test_an_external_dependency_the_resolver_reports_not_done_expires_the_park(
+    schedulers: Schedulers,
     tmp_path, reported
 ):
-    w = _dep_world(tmp_path, _external_owner(), resolved=({EXTERNAL_DEP: reported}, None))
+    w = _dep_world(schedulers, tmp_path, _external_owner(), resolved=({EXTERNAL_DEP: reported}, None))
     await _assert_tick_expires(w, 'deps_unsatisfied:external')
 
 
@@ -135,11 +143,11 @@ async def test_an_external_dependency_the_resolver_reports_not_done_expires_the_
     ],
     ids=['done', 'resolver-failed-with-partial-answer', 'resolver-failed', 'absent-from-answer'],
 )
-async def test_an_external_dependency_that_is_done_or_unknown_keeps_the_park(tmp_path, resolved):
-    await _assert_tick_keeps(_dep_world(tmp_path, _external_owner(), resolved=resolved))
+async def test_an_external_dependency_that_is_done_or_unknown_keeps_the_park(schedulers: Schedulers, tmp_path, resolved):
+    await _assert_tick_keeps(_dep_world(schedulers, tmp_path, _external_owner(), resolved=resolved))
 
 
-def _delivered_check_world(tmp_path, monkeypatch, result: DeliveredCheckResult) -> ParkWorld:
+def _delivered_check_world(schedulers: Schedulers, tmp_path, monkeypatch, result: DeliveredCheckResult) -> ParkWorld:
     """A depends on the done D, outside the active task read, whose delivered check yields *result*."""
     owner = make_task('A', 'high', ['m.py'])
     owner['dependencies'] = ['D']
@@ -147,7 +155,7 @@ def _delivered_check_world(tmp_path, monkeypatch, result: DeliveredCheckResult) 
     producer['metadata']['delivered_checks'] = [
         {'name': 'c', 'kind': 'grep', 'pattern': 'x', 'paths': ['y']},
     ]
-    w = _dep_world(tmp_path, owner)
+    w = _dep_world(schedulers, tmp_path, owner)
     w.scheduler.get_statuses = AsyncMock(return_value=({'D': 'done'}, None))
     w.scheduler.get_task = AsyncMock(return_value=producer)
     _commit_main(tmp_path)
@@ -169,8 +177,8 @@ def _commit_main(root) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_failed_delivered_check_expires_the_park(tmp_path, monkeypatch):
-    w = _delivered_check_world(tmp_path, monkeypatch, DeliveredCheckResult.FAILED)
+async def test_a_failed_delivered_check_expires_the_park(schedulers: Schedulers, tmp_path, monkeypatch):
+    w = _delivered_check_world(schedulers, tmp_path, monkeypatch, DeliveredCheckResult.FAILED)
     await _assert_tick_expires(w, 'deps_unsatisfied:delivered_check')
 
 
@@ -185,18 +193,19 @@ async def test_a_failed_delivered_check_expires_the_park(tmp_path, monkeypatch):
     ids=['delivered', 'errored', 'gate-disabled'],
 )
 async def test_a_delivered_unevaluated_or_ungated_check_keeps_the_park(
+    schedulers: Schedulers,
     tmp_path, monkeypatch, result, gate_enabled
 ):
-    w = _delivered_check_world(tmp_path, monkeypatch, result)
+    w = _delivered_check_world(schedulers, tmp_path, monkeypatch, result)
     w.scheduler.config.delivered_checks.enabled = gate_enabled
     await _assert_tick_keeps(w)
 
 
 @pytest.mark.asyncio
-async def test_an_unsatisfied_local_dependency_keeps_its_reason(tmp_path):
+async def test_an_unsatisfied_local_dependency_keeps_its_reason(schedulers: Schedulers, tmp_path):
     owner = make_task('A', 'high', ['m.py'])
     owner['dependencies'] = ['7']
-    w = _dep_world(tmp_path, owner, make_task('7', 'low', ['s.py'], status='in-progress'))
+    w = _dep_world(schedulers, tmp_path, owner, make_task('7', 'low', ['s.py'], status='in-progress'))
     await _assert_tick_expires(w, 'deps_unsatisfied')
 
 
@@ -208,10 +217,10 @@ async def test_an_unsatisfied_local_dependency_keeps_its_reason(tmp_path):
 # first) evicts it; wherever park GC keeps it, the drain refuses.
 
 
-def _eviction_world(tmp_path, owner: dict, resolved=({}, None)):
+def _eviction_world(schedulers: Schedulers, tmp_path, owner: dict, resolved=({}, None)):
     """X holds a high fairness park on e.py and an eviction for X is queued."""
     evictions = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
-    w = park_world(tmp_path, park_eviction_store=evictions)
+    w = park_world(schedulers, tmp_path, park_eviction_store=evictions)
     w.scheduler.lock_table.install_parks('X', ['e.py'], 'high')
     evictions.enqueue('X', w.root)
     w.scheduler.get_tasks = AsyncMock(return_value=[owner])
@@ -234,8 +243,8 @@ def _owner_waiting_on_external_dep() -> dict:
     ],
     ids=['deferred', 'external-dep-not-done'],
 )
-async def test_an_owner_park_gc_would_expire_is_force_evicted(tmp_path, owner, resolved):
-    w = _eviction_world(tmp_path, owner, resolved)
+async def test_an_owner_park_gc_would_expire_is_force_evicted(schedulers: Schedulers, tmp_path, owner, resolved):
+    w = _eviction_world(schedulers, tmp_path, owner, resolved)
 
     await w.scheduler.acquire_next()
 
@@ -247,8 +256,9 @@ async def test_an_owner_park_gc_would_expire_is_force_evicted(tmp_path, owner, r
 
 
 @pytest.mark.asyncio
-async def test_an_owner_park_gc_keeps_on_an_unknown_dependency_is_refused_eviction(tmp_path):
+async def test_an_owner_park_gc_keeps_on_an_unknown_dependency_is_refused_eviction(schedulers: Schedulers, tmp_path):
     w = _eviction_world(
+        schedulers,
         tmp_path, _owner_waiting_on_external_dep(), ({}, RuntimeError('resolver down'))
     )
 
@@ -284,9 +294,10 @@ def _owner_with_unsatisfied_local_dep() -> dict:
     ids=['blocked', 'deferred', 'in-progress', 'local-dep-unsatisfied'],
 )
 async def test_reserve_now_on_an_owner_that_may_not_hold_parks_is_refused_once(
+    schedulers: Schedulers,
     tmp_path, owner, reason
 ):
-    w = park_world(tmp_path)
+    w = park_world(schedulers, tmp_path)
     w.overrides.set_override(w.root, 'A', reserve_now=True)
     w.scheduler.get_tasks = AsyncMock(return_value=[
         owner,

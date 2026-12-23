@@ -26,9 +26,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import install_identity_mocks
+from _injected_backends import injected_backends
 
+from fused_memory.middleware.task_facts import NO_TASK_STORE
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 _TOPIC = 'harness-layout-gate-decision-rule'
@@ -40,23 +41,21 @@ _CANONICAL_BODY = (
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """A REAL MemoryService with only its backends mocked.
 
     Real on purpose: the point is to run the production search tail and the
     production MCP boundary, not a re-implementation of either.
     """
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    svc.graphiti.search = AsyncMock(return_value=[])
-    svc.graphiti.search_nodes = AsyncMock(return_value=[])
-    install_identity_mocks(svc.graphiti)
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
+    injected_backends(svc).graphiti.search = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.search_nodes = AsyncMock(return_value=[])
+    install_identity_mocks(injected_backends(svc).graphiti)
 
-    svc.mem0 = MagicMock()
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-new'}]})
-    svc.mem0.count_by_metadata = AsyncMock(return_value=0)
+    injected_backends(svc).mem0.search = AsyncMock(return_value={'results': []})
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-new'}]})
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=0)
     return svc
 
 
@@ -87,10 +86,10 @@ def _canonical_payload(**extra: object) -> dict:
 
 
 def _seed(service, *, scroll: list[dict] | None = None, siblings: int = 9) -> None:
-    service.mem0.search = AsyncMock(
+    injected_backends(service).mem0.search = AsyncMock(
         return_value={'results': [_sibling(n) for n in range(1, siblings + 1)]}
     )
-    service.mem0.scroll_by_metadata = AsyncMock(
+    injected_backends(service).mem0.scroll_by_metadata = AsyncMock(
         return_value=[_canonical_payload()] if scroll is None else scroll
     )
 
@@ -202,7 +201,7 @@ class TestGuardSeamStillAdmitsDissimilarWrites:
         })
 
         assert 'error' not in result
-        assert result == {'memory_ids': ['mem0-new']}
+        assert result == {'memory_ids': ['mem0-new'], 'task_facts': {'unavailable': NO_TASK_STORE}}
         service.add_memory.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -245,7 +244,7 @@ class TestGuardSeamStillAdmitsDissimilarWrites:
         })
 
         # The pre-check's own search did NOT perform an anchor lookup.
-        assert service.mem0.scroll_by_metadata.await_count == 0
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 0
 
 
 _CHILD_ID = 'amendment-0001'
@@ -285,22 +284,26 @@ class TestPinnedCanonicalWithChildrenInTheWindow:
         }
 
     @classmethod
-    def _wire_children(cls, service) -> None:
+    def _wire_children(cls, service, canonical: dict | None = None) -> None:
         """Dispatch the two backend reads by FILTER, not by call order.
 
         The anchor lookup and the amendment-digest scroll both land on
         ``scroll_by_metadata``, and grouping issues its counts concurrently, so
         a positional ``side_effect`` list would bind the wrong answer to the
         wrong question the moment either call order changed.
+
+        *canonical* replaces the anchor lookup's answer (default
+        :func:`_canonical_payload`).
         """
-        service.mem0.search = AsyncMock(return_value={'results': [
+        canonical_answer = _canonical_payload() if canonical is None else canonical
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': [
             _sibling(1),
             cls._amendment_child_hit(),
         ]})
 
         async def _scroll(_scope, filters, _limit):
             if filters.get('canonical') is True:
-                return [_canonical_payload()]
+                return [canonical_answer]
             if filters.get('parent_id') == _CANONICAL_ID:
                 return [{
                     'id': _CHILD_ID,
@@ -315,8 +318,8 @@ class TestPinnedCanonicalWithChildrenInTheWindow:
                 return 0
             return 0 if filters.get('kind') == 'sighting' else 1
 
-        service.mem0.scroll_by_metadata = AsyncMock(side_effect=_scroll)
-        service.mem0.count_by_metadata = AsyncMock(side_effect=_count)
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(side_effect=_scroll)
+        injected_backends(service).mem0.count_by_metadata = AsyncMock(side_effect=_count)
 
     @pytest.mark.asyncio
     async def test_pin_keeps_slot_zero_and_absorbs_its_matched_child(self, service):
@@ -349,6 +352,36 @@ class TestPinnedCanonicalWithChildrenInTheWindow:
         # Pinned in full by _pin_matched_child: a swallowed child's text must
         # never be less reachable than it was before grouping ran.
         assert grouped['amendments'][0]['content'] == _CHILD_BODY
+
+    @pytest.mark.asyncio
+    async def test_a_non_str_kind_canonical_is_pinned_and_still_groups_its_child(self, service):
+        """A non-str kind is a non-child to BOTH topic anchoring and grouped read.
+
+        One malformed row must neither be refused by the pin nor make grouping
+        raise, which would send the whole reply out ungrouped.
+        """
+        self._wire_children(
+            service, _canonical_payload(kind=['amendment'], parent_id='parent-uuid-0001'),
+        )
+        server = create_mcp_server(service)
+
+        response = await server._tool_manager.call_tool('search', {
+            'query': 'which harness layout does the gate decision rule accept',
+            'project_id': _PROJECT_ID,
+            'categories': ['procedural_knowledge'],
+            'stores': ['mem0'],
+            'limit': 5,
+        })
+
+        results = response['results']
+        ids = [r['id'] for r in results]
+        first = results[0]
+        assert first['id'] == _CANONICAL_ID
+        assert first['topic_anchored'] is True
+        assert 'grouped' in first, first
+        assert [a['id'] for a in first['grouped']['amendments']] == [_CHILD_ID]
+        assert _CHILD_ID not in ids
+        assert 'parent-uuid-0001' not in ids
 
     @pytest.mark.asyncio
     async def test_dedup_keeps_the_higher_score_without_moving_the_pin(self, service):

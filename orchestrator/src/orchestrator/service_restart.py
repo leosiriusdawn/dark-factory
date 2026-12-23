@@ -31,7 +31,7 @@ dispatch loop (``Harness._run_stale_service_restart_pass``), passing
 
 from __future__ import annotations
 
-# noqa: F401 below — no direct call site in this module (the actual
+  # below — no direct call site in this module (the actual
 # asyncio.create_subprocess_exec now lives in proc_supervision.RestartPlan.
 # execute()), but this binding is load-bearing: some tests OUTSIDE this
 # task's locked scope patch it via the
@@ -63,6 +63,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from shared.proc_liveness import pid_alive
+
 if TYPE_CHECKING:
     from orchestrator.event_store import EventStore
     from orchestrator.git_ops import GitOps
@@ -70,13 +72,7 @@ if TYPE_CHECKING:
 
 from orchestrator.event_store import EventType
 from orchestrator.proc_supervision import RestartDisposition, RestartPlan
-
-# IMPORTED, not copied (heuristic 11): session_registry._pid_alive already
-# encodes the pid contract lease_is_live needs, down to rejecting pid <= 0
-# before os.kill. Safe by inspection — session_registry imports nothing from
-# the orchestrator package, so there is no cycle — and it also spares this
-# module an `os` import it does not otherwise need.
-from orchestrator.session_registry import _pid_alive
+from orchestrator.streaks import StreakCounter
 
 logger = logging.getLogger(__name__)
 
@@ -178,14 +174,8 @@ def lease_is_live(path: Path | None, *, now: float, max_age_secs: float) -> bool
     costs at most one collision — exactly pre-4755 behaviour. A backwards clock
     step is the cheap failure; a wedged fleet is not.
 
-    The pid predicate is ``session_registry._pid_alive``, IMPORTED rather than
-    re-implemented (heuristic 11): it already encodes the required contract,
-    including rejecting ``pid <= 0`` BEFORE ``os.kill`` — ``os.kill(0, 0)``
-    signals the caller's whole process group. The type checks here are this
-    function's own share of that contract, because JSON can hand us a string
-    or a bool where that predicate expects an int. The watchdog's fourth copy
-    of the same predicate is FORCED by its stdlib-only constraint, not a
-    second opinion.
+    The type checks here gate this function's WARNING for a malformed lease,
+    which ``pid_alive``'s silent False would not give.
     """
     if path is None:
         return False
@@ -235,7 +225,7 @@ def lease_is_live(path: Path | None, *, now: float, max_age_secs: float) -> bool
         return False
     if age >= max_age_secs:
         return False
-    return _pid_alive(pid)
+    return pid_alive(pid)
 
 
 # ---------------------------------------------------------------------------
@@ -630,10 +620,12 @@ class StaleServiceRestartCoordinator:
         self._trigger_merge_shas: list[str] = []
         # Consecutive TRANSIENT executor failures since the last successful
         # fire (NOT reset by note_merge re-arming — see maybe_restart).
-        self._consecutive_executor_failures: int = 0
+        # Service-global, keyed None; the bound is caller-owned
+        # (>= self._max_executor_failures), so any configured value applies.
+        self._executor_failures = StreakCounter()
         # Monotonic timestamp of the FIRST note_merge that armed the current
         # pending burst (False→True transition) — NOT reset by note_merge
-        # re-arming (mirrors _consecutive_executor_failures above), so it
+        # re-arming (mirrors _executor_failures above), so it
         # measures true owed-age under a continuous merge stream even though
         # _last_request_monotonic keeps advancing. None while not pending;
         # reset to None at every pending-clear site (permanent-fail,
@@ -903,7 +895,7 @@ class StaleServiceRestartCoordinator:
             self._pending = False
             self._trigger_task_ids = []
             self._trigger_merge_shas = []
-            self._consecutive_executor_failures = 0
+            self._executor_failures.clear(None)
             self._first_pending_monotonic = None
             return False
         except Exception:
@@ -914,23 +906,23 @@ class StaleServiceRestartCoordinator:
             # retries instead of silently dropping the restart. Bounded by
             # max_executor_failures: a persistent transient failure degrades
             # loudly instead of retrying forever.
-            self._consecutive_executor_failures += 1
-            if self._consecutive_executor_failures >= self._max_executor_failures:
+            failures = self._executor_failures.bump(None)
+            if failures >= self._max_executor_failures:
                 logger.error(
                     f'{self._service_name} restart executor failed'
-                    f' {self._consecutive_executor_failures} consecutive times;'
+                    f' {failures} consecutive times;'
                     ' giving up and clearing pending. A new note_merge will re-arm.',
                     exc_info=True,
                 )
                 self._pending = False
                 self._trigger_task_ids = []
                 self._trigger_merge_shas = []
-                self._consecutive_executor_failures = 0
+                self._executor_failures.clear(None)
                 self._first_pending_monotonic = None
                 return False
             logger.warning(
                 f'{self._service_name} restart executor failed (transient, attempt'
-                f' {self._consecutive_executor_failures}/{self._max_executor_failures});'
+                f' {failures}/{self._max_executor_failures});'
                 ' retaining pending — will retry on the next idle tick.',
                 exc_info=True,
             )
@@ -965,7 +957,7 @@ class StaleServiceRestartCoordinator:
         # A successful fire resets the bound: the counter tracks consecutive
         # failures since the last successful fire, not a lifetime tally.
         # (note_merge re-arming does NOT reset it — only success/exhaustion do.)
-        self._consecutive_executor_failures = 0
+        self._executor_failures.clear(None)
         # Owed-age anchor: pending=True iff _first_pending_monotonic is not
         # None (see __init__ docstring) — reset here so the next burst's
         # force-fire window starts fresh from its own first arm.

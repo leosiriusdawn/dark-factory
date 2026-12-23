@@ -27,17 +27,26 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 from _live_merge_worker import (
     REAL_GIT_MERGE_RESULT_TIMEOUT,
     REAL_GIT_TRAIN_MAX_WALL_S,
     REAL_GIT_TRAIN_TIMEOUT,
     running_merge_worker,
 )
-from _merge_lane_fakes import FakeClock, FakeVerifier, hangs_until
+from _merge_lane_fakes import (
+    FakeClock,
+    FakeVerifier,
+    hangs_until,
+    lane_scene_config,
+    pinned_batch_size,
+)
 from _orch_helpers import make_placeholder_future, wait_responsive
 
 from orchestrator.merge_lane.landing_evidence import LandingEvidenceVerdict
 from orchestrator.merge_lane.types import QueuedBranch
+
+pytestmark = pytest.mark.medium
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -66,17 +75,9 @@ class TestConfigAndEventType:
         """
         import tempfile
 
-        from orchestrator.config import GitConfig, OrchestratorConfig
+        from orchestrator.config import OrchestratorConfig
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = OrchestratorConfig(
-                project_root=Path(tmp),
-                git=GitConfig(
-                    main_branch='main',
-                    branch_prefix='task/',
-                    remote='origin',
-                    worktree_dir='.worktrees',
-                ),
-            )
+            cfg = OrchestratorConfig(project_root=Path(tmp))
             assert cfg.merge_train_coalesce_enabled is False
 
     def test_event_type_train_coalesced(self):
@@ -88,10 +89,10 @@ class TestConfigAndEventType:
 # ─── helpers shared across steps ────────────────────────────────────────────
 
 def _make_config(tmp_path: Path, *, coalesce_enabled: bool = False) -> OrchestratorConfig:
-    from orchestrator.config import GitConfig, OrchestratorConfig
-    return OrchestratorConfig(
-        project_root=tmp_path,
-        git=GitConfig(
+    from orchestrator.config import GitConfig
+    return lane_scene_config(
+        tmp_path,
+        GitConfig(
             main_branch='main',
             branch_prefix='task/',
             remote='origin',
@@ -248,22 +249,9 @@ class TestNoOpGuards:
 
 # ─── git repo fixtures ───────────────────────────────────────────────────────
 
-async def _setup_repo(repo: Path) -> None:
-    from orchestrator.git_ops import _run
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -286,8 +274,7 @@ def git_ops(git_config, git_repo: Path):
 
 @pytest.fixture
 def config(git_repo: Path, git_config) -> OrchestratorConfig:
-    from orchestrator.config import OrchestratorConfig
-    return OrchestratorConfig(project_root=git_repo, git=git_config)
+    return lane_scene_config(git_repo, git_config)
 
 
 @pytest.fixture
@@ -299,10 +286,10 @@ def coalesce_config(git_repo: Path, git_config) -> OrchestratorConfig:
     these scenes would otherwise assert trains under whatever cap the
     operational yaml (loaded via conftest's ``ORCH_CONFIG_PATH``) ships.
     """
-    from orchestrator.config import MergeDeepConfig, OrchestratorConfig
-    return OrchestratorConfig(
-        project_root=git_repo,
-        git=git_config,
+    from orchestrator.config import MergeDeepConfig
+    return lane_scene_config(
+        git_repo,
+        git_config,
         merge_train_coalesce_enabled=True,
         merge_deep=MergeDeepConfig(chain_cap=0),
     )
@@ -478,6 +465,74 @@ class TestCoreFormation:
         assert set(data.get('absorbed_request_ids', [])) == {
             req1.request_id, req2.request_id, req3.request_id,
         }, f'absorbed_request_ids mismatch: {data.get("absorbed_request_ids")}'
+
+
+# ─── Task 5411: narrow-gate items never ride a train ────────────────────────
+
+@pytest.mark.asyncio
+class TestNarrowGateExclusion:
+    """A waiting single the narrow merge gate would verify narrowly stays solo, audited like any exclusion.
+
+    The docs-only single is dropped before the anchor is chosen, so it heading the buffer
+    still lets the code singles behind it form a train.
+    """
+
+    _FILES = {'t1': ('file_a.py', 'a = 1\n'), 't2': ('NOTES.md', 'notes\n'), 't3': ('file_c.py', 'c = 3\n')}
+
+    @pytest.mark.parametrize(('gate_enabled', 'order', 'members'), [
+        (True, ('t1', 't2', 't3'), ['t1', 't3']),
+        (True, ('t2', 't1', 't3'), ['t1', 't3']),
+        (False, ('t1', 't2', 't3'), ['t1', 't2', 't3']),
+    ], ids=['docs-behind-the-anchor', 'docs-as-the-anchor', 'gate-off'])
+    async def test_a_docs_only_single_stays_solo_while_the_gate_is_on(
+        self,
+        git_ops: GitOps,
+        git_repo: Path,
+        git_config,
+        tmp_path: Path,
+        gate_enabled: bool,
+        order: tuple[str, ...],
+        members: list[str],
+    ):
+        from orchestrator.config import MergeDeepConfig
+        from orchestrator.event_store import EventStore
+        from orchestrator.merge_lane.types import TrainCallbacks
+        from orchestrator.merge_lane.worker import GroupMergeRequest, SpeculativeMergeWorker
+        from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+
+        config = lane_scene_config(
+            git_repo, git_config,
+            merge_train_coalesce_enabled=True,
+            merge_deep=MergeDeepConfig(chain_cap=0),
+            narrow_merge_gate=NarrowMergeGateConfig(enabled=gate_enabled, docs_paths=['*.md']),
+        )
+        reqs = {
+            task_id: _make_req(
+                task_id, f'task/{task_id}', await _make_branch_with_file(git_ops, task_id, *self._FILES[task_id]), config,
+            )
+            for task_id in order
+        }
+        db_path = tmp_path / 'es_narrow.db'
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            event_store=EventStore(db_path=db_path, run_id='run-narrow-gate'),
+            train_callback_factory=lambda _train_id: TrainCallbacks(
+                status_check=AsyncMock(return_value={}), mark_member_done=AsyncMock(),
+            ),
+        )
+        worker._intake.replace_lane('normal', list(reqs.values()))
+
+        assert await worker._maybe_coalesce_waiting_singles() is True
+
+        buffered = list(worker._intake.buffered('normal'))
+        trains = [r for r in buffered if isinstance(r, GroupMergeRequest)]
+        assert [t.member_task_ids for t in trains] == [members]
+        solo = [r.task_id for r in buffered if not isinstance(r, GroupMergeRequest)]
+        assert solo == ([] if 't2' in members else ['t2'])
+        [event] = _events_of_type(db_path, 'train_coalesced')
+        assert event['data']['exclusions'] == (
+            [] if 't2' in members else [{'request_id': reqs['t2'].request_id, 'reason': 'narrow_merge_gate'}]
+        )
 
 
 # ─── Step 7 ─────────────────────────────────────────────────────────────────
@@ -2771,6 +2826,7 @@ async def _healthy_burst(
     worker = SpeculativeMergeWorker(
         git_ops, queue, event_store=es, train_callback_factory=factory,
         verifier=_first_verify_gated(gate_release, gate_entered),
+        merge_evidence=pinned_batch_size(max(config.merge_deep.chain_cap, 1)),
     )
 
     warm_req = _make_req('hm0', 'hm0', wt_warm, config)

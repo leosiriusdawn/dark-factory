@@ -106,14 +106,14 @@ tasks:
   title: sandbox_applied / sandbox_unavailable event emission
   capabilities:
   - name: sandbox-event-types-registered
-    binding: capability→producer (β2) — new EventTypes at event_store.py:44 enum;
+    binding: capability→producer (β2) — new EventTypes at shared/src/shared/run_events.py::EventType enum;
       digest of WriteSet stamped per invocation (INV-2)
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: sandbox_applied
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
 - label: γ1
   task_id: 2910

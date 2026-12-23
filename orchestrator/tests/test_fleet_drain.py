@@ -10,6 +10,7 @@ three event outcomes are pinned through the module's public functions.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,6 @@ from orchestrator.fleet_drain import (
     drain_request_path,
     evaluate_drain_request,
     read_drain_request,
-    sweep_alive,
 )
 
 UNIT = 'orchestrator-dark-factory.service'
@@ -54,6 +54,13 @@ def _request_fields(**overrides: object) -> dict[str, object]:
     }
     fields.update(overrides)
     return fields
+
+
+def _request() -> DrainRequest:
+    """The record ``_request_fields()`` reads as, typed for direct use."""
+    return DrainRequest(
+        unit=UNIT, invocation_id=INVOCATION, sweep_pid=SWEEP_PID, requested_ts=REQUESTED_TS,
+    )
 
 
 def _write_request(tmp_path: Path, payload: object) -> Path:
@@ -189,13 +196,20 @@ class TestEvaluateDrainRequest:
         assert DrainIdentity.from_environ({}, max_age_secs=60.0).invocation_id == ''
 
 
-class TestSweepAlive:
-    def test_this_process_is_alive(self) -> None:
-        import os
-        assert sweep_alive(os.getpid()) is True
+class TestDefaultSweepLiveness:
+    """With no ``pid_alive=`` injected, the sweep pid is judged on the real syscall."""
 
-    def test_a_pid_beyond_the_kernel_range_is_dead(self) -> None:
-        assert sweep_alive(2**62) is False
+    def _default_verdict(self, tmp_path: Path, sweep_pid: int):
+        read = read_drain_request(_write_request(tmp_path, _request_fields(sweep_pid=sweep_pid)))
+        return evaluate_drain_request(read, IDENTITY, now=REQUESTED_TS + 1.0)
+
+    def test_a_live_sweep_is_honoured(self, tmp_path: Path) -> None:
+        verdict = self._default_verdict(tmp_path, os.getpid())
+        assert verdict is not None and verdict.honoured
+
+    def test_a_sweep_pid_beyond_pid_t_is_refused_as_dead(self, tmp_path: Path) -> None:
+        verdict = self._default_verdict(tmp_path, 2**62)
+        assert verdict is not None and verdict.refused is DrainRefusal.SWEEP_DEAD
 
 
 class TestDrainEventTracker:
@@ -290,6 +304,16 @@ class TestDrainEventTracker:
         assert tracker.shutdown([_verify('a')], now=REQUESTED_TS + 3.0) == ()
 
 
+class TestDrainRequestHolder:
+    def test_the_holder_names_the_sweep_pid_and_the_invocation_it_targets(self) -> None:
+        """A halt's holder identifies the sweep process and the incarnation it
+        targets, so an operator reading get_merge_halt_status can find it."""
+        holder = _request().holder
+
+        assert str(SWEEP_PID) in holder
+        assert INVOCATION in holder
+
+
 class _FakeLane:
     """An ``AdmissionPort`` whose snapshot reports what it was told to hold."""
 
@@ -302,9 +326,11 @@ class _FakeLane:
         self.obeys = obeys
         self.halted = False
         self.halt_reasons: list[str] = []
+        self.halt_holders: list[str | None] = []
 
-    def halt_admission(self, reason: str) -> None:
+    def halt_admission(self, reason: str, *, holder: str | None = None) -> None:
         self.halt_reasons.append(reason)
+        self.halt_holders.append(holder)
         self.halted = self.obeys
 
     def resume_admission(self) -> None:
@@ -353,6 +379,16 @@ class TestDrainParticipant:
         assert lane.halted is True
         assert lane.halt_reasons[0] == f'fleet restart drain requested_ts={REQUESTED_TS}'
         assert [(e.outcome, e.waited_secs) for e in events] == [(DrainOutcome.DRAINED, 30.0)]
+
+    async def test_an_honoured_request_names_its_sweep_as_the_halt_holder(
+        self, tmp_path: Path,
+    ) -> None:
+        lane = _FakeLane()
+        _write_request(tmp_path, _request_fields())
+
+        await self._participant(tmp_path, lane, []).on_heartbeat_pass()
+
+        assert lane.halt_holders == [_request().holder]
 
     async def test_the_acknowledgement_is_read_back_from_the_lane(self, tmp_path: Path) -> None:
         lane = _FakeLane(obeys=False)

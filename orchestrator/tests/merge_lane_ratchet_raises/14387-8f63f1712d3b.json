@@ -1,0 +1,24 @@
+{
+  "task_id": "14387",
+  "reason": "Task 14387: the containment arm of branch_work_landed now judges only the branch's own commits. _containment_rejection reads the branch's stack-base record through GitOps.stack_base_read and passes its base to _classify_patch_containment as git cherry's limit; an UNREADABLE record answers git_error at stage stack_base_read rather than falling back to main..tip, which would re-create the misattribution being fixed. That one new branch raises _containment_rejection's cognitive complexity by 1 (and the file and cluster totals derived from it). Net-additive guard, not a refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 211,
+      "current": 212
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_containment_rejection",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6492,
+      "current": 6493
+    }
+  ]
+}

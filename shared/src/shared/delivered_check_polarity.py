@@ -44,7 +44,10 @@ English or guessing at author intent from the check's NAME:
     time the file does not exist yet, so nothing matches and the check
     looks healthy), so it gets its own structural rule, read against the
     committed tree AND the task's declared ``metadata.files``, whose
-    remedy is the ``kind='path'`` check that says what was meant.
+    remedy is the ``kind='path'`` check that says what was meant. A grep
+    scoped to nothing but the declared file is only WARNed
+    (``filename_self_scoped``): a component or class that defines its own
+    name makes it a sound gate.
 
 Comment-only and self-referential matches are not separate gates: at
 authoring time they are sub-species of "a check that already matches",
@@ -98,7 +101,11 @@ non-obvious and easy to diverge on:
     is load-bearing here — it means a forward-looking check whose
     ``paths`` name a file the task has not created yet reads as an
     ordinary healthy FAIL at the authoring tree, not as a reported
-    ERRORED, so the gate stays quiet on the majority case.
+    ERRORED, so the gate stays quiet on the majority case. The lint
+    resolves the ref before it judges any check, so an ``rc >= 2`` at a
+    ref that resolved blames the DESCRIPTOR (an ERE git cannot compile, a
+    pathspec outside the repository or with bad magic) and is rejected as
+    ``unevaluable_descriptor``; the runtime still reads it as ``ERRORED``.
 
 One builder plus one interpreter per kind makes divergence structurally
 impossible.
@@ -120,11 +127,13 @@ very status flip it was called from. The three dispositions
 (:class:`CheckFinding`'s ``severity``) are how a caller tells a measured
 defect from an undecidable case from an availability failure.
 
-IMPORT-LIGHT BY DESIGN. stdlib only — no pydantic, no ``fused_memory``,
-no ``orchestrator``. ``shared/`` is the only package both fused-memory
-and orchestrator already depend on (fused-memory must not import
-orchestrator), so this is the sole placement that lets the authoring-time
-and runtime call sites share code at all.
+IMPORT-LIGHT BY DESIGN. No ``fused_memory`` and no ``orchestrator``.
+``shared/`` is the only package both fused-memory and orchestrator already
+depend on (fused-memory must not import orchestrator), so this is the sole
+placement that lets the authoring-time and runtime call sites share code at
+all. Beyond the stdlib and ``shared``'s own stdlib modules, pydantic and yaml
+arrive only through ``shared.capability_manifest``, imported for the one
+sidecar → PRD key inverse ``prd_key_for_sidecar``.
 """
 
 from __future__ import annotations
@@ -133,7 +142,6 @@ import functools
 import json
 import logging
 import posixpath
-import re
 import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -141,6 +149,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
+from shared.capability_manifest import prd_key_for_sidecar
+from shared.declared_checks import declared_checks
 from shared.delivered_check_scope import (
     GIT_PROBE_FAILURES,
     GIT_TIMEOUT_SECS,
@@ -152,6 +162,7 @@ from shared.delivered_check_scope import (
     resolve_commit,
     stale_scope_paths,
 )
+from shared.posix_ere import compile_ere, top_level_arms
 
 __all__ = [
     'GATE_REF',
@@ -308,7 +319,10 @@ class CheckFinding:
     ``'reject'``
         A measured defect. Either the check is green at the authoring tree,
         so landing its producer cannot change its verdict and it gates
-        nothing, or its scope is stale, so it can never go green.
+        nothing, or its scope is stale, so it can never go green, or git
+        refuses the descriptor itself at a ref that resolved
+        (``unevaluable_descriptor``), so the runtime reads it as ERRORED
+        forever.
         ``commit_planning`` refuses the batch; the stamper refuses to copy
         the check.
     ``'warn'``
@@ -326,6 +340,10 @@ class CheckFinding:
     *detail* carries the evidence a reader needs to act — sample match
     lines, offending paths — as a tuple so the finding stays hashable and
     frozen.
+
+    *path_remedy* is the ``paths`` of the ``kind='path'``,
+    ``expect='present'`` descriptor this finding prescribes instead; empty
+    when it prescribes none.
     """
 
     check_name: str
@@ -333,6 +351,7 @@ class CheckFinding:
     code: str
     message: str
     detail: tuple[str, ...] = ()
+    path_remedy: tuple[str, ...] = ()
 
 
 def evaluate_grep_at_tree(
@@ -371,14 +390,14 @@ def evaluate_grep_at_tree(
     availability failure must not be able to halt planning, but it must
     not read as a clean bill of health either.
     """
-    argv = build_grep_argv(pattern, paths, project_root=repo_root, ref=ref)
-    try:
-        completed = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout_secs
-        )
-    except GIT_PROBE_FAILURES:
-        return CheckOutcome.ERRORED
-    return interpret_grep_rc(completed.returncode, expect)
+    return _evaluate_grep(
+        pattern,
+        paths,
+        expect=expect,
+        repo_root=repo_root,
+        ref=ref,
+        timeout_secs=timeout_secs,
+    ).outcome
 
 
 def evaluate_path_at_tree(
@@ -398,6 +417,56 @@ def evaluate_path_at_tree(
     probe that does not decides the outcome — ``ERRORED`` included, so an
     unevaluable probe is never outvoted by the paths after it.
     """
+    return _evaluate_path(
+        paths, expect=expect, repo_root=repo_root, ref=ref, timeout_secs=timeout_secs
+    ).outcome
+
+
+@dataclass(frozen=True)
+class _Evaluation:
+    """One check's outcome, plus git's own complaint when git RAN and
+    refused it. *git_error* is ``None`` for a verdict, and for a probe that
+    never reached git (an exception from :data:`GIT_PROBE_FAILURES`)."""
+
+    outcome: CheckOutcome
+    git_error: str | None = None
+
+
+def _git_error(outcome: CheckOutcome, completed: subprocess.CompletedProcess[str]) -> str | None:
+    if outcome is not CheckOutcome.ERRORED:
+        return None
+    lines = [line.strip() for line in completed.stderr.splitlines() if line.strip()]
+    return lines[0] if lines else f'git exited {completed.returncode}'
+
+
+def _evaluate_grep(
+    pattern: str,
+    paths: Sequence[str] | None,
+    *,
+    expect: str | None,
+    repo_root: str | Path,
+    ref: str,
+    timeout_secs: float = GIT_TIMEOUT_SECS,
+) -> _Evaluation:
+    argv = build_grep_argv(pattern, paths, project_root=repo_root, ref=ref)
+    try:
+        completed = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout_secs
+        )
+    except GIT_PROBE_FAILURES:
+        return _Evaluation(CheckOutcome.ERRORED)
+    outcome = interpret_grep_rc(completed.returncode, expect)
+    return _Evaluation(outcome, _git_error(outcome, completed))
+
+
+def _evaluate_path(
+    paths: Sequence[str],
+    *,
+    expect: str | None,
+    repo_root: str | Path,
+    ref: str,
+    timeout_secs: float = GIT_TIMEOUT_SECS,
+) -> _Evaluation:
     for path in paths:
         argv = build_path_argv(path, project_root=repo_root, ref=ref)
         try:
@@ -405,11 +474,11 @@ def evaluate_path_at_tree(
                 argv, capture_output=True, text=True, timeout=timeout_secs
             )
         except GIT_PROBE_FAILURES:
-            return CheckOutcome.ERRORED
+            return _Evaluation(CheckOutcome.ERRORED)
         outcome = interpret_path_listing(completed.returncode, completed.stdout, expect)
         if outcome is not CheckOutcome.PASS:
-            return outcome
-    return CheckOutcome.PASS
+            return _Evaluation(outcome, _git_error(outcome, completed))
+    return _Evaluation(CheckOutcome.PASS)
 
 
 #: The invariant, in the author's terms. Appended to every rejection so the
@@ -444,11 +513,21 @@ def _vacuous_absent_message(name: str, pattern: str, ref: str) -> str:
 def _unevaluable_message(name: str, ref: str, repo_root: str | Path) -> str:
     return (
         f'delivered_check {name!r} could not be EVALUATED against {ref} in '
-        f'{repo_root} (git errored, timed out, or is unavailable, or the check '
-        f'holds a value no command line can carry; a non-repo root lands here '
-        f'too). Reported as unvalidated rather than accepted or '
+        f'{repo_root} (the root is not a repository, the ref does not resolve, '
+        f'git timed out or is unavailable, or the check holds a value no command '
+        f'line can carry). Reported as unvalidated rather than accepted or '
         f'rejected: an infrastructure failure must not block planning, but it must '
         f'not pass as a clean bill of health either.'
+    )
+
+
+def _unevaluable_descriptor_message(name: str, ref: str, git_error: str) -> str:
+    return (
+        f'delivered_check {name!r} cannot be evaluated: {ref} resolved to a commit, '
+        f'yet git refused the descriptor itself ({git_error}). The runtime gate '
+        f'reads the same descriptor as ERRORED on every pass and holds its '
+        f'dependent indefinitely. Fix the pattern (POSIX ERE as `git grep -E` '
+        f'reads it) or the paths (repo-relative pathspecs inside the repository).'
     )
 
 
@@ -510,6 +589,26 @@ def _unevaluable_finding(name: str, ref: str, repo_root: str | Path) -> CheckFin
         severity='errored',
         code='unevaluable',
         message=_unevaluable_message(name, ref, repo_root),
+    )
+
+
+def _errored_finding(
+    name: str, ref: str, repo_root: str | Path, evaluation: _Evaluation
+) -> CheckFinding:
+    """An ERRORED evaluation at the resolved commit, disposed of.
+
+    Every caller has already resolved *ref* to that commit, so git erroring
+    there blames the DESCRIPTOR: a reject. A probe that never reached git
+    stays the errored ``unevaluable`` report.
+    """
+    if evaluation.git_error is None:
+        return _unevaluable_finding(name, ref, repo_root)
+    return CheckFinding(
+        check_name=name,
+        severity='reject',
+        code='unevaluable_descriptor',
+        message=_unevaluable_descriptor_message(name, ref, evaluation.git_error),
+        detail=(evaluation.git_error,),
     )
 
 
@@ -587,12 +686,11 @@ def _lint_grep_check(
     sha = tree()
     if sha is None:
         return _unevaluable_finding(name, ref, repo_root)
-    outcome = evaluate_grep_at_tree(
-        pattern, paths, expect=expect, repo_root=repo_root, ref=sha
-    )
+    evaluation = _evaluate_grep(pattern, paths, expect=expect, repo_root=repo_root, ref=sha)
+    outcome = evaluation.outcome
 
     if outcome is CheckOutcome.ERRORED:
-        return _unevaluable_finding(name, ref, repo_root)
+        return _errored_finding(name, ref, repo_root, evaluation)
 
     if outcome is CheckOutcome.PASS:
         # The whole rule: a check that is ALREADY green at the authoring
@@ -614,7 +712,7 @@ def _lint_grep_check(
                 manifest_path=check.get('manifest_path'),
             )
             message = _vacuous_present_refined_message(code, name, pattern, ref, sites)
-        except Exception:  # noqa: BLE001 - a refinement must never lose the reject
+        except Exception:  # a refinement must never lose the reject
             logger.warning(
                 'delivered_check polarity: refinement failed for check %r '
                 '(pattern=%r, ref=%s, repo_root=%s); reporting the unrefined '
@@ -643,7 +741,7 @@ def _lint_grep_check(
             return _absent_overbroad_finding(
                 name, pattern, paths, files=files, repo_root=repo_root, ref=sha
             )
-    except Exception:  # noqa: BLE001 - these are advisory; never fail the lint
+    except Exception:  # these are advisory; never fail the lint
         # Degrading here loses only a diagnosis, never a rejection: the 2x2
         # has already declared this check healthy. Logged rather than
         # swallowed so the gate's own coverage gaps stay visible.
@@ -700,9 +798,10 @@ def _lint_path_check(
     sha = tree()
     if sha is None:
         return _unevaluable_finding(name, ref, repo_root)
-    outcome = evaluate_path_at_tree(paths, expect=expect, repo_root=repo_root, ref=sha)
+    evaluation = _evaluate_path(paths, expect=expect, repo_root=repo_root, ref=sha)
+    outcome = evaluation.outcome
     if outcome is CheckOutcome.ERRORED:
-        return _unevaluable_finding(name, ref, repo_root)
+        return _errored_finding(name, ref, repo_root, evaluation)
     if outcome is CheckOutcome.FAIL:
         return None
     return CheckFinding(
@@ -809,16 +908,14 @@ def _stale_scope_findings(
 # Diagnostic refinements, and the two rules the 2x2 cannot see
 # ---------------------------------------------------------------------------
 
-#: Mirrors ``fused_memory.server.manifest_stamping._SIDECAR_SUFFIX`` and
-#: ``shared/tests/capability_manifest_corpus.py::MANIFEST_SUFFIX``.
-#: Re-declared rather than imported for the same reason the latter does it:
-#: ``shared`` must not depend on ``fused_memory``.
-_MANIFEST_SUFFIX = '.capability-manifest.yaml'
-
-#: A match line starting (after leading whitespace) with any of these is
-#: PROSE, not a capability. ``*`` covers both a C block-comment
-#: continuation and a markdown bullet — both are prose for this purpose.
+#: A match line in a non-markdown file starting (after leading whitespace)
+#: with any of these is PROSE, not a capability. ``*`` is a C block-comment
+#: continuation. In markdown a heading or a bullet can BE the capability
+#: (task 6036), so a markdown file uses :data:`_MARKDOWN_COMMENT_MARKERS`.
 _COMMENT_MARKERS = ('#', '//', '*', '"""', "'''")
+
+_MARKDOWN_SUFFIXES = ('.md', '.markdown')
+_MARKDOWN_COMMENT_MARKERS = ('<!--',)
 
 
 @dataclass(frozen=True)
@@ -841,13 +938,20 @@ def _grep_matches(
 ) -> list[_GrepMatch] | None:
     """The match SITES for a check. ``None`` means git could not answer.
 
-    ``-n`` is INSERTED into the argv :func:`build_grep_argv` returns rather
-    than a second argv being assembled here: the pattern's ``-e``
+    ``-n -z`` is INSERTED into the argv :func:`build_grep_argv` returns
+    rather than a second argv being assembled here: the pattern's ``-e``
     separator, the ``--`` pathspec placement and the ref position all stay
     owned by the one builder, so a refinement can never search a different
     corpus than the verdict it is refining (module docstring, PARITY
     CONTRACT). ``argv.index('-E')`` finds the FLAG even when the pattern is
     itself the literal ``'-E'``, since the flag precedes the pattern.
+    ``-z`` NUL-terminates the name and line number, so a ``:`` in a path
+    cannot split a record and names arrive unquoted (see
+    :func:`_parse_grep_records`). Unquoted names can be raw non-UTF-8
+    bytes, so each undecodable byte is replaced by U+FFFD: one such name or
+    line degrades only its own record, never the whole site list. A
+    replaced name equals no declared or descriptor-family path, which is
+    also true of the name it replaced.
 
     ``None`` (not ``[]``) for an unanswerable question is the load-bearing
     distinction: ``[]`` would read as "matches, but none of them are
@@ -855,25 +959,40 @@ def _grep_matches(
     rejection.
     """
     argv = build_grep_argv(pattern, paths, project_root=repo_root, ref=ref)
-    argv.insert(argv.index('-E'), '-n')
+    flag = argv.index('-E')
+    argv[flag:flag] = ['-n', '-z']
     try:
         completed = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout_secs
+            argv,
+            capture_output=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=timeout_secs,
         )
     except GIT_PROBE_FAILURES:
         return None
     if completed.returncode >= 2:
         return None
+    return _parse_grep_records(completed.stdout, prefix=f'{ref}:')
 
-    prefix = f'{ref}:'
+
+def _parse_grep_records(stdout: str, *, prefix: str) -> list[_GrepMatch]:
+    """``<ref>:<path> NUL <n> NUL <text>`` records, one per line, path
+    unquoted.
+
+    A record this parser cannot read — including git's localized
+    ``Binary file ... matches`` notice, which carries no NUL — degrades to
+    "no refinement", never to a wrong one. Splitting at the first two NULs
+    only leaves a NUL inside the matched text intact.
+    """
     matches: list[_GrepMatch] = []
-    for record in completed.stdout.splitlines():
-        rest = record[len(prefix):] if record.startswith(prefix) else record
-        path, _, remainder = rest.partition(':')
-        line_no, _, text = remainder.partition(':')
-        if not path or not line_no.isdigit():
-            # A record this parser cannot read degrades to "no refinement",
-            # never to a wrong one.
+    for record in stdout.split('\n'):
+        fields = record.split('\0', 2)
+        if len(fields) != 3:
+            continue
+        located, line_no, text = fields
+        path = located[len(prefix):]
+        if not located.startswith(prefix) or not path or not line_no.isdigit():
             continue
         matches.append(_GrepMatch(path=path, line_no=int(line_no), text=text))
     return matches
@@ -886,11 +1005,19 @@ def _tracked_paths(
     ref: str,
     timeout_secs: float = GIT_TIMEOUT_SECS,
 ) -> list[str] | None:
-    """Paths in *ref*'s tree under *paths* (whole tree when empty) — the
-    committed tree the verdict was reached against, never the index.
-    ``None`` on any git failure — same never-guess contract as
-    :func:`_grep_matches`."""
-    argv = ['git', '-C', str(repo_root), 'ls-tree', '-r', '-z', '--full-tree', '--name-only', ref]
+    """Paths in *ref*'s tree under *paths* (all of it when empty): the
+    corpus ``git -C <repo_root> grep <ref>`` searches, so the filename rule
+    cannot name a file the grep cannot read. Without ``--full-tree``,
+    ls-tree is scoped to the ``-C`` directory with pathspecs and names
+    relative to it, exactly as the grep is; at the repository top level the
+    two forms list the same thing. It reads the committed tree the verdict
+    was reached against, never the index.
+
+    One known residual: ls-tree pathspecs are literal prefixes with no glob
+    magic, so a glob-scoped check lists nothing and gets no filename
+    diagnosis — the never-guess direction. ``None`` on any git failure, the
+    same contract as :func:`_grep_matches`."""
+    argv = ['git', '-C', str(repo_root), 'ls-tree', '-r', '-z', '--name-only', ref]
     if paths:
         argv.append('--')
         argv.extend(paths)
@@ -914,14 +1041,19 @@ def _descriptor_family(manifest_path: str) -> frozenset[str]:
     specimen matched on the sidecar's own ``pattern:`` line, and a PRD
     naming the token it is specifying is the same non-evidence.
     """
-    if manifest_path.endswith(_MANIFEST_SUFFIX):
-        stem = manifest_path[: -len(_MANIFEST_SUFFIX)]
-        return frozenset({manifest_path, f'{stem}.md'})
+    prd = prd_key_for_sidecar(manifest_path)
+    if prd is not None:
+        return frozenset({manifest_path, prd})
     return frozenset({manifest_path})
 
 
-def _is_comment_line(text: str) -> bool:
-    return text.lstrip().startswith(_COMMENT_MARKERS)
+def _is_comment_line(match: _GrepMatch) -> bool:
+    markers = (
+        _MARKDOWN_COMMENT_MARKERS
+        if match.path.endswith(_MARKDOWN_SUFFIXES)
+        else _COMMENT_MARKERS
+    )
+    return match.text.lstrip().startswith(markers)
 
 
 def _covered_by_declared_files(path: str, declared: Sequence[str]) -> bool:
@@ -955,7 +1087,7 @@ def _refine_vacuous_present(
     """Sharpen ``vacuous_present`` into a code that says WHY.
 
     Order is pinned: self-reference is the more specific diagnosis and wins
-    when both hold (a markdown bullet in the sibling PRD is inside the
+    when both hold (an HTML comment in the sibling PRD is inside the
     descriptor family AND comment-shaped). Emitting both would double-count
     one defect in the reject payload.
 
@@ -973,7 +1105,7 @@ def _refine_vacuous_present(
         if all(m.path in family for m in matches):
             return 'vacuous_present_self_referential', sites
 
-    if all(_is_comment_line(m.text) for m in matches):
+    if all(_is_comment_line(m) for m in matches):
         return 'vacuous_present_comment_only', sites
 
     return 'vacuous_present', sites
@@ -1032,19 +1164,18 @@ def _filename_shaped_finding(
     tree those already exist, so a path check on them would itself be
     rejected as ``vacuous_present``.
 
-    ``re.search`` — Python's engine, not the POSIX ERE ``git grep -E`` uses
-    — is deliberate and safe HERE and nowhere else in this module: the
-    subject is a path LIST that git offers no grep mode over, the result is
-    a diagnostic rather than the verdict the runtime must reproduce, and any
-    pattern Python cannot compile yields ``None`` (no finding) rather than a
-    guess. A verdict is never decided this way.
+    Python's engine is used HERE and nowhere else in this module, because
+    the subject is a path LIST that git offers no grep mode over. The ERE
+    is compiled by ``shared/src/shared/posix_ere.py::compile_ere``, so the
+    diagnostic reads a bracket expression as git does. A pattern it cannot
+    read as git does yields ``None`` (no finding), never a guess, and a
+    verdict is never decided this way.
     """
     tracked = _tracked_paths(paths, repo_root=repo_root, ref=ref)
     if not tracked:
         return None
-    try:
-        matcher = re.compile(pattern)
-    except re.error:
+    matcher = compile_ere(pattern)
+    if matcher is None:
         return None
     hits = [path for path in tracked if matcher.search(path)]
     if not hits:
@@ -1067,70 +1198,6 @@ def _filename_shaped_finding(
     )
 
 
-def _bracket_end(pattern: str, start: int) -> int:
-    """Index just past the ERE bracket expression opening at *start*, or -1.
-
-    A ``]`` first in the list (after an optional ``^``) is literal, and
-    ``[:class:]``, ``[.coll.]`` and ``[=equiv=]`` carry their own ``]``.
-    """
-    i = start + 1
-    if pattern.startswith('^', i):
-        i += 1
-    if pattern.startswith(']', i):
-        i += 1
-    while i < len(pattern):
-        if pattern[i] == ']':
-            return i + 1
-        if pattern[i] == '[' and pattern[i + 1 : i + 2] in (':', '.', '='):
-            close = pattern.find(pattern[i + 1] + ']', i + 2)
-            if close < 0:
-                return -1
-            i = close + 2
-            continue
-        i += 1
-    return -1
-
-
-def _top_level_arms(pattern: str) -> list[str] | None:
-    """The ERE alternatives of *pattern*: split on ``|`` outside groups,
-    bracket expressions and escapes, after unwrapping a group that encloses
-    the whole pattern. ``None`` when the pattern is not balanced.
-    """
-    arms: list[str] = []
-    depth = 0
-    start = 0
-    wholly_grouped = pattern.startswith('(')
-    i = 0
-    while i < len(pattern):
-        char = pattern[i]
-        if char == '\\':
-            i += 2
-            continue
-        if char == '[':
-            i = _bracket_end(pattern, i)
-            if i < 0:
-                return None
-            continue
-        if char == '(':
-            depth += 1
-        elif char == ')':
-            depth -= 1
-            if depth < 0:
-                return None
-            if depth == 0 and i != len(pattern) - 1:
-                wholly_grouped = False
-        elif char == '|' and depth == 0:
-            arms.append(pattern[start:i])
-            start = i + 1
-        i += 1
-    if depth:
-        return None
-    if wholly_grouped and not arms:
-        return _top_level_arms(pattern[1:-1])
-    arms.append(pattern[start:])
-    return arms
-
-
 def _declared_filename_finding(
     name: str,
     pattern: str,
@@ -1147,9 +1214,11 @@ def _declared_filename_finding(
     The task's ``metadata.files`` can.
 
     THE RULE, exactly: EVERY top-level alternative of the pattern (see
-    :func:`_top_level_arms`), compiled by Python ``re``, FULLY matches the
-    basename or the stem (basename minus its last suffix) of one declared
-    file that EVERY entry of the check's ``paths`` contains (the whole tree
+    ``shared/src/shared/posix_ere.py::top_level_arms``), compiled by
+    ``shared/src/shared/posix_ere.py::compile_ere`` so a bracket
+    expression reads as git reads it, FULLY matches the basename or the
+    stem (basename minus its last suffix) of one declared file that EVERY
+    entry of the check's ``paths`` contains (the whole tree
     when ``paths`` is empty). Full match, not search, so a symbol that
     merely shares text with a module name is not flagged; every arm, so an
     alternative naming a real symbol keeps the check a sound gate; every
@@ -1157,16 +1226,23 @@ def _declared_filename_finding(
     can be a wiring check — a declared module named in ANOTHER file's
     import.
     A pattern the splitter cannot parse is judged whole, and only when it
-    carries no ``|`` at all.
+    carries no ``|`` at all. An arm ``compile_ere`` cannot read yields no
+    finding, never a guess.
+
+    THE SELF-SCOPED CARVE-OUT (task 6035): when ``paths`` is non-empty and
+    every entry IS the declared file, the grep reads only that file for its
+    own name. That is sound for a component or class that defines the name
+    and unsound for a module or test file that never mentions it, and
+    nothing at authoring time tells the two apart, so it is a WARN
+    (``filename_self_scoped``), not a reject.
     """
-    arms = _top_level_arms(pattern)
+    arms = top_level_arms(pattern)
     if arms is None:
         if '|' in pattern:
             return None
         arms = [pattern]
-    try:
-        matchers = [re.compile(arm) for arm in arms]
-    except re.error:
+    matchers = [matcher for matcher in map(compile_ere, arms) if matcher is not None]
+    if len(matchers) != len(arms):
         return None
     for declared in files:
         if declared.endswith('/') or not all(_is_under(declared, scope) for scope in paths):
@@ -1174,24 +1250,49 @@ def _declared_filename_finding(
         base = posixpath.basename(declared)
         names = (base, posixpath.splitext(base)[0])
         if all(any(m.fullmatch(n) for n in names) for m in matchers):
-            return CheckFinding(
-                check_name=name,
-                severity='reject',
-                code='filename_shaped',
-                message=(
-                    f'delivered_check {name!r} (expect=present, pattern {pattern!r}) is '
-                    f'the NAME of {declared!r}, a file this task declares, not a symbol '
-                    f'inside it. A grep over file CONTENTS cannot state that a file '
-                    f'exists: this check goes green only by the coincidence of some '
-                    f'file — its own docstring or usage text, an importer — mentioning '
-                    f"the name, and stays red if none does. If the capability IS that "
-                    f"file's existence, declare it as kind='path', expect='present', "
-                    f'paths=[{declared!r}]; otherwise assert a symbol defined INSIDE '
-                    f'the file (a class, function or constant the producer adds).'
-                ),
-                detail=(declared,),
-            )
+            if paths and all(scope == declared for scope in paths):
+                return _self_scoped_finding(name, pattern, declared)
+            return _declared_filename_reject(name, pattern, declared)
     return None
+
+
+def _declared_filename_reject(name: str, pattern: str, declared: str) -> CheckFinding:
+    remedy = (declared,)
+    return CheckFinding(
+        check_name=name,
+        severity='reject',
+        code='filename_shaped',
+        message=(
+            f'delivered_check {name!r} (expect=present, pattern {pattern!r}) is '
+            f'the NAME of {declared!r}, a file this task declares, not a symbol '
+            f'inside it. A grep over file CONTENTS cannot state that a file '
+            f'exists: this check goes green only by the coincidence of some '
+            f'file — its own docstring or usage text, an importer — mentioning '
+            f"the name, and stays red if none does. If the capability IS that "
+            f"file's existence, declare it as kind='path', expect='present', "
+            f'paths={list(remedy)!r}; otherwise assert a symbol defined INSIDE '
+            f'the file (a class, function or constant the producer adds).'
+        ),
+        detail=(declared,),
+        path_remedy=remedy,
+    )
+
+
+def _self_scoped_finding(name: str, pattern: str, declared: str) -> CheckFinding:
+    return CheckFinding(
+        check_name=name,
+        severity='warn',
+        code='filename_self_scoped',
+        message=(
+            f'delivered_check {name!r} (expect=present, pattern {pattern!r}): this '
+            f'grep reads only {declared!r} for its own name, so it goes green only '
+            f'if that file contains the name — true for a component or class that '
+            f'defines it, often false for a module or test file. Prefer the symbol '
+            f"the producer defines, or kind='path' if the capability is the file's "
+            f'existence. Reported, NOT blocking.'
+        ),
+        detail=(declared,),
+    )
 
 
 def _absent_overbroad_finding(
@@ -1258,16 +1359,14 @@ def extract_delivered_checks(metadata: object) -> list[dict[str, Any]]:
     * ``''`` → ``[]`` (benign-absent, not a discard)
     * ``str`` → ``json.loads``; on failure, or a non-object result → ``[]``
     * anything else (list, int, ...) → ``[]``
-    * no ``delivered_checks`` key, or a non-list value → ``[]``
-    * non-dict entries inside the list are filtered out
+    * the decoded mapping → the ``checks`` of
+      ``shared/src/shared/declared_checks.py::declared_checks``
 
-    That function is the SPEC this is kept in sync with, and it is
+    ``extract_files`` is the SPEC this is kept in sync with, and it is
     DUPLICATED rather than imported for one structural reason: it lives in
     ``fused_memory``, and ``shared`` must not import ``fused_memory`` (the
     dependency runs the other way — this module exists in ``shared``
     precisely so both ``fused_memory`` and ``orchestrator`` can reach it).
-    ``capability_manifest_corpus.MANIFEST_SUFFIX`` re-declares a
-    ``fused_memory`` constant for the same reason.
 
     The one deliberate divergence: ``extract_files`` routes its ``str``
     branch through ``shared.task_metadata.parse_metadata`` to emit a
@@ -1290,10 +1389,7 @@ def extract_delivered_checks(metadata: object) -> list[dict[str, Any]]:
     if parsed is None:
         return []
 
-    checks = parsed.get('delivered_checks')
-    if not isinstance(checks, list):
-        return []
-    return [c for c in checks if isinstance(c, dict)]
+    return list(declared_checks(parsed).checks)
 
 
 #: The remedy every measured repair actually used. Stated POSITIVELY on
@@ -1315,7 +1411,9 @@ _POLARITY_HINT = (
     'it blocks its dependent forever, and at runtime that is indistinguishable '
     'from a genuinely undelivered capability. A check scoped to a sys.modules '
     'shim, or to a path the mainline removed, is that kind: repath `paths` to '
-    'where the code lives now.'
+    'where the code lives now. So is a descriptor git refuses to evaluate at a '
+    'ref that resolves (an ERE `git grep -E` cannot compile, or a pathspec '
+    'outside the repository): fix the pattern or the paths.'
 )
 
 

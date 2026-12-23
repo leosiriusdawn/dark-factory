@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_type_hints
+from types import MappingProxyType
+from typing import Any, NoReturn, get_type_hints
 
+from shared.quality_series.rows import CharterClass
 from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
 
 from orchestrator.pause_policy import (
-    STORED_EWA_PREDICATE_CLASSES,
     PauseClass,
     stored_pause_class,
 )
+from orchestrator.run_reports import HarnessReport, TaskReport
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,
@@ -26,11 +30,9 @@ from orchestrator.shadow_types import (
     ShadowCellState,
     ShadowShape,
     ShadowStormCause,
+    ShadowSubject,
 )
 from orchestrator.workflow_types import WorkflowOutcome
-
-if TYPE_CHECKING:
-    from orchestrator.harness import HarnessReport, TaskReport
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,56 @@ def _utc_iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat()
 
 
+_ABANDONED_COST_FIELDS = ('abandoned_cost_usd', 'abandoned_cost_credits')
+
+# The abandoned spend an abandoned attempt records: unmeasured, since only a
+# run's end writes cost (``shadow_run_contract.py::run_end_change``) and no
+# runner reports an interrupted run's spend. A change that measures that
+# spend replaces this constant where it is written.
+_UNMEASURED_ABANDONED_SPEND: Mapping[str, float | None] = MappingProxyType(
+    {name: None for name in _ABANDONED_COST_FIELDS}
+)
+
+# The end reason of a cell whose final attempt a restart abandoned (task 11773).
+# ``shadow_run_contract.py::CellEndReason.LOST_TO_RESTARTS`` takes its value
+# from here: the store records that attempt's spend as unmeasured.
+LOST_TO_RESTARTS_REASON = 'lost_to_restarts'
+
+
+class RunExitKind(StrEnum):
+    STARTUP_CRASH = 'startup_crash'
+    CANCELLED = 'cancelled'
+
+
+@dataclass(frozen=True)
+class RunExitReason:
+    """Why a run did not return cleanly: the one home of ``runs.exit_reason``'s vocabulary."""
+
+    kind: RunExitKind
+    site: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.site is not None) != (self.kind is RunExitKind.STARTUP_CRASH):
+            raise ValueError(
+                f'a run exit reason carries a site exactly for {RunExitKind.STARTUP_CRASH.value} '
+                f'(got kind={self.kind.value} site={self.site!r})'
+            )
+
+    @classmethod
+    def startup_crash(cls, site: str) -> RunExitReason:
+        return cls(RunExitKind.STARTUP_CRASH, site)
+
+    @classmethod
+    def cancelled(cls) -> RunExitReason:
+        return cls(RunExitKind.CANCELLED)
+
+    @property
+    def column_value(self) -> str:
+        if self.site is None:
+            return self.kind.value
+        return f'{self.kind.value}:{self.site}'
+
+
 @dataclass(frozen=True)
 class ShadowCell:
     """One ``shadow_cells`` row (plans/live-shadow-eval-prd.md C1); field names are its columns."""
@@ -68,6 +120,7 @@ class ShadowCell:
     base_sha: str
     state: ShadowCellState
     cost_basis: CostBasis
+    configured_model: str
     opened_at: datetime
     settle_deadline: datetime
     parent_cell_id: str | None = None
@@ -79,16 +132,26 @@ class ShadowCell:
     result_path: Path | None = None
     cost_usd: float = 0.0
     cost_credits: float = 0.0
+    served_model: str | None = None
     run_id: str | None = None
     running_at: datetime | None = None
     run_ended_at: datetime | None = None
     settled_at: datetime | None = None
     owner: str = _SHADOW_CELL_DEFAULT_OWNER
+    escalation_id: str | None = None
+    tip_sha: str | None = None
+    attempts: int = 1
+    abandoned_cost_usd: float | None = 0.0
+    abandoned_cost_credits: float | None = 0.0
 
     def __post_init__(self) -> None:
         self._check_identity()
+        self._check_subject()
+        self._check_served_model()
+        self._check_tip_sha()
         self._check_timestamps()
         self._check_costs()
+        self._check_attempts()
         self._check_stratum()
         if self.state.requires_reason and _is_blank(self.reason):
             self._refuse(f'state {self.state.value!r} requires a non-blank reason (got {self.reason!r})')
@@ -97,12 +160,55 @@ class ShadowCell:
         raise ValueError(f'ShadowCell {self.cell_id!r}: {invariant}')
 
     def _check_identity(self) -> None:
-        for name in ('cell_id', 'project_id', 'task_id', 'candidate', 'incumbent', 'base_sha', 'owner'):
+        for name in (
+            'cell_id', 'project_id', 'task_id', 'candidate', 'incumbent', 'base_sha', 'owner',
+            'configured_model',
+        ):
             value = getattr(self, name)
             if _is_blank(value):
                 self._refuse(f'{name} must be non-blank (got {value!r})')
         if self.parent_cell_id == self.cell_id:
             self._refuse(f'parent_cell_id must differ from cell_id (got {self.parent_cell_id!r})')
+
+    def _check_subject(self) -> None:
+        subject = self.shape.subject
+        keyed_by_l0 = subject is ShadowSubject.L0
+        if keyed_by_l0 and _is_blank(self.escalation_id):
+            self._refuse(
+                f'a {self.shape.value!r} cell shadows one L0, so escalation_id must be '
+                f'non-blank (got {self.escalation_id!r})'
+            )
+        if not keyed_by_l0 and self.escalation_id is not None:
+            self._refuse(
+                f'a {self.shape.value!r} cell shadows a phase, so it carries no escalation_id '
+                f'(got {self.escalation_id!r})'
+            )
+        if self.reference_kind is not None and self.reference_kind not in subject.reference_kinds:
+            self._refuse(
+                f'a {self.shape.value!r} cell settles against one of '
+                f'{sorted(kind.value for kind in subject.reference_kinds)}, never '
+                f'reference_kind={self.reference_kind.value!r}'
+            )
+
+    def _check_served_model(self) -> None:
+        if self.served_model is None:
+            return
+        if _is_blank(self.served_model):
+            self._refuse(f'served_model must be None or non-blank (got {self.served_model!r})')
+        if self.running_at is None or self.run_ended_at is None:
+            self._refuse(
+                f'a served_model is learned only from a run that started and ended '
+                f'(got served_model={self.served_model!r}, running_at={self.running_at!r}, '
+                f'run_ended_at={self.run_ended_at!r})'
+            )
+
+    def _check_tip_sha(self) -> None:
+        if self.tip_sha is None:
+            return
+        if _is_blank(self.tip_sha):
+            self._refuse(f'tip_sha must be None or non-blank (got {self.tip_sha!r})')
+        if self.run_ended_at is None:
+            self._refuse(f'a tip_sha is kept only from a run that ended (got tip_sha={self.tip_sha!r})')
 
     def _check_timestamps(self) -> None:
         for name in _SHADOW_CELL_TIME_COLUMNS:
@@ -126,6 +232,26 @@ class ShadowCell:
                 f'(got cost_credits={self.cost_credits!r})'
             )
 
+    def _check_attempts(self) -> None:
+        attempts = self.attempts
+        if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+            self._refuse(f'attempts must be an int >= 1 (got attempts={attempts!r})')
+        lost = self.state is ShadowCellState.FAILED and self.reason == LOST_TO_RESTARTS_REASON
+        for name in _ABANDONED_COST_FIELDS:
+            value = getattr(self, name)
+            if attempts == 1 and value != 0 and not (lost and value is None):
+                self._refuse(
+                    f'a first attempt abandoned nothing unless it was lost to restarts '
+                    f'(unmeasured), so {name} must be 0 (got attempts=1, {name}={value!r})'
+                )
+            if value is not None and not value >= 0:
+                self._refuse(f'{name} must be None (unmeasured) or >= 0 (got {value!r})')
+        if self.cost_basis is CostBasis.METERED and self.abandoned_cost_credits not in (0, None):
+            self._refuse(
+                f'a {CostBasis.METERED.value} arm meters dollars, never credits '
+                f'(got abandoned_cost_credits={self.abandoned_cost_credits!r})'
+            )
+
     def _check_stratum(self) -> None:
         parts = self.stratum
         if len(parts) != 3 or any(
@@ -137,10 +263,43 @@ class ShadowCell:
             )
 
 
+@dataclass(frozen=True)
+class ShadowCellInputs:
+    """What a cell was handed at open that production changes while it runs, kept so a re-run after a restart is driven with the same copies."""
+
+    task: dict[str, Any]
+    plan: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.task, Mapping):
+            raise ValueError(
+                f'ShadowCellInputs.task must be a mapping (got {type(self.task).__name__})'
+            )
+        if self.plan is not None and not isinstance(self.plan, Mapping):
+            raise ValueError(
+                'ShadowCellInputs.plan must be None or a mapping '
+                f'(got {type(self.plan).__name__})'
+            )
+
+
 _REASON_REQUIRED_STATES = ', '.join(
     f"'{state.value}'" for state in ShadowCellState if state.requires_reason
 )
 _SQL_BLANK_CHARS = f"char({', '.join(str(ord(c)) for c in _BLANK_CHARS)})"
+# Shared by the fresh DDL and the pre-8086 migration, which cannot add NOT NULL.
+_MODEL_COLUMN_DDL = {
+    column: f"TEXT CHECK ({column} IS NULL OR trim({column}, {_SQL_BLANK_CHARS}) <> '')"
+    for column in ('configured_model', 'served_model')
+}
+
+# Shared by the fresh DDL and the pre-11773 migration; NULL abandoned cost = unmeasured.
+_ATTEMPT_COLUMN_DDL = {
+    'attempts': 'INTEGER NOT NULL DEFAULT 1 CHECK (attempts >= 1)',
+    **{
+        column: f'REAL DEFAULT 0 CHECK ({column} IS NULL OR {column} >= 0)'
+        for column in _ABANDONED_COST_FIELDS
+    },
+}
 
 _SHADOW_CELLS_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS shadow_cells (
@@ -163,6 +322,8 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
     cost_usd        REAL NOT NULL DEFAULT 0,
     cost_credits    REAL NOT NULL DEFAULT 0,
     cost_basis      TEXT NOT NULL,
+    configured_model {_MODEL_COLUMN_DDL['configured_model']} NOT NULL,
+    served_model    {_MODEL_COLUMN_DDL['served_model']},
     run_id          TEXT,
     opened_at       TEXT NOT NULL,
     running_at      TEXT,
@@ -170,6 +331,11 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
     settled_at      TEXT,
     settle_deadline TEXT NOT NULL,
     owner           TEXT NOT NULL DEFAULT '{_SHADOW_CELL_DEFAULT_OWNER}',
+    escalation_id   TEXT,
+    tip_sha         TEXT,
+    attempts        {_ATTEMPT_COLUMN_DDL['attempts']},
+    abandoned_cost_usd {_ATTEMPT_COLUMN_DDL['abandoned_cost_usd']},
+    abandoned_cost_credits {_ATTEMPT_COLUMN_DDL['abandoned_cost_credits']},
     CHECK (state NOT IN ({_REASON_REQUIRED_STATES})
            OR trim(coalesce(reason, ''), {_SQL_BLANK_CHARS}) <> ''),
     CHECK (cost_basis <> '{CostBasis.METERED.value}' OR cost_credits = 0),
@@ -178,11 +344,14 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
     CHECK (parent_cell_id IS NULL OR parent_cell_id <> cell_id)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_shadow_cells_one_per_triple
-    ON shadow_cells(project_id, task_id, shape, candidate);
-
 CREATE INDEX IF NOT EXISTS idx_shadow_cells_project_state
     ON shadow_cells(project_id, state);
+
+CREATE TABLE IF NOT EXISTS shadow_cell_inputs (
+    cell_id   TEXT PRIMARY KEY REFERENCES shadow_cells(cell_id),
+    task_json TEXT NOT NULL,
+    plan_json TEXT
+);
 
 CREATE TABLE IF NOT EXISTS shadow_storm (
     project_id  TEXT PRIMARY KEY,
@@ -279,9 +448,11 @@ class ShadowCellQuery:
     shape: ShadowShape | None = None
     candidate: str | None = None
     run_id: str | None = None
+    escalation_id: str | None = None
     opened_since: datetime | None = None
     run_ended_since: datetime | None = None
     deadline_before: datetime | None = None
+    excluding_reasons: frozenset[str] | None = None
     newest_first: bool = False
     limit: int | None = None
 
@@ -290,6 +461,10 @@ class ShadowCellQuery:
             raise ValueError(f'ShadowCellQuery: project_id must be non-blank (got {self.project_id!r})')
         if self.states is not None and not self.states:
             raise ValueError('ShadowCellQuery: states must be None (any state) or non-empty')
+        if self.excluding_reasons is not None and not self.excluding_reasons:
+            raise ValueError(
+                'ShadowCellQuery: excluding_reasons must be None (exclude none) or non-empty'
+            )
         if self.limit is not None and self.limit < 1:
             raise ValueError(f'ShadowCellQuery: limit must be None or >= 1 (got {self.limit!r})')
 
@@ -300,6 +475,7 @@ _SHADOW_CELL_QUERY_FILTERS = (
     ('shape', 'shape = ?'),
     ('candidate', 'candidate = ?'),
     ('run_id', 'run_id = ?'),
+    ('escalation_id', 'escalation_id = ?'),
     ('opened_since', 'opened_at >= ?'),
     ('run_ended_since', 'run_ended_at >= ?'),
     ('deadline_before', 'settle_deadline < ?'),
@@ -317,6 +493,12 @@ def _find_shadow_cells_sql(query: ShadowCellQuery) -> tuple[str, list[Any]]:
         values = sorted(state.value for state in query.states)
         conditions.append(f'state IN ({", ".join("?" for _ in values)})')
         params.extend(values)
+    if query.excluding_reasons is not None:
+        excluded = sorted(query.excluding_reasons)
+        conditions.append(
+            f'(reason IS NULL OR reason NOT IN ({", ".join("?" for _ in excluded)}))'
+        )
+        params.extend(excluded)
     for field_name, condition in _SHADOW_CELL_QUERY_FILTERS:
         value = getattr(query, field_name)
         if value is not None:
@@ -337,8 +519,8 @@ def _find_shadow_cells_sql(query: ShadowCellQuery) -> tuple[str, list[Any]]:
 class CellChange:
     """One requested transition of a stored cell; an unset field keeps the stored value.
 
-    Only a ``settled`` change carries a reference, and it must be coherent: a
-    ``landed`` reference names its sha, a ``none`` reference names none.
+    Only a ``settled`` change carries a reference, and it must be coherent: it
+    names a sha iff its kind ``carries_sha``.
     """
 
     state: ShadowCellState
@@ -350,6 +532,8 @@ class CellChange:
     reason: str | None = None
     reference_kind: ReferenceKind | None = None
     reference_sha: str | None = None
+    served_model: str | None = None
+    tip_sha: str | None = None
 
     def __post_init__(self) -> None:
         if self.state is ShadowCellState.SETTLED:
@@ -359,16 +543,35 @@ class CellChange:
                 f'reference fields belong only to a {ShadowCellState.SETTLED.value!r} change '
                 f'(got reference_kind={self.reference_kind!r}, reference_sha={self.reference_sha!r})'
             )
+        if self.served_model is not None:
+            self._check_served_model()
+        if self.tip_sha is not None:
+            self._check_tip_sha()
+
+    def _check_tip_sha(self) -> None:
+        if not self.state.stamps_run_ended_at:
+            self._refuse(f'a tip_sha is kept only when a run ends (got tip_sha={self.tip_sha!r})')
+        if _is_blank(self.tip_sha):
+            self._refuse(f'tip_sha must be None or non-blank (got {self.tip_sha!r})')
+
+    def _check_served_model(self) -> None:
+        if not self.state.stamps_run_ended_at:
+            self._refuse(
+                f'a served_model is learned only when a run ends (got served_model={self.served_model!r})'
+            )
+        if _is_blank(self.served_model):
+            self._refuse(f'served_model must be None or non-blank (got {self.served_model!r})')
 
     def _check_reference(self) -> None:
-        if self.reference_kind is None:
+        kind = self.reference_kind
+        if kind is None:
             self._refuse('a settled change requires a reference_kind')
-        if self.reference_kind is ReferenceKind.LANDED and _is_blank(self.reference_sha):
-            self._refuse(f'a landed reference requires a non-blank reference_sha (got {self.reference_sha!r})')
-        if self.reference_kind is ReferenceKind.NONE and self.reference_sha is not None:
-            self._refuse(f'a none reference carries no reference_sha (got {self.reference_sha!r})')
+        if kind.carries_sha and _is_blank(self.reference_sha):
+            self._refuse(f'a {kind.value} reference requires a non-blank reference_sha (got {self.reference_sha!r})')
+        if not kind.carries_sha and self.reference_sha is not None:
+            self._refuse(f'a {kind.value} reference carries no reference_sha (got {self.reference_sha!r})')
 
-    def _refuse(self, invariant: str) -> None:
+    def _refuse(self, invariant: str) -> NoReturn:
         raise ValueError(f'CellChange to {self.state.value!r}: {invariant}')
 
 
@@ -390,6 +593,8 @@ def _successor_cell(cell: ShadowCell, change: CellChange) -> ShadowCell:
         carried['run_ended_at'] = change.at
     if change.state.stamps_settled_at:
         carried['settled_at'] = change.at
+    if change.state is ShadowCellState.FAILED and change.reason == LOST_TO_RESTARTS_REASON:
+        carried.update(_UNMEASURED_ABANDONED_SPEND)
     return replace(cell, state=change.state, **carried)
 
 
@@ -398,6 +603,24 @@ _ADVANCE_SHADOW_CELL_SQL = (
     + ', '.join(f'{name} = :{name}' for name in _SHADOW_CELL_COLUMNS if name != 'cell_id')
     + ' WHERE cell_id = :cell_id AND state = :expected_state'
 )
+
+
+_REOPEN_SHADOW_CELL_SQL = _ADVANCE_SHADOW_CELL_SQL + ' AND run_id IS :expected_run_id'
+
+
+def _reopened_cell(cell: ShadowCell, run_id: str) -> ShadowCell:
+    """*cell* as a fresh attempt held by *run_id*; ``replace`` re-runs every invariant."""
+    return replace(
+        cell,
+        state=ShadowCellState.SAMPLED,
+        run_id=run_id,
+        attempts=cell.attempts + 1,
+        worktree_path=None,
+        running_at=None,
+        cost_usd=0.0,
+        cost_credits=0.0,
+        **_UNMEASURED_ABANDONED_SPEND,
+    )
 
 
 @dataclass(frozen=True)
@@ -467,6 +690,7 @@ class TaskResultRecord:
     completed_at: datetime | None
     block_reason: str | None
     block_phase: str | None
+    charter_class: CharterClass | None
 
 
 _TASK_RESULT_COLUMNS = tuple(field.name for field in fields(TaskResultRecord))
@@ -484,6 +708,15 @@ def _task_result_from_row(row: sqlite3.Row) -> TaskResultRecord:
             f'task_results row for task {values["task_id"]!r} (run {values["run_id"]!r}): '
             f'unknown outcome {values["outcome"]!r}'
         ) from None
+    if values['charter_class'] is not None:
+        try:
+            values['charter_class'] = CharterClass(values['charter_class'])
+        except ValueError:
+            raise ValueError(
+                f'task_results row for task {values["task_id"]!r} (run {values["run_id"]!r}): '
+                f'unknown charter_class {values["charter_class"]!r}, '
+                f'expected one of {sorted(c.value for c in CharterClass)}'
+            ) from None
     for name, numeric_type in _TASK_RESULT_NUMERIC_TYPES.items():
         values[name] = numeric_type(values[name] or 0)
     values['completed_at'] = (
@@ -491,6 +724,49 @@ def _task_result_from_row(row: sqlite3.Row) -> TaskResultRecord:
     )
     return TaskResultRecord(**values)
 
+
+def task_results_completed_between(
+    conn: sqlite3.Connection, start_iso: str, end_iso: str,
+) -> tuple[TaskResultRecord, ...]:
+    """Every task_results row whose completed_at lies in the inclusive window.
+
+    *conn* is neither opened nor closed here; sqlite3.Error and an unknown
+    outcome's ValueError propagate.
+    """
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute(
+        f'SELECT {", ".join(_TASK_RESULT_COLUMNS)} FROM task_results '
+        'WHERE completed_at BETWEEN ? AND ?',
+        (start_iso, end_iso),
+    ).fetchall()
+    return tuple(_task_result_from_row(row) for row in rows)
+
+
+_SCHEDULER_STATE_BODY = """(
+    project_id     TEXT NOT NULL,
+    pause_reason   TEXT NOT NULL,
+    pause_at       TEXT NOT NULL,
+    set_by_run_id  TEXT NOT NULL,
+    -- Task 4559: the live EWA value at pause time, recorded for EVERY pause
+    -- class as operator evidence.  Nullable on purpose: NULL means "row
+    -- predates task 4559".  Evidence only: nothing restores or re-tests it
+    -- (task 4687).
+    ewa_value      REAL,
+    -- Task 4686: the hold's pause_policy.PauseClass value, its owner and its
+    -- ISO expiry.  Declared last because ALTER can only append (migrated by
+    -- _migrate_scheduler_state_hold_columns).  Task 4691: one row per held
+    -- class, so the key is (project_id, pause_class); the rekey migration
+    -- normalised every legacy NULL or unknown class to operator.
+    pause_class    TEXT NOT NULL,
+    hold_owner     TEXT,
+    expires_at     TEXT,
+    PRIMARY KEY (project_id, pause_class)
+)"""
+
+_SCHEDULER_STATE_REKEYED_DDL = (
+    'CREATE TABLE scheduler_state_rekeyed ' + _SCHEDULER_STATE_BODY
+)
 
 _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS runs (
@@ -504,12 +780,22 @@ CREATE TABLE IF NOT EXISTS runs (
     blocked        INTEGER DEFAULT 0,
     escalated      INTEGER DEFAULT 0,
     total_cost_usd REAL DEFAULT 0.0,
+    -- Task 8560: gate-level pause seconds (UsageGate.total_pause_secs), clean-exit
+    -- runs only: written by finish_run at shutdown, so a run killed before its
+    -- finally reads 0.  Every row before task 8560 landed reads 0 (the gate was
+    -- read after finish_run).
     paused_for_cap INTEGER DEFAULT 0,
     cap_pause_secs REAL DEFAULT 0.0,
     -- Task 6565: the commit the process's verify wire path was imported from
     -- (orchestrator.deployed_sha.DeployedSha.sha); NULL when unreadable or the
     -- row predates 6565.  Migrated by _migrate_runs_code_sha.
-    code_sha       TEXT
+    code_sha       TEXT,
+    -- Task 8269: when startup finished (stamped by mark_startup_completed the
+    -- moment startup finishes), and why the run did not return cleanly
+    -- (RunExitReason.column_value); a NULL exit_reason is a clean return.
+    -- Migrated by _migrate_runs_startup_outcome.
+    startup_completed_at TEXT,
+    exit_reason          TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_results (
@@ -523,6 +809,12 @@ CREATE TABLE IF NOT EXISTS task_results (
     agent_invocations   INTEGER DEFAULT 0,
     execute_iterations  INTEGER DEFAULT 0,
     verify_attempts     INTEGER DEFAULT 0,
+    -- Since task 8560: task-lifetime blocking review rounds
+    -- (TaskArtifacts.get_review_cycles_total; reset only by a retired lineage
+    -- or an operator clear_review_counters).  Before it: replans completed in
+    -- the row's own dispatch.  Not backfilled.  The cutover is per run, not per
+    -- date (2026-12-02 at the earliest): a row is post-cutover when its run's
+    -- runs.code_sha contains task 8560's landing commit.
     review_cycles       INTEGER DEFAULT 0,
     steward_cost_usd    REAL DEFAULT 0.0,
     steward_invocations INTEGER DEFAULT 0,
@@ -542,36 +834,28 @@ CREATE TABLE IF NOT EXISTS task_results (
     -- output in an operationally-queried store (see task 3068 decisions).
     block_reason        TEXT,
     block_phase         TEXT,
+    -- Task 8462 (PRD decision 9): NULL = no charter class, or the row predates it.
+    charter_class       TEXT,
     PRIMARY KEY (run_id, task_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_results_project
     ON task_results(project_id, completed_at);
 
-CREATE TABLE IF NOT EXISTS scheduler_state (
-    project_id     TEXT PRIMARY KEY,
-    pause_reason   TEXT NOT NULL,
-    pause_at       TEXT NOT NULL,
-    set_by_run_id  TEXT NOT NULL,
-    -- Task 4559: the live EWA value at pause time, recorded for EVERY pause
-    -- class as operator evidence.  Nullable on purpose: NULL means "row
-    -- predates task 4559", which the restart predicate treats as unknowable
-    -- and therefore restores the halt blind.
-    ewa_value      REAL,
-    -- Task 4686: the hold's pause_policy.PauseClass value, its owner and its
-    -- ISO expiry.  Declared last because ALTER can only append (migrated by
-    -- _migrate_scheduler_state_hold_columns); a NULL pause_class reads as
-    -- operator.
-    pause_class    TEXT,
-    hold_owner     TEXT,
-    expires_at     TEXT
-);
+CREATE TABLE IF NOT EXISTS scheduler_state """ + _SCHEDULER_STATE_BODY + """;
 
 -- Task 5812: the last COLD main-tip sweep that reached a verdict.
 CREATE TABLE IF NOT EXISTS main_sweep_cold_control (
     project_id  TEXT PRIMARY KEY,
     verdict_at  TEXT NOT NULL,
     swept_sha   TEXT NOT NULL
+);
+
+-- Task 8560: the end of the last digest window, so the first digest after a
+-- restart opens where the previous one closed (plans/instruments-honesty-prd.md decision 6).
+CREATE TABLE IF NOT EXISTS digest_window (
+    singleton      INTEGER PRIMARY KEY CHECK (singleton = 1),
+    window_end_iso TEXT NOT NULL
 );
 """ + _SHADOW_CELLS_SCHEMA
 
@@ -613,10 +897,17 @@ class RunStore:
             # table, so the _SCHEMA additions above reach FRESH DBs only.  Every
             # already-deployed runs.db needs the explicit ALTER.
             self._migrate_task_results_block_context(conn)
+            self._migrate_task_results_charter_class(conn)
             self._migrate_scheduler_state_ewa_value(conn)
             self._migrate_scheduler_state_hold_columns(conn)
+            self._migrate_scheduler_state_class_key(conn)
             self._migrate_runs_code_sha(conn)
+            self._migrate_runs_startup_outcome(conn)
             self._migrate_shadow_cells_run_ended_at(conn)
+            self._migrate_shadow_cells_model_columns(conn)
+            self._migrate_shadow_cells_escalation_key(conn)
+            self._migrate_shadow_cells_tip_sha(conn)
+            self._migrate_shadow_cells_attempts(conn)
         finally:
             conn.close()
 
@@ -653,6 +944,18 @@ class RunStore:
             logger.info(
                 'RunStore: migrated task_results — added %s', ', '.join(added)
             )
+
+    def _migrate_task_results_charter_class(self, conn: sqlite3.Connection) -> None:
+        """Add ``charter_class`` to a pre-8462 ``task_results``.
+
+        Same shape as :meth:`_migrate_runs_code_sha`, run right after the
+        block-context migration so a migrated DB gets a fresh one's column
+        order. An existing row reads NULL, meaning "no charter class, or the
+        row predates task 8462".
+        """
+        if add_column_if_missing_sync(conn, 'task_results', 'charter_class', 'TEXT'):
+            conn.commit()
+            logger.info('RunStore: migrated task_results — added charter_class')
 
     def _migrate_scheduler_state_ewa_value(self, conn: sqlite3.Connection) -> None:
         """Add ``ewa_value`` to a pre-4559 ``scheduler_state``.
@@ -707,6 +1010,59 @@ class RunStore:
                 'RunStore: migrated scheduler_state — added %s', ', '.join(added)
             )
 
+    def _migrate_scheduler_state_class_key(self, conn: sqlite3.Connection) -> None:
+        """Re-key a pre-4691 ``scheduler_state`` on ``(project_id, pause_class)``.
+
+        SQLite cannot alter a primary key, so this rebuilds the table, the
+        ``*_new`` RENAME shape of
+        ``fused-memory/src/fused_memory/backends/sqlite_task_backend.py``.  It is
+        feature-detected (no ``user_version`` ladder) and the detection repeats
+        inside the transaction, so a concurrent constructor that already rebuilt
+        makes this a no-op.  Each copied class goes through
+        ``pause_policy.stored_pause_class``, so a NULL or unknown one lands as
+        operator, the class it already read as.
+        """
+        if self._scheduler_state_is_class_keyed(conn):
+            return
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            if self._scheduler_state_is_class_keyed(conn):
+                conn.rollback()
+                return
+            conn.execute(_SCHEDULER_STATE_REKEYED_DDL)
+            rows = conn.execute(
+                'SELECT project_id, pause_reason, pause_at, set_by_run_id, ewa_value, '
+                '       pause_class, hold_owner, expires_at FROM scheduler_state'
+            ).fetchall()
+            conn.executemany(
+                'INSERT INTO scheduler_state_rekeyed '
+                '(project_id, pause_reason, pause_at, set_by_run_id, ewa_value, '
+                ' pause_class, hold_owner, expires_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                [
+                    (*row[:5], stored_pause_class(row[5]).value, *row[6:])
+                    for row in rows
+                ],
+            )
+            conn.execute('DROP TABLE scheduler_state')
+            conn.execute('ALTER TABLE scheduler_state_rekeyed RENAME TO scheduler_state')
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        logger.info(
+            'RunStore: migrated scheduler_state — keyed on (project_id, pause_class), '
+            '%d row(s) copied', len(rows),
+        )
+
+    @staticmethod
+    def _scheduler_state_is_class_keyed(conn: sqlite3.Connection) -> bool:
+        return any(
+            name == 'pause_class' and pk
+            for _cid, name, _type, _notnull, _default, pk
+            in conn.execute('PRAGMA table_info(scheduler_state)')
+        )
+
     def _migrate_runs_code_sha(self, conn: sqlite3.Connection) -> None:
         """Add ``code_sha`` to a pre-6565 ``runs``.
 
@@ -718,6 +1074,21 @@ class RunStore:
             conn.commit()
             logger.info('RunStore: migrated runs — added code_sha')
 
+    def _migrate_runs_startup_outcome(self, conn: sqlite3.Connection) -> None:
+        """Add ``startup_completed_at`` then ``exit_reason`` to a pre-8269 ``runs``.
+
+        Same shape as :meth:`_migrate_runs_code_sha`, run right after it so a
+        migrated DB gets a fresh one's column order. An existing row reads NULL
+        in both.
+        """
+        added = [
+            column for column in ('startup_completed_at', 'exit_reason')
+            if add_column_if_missing_sync(conn, 'runs', column, 'TEXT')
+        ]
+        if added:
+            conn.commit()
+            logger.info('RunStore: migrated runs — added %s', ', '.join(added))
+
     def _migrate_shadow_cells_run_ended_at(self, conn: sqlite3.Connection) -> None:
         """Add ``run_ended_at`` to a pre-5387 ``shadow_cells``.
 
@@ -727,6 +1098,56 @@ class RunStore:
         if add_column_if_missing_sync(conn, 'shadow_cells', 'run_ended_at', 'TEXT'):
             conn.commit()
             logger.info('RunStore: migrated shadow_cells — added run_ended_at')
+
+    def _migrate_shadow_cells_model_columns(self, conn: sqlite3.Connection) -> None:
+        """Add ``configured_model`` and ``served_model`` to a pre-8086 ``shadow_cells``.
+
+        Each column keeps its blank-refusing CHECK. A pre-8086 row reads
+        ``configured_model`` NULL and is refused on read by ``ShadowCell`` (no
+        such row exists: the coordinator has never run a cell).
+        """
+        added = [
+            column
+            for column, column_ddl in _MODEL_COLUMN_DDL.items()
+            if add_column_if_missing_sync(conn, 'shadow_cells', column, column_ddl)
+        ]
+        if added:
+            conn.commit()
+            logger.info('RunStore: migrated shadow_cells — added %s', ', '.join(added))
+
+    def _migrate_shadow_cells_escalation_key(self, conn: sqlite3.Connection) -> None:
+        """Key ``shadow_cells`` per L0: add ``escalation_id`` and widen the unique key (task 5820).
+
+        The key index lives here, not in the fresh DDL: that script runs before
+        this migration, when a pre-5820 table has no ``escalation_id`` yet. The
+        old triple index is dropped, never recreated, because a db holding two
+        steward cells for one task would fail to rebuild it.
+        """
+        if add_column_if_missing_sync(conn, 'shadow_cells', 'escalation_id', 'TEXT'):
+            logger.info('RunStore: migrated shadow_cells — added escalation_id')
+        conn.execute('DROP INDEX IF EXISTS idx_shadow_cells_one_per_triple')
+        conn.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_shadow_cells_one_per_key ON shadow_cells'
+            "(project_id, task_id, shape, candidate, coalesce(escalation_id, ''))"
+        )
+        conn.commit()
+
+    def _migrate_shadow_cells_tip_sha(self, conn: sqlite3.Connection) -> None:
+        """Add ``tip_sha`` to a pre-11768 ``shadow_cells``; its rows kept no tip and read ``None``."""
+        if add_column_if_missing_sync(conn, 'shadow_cells', 'tip_sha', 'TEXT'):
+            conn.commit()
+            logger.info('RunStore: migrated shadow_cells — added tip_sha')
+
+    def _migrate_shadow_cells_attempts(self, conn: sqlite3.Connection) -> None:
+        """Add ``attempts`` and the abandoned spend to a pre-11773 ``shadow_cells``; its rows read one attempt."""
+        added = [
+            column
+            for column, column_ddl in _ATTEMPT_COLUMN_DDL.items()
+            if add_column_if_missing_sync(conn, 'shadow_cells', column, column_ddl)
+        ]
+        if added:
+            conn.commit()
+            logger.info('RunStore: migrated shadow_cells — added %s', ', '.join(added))
 
     def start_run(
         self,
@@ -771,8 +1192,8 @@ class RunStore:
                 ' cost_usd, duration_ms, agent_invocations, '
                 ' execute_iterations, verify_attempts, review_cycles, '
                 ' steward_cost_usd, steward_invocations, completed_at, '
-                ' block_reason, block_phase) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                ' block_reason, block_phase, charter_class) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     run_id,
                     task_report.task_id,
@@ -792,6 +1213,7 @@ class RunStore:
                     # unambiguously means "row predates 3068".
                     task_report.block_reason,
                     task_report.block_phase,
+                    task_report.charter_class_value,
                 ),
             )
             conn.commit()
@@ -839,19 +1261,34 @@ class RunStore:
             conn.close()
         return None if row is None else _task_result_from_row(row)
 
+    def mark_startup_completed(self, run_id: str, at: datetime) -> None:
+        """Record on the runs row that startup finished, at finish_startup()."""
+        completed_text = _utc_iso(at)
+        conn = self._connect()
+        try:
+            conn.execute(
+                'UPDATE runs SET startup_completed_at = ? WHERE run_id = ?',
+                (completed_text, run_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def finish_run(
         self,
         run_id: str,
         report: HarnessReport,
+        *,
+        exit_reason: RunExitReason | None = None,
     ) -> None:
-        """Update the runs row with final aggregates at shutdown."""
+        """Update the runs row with final aggregates and how the run ended, at shutdown."""
         conn = self._connect()
         try:
             conn.execute(
                 'UPDATE runs SET '
                 'completed_at = ?, total_tasks = ?, completed = ?, '
                 'blocked = ?, escalated = ?, total_cost_usd = ?, '
-                'paused_for_cap = ?, cap_pause_secs = ? '
+                'paused_for_cap = ?, cap_pause_secs = ?, exit_reason = ? '
                 'WHERE run_id = ?',
                 (
                     report.completed_at,
@@ -862,6 +1299,7 @@ class RunStore:
                     report.total_cost_usd,
                     int(report.paused_for_cap),
                     report.cap_pause_duration_secs,
+                    None if exit_reason is None else exit_reason.column_value,
                     run_id,
                 ),
             )
@@ -913,8 +1351,8 @@ class RunStore:
                     ' cost_usd, duration_ms, agent_invocations, '
                     ' execute_iterations, verify_attempts, review_cycles, '
                     ' steward_cost_usd, steward_invocations, completed_at, '
-                    ' block_reason, block_phase) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    ' block_reason, block_phase, charter_class) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (
                         run_id,
                         tr.task_id,
@@ -934,6 +1372,7 @@ class RunStore:
                         # save_task_result above, or it silently writes NULLs.
                         tr.block_reason,
                         tr.block_phase,
+                        tr.charter_class_value,
                     ),
                 )
             conn.commit()
@@ -962,10 +1401,11 @@ class RunStore:
         hold_owner: str | None = None,
         expires_at: datetime | None = None,
     ) -> None:
-        """Persist (or replace) the scheduler pause state for *project_id*.
+        """Persist (or replace) *pause_class*'s hold row for *project_id*.
 
-        Uses INSERT OR REPLACE so repeated saves are idempotent — the most
-        recent call wins, matching UPSERT semantics.
+        INSERT OR REPLACE on the ``(project_id, pause_class)`` key: a repeat
+        save of one class replaces only that class's row, and every other held
+        class's row is untouched.
 
         *pause_class* is required: every persisted hold carries its class
         (PRD §6 invariant 4).  *ewa_value* (task 4559) is the live EWA at pause
@@ -998,60 +1438,10 @@ class RunStore:
         finally:
             conn.close()
 
-    def refresh_scheduler_pause_ewa(self, project_id: str, ewa_value: float) -> bool:
-        """Update ONLY ``ewa_value``, and only on a held row whose stored EWA is its predicate.
+    def load_scheduler_pauses(self, project_id: str) -> list[dict]:
+        """Return every persisted hold row for *project_id*, oldest ``pause_at`` first.
 
-        Returns True if such a row existed and was updated.  Which classes
-        qualify is ``pause_policy.STORED_EWA_PREDICATE_CLASSES`` (today:
-        ewa_rate alone).
-
-        Task 4559 amendment.  ``save_scheduler_pause`` writes a trip-TIME
-        snapshot, and it is the only writer, so once a halt is asserted the
-        stored scalar freezes at the tripping value even as the live EWA decays
-        across subsequent digest steps.  That froze two things solid: the
-        restart-time predicate re-check in
-        ``Harness._load_persisted_scheduler_pause`` could essentially never
-        fire (a stored value is by construction >= the threshold at write
-        time), and a restart re-seeded live ``_ewa_value`` with the stale high
-        number, discarding whatever decay the drain had achieved.  On the 8h
-        fleet-redeploy cadence a paused unit therefore reset its healing
-        progress on every restart.
-
-        This is deliberately an UPDATE, never an upsert: with no pause row
-        there is nothing to refresh, and inserting one would fabricate a halt
-        out of a routine digest step.  ``reason``, ``pause_at`` and
-        ``set_by_run_id`` are left untouched so the row keeps recording WHEN
-        and WHY the halt was asserted while ``ewa_value`` tracks the live
-        statistic.  The bool return lets the caller distinguish "refreshed"
-        from "no qualifying row to refresh" without a second read.
-
-        The class scope is enforced HERE, in the WHERE clause, not only at the
-        call site.  ``_maybe_write_digest`` step (13b) pre-filters on the
-        IN-MEMORY ``scheduler.pause_class``, which is first-wins, while this
-        row is last-wins (INSERT OR REPLACE): a held ewa_rate halt plus a later
-        park-stop ``pause_scheduler`` leaves memory saying ewa_rate over a
-        park_stop row.  For a qualifying class alone the stored scalar IS the
-        live statistic; for every other class (and a legacy NULL-class row, which
-        reads as operator) it is evidence about that pause and is kept.
-        """
-        predicate_values = sorted(c.value for c in STORED_EWA_PREDICATE_CLASSES)
-        placeholders = ', '.join('?' * len(predicate_values))
-        conn = self._connect()
-        try:
-            cursor = conn.execute(
-                'UPDATE scheduler_state SET ewa_value = ? '
-                f'WHERE project_id = ? AND pause_class IN ({placeholders})',
-                (ewa_value, project_id, *predicate_values),
-            )
-            conn.commit()
-            return cursor.rowcount > 0
-        finally:
-            conn.close()
-
-    def load_scheduler_pause(self, project_id: str) -> dict | None:
-        """Return the persisted pause record for *project_id*, or ``None``.
-
-        Returns a dict with keys ``reason``, ``pause_at``, ``set_by_run_id``,
+        Empty when nothing is held.  Each row is a dict with keys ``reason``, ``pause_at``, ``set_by_run_id``,
         ``ewa_value`` (task 4559; ``None`` for a row written before that
         migration), ``pause_class`` (a :class:`PauseClass`; a NULL or
         unrecognised stored value reads as operator), ``hold_owner`` and
@@ -1060,16 +1450,18 @@ class RunStore:
         conn = self._connect()
         try:
             conn.row_factory = sqlite3.Row
-            row = conn.execute(
+            rows = conn.execute(
                 'SELECT pause_reason, pause_at, set_by_run_id, ewa_value, '
                 '       pause_class, hold_owner, expires_at '
-                'FROM scheduler_state WHERE project_id = ?',
+                'FROM scheduler_state WHERE project_id = ? ORDER BY pause_at',
                 (project_id,),
-            ).fetchone()
+            ).fetchall()
         finally:
             conn.close()
-        if row is None:
-            return None
+        return [self._pause_row_dict(row) for row in rows]
+
+    @staticmethod
+    def _pause_row_dict(row: sqlite3.Row) -> dict:
         return {
             'reason': row['pause_reason'],
             'pause_at': row['pause_at'],
@@ -1083,13 +1475,13 @@ class RunStore:
             ),
         }
 
-    def clear_scheduler_pause(self, project_id: str) -> None:
-        """Remove any persisted pause state for *project_id*."""
+    def clear_scheduler_pause(self, project_id: str, pause_class: PauseClass) -> None:
+        """Remove *pause_class*'s persisted hold row for *project_id*, if any."""
         conn = self._connect()
         try:
             conn.execute(
-                'DELETE FROM scheduler_state WHERE project_id = ?',
-                (project_id,),
+                'DELETE FROM scheduler_state WHERE project_id = ? AND pause_class = ?',
+                (project_id, pause_class.value),
             )
             conn.commit()
         finally:
@@ -1136,14 +1528,51 @@ class RunStore:
         return verdict_at
 
     # ------------------------------------------------------------------ #
+    # Digest window (task 8560)                                           #
+    # ------------------------------------------------------------------ #
+
+    def save_digest_window_end(self, window_end: datetime) -> None:
+        """Persist (last wins) the end of the last digest window; written by harness.py::Harness._maybe_write_digest step 13.
+
+        Raises:
+            ValueError: *window_end* is naive; nothing is written.
+        """
+        window_end_iso = _utc_iso(window_end)
+        conn = self._connect()
+        try:
+            conn.execute(
+                'INSERT OR REPLACE INTO digest_window (singleton, window_end_iso) VALUES (1, ?)',
+                (window_end_iso,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_digest_window_end(self) -> datetime | None:
+        """The aware end of the last digest window, or ``None``; read by harness.py::Harness._restore_digest_window_end."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT window_end_iso FROM digest_window WHERE singleton = 1'
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return datetime.fromisoformat(row[0])
+
+    # ------------------------------------------------------------------ #
     # Shadow-eval cells (plans/live-shadow-eval-prd.md C1, task 5382)    #
     # ------------------------------------------------------------------ #
 
-    def insert_shadow_cell(self, cell: ShadowCell) -> None:
+    def insert_shadow_cell(
+        self, cell: ShadowCell, *, inputs: ShadowCellInputs | None = None,
+    ) -> None:
         """Insert a new cell; an existing ``cell_id`` raises ``sqlite3.IntegrityError``.
 
         A ``parent_cell_id`` must name a stored cell of the same project, task
-        and base, else ``ValueError`` and nothing is written.
+        and base, else ``ValueError`` and nothing is written. *inputs* are
+        frozen in the same transaction, so a refused insert writes neither.
         """
         conn = self._connect()
         conn.row_factory = sqlite3.Row
@@ -1153,8 +1582,41 @@ class RunStore:
                 if cell.parent_cell_id is not None:
                     _require_valid_parent(conn, cell)
                 conn.execute(_INSERT_SHADOW_CELL_SQL, _shadow_cell_to_row(cell))
+                if inputs is not None:
+                    conn.execute(
+                        'INSERT INTO shadow_cell_inputs (cell_id, task_json, plan_json) '
+                        'VALUES (?, ?, ?)',
+                        (
+                            cell.cell_id,
+                            json.dumps(inputs.task),
+                            None if inputs.plan is None else json.dumps(inputs.plan),
+                        ),
+                    )
         finally:
             conn.close()
+
+    def shadow_cell_inputs(self, cell_id: str) -> ShadowCellInputs | None:
+        """What the cell was handed at open, or ``None`` when nothing was kept.
+
+        The task record, and production's plan for an implementer cell or the
+        candidate's for consequence leg 2: kept so a re-run after a restart is
+        driven with the same copies.
+        """
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT task_json, plan_json FROM shadow_cell_inputs WHERE cell_id = ?',
+                (cell_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        task_json, plan_json = row
+        return ShadowCellInputs(
+            task=json.loads(task_json),
+            plan=None if plan_json is None else json.loads(plan_json),
+        )
 
     def get_shadow_cell(self, cell_id: str) -> ShadowCell | None:
         conn = self._connect()
@@ -1213,6 +1675,66 @@ class RunStore:
                 conn.execute(
                     _ADVANCE_SHADOW_CELL_SQL,
                     {**_shadow_cell_to_row(successor), 'expected_state': expected.value},
+                )
+        finally:
+            conn.close()
+        return successor
+
+    def reopen_shadow_cell(
+        self,
+        cell_id: str,
+        *,
+        expected: ShadowCellState,
+        expected_run_id: str | None,
+        run_id: str,
+    ) -> ShadowCell | None:
+        """Re-open a cell another run held in *expected* as a fresh ``sampled`` attempt (task 11773).
+
+        The only edge that revisits a state, and not an advance:
+        ``ShadowCellState.may_become`` stays forward-only. The successor is
+        held by *run_id*, counts one more attempt, and clears the attempt's
+        worktree, ``running_at`` and cost; ``opened_at``, ``settle_deadline``
+        and ``base_sha`` are kept. A held row carries no spend (only a run's
+        end writes cost), so the abandoned attempt's spend is recorded as
+        unmeasured.
+
+        Returns the stored successor, or ``None`` with nothing written when
+        the stored state is not *expected* or its run is not
+        *expected_run_id* (a lost compare-and-set). An *expected* no run
+        holds, or *run_id* equal to *expected_run_id*, raises ``ValueError``;
+        an unknown cell raises ``KeyError``.
+        """
+        if not expected.held_by_run:
+            raise ValueError(
+                f'shadow cell {cell_id!r}: only a held cell is re-opened, never one in '
+                f'{expected.value!r}'
+            )
+        if run_id == expected_run_id:
+            raise ValueError(
+                f'shadow cell {cell_id!r}: a run re-opens only another run\'s cell '
+                f'(run_id and expected_run_id are both {run_id!r})'
+            )
+        conn = self._connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute(
+                    'SELECT * FROM shadow_cells WHERE cell_id = ?', (cell_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f'shadow cell {cell_id!r} is not stored')
+                stored = _shadow_cell_from_row(row)
+                if stored.state is not expected or stored.run_id != expected_run_id:
+                    return None
+                successor = _reopened_cell(stored, run_id)
+                conn.execute(
+                    _REOPEN_SHADOW_CELL_SQL,
+                    {
+                        **_shadow_cell_to_row(successor),
+                        'expected_state': expected.value,
+                        'expected_run_id': expected_run_id,
+                    },
                 )
         finally:
             conn.close()

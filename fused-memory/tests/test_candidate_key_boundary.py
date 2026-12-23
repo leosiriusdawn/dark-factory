@@ -34,13 +34,14 @@ import uuid
 import pytest
 import pytest_asyncio
 from _fm_helpers import submit_and_resolve
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import DuplicateCandidateKeyError
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 
 async def open_fresh_stack(tmp_path):
@@ -362,7 +363,7 @@ async def test_bt_a5_cancel_then_refile_creates_new_row(real_stack):
     )
     assert first['id'] == '1', first
 
-    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root)
+    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
 
     second = await submit_and_resolve(
         interceptor, project_root,

@@ -48,9 +48,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TypeVar
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shared' / 'src'))
-
 try:
+    import _checkout as _checkout
     import source_measures
     import yaml
     from shared.governed_exceptions import (
@@ -799,7 +798,7 @@ NOT_EXCEPTION_LISTS: Mapping[ListRef, str] = MappingProxyType({
         'Fail-closed default grant of which agent_id prefixes may mint entities.',
     ListRef('fused-memory/src/fused_memory/server/mem0_update_authz.py', '_DEFAULT_ALLOWED_PREFIXES'):
         'Fail-closed default grant of which agent_id prefixes may update Mem0 records.',
-    ListRef('fused-memory/src/fused_memory/reconciliation/stages/task_knowledge_sync.py', '_BRIEFING_REFRESH_PROJECT_ALLOWLIST'):
+    ListRef('fused-memory/src/fused_memory/reconciliation/policies/briefing_refresh.py', '_BRIEFING_REFRESH_PROJECT_ALLOWLIST'):
         'Grants which projects may use the briefing-refresh hook.',
     ListRef('scripts/systemd_unit_parity.py', 'ENV_POLICY'):
         'The unit environment policy table; grants which names are host-local and preserved by the renderer.',
@@ -1307,6 +1306,13 @@ def measure(root: Path, *, sweep_state: Path, now: datetime.datetime) -> Registe
     )
 
 
+def report_exit_code(register: Register) -> int:
+    """``--report``'s exit code: 2 for an untrusted sweep stamp, else 1 for any violation, else 0."""
+    if _sweep_failure(register.sweep) is not None:
+        return 2
+    return 1 if register.violations else 0
+
+
 #: The register document's own schema version.
 REGISTER_SCHEMA_VERSION = 1
 
@@ -1521,8 +1527,7 @@ def _run(args: argparse.Namespace) -> int:
     failure = _sweep_failure(register.sweep)
     if failure is not None:
         print(f'{_PROG}: {failure}', file=sys.stderr)
-        return 2
-    return 1 if register.violations else 0
+    return report_exit_code(register)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

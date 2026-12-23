@@ -32,44 +32,24 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sqlite3
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
+from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
+from shared.invocation_attempts import invocation_key_sql_sync, returned_attempt_sql_sync
 from shared.project_layout import default_project_root, runs_db
+from shared.route_rejection import MODEL_REJECTIONS, RouteRejection
 
 
 def default_runs_db() -> Path:
     """The main checkout's runs.db: data/ is gitignored, so no task worktree has a live store."""
     return runs_db(default_project_root())
-
-
-# A trailing-window spec: N hours or N days, N a POSITIVE integer. Anchored so
-# '24' and '24x' are both rejected rather than silently truncated to 24, and
-# leading digit 1-9 so '0h' is rejected too: an empty window renders a truthful
-# $0.00 of spend, which reads as a measurement rather than as a typo.
-_WINDOW_RE = re.compile(r'^([1-9]\d*)([hd])$')
-
-# orchestrator/src/orchestrator/routing.py::_model_rejection_reason returns
-# exactly these three; resolve_route namespaces each as "<layer>:<reason>"
-# before appending it to the decision's `rejected` list.  Kept here as the one
-# place the vocabulary is written down.
-#
-# NOT included, deliberately: 'model-not-in-ladder'.  resolve_route appends that
-# one when a '+N' ladder-relative spec cannot be resolved, BEFORE any candidate
-# model is formed or validated — so it is not evidence that a model was
-# attempted and refused, which is the only thing this audit reads rejections for.
-MODEL_REJECTION_REASONS = frozenset({
-    'model-not-in-allowlist',
-    'model-ceiling-exhausted',
-    'model-capacity-exhausted',
-})
 
 
 def connect_ro(path: str | Path) -> sqlite3.Connection:
@@ -130,21 +110,45 @@ def _loads_object(raw: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _is_model_rejection(entry: Any) -> bool:
-    """True when *entry* is a ``"<layer>:<reason>"`` naming a model rejection.
+@dataclass(frozen=True)
+class DecodedRejections:
+    """One payload's rejections, decoded, with what could not be."""
 
-    CAVEAT, and it decides the shape of this whole check: the producer's
-    rejection string names the LAYER and the REASON but never the candidate
-    MODEL (routing.py::resolve_route appends ``f'config:{reason}'`` and
-    friends).  So a rejection cannot be attributed to a particular model from
-    the event payload alone.  This audit therefore reports every model
-    rejection on every role and leaves attribution to the reader — deliberately
-    over-inclusive, because the failure that matters is missing one.
+    rejections: tuple[RouteRejection, ...]
+    legacy: bool
+    undecodable: int
+
+
+def decode_rejections(payload: Mapping[str, Any]) -> DecodedRejections:
+    """Decode a `routing_decision` payload's rejections into values.
+
+    A payload carrying a ``rejections`` list was written after S25 λ: each
+    entry is decoded by ``RouteRejection.from_dict`` and names its refused
+    model. Any other payload is LEGACY: its rendered ``rejected`` strings go
+    through ``RouteRejection.parse_legacy``, the one string decoder of the
+    vocabulary, so every model is None. An entry that decodes to nothing is
+    counted, never raised on (plans/review-all-s25-scripts-instruments-prd.md D8).
     """
-    if not isinstance(entry, str):
-        return False
-    _, _, reason = entry.rpartition(':')
-    return reason in MODEL_REJECTION_REASONS
+    structured = payload.get('rejections')
+    decoded: list[RouteRejection] = []
+    undecodable = 0
+    if isinstance(structured, list):
+        for entry in structured:
+            try:
+                if not isinstance(entry, Mapping):
+                    raise ValueError(f'not a mapping: {entry!r}')
+                decoded.append(RouteRejection.from_dict(entry))
+            except ValueError:
+                undecodable += 1
+        return DecodedRejections(tuple(decoded), legacy=False, undecodable=undecodable)
+    rejected = payload.get('rejected')
+    for entry in rejected if isinstance(rejected, list) else ():
+        rejection = RouteRejection.parse_legacy(entry) if isinstance(entry, str) else None
+        if rejection is None:
+            undecodable += 1
+        else:
+            decoded.append(rejection)
+    return DecodedRejections(tuple(decoded), legacy=True, undecodable=undecodable)
 
 
 @dataclass(frozen=True)
@@ -161,22 +165,52 @@ class RoutingSelection:
 
 @dataclass(frozen=True)
 class RoutingRejection:
-    """One decision that recorded a model rejection, and what it resolved to instead."""
+    """One decision that rejected the audited model, and what it resolved to instead.
+
+    ``legacy`` is True when the row predates structured rejections, so every
+    rejection on it has model None: it could not be attributed to a model.
+    """
 
     timestamp: str
     task_id: str | None
     role: str
     resolved_model: str
-    reasons: tuple[str, ...]
+    rejections: tuple[RouteRejection, ...]
+    legacy: bool
 
 
 @dataclass(frozen=True)
 class RoutingScan:
-    """What the resolver DECIDED since a given moment (task checks 1 and 3)."""
+    """What the resolver DECIDED since a given moment (task checks 1 and 3).
+
+    ``legacy_rows`` counts every decision in the window that carried no
+    structured ``rejections``, whether or not it rejected anything, so "no
+    structured rows yet" never reads as "zero rejections".
+    ``undecodable_entries`` counts rejection entries that decoded to nothing.
+    """
 
     selections: tuple[RoutingSelection, ...]
     rejections: tuple[RoutingRejection, ...]
     skipped_rows: int
+    legacy_rows: int
+    undecodable_entries: int
+
+
+UNATTRIBUTED = 'unattributed'
+UNATTRIBUTED_LEGACY = 'unattributed (legacy row)'
+
+
+def refused_model_cell(rejection: RoutingRejection) -> str:
+    """The models *rejection* refused, as one table cell; a legacy row names none."""
+    if rejection.legacy:
+        return UNATTRIBUTED_LEGACY
+    return ', '.join(r.model or UNATTRIBUTED for r in rejection.rejections)
+
+
+def rejection_coverage_line(legacy_rows: int, undecodable_entries: int) -> str:
+    """The line saying how many routing rows could not be attributed or decoded."""
+    return (f'Legacy rows: {legacy_rows} (rejections not attributed to a model); '
+            f'undecodable rejection entries: {undecodable_entries}')
 
 
 def scan_routing_decisions(
@@ -195,8 +229,15 @@ def scan_routing_decisions(
     REJECTIONS span ALL roles, not just the roles that selected *model*: a
     rejection is recorded on a decision that then resolved to a DIFFERENT
     model, so filtering to selections would systematically miss every rejection
-    there is.  See :func:`_is_model_rejection` for why they cannot be filtered
-    to *model* itself.
+    there is.  They are attributed by field: a decoded rejection is kept when
+    its reason is in ``MODEL_REJECTIONS`` (a ladder miss formed no candidate,
+    so it is not one) and it names *model*.  A structured rejection naming no
+    model refused a malformed candidate (an empty or non-str model, see
+    orchestrator/src/orchestrator/routing.py::_refusal), which is never
+    *model*, so it is not kept.  A legacy row names no model (see
+    :func:`decode_rejections`): its model rejections are kept unattributed,
+    deliberately over-inclusive because the failure that matters is missing
+    one, and every legacy row is counted in ``legacy_rows``.
     """
     bounds, params = _time_bounds('timestamp', since, until)
     cursor = conn.execute(
@@ -206,7 +247,7 @@ def scan_routing_decisions(
     )
     selections: list[RoutingSelection] = []
     rejections: list[RoutingRejection] = []
-    skipped = 0
+    skipped = legacy_rows = undecodable = 0
     for timestamp, task_id, raw in cursor:
         payload = _loads_object(raw)
         if payload is None:
@@ -223,30 +264,40 @@ def scan_routing_decisions(
                 rule_id=payload.get('rule_id'),
                 routing_tier=payload.get('routing_tier'),
             ))
-        rejected = payload.get('rejected')
-        reasons = tuple(
-            entry for entry in rejected if _is_model_rejection(entry)
-        ) if isinstance(rejected, list) else ()
-        if reasons:
+        decoded = decode_rejections(payload)
+        legacy_rows += int(decoded.legacy)
+        undecodable += decoded.undecodable
+        refused = tuple(
+            r for r in decoded.rejections
+            if r.reason in MODEL_REJECTIONS
+            and (r.model == model or (decoded.legacy and r.model is None))
+        )
+        if refused:
             rejections.append(RoutingRejection(
                 timestamp=timestamp,
                 task_id=task_id,
                 role=role,
                 resolved_model=resolved,
-                reasons=reasons,
+                rejections=refused,
+                legacy=decoded.legacy,
             ))
     return RoutingScan(
         selections=tuple(selections),
         rejections=tuple(rejections),
         skipped_rows=skipped,
+        legacy_rows=legacy_rows,
+        undecodable_entries=undecodable,
     )
 
 
 # timeouts.<role>, from orchestrator/src/orchestrator/defaults.yaml::timeouts.
-# Passed IN rather than read from config: scripts/tests/ imports no first-party
-# package (see the comment on dark-factory-orchestrator.yaml::test_command —
-# "scripts/tests/ imports no first-party package"), so importing orchestrator
-# config here would break test collection outright.  `--role-ceiling
+# Passed IN rather than read from config.  Importing orchestrator is not what
+# stops it: scripts/review_model_admission.py imports the orchestrator.merge_lane
+# facade, and scripts/tests/ collects it under the same `uv run --project
+# shared` runtime, so import from orchestrator rather than copying a value when
+# one is needed here.  This audit reads only the stores it is pointed at
+# (--runs-db), not the audited project's own dark-factory-orchestrator.yaml,
+# whose timeouts.<role> may override the stock default.  `--role-ceiling
 # <role>=<secs>` overrides an entry at the command line, so auditing a role
 # whose timeouts.<role> differs needs no edit to this file.
 #
@@ -274,7 +325,7 @@ MERGER_ROLE = 'merger'
 # which records the decision AFTER the run's invocation_end. So a run's own
 # decision sits on a different side of the run depending on its role.
 PRE_DISPATCH_DECISION_ROLES = frozenset({
-    'steward', 'triage', 'deep_reviewer', 'unblock_auto', 'module_tagger',
+    'steward', 'deep_reviewer', 'unblock_auto',
 })
 
 
@@ -308,6 +359,9 @@ class InvocationRecord:
     ``escalation_id`` is the escalation the end event names (steward runs only).
     ``routing_tier`` and ``dispatch_max_turns`` come from the run's own
     `routing_decision` (see :func:`_dispatch_decision`).
+
+    ``cost_usd`` is the whole invocation's in-window spend, every attempt of
+    it; the other fields are its returned attempt's (see :func:`scan_invocations`).
     """
 
     task_id: str | None
@@ -401,13 +455,20 @@ def _merger_starts_by_task(
     than that can end any audited run's window.  One extra scan of the same
     table, not a correlated subquery per audited row.  Unbounded ABOVE: a
     later start ends a window even when it falls after *until*.
+
+    Every ATTEMPT's start is a boundary, a discarded one included: a later
+    merger run took the task over when its first attempt started, and that
+    attempt may have done the work behind a merge finalized before the run's
+    returned attempt began.  Only the lower bound keeps to returned attempts,
+    because only those are audited rows.
     """
     grouped: dict[str | None, list[str]] = {}
     bounds, params = _time_bounds('completed_at', since, until)
+    returned = returned_attempt_sql_sync(conn)
     cursor = conn.execute(
         'SELECT task_id, started_at FROM invocations WHERE role = ? AND started_at > '
         '(SELECT MIN(started_at) FROM invocations '
-        f'WHERE model = ? AND role = ? AND {bounds}) '
+        f'WHERE model = ? AND role = ? AND {bounds} AND {returned}) '
         'ORDER BY started_at, id',
         (MERGER_ROLE, model, MERGER_ROLE, *params),
     )
@@ -427,9 +488,11 @@ def _dispatch_decisions_by_task(
     and a post-completion one follows its run's completion, even past *until*.
     """
     bounds, params = _time_bounds('completed_at', since, until)
+    returned = returned_attempt_sql_sync(conn)
     return _by_task(_event_rows(conn.execute(
         'SELECT timestamp, task_id, role, data FROM events WHERE event_type = ? '
-        f'AND task_id IN (SELECT task_id FROM invocations WHERE model = ? AND {bounds}) '
+        'AND task_id IN (SELECT task_id FROM invocations '
+        f'WHERE model = ? AND {bounds} AND {returned}) '
         'ORDER BY timestamp, id',
         ('routing_decision', model, *params),
     )))
@@ -507,7 +570,11 @@ def scan_invocations(
 
     MERGE OUTCOME, for merger runs, from the `merge_finalized` events inside
     this run's attribution window — see :func:`_merge_outcome` for the window
-    and :func:`_merger_starts_by_task` for the boundary that closes it.
+    and :func:`_merger_starts_by_task` for the boundary that closes it.  The
+    window opens at the run's FIRST attempt completed in the window, not its
+    returned one: that first start is already the boundary closing the
+    previous run's window, so a merge finalized between the two would
+    otherwise belong to no run.
     Matched on task_id ALONE — the producer leaves these events' `role` column
     empty — which is exactly why the window has to do the attributing.  A
     merge finalized at or after *until* is not attributed, so a later re-run
@@ -519,6 +586,21 @@ def scan_invocations(
     The `invocation_end` load is NOT bounded by *until*: it is the run's OWN
     record, stamped a few ms after ``invocations.completed_at``, so bounding it
     would drop the turns of a run completing just inside the window.
+
+    One record per invocation, built from its returned attempt
+    (``shared/src/shared/invocation_attempts.py``). ``cost_usd`` adds every
+    attempt of it completed in the window, because a discarded attempt was
+    still spent. The records therefore add up to :func:`spend_in_window`
+    over the same window, short only the attempts of an invocation whose
+    returned attempt is not in it. The other fields are the returned
+    attempt's: the flat role ceiling bounds one CLI process, every attempt
+    is its own process, and the end event is matched from the returned
+    attempt's start. Only the merge window's lower bound is the invocation's,
+    as above.
+
+    The inner select names only the columns the record needs, because its
+    window functions keep SQLite from flattening it and every column it
+    selects is materialised for the sort.
     """
     ceilings = DEFAULT_ROLE_CEILINGS_SECS if role_ceilings_secs is None else role_ceilings_secs
     ends = _by_task(load_events(conn, 'invocation_end', since))
@@ -526,15 +608,23 @@ def scan_invocations(
     merger_starts = _merger_starts_by_task(conn, model=model, since=since, until=until)
     decisions = _dispatch_decisions_by_task(conn, model=model, since=since, until=until)
     bounds, params = _time_bounds('completed_at', since, until)
+    returned = returned_attempt_sql_sync(conn)
+    key = invocation_key_sql_sync(conn)
     cursor = conn.execute(
-        'SELECT task_id, project_id, role, account_name, cost_usd, duration_ms, '
-        'capped, started_at, completed_at FROM invocations '
-        f'WHERE model = ? AND {bounds} ORDER BY completed_at, id',
+        'SELECT task_id, project_id, role, account_name, invocation_cost_usd, '
+        'duration_ms, capped, started_at, first_started_at, completed_at FROM ('
+        'SELECT id, task_id, project_id, role, account_name, duration_ms, capped, '
+        f'started_at, completed_at, {returned} AS is_returned, '
+        'SUM(cost_usd) OVER invocation AS invocation_cost_usd, '
+        'MIN(started_at) OVER invocation AS first_started_at '
+        f'FROM invocations WHERE model = ? AND {bounds} '
+        f'WINDOW invocation AS (PARTITION BY {key})'
+        ') WHERE is_returned ORDER BY completed_at, id',
         (model, *params),
     )
     records = []
     for (task_id, project_id, role, account_name, cost_usd, duration_ms,
-         capped, started_at, completed_at) in cursor:
+         capped, started_at, first_started_at, completed_at) in cursor:
         end = next(
             (row.payload for row in ends.get(task_id, ())
              if row.role == role and row.timestamp >= started_at),
@@ -549,7 +639,7 @@ def scan_invocations(
             later_starts = merger_starts.get(task_id, ())
             merge = _merge_outcome(
                 merges.get(task_id, ()),
-                after=started_at,
+                after=first_started_at,
                 before=next((s for s in later_starts if s > started_at), None),
             )
         ceiling_secs = ceilings.get(role)
@@ -784,7 +874,7 @@ def spend_in_window(
     compared against.
 
     ``at_or_over_ceiling`` is at-or-ABOVE — spend exactly equal to the ceiling
-    counts as exhausted, matching ``routing.py::_model_rejection_reason``, which
+    counts as exhausted, matching ``routing.py::model_rejection_reason``, which
     rejects on ``spend >= ceiling``.  That comparison IS the resolver's rule.
 
     With no ceiling supplied, ``ceiling_usd``, ``headroom_usd`` and
@@ -794,9 +884,14 @@ def spend_in_window(
     an alarm.  Same convention as ``InvocationRecord.
     at_or_over_flat_role_ceiling`` — a limit we were not given is unknown, never
     a plausible-looking False.
+
+    The total adds every attempt; the count is of invocations, by their
+    returned attempt (``shared/src/shared/invocation_attempts.py``).
     """
+    returned = returned_attempt_sql_sync(conn)
     total, count = conn.execute(
-        'SELECT COALESCE(SUM(cost_usd), 0.0), COUNT(*) FROM invocations '
+        'SELECT COALESCE(SUM(cost_usd), 0.0), '
+        f'COUNT(CASE WHEN {returned} THEN 1 END) FROM invocations '
         'WHERE model = ? AND completed_at >= ? AND completed_at < ?',
         (model, iso(window_start), iso(window_end)),
     ).fetchone()
@@ -845,12 +940,17 @@ def roles_on_model(
     first, so an admitted role that never ran renders as a visible zero — "the
     merger never ran on this model at all" is the loudest finding this check can
     make, and an omitted row would render it as silence.
+
+    A role's count is of invocations, by their returned attempt; its total adds
+    every attempt.
     """
     bounds, params = _time_bounds('completed_at', since, until)
+    returned = returned_attempt_sql_sync(conn)
     observed = {
         role: (count, total)
         for role, count, total in conn.execute(
-            'SELECT role, COUNT(*), COALESCE(SUM(cost_usd), 0.0) FROM invocations '
+            f'SELECT role, COUNT(CASE WHEN {returned} THEN 1 END), '
+            'COALESCE(SUM(cost_usd), 0.0) FROM invocations '
             f'WHERE model = ? AND {bounds} GROUP BY role ORDER BY role',
             (model, *params),
         )
@@ -1009,13 +1109,16 @@ def render_markdown(result: AuditResult) -> str:
         [(s.timestamp, s.task_id or '-', s.role, s.source_layer, s.rule_id or '-',
           s.routing_tier) for s in result.routing.selections],
     )
-    out += ['', f'Rejections naming a model, any role, {span}:', '']
+    out += ['', f'Rejections of `{model}`, any role, {span}:', '']
     out += markdown_table(
-        ['timestamp', 'task', 'role', 'resolved to', 'reasons'],
-        [(r.timestamp, r.task_id or '-', r.role, r.resolved_model, ', '.join(r.reasons))
+        ['timestamp', 'task', 'role', 'resolved to', 'rejections', 'refused model'],
+        [(r.timestamp, r.task_id or '-', r.role, r.resolved_model,
+          ', '.join(x.render() for x in r.rejections), refused_model_cell(r))
          for r in result.routing.rejections],
     )
-    out += ['', f'Unparseable payloads skipped: {result.routing.skipped_rows}', '']
+    out += ['', f'Unparseable payloads skipped: {result.routing.skipped_rows}', '',
+            rejection_coverage_line(result.routing.legacy_rows,
+                                    result.routing.undecodable_entries), '']
 
     out += [f'### 2. Invocations on `{model}` and how they ended, {span}', '']
     out += markdown_table(
@@ -1082,30 +1185,45 @@ def _scoped_cap_section(scan: ScopedCapScan, model: str, span: str) -> list[str]
         [(h.created_at, h.account_name, h.reason) for h in scan.scoped_hits],
     )
     out += ['', f'Account-level (unscoped) cap hits in the same period: '
-                f'{scan.unscoped_cap_hit_count}', '',
-            f'Orchestrator startups {span}, from the `runs` table (only an '
-            'orchestrator startup loads a restart-tier leaf):', '']
+                f'{scan.unscoped_cap_hit_count}', '']
+    out += restart_witness_tables(
+        span=span, startups=scan.orchestrator_startups,
+        reloads=scan.restart_required_reloads, restarts=scan.restarts,
+    )
+    return out
+
+
+def restart_witness_tables(
+    *,
+    span: str,
+    startups: Sequence[OrchestratorStartup],
+    reloads: Sequence[RestartRequiredReload],
+    restarts: Sequence[ServiceRestart],
+) -> list[str]:
+    """Both restart witnesses' tables; only a `runs` startup proves a restart-tier leaf loaded."""
+    out = [f'Orchestrator startups {span}, from the `runs` table (only an '
+           'orchestrator startup loads a restart-tier leaf):', '']
     out += markdown_table(
         ['started_at', 'run_id'],
-        [(s.started_at, s.run_id) for s in scan.orchestrator_startups],
+        [(s.started_at, s.run_id) for s in startups],
     )
     out += ['', f'Config reloads {span} that left a leaf restart-required, with the '
                 'first orchestrator startup after each:', '']
     out += markdown_table(
         ['reloaded at', 'restart-required leaves', 'first startup after', 'run_id'],
-        [_reload_row(r) for r in scan.restart_required_reloads],
+        [_reload_row(r) for r in reloads],
     )
     out += ['', f'`service_restart` events {span}:', '']
     out += markdown_table(
         ['timestamp', 'service', 'reason'],
-        [(r.timestamp, r.service, r.reason or '-') for r in scan.restarts],
+        [(r.timestamp, r.service, r.reason or '-') for r in restarts],
     )
     out += ['']
     return out
 
 
 def _reload_row(reload: RestartRequiredReload) -> tuple[str, str, str, str]:
-    """*reload* as one row of section 4's reload table."""
+    """*reload* as one row of the restart-witness reload table."""
     after = reload.first_startup_after
     if after is None:
         return reload.timestamp, ', '.join(reload.leaves), 'none in window', '-'
@@ -1131,36 +1249,16 @@ def _first_line(text: str) -> str:
     return f"{lines[0]} \N{HORIZONTAL ELLIPSIS} +{dropped} line{'' if dropped == 1 else 's'}"
 
 
-def _parse_window(spec: str) -> timedelta:
-    """Parse a `<N>h` / `<N>d` trailing-window spec, N a positive integer.
-
-    Anchored: '24' and '24x' must both be rejected rather than silently
-    truncated to 24 hours — a truncation would move the window every spend
-    figure is measured over without saying so.  '0h' is rejected for the same
-    reason: an empty window reports $0.00, which reads as a measurement.
-    """
-    match = _WINDOW_RE.match(spec)
-    if not match:
-        raise argparse.ArgumentTypeError(
-            f'bad --window {spec!r}: expected <N>h or <N>d with N positive, '
-            f'e.g. 24h or 14d.'
-        )
-    size = int(match.group(1))
-    return timedelta(hours=size) if match.group(2) == 'h' else timedelta(days=size)
-
-
 def parse_moment(spec: str) -> datetime:
-    """Parse an ISO-8601 instant, reading a naive one as UTC.
+    """Parse an ISO-8601 instant, reading a naive one as UTC, for argparse ``type=``.
 
-    Naive-means-UTC rather than naive-means-local: the store is UTC throughout,
-    and silently shifting a hand-typed bound by the host's offset would move
-    the window without saying so.
+    The raising form of scripts/_report_stats.py::parse_instant: junk raises
+    :class:`argparse.ArgumentTypeError` rather than returning ``None``.
     """
-    try:
-        parsed = datetime.fromisoformat(spec)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f'bad ISO-8601 instant {spec!r}: {exc}') from exc
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    parsed = parse_instant(spec)
+    if parsed is None:
+        raise argparse.ArgumentTypeError(f'bad ISO-8601 instant {spec!r}')
+    return parsed
 
 
 def _parse_role_ceiling(spec: str) -> tuple[str, int]:
@@ -1199,13 +1297,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         '--until', default=None, type=parse_moment,
         help='ISO-8601 instant that ends sections 1-4 and 6 (half-open: a row at '
-             'it is out) and the spend window; omitted means now, open-ended. '
-             'Fix it for a report that must reproduce on a re-run.',
+             'it is out) and a relative spend window; omitted means now, '
+             'open-ended. A dated --window <iso>..<iso> sets the spend window by '
+             'itself and ignores --until. Fix it for a report that must '
+             'reproduce on a re-run.',
     )
     parser.add_argument(
-        '--window', default='24h', type=_parse_window,
-        help='trailing window, ending at --until, for the spend-vs-ceiling section '
-             '(default: 24h)',
+        '--window', default='24h', metavar='SPEC',
+        help=f'{WINDOW_GRAMMAR}: the spend-vs-ceiling window, <N>h or <N>d '
+             'trailing and ending at --until, or a dated <iso>..<iso> that '
+             'sets it by itself (default: 24h)',
     )
     parser.add_argument(
         '--ceiling', default=None, type=float,
@@ -1227,6 +1328,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     window_end = args.until or datetime.now(UTC)
+    try:
+        window = parse_window(args.window, window_end)
+    except argparse.ArgumentTypeError as exc:
+        parser.error(str(exc))
     conn = connect_ro(args.runs_db if args.runs_db is not None else default_runs_db())
     try:
         result = audit(
@@ -1237,7 +1342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_roles=tuple(
                 r.strip() for r in args.expect_roles.split(',') if r.strip()
             ),
-            window=(window_end - args.window, window_end),
+            window=window,
             ceiling_usd=args.ceiling,
             role_ceilings_secs={
                 **DEFAULT_ROLE_CEILINGS_SECS, **dict(args.role_ceiling),

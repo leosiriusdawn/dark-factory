@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from shared.task_transitions import ActorClass
 from shared.toolcall_markup import (
     CANONICAL_OPENER_PREFIX,
     INVOKE_CLOSER,
@@ -221,7 +222,7 @@ async def test_update_task_refuses_leaked_text_and_rolls_back_the_whole_write(
     with pytest.raises(LeakedEnvelopeMarkupError) as excinfo:
         await backend.update_task(
             task_id, project_root, priority='high',
-            metadata=json.dumps({'note': 'written alongside the leak'}),
+            metadata=json.dumps({'note': 'written alongside the leak'}), metadata_mode='merge',
             **{column: TASK_4358_DESCRIPTION},
         )
 
@@ -251,7 +252,7 @@ async def test_update_task_refuses_appending_a_leaked_tail_to_clean_details(
 
     with pytest.raises(LeakedEnvelopeMarkupError) as excinfo:
         await backend.update_task(
-            task_id, project_root, details=TASK_4358_DESCRIPTION, append=True,
+            task_id, project_root, details=TASK_4358_DESCRIPTION, text_mode='append',
         )
 
     assert excinfo.value.column == 'details'
@@ -275,7 +276,7 @@ async def test_update_task_judges_an_append_on_the_value_that_would_be_stored(
 
     with pytest.raises(LeakedEnvelopeMarkupError) as excinfo:
         await backend.update_task(
-            task_id, project_root, details=swallowed_opener, append=True,
+            task_id, project_root, details=swallowed_opener, text_mode='append',
         )
 
     assert excinfo.value.column == 'details'
@@ -295,7 +296,7 @@ async def test_update_task_leaves_a_pre_gate_corrupt_row_writable(backend, proje
     )
     await backend.update_task(task_id, project_root, priority='low')
     await backend.update_task(task_id, project_root, title='retitled')
-    await backend.set_task_status(task_id, 'in-progress', project_root)
+    await backend.set_task_status(task_id, 'in-progress', project_root, actor=ActorClass.HUMAN)
 
     [row] = _stored_rows(project_root)
     assert row['description'] == TASK_4358_DESCRIPTION

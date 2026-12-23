@@ -6,7 +6,7 @@ Read a committed PRD, re-walk gates, file tasks via fused-memory in a deferred b
 
 ## Preconditions
 
-- PRD is committed at the project's PRD path. Verify via `git log -1 -- <path>`.
+- PRD is committed at the project's PRD path on the session's own branch, in its worktree (author mode Stage 10), not on main: it lands with this batch in one landing (Step 5.5). Verify via `git -C <worktree> log -1 -- <path>`.
 - Fused-memory MCP is reachable (`mcp__fused-memory__get_status`).
 - No prior task batch for this PRD already exists. Check via `mcp__fused-memory__search(query="<prd slug>", project_id="<project_id>")`.
 
@@ -46,13 +46,13 @@ Resolve any hit by redesigning the task, or by waiving it: record `G7 waiver: <s
 
 ### Step 2.5 — Capability manifest (mechanize G3 + G6; commit beside the PRD)
 
-Before filing, build the **capability manifest** (`gates.md` → *Capability Manifest — mechanizing G3 + G6 per leaf*). For each **leaf** task, enumerate the capabilities its signal asserts and bind each to evidence — `grep:file:line wired` / `producer:task-N upstream` / `grammar-fixture:path parses` / `floor:bound>X`. Any binding that resolves to `declared-only | test-only | producer-downstream | producer-absent | producer-extent-short | fixture-ERROR | bound≤floor | rejection-absent` **blocks the batch** — resolve it (rewrite to an existing capability, queue the prerequisite upstream + wire the dep, move the signal to the producing leaf, or relax the bound) **before** Step 3.
+Before filing, build the **capability manifest** (`gates.md` → *Capability Manifest — mechanizing G3 + G6 per leaf*). For each **leaf** task, enumerate the capabilities its signal asserts and bind each to evidence — `grep:<path>[::<dotted.name>]` wired (one backticked, repo-root-relative span; the `::<dotted.name>` part is for Python modules only — `gates.md` → *Evidence pointers*) / `capability→producer (built here)` / `producer:task-N upstream` / `grammar-fixture:path parses` / `floor:bound>X`. Any binding that resolves to `declared-only | test-only | producer-downstream | producer-absent | producer-extent-short | fixture-ERROR | bound≤floor | rejection-absent` **blocks the batch** — resolve it (rewrite to an existing capability, queue the prerequisite upstream + wire the dep, move the signal to the producing leaf, or relax the bound) **before** Step 3.
 
-Commit the manifest beside the PRD (the overlay names the path; generic default `<prd-path-without-ext>.capability-manifest.md`). This is the artifact a dispatch-time architect or downstream verifier diffs against substrate — the point is to pay the substrate check **once, here**, not once per task at dispatch. The empty-value sentinel, the production-entry-path grep targets, and the floor references are **[overlay]**-supplied; in generic mode, bind by hand against the codebase.
+Commit the manifest beside the PRD on the session's branch in its worktree, at the path fixed in the sidecar paragraph below; the sidecar is committed there too. Commit it only once every `grep:` pointer resolves on main's code as written: run the overlay's manifest-pointer resolver if it names one, else check each by hand (`gates.md` → *Evidence pointers*). The target project may resolve these pointers in its own test suite, and a decompose session commits without running that suite. This is the artifact a dispatch-time architect or downstream verifier diffs against substrate — the point is to pay the substrate check **once, here**, not once per task at dispatch. The empty-value sentinel, the production-entry-path grep targets, and the floor references are **[overlay]**-supplied; in generic mode, bind by hand against the codebase.
 
-**Also emit the machine-readable YAML sidecar twin**, alongside the `.md` manifest, at the **strictly derived** path `shared/src/shared/capability_manifest.py::sidecar_path(prd_path)` (`plans/x-prd.md` → `plans/x-prd.capability-manifest.yaml`) — never a hand-named or overlay-supplied path, unlike the `.md` twin (PRD §Resolved design decisions #2; the existing `.md` manifests drifted from their PRD's filename — e.g. `cross-project-task-deps.capability-manifest.md` vs `…-task-deps-prd.md` — so the sidecar convention is mechanical instead, letting a downstream stamper locate it from `metadata.prd_path` alone). **The two filenames may therefore legitimately have different stems — the `.md` path can be hand-named or overlay-supplied, the `.yaml` path is always PRD-derived; never rename the sidecar to match a drifted `.md` manifest.** Schema + validating loader: `shared/src/shared/capability_manifest.py` (`CapabilityManifestDoc`); full field reference at `plans/capability-delivered-checks-prd.md` §Contract. Imitate the committed exemplar, `plans/capability-delivered-checks-prd.capability-manifest.yaml`.
+**Also emit the machine-readable YAML sidecar twin**, alongside the `.md` manifest, at the **strictly derived** path `shared/src/shared/capability_manifest.py::sidecar_path(prd_path)` (`plans/x-prd.md` → `plans/x-prd.capability-manifest.yaml`) — never a hand-named or overlay-supplied path (PRD §Resolved design decisions #2: older `.md` manifests drifted from their PRD's filename — e.g. `cross-project-task-deps.capability-manifest.md` vs `…-task-deps-prd.md` — so the convention is mechanical, letting a downstream stamper locate the sidecar from `metadata.prd_path` alone). **The `.md` manifest sits at the sidecar's own stem, `<stem>.capability-manifest.md`; hand-named `.md` manifests such as that one predate this rule and carry no sidecar — never rename a sidecar to match one.** Schema + validating loader: `shared/src/shared/capability_manifest.py` (`CapabilityManifestDoc`); full field reference at `plans/capability-delivered-checks-prd.md` §Contract. Imitate the committed exemplar, `plans/capability-delivered-checks-prd.capability-manifest.yaml`, for its **shape** only — field layout, blocks, `delivered_check` forms. Its `binding` pointers predate the pointer grammar and are `file:line` pins, so write yours per `gates.md` → *Evidence pointers*; do not edit the exemplar itself, which is a dated decompose record. Every sidecar task `label` must also appear in the `.md` twin, verbatim or as its Greek letter for an ASCII-spelled name such as `gamma1`, so an amendment that adds a label to the sidecar adds that label's section or row to the `.md` in the same commit; `tests/repo_guards/test_checked_in_capability_manifest_twins.py` pins both this and the same-stem path for every tracked sidecar. Labels are that pin's ceiling: the `.md` may describe a capability in prose rather than by its sidecar `name`, and may keep a nuanced or authoring-time verdict, because the sidecar is the single home of the capability list and its current verdicts. If agreement on capability names or verdicts is ever needed, beyond the `binding`-span rule in `gates.md` → *Evidence pointers* rule 7, it comes from rendering the `.md`'s capability rows from the sidecar, never from a pin on hand-written names (INV-5 `no-lockstep-duplication`).
 
-For each capability, optionally bind a `delivered_check` — the dispatch-time-checkable twin of the authoring-time evidence binding above:
+For each capability, optionally bind a `delivered_check` — the dispatch-time-checkable twin of the authoring-time evidence binding above. A `capability→producer (built here)` row always binds one (`gates.md` → *Evidence pointers*, rule 4):
 - **Pattern-anchored, never `file:line`.** A check is either `kind: grep` (an ERE run via `git grep -E`, with `pattern` + `expect: present|absent` + optional `paths`) or `kind: script` (a short repo-relative committed script, must exist & be executable, exit 0 = delivered, bounded `timeout_secs`). Never bind a check to `file:line` — line anchors go stale the moment the file changes again. The same anchoring discipline governs the PRD-family **prose** as well — the PRD `.md`, the `.md` manifest, and this sidecar; see `author-mode.md` → *Code anchors in PRD prose*, which states it normatively for documents. This bullet is that rule's mechanical-check case, not a second copy of it.
 - **`expect: absent`** is how a rejection-style capability (G6 branch 4) is expressed mechanically — the check passes when the asserted diagnostic/pattern does **not** appear.
 - **`kind: manual`** for capabilities that aren't mechanically expressible — field-population judgments, rejection-mechanism nuances a fixture already covers qualitatively. Record it in the sidecar (with a `reason`), but it is **excluded from the dispatch gate**: only mechanical (`grep`/`script`) checks get copied into a producer task's `metadata.delivered_checks`.
@@ -82,9 +82,9 @@ PRD-decomposition batches are the canonical use case for `planning_mode=True`. *
 
 The server stamps every `planning_mode` birth with a `planning` deferral record (`metadata.deferral.kind == "planning"`); never pass `metadata.deferral` yourself, `submit_task` refuses it.
 
-**Declare every leaf's execution path.** `planning_mode` bypasses the curator-side routing guards (1898/2225/2085) that would otherwise infer `task_kind`/`execution_class` — so the `submit_task` routing-intent lint runs at this boundary instead: a `task_kind="normal"` leaf whose own title/description/details declare a *different* execution path (e.g. "DO NOT IMPLEMENT", "no-code", "deterministic; no worktree", "escalate to a human instead of implementing") gets flagged (or, in enforce mode, rejected) because it carries no matching declaration. Set `task_kind` explicitly on every leaf (`"normal"` for code_tdd work; `"deterministic"` for a deploy/gate leaf — see `CLAUDE.md` "Deterministic task kind").
+**Declare every leaf's execution path.** `planning_mode` bypasses the curator-side routing guards (1898/2225/2085) that would otherwise infer `task_kind`/`execution_class` — so the `submit_task` routing-intent lint runs at this boundary instead: a `task_kind="normal"` leaf whose own title/description/details declare a *different* execution path (e.g. "DO NOT IMPLEMENT", "no-code", "deterministic; no worktree", "escalate to a human instead of implementing") gets flagged (or, in enforce mode, rejected) because it carries no matching declaration. Set `task_kind` explicitly on every leaf (`"normal"` for code_tdd work; `"deterministic"` for a deploy/gate leaf — see `docs/task-authoring.md` §5 "Deterministic tasks").
 
-**The execution-path question is "agent or human?", never "code or not code?"** A docs/comments/rename leaf — any edit an agent can execute mechanically — is `task_kind="normal"` + `metadata.complexity="simple"` (the fast path; its documented scope names docs edits). Set `metadata.execution_class` to `"operational"` or `"decision"` **only when the leaf genuinely requires a human** (a ruling, an operator action no agent can take): that declaration is converted at submit into a deterministic **always-escalates pure gate** whose sole dispatch action is a born-at-L2 escalation to a human, and human attention is the bottleneck. Multiple independent sessions have mis-filed docs leaves as `"operational"` because they "aren't code" (Leo's 2026-08-24 ruling retyped 4626/4671/4675/4680 out of exactly this; semantics reference: `docs/task-authoring.md` §4, "`execution_class` routes to a HUMAN").
+**The execution-path question is "agent or human?", never "code or not code?"** A docs/comments/rename leaf — any edit an agent can execute mechanically — is `task_kind="normal"` + `metadata.complexity="simple"` (the fast path; its documented scope names docs edits). Set `metadata.execution_class` to `"operational"` or `"decision"` **only when the leaf genuinely requires a human** (a ruling, an operator action no agent can take): that declaration is converted at submit into a deterministic **always-escalates pure gate** whose sole dispatch action is a born-at-L2 escalation to a human, and human attention is the bottleneck. Multiple independent sessions have mis-filed docs leaves as `"operational"` because they "aren't code" (Leo's 2026-08-24 ruling retyped 4626/4671/4675/4680 out of exactly this; semantics reference: `docs/task-authoring.md` §4, "`execution_class` routes to a HUMAN"). `planning_mode` also bypasses the curator's complexity hint (`docs/task-authoring.md` §4, "Curator complexity hint"), so nothing sets `complexity` on a leaf for you.
 
 For each task in the plan, in dependency order (roots first):
 
@@ -113,7 +113,7 @@ Modules touched: <list>
         # sparse is fine — the architect widens scope at plan time. File paths only (a directory is rejected); use [] to defer entirely.
         "files": ["<path/to/file.py>", ...],
         # "g7_waivers": [{"invariant": "<slug>", "rationale": "<text>"}],  # only if Step 2.3 recorded a waiver for this task
-        # "execution_class": "operational" | "decision",  # only if this leaf is genuinely non-code work
+        # "execution_class": "operational" | "decision",  # only if a HUMAN must execute this leaf (a ruling, an operator action) — it becomes an always-escalates pure gate
     },
 )
 task_id = result["task_id"]   # status == "deferred", planning_mode == True
@@ -123,7 +123,11 @@ Only a task in the PRD's decomposition plan carries a `prd_task_label`, and it i
 
 If `submit_task` itself times out (no `task_id` returned), **don't retry**; poll `get_task` (by title, or by IDs above your last known one) to see whether the write landed asynchronously. Re-submitting on timeout risks double-filing — the curator-dedupe path is not active in planning_mode.
 
+**The carrier.** File one small carrier task in the same planning batch: a title naming the PRD (e.g. `Land the <slug> PRD family`), `metadata.files` = the three PRD-family paths (the PRD, its `.capability-manifest.md` and its `.capability-manifest.yaml`). It never runs; it is the id the PRD family lands under, and it holds the batch until that landing.
+
 ### Step 4 — Wire ALL dependencies (still deferred)
+
+First park the carrier `merge-deferred` under its hold, by the walk in `OPERATIONS.md` §"Abandoned merge-deferred members (task 4737)" → "Parking a carrier before you submit it", before any root task depends on it. Then wire **every root task of the batch** (each task with no intra-batch prerequisite) to depend on the carrier, so no batch task dispatches before the PRD is readable on main.
 
 After all tasks have IDs (intra-batch and out-of-batch), wire **every** declared dependency before any status flip. All deps — including cross-PRD — must be real `add_dependency` edges; the scheduler doesn't read metadata.
 
@@ -135,7 +139,7 @@ mcp__fused-memory__add_dependency(
 )
 ```
 
-Wire intra-batch (Greek-letter prereqs → the IDs from `submit_task`) and out-of-batch (PRD-declared prereqs → existing task IDs elsewhere). If the decomposition specified `metadata.unblocks` reverse-deps, set those via `update_task`.
+Wire intra-batch (Greek-letter prereqs → the IDs from `submit_task`) and out-of-batch (PRD-declared prereqs → existing task IDs elsewhere). If the decomposition specified `metadata.unblocks` reverse-deps, set those via `update_task`. An out-of-batch edge onto a held follow-up (one that depends on its project's follow-up holder, `docs/task-authoring.md` §3.4) promotes it with `by=dependent` when the dependent reaches `pending`, which for a batch task is its `commit_planning` flip; there is no separate release step.
 
 **Cross-project dependencies** — when a task depends on a task in a *different* project, pass a qualified `"project_id:task_id"` string as `depends_on`:
 
@@ -147,7 +151,7 @@ mcp__fused-memory__add_dependency(
 )
 ```
 
-A qualified `depends_on` (containing `:`) is routed to `metadata.external_deps` on the dependent task rather than the integer `dependencies` table. The foreign target is not verified at write time. At dispatch time the dependent's scheduler resolves each entry via `get_external_statuses` and gates dispatch until every external dep is `done`. A `cancelled` upstream immediately escalates to a human; a persistently-unresolvable dep (`unknown_project`, `unknown_task`, `malformed`) escalates after a grace period. See the Task Routing section of `CLAUDE.md` for the full dispatch policy.
+A qualified `depends_on` (containing `:`) is routed to `metadata.external_deps` on the dependent task rather than the integer `dependencies` table. The foreign target is not verified at write time. At dispatch time the dependent's scheduler resolves each entry via `get_external_statuses` and gates dispatch until every external dep is `done`. A `cancelled` upstream immediately escalates to a human; a persistently-unresolvable dep (`unknown_project`, `unknown_task`, `malformed`) escalates after a grace period. The full dispatch policy is in `docs/task-authoring.md` §3.2 "Cross-project external dependencies".
 
 Do **not** flip anything to `pending` until every edge is in. A partially-wired batch with some tasks already `pending` lets the scheduler grab a leaf whose real prereq hasn't been wired yet.
 
@@ -158,20 +162,23 @@ Flip **every task in the batch together** in a single call — never one-at-a-ti
 ```
 mcp__fused-memory__commit_planning(
     project_root="<project_root>",
-    task_ids="<id1>,<id2>,<id3>,...",   # comma-separated, all batch IDs
+    task_ids="<id1>,<id2>,<id3>,...",   # comma-separated, all batch IDs but the carrier
     target_status="pending",
+    manifest_root="<worktree absolute path>",
 )
 ```
+
+The carrier is not in `task_ids`: it is already parked. `manifest_root` is the session's worktree, so the sidecar is stamped there, on the branch that lands it.
 
 If a single bulk call is rejected (e.g. payload-size cap), split into the smallest number of bulk calls that fit — still never one-at-a-time.
 
 `commit_planning(target_status="pending")` releases only rows holding a `planning` record (or no record); any other hold is refused per id with `not_planning_hold` and stays parked. A task you deliberately hold OUT of the commit needs a real record instead: `commit_planning(project_root=…, task_ids="<id>", target_status="deferred", deferral={"kind": "until_condition", "condition": "<what ends the hold>"})`. Confirm each per-id result echoes `deferral`; no echo means the fused-memory server predates the deferral gate, so the hold is unrecorded: re-stamp it after fused-memory restarts. Recipe: `docs/task-authoring.md` §9 "Deferring a task".
 
-### Step 5.5 — Stamp + commit the sidecar
+### Step 5.5 — Stamp + commit the sidecar(s)
 
-`commit_planning` is also the mechanical Greek-label → real-task-id mapping point: for every task in the batch carrying `metadata.prd_path` + `metadata.prd_task_label`, it locates the YAML sidecar from Step 2.5, stamps the matching label's `task_id`, writes the file back, and copies that label's `delivered_check`s of every kind except `manual` into the producer task's `metadata.delivered_checks` (`manual` checks are never copied — they stay sidecar-only, excluded from the dispatch gate). The write-back rewrites only `task_id` values, so comments, quoting and key order survive; a stamp it cannot verify, or one that would leave the sidecar invalid, is refused, named in `errors`, and nothing is written. No sidecar on disk is a no-op — every non-manifest batch is byte-identical to today.
+`commit_planning` is also the mechanical Greek-label → real-task-id mapping point: for every task in the batch carrying `metadata.prd_path` + `metadata.prd_task_label`, it locates the YAML sidecar from Step 2.5 that the task's own `prd_path` derives, stamps the matching label's `task_id`, writes the file back, and copies that label's `delivered_check`s of every kind except `manual` into the producer task's `metadata.delivered_checks` (`manual` checks are never copied — they stay sidecar-only, excluded from the dispatch gate). The write-back rewrites only `task_id` values, so comments, quoting and key order survive; a stamp it cannot verify, or one that would leave the sidecar invalid, is refused, named in `errors`, and nothing is written. A batch with no `prd_path` is byte-identical to today. A batch spanning several PRDs stamps every one of their sidecars in this single call, so there is no per-PRD re-commit. A batch task whose `prd_path` derives a sidecar absent from the tree searched is named under the report's top-level `sidecar_not_found` (`{root, paths}`) and never blocks the flip — check its `root` before concluding the PRD has no manifest.
 
-The response carries a structured `manifest_stamping` report: always `{path, stamped, missing_labels, errors}`, plus `external_labels`, `near_miss_labels`, `near_miss_keys`, `unlabeled_tasks` and `polarity_warnings` when non-empty. Every batch task carrying `prd_path` whose sidecar exists lands in exactly one bucket:
+The response carries a structured `manifest_stamping` report, summarised here from its contract in the `fused-memory/src/fused_memory/server/manifest_stamping.py` module docstring: `{sidecars, errors}`, plus `sidecar_not_found` when non-empty. `sidecars` holds one report per sidecar the batch derives that exists, in path order, each always `{path, stamped, missing_labels, errors}` plus `external_labels`, `near_miss_labels`, `near_miss_keys`, `unlabeled_tasks`, `polarity_warnings` and `substitutions` when non-empty. The top-level `errors` holds what belongs to no single sidecar: a derived path refused for resolving outside the tree searched, or the stamper's never-raise backstop message (`unexpected error in stamp_capability_manifests: …`). A failure inside one sidecar, anticipated or not, lands only in that sidecar's own `errors`, and the batch's other sidecars still stamp. Every batch task carrying `prd_path` whose sidecar exists lands in exactly one bucket of its own sidecar's report:
 
 - `stamped` — its label was found and stamped;
 - `missing_labels` — its `prd_task_label` names no block in the sidecar;
@@ -180,19 +187,21 @@ The response carries a structured `manifest_stamping` report: always `{path, sta
 - `near_miss_keys` — it carries its label under a misspelt key (`prd_label`, `label`, `task_label`, …);
 - `unlabeled_tasks` — it has no label at all, which is correct only for an out-of-plan follow-up (Step 3).
 
-**Stamping never blocks the flip, so a clean `success` does not mean a clean stamp.** If the response carries `manifest_stamping_action_required`, act on every line before committing the sidecar: repair the task's metadata with `update_task` (or the sidecar, if its label is the one that is wrong), then re-run `commit_planning` on those ids. For a task that is already `pending`, that re-run is a no-op flip that stamps the label and copies its checks. Never commit an under-stamped sidecar.
+**Stamping never blocks the flip, so a clean `success` does not mean a clean stamp.** If the response carries `manifest_stamping_action_required`, act on every line before committing the sidecars: repair the task's metadata with `update_task` (or the sidecar, if its label is the one that is wrong), then re-run `commit_planning` on those ids. For a task that is already `pending`, that re-run is a no-op flip that stamps the label and copies its checks. Never commit an under-stamped sidecar.
 
-The decompose session then commits the stamped sidecar — `git commit --only <sidecar>` in the same skill turn — mirroring how the `.md` manifest is committed beside the PRD (see CLAUDE.md "Working in the main checkout" for the `--only` rationale: it avoids sweeping up unrelated concurrent state in a machine-operated checkout).
+**The task's copy is the one that runs.** `metadata.delivered_checks` is the copy the dispatch gate runs; the sidecar is the authored record it is synced from. Once a sidecar edit made after the stamp is on main, fused-memory's manifest re-sync (`fused-memory/src/fused_memory/server/manifest_resync.py`) carries it into every non-terminal producer: within `manifest_resync.interval_seconds` from its background sweep, or at once if you call `resync_capability_manifests(project_root=...)`. Until the carrier's landing puts this session's stamped sidecar on main, a block main already held is reported `awaiting_landing`, and nothing is written. A block the re-sync reports `diverged` or `metadata_ahead` still needs the three writes: the sidecar, its `.md` twin, and the task's COMPLETE `metadata.delivered_checks` list via `update_task`. A terminal (`done` or `cancelled`) producer is never re-synced. For this session's own `pending` tasks, re-running `commit_planning` as above is still the remedy; `resync_capability_manifests` is the path for any other producer.
+
+The stamp is written in the worktree. Commit the stamped sidecar(s) there in the same skill turn, rename the branch to `task/<carrier id>`, and submit it through `/merge-queue` with `task_id` and `branch` both the carrier id. There is **one landing**: the PRD, its manifest and its stamped sidecar reach main together (CLAUDE.md §"Working in the main checkout"). Until it lands, the PRD's tasks are `pending` but blocked on the carrier. When the branch lands, the merge lane's `CarrierLandingCloser` (`orchestrator/src/orchestrator/carrier_landing.py`, task 13019) marks the carrier done, kind `merged`, which makes the tasks dispatchable with the PRD readable on main. The session does not stamp the carrier done itself. A request that does not land leaves the carrier parked under its hold: fix the branch and resubmit under the same id; `OPERATIONS.md` covers a landed carrier the closer did not close.
 
 This stamping is live in `commit_planning` (landed via task 2578, live since 2026-07-16) — no hand-stamping needed; the call above performs it automatically as part of the batch flip.
 
 ### Step 6 — Verify
 
 ```
-mcp__fused-memory__get_tasks(project_root="<project_root>")
+mcp__fused-memory__get_task(id="<id>", project_root="<project_root>")
 ```
 
-Confirm every batch task shows up as `pending`, with the expected dependencies and metadata. Print a summary table:
+Call it once for each id in the batch. Confirm every batch task but the carrier shows up as `pending`, with the expected dependencies and metadata. The carrier shows `merge-deferred` under its hold until its landing, and `done` once the closer has marked it. Print a summary table:
 
 | PRD label | Task ID | Title | Prereqs | Observable signal |
 |---|---|---|---|---|
@@ -202,7 +211,7 @@ Confirm every batch task shows up as `pending`, with the expected dependencies a
 ### Step 7 — Hand-back
 
 State:
-- Number of tasks filed.
+- Number of tasks filed, and the carrier's id and the merge request id its landing was submitted as.
 - Number of intra-batch and out-of-batch dependencies wired.
 - The committed **capability-manifest** path, and any bindings that had to be resolved (re-scoped / re-homed / bound relaxed) to clear the gate.
 - The **YAML sidecar** path, confirmation that `commit_planning` stamped it automatically, and which producer tasks now carry `metadata.delivered_checks`.
@@ -213,13 +222,14 @@ State:
 
 - **Curator gate closed / planning_mode batch rejected.** Do **not** switch to non-planning_mode to paper over it. Wait or escalate — PRD-decomp batches are the precise case where planning_mode is correct.
 - **`add_dependency` fails** because a referenced task doesn't exist. Likely the out-of-batch prereq is `deferred` or `cancelled`; check via `get_task` and resolve with the user.
+- **`add_dependency` returns `error_type` `DependencyCycle`** while wiring. The plan's dependency graph is wrong: remove one of the edges its `cycle` names (fix the PRD ordering). Do not retry the same call.
 - **`commit_planning` rejects with "metadata.files missing".** Decompose mode shouldn't hit this (fresh tasks); if it does, a stale entry was probably combined into one of the new tasks — investigate before retrying.
 
 ## Anti-patterns
 
 - Don't peek behind fused-memory at underlying storage (sqlite/JSON). Fused-memory is the only supported interface for task state. If you think you need to look at storage to debug, surface to the user.
 - Don't use `planning_mode=False` and then individually flip statuses to bypass the curator — that's the gameable shortcut the curator exists to prevent. If the curator is wedged, escalate.
-- Don't flip tasks to `pending` one-at-a-time or in waves. Wire **everything** first, then flip the **whole batch together**.
+- Don't flip tasks to `pending` one-at-a-time or in waves. Wire **everything** first, then flip the **whole batch together**. The one exception is the carrier: its own lone `commit_planning` is part of parking it (Step 4, by the walk in `OPERATIONS.md` §"Abandoned merge-deferred members (task 4737)" → "Parking a carrier before you submit it"), and it never joins the batch flip.
 - Don't file follow-up tasks for things the PRD already covers as Open Questions — those stay in §Open questions.
 
 ## Resumption (if decompose was started but didn't finish)
@@ -227,7 +237,7 @@ State:
 1. Search fused-memory for tasks already filed: `search(query="<prd-slug>", project_id="<project_id>", include_planned=True)`.
 2. Match against the PRD's decomposition plan (by `prd_task_label` metadata or title) — what's filed, what's missing.
 3. Resume at the first missing task; new ones still go in `planning_mode=True` even if siblings exist.
-4. Wire **all** dependencies (re-add is idempotent) before flipping anything.
-5. Bulk-flip every still-`deferred` batch task to `pending` in a single `commit_planning` call.
+4. Find the carrier (Step 3). If none was filed, file it now. If it is still `deferred`, park it first (Step 4's walk), before any root task depends on it. Then wire **all** dependencies, each root task onto the carrier included (re-add is idempotent), before flipping anything.
+5. Bulk-flip every still-`deferred` batch task but the carrier to `pending` in a single `commit_planning` call that passes `manifest_root="<worktree absolute path>"` (Step 5), then continue at Step 5.5.
 
 Avoid double-filing — detect existing entries first.

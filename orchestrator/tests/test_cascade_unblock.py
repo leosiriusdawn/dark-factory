@@ -14,7 +14,7 @@ Acceptance criteria:
      and exiting, leaving the row in-progress with nobody heartbeating it and
      its escalation now closed.
   5. Dismissed cascade (dismiss=True) → members have status='dismissed' → no flip.
-  6. Direct/steward-resolved L1 (resolved_by='steward') → no flip (guard: l2-cascade prefix).
+  6. Direct/steward-resolved L1 (resolved_by='steward') → no flip (guard: cascade_parent_id).
   7. Mixed-status cascade: blocked member flipped, stranded in-progress member
      flipped (task 3540), done member DEBUG-skipped, deferred member skipped.
   8. Wake events still fire for every member (regression: synchronous wake unaffected by async flip).
@@ -28,6 +28,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import (
     LIVE_CLAIMANT as _CLAIMANT,
 )
@@ -99,8 +100,9 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
 def _make_l1_esc(
     task_id: str = '3438',
     status: str = 'resolved',
-    resolved_by: str = 'l2-cascade:esc-4000-39',
+    resolved_by: str = 'interactive:coordinator',
     level: int = 1,
+    cascade_parent_id: str | None = None,
 ) -> Escalation:
     return Escalation(
         id=f'esc-{task_id}-1',
@@ -112,6 +114,7 @@ def _make_l1_esc(
         level=level,
         status=status,
         resolved_by=resolved_by,
+        cascade_parent_id=cascade_parent_id,
     )
 
 
@@ -127,12 +130,12 @@ class TestCascadeUnblockUnit:
         self, harness: Harness, caplog
     ):
         """[Criterion 1] blocked member → set_task_status('pending'), INFO cites L2 id."""
-        esc = _make_l1_esc(task_id='3438', resolved_by='l2-cascade:esc-4000-39')
+        esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
         harness._escalation_events['3438'] = asyncio.Event()
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
         with caplog.at_level(logging.INFO):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with('3438', 'pending')  # type: ignore[attr-defined]
@@ -150,11 +153,11 @@ class TestCascadeUnblockUnit:
         WARNING (relying on the server gate to reject it) generates noise for
         a routine case. Skip it silently with DEBUG instead.
         """
-        esc = _make_l1_esc(task_id='3438', resolved_by='l2-cascade:esc-4000-39')
+        esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
         harness.scheduler.get_status = AsyncMock(return_value='done')
 
         with caplog.at_level(logging.DEBUG):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         # No attempt made
@@ -168,11 +171,11 @@ class TestCascadeUnblockUnit:
         self, harness: Harness, caplog
     ):
         """[Criterion 3] member status 'deferred' → set_task_status NOT called, DEBUG logged."""
-        esc = _make_l1_esc(task_id='3438', resolved_by='l2-cascade:esc-4000-39')
+        esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
         harness.scheduler.get_status = AsyncMock(return_value='deferred')
 
         with caplog.at_level(logging.DEBUG):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -191,14 +194,14 @@ class TestCascadeUnblockUnit:
         synchronously by ``event.set()``), so flipping here would race it.
         Liveness — not the status string — is what establishes that.
         """
-        esc = _make_l1_esc(task_id='3438', resolved_by='l2-cascade:esc-4000-39')
+        esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
         harness.scheduler.get_status = AsyncMock(return_value='in-progress')
         harness.scheduler.get_task = AsyncMock(
             return_value=_row('in-progress', claimant=_CLAIMANT, heartbeat='fresh')
         )
 
         with caplog.at_level(logging.DEBUG):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -218,13 +221,13 @@ class TestCascadeUnblockUnit:
         nobody heartbeating it and its escalation now closed — nothing left to
         advance it.
         """
-        esc = _make_l1_esc(task_id='3438', resolved_by='l2-cascade:esc-4000-39')
+        esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
         harness.scheduler.get_status = AsyncMock(return_value='in-progress')
         harness.scheduler.get_task = AsyncMock(
             return_value=_row('in-progress', claimant=None, heartbeat=None)
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with('3438', 'pending')  # type: ignore[attr-defined]
@@ -234,7 +237,7 @@ class TestCascadeUnblockUnit:
     ):
         """[Criterion 6, reframed] Direct resolve WITH an active workflow → no flip.
 
-        Originally this pinned the ``l2-cascade:`` prefix guard (a
+        Originally this pinned the cascade-member guard (a
         steward-resolved L1 did not flip).  Fix #1a now flips an orphaned
         direct-resolve, so the real invariant is: when a workflow slot is
         active for the task (``task_id in _escalation_events``), that workflow
@@ -247,7 +250,7 @@ class TestCascadeUnblockUnit:
         # Active workflow owns the re-pend.
         harness._escalation_events['9'] = asyncio.Event()
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -276,7 +279,7 @@ class TestDirectResolveOrphanUnblock:
         # No _escalation_events['3576'] → orphaned, no active workflow.
 
         with caplog.at_level(logging.INFO):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with('3576', 'pending')  # type: ignore[attr-defined]
@@ -297,7 +300,7 @@ class TestDirectResolveOrphanUnblock:
         )
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -323,7 +326,7 @@ class TestDirectResolveOrphanUnblock:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         # No _escalation_events['3576'] and no claimant → orphaned.
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with('3576', 'pending')  # type: ignore[attr-defined]
@@ -344,7 +347,7 @@ class TestDirectResolveOrphanUnblock:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness._escalation_events['3576'] = asyncio.Event()
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -359,7 +362,7 @@ class TestDirectResolveOrphanUnblock:
         )
         harness.scheduler.get_status = AsyncMock(return_value='done')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -381,7 +384,7 @@ class TestDirectResolveOrphanUnblock:
         assert isinstance(harness.scheduler, MagicMock)
         harness.scheduler.is_paused = False
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -399,11 +402,11 @@ class TestDirectResolveOrphanUnblock:
         set_task_status('pending') call would SUCCEED and clobber the deliberate holding
         state. The allowlist carve-out must exclude it.
         """
-        esc = _make_l1_esc(task_id='3438', resolved_by='l2-cascade:esc-4000-39')
+        esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
         harness.scheduler.get_status = AsyncMock(return_value='merge-deferred')
 
         with caplog.at_level(logging.DEBUG):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -419,11 +422,11 @@ class TestDirectResolveOrphanUnblock:
         Pins allowlist semantics: any status not in {blocked} ∪ TERMINAL_STATUSES is
         skipped, future-proofing against newly introduced statuses.
         """
-        esc = _make_l1_esc(task_id='3438', resolved_by='l2-cascade:esc-4000-39')
+        esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
         harness.scheduler.get_status = AsyncMock(return_value='review')
 
         with caplog.at_level(logging.DEBUG):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -488,7 +491,7 @@ class TestCascadeUnblockIntegration:
 
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        queue.resolve(l2.id, 'dismissed resolution', dismiss=True)
+        queue.resolve(l2.id, 'dismissed resolution', dismiss=True, resolution_class='benign')
         await asyncio.gather(*list(harness._background_tasks))
 
         # Member has status='dismissed', so the helper should NOT flip
@@ -545,7 +548,7 @@ class TestCascadeUnblockIntegration:
         harness.scheduler.get_task = AsyncMock(side_effect=_get_task_side_effect)
 
         with caplog.at_level(logging.DEBUG):
-            queue.resolve(l2.id, 'root cause fixed', dismiss=False)
+            queue.resolve(l2.id, 'root cause fixed', dismiss=False, resolution_class='actionable')
             await asyncio.gather(*list(harness._background_tasks))
 
         # blocked task was flipped
@@ -587,7 +590,7 @@ class TestCascadeUnblockIntegration:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
         # queue.resolve is synchronous; wake events should be set immediately after it returns
-        queue.resolve(l2.id, 'wake regression test', dismiss=False)
+        queue.resolve(l2.id, 'wake regression test', dismiss=False, resolution_class='actionable')
 
         # Wake events must be set SYNCHRONOUSLY — before any async gather
         assert event_a.is_set(), "Wake event for task-a must be set synchronously"
@@ -612,10 +615,10 @@ class TestCascadeUnblockOffLoop:
         # run() normally captures this; set directly since we skip startup.
         harness._loop = asyncio.get_running_loop()
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
-        esc = _make_l1_esc(task_id='3438', resolved_by='l2-cascade:esc-4000-39')
+        esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
 
         # Worker thread → no running loop in that thread (the failing condition).
-        await asyncio.to_thread(harness._on_escalation_resolved, esc)
+        await asyncio.to_thread(deliver, harness, esc, parent=cascade_parent(esc))
 
         # The flip is scheduled onto harness._loop; poll until it lands.
         deadline = asyncio.get_running_loop().time() + 1.0
@@ -625,3 +628,83 @@ class TestCascadeUnblockOffLoop:
             await asyncio.sleep(0.02)
 
         harness.scheduler.set_task_status.assert_awaited_once_with('3438', 'pending')  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# Auto-eval pair — a resume never re-pends a half whose partner must run alone
+# ---------------------------------------------------------------------------
+
+_PAIR_ORIGINAL_META = {'auto_eval_pair': '2700', 'optimistic_path': 'simple_task'}
+_PAIR_REDO_META = {'auto_eval_redo': True, 'auto_eval_pair': '2667'}
+
+
+def _pair_rows(original_status: str, redo_status: str) -> dict[str, dict]:
+    return {
+        '2667': _row(original_status, task_id='2667', metadata=_PAIR_ORIGINAL_META),
+        '2700': _row(redo_status, task_id='2700', metadata=_PAIR_REDO_META),
+    }
+
+
+def _resolve_resume(harness: Harness, queue: EscalationQueue, task_id: str) -> Escalation:
+    """File an L1 for *task_id* and resolve it directly, as an orphan resume."""
+    esc = _make_l1_esc(task_id=task_id, status='pending', resolved_by='')
+    queue.submit(esc)
+    queue.set_resolve_callback(harness._on_escalation_resolved)
+    queue.resolve(esc.id, 'resume it', resolved_by='escalation-watcher-auto', resolution_class='benign')
+    return esc
+
+
+@pytest.mark.asyncio
+class TestAutoEvalPairResume:
+    """The resume seam applies orchestrator.auto_eval_pair's pair rule."""
+
+    @pytest.fixture
+    def queue(self, harness: Harness, tmp_path: Path) -> EscalationQueue:
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        return queue
+
+    def _wire(self, harness: Harness, rows: dict[str, dict]) -> tuple[AsyncMock, AsyncMock]:
+        set_status = AsyncMock()
+        update_task = AsyncMock(return_value=True)
+        harness.scheduler.get_status = AsyncMock(side_effect=lambda tid: rows[tid]['status'])
+        harness.scheduler.get_task = AsyncMock(side_effect=rows.__getitem__)
+        harness.scheduler.set_task_status = set_status
+        harness.scheduler.update_task = update_task
+        return set_status, update_task
+
+    @pytest.mark.parametrize('redo_status', ['pending', 'in-progress'])
+    async def test_resuming_the_original_of_a_live_pair_does_not_repend_it(
+        self, harness: Harness, queue: EscalationQueue, redo_status: str,
+    ):
+        set_status, update_task = self._wire(harness, _pair_rows('blocked', redo_status))
+
+        esc = _resolve_resume(harness, queue, '2667')
+        await asyncio.gather(*list(harness._background_tasks))
+
+        assert ('2667', 'pending') not in [call.args for call in set_status.await_args_list]
+        update_task.assert_not_awaited()
+        record = queue.get(esc.id)
+        assert record is not None
+        assert record.resolution is not None
+        assert '2700' in record.resolution
+
+    async def test_original_whose_redo_is_blocked_is_repended(
+        self, harness: Harness, queue: EscalationQueue,
+    ):
+        set_status, _ = self._wire(harness, _pair_rows('blocked', 'blocked'))
+
+        _resolve_resume(harness, queue, '2667')
+        await asyncio.gather(*list(harness._background_tasks))
+
+        set_status.assert_awaited_once_with('2667', 'pending')
+
+    async def test_redo_whose_original_is_blocked_is_repended(
+        self, harness: Harness, queue: EscalationQueue,
+    ):
+        set_status, _ = self._wire(harness, _pair_rows('blocked', 'blocked'))
+
+        _resolve_resume(harness, queue, '2700')
+        await asyncio.gather(*list(harness._background_tasks))
+
+        set_status.assert_awaited_once_with('2700', 'pending')

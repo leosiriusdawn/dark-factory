@@ -109,8 +109,9 @@ Safety properties:
   ``get_statuses_fresh`` per tag), because ``get_statuses_fresh`` defaults to
   a single tag and a single-tag read would report a subject living elsewhere
   as absent — closing a possibly-still-``blocked`` record.
-- A census read failure is tallied into ``errors`` and classifies NOTHING for
-  that project.
+- A census read failure (the backend's ``StatusCensusUnavailable``, or any
+  other error) is tallied into ``errors`` and classifies NOTHING for that
+  project.
 - Only ``EscalationQueue`` methods are used (``get_pending``/``resolve``);
   raw queue files are never enumerated, moved or deleted.
 """
@@ -125,6 +126,7 @@ import sys
 from pathlib import Path
 
 from escalation.queue import EscalationQueue
+from shared.project_layout import reconciliation_escalation_queue_dir
 
 from fused_memory.models.scope import build_known_projects_map
 from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
@@ -146,8 +148,6 @@ RESOLVED_BY: str = 'orphaned-recon-escalation-reaper'
 # ``ValueError`` on an unknown value, so a typo here fails loudly with nothing
 # persisted.
 RESOLUTION_CLASS: str = 'moot-terminal-subject'
-
-DEFAULT_QUEUE_DIR: str = './data/reconciliation/escalations'
 
 # Exit codes.  A DEGRADED run must be distinguishable from a clean one without
 # reading the JSON: the queue can be scanned, nothing reaped, and the reason
@@ -229,10 +229,10 @@ async def run(
 
     owns_backend = taskmaster is None
     if owns_backend:
-        from fused_memory.backends.sqlite_task_backend import (  # noqa: PLC0415
+        from fused_memory.backends.sqlite_task_backend import (
             SqliteTaskBackend,
         )
-        from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig
 
         config = FusedMemoryConfig()
         if config.taskmaster is None:
@@ -298,8 +298,8 @@ def main() -> int:
     )
     parser.add_argument(
         '--queue-dir',
-        default=DEFAULT_QUEUE_DIR,
-        help=f'Recon escalation queue directory (default: {DEFAULT_QUEUE_DIR}).',
+        default=reconciliation_escalation_queue_dir('.'),
+        help='Recon escalation queue directory (default: %(default)s).',
     )
     parser.add_argument(
         '--project-root',

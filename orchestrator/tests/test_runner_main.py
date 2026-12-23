@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from pathlib import Path
 
-# Root of the installed package (the parent of src/)
-_PACKAGE_ROOT = Path(__file__).parent.parent / 'src'
+import pytest
+from df_pytest_child_env import workspace_child_env
+
+pytestmark = pytest.mark.medium
 
 
 def test_runner_module_invocable_as_main_help():
@@ -16,7 +17,7 @@ def test_runner_module_invocable_as_main_help():
         [sys.executable, '-m', 'orchestrator.evals.runner', '--help'],
         capture_output=True,
         text=True,
-        cwd=str(_PACKAGE_ROOT),
+        env=workspace_child_env(),
     )
     assert result.returncode == 0, (
         f'Expected exit 0 from --help, got {result.returncode}.\n'

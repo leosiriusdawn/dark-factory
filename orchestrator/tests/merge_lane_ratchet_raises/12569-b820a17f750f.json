@@ -1,0 +1,24 @@
+{
+  "task_id": "12569",
+  "reason": "task 12569 review amendment: VerifyDispatcher._park_for_the_build logs a parked dispatch at INFO once per request and provisional tip and its poll repeats at DEBUG (one conditional), and _start_verify registers the build-decision done-callback only for a planned dispatch (one guard)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 62,
+      "current": 64
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_start_verify",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6425,
+      "current": 6427
+    }
+  ]
+}

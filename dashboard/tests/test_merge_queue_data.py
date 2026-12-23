@@ -3,62 +3,50 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sqlite3
-import time
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from itertools import pairwise
+from pathlib import Path
+from typing import TypeVar
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiosqlite
 import httpx
 import pytest
-from _dashboard_helpers import (
-    cold_session_responses,
-    mcp_init_response,
-    mcp_notify_response,
-    mcp_tool_response,
-)
+from _dashboard_helpers import PerPortMcpHandler, escalation_urls
+from _project_runs_db import write_project_runs_db
+from shared.chain_telemetry import ChainBucket, ChainTelemetry
+from shared.project_layout import runs_db
+from shared.run_events import EventType
+from shared.runs_read.fixture import write_runs_db_fixture
+from shared.runs_read.merge_lane import TRAIN_LIFECYCLE
 from shared.testing_virtual_clock import virtual_clock_test
 
-# ---------------------------------------------------------------------------
-# Schema — events table from orchestrator/src/orchestrator/event_store.py
-# ---------------------------------------------------------------------------
+from dashboard.api.window import WINDOW_DAYS
 
-MERGE_EVENTS_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    run_id TEXT NOT NULL,
-    task_id TEXT,
-    event_type TEXT NOT NULL,
-    phase TEXT,
-    role TEXT,
-    data TEXT DEFAULT '{}',
-    cost_usd REAL,
-    duration_ms INTEGER
-);
-
-CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
-CREATE INDEX IF NOT EXISTS idx_events_task ON events(run_id, task_id);
-CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
-CREATE INDEX IF NOT EXISTS idx_events_ts ON events(timestamp);
-"""
-
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 def _insert_event(conn, *, event_type, timestamp, run_id='run-1', task_id=None,
-                  phase='merge', data=None, duration_ms=None):
-    """Insert a single event row into the events table."""
+                  phase='merge', data=None, duration_ms=None, raw_data=None):
+    """Insert a single event row into the events table.
+
+    *data* is stored as JSON. *raw_data*, when given, is stored verbatim in its
+    place, for a row whose ``data`` column is not JSON at all.
+    """
     if data is None:
         data = {}
     ts = timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+    stored = raw_data if raw_data is not None else json.dumps(data)
     conn.execute(
         'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data, duration_ms) '
         'VALUES (?, ?, ?, ?, ?, ?, ?)',
-        (ts, run_id, task_id, event_type, phase, json.dumps(data), duration_ms),
+        (ts, run_id, task_id, event_type, phase, stored, duration_ms),
     )
 
 
@@ -72,9 +60,8 @@ def _make_db(tmp_path, name, events):
 
     Each dict is forwarded as kwargs to _insert_event.  Returns the db_path.
     """
-    db_path = tmp_path / name
+    db_path = write_runs_db_fixture(tmp_path / name)
     conn = sqlite3.connect(str(db_path))
-    conn.executescript(MERGE_EVENTS_SCHEMA)
     for evt in events:
         _insert_event(conn, **evt)
     conn.commit()
@@ -86,43 +73,47 @@ def _make_db(tmp_path, name, events):
 # Fixtures
 # ---------------------------------------------------------------------------
 
+@contextlib.asynccontextmanager
+async def _opened(db_path: Path):
+    """The runs.db at *db_path*, opened as the route's pool opens a project's store."""
+    async with aiosqlite.connect(str(db_path)) as conn:
+        conn.row_factory = aiosqlite.Row
+        yield ProjectRunsDb('/tmp/P', conn, db_path)
+
+
+UNOPENED_PATH = Path('/nonexistent/unopened/runs.db')
+
+
+def _unopened() -> ProjectRunsDb:
+    """A project whose runs.db the pool did not open."""
+    return ProjectRunsDb('/tmp/P', None, UNOPENED_PATH)
+
+
 @pytest.fixture()
 def merge_events_db(tmp_path):
-    """Empty-schema runs.db, ready to be populated per test."""
-    db_path = tmp_path / 'runs.db'
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(MERGE_EVENTS_SCHEMA)
-    conn.commit()
-    conn.close()
-    return db_path
+    """An empty runs.db, ready to be populated per test."""
+    return write_runs_db_fixture(tmp_path / 'runs.db')
 
 
 @pytest.fixture()
 def empty_merge_events_db(tmp_path):
-    """Empty runs.db with schema only — no data."""
-    db_path = tmp_path / 'empty_runs.db'
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(MERGE_EVENTS_SCHEMA)
-    conn.commit()
-    conn.close()
-    return db_path
+    """An empty runs.db — no data."""
+    return write_runs_db_fixture(tmp_path / 'empty_runs.db')
 
 
 @pytest.fixture()
-async def empty_merge_events_conn(empty_merge_events_db):
-    async with aiosqlite.connect(str(empty_merge_events_db)) as conn:
-        conn.row_factory = aiosqlite.Row
-        yield conn
+async def empty_merge_events_store(empty_merge_events_db):
+    async with _opened(empty_merge_events_db) as store:
+        yield store
 
 
 @pytest.fixture()
-async def tableless_runs_conn(tmp_path):
+async def tableless_runs_store(tmp_path):
     """A readable runs.db with NO ``events`` table: every query raises OperationalError."""
     db_path = tmp_path / 'tableless_runs.db'
     sqlite3.connect(str(db_path)).close()
-    async with aiosqlite.connect(str(db_path)) as conn:
-        conn.row_factory = aiosqlite.Row
-        yield conn
+    async with _opened(db_path) as store:
+        yield store
 
 
 # ---------------------------------------------------------------------------
@@ -133,20 +124,48 @@ from dashboard.data import merge_queue  # noqa: E402
 from dashboard.data.datum import Datum, DatumState, validate_datum  # noqa: E402
 from dashboard.data.merge_queue import (  # noqa: E402
     RECENT_MERGES_CAP,
+    TRAILING_WINDOW_LADDER,
+    LandingRateSeries,
+    ProjectRunsDb,
     _align_bucket,
     _bucket_minutes_for_window,
-    _cutoff_iso,
     _ts_sort_key,
+    chains_in_window,
     enrich_merges_with_titles,
+    landing_rate,
+    merge_attempt_window,
     merge_attempts,
     merge_task_refs,
     queue_depth_timeseries,
     recent_merges,
     resolve_active,
-    speculative_stats,
+    trailing_landing_rates,
 )
 from dashboard.data.stats_utils import percentile  # noqa: E402
 from dashboard.data.task_lookup import TaskRef  # noqa: E402
+
+_Read = TypeVar('_Read')
+
+
+def fresh_read(datum: Datum[_Read], now: datetime) -> _Read:
+    """*datum*'s value, once checked to be a FRESH runs.db window read measured at *now*."""
+    assert datum.state is DatumState.FRESH, datum.reason
+    assert datum.as_of == now
+    assert datum.freshness_bound_seconds == merge_queue.RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
+    validate_datum(datum, now)
+    assert datum.value is not None
+    return datum.value
+
+
+def assert_unread(datum: Datum, now: datetime, *fragments: str) -> None:
+    """*datum* is a valid UNKNOWN whose non-empty reason names every one of *fragments*."""
+    assert datum.state is DatumState.UNKNOWN
+    assert (datum.value, datum.as_of) == (None, None)
+    reason = datum.reason or ''
+    assert reason.strip()
+    for fragment in fragments:
+        assert fragment in reason, (fragment, reason)
+    validate_datum(datum, now)
 
 # ---------------------------------------------------------------------------
 # TestBucketMinutesForWindow
@@ -313,12 +332,11 @@ class TestQueueDepthTimeseries:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
-            result = await queue_depth_timeseries(db, hours=24, now=now)
+        async with _opened(merge_events_db) as db:
+            series = fresh_read(await queue_depth_timeseries(db, hours=24, now=now), now)
 
-        labels = result['labels']
-        values = result['values']
+        labels = series['labels']
+        values = series['values']
 
         assert len(labels) == 97
         assert len(values) == 97
@@ -346,52 +364,52 @@ class TestQueueDepthTimeseries:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
-            result = await queue_depth_timeseries(db, hours=24, now=now)
+        async with _opened(merge_events_db) as db:
+            series = fresh_read(await queue_depth_timeseries(db, hours=24, now=now), now)
 
-        assert expected_label in result['labels']
-        idx = result['labels'].index(expected_label)
-        assert result['values'][idx] == 1
+        assert expected_label in series['labels']
+        idx = series['labels'].index(expected_label)
+        assert series['values'][idx] == 1
 
     @pytest.mark.asyncio
     async def test_none_db(self):
-        """None DB returns an empty series that still names the window's width."""
-        result = await queue_depth_timeseries(None, hours=24)
-        assert result == {'labels': [], 'values': [], 'bucket_minutes': 15}
+        """A project with no runs.db open counted nothing, so its series is unknown."""
+        now = datetime(2026, 4, 11, 12, 7, 30, tzinfo=UTC)
+        assert_unread(await queue_depth_timeseries(_unopened(), hours=24, now=now), now, 'no runs.db is open')
 
     @pytest.mark.asyncio
-    async def test_unreadable_db_names_the_windows_width(self, tableless_runs_conn):
-        """A runs.db whose read fails serves an empty series at the window's width."""
+    async def test_unreadable_db_is_unknown_never_an_empty_series(self, tableless_runs_store):
+        """An unreadable store is UNKNOWN naming the failure, never a series of zeros."""
         now = datetime(2026, 4, 11, 12, 7, 30, tzinfo=UTC)
-        result = await queue_depth_timeseries(tableless_runs_conn, hours=168, now=now)
-        assert result == {'labels': [], 'values': [], 'bucket_minutes': 60}
+        assert_unread(
+            await queue_depth_timeseries(tableless_runs_store, hours=168, now=now), now,
+            'merge attempts', 'OperationalError', 'no such table: events',
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'hours, minutes', [(24, 15), (168, 60), (720, 360), (87600, 1440)],
     )
-    async def test_reports_the_width_its_labels_are_spaced_at(
-        self, empty_merge_events_conn, hours, minutes,
+    async def test_labels_are_spaced_at_the_windows_bucket_width(
+        self, empty_merge_events_store, hours, minutes,
     ):
-        """The series names its bucket width, and its labels are spaced exactly that far."""
+        """The labels are spaced exactly the ladder's width apart; the series serves no width key."""
         now = datetime(2026, 4, 11, 12, 7, 30, tzinfo=UTC)
-        result = await queue_depth_timeseries(empty_merge_events_conn, hours=hours, now=now)
+        series = fresh_read(await queue_depth_timeseries(empty_merge_events_store, hours=hours, now=now), now)
 
-        assert result['bucket_minutes'] == minutes
-        width = timedelta(minutes=result['bucket_minutes'])
-        starts = [datetime.fromisoformat(label) for label in result['labels']]
-        gaps = {later - earlier for earlier, later in zip(starts, starts[1:], strict=False)}
-        assert gaps == {width}
+        assert 'bucket_minutes' not in series
+        starts = [datetime.fromisoformat(label) for label in series['labels']]
+        gaps = {later - earlier for earlier, later in pairwise(starts)}
+        assert gaps == {timedelta(minutes=minutes)}
 
     @pytest.mark.asyncio
-    async def test_empty_db(self, empty_merge_events_conn):
+    async def test_empty_db(self, empty_merge_events_store):
         """No events → 97 buckets all with count 0."""
         now = datetime(2026, 4, 11, 12, 7, 30, tzinfo=UTC)
-        result = await queue_depth_timeseries(empty_merge_events_conn, hours=24, now=now)
-        assert len(result['labels']) == 97
-        assert len(result['values']) == 97
-        assert all(v == 0 for v in result['values'])
+        series = fresh_read(await queue_depth_timeseries(empty_merge_events_store, hours=24, now=now), now)
+        assert len(series['labels']) == 97
+        assert len(series['values']) == 97
+        assert all(v == 0 for v in series['values'])
 
     @pytest.mark.asyncio
     async def test_7d_uses_1h_buckets(self, merge_events_db):
@@ -408,12 +426,11 @@ class TestQueueDepthTimeseries:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
-            result = await queue_depth_timeseries(db, hours=168, now=now)
+        async with _opened(merge_events_db) as db:
+            series = fresh_read(await queue_depth_timeseries(db, hours=168, now=now), now)
 
-        labels = result['labels']
-        values = result['values']
+        labels = series['labels']
+        values = series['values']
 
         assert len(labels) == 169
         assert len(values) == 169
@@ -444,12 +461,11 @@ class TestQueueDepthTimeseries:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
-            result = await queue_depth_timeseries(db, hours=720, now=now)
+        async with _opened(merge_events_db) as db:
+            series = fresh_read(await queue_depth_timeseries(db, hours=720, now=now), now)
 
-        labels = result['labels']
-        values = result['values']
+        labels = series['labels']
+        values = series['values']
 
         assert len(labels) == 121
 
@@ -466,7 +482,7 @@ class TestQueueDepthTimeseries:
         assert values[idx] == 1
 
     @pytest.mark.asyncio
-    async def test_all_window_is_bounded(self, empty_merge_events_conn):
+    async def test_all_window_is_bounded(self, empty_merge_events_store):
         """87600h window (window=all) produces exactly 3651 daily buckets — not 350k.
 
         The exact count is deterministic given the fixed ``now`` value:
@@ -475,9 +491,9 @@ class TestQueueDepthTimeseries:
         - diff = 3650 days → 3650 + 1 = 3651 buckets
         """
         now = datetime(2026, 4, 11, 12, 7, 30, tzinfo=UTC)
-        result = await queue_depth_timeseries(empty_merge_events_conn, hours=87600, now=now)
+        series = fresh_read(await queue_depth_timeseries(empty_merge_events_store, hours=87600, now=now), now)
 
-        labels = result['labels']
+        labels = series['labels']
         assert len(labels) == 3651, (
             f"Expected exactly 3651 daily buckets, got {len(labels)} "
             f"(regression guard against the 350 401-bucket blowup)"
@@ -519,18 +535,17 @@ class TestQueueDepthTimeseries:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
-            result = await queue_depth_timeseries(db, hours=24, now=now)
+        async with _opened(merge_events_db) as db:
+            series = fresh_read(await queue_depth_timeseries(db, hours=24, now=now), now)
 
         first_label = cutoff_aligned.isoformat()
-        assert first_label in result['labels'], (
+        assert first_label in series['labels'], (
             f"Expected first bucket label {first_label!r} in labels"
         )
-        idx = result['labels'].index(first_label)
-        assert result['values'][idx] == 1, (
+        idx = series['labels'].index(first_label)
+        assert series['values'][idx] == 1, (
             f"First bucket should have count=1 for the event at {event_ts.isoformat()}, "
-            f"got {result['values'][idx]}"
+            f"got {series['values'][idx]}"
         )
 
     @pytest.mark.asyncio
@@ -561,18 +576,17 @@ class TestQueueDepthTimeseries:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
-            result = await queue_depth_timeseries(db, hours=24, now=now)
+        async with _opened(merge_events_db) as db:
+            series = fresh_read(await queue_depth_timeseries(db, hours=24, now=now), now)
 
         last_label = now_aligned.isoformat()
-        assert last_label in result['labels'], (
+        assert last_label in series['labels'], (
             f"Expected last bucket label {last_label!r} in labels"
         )
-        idx = result['labels'].index(last_label)
-        assert result['values'][idx] == 1, (
+        idx = series['labels'].index(last_label)
+        assert series['values'][idx] == 1, (
             f"Last bucket should have count=1 for the event at {event_ts.isoformat()}, "
-            f"got {result['values'][idx]}"
+            f"got {series['values'][idx]}"
         )
 
     @pytest.mark.asyncio
@@ -601,19 +615,265 @@ class TestQueueDepthTimeseries:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
-            result = await queue_depth_timeseries(db, hours=24, now=now)
+        async with _opened(merge_events_db) as db:
+            series = fresh_read(await queue_depth_timeseries(db, hours=24, now=now), now)
 
         last_label = now_aligned.isoformat()
-        assert last_label in result['labels'], (
+        assert last_label in series['labels'], (
             f"Expected last bucket label {last_label!r} in labels"
         )
-        idx = result['labels'].index(last_label)
-        assert result['values'][idx] == 1, (
+        idx = series['labels'].index(last_label)
+        assert series['values'][idx] == 1, (
             f"Last bucket should have count=1 for the event at exact effective_now "
-            f"({event_ts.isoformat()}), got {result['values'][idx]}"
+            f"({event_ts.isoformat()}), got {series['values'][idx]}"
         )
+
+    @pytest.mark.asyncio
+    async def test_an_event_stamped_after_now_is_not_counted(self, merge_events_db):
+        """A row stamped after *now*, though inside the last bucket's span, is outside the window."""
+        now = datetime(2026, 4, 11, 12, 7, 30, tzinfo=UTC)
+        now_aligned = _align_bucket(now, _bucket_minutes_for_window(24))
+        after_now = now + timedelta(minutes=2)
+        assert _align_bucket(after_now, _bucket_minutes_for_window(24)) == now_aligned, (
+            'Pre-condition: the row must fall in the last bucket were it counted'
+        )
+
+        conn_sync = sqlite3.connect(str(merge_events_db))
+        _insert_event(conn_sync, event_type='merge_attempt', timestamp=now, data={'outcome': 'done'})
+        _insert_event(conn_sync, event_type='merge_attempt', timestamp=after_now, data={'outcome': 'done'})
+        conn_sync.commit()
+        conn_sync.close()
+
+        async with _opened(merge_events_db) as db:
+            series = fresh_read(await queue_depth_timeseries(db, hours=24, now=now), now)
+
+        assert series['values'][series['labels'].index(now_aligned.isoformat())] == 1
+        assert sum(series['values']) == 1
+
+
+# ---------------------------------------------------------------------------
+# TestTrailingLandingRates — landings/day over the trailing window ending at each point
+# ---------------------------------------------------------------------------
+
+RATE_NOW = datetime(2026, 4, 11, 12, 7, 30, tzinfo=UTC)
+"""Deliberately off every bucket boundary: the points are anchored at the request instant."""
+
+
+def _rate_at(series: LandingRateSeries, instant: datetime) -> float:
+    return series['values'][series['labels'].index(instant.isoformat())]
+
+
+def _trailing_span(hours: int) -> timedelta:
+    """How far back each landing-rate point of an *hours* window counts, as the producer serves it.
+
+    The counting tests place landings relative to this span and leave the span's value to
+    ``TestTrailingLandingRates::test_trailing_window_ladder_tiers``.
+    """
+    return timedelta(minutes=trailing_landing_rates((), now=RATE_NOW, hours=hours)['trailing_minutes'])
+
+
+def _per_day(landings: int, series: LandingRateSeries) -> float:
+    """*landings* in one point's trailing window, as the landings/day *series* serves for that point."""
+    return round(landings * 1440 / series['trailing_minutes'], 2)
+
+
+class TestTrailingLandingRates:
+    @pytest.mark.parametrize('hours,expected', [
+        (24, 360),
+        (25, 1440),
+        (168, 1440),
+        (336, 1440),
+        (337, 10080),
+        (720, 10080),
+        (87600, 10080),
+    ])
+    def test_trailing_window_ladder_tiers(self, hours, expected):
+        assert trailing_landing_rates((), now=RATE_NOW, hours=hours)['trailing_minutes'] == expected
+
+    def test_the_trailing_ladder_ends_in_a_catch_all(self):
+        assert TRAILING_WINDOW_LADDER[-1][0] is None
+
+    @pytest.mark.parametrize(
+        'days', [pytest.param(days, id=label) for label, days in sorted(WINDOW_DAYS.items())],
+    )
+    def test_every_offered_window_is_longer_than_its_trailing_window(self, days):
+        """A trailing span as long as the window makes its newest point the window mean."""
+        hours = days * 24
+
+        trailing = trailing_landing_rates((), now=RATE_NOW, hours=hours)['trailing_minutes']
+
+        assert trailing < hours * 60
+
+    def test_a_24h_windows_newest_point_is_not_its_window_mean(self):
+        landed = [RATE_NOW - timedelta(hours=20), RATE_NOW - timedelta(hours=2)]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
+
+        assert series['values'][-1] == _per_day(1, series)
+        assert series['window_mean_per_day'] == 2.0
+        assert series['values'][-1] != series['window_mean_per_day']
+
+    @pytest.mark.parametrize('hours', [24, 168, 720, 87600])
+    def test_points_are_one_bucket_apart_from_the_window_start_to_now(self, hours):
+        series = trailing_landing_rates((), now=RATE_NOW, hours=hours)
+
+        step = _bucket_minutes_for_window(hours)
+        assert len(series['labels']) == hours * 60 // step + 1
+        instants = [datetime.fromisoformat(label) for label in series['labels']]
+        assert {later - earlier for earlier, later in pairwise(instants)} == {
+            timedelta(minutes=step),
+        }
+        assert series['labels'][-1] == RATE_NOW.isoformat()
+        assert instants[0] == RATE_NOW - timedelta(hours=hours)
+        assert series['values'] == [0] * len(series['labels'])
+
+    def test_the_rate_does_not_drop_to_zero_between_landings(self):
+        trailing = _trailing_span(24)
+        landed = [RATE_NOW - trailing * 5 / 6, RATE_NOW - trailing / 3]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
+
+        assert series['values'][-1] == _per_day(2, series)
+        between = {
+            value for label, value in zip(series['labels'], series['values'], strict=True)
+            if landed[0] <= datetime.fromisoformat(label) < landed[1]
+        }
+        assert between == {_per_day(1, series)}
+        since_first = [
+            value for label, value in zip(series['labels'], series['values'], strict=True)
+            if datetime.fromisoformat(label) >= landed[0]
+        ]
+        assert since_first
+        assert 0 not in since_first
+
+    def test_the_first_point_counts_its_whole_trailing_window(self):
+        landed = [RATE_NOW - timedelta(hours=24) - _trailing_span(24) / 2]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
+
+        assert series['values'][0] == _per_day(1, series)
+
+    def test_a_seven_day_trailing_window_divides_by_seven(self):
+        week = [RATE_NOW - timedelta(days=day, hours=1) for day in range(6, -1, -1)]
+
+        assert trailing_landing_rates(week, now=RATE_NOW, hours=720)['values'][-1] == 1.0
+        assert trailing_landing_rates(week[-1:], now=RATE_NOW, hours=720)['values'][-1] == 0.14
+
+    def test_each_point_counts_the_half_open_trailing_window_ending_there(self):
+        trailing = _trailing_span(24)
+        landed = [RATE_NOW - trailing, RATE_NOW]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
+
+        assert series['values'][-1] == _per_day(1, series)
+        assert _rate_at(series, RATE_NOW - trailing) == _per_day(1, series)
+
+    def test_the_window_mean_is_per_day_of_the_window_not_an_average_of_points(self):
+        landed = [RATE_NOW - timedelta(hours=49), RATE_NOW - timedelta(hours=1)]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=168)
+
+        assert series['window_mean_per_day'] == pytest.approx(2 / 7)
+        assert series['values'][0] == 0
+
+    def test_a_landing_in_the_trailing_lead_in_is_outside_the_window_mean(self):
+        landed = [RATE_NOW - timedelta(hours=24) - _trailing_span(24) / 2]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
+
+        assert series['values'][0] == _per_day(1, series)
+        assert series['window_mean_per_day'] == 0
+
+    def test_the_window_mean_counts_the_half_open_window_ending_now(self):
+        landed = [RATE_NOW - timedelta(hours=24), RATE_NOW]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
+
+        assert series['window_mean_per_day'] == 1.0
+
+    def test_the_window_mean_is_served_unrounded(self):
+        landed = [RATE_NOW - timedelta(hours=63 - 7 * k) for k in range(10)]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=720)
+
+        assert series['window_mean_per_day'] == pytest.approx(10 / 30)
+
+    def test_a_window_with_no_landings_has_a_zero_mean(self):
+        assert trailing_landing_rates((), now=RATE_NOW, hours=24)['window_mean_per_day'] == 0
+
+    def test_landings_in_any_order_count_as_they_would_sorted(self):
+        landed = [RATE_NOW - timedelta(hours=h) for h in (3, 30, 1, 12, 20)]
+
+        assert trailing_landing_rates(landed, now=RATE_NOW, hours=24) == trailing_landing_rates(
+            sorted(landed), now=RATE_NOW, hours=24,
+        )
+
+
+# ---------------------------------------------------------------------------
+# TestLandingRate — the runs.db leg behind the throughput panel
+# ---------------------------------------------------------------------------
+
+def _done_merge(at: datetime, task_id: str, sha: str):
+    return (at, task_id, 'merge_finalized', {'state': 'done', 'merge_sha': sha})
+
+
+def _train_merged(at: datetime, members: list[str], sha: str):
+    return (at, members[-1], 'train_merged', {
+        'train_id': f'train-{sha}', 'member_task_ids': members,
+        'merge_commit_sha': sha, 'base_sha': 'b',
+    })
+
+
+class TestLandingRate:
+    async def test_train_members_land_one_each_beside_a_solo_merge(self, tmp_path):
+        store = write_project_runs_db(tmp_path / 'proj', [
+            _train_merged(RATE_NOW - timedelta(hours=2), ['21', '22', '23'], 'train-sha'),
+            _done_merge(RATE_NOW - timedelta(hours=5), '24', 'solo-sha'),
+        ])
+
+        series = fresh_read(await landing_rate(store, hours=24, now=RATE_NOW), RATE_NOW)
+
+        assert series['values'][-1] == _per_day(4, series)
+        assert series['window_mean_per_day'] == 4.0
+        assert series['trailing_minutes'] == _trailing_span(24) // timedelta(minutes=1)
+
+    async def test_no_open_runs_db_is_unknown(self):
+        assert_unread(await landing_rate(None, hours=24, now=RATE_NOW), RATE_NOW, 'no runs.db is open')
+
+    async def test_a_missing_runs_db_is_unknown_not_zeros(self, tmp_path):
+        assert_unread(
+            await landing_rate(runs_db(tmp_path / 'proj'), hours=24, now=RATE_NOW),
+            RATE_NOW, 'TaskDbUnreadable', 'no such file',
+        )
+
+    async def test_a_runs_db_with_no_events_table_is_unknown_not_zeros(self, tmp_path):
+        store = write_project_runs_db(tmp_path / 'proj', [_done_merge(RATE_NOW - timedelta(hours=1), '31', 'sha')])
+        with sqlite3.connect(store) as conn:
+            conn.execute('DROP TABLE events')
+        conn.close()
+
+        assert_unread(
+            await landing_rate(store, hours=24, now=RATE_NOW), RATE_NOW, 'OperationalError', 'no such table: events',
+        )
+
+    async def test_an_unrecognised_train_payload_is_unknown_naming_it(self, tmp_path):
+        store = write_project_runs_db(tmp_path / 'proj', [
+            (RATE_NOW - timedelta(hours=1), '41', 'train_merged', {'train_id': 'x', 'verdict': 'other'}),
+        ])
+
+        assert_unread(
+            await landing_rate(store, hours=24, now=RATE_NOW), RATE_NOW, 'UnrecognisedTrainEvent',
+        )
+
+    async def test_a_readable_runs_db_with_no_landings_reads_measured_zeros(self, tmp_path):
+        store = write_project_runs_db(tmp_path / 'proj', [
+            (RATE_NOW - timedelta(hours=1), '51', 'merge_attempt', {'outcome': 'done'}),
+        ])
+
+        series = fresh_read(await landing_rate(store, hours=24, now=RATE_NOW), RATE_NOW)
+
+        assert series['values']
+        assert set(series['values']) == {0}
 
 
 # ---------------------------------------------------------------------------
@@ -623,22 +883,19 @@ class TestQueueDepthTimeseries:
 ATTEMPTS_NOW = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
 """The injected instant every ``merge_attempts`` case reads its window against."""
 
-ZERO_LATENCY = {
-    'p50': 0, 'p95': 0, 'p99': 0, 'mean_ms': 0.0,
+UNTIMED_LATENCY = {
+    'p50': None, 'p95': None, 'p99': None, 'mean_ms': None,
     'with_duration': 0, 'without_duration': 0,
 }
+"""A window with no timed attempt: no centile is invented over zero samples."""
 
 
 def _attempt(minutes_ago, outcome, duration_ms=None):
-    """One merge_attempt event *minutes_ago* before :data:`ATTEMPTS_NOW`.
-
-    An *outcome* of None writes no ``outcome`` key at all, which is how the
-    substrate spells an attempt whose outcome was never recorded.
-    """
+    """One merge_attempt event *minutes_ago* before :data:`ATTEMPTS_NOW`."""
     return {
         'event_type': 'merge_attempt',
         'timestamp': ATTEMPTS_NOW - timedelta(minutes=minutes_ago),
-        'data': {} if outcome is None else {'outcome': outcome},
+        'data': {'outcome': outcome},
         'duration_ms': duration_ms,
     }
 
@@ -655,23 +912,27 @@ FIVE_ATTEMPTS = [
 
 async def _merge_attempts_over(tmp_path, events, *, hours=24):
     db_path = _make_db(tmp_path, 'attempts.db', events)
-    async with aiosqlite.connect(str(db_path)) as conn:
-        conn.row_factory = aiosqlite.Row
-        return await merge_attempts(conn, hours=hours, now=ATTEMPTS_NOW)
+    async with _opened(db_path) as store:
+        return await merge_attempts(store, hours=hours, now=ATTEMPTS_NOW)
+
+
+async def _attempts_read_over(tmp_path, events, *, hours=24):
+    """The record of a readable window, once checked FRESH at :data:`ATTEMPTS_NOW`."""
+    return fresh_read(await _merge_attempts_over(tmp_path, events, hours=hours), ATTEMPTS_NOW)
 
 
 class TestMergeAttempts:
     """``merge_attempts`` reads the window once; the chart and latency agree."""
 
     async def test_the_chart_counts_every_attempt(self, tmp_path):
-        result = await _merge_attempts_over(tmp_path, FIVE_ATTEMPTS)
+        result = await _attempts_read_over(tmp_path, FIVE_ATTEMPTS)
 
         assert result.outcome_chart() == {
             'labels': ['conflict', 'done', 'blocked'], 'values': [2, 2, 1],
         }
 
     async def test_latency_reads_only_the_attempts_with_a_duration(self, tmp_path):
-        result = await _merge_attempts_over(tmp_path, FIVE_ATTEMPTS)
+        result = await _attempts_read_over(tmp_path, FIVE_ATTEMPTS)
 
         latency = result.latency()
         assert latency['with_duration'] == 3
@@ -683,7 +944,7 @@ class TestMergeAttempts:
 
     async def test_every_attempt_is_counted_once_in_the_latency_split(self, tmp_path):
         """Sketch #9: the donut total IS the latency block's attempt total."""
-        result = await _merge_attempts_over(tmp_path, FIVE_ATTEMPTS)
+        result = await _attempts_read_over(tmp_path, FIVE_ATTEMPTS)
 
         latency = result.latency()
         assert sum(result.outcome_chart()['values']) == (
@@ -697,13 +958,13 @@ class TestMergeAttempts:
             _attempt(3, 'done', 300), _attempt(4, 'done', 200),
             _attempt(5, 'done', 100),
         ]
-        result = await _merge_attempts_over(tmp_path, events)
+        result = await _attempts_read_over(tmp_path, events)
 
         assert result.durations == (100.0, 200.0, 300.0, 400.0, 500.0)
 
     async def test_populated_outcomes(self, tmp_path):
         outcomes = ['done'] * 3 + ['conflict'] * 2 + ['blocked', 'already_merged']
-        result = await _merge_attempts_over(
+        result = await _attempts_read_over(
             tmp_path, [_attempt(10, outcome) for outcome in outcomes],
         )
 
@@ -717,7 +978,7 @@ class TestMergeAttempts:
         outcomes = (
             ['conflict'] * 3 + ['blocked'] * 2 + ['done'] * 2 + ['zzz', 'aaa']
         )
-        result = await _merge_attempts_over(
+        result = await _attempts_read_over(
             tmp_path, [_attempt(5, outcome) for outcome in outcomes],
         )
 
@@ -728,7 +989,7 @@ class TestMergeAttempts:
 
     async def test_equal_counts_sorted_alphabetically(self, tmp_path):
         outcomes = ['already_merged', 'done', 'conflict', 'blocked']
-        result = await _merge_attempts_over(
+        result = await _attempts_read_over(
             tmp_path, [_attempt(5, outcome) for outcome in outcomes],
         )
 
@@ -738,7 +999,7 @@ class TestMergeAttempts:
 
     async def test_non_canonical_outcomes_are_counted(self, tmp_path):
         outcomes = ['done', 'done', 'wip_halted', 'done_wip_recovery']
-        result = await _merge_attempts_over(
+        result = await _attempts_read_over(
             tmp_path, [_attempt(5, outcome) for outcome in outcomes],
         )
 
@@ -747,22 +1008,13 @@ class TestMergeAttempts:
             'values': [2, 1, 1],
         }
 
-    async def test_an_unrecorded_outcome_counts_as_unknown(self, tmp_path):
-        result = await _merge_attempts_over(
-            tmp_path, [_attempt(5, None, 100), _attempt(6, 'done', 200)],
-        )
-
-        assert result.outcome_chart() == {
-            'labels': ['done', 'unknown'], 'values': [1, 1],
-        }
-
     async def test_ten_durations(self, tmp_path):
         events = [
             _attempt(10 + i, 'done', ms) for i, ms in enumerate(range(100, 1100, 100))
         ]
-        latency = (await _merge_attempts_over(tmp_path, events)).latency()
+        latency = (await _attempts_read_over(tmp_path, events)).latency()
 
-        assert set(latency) == set(ZERO_LATENCY)
+        assert set(latency) == set(UNTIMED_LATENCY)
         assert latency['with_duration'] == 10
         assert latency['without_duration'] == 0
         assert latency['mean_ms'] == pytest.approx(550.0, abs=1e-6)
@@ -770,26 +1022,37 @@ class TestMergeAttempts:
         assert latency['p95'] > latency['p50']
         assert latency['p99'] >= latency['p95']
 
-    async def test_all_null_durations_give_zero_latency_over_every_attempt(self, tmp_path):
+    async def test_all_null_durations_give_no_centile_over_every_attempt(self, tmp_path):
+        """Three untimed attempts are counted, and no centile is invented over zero samples."""
         events = [_attempt(i + 1, 'done', None) for i in range(3)]
-        result = await _merge_attempts_over(tmp_path, events)
+        result = await _attempts_read_over(tmp_path, events)
 
-        assert result.latency() == {**ZERO_LATENCY, 'without_duration': 3}
+        assert result.latency() == {**UNTIMED_LATENCY, 'without_duration': 3}
         assert sum(result.outcome_chart()['values']) == 3
 
-    async def test_no_db_is_an_empty_record(self):
-        result = await merge_attempts(None, hours=24, now=ATTEMPTS_NOW)
+    async def test_no_db_is_unknown(self):
+        """A project with no runs.db open has no attempts to count, not zero attempts."""
+        assert_unread(
+            await merge_attempts(_unopened(), hours=24, now=ATTEMPTS_NOW), ATTEMPTS_NOW,
+            'no runs.db is open',
+        )
 
-        assert result.outcome_chart() == {'labels': [], 'values': []}
-        assert result.latency() == ZERO_LATENCY
+    async def test_a_failed_read_is_unknown(self, tableless_runs_store):
+        """An unreadable store is UNKNOWN naming the failure, never an empty record."""
+        assert_unread(
+            await merge_attempts(tableless_runs_store, hours=24, now=ATTEMPTS_NOW), ATTEMPTS_NOW,
+            'merge attempts', 'OperationalError', 'no such table: events',
+        )
 
-    async def test_an_empty_db_is_an_empty_record(self, empty_merge_events_conn):
-        result = await merge_attempts(
-            empty_merge_events_conn, hours=24, now=ATTEMPTS_NOW,
+    async def test_an_empty_db_is_an_empty_record(self, empty_merge_events_store):
+        """A readable empty window is measured: no outcomes, and no centiles."""
+        result = fresh_read(
+            await merge_attempts(empty_merge_events_store, hours=24, now=ATTEMPTS_NOW),
+            ATTEMPTS_NOW,
         )
 
         assert result.outcome_chart() == {'labels': [], 'values': []}
-        assert result.latency() == ZERO_LATENCY
+        assert result.latency() == UNTIMED_LATENCY
 
     async def test_attempts_older_than_the_window_are_excluded(self, tmp_path):
         events = [
@@ -797,7 +1060,7 @@ class TestMergeAttempts:
             _attempt(90, 'conflict', 200),
             _attempt(95, 'conflict', None),
         ]
-        result = await _merge_attempts_over(tmp_path, events, hours=1)
+        result = await _attempts_read_over(tmp_path, events, hours=1)
 
         assert result.outcome_chart() == {'labels': ['done'], 'values': [1]}
         assert result.latency()['with_duration'] == 1
@@ -825,8 +1088,7 @@ class TestRecentMerges:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
+        async with _opened(merge_events_db) as db:
             result = await recent_merges(db, limit=20, hours=24, now=now)
 
         assert len(result['rows']) == 20
@@ -846,30 +1108,28 @@ class TestRecentMerges:
     async def test_none_db(self):
         """No runs.db open: no rows, and a window total nobody measured."""
         now = datetime.now(UTC)
-        result = await recent_merges(None, limit=20, hours=24, now=now)
+        result = await recent_merges(_unopened(), limit=20, hours=24, now=now)
         assert result['rows'] == []
         assert result['total'].state is DatumState.UNKNOWN
         assert 'no runs.db is open' in (result['total'].reason or '')
         validate_datum(result['total'], now)
 
     @pytest.mark.asyncio
-    async def test_empty_db(self, empty_merge_events_conn):
+    async def test_empty_db(self, empty_merge_events_store):
         """A readable empty window is a measured zero."""
         now = datetime.now(UTC)
-        result = await recent_merges(empty_merge_events_conn, limit=20, hours=24, now=now)
+        result = await recent_merges(empty_merge_events_store, limit=20, hours=24, now=now)
         assert result['rows'] == []
         assert result['total'].state is DatumState.FRESH
         assert result['total'].value == 0
         validate_datum(result['total'], now)
 
     @pytest.mark.asyncio
-    async def test_a_failed_read_has_an_unknown_total(self, tableless_runs_conn):
+    async def test_a_failed_read_has_an_unknown_total(self, tableless_runs_store):
         now = datetime.now(UTC)
-        result = await recent_merges(tableless_runs_conn, limit=20, hours=24, now=now)
+        result = await recent_merges(tableless_runs_store, limit=20, hours=24, now=now)
         assert result['rows'] == []
-        assert result['total'].state is DatumState.UNKNOWN
-        assert (result['total'].reason or '').strip()
-        validate_datum(result['total'], now)
+        assert_unread(result['total'], now, 'merge attempts', 'OperationalError', 'no such table: events')
 
     @pytest.mark.asyncio
     async def test_custom_limit(self, merge_events_db):
@@ -883,36 +1143,48 @@ class TestRecentMerges:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
+        async with _opened(merge_events_db) as db:
             result = await recent_merges(db, limit=5, hours=24, now=now)
 
         assert len(result['rows']) == 5
         assert result['total'].value == 10
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('limit', [0, -1])
-    async def test_non_positive_limit_is_refused(self, empty_merge_events_conn, limit):
-        """With LIMIT 0 the same-statement total is unobservable, so it is refused."""
-        with pytest.raises(ValueError):
-            await recent_merges(empty_merge_events_conn, limit=limit, hours=24)
+    async def test_rows_serve_an_iso_timestamp_and_the_recorded_outcome_string(self, merge_events_db):
+        """A row's timestamp is ISO text and its outcome the recorded string, a retired code included."""
+        now = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
+        stamped = {'done': now - timedelta(minutes=2), 'superseded': now - timedelta(minutes=1)}
+        conn_sync = sqlite3.connect(str(merge_events_db))
+        for outcome, at in stamped.items():
+            _insert_event(conn_sync, event_type='merge_attempt', timestamp=at,
+                          task_id='7', data={'outcome': outcome}, duration_ms=50)
+        conn_sync.commit()
+        conn_sync.close()
 
-    @pytest.mark.xfail(
-        reason=(
-            "Known limitation: SQLite uses lexicographic string comparison for "
-            "the 'timestamp >= ?' filter.  A timestamp stored with a large "
-            "positive offset (e.g. +14:00) can appear after the UTC cutoff "
-            "string even though its UTC-equivalent is before the cutoff.  "
-            "Correct fix: normalise timestamps to UTC on write."
-        ),
-        strict=False,
-    )
+        async with _opened(merge_events_db) as db:
+            result = await recent_merges(db, limit=20, hours=24, now=now)
+
+        served = [(row['outcome'], row['timestamp']) for row in result['rows']]
+        assert served == [('superseded', stamped['superseded'].isoformat()), ('done', stamped['done'].isoformat())]
+        for row in result['rows']:
+            assert type(row['outcome']) is str, row
+            assert type(row['timestamp']) is str, row
+            assert (row['task_id'], row['run_id'], row['duration_ms']) == ('7', 'run-1', 50)
+
     @pytest.mark.asyncio
-    async def test_recent_merges_sql_string_comparison_tz_limitation(self, merge_events_db):
-        """Non-UTC offsets can bypass the SQL hours-window filter (known limitation).
+    @pytest.mark.parametrize('limit', [0, -1])
+    async def test_non_positive_limit_is_refused(self, empty_merge_events_store, limit):
+        """A limit below 1 would show no row of a window it counts, so it is refused."""
+        with pytest.raises(ValueError):
+            await recent_merges(empty_merge_events_store, limit=limit, hours=24)
 
-        The ``AND timestamp >= ?`` clause in ``recent_merges`` compares stored
-        timestamp strings against ``_cutoff_iso()`` (a UTC string) using
+    @pytest.mark.asyncio
+    async def test_recent_merges_excludes_a_positive_offset_row_from_before_the_window(self, merge_events_db):
+        """A non-UTC offset that passes the SQL text filter is still outside the window.
+
+        The ``timestamp >= ?`` clause the read model's window builds compares
+        stored timestamp strings against
+        shared/src/shared/runs_read/query.py::producer_timestamp (a UTC string) using
         SQLite's lexicographic ordering.  An event stored with offset ``+14:00``
         has a local-time component that is 14 hours ahead, so its string
         representation can sort *after* the cutoff string even though the
@@ -922,12 +1194,11 @@ class TestRecentMerges:
             now        = T
             cutoff     = T - 1h  →  stored as  '...T(h-1):MM:SS+00:00'
             event (UTC) = T - 3h  →  stored as  '...(next day)T01:MM:SS+14:00'
-            SQLite: next-day string > today string  →  INCLUDED  (wrong)
+            SQLite: next-day string > today string  →  passes the text filter
             Correct:    T-3h < T-1h                →  EXCLUDED
 
-        This test asserts the *correct* behaviour (0 results) and is marked
-        ``xfail`` because the current implementation will include the event.
-        When the underlying limitation is fixed this test will pass.
+        The recent table is a projection of merge_attempt_window's read, which
+        keeps the window's rows by their parsed instant, so the row is excluded.
         """
         now = datetime.now(UTC)
         event_utc = now - timedelta(hours=3)  # 3 h before now → before 1-h cutoff
@@ -944,18 +1215,15 @@ class TestRecentMerges:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
+        async with _opened(merge_events_db) as db:
             result = await recent_merges(db, limit=20, hours=1, now=now)
 
         # The event is 3 h old in UTC — well outside the 1-h window.
-        # With correct UTC comparison it should not appear; with string
-        # comparison it is incorrectly included.
         assert len(result['rows']) == 0, (
             f"Event stored as '{ts_non_utc}' (= event_utc {event_utc.isoformat()}) "
-            "was included by the 1-hour filter despite being 3 h before the cutoff. "
-            "This is the known SQLite string-comparison limitation."
+            "was included by the 1-hour filter despite being 3 h before the cutoff."
         )
+        assert result['total'].value == 0
 
     @pytest.mark.asyncio
     async def test_hours_window_excludes_old_events(self, merge_events_db):
@@ -977,8 +1245,7 @@ class TestRecentMerges:
         conn_sync.commit()
         conn_sync.close()
 
-        async with aiosqlite.connect(str(merge_events_db)) as db:
-            db.row_factory = aiosqlite.Row
+        async with _opened(merge_events_db) as db:
             result = await recent_merges(db, limit=20, hours=1, now=now)
 
         assert len(result['rows']) == 3
@@ -993,166 +1260,100 @@ def test_recent_merges_cap_is_two_hundred():
 
 
 # ---------------------------------------------------------------------------
-# TestSpeculativeStats
+# TestChainsInWindow — the Deep chains card's window read (task 10621)
 # ---------------------------------------------------------------------------
 
-async def _speculative_over(db_path, events, *, now):
-    conn_sync = sqlite3.connect(str(db_path))
-    for evt in events:
-        _insert_event(conn_sync, **evt)
-    conn_sync.commit()
-    conn_sync.close()
-    async with aiosqlite.connect(str(db_path)) as db:
-        db.row_factory = aiosqlite.Row
-        return await speculative_stats(db, hours=24, now=now)
+CHAINS_NOW = datetime(2026, 11, 17, 16, 37, tzinfo=UTC)
 
 
-def _speculative_events(event_type, count, *, now, first_minutes_ago=1):
-    return [
-        {'event_type': event_type, 'timestamp': now - timedelta(minutes=i + first_minutes_ago)}
-        for i in range(count)
-    ]
+def _chain_event(event_type, data, *, hours_ago=1.0):
+    return {'event_type': event_type, 'timestamp': CHAINS_NOW - timedelta(hours=hours_ago), 'data': data}
 
 
-class TestSpeculativeStats:
-    @pytest.mark.asyncio
-    async def test_populated(self, merge_events_db):
-        """A readable window is one FRESH Datum carrying the counts and their rate."""
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db,
-            _speculative_events('speculative_merge', 5, now=now)
-            + _speculative_events('speculative_discard', 3, now=now, first_minutes_ago=10),
-            now=now,
+def _verify(data, *, hours_ago=1.0):
+    return _chain_event('merge_verify', data, hours_ago=hours_ago)
+
+
+def _finalized(landed_via_chain, *, hours_ago=1.0):
+    return _chain_event('merge_finalized', {'state': 'done', 'landed_via_chain': landed_via_chain}, hours_ago=hours_ago)
+
+
+CHAIN_EVENTS = [
+    _verify({'chain_items': 1, 'passed': True}),
+    _verify({'chain_items': 1, 'passed': True}),
+    _verify({'chain_items': 1, 'passed': False}),
+    _verify({'chain_items': 2, 'passed': False}),
+    _verify({'chain_items': 3, 'passed': True}),
+    _verify({'depth': 2, 'passed': True}),
+    _finalized(1),
+    _finalized(1),
+    _finalized(1),
+    _finalized(None),
+    _chain_event('merge_attempt', {'outcome': 'done', 'chain_items': 5, 'landed_via_chain': 7}),
+    _verify({'chain_items': 4, 'passed': False}, hours_ago=30),
+    _finalized(1, hours_ago=30),
+]
+"""One window of chain events: inside 24h, a legacy label, a merge_attempt as
+noise, and two rows 30 hours old. A payload that is not a JSON object fails the
+read instead (TestBuildPerProjectMergeQueue)."""
+
+
+async def _chains_over(tmp_path, events, *, hours):
+    db_path = _make_db(tmp_path, 'chains.db', events)
+    async with _opened(db_path) as store:
+        return await chains_in_window(store, hours=hours, now=CHAINS_NOW)
+
+
+class TestChainsInWindow:
+    """``chains_in_window`` hands the window's payloads to the shared arithmetic."""
+
+    async def test_a_day_window_summarises_the_rows_inside_it(self, tmp_path):
+        telemetry = fresh_read(await _chains_over(tmp_path, CHAIN_EVENTS, hours=24), CHAINS_NOW)
+
+        assert telemetry == ChainTelemetry(
+            chain_items_histogram={1: ChainBucket(2, 3), 2: ChainBucket(0, 1), 3: ChainBucket(1, 1)},
+            deep_verifies=2,
+            deep_failures=1,
+            deep_fail_rate=0.5,
+            items_landed_via_chain=3,
+            items_landed_per_deep_verify=1.5,
+            excluded_legacy_depth=1,
         )
 
-        assert isinstance(datum, Datum)
-        assert datum.state is DatumState.FRESH
-        assert datum.reason is None
-        assert datum.as_of == now
-        assert datum.freshness_bound_seconds == merge_queue.RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-        assert datum.value == {'hit_count': 5, 'discard_count': 3, 'total': 8, 'hit_rate': 5 / 8}
-        validate_datum(datum, now)
+    async def test_the_read_follows_the_window(self, tmp_path):
+        telemetry = fresh_read(await _chains_over(tmp_path, CHAIN_EVENTS, hours=48), CHAINS_NOW)
 
-    @pytest.mark.asyncio
-    async def test_empty_db(self, empty_merge_events_conn):
-        """A readable empty window is measured zeros, and a zero-attempt window has no rate."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(empty_merge_events_conn, hours=24, now=now)
+        assert telemetry.chain_items_histogram[4] == ChainBucket(0, 1)
+        assert (telemetry.deep_verifies, telemetry.deep_failures) == (3, 2)
+        assert telemetry.items_landed_via_chain == 4
 
-        assert datum.state is DatumState.FRESH
-        assert datum.as_of == now
-        assert datum.value == {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None}
-        validate_datum(datum, now)
+    async def test_the_window_is_anchored_at_the_given_now(self, tmp_path):
+        # CHAINS_NOW is weeks from the wall clock, so a read that ignored *now*
+        # would count neither row; one that took it counts only the inner one.
+        events = [
+            _verify({'chain_items': 2, 'passed': True}, hours_ago=23.9),
+            _verify({'chain_items': 3, 'passed': False}, hours_ago=24.1),
+        ]
+        telemetry = fresh_read(await _chains_over(tmp_path, events, hours=24), CHAINS_NOW)
 
-    @pytest.mark.asyncio
-    async def test_none_db(self):
-        """A project with no runs.db open has no counts, not zero counts."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(None, hours=24, now=now)
+        assert telemetry.chain_items_histogram == {2: ChainBucket(1, 1)}
 
-        assert datum.state is DatumState.UNKNOWN
-        assert datum.value is None
-        assert datum.as_of is None
-        assert 'no runs.db is open' in (datum.reason or '')
-        validate_datum(datum, now)
+    async def test_a_window_with_no_deep_verifies_is_measured_not_zeros(self, tmp_path):
+        events = [_verify({'chain_items': 1, 'passed': True}), _verify({'chain_items': 1, 'passed': False})]
+        telemetry = fresh_read(await _chains_over(tmp_path, events, hours=24), CHAINS_NOW)
 
-    @pytest.mark.asyncio
-    async def test_a_failed_read_is_unknown_not_zeros(self, tableless_runs_conn):
-        """with_db swallows the OperationalError; its default must still say the read failed."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(tableless_runs_conn, hours=24, now=now)
+        assert telemetry.chain_items_histogram == {1: ChainBucket(1, 2)}
+        assert telemetry.deep_verifies == 0
+        assert telemetry.deep_fail_rate is None
+        assert telemetry.items_landed_per_deep_verify is None
 
-        assert datum.state is DatumState.UNKNOWN
-        assert datum.value is None
-        assert 'speculative-merge events could not be read' in (datum.reason or '')
-        validate_datum(datum, now)
+    async def test_no_runs_db_is_unknown(self):
+        assert_unread(await chains_in_window(_unopened(), hours=24, now=CHAINS_NOW), CHAINS_NOW, 'no runs.db is open')
 
-    @pytest.mark.asyncio
-    async def test_all_hits(self, merge_events_db):
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db, _speculative_events('speculative_merge', 3, now=now), now=now,
-        )
+    async def test_a_failed_read_is_unknown_not_zeros(self, tableless_runs_store):
+        datum = await chains_in_window(tableless_runs_store, hours=24, now=CHAINS_NOW)
 
-        assert datum.value is not None
-        assert datum.value['hit_rate'] == pytest.approx(1.0)
-        assert datum.value['discard_count'] == 0
-
-    @pytest.mark.asyncio
-    async def test_all_discards(self, merge_events_db):
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db, _speculative_events('speculative_discard', 3, now=now), now=now,
-        )
-
-        assert datum.value is not None
-        assert datum.value['hit_rate'] == pytest.approx(0.0)
-        assert datum.value['hit_count'] == 0
-
-
-# ---------------------------------------------------------------------------
-# TestCutoffIso (step-1)
-# ---------------------------------------------------------------------------
-
-class TestCutoffIso:
-    def test_cutoff_iso_uses_provided_now(self):
-        """_cutoff_iso(hours=24, now=fixed_dt) returns (fixed_dt - 24h).isoformat()."""
-        fixed_dt = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
-        expected = (fixed_dt - timedelta(hours=24)).isoformat()
-        result = _cutoff_iso(24, now=fixed_dt)
-        assert result == expected
-
-    def test_cutoff_iso_no_now_uses_current_time(self):
-        """Without now, _cutoff_iso derives its cutoff from the current UTC clock.
-
-        Brackets the real clock read with before/after captures (rather than
-        patching a module-level ``datetime`` symbol) because the no-now branch
-        resolves through ``resolve_now`` in ``dashboard.data.utils``, not a
-        clock read local to ``merge_queue.py``.
-        """
-        before = datetime.now(UTC)
-        result = _cutoff_iso(24)
-        after = datetime.now(UTC)
-
-        result_dt = datetime.fromisoformat(result)
-        lower = before - timedelta(hours=24) - timedelta(seconds=5)
-        upper = after - timedelta(hours=24) + timedelta(seconds=5)
-        assert lower <= result_dt <= upper
-
-
-# ---------------------------------------------------------------------------
-# TestNowThreadingToCutoffIso (step-3)
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize(
-    'fn_under_test',
-    [merge_attempts, speculative_stats],
-    ids=lambda fn: fn.__name__,
-)
-class TestNowThreadingToCutoffIso:
-    @pytest.mark.asyncio
-    async def test_threads_now_to_cutoff_iso(self, fn_under_test, merge_events_db):
-        """fn_under_test passes now to _cutoff_iso, and reads its window ONCE.
-
-        A single captured ``now`` is the proof that ``merge_attempts`` serves
-        the outcome chart and the latency block from one window read.
-        """
-        fixed_now = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
-        captured_nows: list = []
-
-        def mock_cutoff_iso(hours: int, *, now=None) -> str:
-            captured_nows.append(now)
-            return '2020-01-01T00:00:00+00:00'
-
-        async with aiosqlite.connect(str(merge_events_db)) as conn:
-            conn.row_factory = aiosqlite.Row
-            with patch('dashboard.data.merge_queue._cutoff_iso', side_effect=mock_cutoff_iso):
-                await fn_under_test(conn, hours=24, now=fixed_now)
-
-        assert captured_nows == [fixed_now], (
-            f"Expected _cutoff_iso called once with now={fixed_now!r}, got {captured_nows!r}"
-        )
+        assert_unread(datum, CHAINS_NOW, 'deep-chain telemetry', 'OperationalError', 'no such table: events')
 
 
 # ---------------------------------------------------------------------------
@@ -1161,15 +1362,14 @@ class TestNowThreadingToCutoffIso:
 
 
 class TestProjectScopedDbsLabeled:
-    """Tests for app._project_scoped_dbs_labeled."""
+    """Tests for project_dbs.project_scoped_dbs_labeled."""
 
     async def test_returns_pid_db_pairs(self, tmp_path):
         """Returns (str(root), connection|None) pairs, main project first."""
-        from pathlib import Path
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
-        from dashboard.project_dbs import _project_scoped_dbs_labeled
+        from dashboard.project_dbs import project_scoped_dbs_labeled
 
         root_a = tmp_path / 'A'
         root_b = tmp_path / 'B'
@@ -1182,8 +1382,7 @@ class TestProjectScopedDbsLabeled:
         )
         pool = DbPool()
         try:
-            rel = Path('data/orchestrator/runs.db')
-            result = await _project_scoped_dbs_labeled(config, pool, rel)
+            result = await project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 
@@ -1202,11 +1401,10 @@ class TestProjectScopedDbsLabeled:
 
     async def test_deduplicates_duplicate_roots(self, tmp_path):
         """When known_project_roots contains the same path as project_root, only one entry."""
-        from pathlib import Path
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
-        from dashboard.project_dbs import _project_scoped_dbs_labeled
+        from dashboard.project_dbs import project_scoped_dbs_labeled
 
         root_a = tmp_path / 'A'
         root_a.mkdir()
@@ -1217,8 +1415,7 @@ class TestProjectScopedDbsLabeled:
         )
         pool = DbPool()
         try:
-            rel = Path('data/orchestrator/runs.db')
-            result = await _project_scoped_dbs_labeled(config, pool, rel)
+            result = await project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 
@@ -1226,20 +1423,18 @@ class TestProjectScopedDbsLabeled:
         assert result[0][0] == str(config.project_root)
 
     async def test_db_is_none_when_file_missing(self, tmp_path):
-        """Returns None connection when the DB file does not exist."""
-        from pathlib import Path
+        """Returns None connection when the DB file does not exist (no runs.db is created)."""
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
-        from dashboard.project_dbs import _project_scoped_dbs_labeled
+        from dashboard.project_dbs import project_scoped_dbs_labeled
 
         root_a = tmp_path / 'A'
         root_a.mkdir()
         config = DashboardConfig(project_root=root_a)
         pool = DbPool()
         try:
-            rel = Path('data/orchestrator/runs.db')  # file not created
-            result = await _project_scoped_dbs_labeled(config, pool, rel)
+            result = await project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 
@@ -1362,7 +1557,7 @@ class TestBuildPerProjectMergeQueue:
         ):
             conn1.row_factory = aiosqlite.Row
             conn2.row_factory = aiosqlite.Row
-            project_dbs = [('/tmp/A', conn1), ('/tmp/B', conn2)]
+            project_dbs = [ProjectRunsDb('/tmp/A', conn1, db1_path), ProjectRunsDb('/tmp/B', conn2, db2_path)]
             result = await build_per_project_merge_queue(
                 project_dbs, hours=24, now=now,
             )
@@ -1371,9 +1566,10 @@ class TestBuildPerProjectMergeQueue:
         assert isinstance(result, dict)
         assert set(result.keys()) == {'/tmp/A', '/tmp/B'}
 
-        # (b) each value has the expected keys
+        # (b) each value has the expected keys; one attempts Datum, no split outcomes/latency
         for pid_data in result.values():
-            assert set(pid_data.keys()) >= {'depth_timeseries', 'outcomes', 'latency', 'recent', 'speculative'}
+            assert set(pid_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
+            assert not {'outcomes', 'latency'} & set(pid_data.keys())
 
     async def test_per_project_isolation(self, tmp_path):
         """Each project's stats reflect only its own DB rows."""
@@ -1397,7 +1593,7 @@ class TestBuildPerProjectMergeQueue:
         ):
             conn1.row_factory = aiosqlite.Row
             conn2.row_factory = aiosqlite.Row
-            project_dbs = [('/tmp/A', conn1), ('/tmp/B', conn2)]
+            project_dbs = [ProjectRunsDb('/tmp/A', conn1, db1_path), ProjectRunsDb('/tmp/B', conn2, db2_path)]
             result = await build_per_project_merge_queue(
                 project_dbs, hours=24, now=now,
             )
@@ -1428,7 +1624,7 @@ class TestBuildPerProjectMergeQueue:
 
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
-            project_dbs = [('/tmp/A', conn)]
+            project_dbs = [ProjectRunsDb('/tmp/A', conn, db_path)]
             result = await build_per_project_merge_queue(project_dbs, hours=1, now=now)
 
         recent = result['/tmp/A']['recent']
@@ -1443,19 +1639,20 @@ class TestBuildPerProjectMergeQueue:
         from dashboard.data.merge_queue import build_per_project_merge_queue
 
         now = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
-        project_dbs = [('/tmp/nofile', None)]
+        project_dbs = [ProjectRunsDb('/tmp/nofile', None, tmp_path / 'nofile.db')]
         result = await build_per_project_merge_queue(
             project_dbs, hours=24, now=now,
         )
 
         assert '/tmp/nofile' in result
         data = result['/tmp/nofile']
-        assert set(data.keys()) >= {'depth_timeseries', 'outcomes', 'latency', 'recent', 'speculative'}
-        assert data['depth_timeseries'] == {'labels': [], 'values': [], 'bucket_minutes': 15}
-        assert data['outcomes'] == {'labels': [], 'values': []}
-        assert data['latency'] == ZERO_LATENCY
+        assert set(data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
+        assert not {'outcomes', 'latency'} & set(data.keys())
+        assert_unread(data['depth_timeseries'], now, 'no runs.db is open')
+        assert_unread(data['attempts'], now, 'no runs.db is open')
         assert data['recent'] == []
-        for field in ('speculative', 'recent_total'):
+        assert 'speculative' not in data, 'the speculative hit rate is retired (task 10621)'
+        for field in ('chains', 'recent_total'):
             assert data[field].state is DatumState.UNKNOWN, field
             validate_datum(data[field], now)
         assert 'active' not in data, (
@@ -1476,8 +1673,8 @@ class TestBuildPerProjectMergeQueue:
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
             project_dbs = [
-                ('/tmp/real', conn),
-                ('/tmp/none', None),
+                ProjectRunsDb('/tmp/real', conn, db_path),
+                ProjectRunsDb('/tmp/none', None, tmp_path / 'none.db'),
             ]
             result = await build_per_project_merge_queue(
                 project_dbs, hours=24, now=now,
@@ -1488,24 +1685,27 @@ class TestBuildPerProjectMergeQueue:
 
         # None-db entry produces defaults without crashing
         none_data = result['/tmp/none']
-        assert none_data['latency']['with_duration'] == 0
+        assert_unread(none_data['attempts'], now)
         assert none_data['recent'] == []
-        for field in ('speculative', 'recent_total'):
+        for field in ('chains', 'recent_total'):
             assert none_data[field].state is DatumState.UNKNOWN, field
 
         # Real-but-empty entry: its zeros were measured
         real_data = result['/tmp/real']
-        assert set(real_data.keys()) >= {'depth_timeseries', 'outcomes', 'latency', 'recent', 'speculative'}
-        assert real_data['speculative'].state is DatumState.FRESH
-        assert real_data['speculative'].value['total'] == 0
+        assert set(real_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
+        assert not {'outcomes', 'latency'} & set(real_data.keys())
+        assert fresh_read(real_data['attempts'], now).outcome_chart() == {'labels': [], 'values': []}
+        assert real_data['chains'].state is DatumState.FRESH
+        assert real_data['chains'].value.deep_verifies == 0
         assert real_data['recent_total'].state is DatumState.FRESH
         assert real_data['recent_total'].value == 0
         for data in result.values():
-            for field in ('speculative', 'recent_total'):
+            assert 'speculative' not in data, 'the speculative hit rate is retired (task 10621)'
+            for field in ('chains', 'recent_total'):
                 validate_datum(data[field], now)
 
-    async def test_depth_names_the_windows_width_read_or_unread(self, tmp_path):
-        """A real empty project and a (pid, None) project both serve the window's width."""
+    async def test_a_read_depth_is_spaced_at_the_windows_width_an_unread_one_is_unknown(self, tmp_path):
+        """A real empty project counted at the window's width; a (pid, None) one counted nothing."""
         from dashboard.data.merge_queue import build_per_project_merge_queue
 
         now = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
@@ -1514,11 +1714,33 @@ class TestBuildPerProjectMergeQueue:
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
             result = await build_per_project_merge_queue(
-                [('/tmp/real', conn), ('/tmp/none', None)], hours=168, now=now,
+                [ProjectRunsDb('/tmp/real', conn, db_path), ProjectRunsDb('/tmp/none', None, tmp_path / 'none.db')],
+                hours=168, now=now,
             )
 
-        assert result['/tmp/real']['depth_timeseries']['bucket_minutes'] == 60
-        assert result['/tmp/none']['depth_timeseries']['bucket_minutes'] == 60
+        series = fresh_read(result['/tmp/real']['depth_timeseries'], now)
+        assert 'bucket_minutes' not in series
+        starts = [datetime.fromisoformat(label) for label in series['labels']]
+        assert {later - earlier for earlier, later in pairwise(starts)} == {timedelta(minutes=60)}
+        assert_unread(result['/tmp/none']['depth_timeseries'], now)
+
+    async def test_the_landing_rate_reads_the_projects_runs_db_path_not_its_label(self, tmp_path):
+        """A label that names no directory still serves the landings its path records; a train lands once per member."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        store = write_project_runs_db(tmp_path / 'proj', [
+            _done_merge(RATE_NOW - timedelta(hours=3), '11', 'sha-11'),
+            _train_merged(RATE_NOW - timedelta(hours=1), ['12', '13'], 'train-13'),
+        ])
+
+        async with aiosqlite.connect(str(store)) as conn:
+            conn.row_factory = aiosqlite.Row
+            result = await build_per_project_merge_queue(
+                [ProjectRunsDb('not/a/root', conn, store)], hours=24, now=RATE_NOW,
+            )
+
+        series = fresh_read(result['not/a/root']['landing_rate'], RATE_NOW)
+        assert series['values'][-1] == _per_day(3, series)
 
     async def test_the_outcome_total_is_the_latency_attempt_total(self, tmp_path):
         """Sketch #9, second half: one row set behind the donut and the latency."""
@@ -1534,14 +1756,111 @@ class TestBuildPerProjectMergeQueue:
 
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
-            result = await build_per_project_merge_queue([('/tmp/A', conn)], hours=24, now=now)
+            result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/A', conn, db_path)], hours=24, now=now)
 
-        project = result['/tmp/A']
-        latency = project['latency']
+        attempts = fresh_read(result['/tmp/A']['attempts'], now)
+        latency = attempts.latency()
         assert (latency['with_duration'], latency['without_duration']) == (1, 1)
-        assert sum(project['outcomes']['values']) == (
+        assert sum(attempts.outcome_chart()['values']) == (
             latency['with_duration'] + latency['without_duration']
         )
+
+    async def test_the_project_serves_its_windows_deep_chains(self, tmp_path):
+        """The chains leg reads the project's own runs.db over the route's window."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        db_path = _make_db(tmp_path, 'chains.db', [
+            _verify({'chain_items': 2, 'passed': True}),
+            _verify({'chain_items': 1, 'passed': True}),
+            _verify({'chain_items': 1, 'passed': False}),
+            _finalized(1),
+            _finalized(1),
+        ])
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            result = await build_per_project_merge_queue(
+                [ProjectRunsDb('/tmp/A', conn, db_path)], hours=24, now=CHAINS_NOW,
+            )
+
+        telemetry = fresh_read(result['/tmp/A']['chains'], CHAINS_NOW)
+        assert telemetry.deep_verifies == 1
+        assert telemetry.items_landed_via_chain == 2
+
+    async def _build_over(self, tmp_path, events, *, now):
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        db_path = _make_db(tmp_path, 'built.db', events)
+        async with _opened(db_path) as store:
+            result = await build_per_project_merge_queue([store], hours=24, now=now)
+        return result[store.label]
+
+    async def test_an_attempt_with_no_outcome_is_unknown_naming_its_row(self, tmp_path):
+        """The producer always records an outcome, so a row without one is named, not counted."""
+        project = await self._build_over(tmp_path, [
+            _attempt(5, 'done', 100),
+            {'event_type': 'merge_attempt', 'timestamp': ATTEMPTS_NOW - timedelta(minutes=4), 'data': {}},
+            {'event_type': 'merge_verify', 'timestamp': ATTEMPTS_NOW - timedelta(minutes=3),
+             'data': {'chain_items': 1, 'passed': True}},
+        ], now=ATTEMPTS_NOW)
+
+        assert_unread(project['attempts'], ATTEMPTS_NOW, 'merge attempts', 'events row 2', 'no outcome')
+        fresh_read(project['chains'], ATTEMPTS_NOW)
+
+    async def test_a_train_merged_whose_members_are_not_a_list_is_unknown_naming_its_row(self, tmp_path):
+        now = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)
+        project = await self._build_over(tmp_path, [
+            dict(event_type='merge_attempt', timestamp=now - timedelta(hours=2), data={'outcome': 'done'}),
+            dict(event_type='train_merged', timestamp=now - timedelta(hours=1),
+                 data={'train_id': 't1', 'member_task_ids': '10,11'}),
+        ], now=now)
+
+        assert_unread(project['train_throughput'], now, 'train throughput', 'events row 2', 'member_task_ids')
+        fresh_read(project['attempts'], now)
+
+    @pytest.mark.parametrize('raw', ['{not json', '[2, 3]'])
+    async def test_a_merge_verify_whose_data_is_not_a_json_object_is_unknown_naming_its_row(self, tmp_path, raw):
+        project = await self._build_over(tmp_path, [
+            _attempt(5, 'done', 100),
+            {'event_type': 'merge_verify', 'timestamp': ATTEMPTS_NOW - timedelta(minutes=4),
+             'data': {'chain_items': 2, 'passed': True}},
+            {'event_type': 'merge_verify', 'timestamp': ATTEMPTS_NOW - timedelta(minutes=3), 'raw_data': raw},
+        ], now=ATTEMPTS_NOW)
+
+        assert_unread(project['chains'], ATTEMPTS_NOW, 'deep-chain telemetry', 'events row 3')
+        fresh_read(project['attempts'], ATTEMPTS_NOW)
+
+    async def test_an_unreadable_store_serves_every_leg_unknown_and_no_train_events(self, tmp_path):
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
+        db_path = tmp_path / 'tableless.db'
+        sqlite3.connect(str(db_path)).close()
+        async with _opened(db_path) as store:
+            project = (await build_per_project_merge_queue([store], hours=24, now=now))[store.label]
+
+        for field in ('depth_timeseries', 'attempts', 'recent_total', 'train_throughput', 'chains'):
+            assert_unread(project[field], now, 'OperationalError', 'no such table: events')
+        # The landing read opens the file itself, which refuses the empty stub
+        # with the runs.db remedy, not the tasks.db one.
+        assert_unread(project['landing_rate'], now, 'TaskDbUnreadable', 'runs.db')
+        assert 'tasks.db' not in (project['landing_rate'].reason or '')
+        assert (project['recent'], project['train_events']) == ([], [])
+        assert project['runs_db_present'] is True
+
+    async def test_recent_total_is_the_windows_attempt_count(self, tmp_path):
+        """The recent table's total and the donut count the one window's attempts."""
+        project = await self._build_over(tmp_path, [
+            _attempt(60 * 30, 'done', 100),
+            _attempt(9, 'done', 100),
+            _attempt(8, 'conflict', None),
+            _attempt(7, 'superseded', 300),
+        ], now=ATTEMPTS_NOW)
+
+        attempts = fresh_read(project['attempts'], ATTEMPTS_NOW)
+        total = fresh_read(project['recent_total'], ATTEMPTS_NOW)
+        assert total == sum(attempts.outcomes.values()) == 3
+        assert len(project['recent']) <= total
 
     async def test_per_project_queries_run_concurrently(self, tmp_path):
         """All N per-project gathers must run concurrently (peak-in-flight == N).
@@ -1567,7 +1886,7 @@ class TestBuildPerProjectMergeQueue:
         counter = [0]        # mutable via list to allow mutation in closure
         max_in_flight = [0]
 
-        async def fake_merge_attempts(db, *, hours=24, now=None):
+        async def fake_merge_attempt_window(db, *, hours=24, now=None):
             counter[0] += 1
             if counter[0] > max_in_flight[0]:
                 max_in_flight[0] = counter[0]
@@ -1575,7 +1894,7 @@ class TestBuildPerProjectMergeQueue:
                 all_entered.set()
             await release.wait()
             counter[0] -= 1
-            return await merge_attempts(None, hours=hours, now=now)
+            return await merge_attempt_window(_unopened(), hours=hours, now=now)
 
         async with (
             aiosqlite.connect(str(db_paths[0])) as c0,
@@ -1585,11 +1904,14 @@ class TestBuildPerProjectMergeQueue:
             c0.row_factory = aiosqlite.Row
             c1.row_factory = aiosqlite.Row
             c2.row_factory = aiosqlite.Row
-            project_dbs = [(f'/tmp/P{i}', c) for i, c in enumerate([c0, c1, c2])]
+            project_dbs = [
+                ProjectRunsDb(f'/tmp/P{i}', c, path)
+                for i, (c, path) in enumerate(zip([c0, c1, c2], db_paths, strict=True))
+            ]
 
             with patch(
-                'dashboard.data.merge_queue.merge_attempts',
-                new=fake_merge_attempts,
+                'dashboard.data.merge_queue.merge_attempt_window',
+                new=fake_merge_attempt_window,
             ):
                 task = asyncio.create_task(
                     build_per_project_merge_queue(
@@ -1635,14 +1957,15 @@ class TestBuildPerProjectMergeQueue:
                 'data': {'outcome': 'done'},
                 'duration_ms': 100,
             }
-            for day, count in per_day.items()
-            for i in range(count)
+            for day, count in reversed(per_day.items())
+            for i in reversed(range(count))
         ]
+        # The producer appends, so a later merge has a higher id: oldest first.
         db_path = _make_db(tmp_path, 'spread.db', events)
 
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
-            result = await build_per_project_merge_queue([('/tmp/P', conn)], hours=hours, now=now)
+            result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/P', conn, db_path)], hours=hours, now=now)
 
         project = result['/tmp/P']
         assert [r['task_id'] for r in project['recent']] == expected_ids
@@ -1664,13 +1987,14 @@ class TestBuildPerProjectMergeQueue:
                 'data': {'outcome': 'done'},
                 'duration_ms': 500 + i,
             }
-            for i in range(burst)
+            for i in reversed(range(burst))
         ]
+        # The producer appends, so a later merge has a higher id: oldest first.
         db_path = _make_db(tmp_path, 'burst.db', events)
 
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
-            result = await build_per_project_merge_queue([('/tmp/P', conn)], hours=24, now=now)
+            result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/P', conn, db_path)], hours=24, now=now)
 
         project = result['/tmp/P']
         assert [r['task_id'] for r in project['recent']] == [
@@ -1680,8 +2004,12 @@ class TestBuildPerProjectMergeQueue:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('leg, field, sibling', [
-        ('speculative_stats', 'speculative', 'recent_total'),
-        ('recent_merges', 'recent_total', 'speculative'),
+        ('recent_of', 'recent_total', 'attempts'),
+        ('depth_of', 'depth_timeseries', 'attempts'),
+        ('attempts_of', 'attempts', 'depth_timeseries'),
+        ('train_throughput_stats', 'train_throughput', 'recent_total'),
+        ('landing_rate', 'landing_rate', 'recent_total'),
+        ('chains_in_window', 'chains', 'recent_total'),
     ])
     async def test_a_raising_leg_serves_unknown_not_zeros(self, tmp_path, leg, field, sibling):
         """A leg that raises is a hole in its own field; its siblings stay measured."""
@@ -1690,13 +2018,14 @@ class TestBuildPerProjectMergeQueue:
         now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
         db_path = _make_db(tmp_path, 'raising.db', [])
 
+        mock = AsyncMock if asyncio.iscoroutinefunction(getattr(merge_queue, leg)) else Mock
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
             with patch(
                 f'dashboard.data.merge_queue.{leg}',
-                new=AsyncMock(side_effect=RuntimeError('boom')),
+                new=mock(side_effect=RuntimeError('boom')),
             ):
-                result = await build_per_project_merge_queue([('/tmp/P', conn)], hours=24, now=now)
+                result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/P', conn, db_path)], hours=24, now=now)
 
         project = result['/tmp/P']
         assert project[field].state is DatumState.UNKNOWN
@@ -1705,6 +2034,62 @@ class TestBuildPerProjectMergeQueue:
         assert project[sibling].state is DatumState.FRESH
         for served in (field, sibling):
             validate_datum(project[served], now)
+
+    @pytest.mark.asyncio
+    async def test_the_merge_attempt_read_serves_its_three_projections_once(self, tmp_path):
+        """Depth, the outcome chart and the recent table are one read of the window (decision 8)."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
+        db_path = _make_db(tmp_path, 'once.db', [
+            {
+                'event_type': 'merge_attempt', 'timestamp': now - timedelta(minutes=5),
+                'task_id': '7', 'run_id': 'run-7', 'data': {'outcome': 'done'}, 'duration_ms': 100,
+            },
+        ])
+        built = []
+        constructor = merge_queue.merge_attempts_in_window
+
+        def counted(**window):
+            built.append(window)
+            return constructor(**window)
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            with patch('dashboard.data.merge_queue.merge_attempts_in_window', new=counted):
+                result = await build_per_project_merge_queue(
+                    [ProjectRunsDb('/tmp/P', conn, db_path)], hours=24, now=now,
+                )
+
+        project = result['/tmp/P']
+        assert len(built) == 1, built
+        assert sum(fresh_read(project['depth_timeseries'], now)['values']) == 1
+        assert fresh_read(project['attempts'], now).outcomes == {'done': 1}
+        assert [row['task_id'] for row in project['recent']] == ['7']
+        assert fresh_read(project['recent_total'], now) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_raising_merge_attempt_read_is_a_hole_in_its_three_projections(self, tmp_path):
+        """The one read behind depth, attempts and recent fails all three; the other legs stay measured."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
+        db_path = _make_db(tmp_path, 'raising-window.db', [])
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            with patch(
+                'dashboard.data.merge_queue.merge_attempt_window',
+                new=AsyncMock(side_effect=RuntimeError('boom')),
+            ):
+                result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/P', conn, db_path)], hours=24, now=now)
+
+        project = result['/tmp/P']
+        assert project['recent'] == []
+        for field in ('depth_timeseries', 'attempts', 'recent_total'):
+            assert_unread(project[field], now, '/tmp/P', 'RuntimeError: boom')
+        for sibling in ('chains', 'train_throughput', 'landing_rate'):
+            fresh_read(project[sibling], now)
 
     @pytest.mark.asyncio
     async def test_the_whole_project_fallback_serves_unknown(self, tmp_path):
@@ -1720,36 +2105,60 @@ class TestBuildPerProjectMergeQueue:
                 'dashboard.data.merge_queue.safe_gather_result',
                 side_effect=RuntimeError('boom'),
             ):
-                result = await build_per_project_merge_queue([('/tmp/P', conn)], hours=24, now=now)
+                result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/P', conn, db_path)], hours=24, now=now)
 
         project = result['/tmp/P']
         assert project['recent'] == []
-        for field in ('speculative', 'recent_total'):
+        assert project['runs_db_present'] is True, 'a project whose build raised had a db'
+        assert 'speculative' not in project, 'the speculative hit rate is retired (task 10621)'
+        for field in (
+            'recent_total', 'depth_timeseries', 'attempts', 'train_throughput',
+            'landing_rate', 'chains',
+        ):
             assert project[field].state is DatumState.UNKNOWN, field
+            assert '/tmp/P' in (project[field].reason or ''), field
             assert 'RuntimeError: boom' in (project[field].reason or ''), field
             validate_datum(project[field], now)
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('failing, failure', [
-        ('queue_depth_timeseries', AsyncMock(side_effect=RuntimeError('boom'))),
-        ('safe_gather_result', MagicMock(side_effect=RuntimeError('boom'))),
-    ], ids=['depth-leg-raises', 'whole-project-fails'])
-    async def test_an_unread_depth_still_names_the_windows_width(self, tmp_path, failing, failure):
-        """Both fallbacks serve the window's bucket width beside their empty series."""
+    async def test_a_root_with_no_runs_db_file_is_absent_not_unreadable(self, tmp_path):
+        """No file serves ``runs_db_present`` False; a file that did not open stays present."""
         from dashboard.data.merge_queue import build_per_project_merge_queue
 
         now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
-        hours = 168
-        db_path = _make_db(tmp_path, 'unread_depth.db', [])
+        db_path = _make_db(tmp_path, 'real.db', [])
 
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
-            with patch(f'dashboard.data.merge_queue.{failing}', new=failure):
-                result = await build_per_project_merge_queue([('/tmp/P', conn)], hours=hours, now=now)
+            result = await build_per_project_merge_queue(
+                [
+                    ProjectRunsDb('/tmp/real', conn, db_path),
+                    ProjectRunsDb('/tmp/nofile', None, tmp_path / 'nofile.db'),
+                    ProjectRunsDb('/tmp/unopenable', None, tmp_path / 'unopenable.db'),
+                ],
+                hours=24, now=now, runs_db_absent=frozenset({'/tmp/nofile'}),
+            )
 
-        assert result['/tmp/P']['depth_timeseries'] == {
-            'labels': [], 'values': [], 'bucket_minutes': _bucket_minutes_for_window(hours),
-        }
+        presence = {pid: project['runs_db_present'] for pid, project in result.items()}
+        assert presence == {'/tmp/real': True, '/tmp/nofile': False, '/tmp/unopenable': True}
+        absent = result['/tmp/nofile']
+        assert 'speculative' not in absent, 'the speculative hit rate is retired (task 10621)'
+        for field in (
+            'depth_timeseries', 'attempts', 'recent_total', 'train_throughput',
+            'landing_rate', 'chains',
+        ):
+            assert_unread(absent[field], now, 'no runs.db file')
+        assert (absent['recent'], absent['train_events']) == ([], [])
+        assert_unread(result['/tmp/unopenable']['attempts'], now, 'no runs.db is open')
+        fresh_read(result['/tmp/real']['attempts'], now)
+
+    async def test_absence_is_never_assumed(self, tmp_path):
+        """A caller that names no absent root leaves every None db present, so unread."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
+        result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/x', None, tmp_path / 'x.db')], hours=24, now=now)
+
+        assert result['/tmp/x']['runs_db_present'] is True
 
     @pytest.mark.asyncio
     async def test_cancelled_error_from_sub_query_propagates(self, tmp_path):
@@ -1774,11 +2183,11 @@ class TestBuildPerProjectMergeQueue:
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
             with patch(
-                'dashboard.data.merge_queue.queue_depth_timeseries',
+                'dashboard.data.merge_queue.merge_attempt_window',
                 side_effect=_raise_cancelled,
             ), pytest.raises(asyncio.CancelledError):
                 await build_per_project_merge_queue(
-                    [('/tmp/P', conn)],
+                    [ProjectRunsDb('/tmp/P', conn, db_path)],
                     hours=24,
                     now=now,
                 )
@@ -1819,8 +2228,7 @@ class TestRecentTrainEvents:
 
         db_path = _make_db(tmp_path, 'train_events.db', events)
 
-        async with aiosqlite.connect(str(db_path)) as db:
-            db.row_factory = aiosqlite.Row
+        async with _opened(db_path) as db:
             result = await recent_train_events(db, now=now)
 
         assert len(result) == 4, f'Expected 4 train_* rows, got {len(result)}: {result}'
@@ -1841,7 +2249,7 @@ class TestRecentTrainEvents:
         """Passing db=None returns [] without raising."""
         from dashboard.data.merge_queue import recent_train_events
 
-        result = await recent_train_events(None)
+        result = await recent_train_events(_unopened())
         assert result == []
 
     async def test_hours_window_excludes_old_events(self, tmp_path) -> None:
@@ -1867,8 +2275,7 @@ class TestRecentTrainEvents:
         ]
         db_path = _make_db(tmp_path, 'train_window.db', events)
 
-        async with aiosqlite.connect(str(db_path)) as db:
-            db.row_factory = aiosqlite.Row
+        async with _opened(db_path) as db:
             result = await recent_train_events(db, hours=168, now=now)
 
         assert len(result) == 1, f'Expected 1 recent event, got {len(result)}'
@@ -1891,11 +2298,55 @@ class TestRecentTrainEvents:
         ]
         db_path = _make_db(tmp_path, 'train_limit.db', events)
 
-        async with aiosqlite.connect(str(db_path)) as db:
-            db.row_factory = aiosqlite.Row
+        async with _opened(db_path) as db:
             result = await recent_train_events(db, limit=3, now=now)
 
         assert len(result) == 3, f'Expected 3 results (limit=3), got {len(result)}'
+
+    async def test_each_row_serves_its_badge_detail_and_iso_timestamp(self, tmp_path) -> None:
+        """The server decides a row's badge and detail, so the client spells no event type."""
+        from dashboard.data.merge_queue import recent_train_events
+
+        now = datetime(2026, 5, 28, 12, 0, 0, tzinfo=UTC)
+        rows = [
+            ('train_started', {'train_id': 't'}),
+            ('train_member_deferred', {'train_id': 't', 'deferred_reason': 'conflict on a.py'}),
+            ('train_member_deferred', {'train_id': 't'}),
+            ('train_merged', {'train_id': 't', 'member_task_ids': ['a', 'b']}),
+            ('train_derailed', {'train_id': 't', 'derail_reason': 'verify failed'}),
+            ('train_derailed', {'train_id': 't'}),
+        ]
+        stamps = [now - timedelta(hours=1, minutes=len(rows) - i) for i in range(len(rows))]
+        db_path = _make_db(tmp_path, 'train_badges.db', [
+            dict(event_type=etype, timestamp=at, task_id='5', run_id='run-5', data=data)
+            for (etype, data), at in zip(rows, stamps, strict=True)
+        ])
+
+        async with _opened(db_path) as db:
+            result = await recent_train_events(db, now=now)
+
+        oldest_first = list(reversed(result))
+        assert [(r['event_type'], r['badge'], r['detail']) for r in oldest_first] == [
+            ('train_started', 'info', '—'),
+            ('train_member_deferred', 'warn', 'deferred: conflict on a.py'),
+            ('train_member_deferred', 'warn', 'deferred: —'),
+            ('train_merged', 'ok', 'members: a, b'),
+            ('train_derailed', 'bad', 'reason: verify failed'),
+            ('train_derailed', 'bad', 'reason: —'),
+        ]
+        assert [r['timestamp'] for r in oldest_first] == [at.isoformat() for at in stamps]
+        for row in result:
+            assert merge_queue.TrainEventBadge(row['badge']) == row['badge']
+            assert (row['task_id'], row['run_id']) == ('5', 'run-5')
+
+
+def test_every_train_lifecycle_type_has_a_badge():
+    """A train event type the read model lists is never served without a badge."""
+    badges = merge_queue.TRAIN_EVENT_BADGE
+    missing = [member for member in TRAIN_LIFECYCLE if member not in badges]
+    assert missing == [], f'TRAIN_EVENT_BADGE has no badge for {missing}'
+    assert all(isinstance(badge, merge_queue.TrainEventBadge) for badge in badges.values())
+    assert badges[EventType.train_merged] is merge_queue.TrainEventBadge.ok
 
 
 # ---------------------------------------------------------------------------
@@ -1944,7 +2395,7 @@ class TestRecentFollowsTheWindow:
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
             result = await build_per_project_merge_queue(
-                [(pid, conn)],
+                [ProjectRunsDb(pid, conn, db_path)],
                 hours=24,
                 now=now,
             )
@@ -2057,64 +2508,22 @@ class TestNormalizeLiveEntry:
 # imports at the top of this module.
 
 
-class _PerPortHandler:
-    """Mock httpx handler dispatching per-port behaviour for MCP calls.
-
-    ``snapshot_responses`` maps port → snapshot dict (the inner result of get_merge_queue).
-    ``fail_ports`` raise httpx.ConnectError.
-    ``slow_ports`` sleep before responding (drives the timeout path).
-    ``stall_ports`` BLOCK the loop thread (``time.sleep``) once per cold
-    probe, on its ``initialize`` leg — a starved xdist worker: host wall
-    clock moves while the loop cannot run.
-    Unlike ``slow_ports`` (an in-loop await), a stall cannot move a
-    shared/src/shared/testing_virtual_clock.py::virtual_clock_test loop clock.
-    """
-
-    def __init__(
-        self,
-        snapshot_responses: dict[int, dict] | None = None,
-        *,
-        fail_ports: set[int] | None = None,
-        slow_ports: dict[int, float] | None = None,
-        stall_ports: dict[int, float] | None = None,
-    ):
-        self.snapshot_responses = snapshot_responses or {}
-        self.fail_ports = fail_ports or set()
-        self.slow_ports = slow_ports or {}
-        self.stall_ports = stall_ports or {}
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        port = request.url.port
-        assert port is not None
-        body = json.loads(request.content)
-        method = body.get('method', '')
-        request_id = body.get('id', 1)
-        if port in self.stall_ports and method == 'initialize':
-            time.sleep(self.stall_ports[port])
-        if port in self.fail_ports:
-            raise httpx.ConnectError('refused')
-        if port in self.slow_ports:
-            await asyncio.sleep(self.slow_ports[port])
-        if method == 'initialize':
-            return mcp_init_response(request_id)
-        if method.startswith('notifications/'):
-            return mcp_notify_response()
-        # tools/call → return snapshot
-        inner = self.snapshot_responses.get(port, {'entries': [], 'depth': 0})
-        return mcp_tool_response(inner, request_id)
+def _handler(
+    snapshot_responses: dict[int, object] | None = None, **knobs,
+) -> PerPortMcpHandler:
+    """Escalation MCP servers answering get_merge_queue with the port's snapshot."""
+    return PerPortMcpHandler(
+        replies=snapshot_responses, default_reply={'entries': [], 'depth': 0}, **knobs,
+    )
 
 
 @pytest.fixture(autouse=False)
 def _clean_live_sessions():
     """Reset mcp_tool_call session cache before/after live-queue tests."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     reset_sessions()
     yield
     reset_sessions()
-
-
-def _live_urls(*ports: int) -> dict[str, str]:
-    return {f'proj{p}': f'http://127.0.0.1:{p}/mcp' for p in ports}
 
 
 def _snapshot(entries: list) -> dict:
@@ -2148,10 +2557,10 @@ class TestFetchLiveMergeQueues:
             {'task_id': '99', 'branch': 'task/99', 'state': 'queued', 'age_secs': 30.0,
              'position': 1, 'waiter_alive': True},
         ]
-        handler = _PerPortHandler({8200: _snapshot(entries)})
+        handler = _handler({8200: _snapshot(entries)})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8200))
+            result = await fetch_live_merge_queues(client, escalation_urls(8200))
 
         assert 'proj8200' in result
         proj = result['proj8200']
@@ -2176,10 +2585,10 @@ class TestFetchLiveMergeQueues:
             {'task_id': '3112', 'branch': 'task/3112-retry', 'state': 'queued',
              'age_secs': 300.0, 'position': 2, 'waiter_alive': True},
         ]
-        handler = _PerPortHandler({8201: _snapshot(entries)})
+        handler = _handler({8201: _snapshot(entries)})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8201))
+            result = await fetch_live_merge_queues(client, escalation_urls(8201))
 
         proj = result['proj8201']
         assert proj['reachable'] is True
@@ -2199,10 +2608,10 @@ class TestFetchLiveMergeQueues:
         """
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
-        handler = _PerPortHandler({8202: _snapshot([])})
+        handler = _handler({8202: _snapshot([])})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8202))
+            result = await fetch_live_merge_queues(client, escalation_urls(8202))
 
         proj = result['proj8202']
         assert proj['reachable'] is True
@@ -2218,10 +2627,10 @@ class TestFetchLiveMergeQueues:
              'age_secs': 5.0, 'position': 0, 'waiter_alive': True},
         ]
         entries_8211 = []  # authoritative empty
-        handler = _PerPortHandler({8210: _snapshot(entries_8210), 8211: _snapshot(entries_8211)})
+        handler = _handler({8210: _snapshot(entries_8210), 8211: _snapshot(entries_8211)})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8210, 8211))
+            result = await fetch_live_merge_queues(client, escalation_urls(8210, 8211))
 
         assert set(result) == {'proj8210', 'proj8211'}
         assert result['proj8210']['reachable'] is True
@@ -2243,18 +2652,23 @@ class TestFetchLiveMergeQueuesFailure:
         """(a) Connect error → {reachable: False, entries: [], error present}."""
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
-        handler = _PerPortHandler(
+        handler = _handler(
             {8300: _snapshot([])},
             fail_ports={8301},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8300, 8301))
+            result = await fetch_live_merge_queues(client, escalation_urls(8300, 8301))
 
         assert result['proj8300']['reachable'] is True   # control: this one is up
         assert result['proj8301']['reachable'] is False
         assert result['proj8301']['entries'] == []
-        assert 'error' in result['proj8301']
+        assert 'ConnectError' in result['proj8301']['error']
+        assert result['proj8301']['failure'] == 'unreachable'
+        assert result['proj8301']['metrics'] is None
+        datum = result['proj8301']['verifying_now']
+        assert datum.state is DatumState.UNKNOWN
+        assert result['proj8301']['error'] in (datum.reason or '')
 
     @virtual_clock_test
     async def test_timeout_yields_unreachable(self, _clean_live_sessions):
@@ -2268,7 +2682,7 @@ class TestFetchLiveMergeQueuesFailure:
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
         probe_deadline = 0.05
-        handler = _PerPortHandler(
+        handler = _handler(
             {8300: _snapshot([])},
             slow_ports={8302: 0.5},
             stall_ports={8300: 2 * probe_deadline},
@@ -2276,12 +2690,13 @@ class TestFetchLiveMergeQueuesFailure:
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await fetch_live_merge_queues(
-                client, _live_urls(8300, 8302), per_call_timeout=probe_deadline,
+                client, escalation_urls(8300, 8302), per_call_timeout=probe_deadline,
             )
 
         assert result['proj8300']['reachable'] is True
         assert result['proj8302']['reachable'] is False
         assert 'error' in result['proj8302']
+        assert result['proj8302']['failure'] == 'deadline'
 
     @pytest.mark.asyncio
     async def test_error_result_yields_unreachable(self, _clean_live_sessions):
@@ -2289,28 +2704,48 @@ class TestFetchLiveMergeQueuesFailure:
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
         error_result = {'error': 'Merge queue not available — orchestrator not running'}
-        handler = _PerPortHandler({8303: error_result})
+        handler = _handler({8303: error_result})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8303))
+            result = await fetch_live_merge_queues(client, escalation_urls(8303))
 
         proj = result['proj8303']
         assert proj['reachable'] is False
         assert proj['entries'] == []    # AC3: no fabricated rows
-        assert 'error' in proj
+        assert proj['error'] == error_result['error']
+        assert proj['failure'] == 'bad_reply'
+        assert error_result['error'] in (proj['verifying_now'].reason or '')
+
+    @pytest.mark.asyncio
+    async def test_a_non_dict_entry_yields_a_bad_reply(self, _clean_live_sessions):
+        from dashboard.data.merge_queue import fetch_live_merge_queues
+
+        handler = _handler({8304: {'entries': [{'task_id': '1'}, 'not-an-entry']}})
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await fetch_live_merge_queues(client, escalation_urls(8304))
+
+        proj = result['proj8304']
+        assert proj == {
+            'entries': [], 'reachable': False, 'metrics': None,
+            'error': proj['error'], 'failure': 'bad_reply',
+            'verifying_now': proj['verifying_now'],
+        }
+        assert 'entry 1 ' in proj['error']
+        assert proj['verifying_now'].state is DatumState.UNKNOWN
 
     @pytest.mark.asyncio
     async def test_all_known_labels_present_on_mixed_failures(self, _clean_live_sessions):
         """All project labels appear in the result regardless of per-call failure."""
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
-        handler = _PerPortHandler(
+        handler = _handler(
             {8310: _snapshot([])},
             fail_ports={8311, 8312},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8310, 8311, 8312))
+            result = await fetch_live_merge_queues(client, escalation_urls(8310, 8311, 8312))
 
         assert set(result) == {'proj8310', 'proj8311', 'proj8312'}
 
@@ -2319,10 +2754,10 @@ class TestFetchLiveMergeQueuesFailure:
         """AC3: unreachable orchestrator → entries=[], NOT the fallback approximation rows."""
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
-        handler = _PerPortHandler({}, fail_ports={8313})
+        handler = _handler({}, fail_ports={8313})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8313))
+            result = await fetch_live_merge_queues(client, escalation_urls(8313))
 
         assert result['proj8313']['entries'] == []
         assert result['proj8313']['reachable'] is False
@@ -2422,60 +2857,49 @@ class TestResolveActive:
 # TestTrainThroughputStats — step-6 RED / step-7+ GREEN
 # ---------------------------------------------------------------------------
 
-_TRAIN_THROUGHPUT_DEFAULT_KEYS = {
-    'trains_landed',
-    'tasks_landed_via_trains',
-    'train_verifies_per_landed_task',
-    'baseline_solo_landed',
-    'baseline_verifies_per_landed_task',
-    'verifies_per_landed_task_delta',
-    'train_cas_retry_rate',
-    'baseline_cas_retry_rate',
-    'cas_retry_rate_delta',
-    'improved',
-}
+_TRAIN_THROUGHPUT_KEYS = set(merge_queue.TrainThroughput.__annotations__)
 
 
 @pytest.mark.asyncio
 class TestTrainThroughputStats:
-    """Tests for train_throughput_stats(db, *, hours=24, now=None) -> dict.
+    """Tests for train_throughput_stats(db, *, hours=24, now=None) -> Datum[TrainThroughput].
 
-    step-6: default contract (None / empty DB → all-zeros).
+    step-6: an unread runs.db is unknown; a readable empty one is measured zeros.
     step-8: verifies-per-landed-task counting.
     step-10: CAS-retry rate.
     step-12: aggregator wiring.
     """
 
-    async def test_none_db_returns_all_zeros_default(self):
-        """train_throughput_stats(None) returns the all-zeros default dict."""
+    async def test_none_db_is_unknown(self):
+        """A project with no runs.db open has no throughput, not an all-zeros one."""
         from dashboard.data.merge_queue import train_throughput_stats
 
-        result = await train_throughput_stats(None)
+        now = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)
+        assert_unread(await train_throughput_stats(_unopened(), now=now), now, 'no runs.db is open')
 
-        assert set(result.keys()) == _TRAIN_THROUGHPUT_DEFAULT_KEYS, (
-            f"expected keys {_TRAIN_THROUGHPUT_DEFAULT_KEYS}, got: {set(result.keys())}"
+    async def test_a_failed_read_is_unknown(self, tableless_runs_store):
+        """An unreadable store is UNKNOWN naming the failure, never measured zeros."""
+        from dashboard.data.merge_queue import train_throughput_stats
+
+        now = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)
+        assert_unread(
+            await train_throughput_stats(tableless_runs_store, now=now), now,
+            'train throughput', 'OperationalError', 'no such table: events',
         )
-        assert result['trains_landed'] == 0
-        assert result['tasks_landed_via_trains'] == 0
-        assert result['train_verifies_per_landed_task'] == 0.0
-        assert result['baseline_solo_landed'] == 0
-        assert result['baseline_verifies_per_landed_task'] == 0.0
-        assert result['verifies_per_landed_task_delta'] == 0.0
-        assert result['train_cas_retry_rate'] == 0.0
-        assert result['baseline_cas_retry_rate'] == 0.0
-        assert result['cas_retry_rate_delta'] == 0.0
-        assert result['improved'] is False
 
-    async def test_empty_db_returns_all_zeros_default(self, tmp_path):
-        """train_throughput_stats(db) on an empty events table returns the all-zeros default."""
+    async def test_a_readable_empty_window_is_measured_zeros(self, tmp_path):
+        """A readable empty events table is a measured all-zeros window."""
         from dashboard.data.merge_queue import train_throughput_stats
 
         db_path = _make_db(tmp_path, 'empty.db', [])
-        async with aiosqlite.connect(str(db_path)) as conn:
-            conn.row_factory = aiosqlite.Row
-            result = await train_throughput_stats(conn)
+        async with _opened(db_path) as store:
+            datum = await train_throughput_stats(store)
 
-        assert set(result.keys()) == _TRAIN_THROUGHPUT_DEFAULT_KEYS
+        assert datum.state is DatumState.FRESH
+        assert datum.freshness_bound_seconds == merge_queue.RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
+        result = datum.value
+        assert result is not None
+        assert set(result.keys()) == _TRAIN_THROUGHPUT_KEYS
         assert result['trains_landed'] == 0
         assert result['tasks_landed_via_trains'] == 0
         assert result['train_verifies_per_landed_task'] == 0.0
@@ -2542,9 +2966,8 @@ class TestTrainThroughputStats:
             ),
         ]
         db_path = _make_db(tmp_path, 'verifies.db', events)
-        async with aiosqlite.connect(str(db_path)) as conn:
-            conn.row_factory = aiosqlite.Row
-            result = await train_throughput_stats(conn, hours=24, now=now)
+        async with _opened(db_path) as store:
+            result = fresh_read(await train_throughput_stats(store, hours=24, now=now), now)
 
         assert result['trains_landed'] == 1
         assert result['tasks_landed_via_trains'] == 2
@@ -2628,9 +3051,8 @@ class TestTrainThroughputStats:
             ),
         ]
         db_path = _make_db(tmp_path, 'cas_retry.db', events)
-        async with aiosqlite.connect(str(db_path)) as conn:
-            conn.row_factory = aiosqlite.Row
-            result = await train_throughput_stats(conn, hours=24, now=now)
+        async with _opened(db_path) as store:
+            result = fresh_read(await train_throughput_stats(store, hours=24, now=now), now)
 
         assert result['tasks_landed_via_trains'] == 2
         assert result['baseline_solo_landed'] == 2
@@ -2656,19 +3078,19 @@ class TestAggregatorTrainThroughput:
 
     Verifies:
     - each project result dict contains a 'train_throughput' key
-    - its value is the train_throughput_stats dict (all-zeros for empty/None db)
+    - its value is the train_throughput_stats Datum (unknown for a None db)
     - populated with a train_merged row: trains_landed=1, tasks_landed=2
     """
 
-    async def test_none_db_includes_train_throughput_zeros(self):
-        """db=None project includes train_throughput with all-zeros default."""
+    async def test_none_db_train_throughput_is_unknown(self, tmp_path):
+        """A db=None project's train_throughput is an unknown Datum, not all-zeros."""
         from datetime import UTC, datetime
 
         from dashboard.data.merge_queue import build_per_project_merge_queue
 
         now = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)
         result = await build_per_project_merge_queue(
-            [('/tmp/proj-none', None)],
+            [ProjectRunsDb('/tmp/proj-none', None, tmp_path / 'proj-none.db')],
             hours=24,
             now=now,
         )
@@ -2676,10 +3098,7 @@ class TestAggregatorTrainThroughput:
         assert 'train_throughput' in result['/tmp/proj-none'], (
             "expected 'train_throughput' key in per-project result (got None-db path)"
         )
-        tt = result['/tmp/proj-none']['train_throughput']
-        assert tt['trains_landed'] == 0
-        assert tt['tasks_landed_via_trains'] == 0
-        assert tt['improved'] is False
+        assert_unread(result['/tmp/proj-none']['train_throughput'], now, 'no runs.db is open')
 
     async def test_populated_db_includes_train_throughput(self, tmp_path):
         """DB with a train_merged row → train_throughput has trains_landed=1."""
@@ -2702,7 +3121,7 @@ class TestAggregatorTrainThroughput:
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
             result = await build_per_project_merge_queue(
-                [('/tmp/proj-train', conn)],
+                [ProjectRunsDb('/tmp/proj-train', conn, db_path)],
                 hours=24,
                 now=now,
             )
@@ -2710,7 +3129,7 @@ class TestAggregatorTrainThroughput:
         assert 'train_throughput' in result['/tmp/proj-train'], (
             "expected 'train_throughput' key in per-project result"
         )
-        tt = result['/tmp/proj-train']['train_throughput']
+        tt = fresh_read(result['/tmp/proj-train']['train_throughput'], now)
         assert tt['trains_landed'] == 1
         assert tt['tasks_landed_via_trains'] == 2
 
@@ -2735,78 +3154,77 @@ _SAMPLE_METRICS = {
 }
 
 
-class TestProbeLiveOneMetrics:
-    """_probe_live_one and fetch_live_merge_queues must preserve the 'metrics' block.
+class TestProjectLiveQueue:
+    """project_live_queue: one get_merge_queue reply, two projections."""
 
-    RED until step-08 GREEN extends _probe_live_one to keep result['metrics'].
-    """
-
-    @pytest.mark.asyncio
-    async def test_probe_live_one_preserves_metrics_key(self, _clean_live_sessions):
-        """_probe_live_one returns 'metrics' when snapshot contains it."""
-        from dashboard.data.merge_queue import _probe_live_one
-
-        snap = _snapshot_with_metrics([], _SAMPLE_METRICS)
-        handler = _PerPortHandler({8400: snap})
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await _probe_live_one(client, 'http://127.0.0.1:8400', timeout=5.0)
-
-        assert result['reachable'] is True
-        assert 'metrics' in result, (
-            f"_probe_live_one must carry through the snapshot 'metrics' key; "
-            f"got keys: {list(result.keys())}"
-        )
-        assert result['metrics'] == _SAMPLE_METRICS
-
-    @pytest.mark.asyncio
-    async def test_probe_live_one_metrics_with_entries(self, _clean_live_sessions):
-        """'metrics' is preserved when entries are present too."""
-        from dashboard.data.merge_queue import _probe_live_one
+    def test_entries_are_normalized_and_same_task_entries_both_kept(self):
+        from dashboard.data.merge_queue import project_live_queue
 
         entries = [
-            {'task_id': '7', 'branch': 'task/7', 'state': 'queued',
-             'age_secs': 10.0, 'position': 1, 'waiter_alive': True},
+            {'task_id': '3112', 'branch': 'task/3112', 'state': 'queued',
+             'age_secs': 14400, 'position': 1, 'worktree': '/w'},
+            {'task_id': '3112', 'branch': 'task/3112-retry', 'state': 'queued'},
         ]
-        snap = _snapshot_with_metrics(entries, _SAMPLE_METRICS)
-        handler = _PerPortHandler({8401: snap})
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await _probe_live_one(client, 'http://127.0.0.1:8401', timeout=5.0)
+        live = project_live_queue(_snapshot(entries), now=QUEUE_NOW)
 
-        assert result['reachable'] is True
-        assert len(result['entries']) == 1
-        assert 'metrics' in result
-        assert result['metrics']['retries_per_landing'] == 1.5
+        assert live['reachable'] is True
+        assert live['entries'] == [
+            {'task_id': '3112', 'branch': 'task/3112', 'state': 'queued',
+             'age_secs': 14400.0, 'position': 1, 'waiter_alive': True},
+            {'task_id': '3112', 'branch': 'task/3112-retry', 'state': 'queued',
+             'age_secs': None, 'position': 0, 'waiter_alive': True},
+        ]
 
-    @pytest.mark.asyncio
-    async def test_probe_live_one_metrics_none_when_absent(self, _clean_live_sessions):
-        """When snapshot has no 'metrics', result['metrics'] is None (safe default)."""
-        from dashboard.data.merge_queue import _probe_live_one
+    def test_metrics_are_carried(self):
+        from dashboard.data.merge_queue import project_live_queue
 
-        snap = _snapshot([])  # no 'metrics' key
-        handler = _PerPortHandler({8402: snap})
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await _probe_live_one(client, 'http://127.0.0.1:8402', timeout=5.0)
+        live = project_live_queue(_snapshot_with_metrics([], _SAMPLE_METRICS), now=QUEUE_NOW)
+        assert live['metrics'] == _SAMPLE_METRICS
 
-        assert result['reachable'] is True
-        assert 'metrics' in result
-        assert result['metrics'] is None
+    def test_metrics_are_none_when_absent(self):
+        from dashboard.data.merge_queue import project_live_queue
 
-    @pytest.mark.asyncio
-    async def test_probe_live_one_metrics_none_on_unreachable(self, _clean_live_sessions):
-        """Unreachable hosts return metrics=None in the error dict."""
-        from dashboard.data.merge_queue import _probe_live_one
+        assert project_live_queue(_snapshot([]), now=QUEUE_NOW)['metrics'] is None
 
-        handler = _PerPortHandler(fail_ports={8403})
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await _probe_live_one(client, 'http://127.0.0.1:8403', timeout=5.0)
+    def test_verifying_now_is_the_same_replys_second_projection(self):
+        import copy
 
-        assert result['reachable'] is False
-        assert 'metrics' in result
-        assert result['metrics'] is None
+        from _boundary_payloads import MERGE_QUEUE_CHAIN_REPLY
+
+        from dashboard.data.merge_chains import project_verifying_now
+        from dashboard.data.merge_queue import (
+            LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
+            project_live_queue,
+        )
+
+        reply = copy.deepcopy(MERGE_QUEUE_CHAIN_REPLY)
+        live = project_live_queue(copy.deepcopy(reply), now=QUEUE_NOW)
+
+        assert live['verifying_now'] == Datum(
+            project_verifying_now(reply), QUEUE_NOW, DatumState.FRESH, None,
+            LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
+        )
+
+    def test_an_error_reply_is_refused_with_the_orchestrators_text_verbatim(self):
+        from dashboard.data.mcp_fanout import describe_exc
+        from dashboard.data.merge_queue import project_live_queue
+
+        message = 'Merge queue not available \u2014 orchestrator not running'
+        with pytest.raises(ValueError) as caught:
+            project_live_queue({'error': message}, now=QUEUE_NOW)
+        assert describe_exc(caught.value) == message
+
+    def test_a_non_dict_reply_is_refused_naming_its_type(self):
+        from dashboard.data.merge_queue import project_live_queue
+
+        with pytest.raises(ValueError, match='list'):
+            project_live_queue([], now=QUEUE_NOW)
+
+    def test_a_non_dict_entry_is_refused_naming_its_index(self):
+        from dashboard.data.merge_queue import project_live_queue
+
+        with pytest.raises(ValueError, match='entry 1 '):
+            project_live_queue(_snapshot([{'task_id': '1'}, 'not-an-entry']), now=QUEUE_NOW)
 
     @pytest.mark.asyncio
     async def test_fetch_live_merge_queues_preserves_metrics(self, _clean_live_sessions):
@@ -2814,47 +3232,12 @@ class TestProbeLiveOneMetrics:
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
         snap = _snapshot_with_metrics([], _SAMPLE_METRICS)
-        handler = _PerPortHandler({8410: snap})
+        handler = _handler({8410: snap})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8410))
+            result = await fetch_live_merge_queues(client, escalation_urls(8410))
 
         proj = result['proj8410']
         assert proj['reachable'] is True
-        assert 'metrics' in proj
         assert proj['metrics']['retries_per_landing'] == 1.5
         assert proj['metrics']['drift_at_detection']['last'] == 3
-
-
-class TestProbeLiveOneTimeoutBudget:
-    """The live-queue probe's budget must reach client.post, not just wait_for.
-
-    Twin of ``test_merge_halt.TestProbeOneTimeoutBudget``. ``timeout=`` on
-    ``client.post`` also governs **pool acquisition** on the shared client,
-    so without threading, a probe on a 2.0s budget could still block for
-    httpx's 10s default waiting on a free connection slot.
-
-    AsyncMock rather than MockTransport deliberately: MockTransport never
-    surfaces the ``timeout`` kwarg to its handler.
-    """
-
-    @pytest.mark.asyncio
-    async def test_budget_reaches_every_post(self, _clean_live_sessions):
-        from unittest.mock import AsyncMock
-
-        from dashboard.data.merge_queue import _probe_live_one
-
-        url = 'http://127.0.0.1:8200'
-        mock_client = AsyncMock()
-        mock_client.post.side_effect = cold_session_responses(
-            _snapshot([]), url,
-        )
-
-        result = await _probe_live_one(mock_client, url, 5.0)
-
-        assert result['reachable'] is True, f'probe should have succeeded: {result}'
-        timeouts = [c.kwargs['timeout'] for c in mock_client.post.call_args_list]
-        assert timeouts == [5.0, 5.0, 5.0], (
-            f"the probe budget must reach every post, not httpx's 10s "
-            f'default, got {timeouts}'
-        )

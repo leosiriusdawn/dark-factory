@@ -63,7 +63,7 @@ escalation ladder's producer/consumer contract.
   fused-memory, and the dashboard as systemd user units).
 - Python 3.13 (pinned via `.python-version`), managed by [`uv`](https://astral.sh/uv/).
 - Docker + Compose v2 (backing stores).
-- Node 22+ (Playwright MCP, `pyright` type-checking).
+- Node 22+ (`pyright` type-checking).
 - [Claude Code CLI](https://www.npmjs.com/package/@anthropic-ai/claude-code)
   with an authenticated Claude subscription (OAuth login — no API key
   needed for the agents themselves).

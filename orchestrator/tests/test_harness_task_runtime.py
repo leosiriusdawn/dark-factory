@@ -4,48 +4,59 @@ plans/dashboard-task-runtime-endpoint-prd.md task alpha).
 
 Exercises the delegator via the "unbound method + stub self" trick: rather
 than constructing a full ~7000-line Harness, wrap a real (non-pooled)
-GitOps in a types.SimpleNamespace duck-typing the two attributes the
-delegator reads (git_ops, event_store) and invoke
+GitOps in a types.SimpleNamespace duck-typing the attributes the
+delegator reads (git_ops, event_store, plus an idle scheduler and no slot
+workflow for the queued_work facet, task 12593) and invoke
 Harness.task_runtime_snapshot(stub_self) directly.
 """
 
 from __future__ import annotations
 
-import asyncio
 import types
 from pathlib import Path
 
-from test_task_runtime import _init_repo, _make_task_artifacts
+import pytest
+from _git_fixtures import seed_repo
+from _task_runtime_fixtures import make_task_artifacts
 
+from orchestrator.artifacts import ImplementerIteration
+from orchestrator.attempt_register import AttemptRegister
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.task_runtime import build_task_runtime_snapshot
 
-# _init_repo / _make_task_artifacts are shared with test_task_runtime.py
-# (dark_factory's established cross-test-module reuse pattern — e.g.
-# test_merge_queue_dry_run_unblock.py importing from test_dry_run_unblock.py
-# — rather than duplicating the fixtures verbatim in both files).
+pytestmark = pytest.mark.medium
 
 
 class TestHarnessDelegator:
     def test_task_runtime_snapshot_matches_free_function(self, tmp_path: Path):
-        repo = tmp_path / 'repo'
-        repo.mkdir()
-        asyncio.run(_init_repo(repo))
+        repo = seed_repo(tmp_path / 'repo')
 
         git_ops = GitOps(GitConfig(), repo)
         assert not git_ops.pool_in_use()
         worktree_base = git_ops.worktree_base
 
-        ta = _make_task_artifacts(worktree_base, '77', '77')
+        ta = make_task_artifacts(worktree_base, '77', '77')
         ta.write_plan({'steps': [{'id': 's1', 'status': 'done'}]})
-        ta.append_iteration_log({'note': 'iter-1'})
+        ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='iter-1'))
         ta.write_review('reviewer-a', {'verdict': 'PASS', 'issues': []})
 
-        # Stub self: a bare SimpleNamespace duck-typing only the two
-        # attributes the delegator reads — no full Harness construction.
-        stub_self = types.SimpleNamespace(git_ops=git_ops, event_store=None)
+        # Stub self: a bare SimpleNamespace duck-typing only the attributes
+        # the delegator reads — no full Harness construction. The scheduler
+        # holds nothing, so no entry has a queued_work facet.
+        lock_table = types.SimpleNamespace(
+            snapshot_holder_roles=dict, snapshot_held_by_task=dict,
+        )
+        scheduler = types.SimpleNamespace(
+            lock_table=lock_table,
+            attempts=AttemptRegister(),
+            built_on_of=lambda _task_id: (),
+        )
+        stub_self = types.SimpleNamespace(
+            git_ops=git_ops, event_store=None, scheduler=scheduler,
+            slot_workflow_phase=lambda _task_id: None,
+        )
 
         result = Harness.task_runtime_snapshot(stub_self)  # type: ignore[reportArgumentType]
         expected = build_task_runtime_snapshot(git_ops=git_ops, event_store=None)
@@ -58,3 +69,4 @@ class TestHarnessDelegator:
         assert entry.attempts == 1
         assert entry.lane is None
         assert entry.phase == 'DONE'
+        assert entry.queued_work is None

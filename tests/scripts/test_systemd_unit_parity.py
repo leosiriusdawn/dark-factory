@@ -14,6 +14,8 @@ import pathlib
 import pytest
 import systemd_unit_parity as parity
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 TOOL = "t"
 VERDICT = "[t] verdict "
 UNDECODABLE = b"[Service]\nType=\xff\xfe\n"
@@ -568,3 +570,213 @@ def test_the_live_table_gives_every_consumer_rows_to_project():
         assert parity.ENV_POLICY.host_local_names(family), family
     assert parity.ENV_POLICY.divergence_allowlist(_DASH)
     assert parity.ENV_POLICY.required_directives(_FUSED)
+
+
+# ---------------------------------------------------------------------------
+# Reading Environment= lines in order
+# ---------------------------------------------------------------------------
+
+
+def _assignments(text: str, section: str = "Service") -> tuple:
+    return parity.environment_assignments(parity.parse_unit_directives(text), section)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Service]\nEnvironment=A=1 B=2\n",
+        '[Service]\nEnvironment="A=1" "B=2"\n',
+        "[Service]\nEnvironment=A=1\nEnvironment=B=2\n",
+    ],
+    ids=["several-on-one-line", "quoted", "one-per-line"],
+)
+def test_every_spelling_yields_the_same_pairs_in_file_order(text):
+    assert _assignments(text) == (("A", "1"), ("B", "2"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Service]\nEnvironment=A=1 A=2\n",
+        "[Service]\nEnvironment=A=1\nEnvironment=A=2\n",
+    ],
+    ids=["same-line", "two-lines"],
+)
+def test_a_repeated_variable_is_kept_once_per_assignment(text):
+    assert _assignments(text) == (("A", "1"), ("A", "2"))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[Service]\nEnvironment=BARE A=1\n", (("A", "1"),)),
+        ("[Unit]\nDescription=x\n", ()),
+        ("[Service]\nType=simple\n", ()),
+    ],
+    ids=["token-without-equals", "absent-section", "absent-environment-key"],
+)
+def test_what_assigns_nothing_yields_no_pair(text, expected):
+    assert _assignments(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("line", "words"),
+    [
+        ("A=1 B=2", ("A=1", "B=2")),
+        ('"A=/x --task {id}"', ("A=/x --task {id}",)),
+        ("A=/x --task {id}", ("A=/x", "--task", "{id}")),
+        ('"A=1', ('"A=1',)),
+    ],
+    ids=["two-assignments", "quoted-value-with-spaces", "unquoted-value-with-spaces", "unbalanced-quote"],
+)
+def test_environment_words_are_the_words_systemd_splits_one_line_into(line, words):
+    assert parity.environment_words(line) == words
+
+
+def test_the_map_is_the_assignments_with_the_later_one_winning():
+    directives = parity.parse_unit_directives(
+        "[Service]\nEnvironment=A=1 B=2\nEnvironment=A=3\n"
+    )
+
+    env = parity.environment_map(directives, "Service")
+
+    assert env == dict(parity.environment_assignments(directives, "Service"))
+    assert env == {"A": "3", "B": "2"}
+
+
+# ---------------------------------------------------------------------------
+# How two unit texts' directives differ
+# ---------------------------------------------------------------------------
+
+
+def _directive(section: str, key: str, value: str) -> "parity.UnitDirective":
+    return parity.UnitDirective(section=section, key=key, value=value)
+
+
+_BASE_UNIT = (
+    "[Unit]\n"
+    "Description=x\n"
+    "\n"
+    "[Service]\n"
+    "Type=simple\n"
+    "ExecStartPre=/a\n"
+    "ExecStart=/bin/run --one --two\n"
+    "Environment=A=1\n"
+)
+
+
+def test_identical_texts_differ_in_nothing():
+    difference = parity.directive_difference(_BASE_UNIT, _BASE_UNIT)
+
+    assert difference.missing == ()
+    assert difference.extra == ()
+
+
+def test_order_comments_blank_lines_and_continuations_make_no_difference():
+    rewritten = (
+        "# a leading comment\n"
+        "[Unit]\n"
+        "; another comment\n"
+        "Description=x\n"
+        "[Service]\n"
+        "\n"
+        "Environment=A=1\n"
+        "ExecStart=/bin/run \\\n"
+        "    --one \\\n"
+        "    --two\n"
+        "# between directives\n"
+        "ExecStartPre=/a\n"
+        "Type=simple\n"
+    )
+
+    difference = parity.directive_difference(_BASE_UNIT, rewritten)
+
+    assert difference == parity.DirectiveDifference(missing=(), extra=())
+
+
+def test_a_directive_on_one_side_only_is_missing_or_extra_by_side():
+    expected = _BASE_UNIT + "Restart=always\n"
+    actual = _BASE_UNIT + "WatchdogSec=120\n"
+
+    difference = parity.directive_difference(expected, actual)
+
+    assert difference.missing == (_directive("Service", "Restart", "always"),)
+    assert difference.extra == (_directive("Service", "WatchdogSec", "120"),)
+
+
+def test_a_directive_declared_more_often_on_one_side_is_counted_per_occurrence():
+    expected = _BASE_UNIT + "ExecStartPre=/a\n"
+
+    difference = parity.directive_difference(expected, _BASE_UNIT)
+
+    assert difference.missing == (_directive("Service", "ExecStartPre", "/a"),)
+    assert difference.extra == ()
+
+
+def test_a_changed_value_is_one_missing_and_one_extra_entry():
+    actual = _BASE_UNIT.replace("Type=simple", "Type=notify")
+
+    difference = parity.directive_difference(_BASE_UNIT, actual)
+
+    assert difference.missing == (_directive("Service", "Type", "simple"),)
+    assert difference.extra == (_directive("Service", "Type", "notify"),)
+
+
+def test_a_directive_moved_to_another_section_carries_both_sections():
+    expected = "[Unit]\nAfter=x.service\n[Service]\nType=simple\n"
+    actual = "[Unit]\n[Service]\nType=simple\nAfter=x.service\n"
+
+    difference = parity.directive_difference(expected, actual)
+
+    assert difference.missing == (_directive("Unit", "After", "x.service"),)
+    assert difference.extra == (_directive("Service", "After", "x.service"),)
+
+
+def test_entries_come_in_the_file_order_of_their_own_side():
+    expected = (
+        "[Unit]\nDescription=x\nAfter=b\n"
+        "[Service]\nEnvironment=Z=1\nType=simple\nEnvironment=A=1\n"
+        "[Install]\nWantedBy=default.target\n"
+    )
+    actual = "[Install]\nAlias=y\n[Service]\nRestart=always\nType=simple\n[Unit]\nBefore=c\n"
+
+    difference = parity.directive_difference(expected, actual)
+
+    assert difference.missing == (
+        _directive("Unit", "Description", "x"),
+        _directive("Unit", "After", "b"),
+        _directive("Service", "Environment", "Z=1"),
+        _directive("Service", "Environment", "A=1"),
+        _directive("Install", "WantedBy", "default.target"),
+    )
+    assert difference.extra == (
+        _directive("Install", "Alias", "y"),
+        _directive("Service", "Restart", "always"),
+        _directive("Unit", "Before", "c"),
+    )
+
+
+def test_an_environment_line_respelled_the_way_systemd_reads_it_the_same_is_no_difference():
+    actual = _BASE_UNIT.replace("Environment=A=1", 'Environment="A=1"')
+
+    difference = parity.directive_difference(_BASE_UNIT, actual)
+
+    assert difference == parity.DirectiveDifference(missing=(), extra=())
+
+
+def test_an_environment_line_systemd_reads_differently_is_still_a_difference():
+    actual = _BASE_UNIT.replace("Environment=A=1", 'Environment="A=1 B=2"')
+
+    difference = parity.directive_difference(_BASE_UNIT, actual)
+
+    assert difference.missing == (_directive("Service", "Environment", "A=1"),)
+    assert difference.extra == (_directive("Service", "Environment", '"A=1 B=2"'),)
+
+
+def test_quotes_on_a_key_other_than_environment_are_part_of_its_value():
+    actual = _BASE_UNIT.replace("Description=x", 'Description="x"')
+
+    difference = parity.directive_difference(_BASE_UNIT, actual)
+
+    assert difference.missing == (_directive("Unit", "Description", "x"),)
+    assert difference.extra == (_directive("Unit", "Description", '"x"'),)

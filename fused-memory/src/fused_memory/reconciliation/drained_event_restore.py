@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING
 from fused_memory.reconciliation.sqlite_failures import await_best_effort
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.event_buffer import EventBuffer
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.event_buffer import EventBuffer
+    from fused_memory.recon_state.journal import ReconciliationJournal
 
 logger = logging.getLogger(__name__)
 
@@ -43,3 +43,4 @@ async def restore_unless_completed_best_effort(
         what='restore_drained', run_id=run_id,
         logger=logger, level=logging.ERROR,
     )
+

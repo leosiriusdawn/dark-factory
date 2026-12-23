@@ -13,11 +13,14 @@ identical GROUP-BY-(model, role) semantics from the same runs.db shape.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from datetime import UTC, datetime
 
 import aiosqlite
 import pytest
+from _curator_ledger import CuratorInvocation, write_curator_invocations
+from shared.cost_store import CapReason, CostStore
 
 from dashboard.data.model_role import aggregate_model_role_rollup, get_model_role_rollup
 
@@ -119,17 +122,17 @@ def _seed_core_and_saturation_fixture(conn: sqlite3.Connection, run_id: str = 'r
             (timestamp, run_id, task_id, event_type, role, json.dumps(data)),
         )
 
-    # simple_task: max_turns=30, invocation_end turns=30 and turns=12 -> 1/2 = 0.5
+    # simple_task: max_turns=30, invocation_end agentic_turns=30 and 12 -> 1/2 = 0.5
     evt('t1', 'routing_decision', 'simple_task', {'max_turns': 30}, '2026-05-10T08:00:00+00:00')
-    evt('t1', 'invocation_end', 'simple_task', {'turns': 30}, '2026-05-10T08:01:00+00:00')
-    evt('t2', 'invocation_end', 'simple_task', {'turns': 12}, '2026-05-10T08:02:00+00:00')
-    # architect: max_turns=60, invocation_end turns=20 -> 0/1 = 0.0
+    evt('t1', 'invocation_end', 'simple_task', {'turns': 30, 'agentic_turns': 30}, '2026-05-10T08:01:00+00:00')
+    evt('t2', 'invocation_end', 'simple_task', {'turns': 12, 'agentic_turns': 12}, '2026-05-10T08:02:00+00:00')
+    # architect: max_turns=60, invocation_end agentic_turns=20 -> 0/1 = 0.0
     evt('t3', 'routing_decision', 'architect', {'max_turns': 60}, '2026-05-10T09:00:00+00:00')
-    evt('t3', 'invocation_end', 'architect', {'turns': 20}, '2026-05-10T09:01:00+00:00')
+    evt('t3', 'invocation_end', 'architect', {'turns': 20, 'agentic_turns': 20}, '2026-05-10T09:01:00+00:00')
     # no_max_turns_role: invocation_end rows but no routing_decision -> None
-    evt('t4', 'invocation_end', 'no_max_turns_role', {'turns': 5}, '2026-05-10T10:00:00+00:00')
+    evt('t4', 'invocation_end', 'no_max_turns_role', {'turns': 5, 'agentic_turns': 5}, '2026-05-10T10:00:00+00:00')
     # Out-of-window invocation_end — must be excluded.
-    evt('t5', 'invocation_end', 'simple_task', {'turns': 999}, '2026-05-09T00:00:00+00:00')
+    evt('t5', 'invocation_end', 'simple_task', {'turns': 999, 'agentic_turns': 999}, '2026-05-09T00:00:00+00:00')
 
 
 @pytest.fixture()
@@ -207,6 +210,50 @@ class TestGetModelRoleRollup:
         assert saturation['no_max_turns_role'] is None
 
     @pytest.mark.asyncio
+    async def test_turn_cap_saturation_compares_agentic_turns_not_the_cli_num_turns(
+        self, tmp_path,
+    ) -> None:
+        """Mirrors test_digest.py's agentic_turns case: the CLI's num_turns
+        counts tool results, so only agentic_turns is compared with the cap,
+        and a legacy row without it counts in neither numerator nor
+        denominator."""
+        db_path = tmp_path / 'agentic.db'
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(MODEL_ROLE_SCHEMA)
+            conn.executemany(
+                'INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) '
+                "VALUES (?, 'run-t', 't1', ?, ?, ?)",
+                [
+                    ('2026-05-10T08:00:00+00:00', 'routing_decision', 'implementer',
+                     json.dumps({'max_turns': 120})),
+                    ('2026-05-10T08:01:00+00:00', 'invocation_end', 'implementer',
+                     json.dumps({'turns': 134, 'agentic_turns': 113})),  # miss
+                    ('2026-05-10T08:02:00+00:00', 'invocation_end', 'implementer',
+                     json.dumps({'turns': 121, 'agentic_turns': 120})),  # hit
+                    ('2026-05-10T08:03:00+00:00', 'invocation_end', 'implementer',
+                     json.dumps({'turns': 999})),  # legacy: not comparable
+                    ('2026-05-10T09:00:00+00:00', 'routing_decision', 'legacy_only_role',
+                     json.dumps({'max_turns': 10})),
+                    ('2026-05-10T09:01:00+00:00', 'invocation_end', 'legacy_only_role',
+                     json.dumps({'turns': 50})),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        async with aiosqlite.connect(str(db_path)) as aconn:
+            aconn.row_factory = aiosqlite.Row
+            via_get = await get_model_role_rollup(aconn, days=DAYS, now=NOW)
+            via_aggregate = await aggregate_model_role_rollup([aconn], days=DAYS, now=NOW)
+
+        for result in (via_get, via_aggregate):
+            saturation = result['turn_cap_saturation']
+            assert saturation['implementer'] == pytest.approx(0.5)
+            assert 'legacy_only_role' not in saturation
+
+    @pytest.mark.asyncio
     async def test_none_db_returns_empty_rollup(self) -> None:
         """Fail-open: db=None returns the empty rollup shape, never raises."""
         result = await get_model_role_rollup(None, days=DAYS, now=NOW)
@@ -257,8 +304,8 @@ def two_model_role_dbs(tmp_path):
             "INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) "
             "VALUES (?, 'run-a', 'ta1', 'invocation_end', 'simple_task', ?)",
             [
-                ('2026-05-10T08:01:00+00:00', json.dumps({'turns': 10})),  # hit
-                ('2026-05-10T08:02:00+00:00', json.dumps({'turns': 2})),   # miss
+                ('2026-05-10T08:01:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                ('2026-05-10T08:02:00+00:00', json.dumps({'turns': 2, 'agentic_turns': 2})),   # miss
             ],
         )
         conn.commit()
@@ -289,10 +336,10 @@ def two_model_role_dbs(tmp_path):
             "INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) "
             "VALUES (?, 'run-b', 'tb1', 'invocation_end', 'simple_task', ?)",
             [
-                ('2026-05-10T09:01:00+00:00', json.dumps({'turns': 10})),  # hit
-                ('2026-05-10T09:02:00+00:00', json.dumps({'turns': 10})),  # hit
-                ('2026-05-10T09:03:00+00:00', json.dumps({'turns': 10})),  # hit
-                ('2026-05-10T09:04:00+00:00', json.dumps({'turns': 2})),   # miss
+                ('2026-05-10T09:01:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                ('2026-05-10T09:02:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                ('2026-05-10T09:03:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                ('2026-05-10T09:04:00+00:00', json.dumps({'turns': 2, 'agentic_turns': 2})),   # miss
             ],
         )
         conn.commit()
@@ -375,8 +422,8 @@ class TestAggregateModelRoleRollup:
                 "INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) "
                 "VALUES (?, 'run-a', 'ta1', 'invocation_end', 'simple_task', ?)",
                 [
-                    ('2026-05-10T08:01:00+00:00', json.dumps({'turns': 10})),  # hit
-                    ('2026-05-10T08:02:00+00:00', json.dumps({'turns': 10})),  # hit
+                    ('2026-05-10T08:01:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                    ('2026-05-10T08:02:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
                 ],
             )
             conn.commit()
@@ -393,9 +440,9 @@ class TestAggregateModelRoleRollup:
                 "INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) "
                 "VALUES (?, 'run-b', 'tb1', 'invocation_end', 'simple_task', ?)",
                 [
-                    ('2026-05-10T09:01:00+00:00', json.dumps({'turns': 1})),
-                    ('2026-05-10T09:02:00+00:00', json.dumps({'turns': 1})),
-                    ('2026-05-10T09:03:00+00:00', json.dumps({'turns': 1})),
+                    ('2026-05-10T09:01:00+00:00', json.dumps({'turns': 1, 'agentic_turns': 1})),
+                    ('2026-05-10T09:02:00+00:00', json.dumps({'turns': 1, 'agentic_turns': 1})),
+                    ('2026-05-10T09:03:00+00:00', json.dumps({'turns': 1, 'agentic_turns': 1})),
                 ],
             )
             conn.commit()
@@ -472,8 +519,8 @@ def _seed_saturation_hit_at(conn: sqlite3.Connection, timestamp: str) -> None:
         "VALUES (?, 'run-w', 'tw', ?, 'simple_task', ?)",
         [
             ('2026-05-10T12:00:00+00:00', 'routing_decision', json.dumps({'max_turns': 10})),
-            ('2026-05-10T12:01:00+00:00', 'invocation_end', json.dumps({'turns': 1})),
-            (timestamp, 'invocation_end', json.dumps({'turns': 10})),
+            ('2026-05-10T12:01:00+00:00', 'invocation_end', json.dumps({'turns': 1, 'agentic_turns': 1})),
+            (timestamp, 'invocation_end', json.dumps({'turns': 10, 'agentic_turns': 10})),
         ],
     )
 
@@ -514,3 +561,156 @@ class TestWindowFollowsDigestBounds:
         result = await _rollup_of_fresh_db(tmp_path, _seed_saturation_hit_at, timestamp, rollup)
         expected = 0.5 if included else 0.0
         assert result['turn_cap_saturation']['simple_task'] == pytest.approx(expected)
+
+
+# ---------------------------------------------------------------------------
+# The curator's CostStore ledger — invocations + account_events only, no
+# task_results and no events — is one of the ledgers the cost view hands in.
+# ---------------------------------------------------------------------------
+
+_LEDGER_KEY = ('opus', 'task_curator')
+
+_EXPECTED_LEDGER_ROW = {
+    'model': 'opus',
+    'role': 'task_curator',
+    'invocation_count': 2,
+    'done_count': 0,
+    'blocked_count': 0,
+    'done_rate': 0.0,
+    'blocked_rate': 0.0,
+    'capped_count': 1,
+    'cap_hit_rate': 0.5,
+    'total_cost_usd': pytest.approx(0.05),
+    'cost_per_done': None,
+}
+
+
+@pytest.fixture()
+async def curator_ledger_conn(tmp_path):
+    db_path = tmp_path / 'curator_events.db'
+    await write_curator_invocations(db_path, (
+        CuratorInvocation(0.02, datetime(2026, 5, 10, 8, tzinfo=UTC)),
+        CuratorInvocation(0.03, datetime(2026, 5, 10, 9, tzinfo=UTC), CapReason.BUDGET),
+        CuratorInvocation(99.0, datetime(2026, 5, 9, tzinfo=UTC)),
+    ))
+    async with aiosqlite.connect(str(db_path)) as conn:
+        conn.row_factory = aiosqlite.Row
+        yield conn
+
+
+class TestCuratorLedgerShape:
+    """A ledger without task_results/events contributes invocation-only cells:
+    real counts, costs and caps, zero outcomes, and no turn-cap saturation."""
+
+    @pytest.mark.asyncio
+    async def test_invocation_only_ledger_contributes_cells(
+        self, curator_ledger_conn, caplog,
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger='dashboard.data.db'):
+            result = await get_model_role_rollup(curator_ledger_conn, days=DAYS, now=NOW)
+
+        assert result['rows'] == [_EXPECTED_LEDGER_ROW]
+        assert result['turn_cap_saturation'] == {}
+        assert not [
+            r for r in caplog.records
+            if r.name == 'dashboard.data.db' and r.levelno >= logging.WARNING
+        ]
+
+    @pytest.mark.asyncio
+    async def test_aggregate_adds_ledger_cells_without_disturbing_runs_db(
+        self, model_role_conn, curator_ledger_conn,
+    ) -> None:
+        runs_only = await aggregate_model_role_rollup([model_role_conn], days=DAYS, now=NOW)
+        with_ledger = await aggregate_model_role_rollup(
+            [model_role_conn, curator_ledger_conn], days=DAYS, now=NOW,
+        )
+
+        runs_by_key = {(row['model'], row['role']): row for row in runs_only['rows']}
+        combined_by_key = {(row['model'], row['role']): row for row in with_ledger['rows']}
+        assert _LEDGER_KEY not in runs_by_key
+        assert combined_by_key.pop(_LEDGER_KEY) == _EXPECTED_LEDGER_ROW
+        assert combined_by_key == runs_by_key
+        assert with_ledger['turn_cap_saturation'] == runs_only['turn_cap_saturation']
+
+
+# ---------------------------------------------------------------------------
+# One invocations row per attempt (S20 ζ): an invocation is counted, capped
+# and credited by the attempt it returned; its cost covers every attempt.
+# ---------------------------------------------------------------------------
+
+# (attempt, cost_usd, returned, capped_reason): two discarded attempts, the
+# first ended by an account cap, then the returned one.
+_B9_ATTEMPTS = (
+    (1, 0.5, False, CapReason.ACCOUNT),
+    (2, 0.25, False, None),
+    (3, 1.25, True, None),
+)
+
+
+async def _attempt_model_role_db(db_path) -> None:
+    """One (sonnet, implementer) invocation of done task tb9, written as three attempts.
+
+    CostStore creates ``invocations`` at its production shape: MODEL_ROLE_SCHEMA's
+    reduced invocations table lacks columns the writer inserts (input_tokens,
+    duration_ms), so it cannot be migrated into a writable one. The schema's
+    task_results and events tables are then laid down beside it.
+    """
+    async with CostStore(db_path) as store:
+        for attempt, cost_usd, returned, capped_reason in _B9_ATTEMPTS:
+            completed_at = f'2026-05-10T08:0{attempt}:00+00:00'
+            await store.save_invocation(
+                run_id='run-b9',
+                task_id='tb9',
+                project_id='p',
+                account_name='a',
+                model='sonnet',
+                role='implementer',
+                cost_usd=cost_usd,
+                input_tokens=None,
+                output_tokens=None,
+                cache_read_tokens=None,
+                cache_create_tokens=None,
+                duration_ms=1000,
+                capped=capped_reason is not None,
+                capped_reason=capped_reason,
+                started_at=completed_at,
+                completed_at=completed_at,
+                invocation_id='inv-b9',
+                attempt=attempt,
+                returned=returned,
+            )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(MODEL_ROLE_SCHEMA)
+        conn.execute(
+            'INSERT INTO task_results (run_id, task_id, project_id, outcome) VALUES (?, ?, ?, ?)',
+            ('run-b9', 'tb9', 'p', 'done'),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestReturnedAttemptCells:
+    """A discarded attempt adds to a cell's cost but not to its counts."""
+
+    @pytest.mark.asyncio
+    async def test_cell_counts_the_returned_attempt_and_costs_every_attempt(
+        self, tmp_path,
+    ) -> None:
+        db_path = tmp_path / 'runs.db'
+        await _attempt_model_role_db(db_path)
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            result = await get_model_role_rollup(conn, days=DAYS, now=NOW)
+
+        [row] = result['rows']
+        assert (row['model'], row['role']) == ('sonnet', 'implementer')
+        assert row['invocation_count'] == 1
+        assert row['capped_count'] == 0
+        assert row['cap_hit_rate'] == 0.0
+        assert row['done_count'] == 1
+        assert row['done_rate'] == 1.0
+        assert row['total_cost_usd'] == pytest.approx(2.0)
+        assert row['cost_per_done'] == pytest.approx(2.0)

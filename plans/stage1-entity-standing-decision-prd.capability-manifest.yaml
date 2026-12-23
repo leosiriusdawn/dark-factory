@@ -14,7 +14,7 @@ tasks:
       kind: grep
       pattern: entity_standing_decision
       paths:
-      - fused-memory/src/fused_memory/reconciliation/recon_ledger.py
+      - fused-memory/src/fused_memory/recon_state/recon_ledger.py
       expect: present
   - name: grounds-enum-single-source
     binding: capability→producer — α ships the closed enum + token-family list + investigation_outcome

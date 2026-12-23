@@ -11,6 +11,7 @@ import asyncio
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from dashboard.api.clock import app_clock
 from dashboard.config import DashboardConfig
 from dashboard.data import memory as memory_data
 from dashboard.data import redux_api
@@ -20,7 +21,6 @@ from dashboard.data.metrics import (
     get_memory_sparks,
     get_queue_pending_series,
 )
-from dashboard.data.utils import resolve_now
 
 router = APIRouter()
 
@@ -31,7 +31,7 @@ router = APIRouter()
 # sibling legs honoured a real budget.
 #
 # Deliberately NOT also wrapped in asyncio.wait_for, unlike
-# ``app.py::api_curator``: this gather has no return_exceptions=True, so a
+# ``api/curator.py::api_curator``: this gather has no return_exceptions=True, so a
 # TimeoutError raised by a wrapper would escape as a 500 rather than degrading
 # one leg. The three callees swallow their own per-URL failures and return
 # offline dicts, so adding a whole-operation bound here means first giving
@@ -41,12 +41,13 @@ _MEMORY_ENDPOINT_TIMEOUT_SECONDS = 5.0
 
 @router.get('/api/v2/dashboard/memory')
 async def api_memory(request: Request) -> JSONResponse:
-    """MEMORY_STATUS, carrying the write-queue and store-total Datums."""
+    """MEMORY_STATUS, carrying the write-queue, store-total and plan-route Datums."""
     http_client = request.app.state.http_client
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
     metrics_db = await pool.get(config.metrics_db)
-    render_at = resolve_now(None)
+    clock = app_clock(request.app)
+    render_at = clock()
     status, raw_queue, sparks, queue_spark, delta_24h, wal = await asyncio.gather(
         memory_data.get_memory_status(
             http_client, config, timeout=_MEMORY_ENDPOINT_TIMEOUT_SECONDS,
@@ -54,16 +55,16 @@ async def api_memory(request: Request) -> JSONResponse:
         memory_data.get_queue_stats(
             http_client, config, timeout=_MEMORY_ENDPOINT_TIMEOUT_SECONDS,
         ),
-        get_memory_sparks(metrics_db, days=1),
-        get_queue_pending_series(metrics_db, days=1),
-        get_memory_24h_ago(metrics_db),
+        get_memory_sparks(metrics_db, days=1, now=render_at),
+        get_queue_pending_series(metrics_db, days=1, now=render_at),
+        get_memory_24h_ago(metrics_db, now=render_at),
         memory_data.get_wal_status(
             http_client, config, timeout=_MEMORY_ENDPOINT_TIMEOUT_SECONDS,
         ),
     )
     # Resolved AFTER the fan-out, as api/merge_queue.py::api_merge_queue
     # does: every as_of above was stamped at or before this instant.
-    served_at = resolve_now(None)
+    served_at = clock()
     return JSONResponse(
         redux_api.shape_memory(
             status,
@@ -74,6 +75,7 @@ async def api_memory(request: Request) -> JSONResponse:
             memory_count=memory_data.store_total_datum(
                 status, memory_data.MEM0_MEMORIES, measured_at=render_at,
             ),
+            plan_route=memory_data.plan_route_datum(status, measured_at=render_at),
             served_at=served_at,
             sparks=sparks,
             queue_spark=queue_spark,

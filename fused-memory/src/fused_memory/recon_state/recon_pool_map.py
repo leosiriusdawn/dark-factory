@@ -1,0 +1,96 @@
+"""Canonical stage -> recon_pool map for per-cycle reconciliation summaries.
+
+LEAF module: must NOT import anything from ``fused_memory`` (not even
+``fused_memory.recon_state``). That rule is enforced, not just documented:
+``tests/test_mem0_tombstone.py::TestReconPoolMapIsImportFreeLeaf`` imports this
+module in a fresh interpreter and fails if doing so loads any other
+``fused_memory.*`` module.
+
+The map's keys are the ``metadata.stage`` values of the two per-cycle
+``kind='cycle_summary'`` pools; its values are those pools' ``recon_pool``
+tags. Tagging semantics live in
+services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging, and the
+pool-cap trim in reconciliation/summary_pool.py::enforce_summary_pool_cap.
+
+Before task 2140 these values were duplicated three ways — once here (well,
+once in services/memory_service.py) and once each in
+reconciliation/stages/memory_consolidator.py and
+reconciliation/stages/task_knowledge_sync.py — because importing the
+per-stage constants directly from services/memory_service.py created a real
+circular import (memory_consolidator -> task_knowledge_sync ->
+services.live_workflow_detector -> services/__init__ -> memory_service).
+This module sits below all of that: recon_state/__init__.py is
+import-free, and this module imports nothing, so every one of those three
+call sites can import from here without re-creating the cycle. Do NOT change
+any of these string values — the ops prune script and the summary_pool trim
+filter match on them exactly.
+"""
+
+from __future__ import annotations
+
+STAGE1_CYCLE_SUMMARY_RECON_POOL = 'stage1_cycle_summary'
+STAGE2_CYCLE_SUMMARY_RECON_POOL = 'stage2_cycle_summary'
+
+CYCLE_SUMMARY_STAGE_TO_RECON_POOL: dict[str, str] = {
+    'memory_consolidator': STAGE1_CYCLE_SUMMARY_RECON_POOL,
+    'task_knowledge_sync': STAGE2_CYCLE_SUMMARY_RECON_POOL,
+}
+
+# --- cycle_summary metadata discriminators (task 3041 amendment pass) -------
+#
+# The `kind` and `record_type` halves of the same Mem0 metadata vocabulary the
+# map above indexes, hoisted here for the same reason the map itself is here:
+# they have consumers on BOTH sides of an import edge that cannot be traversed
+# in both directions.
+#
+#   reconciliation/summary_pool.py -------> reconciliation/mem0_tombstone.py
+#       (imports the tombstone writer for the trim's audit trail)
+#
+# summary_pool needs both literals for its enumeration filter and its
+# record_type-aware eviction order; mem0_tombstone needs both for
+# is_protected_mirror_record. The reverse import would be a cycle, so before
+# this change mem0_tombstone carried private copies kept in sync "BY
+# CONVENTION" with nothing pinning them equal — a future edit to one side
+# would have silently disabled half the protected-mirror guard. That is the
+# lockstep literal duplication INV-5 forbids (see standing_decision_constants
+# and RECORD_KIND_MEM0_TOMBSTONE in recon_ledger.py for the same fix applied
+# to the other direction). This module imports nothing at all, so both sides
+# can reach it unconditionally.
+#
+# Do NOT change these string values: they are matched exactly by live Qdrant
+# payloads written by every prior cycle, and — like the pool names above — by
+# scripts/prune_recon_cycle_summaries.py.
+CYCLE_SUMMARY_KIND = 'cycle_summary'
+
+# record_type vocabulary for kind='cycle_summary' Mem0 writes (task 2468).
+# The one live writer is summary_pool.write_cycle_summary's deterministic,
+# terse, auto-generated mirror of the authoritative ledger row (LEDGER_STAMP).
+# NARRATIVE is the value of the LLM-authored reconstruction write that task
+# 3734 retired from reconciliation/prompts/stage2.py; it is kept because
+# historical payloads carry it, and the task-3041 eviction order and the
+# protected-mirror guard still classify on it.
+#
+# The prompts no longer contain the NARRATIVE literal, so there is no
+# prompt-side copy left to keep in sync.
+# tests/test_stage2_narrative_reconstruction_retired.py imports it to pin its
+# absence from the Stage 2 prompt.
+CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP = 'ledger_stamp'
+CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE = 'narrative'
+
+# Retention window for authoritative cycle_summary ledger rows (task 2229).
+# The ledger is a control-plane store, not a permanent audit log, and Stage 3
+# only ever consumes recent summaries — so rows are given a bounded TTL and
+# reaped by the existing ReconLedgerStore.gc() expires_at pass rather than kept
+# forever or given bespoke cleanup code.
+#
+# Lives in this leaf, and is re-exported from reconciliation/summary_pool.py
+# under its historical name, for the same lockstep reason as the record_type
+# literals above (task 3731): the WRITER stamps expires_at with it
+# (summary_pool.write_cycle_summary) while the READER now subtracts it to
+# decide whether an absent row was reaped rather than never written
+# (services/memory_service.py::MemoryService.get_cycle_summary_presence).
+# memory_service must not import summary_pool — that would close a
+# service <-> reconciliation import cycle — so a duplicated literal would
+# leave the two sides free to drift, and a drift would silently reclassify
+# reaped rows as genuine data loss.
+CYCLE_SUMMARY_TTL_DAYS = 30

@@ -328,7 +328,9 @@ requirements, each from a first-hand finding:
    window already exist (`task_ground_truth.py:274`, `harness.py:248`,
    `dashboard/data/tasks.py:283`, `live_workflow_detector.py:270`, `artifacts.py:1339` as `600.0`),
    and this PRD's own authoring measurement used a sixth value (300 s). ζ imports α's exported
-   `DEFAULT_CLAIMANT_HEARTBEAT_TTL` (INV-5 `no-lockstep-duplication`).
+   `DEFAULT_CLAIMANT_HEARTBEAT_TTL` (INV-5 `no-lockstep-duplication`). Since task 10941 that
+   constant and the dispatch gate's TTL both derive from one rule,
+   `shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS`.
 3. **Structured output.** `--json` emits a machine-readable census
    (`{status, tier, task_id, claimant_run_id, heartbeat_at, measured_at}` per row plus totals)
    alongside the human print, per the house pattern at
@@ -469,13 +471,27 @@ systematically-false one, because it yields a flaky, hard-to-reproduce signal in
 reason about. The narrow form is true by construction; the wide form cannot be made true.
 
 Stopping the loop after a terminal write is still worthwhile **as hygiene of the heartbeat loop**
-(it stops writing freshness for a claim that no longer exists) and is filed separately. Note the
+(it stops writing freshness for a claim that no longer exists). It landed in task 4667:
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._claimant_heartbeat_loop` returns at its
+first tick after the workflow enters DONE, a state every path reaches only once the done row is
+confirmed, whether written by the workflow or observed from another writer (eval mode, which
+writes no row, aside). Note the
 placement: **after a confirmed-successful terminal write, never before it.** Stopping ahead of the
 write means a *failed* write leaves a live workflow holding a claim nobody is refreshing — it ages
 past the TTL, the reconcile sweep classifies the row stranded, and dispatch can re-enter a live
 worktree. That is precisely the hazard D2 exists to prevent, traded for cosmetic tidiness. (An
 earlier revision of this paragraph prescribed "ahead of the terminal write"; that prescription was
 wrong and is withdrawn.)
+
+*2026-12-09, task 10941:* the per-workflow loop is gone, and with it task 4667's stop after a
+confirmed DONE. `orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease` now refreshes the
+heartbeat of every task the orchestrator process holds, from one loop per process, writing
+`heartbeat_at` only. It keeps beating a done row while the workflow that wrote it still owns the
+task. Once no workflow owns it, the lease stops beating a terminal row. A `(NULL, timestamp)` residue
+after a done write therefore lasts until the hold ends and the lease clears the row. The hold ends at
+slot release, when the cancel grace lapses, or when the merge request leaves flight. A beat already
+in flight when that clear is issued can land after it and leave the residue for good. Neither
+residue touches C4-E1's claimant-only form.
 
 It ships as an **executable predicate, not prose**: α exports
 `violates_terminal_claimant_invariant(task)` from `shared/src/shared/task_claimant.py`, and β's
@@ -495,6 +511,19 @@ claimants for weeks per the status-producer audit).
 When `status ∈ TERMINAL` and the caller did not explicitly supply `claimant_run_id`, both columns are
 written `NULL` in the same UPDATE as the status column. An explicitly supplied claimant is honoured
 (the caller is asserting a deliberate exception and owns it).
+
+*C4-E2 amended 2026-11-14 (task 4897; `docs/prds/claimant-invariant-detection.md` D-5/E-2,
+delivered as its d3 in task 4866) — the honoured exception is ledgered.* When a terminal write
+honours an explicitly supplied non-NULL claimant, `TaskInterceptor._apply_status_transition` stamps
+`metadata.claimant_exception` = `{claimant_run_id, target_status, agent_id, tag, stamped_at}`
+(`fused-memory/src/fused_memory/middleware/task_interceptor.py::_claimant_exception_entry`). The
+stamp is written atomically with the status column, in one transaction, through
+`SqliteTaskBackend.set_status_and_stamp_audit`; once the write has persisted, a structured
+`claimant_exception:` WARNING carries the same fields. An explicit `None` is not an exception — it
+clears exactly like an unsupplied claimant — and non-terminal writes and the same-status no-op stamp
+nothing. The alarm tier is C4-E1 *and* unledgered:
+`violates_terminal_claimant_invariant(task) and not ledger_covers_claimant(task)`
+(`shared/src/shared/task_claimant.py`). The C4-E1 predicate itself is unchanged.
 
 **C4-E3 (non-terminal rule).** For `status ∉ TERMINAL`, the claimant columns are untouched by the
 status write. Clearing on those transitions is caller-side and legal **only** where the caller has
@@ -518,6 +547,33 @@ loudly and structurally, never raised, never silently absorbed. **This PRD deliv
 reports every violating row through `--dry-run` / `--json`, so an operator can observe the invariant
 on demand today. The recurring, unattended alarm is deferred to the detection PRD, which owns the
 invocation model, the discriminator, the closer analysis, and the re-arm control.
+
+*C4-E7 amended 2026-11-14 (task 4897; `docs/prds/claimant-invariant-detection.md` D-4, E-5) — how
+"loudly and structurally" is delivered.*
+
+- **No unattended alarm, deliberately.** The loudness downgrade is a contract decision Leo ratified
+  on 2026-08-24 (detection PRD D-4). It is recorded here as ratified, not re-argued.
+- **Delivery mechanisms.**
+  - (i) The denominated dashboard gauge, `GET /api/v2/dashboard/invariants`
+    (`dashboard/src/dashboard/api/invariants.py::api_invariants`; d1, task 4670). Each per-root
+    record carries `rows_scanned`, `measured_at` and `status` `ok|blind`, and a blind root never
+    reads as zero. Its chip renders in the dashboard's Tasks tab.
+  - (ii) The C4-E2 ledger (d3; see C4-E2's 2026-11-14 amendment), plus the
+    `claimant_stamped_on_terminal` ERROR tripwire in `SqliteTaskBackend.set_task_claimant`
+    (d4, task 4674).
+  - (iii) The ζ census on demand, `scripts/clear_leaked_claimants.py` (task 4625). Its
+    `classify_tier` layers `shared/src/shared/task_claimant.py::ledger_covers_claimant` over
+    `violates_terminal_claimant_invariant` (task 6777). Ledgered rows are reported as tier
+    `ledgered`, which `--apply` never selects, so the census `terminal` tier is the alarm tier.
+  - (iv) The watcher-rotation consumption step in both watcher skills' Main Loop (d2, landed via
+    task 4894), whose single statement is `skills/_shared/reading-the-invariants-gauge.md`.
+- **Named re-arm trigger.** Any observation, after ζ's repair has cleared the pre-existing
+  residue, of a nonzero *unledgered* terminal tier — via gauge, the census `terminal` tier of (iii),
+  or watcher rotation — mandates that the observer file ε.2, the escalation-grade alarm, at
+  observation time.
+- **ε.2's shape is pre-chosen** in detection PRD D-7: a deterministic-task record class, a
+  deny-listed category, `root_cause` dedup, and resolution on positive evidence only.
+- **Never alarmable:** hygiene-tier rows and ledgered rows.
 
 ## Boundary-test sketch (B+H)
 
@@ -578,8 +634,8 @@ wrong. Two mechanisms already depend on that: `is_stranded` hard-gates on `in-pr
 `_RECONCILE_SWEEP_STATUSES` (`harness.py:238`) excludes it.
 
 A third was claimed and does not hold up: `release_workflow` is said to "refuse to park" an
-infra-hold row, citing `escalation/tests/test_release_workflow.py:320` ("the status IS the hold").
-The production guard is `if cur == 'in-progress':` (`escalation/server.py:2678`), and the string
+infra-hold row, citing `orchestrator/tests/test_ops_tools.py::test_no_slot_non_in_progress_status_not_parked` ("the status IS the hold").
+The production guard is `if cur == 'in-progress':` (`orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools`), and the string
 `infra-hold` does not appear anywhere in that module — so the non-parking is **incidental** (an
 infra-hold row simply is not `in-progress`), not a deliberate refusal. The test docstring asserts an
 intent the code does not separately encode. Keep the conclusion, drop the third leg.

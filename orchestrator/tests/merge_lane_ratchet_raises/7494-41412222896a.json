@@ -1,0 +1,18 @@
+{
+  "task_id": "7494",
+  "reason": "net-additive retire at the merger's failure exits: _end_merging_requests ends what the merger loop itself holds at MERGING (its request before hand-off and its prefetched look-ahead) when the loop exits, so a crashed or failed merge no longer leaves a 'merging' ghost in the census",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1552,
+      "current": 1556
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6488,
+      "current": 6492
+    }
+  ]
+}

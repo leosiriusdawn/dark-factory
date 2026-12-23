@@ -1,13 +1,16 @@
 """The app lifespan must reap detached bypass refreshes at shutdown (task 5185).
 
-``TTLCache._start_bypass`` fires a bare ``asyncio.create_task`` that the
-cache's abandon-don't-cancel policy deliberately never cancels — correct while
+A bypass refresh whose caller abandons it keeps running as its own task, and
+the cache's abandon-don't-cancel policy deliberately never cancels it while
 the process runs, since a late store still heals the key for the next caller.
 ``lifespan``'s shutdown, though, cancels exactly the tasks it started itself —
 the burndown and metrics samplers (when ``config.samplers_enabled``) and the
-``http_pool`` orphan reaper — so a bypass started under one app outlives it: the caches are
-module-level and so process-global, and it keeps pinning a connection on an
-``httpx.AsyncClient`` that is about to be closed.
+``http_pool`` orphan reaper — so a bypass started under one app outlives it:
+the registry its cache belongs to may already have been replaced by a later
+lifespan, and nothing else ends the task, which keeps pinning a connection on
+an ``httpx.AsyncClient`` that is about to be closed. The reap therefore reaches
+every live cache, whichever registry built it, as the ad-hoc cache built here
+shows.
 
 In this suite that is not merely a leak. Every ``TestClient(app)`` runs a fresh
 event loop in its own thread, so a task surviving one lifespan is still pending
@@ -15,7 +18,7 @@ when the next test file starts — and a task bound to a by-then-closed loop is
 the ``RuntimeError: Event loop is closed`` class ``lifespan``'s own docstring
 records for task 3466.
 
-Its own module rather than a section of ``test_mcp_fanout.py`` (~2900 lines) or
+Its own module rather than a section of ``test_ttl_cache.py`` or
 ``test_durability.py``: the single subject here is one clause of ``lifespan``'s
 shutdown contract, which makes sense read in isolation.
 
@@ -29,7 +32,8 @@ would otherwise be capable of causing it.
 ``test_app_http_limits.py``'s pool-sizing test uses, rather than through a
 ``TestClient``. That keeps the assertions on the same event loop as the test,
 which matters precisely because the loop-identity filter in
-``TTLCache.cancel_live_bypasses`` is what is being exercised: through a
+``dashboard/src/dashboard/data/ttl_cache.py::TTLCache.cancel_live_bypasses`` is
+what is being exercised: through a
 ``TestClient`` the lifespan would run on a different loop and the bypass task
 built here would be the foreign-loop case, which is deliberately NOT reaped.
 """
@@ -41,12 +45,15 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from _dashboard_helpers import apply_isolated_env, drain, wedge_one_bypass
+from _dashboard_helpers import WedgedBypass, apply_isolated_env, drain, wedge_one_bypass
 from fastapi import FastAPI
 
+from dashboard.api.health import app_health
 from dashboard.app import lifespan
-from dashboard.data.mcp_fanout import TTLCache
-from dashboard.loops import _BurndownStore
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
+from dashboard.loops import BurndownStore
+
+pytestmark = pytest.mark.medium
 
 
 class TestLifespanReapsDetachedBypassRefreshes:
@@ -56,17 +63,15 @@ class TestLifespanReapsDetachedBypassRefreshes:
     async def _run_lifespan_around_one_detached_bypass(tmp_path, monkeypatch):
         """Run one full lifespan with a wedged bypass in flight inside it.
 
-        Returns ``(bypass_task, observed)``. ``observed`` records what was true
-        of the bypass at the instant the shared client's ``aclose()`` was
-        entered — an observation of the running system, not a reading of
-        ``lifespan``'s source, so the ordering claim survives a refactor of it.
+        Returns ``(wedge, observed)``. ``observed`` records whether the bypass
+        refresh had observed its own cancellation at the instant the shared
+        client's ``aclose()`` was entered — an observation of the running
+        system, not a reading of ``lifespan``'s source, so the ordering claim
+        survives a refactor of it.
         """
-        import dashboard.data.mcp_fanout as fanout_mod
-
         apply_isolated_env(monkeypatch, tmp_path)
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
 
-        wedged: dict[str, asyncio.Task] = {}
+        wedged: dict[str, WedgedBypass] = {}
         observed: dict[str, bool] = {}
         real_async_client = httpx.AsyncClient
 
@@ -77,9 +82,8 @@ class TestLifespanReapsDetachedBypassRefreshes:
             real_aclose = client.aclose
 
             async def _observing_aclose():
-                task = wedged.get('bypass')
-                observed['bypass_done'] = task is not None and task.done()
-                observed['bypass_cancelled'] = task is not None and task.cancelled()
+                wedge = wedged.get('bypass')
+                observed['bypass_cancelled'] = wedge is not None and wedge.cancelled.is_set()
                 return await real_aclose()
 
             client.aclose = _observing_aclose
@@ -96,31 +100,33 @@ class TestLifespanReapsDetachedBypassRefreshes:
                 new=AsyncMock(return_value=None),
             ),
         ):
-            cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
+            cache: TTLCache[str] = TTLCache(
+                CachePolicy(ttl_seconds=60.0, lock_acquire_timeout_seconds=0.05),
+            )
             async with lifespan(FastAPI(lifespan=lifespan)):
-                wedged['bypass'], caller = await wedge_one_bypass(cache)
-                assert not wedged['bypass'].done(), (
+                wedged['bypass'] = await wedge_one_bypass(cache)
+                assert not wedged['bypass'].cancelled.is_set(), (
                     'precondition: the bypass is genuinely in flight when the '
                     'lifespan begins shutting down'
                 )
 
-        await drain(caller)
+        await drain(*wedged['bypass'].callers)
         assert observed, 'lifespan never closed the client it constructed'
         return wedged['bypass'], observed
 
     async def test_a_detached_bypass_does_not_outlive_the_app(
         self, tmp_path, monkeypatch
     ):
-        bypass, _observed = await self._run_lifespan_around_one_detached_bypass(
+        wedge, _observed = await self._run_lifespan_around_one_detached_bypass(
             tmp_path, monkeypatch
         )
 
-        assert bypass.cancelled(), (
+        assert wedge.cancelled.is_set(), (
             'a bypass refresh still in flight at shutdown must be cancelled by '
             'the lifespan that spawned it. Left running it pins a connection on '
-            'a client about to close, and — since TTLCaches are process-global '
-            'while event loops are not — survives into the next test file, '
-            'where its loop is already closed'
+            'a client about to close, and — since a cache outlives the registry '
+            'that built it while an event loop does not — survives into the next '
+            'test file, where its loop is already closed'
         )
 
     async def test_the_reap_lands_before_the_shared_client_is_closed(
@@ -133,7 +139,7 @@ class TestLifespanReapsDetachedBypassRefreshes:
         one. The check is what was true of the bypass at the instant ``aclose``
         was entered.
         """
-        _bypass, observed = await self._run_lifespan_around_one_detached_bypass(
+        _wedge, observed = await self._run_lifespan_around_one_detached_bypass(
             tmp_path, monkeypatch
         )
 
@@ -224,7 +230,7 @@ class TestLifespanClosesTheRestWhenOneCloseFails:
             # The FIRST close in the sequence, so every other one is behind it
             # and a flat sequence would skip all three.
             patch.object(
-                _BurndownStore,
+                BurndownStore,
                 'close',
                 autospec=True,
                 side_effect=RuntimeError(self._CLOSE_BOOM),
@@ -252,3 +258,42 @@ class TestLifespanClosesTheRestWhenOneCloseFails:
         # the suite.
         await app.state.burndown_store.close()
 
+
+
+class TestLifespanReapsALiveHealthProbe:
+    """A /healthz fan-out probe still in flight must not outlive the app.
+
+    The same hazard as a detached bypass: a live probe pins a connection on
+    the shared client, and its loop does not outlive the lifespan.
+    """
+
+    async def test_a_live_health_probe_does_not_outlive_the_app(self, tmp_path, monkeypatch):
+        import dashboard.data.tasks as tasks_module
+
+        apply_isolated_env(monkeypatch, tmp_path)
+        gate = asyncio.Event()
+
+        async def _hang(*_args, **_kwargs):
+            await gate.wait()
+            return []
+
+        monkeypatch.setattr(tasks_module, 'first_success', _hang)
+        app = FastAPI(lifespan=lifespan)
+
+        with (
+            patch('dashboard.loops.collect_snapshot', new=AsyncMock(return_value=None)),
+            patch(
+                'dashboard.loops.collect_metrics_snapshot',
+                new=AsyncMock(return_value=None),
+            ),
+        ):
+            async with lifespan(app):
+                report = await app_health(app).check()
+                assert report.body['checks']['mcp_fanout'] == 'probing', report.body
+                live = set(app_health(app).pending_tasks)
+                assert live, 'precondition: the fan-out probe is in flight at shutdown'
+
+        assert all(task.done() and task.cancelled() for task in live), (
+            'a /healthz probe still in flight at shutdown must be cancelled by '
+            f'the lifespan that installed it; left: {live}'
+        )

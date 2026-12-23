@@ -15,16 +15,22 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from _escalation_events import deliver
+from _harness_mock_rig import query_events
 from escalation.models import Escalation
+from shared.project_layout import runs_db
+from shared.scheduler_state import read_scheduler_state_checked
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
-from orchestrator.pause_policy import PauseClass
+from orchestrator.pause_policy import PauseClass, policy_for
 from orchestrator.run_store import RunStore
 
 SENTINEL = Harness._SCHEDULER_PAUSE_SENTINEL
@@ -60,35 +66,32 @@ def _sentinel_esc(status: str = 'resolved', resolved_by: str = 'interactive') ->
     )
 
 
-async def _wait_until(predicate, timeout: float = 1.0) -> None:
-    """Poll *predicate* (cheap, no-arg) until true or timeout, yielding the loop."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        if asyncio.get_running_loop().time() >= deadline:
-            return
-        await asyncio.sleep(0.02)
-
-
 class TestForceResumeScheduler:
     """Harness.force_resume_scheduler — the structured wrapper the MCP tool calls."""
 
     @pytest.mark.asyncio
     async def test_resume_when_paused_reports_and_clears(self, tmp_path: Path) -> None:
         harness, mock_run_store = _make_harness(tmp_path)
-        await harness.pause_scheduler('park-stop: test burst', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: test burst', PauseClass.COST_CEILING)
 
-        result = await harness.force_resume_scheduler('collision burst cleared')
+        result = await harness.force_resume_scheduler(
+            'collision burst cleared', pause_class='cost_ceiling',
+        )
 
         assert harness.scheduler.is_paused is False
         assert result == {
             'resumed': True,
+            'cleared': True,
             'was_paused': True,
-            'prior_reason': 'park-stop: test burst',
-            'prior_pause_class': 'park_stop',
+            'pause_class': 'cost_ceiling',
+            'prior_reason': 'cost_ceiling_orch_exceeded: test burst',
+            'active_holds': [],
             'reason': 'collision burst cleared',
         }
         # Persisted pause cleared so a restart won't resurrect it.
-        mock_run_store.clear_scheduler_pause.assert_called_once()
+        mock_run_store.clear_scheduler_pause.assert_called_once_with(
+            harness.config.fused_memory.project_id, PauseClass.COST_CEILING,
+        )
 
     @pytest.mark.asyncio
     async def test_resume_when_not_paused_is_idempotent(self, tmp_path: Path) -> None:
@@ -96,15 +99,158 @@ class TestForceResumeScheduler:
         harness, mock_run_store = _make_harness(tmp_path)
         assert harness.scheduler.is_paused is False
 
-        result = await harness.force_resume_scheduler('nothing to do')
+        result = await harness.force_resume_scheduler('nothing to do', pause_class='cost_ceiling')
 
-        assert result['resumed'] is False
-        assert result['was_paused'] is False
-        assert result['prior_reason'] is None
-        assert result['prior_pause_class'] is None
+        assert result == {
+            'resumed': False,
+            'cleared': False,
+            'was_paused': False,
+            'pause_class': 'cost_ceiling',
+            'prior_reason': None,
+            'active_holds': [],
+            'reason': 'nothing to do',
+        }
         # Disk-heal: clear is called unconditionally so a divergent runs.db row
         # (memory says running, disk says paused) cannot re-pause on restart.
-        mock_run_store.clear_scheduler_pause.assert_called_once()
+        mock_run_store.clear_scheduler_pause.assert_called_once_with(
+            harness.config.fused_memory.project_id, PauseClass.COST_CEILING,
+        )
+
+
+def _real_harness(tmp_path: Path) -> Harness:
+    """Harness over a real runs.db and EventStore under *tmp_path*."""
+    harness = Harness(OrchestratorConfig(project_root=tmp_path))
+    harness._run_store = RunStore(runs_db(tmp_path))
+    harness._run_id = 'run-resume-0001'
+    harness.event_store = EventStore(tmp_path / 'events.db', 'run-resume-0001')
+    return harness
+
+
+def _rows(harness: Harness) -> list[tuple[PauseClass, str, str]]:
+    assert harness._run_store is not None
+    return [
+        (row['pause_class'], row['reason'], row['pause_at'])
+        for row in harness._run_store.load_scheduler_pauses(
+            harness.config.fused_memory.project_id,
+        )
+    ]
+
+
+def _event_data(harness: Harness, event_type: str) -> list[dict]:
+    assert harness.event_store is not None
+    return [json.loads(row['data']) for row in query_events(harness.event_store, event_type)]
+
+
+class TestClassScopedResume:
+    """One class's resume never clears another class's hold (PRD §7 rows 8 and 9)."""
+
+    @pytest.mark.asyncio
+    async def test_operator_resume_leaves_the_cost_ceiling_hold(self, tmp_path: Path) -> None:
+        harness = _real_harness(tmp_path)
+        await harness.pause_scheduler(
+            'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING, file_escalation=False,
+        )
+        await harness.force_halt_scheduler('operator quiesce')
+
+        result = await harness.force_resume_scheduler('done', pause_class='operator')
+
+        assert result['resumed'] is False
+        assert result['cleared'] is True
+        assert result['active_holds'] == ['cost_ceiling']
+        assert harness.scheduler.is_paused is True
+        view = await asyncio.to_thread(
+            read_scheduler_state_checked, tmp_path, now=datetime.now(UTC),
+        )
+        assert view.pause_class == 'cost_ceiling'
+        assert [hold.pause_class for hold in view.active_holds] == ['cost_ceiling']
+        assert [cls for cls, _, _ in _rows(harness)] == [PauseClass.COST_CEILING]
+        assert _event_data(harness, 'scheduler_hold_cleared') == [
+            {'pause_class': 'operator', 'active_holds': ['cost_ceiling']},
+        ]
+        assert _event_data(harness, 'scheduler_resumed') == []
+
+        await harness.resume_scheduler(PauseClass.COST_CEILING)
+
+        assert _event_data(harness, 'scheduler_resumed') == [{'pause_class': 'cost_ceiling'}]
+        assert harness.scheduler.is_paused is False
+
+    @pytest.mark.asyncio
+    async def test_a_repeat_pause_of_a_held_class_keeps_the_first_on_disk_and_in_memory(
+        self, tmp_path: Path,
+    ) -> None:
+        harness = _real_harness(tmp_path)
+        await harness.pause_scheduler('first', PauseClass.COST_CEILING, file_escalation=False)
+        [first_row] = _rows(harness)
+        first_hold = harness.scheduler.active_holds.get(PauseClass.COST_CEILING)
+
+        await harness.pause_scheduler('second', PauseClass.COST_CEILING, file_escalation=False)
+
+        assert _rows(harness) == [first_row]
+        assert first_row[1] == 'first'
+        assert harness.scheduler.active_holds.get(PauseClass.COST_CEILING) == first_hold
+        assert first_hold is not None
+        assert first_hold.held_since.isoformat() == first_row[2]
+
+    @pytest.mark.asyncio
+    async def test_a_restart_rehydrates_every_held_class(self, tmp_path: Path) -> None:
+        harness = _real_harness(tmp_path)
+        await harness.pause_scheduler(
+            'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING, file_escalation=False,
+        )
+        await harness.force_halt_scheduler('operator quiesce')
+        before = [(h.pause_class, h.reason) for h in harness.scheduler.active_holds]
+
+        restarted = _real_harness(tmp_path)
+        await restarted._load_persisted_scheduler_pause()
+
+        assert [(h.pause_class, h.reason) for h in restarted.scheduler.active_holds] == before
+        assert before == [
+            (PauseClass.COST_CEILING, 'cost_ceiling_orch_exceeded'),
+            (PauseClass.OPERATOR, 'operator quiesce'),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_resuming_an_unheld_class_still_heals_only_its_own_stale_row(
+        self, tmp_path: Path,
+    ) -> None:
+        harness = _real_harness(tmp_path)
+        await harness.pause_scheduler(
+            'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING, file_escalation=False,
+        )
+        assert harness._run_store is not None
+        harness._run_store.save_scheduler_pause(
+            harness.config.fused_memory.project_id,
+            'stale operator row',
+            '2026-11-27T09:00:00+00:00',
+            'prior-run-id',
+            pause_class=PauseClass.OPERATOR,
+        )
+
+        result = await harness.force_resume_scheduler('heal', pause_class='operator')
+
+        assert result['resumed'] is False
+        assert result['cleared'] is False
+        assert result['active_holds'] == ['cost_ceiling']
+        assert [cls for cls, _, _ in _rows(harness)] == [PauseClass.COST_CEILING]
+        assert harness.scheduler.is_paused is True
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_class_is_a_structured_error_that_changes_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        harness = _real_harness(tmp_path)
+        await harness.force_halt_scheduler('operator quiesce')
+        rows_before = _rows(harness)
+
+        result = await harness.force_resume_scheduler('oops', pause_class='bogus')
+
+        assert result['resumed'] is False
+        assert 'bogus' in result['error']
+        assert 'operator' in result['error']
+        assert harness.scheduler.active_holds.classes() == (PauseClass.OPERATOR,)
+        assert _rows(harness) == rows_before
+        assert _event_data(harness, 'scheduler_hold_cleared') == []
+        assert _event_data(harness, 'scheduler_resumed') == []
 
 
 class TestAutoResumeOnEscalationResolve:
@@ -113,10 +259,10 @@ class TestAutoResumeOnEscalationResolve:
     @pytest.mark.asyncio
     async def test_resolve_sentinel_resumes_in_loop(self, tmp_path: Path) -> None:
         harness, _ = _make_harness(tmp_path)
-        await harness.pause_scheduler('park-stop: collision burst', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: collision burst', PauseClass.COST_CEILING)
 
         # Called on the loop thread (like the watcher supervisor) → create_task.
-        harness._on_escalation_resolved(_sentinel_esc())
+        deliver(harness, _sentinel_esc())
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.is_paused is False, (
@@ -124,12 +270,61 @@ class TestAutoResumeOnEscalationResolve:
         )
 
     @pytest.mark.asyncio
+    async def test_resolve_sentinel_releases_the_automatic_hold_but_not_the_operator_one(
+        self, tmp_path: Path,
+    ) -> None:
+        harness, _ = _make_harness(tmp_path)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: burst', PauseClass.COST_CEILING)
+        await harness.force_halt_scheduler('operator quiesce')
+
+        deliver(harness, _sentinel_esc())
+        await asyncio.gather(*list(harness._background_tasks))
+
+        assert harness.scheduler.active_holds.classes() == (PauseClass.OPERATOR,)
+        assert harness.scheduler.is_paused is True
+        assert harness.event_store is not None
+        cleared = [
+            json.loads(row['data'])
+            for row in query_events(harness.event_store, 'scheduler_hold_cleared')
+        ]
+        assert [event['pause_class'] for event in cleared] == ['cost_ceiling']
+        assert query_events(harness.event_store, 'scheduler_resumed') == []
+
+    @pytest.mark.asyncio
+    async def test_resolve_sentinel_over_only_an_operator_hold_schedules_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        harness, _ = _make_harness(tmp_path)
+        await harness.force_halt_scheduler('operator quiesce')
+
+        deliver(harness, _sentinel_esc())
+
+        assert harness._background_tasks == set()
+        assert harness.scheduler.is_paused is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'pause_class', [c for c in PauseClass if policy_for(c).may_halt], ids=str,
+    )
+    async def test_resolve_sentinel_releases_exactly_the_automatic_classes(
+        self, tmp_path: Path, pause_class: PauseClass,
+    ) -> None:
+        harness, _ = _make_harness(tmp_path)
+        await harness.pause_scheduler('held', pause_class, file_escalation=False)
+
+        deliver(harness, _sentinel_esc())
+        await asyncio.gather(*list(harness._background_tasks))
+
+        released = pause_class not in harness.scheduler.active_holds
+        assert released is (pause_class in {PauseClass.COST_CEILING, PauseClass.NO_LANDINGS})
+
+    @pytest.mark.asyncio
     async def test_resolve_sentinel_when_not_paused_is_noop(self, tmp_path: Path) -> None:
-        """Gate on is_paused: a resolution arriving post-resume schedules nothing."""
+        """Gate on the held releasable classes: with none held, a resolution schedules nothing."""
         harness, _ = _make_harness(tmp_path)
         assert harness.scheduler.is_paused is False
 
-        harness._on_escalation_resolved(_sentinel_esc())
+        deliver(harness, _sentinel_esc())
 
         # Nothing was scheduled (no resume coro), and we stay unpaused.
         assert harness._background_tasks == set()
@@ -139,9 +334,9 @@ class TestAutoResumeOnEscalationResolve:
     async def test_dismissed_sentinel_does_not_resume(self, tmp_path: Path) -> None:
         """Dismissing (not resolving) the pause L1 means abandon — stay paused."""
         harness, _ = _make_harness(tmp_path)
-        await harness.pause_scheduler('park-stop: abandoned', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: abandoned', PauseClass.COST_CEILING)
 
-        harness._on_escalation_resolved(_sentinel_esc(status='dismissed'))
+        deliver(harness, _sentinel_esc(status='dismissed'))
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.is_paused is True, (
@@ -149,7 +344,9 @@ class TestAutoResumeOnEscalationResolve:
         )
 
     @pytest.mark.asyncio
-    async def test_off_loop_resolve_still_resumes(self, tmp_path: Path) -> None:
+    async def test_off_loop_resolve_still_resumes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """REGRESSION (2026-05-29): callback fires off the loop → resume still fires.
 
         Reproduces the sync-MCP-tool path: resolve_issue runs on a FastMCP
@@ -161,12 +358,26 @@ class TestAutoResumeOnEscalationResolve:
         harness, _ = _make_harness(tmp_path)
         # run() normally captures this; set it directly since we don't start run().
         harness._loop = asyncio.get_running_loop()
-        await harness.pause_scheduler('park-stop: off-loop burst', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: off-loop burst', PauseClass.COST_CEILING)
+
+        # The off-loop resume keeps no handle, so wait for the real method to
+        # return: it is still flushing the scheduler snapshot after is_paused clears.
+        finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        real_resume = harness.resume_scheduler
+
+        async def resume_then_signal(pause_class: PauseClass) -> bool:
+            try:
+                return await real_resume(pause_class)
+            finally:
+                if not finished.done():
+                    finished.set_result(None)
+
+        monkeypatch.setattr(harness, 'resume_scheduler', resume_then_signal)
 
         # Run the callback on a worker thread — no event loop in that thread.
-        await asyncio.to_thread(harness._on_escalation_resolved, _sentinel_esc())
+        await asyncio.to_thread(deliver, harness, _sentinel_esc())
 
-        await _wait_until(lambda: not harness.scheduler.is_paused)
+        await asyncio.wait_for(finished, timeout=1.0)
         assert harness.scheduler.is_paused is False, (
             'Off-loop resolve must still resume via run_coroutine_threadsafe'
         )

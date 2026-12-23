@@ -42,10 +42,10 @@ Flags combine: `/review --scope fused-memory --phase integration`. `--full` and 
 
 Every anchor in a run is verified against one tree (§5).
 
-1. **Project.** `project_root` is the main checkout root — `git worktree list | head -1 | awk '{print $1}'` (the derivation `skills/do/SKILL.md` owns; `git rev-parse --show-toplevel` answers the worktree you stand in). `project_id` is `fused_memory.project_id` in `<project_root>/dark-factory-orchestrator.yaml`. Never assume either.
+1. **Project.** `project_root` is the main checkout root — `git worktree list | head -1 | awk '{print $1}'` (the derivation `skills/do/SKILL.md` owns; `git rev-parse --show-toplevel` answers the worktree you stand in). `project_id` is the basename rule `factory-init` Stage 3 states (`skills/factory-init/SKILL.md`), computed by `shared.project_id.project_id_for_root`: `/home/leo/src/dark-factory/.venv/bin/python -c 'import sys; from shared.project_id import project_id_for_root; print(project_id_for_root(sys.argv[1]))' <project_root>`. It is never declared in the yaml. Never assume either.
 2. **`as_of_sha`** = the `--as-of` commit when given (it must be an ancestor of main), else `git -C <project_root> rev-parse main`. `--launched-from <esc id>` is recorded as `method.extra.launched_from`.
 3. **`run_id`** = `review-<project_id>-<YYYYMMDD>`, with `-<n>` when `review/reports/` already holds that day's id.
-4. **Pinned tree.** `git -C <project_root> worktree add --detach <project_root>/.claude/worktrees/review-<run_id> <as_of_sha>`, then run the project's `verify_cold_preprovision_command` (orchestrator config) inside it. Every phase reads and runs there. Reports are written to `<project_root>/review/reports/`, not the pinned tree.
+4. **Pinned tree.** `git -C <project_root> worktree add --detach <project_root>/.claude/worktrees/<run_id> <as_of_sha>`; the directory is the bare `run_id` (it already carries the `review-` prefix). Then run the project's `verify_cold_preprovision_command` (orchestrator config) inside it. Every phase reads and runs there. Reports are written in a landing worktree on a branch from main's tip, not the pinned tree and never the main checkout ("Committing the report").
 5. **`since`.** `--since <sha>` wins. Otherwise read the `method` of the newest committed report, `git -C <project_root> ls-files 'review/reports/review-*.json'`, whose `extra.phases_run` includes 2 and whose scope covers this run's (a `full` report covers everything; an `<area>` report covers that area). Its `as_of_sha` is `since` and its findings are the carry set. No such report, `--full`, `since` not an ancestor of `as_of_sha`, or a diff `since..as_of_sha` that touches `docs/code-quality.md` or `docs/legibility/design-invariants.md` → `mode: full`, with the reason in `extra.full_reason`.
 
 ### 1. Load and validate the briefing
@@ -89,7 +89,7 @@ Phase 1 always runs in full: it is cheap, mechanical, and main may be red. Phase
 | Phase 1 tests, lint, typecheck, smoke | recomputed | recomputed |
 | Briefing validate checks | recomputed | recomputed |
 | Inputs (hotspot, `/review-all`, codebook) | re-read | re-read |
-| Project `/audit` | recomputed from `since`'s committer date | recomputed over `audit.window_days` |
+| Project `/audit` | recomputed over the whole corpus | recomputed over the whole corpus |
 | Stub scan, invariants audit, deep read, cross-module, coverage | changed scope only | whole scope |
 | Critical-path tracing | paths whose trace touches the changed scope | every path |
 | Dead-code scan | mechanical scan whole tree; judged only for candidates whose key is not in the carry set | whole scope |
@@ -192,7 +192,7 @@ Next run: {chain form and task ids}
 
 ### Committing the report
 
-After the last phase run, write both files under `<project_root>/review/reports/` and commit only them (plus the `.gitignore` narrowed per "Report home", if one was needed) to main by the project's direct-commit rule (in dark-factory: `git add` the two paths, then `git commit --only` them, never while a merge verify is in flight — `CLAUDE.md` §"Working in the main checkout"). A project that forbids direct commits gets them through `/merge-queue`. An uncommitted report is invisible to the next run's `since`. Then `git worktree remove` the pinned tree.
+After the last phase run, add a landing worktree on a branch from main's tip (`git -C <project_root> worktree add <project_root>/.claude/worktrees/<run_id>-land -b <run_id> main`), write both files under its `review/reports/`, commit only them there (plus the `.gitignore` narrowed per "Report home", if one was needed), and land the branch through `/merge-queue`: docs reach main through the merge queue, never by a commit in the main checkout (dark-factory `CLAUDE.md` §"Working in the main checkout"). A project whose own instructions name another docs route follows that route. A report that has not landed is invisible to the next run's `since`. Once it lands, `git worktree remove` the landing worktree and the pinned tree.
 
 ## Graceful degradation
 

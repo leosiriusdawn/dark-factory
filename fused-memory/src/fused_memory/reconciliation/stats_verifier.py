@@ -14,11 +14,13 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from shared.agent_identity import parse_agent_identity, recon_stage_agent_id
+
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.reconciliation.stage_stats import _COMPUTED_STAT_KEYS, derive_stage_stats
 
 if TYPE_CHECKING:
-    from fused_memory.services.write_journal import WriteJournal
+    from fused_memory.recon_state.journal import CausationOpsSource
 
 logger = logging.getLogger(__name__)
 
@@ -32,16 +34,18 @@ logger = logging.getLogger(__name__)
 # than kept in sync with memories_added.
 _LLM_REPORTED_COUNTER_KEYS: frozenset[str] = _COMPUTED_STAT_KEYS | {'memories_written'}
 
-# Every agent_id a stage's own writes can legitimately carry. Used to detect
-# write_ops that claim to be a stage write (agent_id starts with
-# 'recon-stage-') but don't match any real stage — e.g. a typo'd or stale
-# stage id — so mis-tagging degrades to a visible log line instead of a
-# silent 0 count (see the diagnostic in verify_and_rewrite_stats).
-_KNOWN_STAGE_AGENT_IDS: frozenset[str] = frozenset(f'recon-stage-{sid.value}' for sid in StageId)
+# The agent_ids the per-stage tally counts: each StageId's canonical
+# recon_stage_agent_id. A write_op whose agent_id parses as a recon stage
+# (shared/agent_identity.py::AgentIdentity.is_recon_stage) but is not one of
+# these -- a typo'd or retired stage, or a known stage in the
+# 'reconciliation-stage' spelling -- is counted by no stage, so it degrades to
+# a visible log line instead of a silent 0 count (see the diagnostic in
+# verify_and_rewrite_stats).
+_KNOWN_STAGE_AGENT_IDS: frozenset[str] = frozenset(recon_stage_agent_id(sid) for sid in StageId)
 
 
 def _apply_observed(
-    report: StageReport | dict,
+    report: StageReport,
     observed: dict[str, int],
 ) -> None:
     """Override a stage's write counters with journal-observed values.
@@ -54,13 +58,7 @@ def _apply_observed(
     is then (re)written from ``observed``, 0-default, regardless of whether
     the stage originally reported it.
     """
-    if isinstance(report, StageReport):
-        stats = report.stats if isinstance(report.stats, dict) else {}
-    else:
-        stats = report.get('stats')
-        if not isinstance(stats, dict):
-            stats = {}
-            report['stats'] = stats
+    stats = report.stats if isinstance(report.stats, dict) else {}
 
     reported_snapshot: dict[str, Any] = {}
     for key in _LLM_REPORTED_COUNTER_KEYS:
@@ -76,9 +74,9 @@ def _apply_observed(
 
 async def verify_and_rewrite_stats(
     run_id: str,
-    stage_reports: dict[str, StageReport | dict],
-    write_journal: WriteJournal | None,
-) -> dict[str, dict[str, int]]:
+    stage_reports: dict[StageId, StageReport],
+    write_journal: CausationOpsSource | None,
+) -> dict[StageId, dict[str, int]]:
     """Cross-check self-reported stats against the write journal.
 
     Fetches all ops tagged ``causation_id=run_id`` once, groups the
@@ -90,14 +88,13 @@ async def verify_and_rewrite_stats(
 
     Returns the per-stage observed-counts dict for logging/introspection. If
     the write_journal is unavailable, returns an empty dict and leaves
-    stage_reports untouched. Keys in ``stage_reports`` that aren't valid
-    ``StageId`` values (e.g. the harness's ``'_error'`` entry) are skipped so
-    error entries aren't polluted with spurious zero counters.
+    stage_reports untouched.
 
-    Write ops whose ``agent_id`` looks like a stage tag (``recon-stage-*``)
-    but matches no known ``StageId`` are logged at INFO — a mis-tagged or
-    stale agent_id would otherwise silently zero out that stage's counters
-    with no diagnostic trail.
+    Write ops whose ``agent_id`` parses as a recon stage
+    (``AgentIdentity.is_recon_stage``) but is outside
+    ``_KNOWN_STAGE_AGENT_IDS``, so no stage's tally counts them, are logged
+    at INFO as one count. Which ids that covers is stated in that constant's
+    comment.
     """
     if write_journal is None:
         return {}
@@ -116,14 +113,10 @@ async def verify_and_rewrite_stats(
         if isinstance(agent_id, str):
             ops_by_agent.setdefault(agent_id, []).append(op)
 
-    observed_by_stage: dict[str, dict[str, int]] = {}
+    observed_by_stage: dict[StageId, dict[str, int]] = {}
 
     for stage_id, report in stage_reports.items():
-        try:
-            StageId(stage_id)
-        except ValueError:
-            continue
-        stage_agent_id = f'recon-stage-{stage_id}'
+        stage_agent_id = recon_stage_agent_id(stage_id)
         observed = derive_stage_stats(ops_by_agent.get(stage_agent_id, []), stage_agent_id)
         _apply_observed(report, observed)
         observed_by_stage[stage_id] = observed
@@ -131,11 +124,11 @@ async def verify_and_rewrite_stats(
     unmatched = sum(
         len(agent_ops)
         for agent_id, agent_ops in ops_by_agent.items()
-        if agent_id.startswith('recon-stage-') and agent_id not in _KNOWN_STAGE_AGENT_IDS
+        if agent_id not in _KNOWN_STAGE_AGENT_IDS and parse_agent_identity(agent_id).is_recon_stage
     )
     if unmatched:
         logger.info(
-            'stats_verifier: %d write_op(s) had a recon-stage-* agent_id that matched no known stage for run %s',
+            "stats_verifier: %d write_op(s) had a recon-stage agent_id that no stage's tally counted for run %s",
             unmatched, run_id,
         )
 

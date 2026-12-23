@@ -27,23 +27,20 @@ import json
 import os
 import re
 import subprocess
-import sys
 import textwrap
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).parents[2]
-# APPEND, never insert(0, ...): the repo root must stay LAST on sys.path or the
-# subproject directories resolve as namespace packages shadowing their own
-# src/<pkg>/ — the failure the root conftest.py docstring exists to prevent.
-if str(REPO_ROOT) not in sys.path:
-    sys.path.append(str(REPO_ROOT))
+import pytest
 
-from df_pytest_isolation import (  # noqa: E402
+from df_pytest_isolation import (
     CLOCK_PROVENANCE_SESSION_KEY,
     CLOCK_PROVENANCE_SOURCE_KEY,
     PYTEST_SESSION_TOKEN_ENV,
     assert_synthetic_units,
 )
+
+REPO_ROOT = Path(__file__).parents[2]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = REPO_ROOT / "scripts" / "restart-all-orchestrators.sh"
 # The ORIGINAL synthetic literal, and the precedent task 3799's allowlist prefix
@@ -167,6 +164,7 @@ def _run_script(
     lease_swap: dict | None = None,
     no_units: bool = False,
     extra_args: tuple[str, ...] = (),
+    subprocess_timeout: float = 30,
 ) -> subprocess.CompletedProcess[bytes]:
     bin_dir = tmp_path / "bin"
     _make_fake_systemctl(bin_dir)
@@ -210,7 +208,7 @@ def _run_script(
         [str(SCRIPT), *extra_args],
         env=env,
         capture_output=True,
-        timeout=30,
+        timeout=subprocess_timeout,
     )
 
 
@@ -263,8 +261,12 @@ def test_unit_fresh_only_during_grace_still_verifies_and_stamps(tmp_path: Path) 
 
     VERIFY_TIMEOUT=1 gives exactly one `show` call before the initial
     window expires (still stale, since FRESH_AFTER=2). The grace window
-    (5s) then gets several more 1/sec polls, flipping fresh on the third
-    call.
+    then gets several more 1/sec polls, flipping fresh on the third call.
+
+    The grace is a generous ceiling, not a duration (task 6446): the script
+    leaves the loop the moment the fake turns fresh, so the normal run still
+    takes a few seconds, while a heavily loaded xdist worker -- where every
+    poll spawns a bash shim -- cannot exhaust it before the flip.
     """
     clock_file = tmp_path / "last_redeploy_orchestrator.json"
 
@@ -273,8 +275,9 @@ def test_unit_fresh_only_during_grace_still_verifies_and_stamps(tmp_path: Path) 
         scenario="delayed-fresh",
         clock_file=clock_file,
         verify_timeout="1",
-        verify_grace="5",
+        verify_grace="60",
         fresh_after_calls="2",
+        subprocess_timeout=120,
     )
 
     stdout = result.stdout.decode(errors="replace")
@@ -407,10 +410,11 @@ def test_the_stamp_is_still_well_formed_json_for_a_hostile_token(
 
     printf cannot escape JSON, so an env value carrying a quote, a backslash, a
     newline or a brace could otherwise produce a syntactically broken file --
-    and _read_clock_epoch fails OPEN on a corrupt body, which would disarm the
-    very min-interval cap this stamp exists to arm. The token's exact value is
-    not asserted (it is unrepresentable here by construction), but its
-    EMPTINESS is: sanitising away a token that was genuinely present would
+    and scripts/_watchdog_state.py::read_clock_epoch fails OPEN on a corrupt
+    body, which would disarm the very min-interval cap this stamp exists to
+    arm. The token's exact value is not asserted (it is unrepresentable here
+    by construction), but its EMPTINESS is: sanitising away a token that was
+    genuinely present would
     forgive the very write it proves, since empty is what
     df_pytest_isolation.py::deploy_clock_change_report reads as "no pytest
     session was an ancestor of this write". So the sanitiser drops to a
@@ -609,6 +613,102 @@ def test_unexpected_argument_exit_writes_no_lease_at_all(tmp_path: Path) -> None
         f"a rejected argument must leave no lease behind; got "
         f"{lease_file.read_text()!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ("--only",),
+        ("--only", ""),
+        ("--only", UNIT_NAME, "--only", UNIT_NAME),
+    ],
+    ids=["value-missing", "value-empty", "given-twice"],
+)
+def test_a_malformed_only_exits_2_and_writes_no_lease(
+    tmp_path: Path, extra_args: tuple[str, ...],
+) -> None:
+    """A malformed `--only` is a usage error, rejected at the parse boundary.
+
+    Exit 2, not the unexpected-argument exit 1: it is the code a bad
+    `--only UNIT` carries however it is bad. Rejected before the trap and the
+    lease, so no systemctl call ever runs while a lease is on disk, and nothing
+    is enumerated, restarted or stamped.
+    """
+    clock_file = tmp_path / "last_redeploy_orchestrator.json"
+    lease_file = tmp_path / "fleet_redeploy_lease.json"
+
+    result = _run_script(
+        tmp_path, scenario="fresh", clock_file=clock_file, lease_file=lease_file,
+        extra_args=extra_args,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    assert b"--only" in result.stderr, context
+    assert not lease_file.exists(), (
+        f"a malformed --only must leave no lease behind; got {lease_file.read_text()!r}"
+    )
+    assert _lease_observations(tmp_path) == [], (
+        f"no systemctl call may run while a lease is on disk: the rejection "
+        f"precedes acquisition and enumeration. {context}"
+    )
+    assert not (tmp_path / "restarted.marker").exists(), (
+        f"a malformed --only must restart nothing. {context}"
+    )
+    assert not clock_file.exists(), f"a malformed --only must not stamp the clock. {context}"
+
+
+def test_an_only_run_takes_and_releases_the_lease_and_leaves_the_clock_alone(
+    tmp_path: Path,
+) -> None:
+    """An --only run is a fleet restart the other tiers must not stack on, so
+    it holds the lease; it is not a full-fleet redeploy, so it must not stamp
+    the clock, which would postpone every other unit's redeploy.
+
+    Each run gets its own directory: the fake reports fresh as soon as the
+    restart marker under it exists. The contrasting full run proves the
+    fixture does reach the stamp, so the --only run's untouched clock is the
+    flag's doing.
+    """
+    sentinel = '{"ts": 1.0}'
+
+    only = tmp_path / "only"
+    only.mkdir()
+    only_clock = only / "last_redeploy_orchestrator.json"
+    only_lease = only / "fleet_redeploy_lease.json"
+    only_clock.write_text(sentinel)
+
+    result = _run_script(
+        only, scenario="fresh", clock_file=only_clock, lease_file=only_lease,
+        extra_args=("--only", UNIT_NAME),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    observations = _assert_held_mid_sweep(only, result)
+    assert UNIT_NAME in {lease["current_unit"] for _, lease in observations}, observations
+    assert not only_lease.exists(), (
+        f"the lease must be released after an --only run; it still holds "
+        f"{only_lease.read_text()!r}"
+    )
+    assert only_clock.read_text() == sentinel, (
+        f"an --only run must leave the fleet-deploy clock byte-identical; got "
+        f"{only_clock.read_text()!r}"
+    )
+
+    full = tmp_path / "full"
+    full.mkdir()
+    full_clock = full / "last_redeploy_orchestrator.json"
+    full_clock.write_text(sentinel)
+
+    result = _run_script(
+        full, scenario="fresh", clock_file=full_clock,
+        lease_file=full / "fleet_redeploy_lease.json",
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert full_clock.read_text() != sentinel, "a full run must stamp the clock"
+    stamped = json.loads(full_clock.read_text())
+    assert isinstance(stamped["ts"], (int, float)), f"ts must be numeric; got {stamped!r}"
 
 
 def test_release_refuses_to_delete_a_lease_recorded_under_another_pid(

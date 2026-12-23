@@ -40,7 +40,9 @@ from orchestrator.merge_lane import PLAN_FILES_NOT_TOUCHED_REASON_PREFIX
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
-_CLAIMED_COMMIT = '4e175c0732abc'
+pytestmark = pytest.mark.medium
+
+_CLAIMED_COMMIT = '4e175c0732' + '0' * 30
 _TASK_ID = '2656'
 
 
@@ -104,7 +106,7 @@ def _arm_gate(
     wf.merge_queue = merge_queue
 
     # A corroborated landing claim: the reported commit touches the one file
-    # the task declares and its effect survives at main.
+    # the task declares, changes something, and is on main.
     wf.task = {
         'id': _TASK_ID, 'title': 'T', 'description': 'd',
         'metadata': {'files': ['a.py']},
@@ -112,9 +114,9 @@ def _arm_gate(
     mark_done = AsyncMock()
     wf.scheduler.mark_done = mark_done
     wf.git_ops.get_main_sha = AsyncMock(return_value='mainsha0001')
-    wf.git_ops.is_ancestor = AsyncMock(return_value=commit_on_main)
+    wf.git_ops.is_ancestor_checked = AsyncMock(return_value=commit_on_main)
     wf.git_ops.get_merge_commit_diff_files = AsyncMock(return_value=(['a.py'], None))
-    wf.git_ops.commit_effect_present_in_main = AsyncMock(return_value=True)
+    wf.git_ops.net_diff_is_empty = AsyncMock(return_value=False)
     monkeypatch.setattr(wf, '_reconcile_metadata_files_for_done', AsyncMock())
 
     mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)

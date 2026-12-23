@@ -62,6 +62,8 @@ from typing import Literal
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
+from _merge_lane_fakes import lane_scene_config
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -71,7 +73,6 @@ from orchestrator.harness import Harness
 from orchestrator.merge_lane.intake_buffers import MergeIntake
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
-    MERGE_BOUNCE_CAP,
     NEEDS_REBASE_REASON_PREFIX,
     DecidedItem,
     InflightEntry,
@@ -83,13 +84,16 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.run_store import RunStore
 from orchestrator.suffix_graph import SuffixConflictGraph
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 # ── Module-level sentinel ─────────────────────────────────────────────────────
 
-_SENTINEL_VERIFY_TASK = object()  # noqa: PD901
+_SENTINEL_VERIFY_TASK = object()
 """Sentinel for verify_task in pure unit tests.
 
 frozen_prefix() checks ``e.verify_task is not None`` only, so any non-None
@@ -105,16 +109,14 @@ _BREAKER_SENTINEL = '__no_landings_breaker__'
 # ── Repo seeding ──────────────────────────────────────────────────────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repo with README.md + shared.txt + disjoint.txt on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    (repo / 'shared.txt').write_text('line1\nline2\nline3\n')
-    (repo / 'disjoint.txt').write_text('disjoint-line1\ndisjoint-line2\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+_REPO_SEED = RepoSeed(
+    files=(
+        ('README.md', '# Test\n'),
+        ('shared.txt', 'line1\nline2\nline3\n'),
+        ('disjoint.txt', 'disjoint-line1\ndisjoint-line2\n'),
+    ),
+    message='Initial commit',
+)
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -122,10 +124,7 @@ async def _setup_repo(repo: Path) -> None:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo', _REPO_SEED)
 
 
 @pytest.fixture
@@ -146,7 +145,7 @@ def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
 
 @pytest.fixture
 def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=git_repo, git=git_config)
+    return lane_scene_config(git_repo, git_config)
 
 
 # ── Request / item / entry builders ──────────────────────────────────────────
@@ -305,6 +304,11 @@ def _make_inflight_entry(
     )
 
 
+def _seed_inflight(worker: SpeculativeMergeWorker, *entries: InflightEntry) -> None:
+    """Admit *entries* to the lane's in-flight region, oldest first."""
+    worker._inflight.extend(entries)
+
+
 # ── Branch / commit helpers ───────────────────────────────────────────────────
 
 
@@ -332,7 +336,7 @@ async def _create_frozen_tip_commit(
 ) -> str:
     """Commit a change directly on main (simulates a frozen-prefix merge commit).
 
-    Assumes the current branch is already 'main' (left by _setup_repo).
+    Assumes the current branch is already 'main' (left by seed_repo).
     Returns the resulting commit SHA.
     """
     (repo / filename).write_text(content)
@@ -445,7 +449,7 @@ class TestTwoLayerInvariants:
             config=config, git_repo=git_repo,
         )
         entry_a = _make_inflight_entry(item_a, verifying=True)
-        worker._inflight.append(entry_a)
+        _seed_inflight(worker, entry_a)
 
         # Suffix req — different rid, not in frozen prefix.
         req_b = _make_req('task-b', 'task/task-b', config, git_repo)
@@ -467,28 +471,54 @@ class TestTwoLayerInvariants:
         git_repo: Path,
     ) -> None:
         """(a) A broken base-chain in the frozen prefix produces a violation str
-        naming the offending request_id.
+        naming the offending SUCCESSOR's request_id.
         """
         worker = _make_worker(git_ops)
         main_sha = 'main-sha-001'
 
-        # Frozen entry whose base_sha does NOT match main_sha → chain broken.
+        # The successor's base is not its predecessor's merge commit → broken.
         _, item_a = _make_fake_item(
-            'task-a', base_sha='wrong-sha', merge_commit='merge-sha-a',
+            'task-a', base_sha=main_sha, merge_commit='merge-sha-a',
             config=config, git_repo=git_repo,
         )
-        entry_a = _make_inflight_entry(item_a, verifying=True)
-        worker._inflight.append(entry_a)
+        _, item_b = _make_fake_item(
+            'task-b', base_sha='wrong-sha', merge_commit='merge-sha-b',
+            config=config, git_repo=git_repo,
+        )
+        _seed_inflight(
+            worker, _make_inflight_entry(item_a, verifying=True), _make_inflight_entry(item_b),
+        )
 
         violations = worker.two_layer_invariants(main_sha)
 
         assert violations, 'Expected a violation for broken base-chain but got []'
-        # At least one violation must name the offending rid.
         joined = ' '.join(violations)
-        assert item_a.request.request_id in joined, (
-            f'Expected offending rid {item_a.request.request_id!r} in violations '
+        assert item_b.request.request_id in joined, (
+            f'Expected offending rid {item_b.request.request_id!r} in violations '
             f'but got: {violations!r}'
         )
+        assert item_a.request.request_id not in joined, (
+            f'the head is intact and must not be named, got: {violations!r}'
+        )
+
+    async def test_lone_head_on_a_foreign_base_is_intact(
+        self,
+        git_ops: GitOps,
+        config: OrchestratorConfig,
+        git_repo: Path,
+    ) -> None:
+        """A lone head whose base is not current main, and not a recorded dead
+        commit, is INV-3 intact (task 5302): main moving under an in-flight
+        verify is not a violation.
+        """
+        worker = _make_worker(git_ops)
+        _, item_a = _make_fake_item(
+            'task-a', base_sha='wrong-sha', merge_commit='merge-sha-a',
+            config=config, git_repo=git_repo,
+        )
+        _seed_inflight(worker, _make_inflight_entry(item_a, verifying=True))
+
+        assert worker.two_layer_invariants('main-sha-001') == []
 
     async def test_violation_b_frozen_suffix_overlap_detected(
         self,
@@ -1155,7 +1185,7 @@ class TestScenario3RealConflictCapped:
         - req.result 'blocked' with NEEDS_REBASE_REASON_PREFIX
         - rebase_onto_main was awaited (conflict probed)
 
-      CASE B — bounce count already at MERGE_BOUNCE_CAP:
+      CASE B — bounce count already at the worker's merge_pool.bounce_cap:
         - Next bounce escalates WITHOUT attempting a rebase (no probe recorded)
         - req removed from lane buffer
         - req.result 'blocked' with NEEDS_REBASE_REASON_PREFIX
@@ -1251,20 +1281,22 @@ class TestScenario3RealConflictCapped:
     ) -> None:
         """CASE B: bounce count at cap → escalate WITHOUT rebase (1688 thrash backstop).
 
-        Pre-seed registry to MERGE_BOUNCE_CAP for the branch.  The next
-        bounce_conflicting_suffix_items() call must NOT attempt rebase_onto_main,
-        remove the req, and resolve it 'blocked' with NEEDS_REBASE_REASON_PREFIX.
+        Pre-seed registry to the worker's merge_pool.bounce_cap for the
+        branch.  The next bounce_conflicting_suffix_items() call must NOT
+        attempt rebase_onto_main, remove the req, and resolve it 'blocked' with
+        NEEDS_REBASE_REASON_PREFIX.
         """
+        cap = MergePoolConfig().bounce_cap
         worker, req, _, rebase_stub = await self._setup_conflict_worker(
             git_repo, config, git_ops,
         )
         branch = req.branch.bare_id
 
-        # Pre-seed registry to MERGE_BOUNCE_CAP.
-        for _ in range(MERGE_BOUNCE_CAP):
+        # Pre-seed registry to the cap.
+        for _ in range(cap):
             intake = worker._intake
             intake.bounce_registry.record_bounce(branch)
-        assert intake.bounce_registry.count(branch) == MERGE_BOUNCE_CAP
+        assert intake.bounce_registry.count(branch) == cap
 
         await intake.bounce_conflicting_suffix_items()
 
@@ -1297,7 +1329,7 @@ class TestScenario3RealConflictCapped:
     ) -> None:
         """Per-branch bounce count climbs monotonically until cap reached.
 
-        Drive N = MERGE_BOUNCE_CAP cycles.  Each cycle: re-seed graph,
+        Drive N = merge_pool.bounce_cap cycles.  Each cycle: re-seed graph,
         call bounce_conflicting_suffix_items() against a real-conflict port.
         After each cycle (under cap), the req is removed and the registry
         resets (cleared on escalation) — we verify the count was incremented

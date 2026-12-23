@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import pytest
 from _git_fixtures import seed_repo
+from _provisioning_marker import PROVISION, provisioned_config, provisioned_role
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
@@ -24,15 +25,12 @@ from _seed_script_stubs import (
 )
 
 from orchestrator import verify as verify_module
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.verify import VerifyResult
 
-PROVISIONED = '.provisioned'
-# Stands in for the deployed `uv sync --all-packages && npm ci`, and records
-# the verify role it was provisioned under.
-PROVISION = f'printf %s "$DF_VERIFY_ROLE" > {PROVISIONED}'
+pytestmark = pytest.mark.medium
 
 PASSING_RESULT = VerifyResult(
     passed=True, test_output='', lint_output='', type_output='', summary='ok',
@@ -57,12 +55,6 @@ def _head(repo: Path) -> str:
     ).stdout.strip()
 
 
-def _provisioned_role(tree: Path) -> str | None:
-    """The verify role *tree* was provisioned under, or None if it never was."""
-    marker = tree / PROVISIONED
-    return marker.read_text() if marker.exists() else None
-
-
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     return make_seed_test_repo(tmp_path)
@@ -79,7 +71,7 @@ async def _sweep(
 
     async def _fake_full_verification(project_root: Path, cfg, **kwargs):
         seen.append((
-            _provisioned_role(project_root),
+            provisioned_role(project_root),
             (project_root / 'target' / 'seeded.bin').exists(),
         ))
         return PASSING_RESULT
@@ -170,19 +162,11 @@ async def _confirm(
     was provisioned under (None: never provisioned).
     """
     repo = _confirm_repo(tmp_path)
-    config = OrchestratorConfig(
-        project_root=repo,
-        git=GitConfig(
-            main_branch='main', branch_prefix='task/', remote='origin',
-            worktree_dir='.worktrees', push_after_advance=False,
-        ),
-        verify_cold_preprovision_command=provision,
-    )
-    git_ops = GitOps(config.git, repo)
+    config, git_ops = provisioned_config(repo, provision)
     seen: list[str | None] = []
 
     async def _fake_run_verification(worktree: Path, cfg, module_config=None, **kwargs):
-        role = _provisioned_role(worktree)
+        role = provisioned_role(worktree)
         seen.append(role)
         return PASSING_RESULT if rerun_passes(role) else FAILING_RESULT
 

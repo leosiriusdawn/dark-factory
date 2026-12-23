@@ -6,19 +6,33 @@ scheduler-override tools registered in 1259.
 
 No orchestrator imports — these helpers read on-disk files written by
 the orchestrator process (a separate process).  The format contract is
-shared.scheduler_state.SchedulerStateSnapshot for the JSON snapshot, plus
-the SQLite runs.db schema.
+shared.scheduler_state.SchedulerStateSnapshot for the JSON snapshot, and
+runs.db is read through the shared read model (shared/src/shared/runs_read/).
+
+The snapshot-only readers serve fused-memory's internal callers; the
+get_scheduler_state tool serves ``served_scheduler_state``, the view
+cross-checked against the runs.db pause row.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from shared.project_layout import runs_db, scheduler_state_json
-from shared.scheduler_state import MalformedSnapshotError, SchedulerStateSnapshot
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow, events_of_any_type, events_of_types
+from shared.runs_read.query import Absent, RunsQuery, Unreadable, read_runs_db_async
+from shared.scheduler_state import (
+    CheckedSchedulerState,
+    MalformedSnapshotError,
+    SchedulerStateSnapshot,
+    read_scheduler_state_checked,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -52,22 +66,58 @@ def clear_lock_depth_cache() -> None:
     _lock_depth_fallback_logged.clear()
 
 
+class SchedulerStateUnreadable(Exception):
+    """The snapshot file exists but cannot be read or parsed as a snapshot.
+
+    Carries the snapshot :attr:`path`. Deliberately NOT an ``OSError`` or
+    ``ValueError`` subclass, so an ``except OSError`` or ``except ValueError``
+    cannot swallow it by accident.
+    """
+
+    def __init__(self, path: Path, cause: BaseException) -> None:
+        self.path = path
+        super().__init__(f'{path}: {type(cause).__name__}: {cause}')
+
+
+def read_scheduler_state_strict(project_root: Path) -> SchedulerStateSnapshot | None:
+    """Read the scheduler state snapshot, or ``None`` when the read reports it absent.
+
+    A snapshot that is present but unreadable, not JSON, or not shaped like a
+    snapshot raises :class:`SchedulerStateUnreadable` rather than reading as absent.
+    """
+    path = scheduler_state_json(project_root)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SchedulerStateUnreadable(path, exc) from exc
+    try:
+        return SchedulerStateSnapshot.from_bytes(raw)
+    except MalformedSnapshotError as exc:
+        raise SchedulerStateUnreadable(path, exc) from exc
+
+
 def read_scheduler_state(project_root: Path) -> SchedulerStateSnapshot:
     """Read and parse the scheduler state snapshot the orchestrator wrote.
 
     Returns ``SchedulerStateSnapshot.empty()`` when the file is absent,
     unreadable, not JSON, or not shaped like a snapshot.  A missing file is
     normal before the first orchestrator tick and is handled silently; any
-    other failure is logged as a warning first.
+    other failure is logged as a warning first.  Callers that must tell an
+    absent snapshot from an unreadable one use :func:`read_scheduler_state_strict`.
     """
-    path = scheduler_state_json(project_root)
     try:
-        return SchedulerStateSnapshot.from_json(json.loads(path.read_bytes()))
-    except FileNotFoundError:
-        pass
-    except (json.JSONDecodeError, UnicodeDecodeError, MalformedSnapshotError, OSError) as exc:
-        _log.warning('read_scheduler_state: %s: %s — returning empty snapshot', path, exc)
-    return SchedulerStateSnapshot.empty()
+        snapshot = read_scheduler_state_strict(project_root)
+    except SchedulerStateUnreadable as exc:
+        _log.warning('read_scheduler_state: %s — returning empty snapshot', exc)
+        return SchedulerStateSnapshot.empty()
+    return snapshot if snapshot is not None else SchedulerStateSnapshot.empty()
+
+
+def served_scheduler_state(project_root: Path) -> CheckedSchedulerState:
+    """The view get_scheduler_state serves: the snapshot cross-checked against the runs.db pause row as of the wall clock."""
+    return read_scheduler_state_checked(project_root, now=datetime.now(UTC))
 
 
 def effective_lock_depth(project_root: str | Path | None, default: int) -> int:
@@ -176,79 +226,119 @@ def _read_snapshot_lock_depth(project_root: str | Path) -> int | None:
     return None
 
 
+@dataclass(frozen=True)
+class _SchedulerEventsRequest:
+    """get_scheduler_events' inputs, parsed at the MCP boundary.
+
+    *types* empty means every stored type, retired ones included; *since* is
+    aware (a naive value was read as UTC); *limit* is at least 1.
+    """
+
+    types: tuple[EventType, ...]
+    since: datetime | None
+    limit: int
+
+
+class _SchedulerEventsRequestRefused(ValueError):
+    """The MCP inputs name no valid request; the message names every bad value."""
+
+
+def _parse_scheduler_events_request(
+    since: str | None, limit: int, event_types: list[str] | None,
+) -> _SchedulerEventsRequest:
+    """Parse the raw MCP inputs, or raise :class:`_SchedulerEventsRequestRefused`.
+
+    Every unknown event type, an unparseable *since* and a *limit* below 1 are
+    all collected into one message.
+    """
+    problems: list[str] = []
+    chosen: dict[EventType, None] = {}
+    unknown: set[str] = set()
+    for name in event_types or []:
+        try:
+            chosen[EventType(name)] = None
+        except ValueError:
+            unknown.add(name)
+    if unknown:
+        problems.append(f'event_types names no EventType member: {sorted(unknown)}')
+    parsed_since: datetime | None = None
+    if since is not None:
+        try:
+            parsed_since = datetime.fromisoformat(since)
+        except ValueError:
+            problems.append(f'since {since!r} is not an ISO-8601 timestamp')
+        else:
+            if parsed_since.utcoffset() is None:
+                parsed_since = parsed_since.replace(tzinfo=UTC)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        problems.append(f'limit must be an integer of at least 1, got {limit!r}')
+    if problems:
+        raise _SchedulerEventsRequestRefused('; '.join(problems))
+    return _SchedulerEventsRequest(types=tuple(chosen), since=parsed_since, limit=limit)
+
+
+def _events_query(request: _SchedulerEventsRequest) -> RunsQuery[list[EventRow]]:
+    if request.types:
+        return events_of_types(
+            request.types, since=request.since, newest_first=True, limit=request.limit,
+        )
+    return events_of_any_type(since=request.since, newest_first=True, limit=request.limit)
+
+
+def _runs_db_unreadable_envelope(unreadable: Unreadable) -> dict[str, Any]:
+    """The typed error envelope for a runs.db that could not be read (INV-2)."""
+    return {
+        'error': f'runs.db {unreadable.path} is unreadable: {unreadable.reason}',
+        'error_type': 'RunsDbUnreadable',
+        'path': str(unreadable.path),
+        'reason': unreadable.reason,
+        'cause': unreadable.error_type,
+    }
+
+
+def _event_wire(row: EventRow) -> dict[str, Any]:
+    return {
+        'id': row.id,
+        'timestamp': row.timestamp.isoformat(),
+        'run_id': row.run_id,
+        'task_id': row.task_id,
+        'event_type': str(row.event_type),
+        'data': dict(row.data),
+    }
+
+
 async def read_scheduler_events(
     project_root: Path,
     since: str | None,
     limit: int,
     event_types: list[str] | None,
-) -> dict:
-    """Read scheduler events from runs.db, newest-first.
+) -> dict[str, Any]:
+    """Read scheduler events from runs.db, newest first by id.
 
-    Opens ``<project_root>/data/orchestrator/runs.db`` in read-only URI mode
-    via aiosqlite.  Returns ``{'events': [...], 'count': <int>}`` where each
-    event is a dict with keys: id, timestamp, run_id, task_id, event_type, data.
+    The inputs are parsed by :func:`_parse_scheduler_events_request`; a refusal
+    answers ``{'error': <message>, 'error_type': 'ValidationError'}``.
+    Omitted or empty *event_types* reads every stored type, retired ones
+    included. The rows are read through the runs.db read model
+    (shared/src/shared/runs_read/events.py::events_of_types and
+    ::events_of_any_type) on a worker thread.
 
-    ``data`` is the JSON-parsed payload (dict), never a raw string.
+    Answers:
 
-    Returns ``{'events': [], 'count': 0}`` when the database is missing.
+    - ``{'events': [...], 'count': <int>}``; each event has keys id,
+      timestamp, run_id, task_id, event_type and data (a plain dict);
+    - ``{'events': [], 'count': 0}`` only when runs.db is absent;
+    - :func:`_runs_db_unreadable_envelope` when runs.db cannot be read.
 
-    **Path canonicalization**: the runs.db path is passed through
-    ``Path.resolve()`` before the SQLite URI is constructed, mirroring the
-    ``resolve()``-then-``as_uri()`` pattern used by ``DbPool.get`` in
-    ``dashboard/src/dashboard/data/db.py``.  This ensures that symlinks in
-    the path are expanded before the URI is built, so the connection always targets
-    the real file.  **Symlink deployments beware**: if ``project_root`` is itself
-    a symlink (or contains symlink components), the SQLite connection will target
-    the resolved (canonical) path rather than the symlinked one.  This is
-    intentional — it avoids URI-encoding ambiguity — but it is a silent behavioral
-    change relative to a raw path open.
+    A row the read model cannot decode raises, naming the row.
     """
-    import aiosqlite
-
-    db_path = runs_db(project_root).resolve()
-    if not db_path.exists():
+    try:
+        request = _parse_scheduler_events_request(since, limit, event_types)
+    except _SchedulerEventsRequestRefused as exc:
+        return {'error': str(exc), 'error_type': 'ValidationError'}
+    result = await read_runs_db_async(None, _events_query(request), path=runs_db(project_root))
+    if isinstance(result, Absent):
         return {'events': [], 'count': 0}
-
-    clauses: list[str] = []
-    params: list = []
-
-    if event_types:
-        placeholders = ', '.join('?' for _ in event_types)
-        clauses.append(f'event_type IN ({placeholders})')
-        params.extend(event_types)
-
-    if since is not None:
-        clauses.append('timestamp >= ?')
-        params.append(since)
-
-    where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
-    # NOTE: When event_types is supplied the query planner may scan by
-    # timestamp and filter by event_type (or vice versa) depending on
-    # available indexes.  If runs.db grows large, consider adding a
-    # composite index on (event_type, timestamp DESC) in the orchestrator's
-    # schema migration and verify the plan with EXPLAIN QUERY PLAN.
-    sql = (
-        f'SELECT id, timestamp, run_id, task_id, event_type, data '
-        f'FROM events {where} '
-        f'ORDER BY timestamp DESC, id DESC '
-        f'LIMIT ?'
-    )
-    params.append(limit)
-
-    uri = f'{db_path.as_uri()}?mode=ro'
-    async with aiosqlite.connect(uri, uri=True) as db:
-        cursor = await db.execute(sql, params)
-        rows = await cursor.fetchall()
-
-    events = [
-        {
-            'id': r[0],
-            'timestamp': r[1],
-            'run_id': r[2],
-            'task_id': r[3],
-            'event_type': r[4],
-            'data': json.loads(r[5] or '{}'),
-        }
-        for r in rows
-    ]
+    if isinstance(result, Unreadable):
+        return _runs_db_unreadable_envelope(result)
+    events = [_event_wire(row) for row in result.value]
     return {'events': events, 'count': len(events)}

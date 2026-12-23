@@ -6,22 +6,38 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import (
     AllAccountsCappedException,
     classify_cap_kill,
     invoke_with_cap_retry,
 )
 
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.agents.roles import DEEP_REVIEWER, submit_only_instructions
+from orchestrator.agents.roles import (
+    DEEP_REVIEW_DEFECT_FILING,
+    DEEP_REVIEWER,
+    submit_only_instructions,
+)
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventType
+from orchestrator.l0_promotion import promote_l0_to_l1
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.relocated_venv import retire_relocated_venvs
+from orchestrator.review_cadence import ReviewBacklog, ReviewMode, ReviewRun, read_review_backlog
+from orchestrator.review_merge_window import (
+    MergeWindow,
+    read_merge_window,
+    render_review_scope,
+)
 from orchestrator.review_pre_test import (
     PreTestCommandResult,
     render_pre_test_section,
@@ -42,12 +58,17 @@ from orchestrator.workflow_types import classify_failure
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
     from shared.cost_store import CostStore
+    from shared.usage_gate import UsageGate
 
     from orchestrator.event_store import EventStore
     from orchestrator.mcp_lifecycle import McpLifecycle
-    from orchestrator.usage_gate import UsageGate
 
 logger = logging.getLogger(__name__)
+
+
+def review_agent_id(review_id: str) -> str:
+    """The deep reviewer's agent id: what its prompt tells it and what it sends the escalation server."""
+    return f'claude-review-{review_id}'
 
 
 def render_reflection_instructions(*, project_id: str, review_id: str) -> str:
@@ -56,6 +77,7 @@ def render_reflection_instructions(*, project_id: str, review_id: str) -> str:
     Public because ``fused-memory/tests/test_referent_declaration_examples.py``
     runs its ``add_memory`` example through the live entities_gate.
     """
+    agent_id = review_agent_id(review_id)
     return f"""\
 4. **Reflect on your findings** — write separate memories for each insight worth preserving:
    - **Patterns and surprises** — recurring issues, unexpected gaps, systemic weaknesses
@@ -65,9 +87,9 @@ def render_reflection_instructions(*, project_id: str, review_id: str) -> str:
    - **Architectural insights** — structural observations about how modules interact, where
      coupling is tight or loose, where the design is fragile
      (`category="decisions_and_rationale"`)
-   - Use `add_memory(content=..., category=..., project_id="{project_id}", agent_id="claude-review-{review_id}")`,
+   - Use `add_memory(content=..., category=..., project_id="{project_id}", agent_id="{agent_id}")`,
      adding `entities` to declare the task(s) the insight is about, for example:
-     `add_memory(content="Task 3127's retry loop swallows the timeout error", category="observations_and_summaries", project_id="{project_id}", agent_id="claude-review-{review_id}", entities=[{{'kind': 'task', 'id': 3127}}])`
+     `add_memory(content="Task 3127's retry loop swallows the timeout error", category="observations_and_summaries", project_id="{project_id}", agent_id="{agent_id}", entities=[{{'kind': 'task', 'id': 3127}}])`
    - Declare only the referents the insight is about, and pass `[]` when none apply. Omitting
      `entities` always succeeds; a declaration that your own content contradicts is rejected
    - Write each insight as its own memory — don't batch into one blob
@@ -81,9 +103,23 @@ NO_BRIEFING_NOTICE = (
 )
 
 
+def review_escalation_task_id(review_id: str) -> str:
+    """The task_id the deep reviewer files escalations under, and the one ReviewCheckpoint._promote_reviewer_escalations promotes from."""
+    return f'review-{review_id}'
+
+
 class ReviewOutcome(StrEnum):
     RAN = 'ran'
     SKIPPED_CAPPED = 'skipped_capped'
+
+
+class Triage(StrEnum):
+    """How the deep reviewer reports it acted on a finding; the prompt's schema offers exactly these values."""
+
+    CREATE_TASK = 'create_task'
+    AMEND_TASK = 'amend_task'
+    ESCALATE = 'escalate'
+    DISMISS = 'dismiss'
 
 
 def _render_briefing_section(briefing: str | None) -> str:
@@ -110,30 +146,57 @@ violations are always bugs. Pay special attention to `stability_concerns`.
 @dataclass
 class ReviewReport:
     review_id: str
-    mode: str  # 'focused' or 'full'
-    changed_modules: list[str]
+    mode: str  # a ReviewMode value; typed str while orchestrator/tests/_review_reports.py passes a plain string
     phase1: VerifyResult
     outcome: ReviewOutcome
     briefing_missing: bool
     findings_count: int = 0
     tasks_created: list[str] = field(default_factory=list)
+    tasks_amended: list[str] = field(default_factory=list)
     escalated_findings: int = 0
     cost_usd: float = 0.0
     duration_ms: int = 0
     parse_failed: bool = False
     phase1_working_tree: Phase1WorkingTree | None = None
     pre_test: tuple[PreTestCommandResult, ...] = ()
+    scope: MergeWindow | None = None
 
     @property
     def ran(self) -> bool:
         return self.outcome is ReviewOutcome.RAN
 
 
-class ReviewCheckpoint:
-    """Coordinates periodic deep review checkpoints during an orchestrator run.
+@contextmanager
+def _ran_anyway(review_id: str, step: str) -> Iterator[None]:
+    """Log a failed step after the reviewer returned instead of raising it.
 
-    Tracks successful merges, triggers focused reviews every N merges, and
-    optionally runs a full review after all tasks complete.
+    The review ran and was paid for, so it must still be recorded as a run.
+    Otherwise every following landing would start another deep review.
+    """
+    try:
+        yield
+    except Exception:
+        logger.error('Review [%s]: %s failed; the review still counts as run', review_id, step, exc_info=True)
+
+
+def _triaged_task_ids(findings: Sequence[dict], triage: Triage) -> list[str]:
+    return [f['task_id'] for f in findings if f.get('triage') == triage and f.get('task_id')]
+
+
+MAX_FILINGS_PER_REVIEW = 3
+"""The deep reviewer's filing cap per review: a prompt instruction, measured after the fact by tasks_filed."""
+
+_NOTHING_LANDED = ReviewBacklog(unreviewed=(), landings_since_full=0, last_full_at=None, reviewed_through=0)
+
+
+class ReviewCheckpoint:
+    """Runs the deep review checkpoints, and says when one is due.
+
+    A review is due on merge landings counted from run events
+    (review_cadence.py), so the count survives restarts.  A review's scope is
+    fixed when it starts: landings while it runs stay unreviewed and count
+    toward the next review.  Each review that ran records itself as a
+    review_checkpoint_run row.
     """
 
     def __init__(
@@ -141,98 +204,106 @@ class ReviewCheckpoint:
         config: OrchestratorConfig,
         mcp: McpLifecycle,
         usage_gate: UsageGate | None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.config = config
         self.mcp = mcp
         self.usage_gate = usage_gate
+        self._clock = clock
         self.cost_store: CostStore | None = None
         self.escalation_queue: EscalationQueue | None = None
         self.run_id: str = ''
         # Wired post-construction in the harness (like cost_store/run_id) so the
-        # (config, mcp, usage_gate) constructor stays unchanged (task η). When
-        # set, _run_review emits a routing_decision event for the resolved
-        # deep_reviewer route.
+        # (config, mcp, usage_gate) constructor stays unchanged (task η). The
+        # review cadence is read from it, each review that ran is recorded to
+        # it, and _run_review emits a routing_decision event to it.
         self.event_store: EventStore | None = None
 
-        self._merge_count = 0
-        self._last_review_at_merge = 0
-        self._merged_modules: list[str] = []
-        self._reports: list[ReviewReport] = []
+        self._review_in_flight = False
+        # Every review that ran in this process: the floor under the backlog
+        # read from event_store, for a run whose row could not be written.
+        self._runs: list[ReviewRun] = []
 
-        # Full-review rate-limit state (run-forever idle path).  Kept SEPARATE
-        # from the focused counters above because run_focused() advances
-        # _last_review_at_merge on every focused checkpoint that ran; the
-        # full-review ceiling must not be perturbed by focused cadence.
-        self._last_full_review_time: float | None = None
-        self._last_full_review_at_merge: int = 0
+    def due_review(self, now: datetime) -> ReviewMode | None:
+        """The review the landings recorded so far make due at *now*, or None."""
+        if self.event_store is None:
+            logger.warning('Review checkpoint: no event store wired, so no review cadence can be derived')
+            return None
+        return self._read_backlog().due(self.config.review, now)
 
-    def record_merge(self, modules: list[str]) -> None:
-        """Record a successful task merge. Called by the harness after a DONE result."""
-        self._merge_count += 1
-        # Deduplicate as we accumulate
-        for m in modules:
-            if m not in self._merged_modules:
-                self._merged_modules.append(m)
-        logger.debug(
-            'Review checkpoint: merge %d recorded, %d modules accumulated',
-            self._merge_count, len(self._merged_modules),
-        )
+    def _read_backlog(self) -> ReviewBacklog:
+        if self.event_store is None:
+            return _NOTHING_LANDED
+        return read_review_backlog(self.event_store, also_ran=self._runs)
 
-    def should_trigger(self) -> bool:
-        """Return True when enough merges have accumulated since the last review."""
-        return (
-            self._merge_count - self._last_review_at_merge
-            >= self.config.review.interval
-        )
+    @contextmanager
+    def _sole_review(self) -> Iterator[None]:
+        """Hold the one review slot: a review marks reviewed the landings unreviewed when it started, so two must never overlap."""
+        if self._review_in_flight:
+            raise RuntimeError(
+                'a review checkpoint is already running; reviews must not overlap, '
+                'because each marks reviewed the landings unreviewed when it started'
+            )
+        self._review_in_flight = True
+        try:
+            yield
+        finally:
+            self._review_in_flight = False
 
     async def run_focused(self) -> ReviewReport:
-        """Run a focused review scoped to modules that merged since the last checkpoint."""
-        modules = list(self._merged_modules)
-        report = await self._run_review('focused', modules)
-        if report.ran:
-            self._last_review_at_merge = self._merge_count
-            self._merged_modules.clear()
-        self._reports.append(report)
-        return report
-
-    def should_run_full(self, now: float) -> bool:
-        """Return True when the run-forever full-review ceiling is open.
-
-        Both gates must be open (a true AND ceiling): at least
-        ``full_review_min_interval_secs`` since the last full review (the very
-        first review is unconstrained on time — ``_last_full_review_time`` is
-        None) AND at least ``full_review_min_tasks`` merges since the last full
-        review.  ``now`` is a ``time.monotonic()`` reading supplied by the
-        caller so it shares a clock with the timestamp ``run_full()`` records.
-
-        Only consulted on the run-forever idle path; the exit / --until-idle
-        post-loop review stays unconditional.
-        """
-        time_gate = (
-            self._last_full_review_time is None
-            or now - self._last_full_review_time
-            >= self.config.review.full_review_min_interval_secs
-        )
-        task_gate = (
-            self._merge_count - self._last_full_review_at_merge
-            >= self.config.review.full_review_min_tasks
-        )
-        return time_gate and task_gate
+        """Run a focused review scoped to the landings unreviewed when it starts."""
+        return await self._review(ReviewMode.FOCUSED)
 
     async def run_full(self) -> ReviewReport:
-        """Run a full review of the entire project."""
-        report = await self._run_review('full', [])
-        if report.ran:
-            self._last_review_at_merge = self._merge_count
-            # Record full-review trackers so should_run_full() re-closes the gate.
-            self._last_full_review_time = time.monotonic()
-            self._last_full_review_at_merge = self._merge_count
-            self._merged_modules.clear()
-        self._reports.append(report)
+        """Run a full review of the entire project, covering the landings recorded when it starts."""
+        return await self._review(ReviewMode.FULL)
+
+    async def _review(self, mode: ReviewMode) -> ReviewReport:
+        with self._sole_review():
+            backlog = self._read_backlog()
+            merges = backlog.merges if mode is ReviewMode.FOCUSED else ()
+            report = await self._run_review(mode, merges)
+            if report.ran:
+                self._record_run(mode, backlog, report)
         return report
 
-    async def _run_review(self, mode: str, modules: list[str]) -> ReviewReport:
-        """Shared implementation for focused and full reviews."""
+    def _record_run(self, mode: ReviewMode, backlog: ReviewBacklog, report: ReviewReport) -> None:
+        run = ReviewRun(
+            review_id=report.review_id,
+            mode=mode,
+            findings_count=report.findings_count,
+            tasks_filed=len(report.tasks_created),
+            tasks_amended=len(report.tasks_amended),
+            cost_usd=report.cost_usd,
+            reviewed_through=backlog.covered_through,
+            landings_covered=(
+                len(backlog.unreviewed) if mode is ReviewMode.FOCUSED else backlog.landings_since_full
+            ),
+            finished_at=datetime.now(UTC),
+        )
+        self._runs.append(run)
+        if run.tasks_filed > MAX_FILINGS_PER_REVIEW:
+            logger.warning(
+                'Review checkpoint [%s]: filed %d tasks, over the cap of %d per review',
+                run.review_id, run.tasks_filed, MAX_FILINGS_PER_REVIEW,
+            )
+        if self.event_store is None:
+            return
+        if self.event_store.emit(EventType.review_checkpoint_run, data=run.event_data()) is None:
+            logger.error(
+                'Review checkpoint [%s]: its review_checkpoint_run row could not be written; '
+                'this process still counts the review, but after a restart its landings read as unreviewed',
+                run.review_id,
+            )
+
+    async def _run_review(self, mode: str, merges: Sequence[str]) -> ReviewReport:
+        """Shared implementation for focused and full reviews.
+
+        ``mode`` is a ReviewMode value. It is typed str, like ReviewReport.mode, because
+        orchestrator/tests/test_out_of_band_routing.py and test_routing_integration_gate.py
+        call this with plain strings.
+        """
         # Guard: reject pytest tmp_path fixtures to prevent junk escalations
         project_str = str(self.config.project_root)
         if '/tmp/pytest-' in project_str or '/tmp/pytest' in project_str:
@@ -241,11 +312,21 @@ class ReviewCheckpoint:
             )
 
         review_id = datetime.now(UTC).strftime('%Y%m%dT%H%M%S')
-        start = time.monotonic()
+        start = self._clock()
 
+        scope = await read_merge_window(
+            self.config.project_root, self.config.git.main_branch, merges,
+        )
+        if merges and scope is None:
+            logger.warning(
+                'Review checkpoint [%s]: merge window of %d merge(s) unreadable; '
+                'reviewing at full scope',
+                review_id, len(merges),
+            )
         logger.info(
-            'Review checkpoint [%s] starting — mode=%s, modules=%s',
-            review_id, mode, modules or 'all',
+            'Review checkpoint [%s] starting — mode=%s, scope=%s',
+            review_id, mode,
+            'all' if scope is None else f'{scope.base[:12]}..{scope.tip[:12]}',
         )
 
         pre_test = await run_pre_test_commands(
@@ -262,7 +343,7 @@ class ReviewCheckpoint:
 
         # Phase 2+3: architectural coherence + triage (Opus agent)
         prompt = self._build_prompt(
-            mode, phase1, modules, briefing_content, review_id,
+            phase1, scope, briefing_content, review_id,
             working_tree=working_tree,
             pre_test=pre_test,
         )
@@ -271,7 +352,10 @@ class ReviewCheckpoint:
         escalation_url = None
         esc = self.config.escalation
         escalation_url = f'http://{esc.host}:{esc.port}/mcp'
-        mcp_config = self.mcp.mcp_config_json(escalation_url=escalation_url)
+        agent_id = review_agent_id(review_id)
+        mcp_config = self.mcp.mcp_config_json(
+            escalation_url=escalation_url, escalation_identity=agent_id,
+        )
 
         logger.info('Review [%s]: Phase 2+3 — invoking deep reviewer agent', review_id)
         started_at = datetime.now(UTC).isoformat()
@@ -281,19 +365,15 @@ class ReviewCheckpoint:
         # so no task_id/scheduler/in_memory_task is passed — no metadata.routing
         # mirror. backend stays the site's own config.backends.deep_reviewer read
         # (resolver-external, PRD boundary under harness-backend-reconnect-pi).
+        system_prompt = DEEP_REVIEWER.system_prompt
         decision = await resolve_and_record_route(
             role_name='deep_reviewer',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 DEEP_REVIEWER.default_model,
-                # Layer-4 effort base kept == EffortConfig.deep_reviewer's
-                # default ('max') — the value config-layer-3 always supplies
-                # today, and the site's own pre-η getattr fallback was
-                # getattr(config.effort,'deep_reviewer','max'). AgentRole has no
-                # default_effort field, so effort is the one RoleDefaults field
-                # not sourced from DEEP_REVIEWER; matching the config default
-                # means a future EffortConfig field removal degrades to the same
-                # effort, not a silent 'max'→'high' drop.
-                'max',
+                # Kept == EffortConfig.deep_reviewer's default, pinned by
+                # orchestrator/tests/test_out_of_band_routing.py::TestDeepReviewerAdoptsResolveRoute
+                'xhigh',
                 DEEP_REVIEWER.default_budget, DEEP_REVIEWER.default_max_turns,
             ),
             config=self.config,
@@ -301,13 +381,14 @@ class ReviewCheckpoint:
             cost_store=self.cost_store,
         )
         backend = getattr(self.config.backends, 'deep_reviewer', 'claude')
+        isolation = invocation_scope(self.config, DEEP_REVIEWER)
         try:
             result = await invoke_with_cap_retry(
                 usage_gate=self.usage_gate,
                 label=f'Review checkpoint [{review_id}]',
                 invoke_fn=invoke_agent,
                 prompt=prompt,
-                system_prompt=DEEP_REVIEWER.system_prompt,
+                system_prompt=system_prompt,
                 cwd=self.config.project_root,
                 model=decision.model,
                 max_turns=decision.max_turns,
@@ -315,8 +396,16 @@ class ReviewCheckpoint:
                 allowed_tools=DEEP_REVIEWER.allowed_tools or None,
                 disallowed_tools=DEEP_REVIEWER.disallowed_tools or None,
                 mcp_config=mcp_config,
+                strict_mcp_config=isolation.strict_mcp_config,
+                claude_md_in_system_prompt=isolation.claude_md_in_system_prompt,
+                codex_auth=isolation.codex_auth,
                 effort=decision.effort,
                 backend=backend,
+                env_overrides={ESCALATION_IDENTITY_ENV: agent_id},
+                work_class=WorkClass(
+                    kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
+                    role='deep_reviewer',
+                ),
             )
         except AllAccountsCappedException as e:
             # BD-1: the reason text is single-sourced from the SAME
@@ -334,7 +423,6 @@ class ReviewCheckpoint:
             return ReviewReport(
                 review_id=review_id,
                 mode=mode,
-                changed_modules=modules,
                 phase1=phase1,
                 outcome=ReviewOutcome.SKIPPED_CAPPED,
                 briefing_missing=briefing_missing,
@@ -342,13 +430,14 @@ class ReviewCheckpoint:
                 tasks_created=[],
                 escalated_findings=0,
                 cost_usd=0.0,
-                duration_ms=int((time.monotonic() - start) * 1000),
+                duration_ms=int((self._clock() - start) * 1000),
                 phase1_working_tree=working_tree,
                 pre_test=pre_test,
+                scope=scope,
             )
         completed_at = datetime.now(UTC).isoformat()
 
-        elapsed_ms = int((time.monotonic() - start) * 1000)
+        elapsed_ms = int((self._clock() - start) * 1000)
 
         if self.cost_store:
             try:
@@ -377,6 +466,9 @@ class ReviewCheckpoint:
                     capped=capped_reason is not None,
                     capped_reason=capped_reason,
                     model_id=result.model_id,
+                    resumed=result.resumed,
+                    session_id=result.session_id,
+                    sysprompt_sha=result.sysprompt_sha,
                     started_at=started_at,
                     completed_at=completed_at,
                 )
@@ -385,6 +477,7 @@ class ReviewCheckpoint:
 
         # Parse agent output for task creation info
         tasks_created: list[str] = []
+        tasks_amended: list[str] = []
         findings_count = 0
         escalated = 0
         parse_failed = False
@@ -394,12 +487,10 @@ class ReviewCheckpoint:
         if parsed:
             findings = parsed.get('findings', [])
             findings_count = len(findings)
-            tasks_created = [
-                f.get('task_id', '') for f in findings
-                if f.get('triage') == 'create_task' and f.get('task_id')
-            ]
+            tasks_created = _triaged_task_ids(findings, Triage.CREATE_TASK)
+            tasks_amended = _triaged_task_ids(findings, Triage.AMEND_TASK)
             escalated = sum(
-                1 for f in findings if f.get('triage') == 'escalate'
+                1 for f in findings if f.get('triage') == Triage.ESCALATE
             )
         else:
             parse_failed = True
@@ -408,36 +499,37 @@ class ReviewCheckpoint:
                 review_id, result.success, (result.output or '')[:200],
             )
 
-        # Promote any L0 escalations emitted by the reviewer to L1.  The
-        # reviewer runs outside a task workflow, so the synthetic
-        # ``review-<id>`` task_id it uses has no steward that could pick
-        # these up; left alone they sit pending until the next orchestrator
-        # restart auto-dismisses them unread.
-        self._promote_reviewer_escalations(review_id)
+        # Promote any L0 escalations the reviewer filed to L1.  The reviewer
+        # runs outside a task workflow, so no steward reads what it files
+        # under review_escalation_task_id(review_id).
+        with _ran_anyway(review_id, 'promoting its L0 escalations'):
+            await self._promote_reviewer_escalations(review_id)
 
         report = ReviewReport(
             review_id=review_id,
             mode=mode,
-            changed_modules=modules,
             phase1=phase1,
             outcome=ReviewOutcome.RAN,
             briefing_missing=briefing_missing,
             findings_count=findings_count,
             tasks_created=tasks_created,
+            tasks_amended=tasks_amended,
             escalated_findings=escalated,
             cost_usd=result.cost_usd,
             duration_ms=elapsed_ms,
             parse_failed=parse_failed,
             phase1_working_tree=working_tree,
             pre_test=pre_test,
+            scope=scope,
         )
 
-        self._save_report(report, result.output)
+        with _ran_anyway(review_id, 'saving its report'):
+            self._save_report(report, result.output)
 
         logger.info(
-            'Review [%s] complete: %d findings, %d tasks created, '
+            'Review [%s] complete: %d findings, %d tasks created, %d amended, '
             '%d escalated, cost=$%.2f',
-            review_id, findings_count, len(tasks_created),
+            review_id, findings_count, len(tasks_created), len(tasks_amended),
             escalated, result.cost_usd,
         )
 
@@ -468,20 +560,18 @@ class ReviewCheckpoint:
         )
         return phase1, working_tree
 
-    def _promote_reviewer_escalations(self, review_id: str) -> int:
+    async def _promote_reviewer_escalations(self, review_id: str) -> int:
         """Promote pending L0 escalations from this review run to level 1.
 
         The deep reviewer runs outside a task workflow, so any escalations
-        it emits land against the synthetic ``review-<review_id>`` task_id
-        which has no steward.  Post-hoc, we promote them directly to L1
+        it emits land against review_escalation_task_id(review_id), which
+        has no steward.  Post-hoc, we promote them directly to L1
         (human-visible) and dismiss the L0.  Returns the number promoted.
         """
         if self.escalation_queue is None:
             return 0
 
-        from escalation.models import Escalation
-
-        synthetic_task_id = f'review-{review_id}'
+        synthetic_task_id = review_escalation_task_id(review_id)
         pending = self.escalation_queue.get_by_task(
             synthetic_task_id, status='pending', level=0,
         )
@@ -490,25 +580,14 @@ class ReviewCheckpoint:
 
         promoted = 0
         for esc in pending:
-            reesc = Escalation(
-                id=self.escalation_queue.make_id(synthetic_task_id),
-                task_id=synthetic_task_id,
+            await promote_l0_to_l1(
+                self.escalation_queue, esc,
                 agent_role='review-checkpoint',
-                severity=esc.severity,
-                category=esc.category,
-                summary=esc.summary,
-                detail=esc.detail,
-                suggested_action='manual_intervention',
-                worktree=esc.worktree,
-                workflow_state=esc.workflow_state,
-                level=1,
-            )
-            self.escalation_queue.submit(reesc)
-            self.escalation_queue.resolve(
-                esc.id,
-                'Auto-promoted to level 1 — review checkpoint has no steward',
-                dismiss=True,
+                why='review checkpoint has no steward',
+                detail_suffix='',
+                filing_claimant_run_id=None,
                 resolved_by='review-checkpoint',
+                worktree=esc.worktree,
             )
             promoted += 1
 
@@ -539,9 +618,8 @@ class ReviewCheckpoint:
 
     def _build_prompt(
         self,
-        mode: str,
         phase1: VerifyResult,
-        modules: list[str],
+        scope: MergeWindow | None,
         briefing_content: str | None,
         review_id: str,
         *,
@@ -551,6 +629,7 @@ class ReviewCheckpoint:
         """Assemble the user prompt for the deep review agent."""
         project_root = str(self.config.project_root)
         project_id = self.config.fused_memory.project_id
+        escalation_task_id = review_escalation_task_id(review_id)
 
         reflection_block = render_reflection_instructions(
             project_id=project_id, review_id=review_id
@@ -564,26 +643,10 @@ class ReviewCheckpoint:
             project_root_expr=f'"{project_root}"',
             step_label='1',
             caller_indent='     ',
+            defects=DEEP_REVIEW_DEFECT_FILING,
         )
 
-        scope_block = ''
-        if mode == 'focused' and modules:
-            mod_list = '\n'.join(f'- `{m}`' for m in modules)
-            scope_block = f"""\
-## Scope: Focused Review
-
-The following paths have been modified since the last review checkpoint.
-Focus your analysis on interactions **between** these areas and the rest of
-the codebase. Pay special attention to wiring at module boundaries.
-
-{mod_list}
-"""
-        else:
-            scope_block = """\
-## Scope: Full Review
-
-Review the entire codebase. Trace all critical paths end-to-end.
-"""
+        scope_block = render_review_scope(scope)
 
         phase1_block = f"""\
 ## Phase 1 Results (Mechanical Verification)
@@ -622,7 +685,8 @@ do NOT re-run these checks yourself.
         return f"""\
 ## Agent Identity
 
-- **agent_id:** `claude-review-{review_id}`
+- **agent_id:** `{review_agent_id(review_id)}`
+- **task_id:** `{escalation_task_id}`
 - **project_id:** `{project_id}`
 - **project_root:** `{project_root}`
 
@@ -639,9 +703,20 @@ do NOT re-run these checks yourself.
 2. **Read code** — trace critical paths, audit stubs, check cross-module consistency.
 
 3. **Triage each finding** and act:
+   - File at most {MAX_FILINGS_PER_REVIEW} tasks in this review. Coalesce related findings into
+     one task; escalate the overflow with `escalate_info`, or drop it if it is minor.
+   - Every filing's `suggestion_hash` is a stable hash of the finding's category and file
+     path (for example the first 16 hex digits of sha256 of `<category>:<path>`), so the
+     same finding re-found by a later review maps to the same task.
+   - Before every `submit_task`, look the hash up:
+     `find_tasks_by_metadata(project_root="{project_root}", key="suggestion_hash", value="<hash>", statuses=["pending", "in-progress", "blocked", "deferred"])`.
+     If a task carries it, amend that task instead of filing a new one:
+     `update_task(id="<its id>", project_root="{project_root}", metadata={{"review_id": "{review_id}"}}, metadata_mode="additive", details="<what this review found>", text_mode="append")`,
+     and report the finding with `"triage": "{Triage.AMEND_TASK}"` and that task's id. An amendment
+     does not count toward the cap.
    - Clear-cut issues — submit a candidate (single step, no resolve_ticket):
 {submit_resolve_block}
-   - Ambiguous/architectural → `escalate_info(category=..., summary=...)`
+   - Ambiguous/architectural → `escalate_info(task_id="{escalation_task_id}", category=..., summary=...)`
    - Known/accepted → dismiss (don't report)
 
 {reflection_block}
@@ -656,8 +731,8 @@ do NOT re-run these checks yourself.
       "category": "stub|wiring|consistency|test_gap|dead_code|stability",
       "location": "path/to/file.py:line",
       "description": "what's wrong",
-      "triage": "create_task|escalate|dismiss",
-      "task_id": "id-if-created"
+      "triage": "{'|'.join(Triage)}",
+      "task_id": "id-if-created-or-amended"
     }}
   ],
   "summary": "one paragraph overview"
@@ -675,7 +750,7 @@ do NOT re-run these checks yourself.
             'mode': report.mode,
             'outcome': report.outcome.value,
             'briefing_missing': report.briefing_missing,
-            'changed_modules': report.changed_modules,
+            'scope': report.scope.to_dict() if report.scope is not None else None,
             'phase1_passed': report.phase1.passed,
             'phase1_summary': qualified_phase1_summary(
                 report.phase1, report.phase1_working_tree,
@@ -683,6 +758,7 @@ do NOT re-run these checks yourself.
             'findings_count': report.findings_count,
             'parse_failed': report.parse_failed,
             'tasks_created': report.tasks_created,
+            'tasks_amended': report.tasks_amended,
             'escalated_findings': report.escalated_findings,
             'cost_usd': report.cost_usd,
             'duration_ms': report.duration_ms,

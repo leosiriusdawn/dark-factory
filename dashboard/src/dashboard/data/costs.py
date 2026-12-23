@@ -21,6 +21,7 @@ import sqlite3
 from datetime import datetime, timedelta
 
 import aiosqlite
+from shared.invocation_attempts import invocation_key_sql, returned_attempt_sql
 
 from dashboard.data.db import with_db
 from dashboard.data.stats_utils import percentile
@@ -210,13 +211,18 @@ async def get_cost_by_account(
     *resets_at* is the parsed reset ISO timestamp from whichever of the
     latest ``cap_hit`` / ``auth_failed`` details payload is more recent (or
     None when not unavailable / unknown).
+
+    *invocations* counts invocations whose returned attempt ran on the
+    account; *spend* covers every attempt (``shared/src/shared/invocation_attempts.py``).
     """
     since = _cutoff(days, now=now)
 
     async def _query(db: aiosqlite.Connection) -> dict[str, dict]:
         # Aggregate spend and invocation count per account
+        returned = await returned_attempt_sql(db)
         inv_rows = await db.execute_fetchall(
-            'SELECT account_name, SUM(cost_usd) AS spend, COUNT(*) AS cnt '
+            'SELECT account_name, SUM(cost_usd) AS spend, '
+            f'       COUNT(CASE WHEN {returned} THEN 1 END) AS cnt '
             '  FROM invocations '
             ' WHERE completed_at >= ? '
             ' GROUP BY account_name',
@@ -514,6 +520,9 @@ async def get_account_events(
                created_at}, ...] ordered by created_at DESC.
     *details* is returned as-is (string or None) — callers may parse JSON.
     *limit* caps the number of rows returned (default 200).
+    reserve_served rows are left out: one is written per protected-window
+    call, so they would push cap and failover rows off the list
+    (plans/allowance-reserve-by-account-prd.md §6.6).
     """
     since = _cutoff(days, now=now)
 
@@ -523,6 +532,7 @@ async def get_account_events(
             '       details, created_at '
             '  FROM account_events '
             ' WHERE created_at >= ? '
+            "   AND event_type != 'reserve_served' "
             ' ORDER BY created_at DESC'
             ' LIMIT ?',
             (since, limit),
@@ -564,16 +574,26 @@ async def get_run_cost_breakdown(
     Invocations with NULL task_id are grouped under task_id=None with title=None.
     LEFT JOIN with task_results provides task titles.
     *limit* caps the number of invocation rows fetched from SQL (default 500).
+
+    *invocations* holds one entry per invocation, built from its returned
+    attempt. Its *cost_usd* adds every fetched attempt of that invocation,
+    because a discarded attempt was still spent, so a task's entries sum to its
+    *cost*; its other fields are the returned attempt's. *cost* and
+    *total_cost* cover every attempt (``shared/src/shared/invocation_attempts.py``).
     """
     since = _cutoff(days, now=now)
 
     async def _query(db: aiosqlite.Connection) -> list[dict]:
+        returned = await returned_attempt_sql(db, alias='i')
+        key = await invocation_key_sql(db, alias='i')
         try:
             rows = await db.execute_fetchall(
                 'SELECT i.run_id, i.project_id, i.task_id, '
                 '       tr.title, '
                 '       i.model, i.role, i.cost_usd, '
-                '       i.account_name, i.duration_ms, i.capped '
+                '       i.account_name, i.duration_ms, i.capped, '
+                f'       {returned} AS returned, '
+                f'       {key} AS invocation_key '
                 '  FROM invocations i '
                 '  LEFT JOIN task_results tr '
                 '    ON i.run_id = tr.run_id AND i.task_id = tr.task_id '
@@ -588,12 +608,21 @@ async def get_run_cost_breakdown(
                 'SELECT run_id, project_id, task_id, '
                 '       NULL AS title, '
                 '       model, role, cost_usd, '
-                '       account_name, duration_ms, capped '
-                '  FROM invocations '
+                '       account_name, duration_ms, capped, '
+                f'       {returned} AS returned, '
+                f'       {key} AS invocation_key '
+                '  FROM invocations i '
                 ' WHERE completed_at >= ? '
                 ' ORDER BY run_id, task_id, id'
                 ' LIMIT ?',
                 (since, limit),
+            )
+
+        # Every fetched attempt's cost, per invocation, for its one entry.
+        invocation_cost: dict[str, float] = {}
+        for row in rows:
+            invocation_cost[row['invocation_key']] = (
+                invocation_cost.get(row['invocation_key'], 0.0) + (row['cost_usd'] or 0.0)
             )
 
         # Build nested structure: run_id → task_id → invocations
@@ -622,10 +651,12 @@ async def get_run_cost_breakdown(
                 }
             task = run['tasks'][task_id]
             task['cost'] += cost_usd
+            if not row['returned']:
+                continue
             task['invocations'].append({
                 'model': row['model'],
                 'role': row['role'],
-                'cost_usd': cost_usd,
+                'cost_usd': invocation_cost[row['invocation_key']],
                 'account_name': row['account_name'],
                 'duration_ms': row['duration_ms'],
                 'capped': bool(row['capped']),

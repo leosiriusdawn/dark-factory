@@ -26,6 +26,7 @@ from escalation.models import Escalation
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import MergeRequest
+from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_runner import (
     LocalRunner,
@@ -315,7 +316,9 @@ def nextest_filter_ids(subset: Iterable[str]) -> list[str]:
         cargo nextest list -E 'test(=nxprobe mymod::mytest)'  -> MATCHES NOTHING
 
     reify wraps every filter-file line as ``test(=<line>)`` at one construction
-    site (``verify.sh`` ``emit_nextest_pass``).  Emitting the full ``"<binary-id>
+    site (``scripts/reify_verify/render.py::_filter_fragments``, rendering the
+    retry ids ``scripts/reify_verify/nextest.py::emit_pass`` puts on the
+    pass).  Emitting the full ``"<binary-id>
     <test-name>"`` key therefore produces a file that is **non-empty** — so
     reify's loud "retry refused: no subset" fallback never fires — and that
     matches **ZERO tests**: a narrowed retry that runs nothing and reports PASS.
@@ -483,11 +486,13 @@ def parse_failed_run_all_members(test_output: str) -> list[str]:
 
     Whenever that token appears among the governing marker's tokens this
     returns ``[]`` — the full run_all suite.  Emitting the sentinel as a member
-    name instead would be a **false green**: a non-empty subset passes
-    ``verify.sh:2545``'s ``[ -n "${REIFY_RUN_ALL_MEMBER_SUBSET:-}" ]`` gate, so
-    the safe fallback never fires, and ``run_all.sh:1327`` then warns
-    ``member '(partial)' not found in $INFRA_DIR (ignored)`` and runs ZERO
-    members.  The named form is refused too, for a different reason: an
+    name instead would be a **false green**: a non-empty subset engages
+    run_all.sh's member-subset branch, which runs only when its
+    ``_ra_member_subset`` set is non-empty
+    (``tests/infra/run_all.sh::_ra_in_member_subset``), so the safe fallback
+    never fires, and that same branch (search ``"not found in $INFRA_DIR"``)
+    then warns ``member '(partial)' not found in $INFRA_DIR (ignored)`` and
+    runs ZERO members.  The named form is refused too, for a different reason: an
     interrupted run's failed-set is not a *complete* failed-set — members that
     had not yet executed are neither passed nor failed, so narrowing to just
     the named failures would silently skip them on the retry.
@@ -505,9 +510,9 @@ def parse_failed_run_all_members(test_output: str) -> list[str]:
 
     **[] is the SAFE degradation, not a silent narrowing.** An empty result
     means DF sets ``REIFY_RUN_ALL_MEMBER_SUBSET`` to the empty string, and
-    ``verify.sh:2545`` gates the subset on ``[ -n "${REIFY_RUN_ALL_MEMBER_SUBSET:-}" ]``
-    — so empty runs the **FULL** run_all suite.  A no-marker log therefore
-    widens the retry, never skips a member.
+    run_all.sh's member-subset branch engages only on a non-empty
+    ``_ra_member_subset`` set — so empty runs the **FULL** run_all suite.  A
+    no-marker log therefore widens the retry, never skips a member.
 
     .. note::
 
@@ -515,7 +520,8 @@ def parse_failed_run_all_members(test_output: str) -> list[str]:
        reify gui/vitest failure log was available to pin a fixture to, and
        authoring one from prose is the exact drift class this leaf corrects
        (PRD §12 root cause (a)) — so ``REIFY_GUI_RETRY_SPECS`` ships empty,
-       which ``verify.sh:2127-2158`` treats as "run the full gui suite".  A
+       which ``scripts/reify_verify/build.py::VitestArm.command`` treats as
+       "run the full gui suite".  A
        follow-up captures real gui bytes and adds the parser.
 
     Args:
@@ -1239,7 +1245,9 @@ async def _run_cold_shadow_verify_suite(
             event_store=event_store,
             task_id=req.task_id,
         )
-        return await pool.dispatch(merge_commit, spec)
+        return await pool.dispatch(
+            merge_commit, spec, dispatch_facts=MergeVerifyDispatchFacts.local_only(),
+        )
     finally:
         await git_ops.cleanup_merge_worktree(wt)
 
@@ -1257,7 +1265,7 @@ async def _run_cold_shadow_verify(
     Creates an ephemeral ``_merge-<uuid>`` worktree at *merge_commit* via
     :meth:`~orchestrator.git_ops.GitOps.create_ephemeral_verify_worktree`,
     runs the full merge verify (build_merge_verify_spec + VerifyRunnerPool
-    dispatch — the same execution path as ``_run_post_merge_verify``), parses
+    dispatch — the same execution path as ``merge_lane/post_merge_verify.py::run_post_merge_verify``), parses
     the per-test results from the output, and removes the throwaway worktree
     in a ``finally`` block.
 
@@ -1291,7 +1299,8 @@ async def _run_cold_shadow_verify(
         # (i) WHY IT IS NEEDED.  Task 3018 promoted
         #     `reap_orphaned_merge_worktrees` from a startup-only sweep to a
         #     steady-state one fired from the merge worker's heartbeat, which
-        #     turned RESOURCE_AUDIT_WORKTREE_GRACE_SECS from a *detection*
+        #     turned the worktree grace (LaneTimingBudgets.worktree_grace_secs)
+        #     from a *detection*
         #     threshold into a *destruction* deadline.  This throwaway tree is
         #     neither registered in `_owned_merge_worktrees` (so the reap's
         #     owned-ledger skip misses it) nor touched by
@@ -1352,7 +1361,9 @@ async def _run_cold_shadow_verify(
                 event_store=event_store,
                 task_id=req.task_id,
             )
-            verify = await pool.dispatch(merge_commit, spec)
+            verify = await pool.dispatch(
+                merge_commit, spec, dispatch_facts=MergeVerifyDispatchFacts.local_only(),
+            )
             return parse_per_test_results(verify.test_output or '')
     finally:
         await git_ops.cleanup_merge_worktree(wt)

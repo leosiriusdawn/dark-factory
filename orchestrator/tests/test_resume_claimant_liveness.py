@@ -33,6 +33,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import (
     CLAIMANT_TTL_SECS as TTL_SECS,
 )
@@ -52,10 +53,10 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, UnlimitedHolderLocksConfig
 from orchestrator.harness import _REBLOCK_GUARD_THRESHOLD, Harness
+from orchestrator.lock_table import ModuleLockTable
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
-from orchestrator.scheduler import ModuleLockTable
 
 # ``_row`` / ``LIVE_CLAIMANT`` / ``TTL_SECS`` are the SHARED definitions in
 # ``_orch_helpers`` (task 3540 review amendment).  They were cloned here and in
@@ -79,12 +80,11 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
     new liveness fork introduces closed explicitly:
 
     - ``scheduler.is_actively_held`` — a bare MagicMock attribute returns a
-      TRUTHY child mock, which would make EVERY row read as having a live
-      claimant and silently skip EVERY flip (a green suite that tests
-      nothing).  ``wire_scheduler_liveness_mock`` installs the REAL accessor
-      over the mock's own ``_dispatched`` / ``lock_table`` / cancel-grace
-      state, so it answers ``False`` until a test holds the task and a test
-      can express "actively held" by mutating that state.
+      TRUTHY child mock.  ``wire_scheduler_liveness_mock`` installs the REAL
+      accessor over the mock's own ``_dispatched`` / ``lock_table`` /
+      cancel-grace state, so it answers ``False`` until a test holds the
+      task.  The liveness fork reads only the row (task 13140); a test holds
+      the task in memory to show that the hold alone does not count.
     - ``scheduler.get_task`` — returns a FULL row (id/status/claimant_run_id/
       heartbeat_at/metadata), not the ``{'id': 'x', 'metadata': {}}`` stub the
       older suite used: the liveness read and the write-time corroborating read
@@ -122,11 +122,16 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
 # Helpers
 # ---------------------------------------------------------------------------
 
+_L2_ID = 'esc-4000-39'
+"""The parent L2 of the cascade members these tests build."""
+
+
 def _esc(
     *,
     task_id: str = '3438',
     level: int = 1,
-    resolved_by: str = 'l2-cascade:esc-4000-39',
+    resolved_by: str = 'interactive:coordinator',
+    cascade_parent_id: str | None = None,
     status: str = 'resolved',
     granted_files: list[str] | None = None,
     category: str = 'infra_issue',
@@ -145,6 +150,7 @@ def _esc(
         level=level,
         status=status,
         resolved_by=resolved_by,
+        cascade_parent_id=cascade_parent_id,
         granted_files=list(granted_files or []),
     )
 
@@ -221,14 +227,14 @@ def _resume_target(esc: Escalation) -> str:
     return effect.target_status
 
 
-async def _drive(harness: Harness, esc: Escalation) -> None:
-    """Fire the resolve callback and drain the scheduled background work.
+async def _drive(harness: Harness, esc: Escalation, *, parent: Escalation | None = None) -> None:
+    """Fire the resolve callback, ruled by *parent* if given, and drain the scheduled background work.
 
     The existing cascade-suite drain idiom — ``_on_escalation_resolved`` is
     synchronous and schedules ``_cascade_unblock_member`` via
     ``_schedule_coro_threadsafe``.
     """
-    harness._on_escalation_resolved(esc)
+    deliver(harness, esc, parent=parent)
     await asyncio.gather(*list(harness._background_tasks))
 
 
@@ -271,11 +277,11 @@ class TestCascadeMemberLivenessFork:
         Today this DEBUG-skips on ``status != 'blocked'``, leaving a task
         in-progress with nobody heartbeating it and its escalation now closed.
         """
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
 
         with caplog.at_level(logging.INFO):
-            await _drive(harness, esc)
+            await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
@@ -284,10 +290,10 @@ class TestCascadeMemberLivenessFork:
     ):
         """A claimant whose heartbeat aged past ``claimant_liveness_ttl_secs``
         is not a live claimant — the row re-pends."""
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row('in-progress', claimant=LIVE_CLAIMANT, heartbeat='stale'))
 
-        await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
@@ -296,11 +302,11 @@ class TestCascadeMemberLivenessFork:
     ):
         """A LIVE claimant owns its own re-pend (woken by ``event.set()``) —
         flipping here would race a running workflow."""
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row('in-progress', claimant=LIVE_CLAIMANT, heartbeat='fresh'))
 
         with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+            await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_not_awaited()
         assert any(
@@ -308,40 +314,31 @@ class TestCascadeMemberLivenessFork:
             for r in caplog.records
         ), "Expected a DEBUG record naming the live claimant as the reason for the skip"
 
-    async def test_is_actively_held_alone_suppresses_the_flip(
-        self, harness: Harness, caplog
+    async def test_an_in_memory_hold_alone_does_not_suppress_the_flip(
+        self, harness: Harness
     ):
-        """The in-memory signal is consulted FIRST and is sufficient on its own.
-
-        Mirrors ``TaskGroundTruth._resolve_live_claimant``'s priority order: a
-        workflow can hold the slot and the module locks before it has stamped
-        a claimant row, which a DB-only oracle reads as stranded.
-        """
-        esc = _esc(task_id='3438')
+        """This gate reads liveness from the row alone (task 13140), so an
+        in-memory hold with no row claimant does not suppress the flip.  The
+        claimant lease's stamp of a hold onto the row is best effort, and
+        unlike the stranded sweep (``Harness._holds_task``) this gate has no
+        process-local veto.  This pins today's behaviour, not a
+        guarantee; the fresh-heartbeat test above is the live counterpart."""
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
-        # Drive the REAL accessor (wired by wire_scheduler_liveness_mock) via
-        # the state it folds, rather than stubbing its return value: that way
-        # this pins `is_actively_held`'s own dispatched-set semantics, not a
-        # mock's.  The row itself stays claimant-free, so the DB oracle alone
-        # would say "stranded" — only the in-memory signal can withhold this.
         harness.scheduler._dispatched.add('3438')  # type: ignore[attr-defined]
+        assert harness.scheduler.is_actively_held('3438')
 
-        with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
-        _status_writes(harness).assert_not_awaited()
-        assert any(
-            r.levelno == logging.DEBUG and 'live claimant' in r.getMessage()
-            for r in caplog.records
-        ), 'Expected the live-claimant DEBUG skip, not some other early return'
+        _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
     async def test_blocked_with_no_claimant_still_flips(self, harness: Harness):
         """[regression] Today's behaviour for the ordinary blocked orphan is
         unchanged — this is the common production shape."""
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row('blocked', claimant=None, heartbeat=None))
 
-        await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
@@ -356,11 +353,11 @@ class TestCascadeMemberLivenessFork:
         sweep, which re-owns exactly "blocked, no live claimant, no open
         escalation" once the claimant goes stale.
         """
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row('blocked', claimant=LIVE_CLAIMANT, heartbeat='fresh'))
 
         with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+            await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_not_awaited()
         assert any(
@@ -382,11 +379,11 @@ class TestCascadeMemberLivenessFork:
         A NULL claimant makes every one of these read as "not live", so only
         the status gate can be what withholds the flip.
         """
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row(status, claimant=None, heartbeat=None))
 
         with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+            await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_not_awaited()
         assert any(
@@ -403,10 +400,10 @@ class TestLivenessForkReblockGuardSemantics:
     async def test_stranded_in_progress_flip_charges_the_guard(
         self, harness: Harness
     ):
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
 
-        await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
         charges = _guard_charges(harness)
         assert len(charges) == 1, f'expected exactly one guard charge, got {charges}'
@@ -418,10 +415,10 @@ class TestLivenessForkReblockGuardSemantics:
     ):
         """The liveness gate sits BEFORE the guard, so a skipped row never
         burns a re-pend budget it did not spend."""
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire(harness, _row('in-progress', claimant=LIVE_CLAIMANT, heartbeat='fresh'))
 
-        await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
         assert _guard_charges(harness) == []
         _status_writes(harness).assert_not_awaited()
@@ -433,7 +430,7 @@ class TestLivenessForkReblockGuardSemantics:
         regardless of whether the row originated blocked or in-progress."""
         from orchestrator.harness import _REBLOCK_GUARD_THRESHOLD
 
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         signature = harness._reblock_signature(esc)
         _wire(
             harness,
@@ -450,7 +447,7 @@ class TestLivenessForkReblockGuardSemantics:
             ),
         )
 
-        await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_not_awaited()
         assert _guard_charges(harness) == []
@@ -530,7 +527,7 @@ class TestCorroboratingReadBeforeTheWrite:
         path: it re-dispatches finished work, and the task's own escalation is
         already closed, so nothing upstream would notice.
         """
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire_two_snapshots(
             harness,
             _row('in-progress', claimant=None, heartbeat=None),
@@ -538,7 +535,7 @@ class TestCorroboratingReadBeforeTheWrite:
         )
 
         with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+            await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_not_awaited()
         assert any(
@@ -554,14 +551,14 @@ class TestCorroboratingReadBeforeTheWrite:
     ):
         """Same rule for the other terminal status — the gate is the allow-list,
         re-applied, not a hardcoded ``done`` special case."""
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire_two_snapshots(
             harness,
             _row('in-progress', claimant=None, heartbeat=None),
             _row('cancelled', claimant=None, heartbeat=None),
         )
 
-        await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_not_awaited()
 
@@ -575,7 +572,7 @@ class TestCorroboratingReadBeforeTheWrite:
         to catch this. Flipping now would race a workflow that has already
         stamped a claimant and is heartbeating it.
         """
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire_two_snapshots(
             harness,
             _row('blocked', claimant=None, heartbeat=None),
@@ -583,7 +580,7 @@ class TestCorroboratingReadBeforeTheWrite:
         )
 
         with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+            await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_not_awaited()
         assert any(
@@ -609,13 +606,13 @@ class TestCorroboratingReadBeforeTheWrite:
         is still correct, and the conservative action is to do nothing. The
         next resolution, sweep or dispatch re-derives it.
         """
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         _wire_two_snapshots(
             harness, _row('blocked', claimant=None, heartbeat=None), None
         )
 
         with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+            await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_not_awaited()
         assert any(
@@ -638,11 +635,11 @@ class TestCorroboratingReadBeforeTheWrite:
         ``update_task`` must already have happened. That makes the
         corroborating read provably the final read before the write.
         """
-        esc = _esc(task_id='3438')
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)
         row = _row('in-progress', claimant=None, heartbeat=None)
         order = _wire_two_snapshots(harness, row, dict(row))
 
-        await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
         assert order[-2:] == ['get_task', 'set_task_status'], (
@@ -715,7 +712,7 @@ class TestResumeLevelGateRemoved:
         harness._escalation_events.pop('3438', None)
 
         labels = _record_scheduling(harness)
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
@@ -739,7 +736,7 @@ class TestResumeLevelGateRemoved:
         event = asyncio.Event()
         harness._escalation_events['3438'] = event
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         assert event.is_set(), 'The synchronous wake path must still fire'
@@ -762,7 +759,7 @@ class TestResumeLevelGateRemoved:
 
         labels = _record_scheduling(harness)
         with caplog.at_level(logging.DEBUG):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         assert any('orphan-unblock task 3438' in label for label in labels), (
@@ -776,24 +773,27 @@ class TestResumeLevelGateRemoved:
         ), 'Expected the store-side oracle to name the live claimant'
 
     @pytest.mark.parametrize(
-        ('resolved_by', 'expected_label'),
+        ('cascade_parent_id', 'expected_label'),
         [
-            ('l2-cascade:esc-4000-39', 'cascade-unblock task 3438'),
-            ('steward', 'orphan-unblock task 3438'),
+            (_L2_ID, 'cascade-unblock task 3438'),
+            (None, 'orphan-unblock task 3438'),
         ],
     )
     async def test_level1_routing_is_unchanged(
-        self, harness: Harness, resolved_by: str, expected_label: str
+        self, harness: Harness, cascade_parent_id: str | None, expected_label: str
     ):
         """[regression] Removing the wrapper must not disturb the discrimination
-        INSIDE it: an l2-cascade member still routes to the cascade label and a
+        INSIDE it: a cascade member still routes to the cascade label and a
         non-cascade orphan to the orphan label, at L1 exactly as today."""
-        esc = _esc(task_id='3438', level=1, resolved_by=resolved_by)
+        esc = _esc(
+            task_id='3438', level=1, resolved_by='steward',
+            cascade_parent_id=cascade_parent_id,
+        )
         _wire(harness, _row('blocked', claimant=None, heartbeat=None))
         harness._escalation_events.pop('3438', None)
 
         labels = _record_scheduling(harness)
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc) if cascade_parent_id else None)
         await asyncio.gather(*list(harness._background_tasks))
 
         assert any(expected_label in label for label in labels), (
@@ -814,7 +814,7 @@ class TestResumeLevelGateRemoved:
         harness._escalation_events.pop('3438', None)
 
         labels = _record_scheduling(harness)
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         assert labels == [], f'close_only must schedule nothing; got {labels}'
         await asyncio.gather(*list(harness._background_tasks))
 
@@ -840,7 +840,7 @@ class TestResumeLevelGateRemoved:
         assert isinstance(harness.scheduler, MagicMock)
         harness.scheduler.is_paused = False
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         _status_writes(harness).assert_not_awaited()
@@ -853,18 +853,17 @@ class TestResumeLevelGateRemoved:
 def _plan_root(harness: Harness, task_id: str, *, legacy: bool = False) -> Path:
     """The directory the fold must resolve for *task_id*'s plan.json.
 
-    Mirrors the harness's own new-then-old artifact resolution
-    (``Harness._resolve_recovery_artifact``): the W11 ``.task-meta`` SIBLING of
-    the worktree first, the legacy ``<worktree>/.task`` second.  Derived
-    through ``TaskArtifacts.meta_root_for`` / ``Harness._resolve_task_worktree``
-    rather than by joining the path shape by hand, so a relocation moves the
-    fixture with the production resolver instead of silently pointing the test
-    at a directory nothing writes.
+    plan.json is task-scoped, so the fold reads *task_id*'s
+    ``.task-meta/task-<id>`` root first and the legacy ``<worktree>/.task``
+    second.  Derived through ``TaskArtifacts.task_root_for`` /
+    ``Harness._resolve_task_worktree`` rather than by joining the path shape
+    by hand, so a relocation moves the fixture with the production resolver
+    instead of silently pointing the test at a directory nothing writes.
     """
     wt = harness._resolve_task_worktree(task_id)
     if legacy:
         return wt / '.task'
-    return TaskArtifacts.meta_root_for(harness.git_ops.worktree_base, wt.name)
+    return TaskArtifacts.task_root_for(wt.parent, task_id)
 
 
 def _seed_plan(
@@ -875,6 +874,7 @@ def _seed_plan(
     legacy: bool = False,
     session_id: str | None = 'sess-planner',
     revalidated_by: str | None = None,
+    dropped: list[dict] | None = None,
 ) -> Path:
     """Write a REAL plan.json on disk and return its path.
 
@@ -903,6 +903,8 @@ def _seed_plan(
         plan['_session_id'] = session_id
     if revalidated_by is not None:
         plan['_revalidated_by_session'] = revalidated_by
+    if dropped is not None:
+        plan['dropped_files'] = dropped
     path = root / 'plan.json'
     path.write_text(json.dumps(plan, indent=2) + '\n')
     return path
@@ -1011,6 +1013,56 @@ class TestGrantedFilesFoldOnRepend:
         )
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
+    async def test_a_dropped_grant_is_not_folded_back(self, harness: Harness, tmp_path: Path):
+        """A recorded drop wins over a HISTORICAL grant, one an older resolved record made (task 13175)."""
+        older = _esc(
+            task_id='3438', esc_id='esc-3438-1', category='scope_violation',
+            granted_files=['pkg/b.py'], resolved_by='steward',
+        )
+        esc = _esc(
+            task_id='3438', esc_id='esc-3438-2', category='scope_violation',
+            granted_files=['pkg/c.py'], resolved_by='steward',
+        )
+        _wire_queue(harness, tmp_path, older, esc)
+        drop = {'path': 'pkg/b.py', 'reason': 'needed no change'}
+        plan_path = _seed_plan(harness, files=['pkg/a.py'], dropped=[drop])
+        _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
+        harness._escalation_events.pop('3438', None)
+
+        await _drive(harness, esc)
+
+        plan = json.loads(plan_path.read_text())
+        assert plan['files'] == ['pkg/a.py', 'pkg/c.py']
+        assert plan['dropped_files'] == [drop]
+        writes = _files_updates(harness)
+        assert len(writes) == 1, f'Expected exactly one files write; got {writes}'
+        assert writes[0].args[1] == {'files': ['pkg/a.py', 'pkg/c.py']}
+
+    async def test_a_resolving_regrant_of_a_dropped_file_lands(self, harness: Harness, tmp_path: Path):
+        """The resolving ruling is newer than any drop on disk, so its re-grant of a dropped file lands (task 13175)."""
+        esc = _esc(
+            task_id='3438', category='scope_violation',
+            granted_files=['pkg/b.py'], resolved_by='steward',
+        )
+        queue = _wire_queue(harness, tmp_path, esc)
+        plan_path = _seed_plan(
+            harness, files=['pkg/a.py'], dropped=[{'path': 'pkg/b.py', 'reason': 'needed no change'}],
+        )
+        _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
+        harness._escalation_events.pop('3438', None)
+
+        await _drive(harness, esc)
+
+        plan = json.loads(plan_path.read_text())
+        assert plan['files'] == ['pkg/a.py', 'pkg/b.py']
+        assert plan['dropped_files'] == []
+        writes = _files_updates(harness)
+        assert len(writes) == 1, f'Expected exactly one files write; got {writes}'
+        assert writes[0].args[1] == {'files': ['pkg/a.py', 'pkg/b.py']}
+        stored = queue.get(esc.id)
+        assert stored is not None, f'fixture premise: {esc.id} is still in the queue'
+        assert GRANT_NOT_DELIVERED_MARKER not in (stored.resolution or '')
+
     async def test_a_directory_grant_is_stripped_from_the_metadata_half(
         self, harness: Harness, tmp_path: Path
     ):
@@ -1069,9 +1121,8 @@ class TestGrantedFilesFoldOnRepend:
         """An ALL-directory grant widens plan.json and costs no metadata write.
 
         Sanitizing it leaves exactly what ``metadata.files`` already holds, so
-        there is nothing new to persist — matching ``_tag_task_modules``' rule
-        that "an all-directory prediction sanitizes to [] and is treated
-        exactly like an empty/omitted one (sentinel alone, no clobber)".  The
+        there is nothing new to persist, and an all-directory grant is treated
+        as exactly that rather than as a clobber.  The
         skip is the STRONGEST form of the two properties that actually matter
         here, both of which are asserted independently of it below: the guard
         is never handed a payload it would reject wholesale, and the existing
@@ -1621,7 +1672,7 @@ class TestGrantedFilesFoldOnRepend:
         it to compute an empty list is pure waste. Asserted on the scan itself,
         not on the (identical either way) end state.
         """
-        esc = _esc(task_id='3438')  # no granted_files
+        esc = _esc(task_id='3438', cascade_parent_id=_L2_ID)  # no granted_files
         queue = _wire_queue(harness, tmp_path, esc)
         queue.get_by_task = MagicMock(  # type: ignore[method-assign]
             side_effect=AssertionError('the archive must not be scanned')
@@ -1631,7 +1682,7 @@ class TestGrantedFilesFoldOnRepend:
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
         harness._escalation_events.pop('3438', None)
 
-        await _drive(harness, esc)
+        await _drive(harness, esc, parent=cascade_parent(esc))
 
         queue.get_by_task.assert_not_called()  # type: ignore[attr-defined]
         assert plan_path.read_text() == before
@@ -1807,6 +1858,28 @@ class TestGrantDeliveryOnALiveWorkflow:
         assert plan_path.read_text() == before
         assert _files_updates(harness) == []
         assert event.is_set(), 'The synchronous wake path must still fire'
+
+    @pytest.mark.parametrize('order', [('3438', '9999'), ('9999', '3438')])
+    async def test_a_grant_in_a_key_another_task_also_holds_is_delivered(
+        self, harness: Harness, tmp_path: Path, order: tuple[str, str]
+    ):
+        """A key with room for many holders is still the slot's own lock (task 5467).
+
+        Whichever of the two holders took it last, the live slot counts as
+        holding it, so a grant inside it widens the plan."""
+        esc, _event, _queue = _live_slot_grant(harness, tmp_path, ['docs/guide/b.md'])
+        lock_table = ModuleLockTable(OrchestratorConfig(
+            max_per_module=1, lock_depth=_LOCK_DEPTH,
+            unlimited_holder_locks=UnlimitedHolderLocksConfig(prefixes=('docs/',)),
+        ))
+        for holder in order:
+            assert lock_table.try_acquire(holder, ['docs/guide/a.md'])
+        harness.scheduler.lock_table = lock_table
+        plan_path = _seed_plan(harness, files=['docs/guide/a.md'])
+
+        await _drive(harness, esc)
+
+        assert json.loads(plan_path.read_text())['files'] == ['docs/guide/a.md', 'docs/guide/b.md']
 
     async def test_a_grantless_resolve_on_a_live_workflow_schedules_nothing(
         self, harness: Harness, tmp_path: Path

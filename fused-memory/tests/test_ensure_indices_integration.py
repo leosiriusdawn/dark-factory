@@ -33,6 +33,11 @@ statements auto-create the key — so provisioning from absent is self-healing.
 Counts are asserted as DERIVED quantities, never as the literal 28/30/38, so a
 graphiti upgrade moves them instead of leaving a stale magic number passing.
 
+Node fulltext indexes are created by ``CREATE FULLTEXT INDEX`` (task 14520, PRD
+``plans/falkordb-replica-route-resoak-prd.md`` D5): stopwords are checked by
+querying the index, because the catalog's stopwords column is not evidence that
+the list is applied.
+
 Graphs and backends come only from ``_falkor_index_live``, which enforces the
 live-FalkorDB HAZARD rules.  No test names a real project graph, and there is no
 DUMP/RESTORE anywhere.
@@ -40,21 +45,18 @@ DUMP/RESTORE anywhere.
 
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+
 import pytest
 import pytest_asyncio
 from _falkor_index_live import listed_index_specs, live_backends, scratch_graphs
-from _fm_helpers import await_index_operational, falkor_skipif
+from _fm_falkor_live import await_index_operational, falkor_skipif
 
 from fused_memory.backends.falkor_indices import expected_index_set, parse_index_statement
 
 pytestmark = [
     falkor_skipif(),
-    # Provisioning writes ~30 statements and each boundary test waits for every
-    # one of them to reach OPERATIONAL, so this module opts up from the suite
-    # default of 60s deliberately -- `timeout_method = "thread"` os._exit(1)s the
-    # whole xdist worker, so an under-budget timeout here would read as an
-    # infrastructure crash rather than a slow test.
-    pytest.mark.timeout(120),
     pytest.mark.integration,
 ]
 
@@ -85,6 +87,43 @@ async def live_backend(mock_config):
 
 def _range_statements(statements: list[str]) -> list[str]:
     return [s for s in statements if parse_index_statement(s)[0][3] == 'RANGE']
+
+
+def _node_fulltext_text_fields() -> dict[str, tuple[str, ...]]:
+    """Each node label graphiti indexes for fulltext, mapped to its indexed fields other than group_id."""
+    fields: dict[str, set[str]] = defaultdict(set)
+    for label, entity_type, field, index_type in expected_index_set():
+        if (entity_type, index_type) == ('NODE', 'FULLTEXT') and field != 'group_id':
+            fields[label].add(field)
+    return {label: tuple(sorted(names)) for label, names in sorted(fields.items())}
+
+
+#: A stopword and a content word; ``(hits for 'zebra', hits for 'the')``
+#: reads ``(1, 0)`` exactly when the label's stopword list is applied.
+STOPWORD_PROBE_TEXT = 'the zebra'
+STOPWORD_APPLIED = (1, 0)
+
+
+async def _seed_stopword_probes(graph, group_id: str, fields_by_label: Mapping[str, Sequence[str]]) -> None:
+    """One node per label carrying ``STOPWORD_PROBE_TEXT`` in each of its fields."""
+    for label, fields in fields_by_label.items():
+        props = dict.fromkeys(fields, STOPWORD_PROBE_TEXT) | {'group_id': group_id}
+        await graph.query(f'CREATE (x:{label}) SET x += $props', {'props': props})
+
+
+async def _fulltext_hits(graph, label: str, term: str) -> int:
+    result = await graph.query(
+        'CALL db.idx.fulltext.queryNodes($label, $term) YIELD node RETURN count(node)',
+        {'label': label, 'term': term},
+    )
+    return result.result_set[0][0]
+
+
+async def _stopword_readings(graph, labels) -> dict[str, tuple[int, int]]:
+    return {
+        label: (await _fulltext_hits(graph, label, 'zebra'), await _fulltext_hits(graph, label, 'the'))
+        for label in labels
+    }
 
 
 class TestBoundary1TrapState:
@@ -164,10 +203,67 @@ class TestBoundary2VirginGraph:
         assert result.failed == (), f'provisioning a virgin graph failed: {result.failed}'
         assert result.already_present == 0
         assert len(result.created) == result.expected_total == len(expected)
+        assert [s for s in result.statements if 'createNodeIndex' in s] == [], (
+            'FalkorDB 6.x refuses the createNodeIndex procedure (FalkorDB#2540)'
+        )
 
         actual = await listed_index_specs(live_backend, name)
         assert expected - actual == set(), f'missing after provisioning: {expected - actual}'
         assert actual - expected == set(), f'unexpected after provisioning: {actual - expected}'
+
+
+class TestNodeFulltextStopwords:
+    """A node fulltext index created by DDL applies graphiti's stopwords, and stays repairable."""
+
+    @pytest.mark.asyncio
+    async def test_the_probe_finds_a_stopword_where_no_list_applies(self, scratch):
+        """The control: without it, 'the' finding nothing could mean the probe never finds anything."""
+        _name, graph = scratch('stopword_control')
+        await _seed_stopword_probes(graph, 'control', {'StopwordControl': ('name',)})
+        await graph.query('CREATE FULLTEXT INDEX FOR (n:StopwordControl) ON (n.name)')
+        await await_index_operational(graph)
+
+        assert await _stopword_readings(graph, ['StopwordControl']) == {'StopwordControl': (1, 1)}
+
+    @pytest.mark.asyncio
+    async def test_stopwords_apply_on_every_node_fulltext_label(self, scratch, live_backend):
+        labels = _node_fulltext_text_fields()
+        assert {'Entity', 'Episodic', 'Community'} <= set(labels)
+        name, graph = scratch('stopwords')
+        await _seed_stopword_probes(graph, name, labels)
+
+        result = await live_backend.ensure_indices(group_id=name)
+        await await_index_operational(graph)
+
+        assert result.failed == (), f'provisioning failed: {result.failed}'
+        assert await _stopword_readings(graph, labels) == dict.fromkeys(labels, STOPWORD_APPLIED)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('label', list(_node_fulltext_text_fields()))
+    async def test_a_dropped_property_is_recreated_alone_and_stopwords_still_apply(
+        self, scratch, live_backend, label,
+    ):
+        """Every whole-label form is refused on a partly covered label (measured), so this needs the bare DDL."""
+        labels = _node_fulltext_text_fields()
+        field = labels[label][0]
+        dropped = (label, 'NODE', field, 'FULLTEXT')
+        name, graph = scratch('repair')
+        await _seed_stopword_probes(graph, name, labels)
+        first = await live_backend.ensure_indices(group_id=name)
+        await await_index_operational(graph)
+        assert first.failed == (), f'first provisioning failed: {first.failed}'
+
+        await graph.query(f'DROP FULLTEXT INDEX FOR (n:{label}) ON (n.{field})')
+        await await_index_operational(graph)
+        assert dropped not in await listed_index_specs(live_backend, name)
+
+        second = await live_backend.ensure_indices(group_id=name)
+        await await_index_operational(graph)
+
+        assert second.failed == (), f'repair failed: {second.failed}'
+        assert second.created == (dropped,)
+        assert await listed_index_specs(live_backend, name) == expected_index_set()
+        assert await _stopword_readings(graph, labels) == dict.fromkeys(labels, STOPWORD_APPLIED)
 
 
 class TestBoundary3IdempotentRerun:

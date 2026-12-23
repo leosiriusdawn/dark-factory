@@ -53,7 +53,7 @@ An error payload means step 1 did not run — never read it as "no match". The t
 
 `search_tasks(project_root=…, query=<paraphrase of the statement naming the anchor>, score_threshold=0.6)`. Its corpus excludes `deferred` tasks, which is why step 1 ran first. Read each plausible match with `get_task` before deciding: the same cost at the same anchor → `filed:<id>` (and stamp the key onto that task, below); a near miss → file.
 
-Stamping a key onto an existing task: `update_task(id=<id>, project_root=…, metadata={"x_finding_key": [<existing keys…>, <key>]})` — a list write replaces, so carry the keys already there.
+Stamping a key onto an existing task: `update_task(id=<id>, project_root=…, metadata={"x_finding_key": [<existing keys…>, <key>]}, metadata_mode="merge")` — a list write replaces, so carry the keys already there.
 
 ### §8 step 3 — the curator
 
@@ -79,9 +79,14 @@ submit_result = submit_task(
         "suggestion_hash": hashlib.sha256(f"{finding['key']}|{run_id}".encode()).hexdigest()[:16],
     },
 )
-resolve = resolve_ticket(ticket=submit_result["ticket"], project_root=project_root,
-                         timeout_seconds=<see skills/_shared/ticket-failure-handling.md>)
+resolve = resolve_ticket(ticket=submit_result["ticket"], project_root=project_root)
 ```
+
+A correctness finding (a contract §6 live correctness defect, or one whose `tags[0]` is `kind:defect`, `run-record.md`) also carries `defects` in that `metadata` (contract §8):
+
+<!-- findings-defect-pointer:begin  mirrored in docs/quality-findings-contract.md §8 and the three filing skills; pinned by tests/scripts/test_findings_defect_pointer_mirror.py -->
+Correctness findings declare `metadata.defects` with `origin = review_instrument` and `ref = finding:<fk-key>`; maintainability findings never do. The entry's shape and the filing recipe are in `docs/task-authoring.md` §8, "Defect keys".
+<!-- findings-defect-pointer:end -->
 
 `escalation_id` + `suggestion_hash` opt the filing into the curator's R4 idempotency gate, so a retried submit cannot file twice (`skills/_shared/ticket-failure-handling.md` §"R4 idempotency gate", case B).
 
@@ -120,10 +125,11 @@ The user's answer sets the disposition:
                   details="Accepted by <who> on <date>. Reopen if <condition>.",
                   metadata={"source": "review", "x_finding_key": finding["key"], "x_finding_run": run_id,
                             "x_acceptance_reason": "<the reason, as the user gave it>"})
-  set_task_status(id=r["task_id"], status="cancelled", project_root=project_root)
+  set_task_status(id=r["task_id"], status="cancelled", project_root=project_root,
+                  cancel_reason={"kind": "wont_fix", "note": "accepted: see x_acceptance_reason"})
   ```
 
-  The reason goes in at submit because a cancelled task's metadata is frozen. Never accept by deferring: a `deferred` task is postponed work (contract §7).
+  The reason goes in at submit, so the task is never seen cancelled without it. The acceptance task was filed a moment ago, so nothing depends on it or was spawned from it, and the cancel needs no `children`. A `cancel_children_undispositioned` refusal means something attached to it since: run `/cancel-with-children <task_id>`. Never accept by deferring: a `deferred` task is postponed work (contract §7).
 
   Disposition `accepted:<task_id>`. If the user wants it recorded in the briefing, the `known_gaps` entry carries only `what` and `accepted_by: <task_id>` (`/review-briefing`).
 - **Deferred decision** → stays `open`; say so in the summary. The next run carries it.

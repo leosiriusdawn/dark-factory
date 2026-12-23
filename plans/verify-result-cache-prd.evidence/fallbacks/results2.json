@@ -1,0 +1,843 @@
+{
+ "_rule": "Second pass over fb.py's saved arrays (flags.npz): more site variants, without re-pricing.\n\nfb.py's first run showed that orchestrator/tests/_spawn_seam_guard.py holds TWO functions with a fall-back site\nthat every orchestrator test executes (`_resolve` and `restore_spawn_seams`), so taking `_resolve` alone out\nchanges nothing. This pass recomputes each test's sites (same rule as fb.py, same test order) and prices, from\nthe saved base and widening matrices, these variants:\n  seam_file_out            every site in orchestrator/tests/_spawn_seam_guard.py taken out\n  seam_file_out_src_only   that, and only sites outside any tests directory\n  top3_config_out          seam file out, and the three validators of orchestrator/src/orchestrator/config.py\nAlso writes, per module, how many tests each site flags ALONE (tests for which it is the only site).\nRun as fb.py is run. Writes results2.json.\n",
+ "modules": {
+  "orchestrator": {
+   "tests": 304,
+   "fallback_share": {
+    "all": 1.0,
+    "seam_file_out": 0.3782894736842105,
+    "seam_file_out_src_only": 0.3355263157894737,
+    "top3_config_out": 0.27960526315789475
+   },
+   "only_site": [],
+   "only_file": [
+    [
+     "orchestrator/tests/_spawn_seam_guard.py",
+     189
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.7897362892525431,
+     "i_worker_all": 0.21210194604157454,
+     "i_worker_seam_file_out": 0.5925475453339231,
+     "i_worker_seam_file_out_src_only": 0.6146201901813357,
+     "i_worker_top3_config_out": 0.6449579831932774,
+     "ii_worker_all": 0.22877045555064132,
+     "ii_worker_seam_file_out": 0.5987947810703229,
+     "ii_worker_seam_file_out_src_only": 0.6201487173816895,
+     "ii_worker_top3_config_out": 0.6495743034055728,
+     "i_closure_all": 0.48804455992923484,
+     "i_closure_seam_file_out": 0.6945212295444494,
+     "i_closure_seam_file_out_src_only": 0.7045831490490934,
+     "i_closure_top3_config_out": 0.7210719814241486,
+     "ii_closure_all": 0.5046854268022999,
+     "ii_closure_seam_file_out": 0.7007408226448474,
+     "ii_closure_seam_file_out_src_only": 0.7100840336134454,
+     "ii_closure_top3_config_out": 0.7256606590004423
+    },
+    "F2ci": {
+     "no_fallback": 0.7867785272003538,
+     "i_worker_all": 0.21210194604157454,
+     "i_worker_seam_file_out": 0.5916491596638656,
+     "i_worker_seam_file_out_src_only": 0.6136112339672711,
+     "i_worker_top3_config_out": 0.6437555285272003,
+     "ii_worker_all": 0.22877045555064132,
+     "ii_worker_seam_file_out": 0.5978963954002654,
+     "ii_worker_seam_file_out_src_only": 0.6191397611676249,
+     "ii_worker_top3_config_out": 0.6483718487394958,
+     "i_closure_all": 0.48804455992923484,
+     "i_closure_seam_file_out": 0.6936228438743919,
+     "i_closure_seam_file_out_src_only": 0.7035741928350288,
+     "i_closure_top3_config_out": 0.7198695267580717,
+     "ii_closure_all": 0.5046854268022999,
+     "ii_closure_seam_file_out": 0.6998424369747899,
+     "ii_closure_seam_file_out_src_only": 0.7090750773993808,
+     "ii_closure_top3_config_out": 0.7244582043343654
+    }
+   }
+  },
+  "fused-memory": {
+   "tests": 421,
+   "fallback_share": {
+    "all": 0.15676959619952494,
+    "seam_file_out": 0.15676959619952494,
+    "seam_file_out_src_only": 0.1377672209026128,
+    "top3_config_out": 0.15676959619952494
+   },
+   "only_site": [
+    [
+     "fused-memory/src/fused_memory/server/mem0_update_authz.py::_mem0_update_attr",
+     6
+    ],
+    [
+     "fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator._guard_registry",
+     5
+    ],
+    [
+     "fused-memory/src/fused_memory/reconciliation/task_filter.py::FilteredTaskTree.__post_init__",
+     3
+    ],
+    [
+     "fused-memory/src/fused_memory/arm_harness/margins.py::_require_shared",
+     2
+    ],
+    [
+     "fused-memory/src/fused_memory/reconciliation/stages/memory_consolidator.py::MemoryConsolidator._render_required_sections",
+     2
+    ],
+    [
+     "fused-memory/src/fused_memory/server/write_triage_judge.py::_judge_attr",
+     2
+    ],
+    [
+     "fused-memory/src/fused_memory/backends/falkor_read_only.py::ReadOnlyGraphProxy.__getattr__",
+     2
+    ],
+    [
+     "shared/src/shared/task_metadata.py::DoneProvenance._check_conditional_requirements",
+     2
+    ]
+   ],
+   "only_file": [
+    [
+     "fused-memory/src/fused_memory/server/mem0_update_authz.py",
+     6
+    ],
+    [
+     "fused-memory/src/fused_memory/middleware/task_curator.py",
+     5
+    ],
+    [
+     "fused-memory/src/fused_memory/reconciliation/task_filter.py",
+     3
+    ],
+    [
+     "shared/src/shared/task_metadata.py",
+     3
+    ],
+    [
+     "fused-memory/src/fused_memory/arm_harness/margins.py",
+     2
+    ],
+    [
+     "fused-memory/src/fused_memory/reconciliation/stages/memory_consolidator.py",
+     2
+    ],
+    [
+     "fused-memory/src/fused_memory/server/write_triage_judge.py",
+     2
+    ],
+    [
+     "fused-memory/src/fused_memory/backends/falkor_read_only.py",
+     2
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.8975029441705423,
+     "i_worker_all": 0.805475159184814,
+     "i_worker_seam_file_out": 0.805475159184814,
+     "i_worker_seam_file_out_src_only": 0.8171021377672208,
+     "i_worker_top3_config_out": 0.805475159184814,
+     "ii_worker_all": 0.8072416615102098,
+     "ii_worker_seam_file_out": 0.8072416615102098,
+     "ii_worker_seam_file_out_src_only": 0.8186690353100861,
+     "ii_worker_top3_config_out": 0.8072416615102098,
+     "i_closure_all": 0.8501267490369069,
+     "i_closure_seam_file_out": 0.8501267490369069,
+     "i_closure_seam_file_out_src_only": 0.8537096548833311,
+     "i_closure_top3_config_out": 0.8501267490369069,
+     "ii_closure_all": 0.8512644962973313,
+     "ii_closure_seam_file_out": 0.8512644962973313,
+     "ii_closure_seam_file_out_src_only": 0.8548474021437553,
+     "ii_closure_top3_config_out": 0.8512644962973313
+    },
+    "F2ci": {
+     "no_fallback": 0.8973332801053914,
+     "i_worker_all": 0.8053254555979161,
+     "i_worker_seam_file_out": 0.8053254555979161,
+     "i_worker_seam_file_out_src_only": 0.8169524341803229,
+     "i_worker_top3_config_out": 0.8053254555979161,
+     "ii_worker_all": 0.8070919579233119,
+     "ii_worker_seam_file_out": 0.8070919579233119,
+     "ii_worker_seam_file_out_src_only": 0.8185193317231881,
+     "ii_worker_top3_config_out": 0.8070919579233119,
+     "i_closure_all": 0.849977045450009,
+     "i_closure_seam_file_out": 0.849977045450009,
+     "i_closure_seam_file_out_src_only": 0.853559951296433,
+     "i_closure_top3_config_out": 0.849977045450009,
+     "ii_closure_all": 0.8511147927104333,
+     "ii_closure_seam_file_out": 0.8511147927104333,
+     "ii_closure_seam_file_out_src_only": 0.8546976985568574,
+     "ii_closure_top3_config_out": 0.8511147927104333
+    }
+   }
+  },
+  "tests--scripts": {
+   "tests": 244,
+   "fallback_share": {
+    "all": 0.12295081967213115,
+    "seam_file_out": 0.12295081967213115,
+    "seam_file_out_src_only": 0.0942622950819672,
+    "top3_config_out": 0.11885245901639344
+   },
+   "only_site": [
+    [
+     "scripts/source_measures.py::require_complexipy",
+     7
+    ],
+    [
+     "orchestrator/src/orchestrator/t3_mcp_client.py::Credential.to_json",
+     7
+    ],
+    [
+     "tests/scripts/review_all_program_cli.py::load_program_module",
+     2
+    ],
+    [
+     "shared/src/shared/task_metadata.py::DoneProvenance._check_conditional_requirements",
+     1
+    ],
+    [
+     "tests/scripts/test_watchdog_crash_loop.py::_assign",
+     1
+    ]
+   ],
+   "only_file": [
+    [
+     "scripts/source_measures.py",
+     7
+    ],
+    [
+     "orchestrator/src/orchestrator/t3_mcp_client.py",
+     7
+    ],
+    [
+     "scripts/verify_budget_census.py",
+     3
+    ],
+    [
+     "tests/scripts/review_all_program_cli.py",
+     2
+    ],
+    [
+     "tests/scripts/test_deploy_clock_isolation.py",
+     1
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py",
+     1
+    ],
+    [
+     "tests/scripts/test_timeout_method_policy.py",
+     1
+    ],
+    [
+     "shared/src/shared/task_metadata.py",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9523694723791156,
+     "i_worker_all": 0.8942175230748037,
+     "i_worker_seam_file_out": 0.8942175230748037,
+     "i_worker_seam_file_out_src_only": 0.9091989254718281,
+     "i_worker_top3_config_out": 0.8945102631216421,
+     "ii_worker_all": 0.8966283234605318,
+     "ii_worker_seam_file_out": 0.8966283234605318,
+     "ii_worker_seam_file_out_src_only": 0.9110070257611241,
+     "ii_worker_top3_config_out": 0.8968694034991046,
+     "i_closure_all": 0.9003995040639207,
+     "i_closure_seam_file_out": 0.9003995040639207,
+     "i_closure_seam_file_out_src_only": 0.9138483262157322,
+     "i_closure_top3_config_out": 0.9006750241080038,
+     "ii_closure_all": 0.9028103044496487,
+     "ii_closure_seam_file_out": 0.9028103044496487,
+     "ii_closure_seam_file_out_src_only": 0.9156564265050282,
+     "ii_closure_top3_config_out": 0.9030341644854664
+    },
+    "F2ci": {
+     "no_fallback": 0.9523694723791156,
+     "i_worker_all": 0.8942175230748037,
+     "i_worker_seam_file_out": 0.8942175230748037,
+     "i_worker_seam_file_out_src_only": 0.9091989254718281,
+     "i_worker_top3_config_out": 0.8945102631216421,
+     "ii_worker_all": 0.8966283234605318,
+     "ii_worker_seam_file_out": 0.8966283234605318,
+     "ii_worker_seam_file_out_src_only": 0.9110070257611241,
+     "ii_worker_top3_config_out": 0.8968694034991046,
+     "i_closure_all": 0.9003995040639207,
+     "i_closure_seam_file_out": 0.9003995040639207,
+     "i_closure_seam_file_out_src_only": 0.9138483262157322,
+     "i_closure_top3_config_out": 0.9006750241080038,
+     "ii_closure_all": 0.9028103044496487,
+     "ii_closure_seam_file_out": 0.9028103044496487,
+     "ii_closure_seam_file_out_src_only": 0.9156564265050282,
+     "ii_closure_top3_config_out": 0.9030341644854664
+    }
+   }
+  },
+  "shared": {
+   "tests": 260,
+   "fallback_share": {
+    "all": 0.03461538461538462,
+    "seam_file_out": 0.03461538461538462,
+    "seam_file_out_src_only": 0.026923076923076925,
+    "top3_config_out": 0.03461538461538462
+   },
+   "only_site": [
+    [
+     "shared/src/shared/testing.py::make_gate_mock",
+     3
+    ],
+    [
+     "shared/src/shared/before_done_paths.py::BeforeDonePaths.__post_init__",
+     1
+    ],
+    [
+     "shared/tests/test_cancel_dispositions.py::test_every_variant_is_frozen",
+     1
+    ],
+    [
+     "shared/src/shared/config_reload.py::_child",
+     1
+    ],
+    [
+     "shared/src/shared/task_metadata.py::DoneProvenance._check_conditional_requirements",
+     1
+    ],
+    [
+     "shared/tests/test_mcp_markup_middleware_corpus.py::_synthetic_tool",
+     1
+    ]
+   ],
+   "only_file": [
+    [
+     "shared/src/shared/testing.py",
+     3
+    ],
+    [
+     "shared/src/shared/before_done_paths.py",
+     1
+    ],
+    [
+     "shared/tests/test_cancel_dispositions.py",
+     1
+    ],
+    [
+     "shared/src/shared/config_reload.py",
+     1
+    ],
+    [
+     "shared/src/shared/task_metadata.py",
+     1
+    ],
+    [
+     "shared/tests/test_mcp_markup_middleware_corpus.py",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9718002585649644,
+     "i_worker_all": 0.9671299288946348,
+     "i_worker_seam_file_out": 0.9671299288946348,
+     "i_worker_seam_file_out_src_only": 0.9682449903038138,
+     "i_worker_top3_config_out": 0.9671299288946348,
+     "ii_worker_all": 0.9671299288946348,
+     "ii_worker_seam_file_out": 0.9671299288946348,
+     "ii_worker_seam_file_out_src_only": 0.9682449903038138,
+     "ii_worker_top3_config_out": 0.9671299288946348,
+     "i_closure_all": 0.9703943115707822,
+     "i_closure_seam_file_out": 0.9703943115707822,
+     "i_closure_seam_file_out_src_only": 0.970830639948287,
+     "i_closure_top3_config_out": 0.9703943115707822,
+     "ii_closure_all": 0.9703943115707822,
+     "ii_closure_seam_file_out": 0.9703943115707822,
+     "ii_closure_seam_file_out_src_only": 0.970830639948287,
+     "ii_closure_top3_config_out": 0.9703943115707822
+    },
+    "F2ci": {
+     "no_fallback": 0.9717194570135747,
+     "i_worker_all": 0.967049127343245,
+     "i_worker_seam_file_out": 0.967049127343245,
+     "i_worker_seam_file_out_src_only": 0.968164188752424,
+     "i_worker_top3_config_out": 0.967049127343245,
+     "ii_worker_all": 0.967049127343245,
+     "ii_worker_seam_file_out": 0.967049127343245,
+     "ii_worker_seam_file_out_src_only": 0.968164188752424,
+     "ii_worker_top3_config_out": 0.967049127343245,
+     "i_closure_all": 0.9703135100193924,
+     "i_closure_seam_file_out": 0.9703135100193924,
+     "i_closure_seam_file_out_src_only": 0.9707498383968972,
+     "i_closure_top3_config_out": 0.9703135100193924,
+     "ii_closure_all": 0.9703135100193924,
+     "ii_closure_seam_file_out": 0.9703135100193924,
+     "ii_closure_seam_file_out_src_only": 0.9707498383968972,
+     "ii_closure_top3_config_out": 0.9703135100193924
+    }
+   }
+  },
+  "escalation": {
+   "tests": 209,
+   "fallback_share": {
+    "all": 0.19617224880382775,
+    "seam_file_out": 0.19617224880382775,
+    "seam_file_out_src_only": 0.16267942583732056,
+    "top3_config_out": 0.18660287081339713
+   },
+   "only_site": [
+    [
+     "escalation/src/escalation/store_identity.py::StoreIdentity._require_project_fields_match_kind",
+     9
+    ],
+    [
+     "escalation/tests/test_pins.py::_bucket_of",
+     5
+    ],
+    [
+     "escalation/src/escalation/shadow_ruling.py::ShadowRuling.to_note_line",
+     3
+    ],
+    [
+     "escalation/tests/test_markup_middleware_registration.py::TestAResidueTheQueueCannotTakeSurvivesInTheLog.test_the_whole_record_is_logged",
+     1
+    ],
+    [
+     "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     1
+    ],
+    [
+     "escalation/tests/test_policy_table_boundary.py::_claim_of",
+     1
+    ]
+   ],
+   "only_file": [
+    [
+     "escalation/src/escalation/store_identity.py",
+     9
+    ],
+    [
+     "escalation/tests/test_pins.py",
+     5
+    ],
+    [
+     "escalation/src/escalation/shadow_ruling.py",
+     3
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py",
+     2
+    ],
+    [
+     "escalation/tests/test_markup_middleware_registration.py",
+     1
+    ],
+    [
+     "orchestrator/src/orchestrator/merge_lane/__init__.py",
+     1
+    ],
+    [
+     "escalation/tests/test_policy_table_boundary.py",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9329741465964376,
+     "i_worker_all": 0.8600176912870411,
+     "i_worker_seam_file_out": 0.8600176912870411,
+     "i_worker_seam_file_out_src_only": 0.8753367375658397,
+     "i_worker_top3_config_out": 0.8631337702545133,
+     "ii_worker_all": 0.8633147038719794,
+     "ii_worker_seam_file_out": 0.8633147038719794,
+     "ii_worker_seam_file_out_src_only": 0.8780708455631057,
+     "ii_worker_top3_config_out": 0.8662699529572595,
+     "i_closure_all": 0.8623899320493748,
+     "i_closure_seam_file_out": 0.8623899320493748,
+     "i_closure_seam_file_out_src_only": 0.8773270073579671,
+     "i_closure_top3_config_out": 0.8654054923404768,
+     "ii_closure_all": 0.8664910940452736,
+     "ii_closure_seam_file_out": 0.8664910940452736,
+     "ii_closure_seam_file_out_src_only": 0.8807245386192755,
+     "ii_closure_top3_config_out": 0.8693056169836355
+    },
+    "F2ci": {
+     "no_fallback": 0.9326323830967794,
+     "i_worker_all": 0.859816653934301,
+     "i_worker_seam_file_out": 0.859816653934301,
+     "i_worker_seam_file_out_src_only": 0.8751357002130996,
+     "i_worker_top3_config_out": 0.8629327329017732,
+     "ii_worker_all": 0.8631136665192393,
+     "ii_worker_seam_file_out": 0.8631136665192393,
+     "ii_worker_seam_file_out_src_only": 0.8778698082103655,
+     "ii_worker_top3_config_out": 0.8660689156045194,
+     "i_closure_all": 0.8621888946966346,
+     "i_closure_seam_file_out": 0.8621888946966346,
+     "i_closure_seam_file_out_src_only": 0.877125970005227,
+     "i_closure_top3_config_out": 0.8652044549877367,
+     "ii_closure_all": 0.8662900566925335,
+     "ii_closure_seam_file_out": 0.8662900566925335,
+     "ii_closure_seam_file_out_src_only": 0.8805235012665353,
+     "ii_closure_top3_config_out": 0.8691045796308954
+    }
+   }
+  },
+  "dashboard": {
+   "tests": 170,
+   "fallback_share": {
+    "all": 0.07647058823529412,
+    "seam_file_out": 0.07647058823529412,
+    "seam_file_out_src_only": 0.07647058823529412,
+    "top3_config_out": 0.07647058823529412
+   },
+   "only_site": [
+    [
+     "dashboard/src/dashboard/data/quality_markers.py::MarkerSource._details",
+     6
+    ],
+    [
+     "dashboard/src/dashboard/http_pool.py::_resolve_pool",
+     1
+    ],
+    [
+     "dashboard/src/dashboard/data/quality_store.py::_encode_git_check",
+     1
+    ],
+    [
+     "dashboard/src/dashboard/data/quality_snapshots.py::_state_fields",
+     1
+    ]
+   ],
+   "only_file": [
+    [
+     "dashboard/src/dashboard/data/quality_markers.py",
+     6
+    ],
+    [
+     "dashboard/src/dashboard/data/quality_store.py",
+     2
+    ],
+    [
+     "dashboard/src/dashboard/http_pool.py",
+     1
+    ],
+    [
+     "dashboard/src/dashboard/data/quality_snapshots.py",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9641868512110726,
+     "i_worker_all": 0.9537567968363816,
+     "i_worker_seam_file_out": 0.9537567968363816,
+     "i_worker_seam_file_out_src_only": 0.9537567968363816,
+     "i_worker_top3_config_out": 0.9537567968363816,
+     "ii_worker_all": 0.9537567968363816,
+     "ii_worker_seam_file_out": 0.9537567968363816,
+     "ii_worker_seam_file_out_src_only": 0.9537567968363816,
+     "ii_worker_top3_config_out": 0.9537567968363816,
+     "i_closure_all": 0.9524715768660406,
+     "i_closure_seam_file_out": 0.9524715768660406,
+     "i_closure_seam_file_out_src_only": 0.9524715768660406,
+     "i_closure_top3_config_out": 0.9524715768660406,
+     "ii_closure_all": 0.9524715768660406,
+     "ii_closure_seam_file_out": 0.9524715768660406,
+     "ii_closure_seam_file_out_src_only": 0.9524715768660406,
+     "ii_closure_top3_config_out": 0.9524715768660406
+    },
+    "F2ci": {
+     "no_fallback": 0.964087988136431,
+     "i_worker_all": 0.95365793376174,
+     "i_worker_seam_file_out": 0.95365793376174,
+     "i_worker_seam_file_out_src_only": 0.95365793376174,
+     "i_worker_top3_config_out": 0.95365793376174,
+     "ii_worker_all": 0.95365793376174,
+     "ii_worker_seam_file_out": 0.95365793376174,
+     "ii_worker_seam_file_out_src_only": 0.95365793376174,
+     "ii_worker_top3_config_out": 0.95365793376174,
+     "i_closure_all": 0.9523727137913989,
+     "i_closure_seam_file_out": 0.9523727137913989,
+     "i_closure_seam_file_out_src_only": 0.9523727137913989,
+     "i_closure_top3_config_out": 0.9523727137913989,
+     "ii_closure_all": 0.9523727137913989,
+     "ii_closure_seam_file_out": 0.9523727137913989,
+     "ii_closure_seam_file_out_src_only": 0.9523727137913989,
+     "ii_closure_top3_config_out": 0.9523727137913989
+    }
+   }
+  },
+  "client-feed": {
+   "tests": 347,
+   "fallback_share": {
+    "all": 0.11239193083573487,
+    "seam_file_out": 0.11239193083573487,
+    "seam_file_out_src_only": 0.06340057636887608,
+    "top3_config_out": 0.11239193083573487
+   },
+   "only_site": [
+    [
+     "client-feed/src/client_feed/envelope.py::payload",
+     9
+    ],
+    [
+     "client-feed/src/client_feed/validate.py::_compare_with_state",
+     9
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_record_model_is_frozen",
+     5
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_record_model_validates_its_sample_and_rejects_an_unknown_key",
+     4
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_token_types_reject_anything_else",
+     4
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_token_types_accept_an_ascii_token",
+     2
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_feed_owned_vocabularies",
+     2
+    ]
+   ],
+   "only_file": [
+    [
+     "client-feed/tests/test_contract_models.py",
+     17
+    ],
+    [
+     "client-feed/src/client_feed/envelope.py",
+     9
+    ],
+    [
+     "client-feed/src/client_feed/validate.py",
+     9
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.978616230353813,
+     "i_worker_all": 0.9734216453151866,
+     "i_worker_seam_file_out": 0.9734216453151866,
+     "i_worker_seam_file_out_src_only": 0.975685951614075,
+     "i_worker_top3_config_out": 0.9734216453151866,
+     "ii_worker_all": 0.9734216453151866,
+     "ii_worker_seam_file_out": 0.9734216453151866,
+     "ii_worker_seam_file_out_src_only": 0.975685951614075,
+     "ii_worker_top3_config_out": 0.9734216453151866,
+     "i_closure_all": 0.9720049403046521,
+     "i_closure_seam_file_out": 0.9720049403046521,
+     "i_closure_seam_file_out_src_only": 0.9740634005763689,
+     "i_closure_top3_config_out": 0.9720049403046521,
+     "ii_closure_all": 0.9720049403046521,
+     "ii_closure_seam_file_out": 0.9720049403046521,
+     "ii_closure_seam_file_out_src_only": 0.9740634005763689,
+     "ii_closure_top3_config_out": 0.9720049403046521
+    },
+    "F2ci": {
+     "no_fallback": 0.978616230353813,
+     "i_worker_all": 0.9734216453151866,
+     "i_worker_seam_file_out": 0.9734216453151866,
+     "i_worker_seam_file_out_src_only": 0.975685951614075,
+     "i_worker_top3_config_out": 0.9734216453151866,
+     "ii_worker_all": 0.9734216453151866,
+     "ii_worker_seam_file_out": 0.9734216453151866,
+     "ii_worker_seam_file_out_src_only": 0.975685951614075,
+     "ii_worker_top3_config_out": 0.9734216453151866,
+     "i_closure_all": 0.9720049403046521,
+     "i_closure_seam_file_out": 0.9720049403046521,
+     "i_closure_seam_file_out_src_only": 0.9740634005763689,
+     "i_closure_top3_config_out": 0.9720049403046521,
+     "ii_closure_all": 0.9720049403046521,
+     "ii_closure_seam_file_out": 0.9720049403046521,
+     "ii_closure_seam_file_out_src_only": 0.9740634005763689,
+     "ii_closure_top3_config_out": 0.9720049403046521
+    }
+   }
+  },
+  "cockpit": {
+   "tests": 44,
+   "fallback_share": {
+    "all": 0.13636363636363635,
+    "seam_file_out": 0.13636363636363635,
+    "seam_file_out_src_only": 0.13636363636363635,
+    "top3_config_out": 0.13636363636363635
+   },
+   "only_site": [],
+   "only_file": [],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9789915966386554,
+     "i_worker_all": 0.9789915966386554,
+     "i_worker_seam_file_out": 0.9789915966386554,
+     "i_worker_seam_file_out_src_only": 0.9789915966386554,
+     "i_worker_top3_config_out": 0.9789915966386554,
+     "ii_worker_all": 0.9789915966386554,
+     "ii_worker_seam_file_out": 0.9789915966386554,
+     "ii_worker_seam_file_out_src_only": 0.9789915966386554,
+     "ii_worker_top3_config_out": 0.9789915966386554,
+     "i_closure_all": 0.9732620320855615,
+     "i_closure_seam_file_out": 0.9732620320855615,
+     "i_closure_seam_file_out_src_only": 0.9732620320855615,
+     "i_closure_top3_config_out": 0.9732620320855615,
+     "ii_closure_all": 0.9732620320855615,
+     "ii_closure_seam_file_out": 0.9732620320855615,
+     "ii_closure_seam_file_out_src_only": 0.9732620320855615,
+     "ii_closure_top3_config_out": 0.9732620320855615
+    },
+    "F2ci": {
+     "no_fallback": 0.9789915966386554,
+     "i_worker_all": 0.9789915966386554,
+     "i_worker_seam_file_out": 0.9789915966386554,
+     "i_worker_seam_file_out_src_only": 0.9789915966386554,
+     "i_worker_top3_config_out": 0.9789915966386554,
+     "ii_worker_all": 0.9789915966386554,
+     "ii_worker_seam_file_out": 0.9789915966386554,
+     "ii_worker_seam_file_out_src_only": 0.9789915966386554,
+     "ii_worker_top3_config_out": 0.9789915966386554,
+     "i_closure_all": 0.9732620320855615,
+     "i_closure_seam_file_out": 0.9732620320855615,
+     "i_closure_seam_file_out_src_only": 0.9732620320855615,
+     "i_closure_top3_config_out": 0.9732620320855615,
+     "ii_closure_all": 0.9732620320855615,
+     "ii_closure_seam_file_out": 0.9732620320855615,
+     "ii_closure_seam_file_out_src_only": 0.9732620320855615,
+     "ii_closure_top3_config_out": 0.9732620320855615
+    }
+   }
+  },
+  "sampler": {
+   "tests": 97,
+   "fallback_share": {
+    "all": 0.061855670103092786,
+    "seam_file_out": 0.061855670103092786,
+    "seam_file_out_src_only": 0.0,
+    "top3_config_out": 0.061855670103092786
+   },
+   "only_site": [
+    [
+     "sampler/tests/test_load_store.py::_CountingConnection.__getattr__",
+     3
+    ],
+    [
+     "sampler/tests/test_due_groups.py::_Connection.__getattr__",
+     2
+    ],
+    [
+     "sampler/tests/test_metric_groups.py::TestConstructionInvariants.test_specs_and_groups_are_frozen",
+     1
+    ]
+   ],
+   "only_file": [
+    [
+     "sampler/tests/test_load_store.py",
+     3
+    ],
+    [
+     "sampler/tests/test_due_groups.py",
+     2
+    ],
+    [
+     "sampler/tests/test_metric_groups.py",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9778220566577146,
+     "i_worker_all": 0.9773455774062202,
+     "i_worker_seam_file_out": 0.9773455774062202,
+     "i_worker_seam_file_out_src_only": 0.9778220566577146,
+     "i_worker_top3_config_out": 0.9773455774062202,
+     "ii_worker_all": 0.9773455774062202,
+     "ii_worker_seam_file_out": 0.9773455774062202,
+     "ii_worker_seam_file_out_src_only": 0.9778220566577146,
+     "ii_worker_top3_config_out": 0.9773455774062202,
+     "i_closure_all": 0.9750064974443385,
+     "i_closure_seam_file_out": 0.9750064974443385,
+     "i_closure_seam_file_out_src_only": 0.9778220566577146,
+     "i_closure_top3_config_out": 0.9750064974443385,
+     "ii_closure_all": 0.9750064974443385,
+     "ii_closure_seam_file_out": 0.9750064974443385,
+     "ii_closure_seam_file_out_src_only": 0.9778220566577146,
+     "ii_closure_top3_config_out": 0.9750064974443385
+    },
+    "F2ci": {
+     "no_fallback": 0.9778220566577146,
+     "i_worker_all": 0.9773455774062202,
+     "i_worker_seam_file_out": 0.9773455774062202,
+     "i_worker_seam_file_out_src_only": 0.9778220566577146,
+     "i_worker_top3_config_out": 0.9773455774062202,
+     "ii_worker_all": 0.9773455774062202,
+     "ii_worker_seam_file_out": 0.9773455774062202,
+     "ii_worker_seam_file_out_src_only": 0.9778220566577146,
+     "ii_worker_top3_config_out": 0.9773455774062202,
+     "i_closure_all": 0.9750064974443385,
+     "i_closure_seam_file_out": 0.9750064974443385,
+     "i_closure_seam_file_out_src_only": 0.9778220566577146,
+     "i_closure_top3_config_out": 0.9750064974443385,
+     "ii_closure_all": 0.9750064974443385,
+     "ii_closure_seam_file_out": 0.9750064974443385,
+     "ii_closure_seam_file_out_src_only": 0.9778220566577146,
+     "ii_closure_top3_config_out": 0.9750064974443385
+    }
+   }
+  }
+ },
+ "pooled": {
+  "fallback_share": {
+   "all": 0.44111076028823626,
+   "seam_file_out": 0.21693624623173502,
+   "seam_file_out_src_only": 0.18910731349426713,
+   "top3_config_out": 0.18054234157267066
+  },
+  "unmoved": {
+   "F2c": {
+    "no_fallback": 0.8785892477192093,
+    "i_worker_all": 0.6302135151655504,
+    "i_worker_seam_file_out": 0.7673934465585354,
+    "i_worker_seam_file_out_src_only": 0.781623117899266,
+    "i_worker_top3_config_out": 0.7864176781741382,
+    "ii_worker_all": 0.6371997519412025,
+    "ii_worker_seam_file_out": 0.7706220117411368,
+    "ii_worker_seam_file_out_src_only": 0.7844332403851623,
+    "ii_worker_top3_config_out": 0.7890468250582856,
+    "i_closure_all": 0.7450975443469325,
+    "i_closure_seam_file_out": 0.8195482816527453,
+    "i_closure_seam_file_out_src_only": 0.8265985481788932,
+    "i_closure_top3_config_out": 0.8292430051604992,
+    "ii_closure_all": 0.7518954393385711,
+    "ii_closure_seam_file_out": 0.8225885050513332,
+    "ii_closure_seam_file_out_src_only": 0.8292801736518647,
+    "ii_closure_top3_config_out": 0.8316826808407366
+   },
+   "F2ci": {
+    "no_fallback": 0.8774469698914924,
+    "i_worker_all": 0.6301480710376618,
+    "i_worker_seam_file_out": 0.7670040652243493,
+    "i_worker_seam_file_out_src_only": 0.7811938673704586,
+    "i_worker_top3_config_out": 0.7859186565547437,
+    "ii_worker_all": 0.6371343078133137,
+    "ii_worker_seam_file_out": 0.7702326304069507,
+    "ii_worker_seam_file_out_src_only": 0.7840039898563549,
+    "ii_worker_top3_config_out": 0.7885478034388911,
+    "i_closure_all": 0.7450321002190439,
+    "i_closure_seam_file_out": 0.8191589003185592,
+    "i_closure_seam_file_out_src_only": 0.8261692976500858,
+    "i_closure_top3_config_out": 0.8287439835411047,
+    "ii_closure_all": 0.7518299952106824,
+    "ii_closure_seam_file_out": 0.8221991237171471,
+    "ii_closure_seam_file_out_src_only": 0.8288509231230573,
+    "ii_closure_top3_config_out": 0.8311836592213422
+   }
+  }
+ }
+}

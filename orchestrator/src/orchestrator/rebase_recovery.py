@@ -21,6 +21,8 @@ DIFFERENT jobs — neither is redundant dead weight:
 
 * ``RECOVERY_GIT`` disables rerere for the abort, so git never opens MERGE_RR
   at all.  That neutralises the crash and the stale-lock rc 128 in one stroke.
+  Every rebase spawn carries it too (:func:`guarded_rebase`, task 5697), so a
+  rebase neither dies on a stale lock nor auto-stages a stale resolution.
 * The quarantine preserves MERGE_RR, which a SUCCESSFUL abort would otherwise
   delete (measured), and emits the WARNING that makes the repair observable.
 
@@ -28,6 +30,12 @@ Each is independently sufficient to make the abort return rc 0.  They are kept
 together because the first stops the failure and the second keeps the
 evidence; deleting either on the theory that the other covers it loses a
 capability the remaining half never had.
+
+A third, separate capability (task 10991): an operation a lane's PREVIOUS
+occupant left half-done is moved aside, never aborted.  Aborting someone
+else's rebase resets their branch to its orig-head and checks it out; moving
+the state into a common-dir specimen changes nothing git tracks and keeps the
+record of whose operation it was.  See :func:`quarantine_interrupted_operation`.
 """
 
 from __future__ import annotations
@@ -43,13 +51,15 @@ import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-#: Command prefix for every abort issued on a recovery path.  Disabling rerere
-#: means git never opens MERGE_RR, which is what makes the abort survive both
-#: a dangling rr-cache ref and a stale ``MERGE_RR.lock``.
+#: Command prefix for every rebase spawn and every abort issued on a recovery
+#: path.  Disabling rerere means git never opens MERGE_RR, which is what makes
+#: the abort survive both a dangling rr-cache ref and a stale ``MERGE_RR.lock``,
+#: and keeps a rebase from dying on that lock or auto-staging a stale resolution.
 RECOVERY_GIT = ('git', '-c', 'rerere.enabled=false')
 
 #: Wall-clock bound on the one subprocess this module spawns.  The probe runs
@@ -369,7 +379,7 @@ def _quarantine_dir(scan: MergeRrScan) -> Path:
     return scan.common_dir / _QUARANTINE_DIRNAME
 
 
-def _worktree_token(scan: MergeRrScan) -> str:
+def _worktree_token(git_dir: Path, common_dir: Path) -> str:
     """Which worktree a specimen came from, for a name that must now say so.
 
     Beside the original, the containing directory identified the worktree.  In
@@ -378,9 +388,8 @@ def _worktree_token(scan: MergeRrScan) -> str:
     git dir is named for the worktree; the main checkout's git dir IS the
     common dir and carries no such name.
     """
-    git_dir = scan.merge_rr_path.parent
     try:
-        if git_dir.resolve() == scan.common_dir.resolve():
+        if git_dir.resolve() == common_dir.resolve():
             return 'main'
     except OSError:
         pass          # unresolvable is not the main checkout; name it as found
@@ -396,7 +405,8 @@ def _free_backup_path(scan: MergeRrScan) -> Path:
     """
     stamp = datetime.now(UTC).strftime(_QUARANTINE_STAMP)
     base = _quarantine_dir(scan) / (
-        f'{scan.merge_rr_path.name}.{_worktree_token(scan)}-{stamp}'
+        f'{scan.merge_rr_path.name}.'
+        f'{_worktree_token(scan.merge_rr_path.parent, scan.common_dir)}-{stamp}'
     )
     if not base.exists():
         return base
@@ -967,16 +977,89 @@ def preflight_rebase_recovery(
     )
 
 
-#: The subprocess runner :func:`guarded_abort` delegates to.  Injected rather
-#: than imported because the only caller is
-#: ``orchestrator/src/orchestrator/git_ops.py``, which imports THIS module; a
-#: reciprocal import would be a cycle.
+#: The subprocess runner :func:`guarded_abort` and :func:`guarded_rebase`
+#: delegate to.  Injected rather than imported because each caller owns its
+#: runner, and ``orchestrator/src/orchestrator/git_ops.py`` imports THIS
+#: module, so importing its runner here would be a cycle.
 AbortRunner = Callable[..., Awaitable[tuple[int, str, str]]]
 
 
-async def guarded_abort(
-    verb: str, cwd: Path, run: AbortRunner,
+@dataclass(frozen=True)
+class AbortOutcome:
+    """What one guarded ``git <verb> --abort`` in *worktree* left behind.
+
+    ``wedged`` means the abort failed AND the interrupted operation is still
+    on disk, or the worktree could not be inspected to rule that out.
+    """
+
+    verb: str
+    worktree: Path
+    rc: int
+    stdout: str
+    stderr: str
+    wedged: bool
+
+    def __post_init__(self) -> None:
+        if self.wedged and self.rc == 0:
+            raise ValueError(
+                f'an abort that exited rc 0 in {self.worktree} cannot leave it wedged',
+            )
+
+
+def abort_recovery_hint(worktree: Path, verb: str = 'rebase') -> str:
+    """How an operator recovers *worktree* when a guarded abort left it mid-operation."""
+    return (
+        'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
+        f'{worktree}, then git -C {worktree} {" ".join(RECOVERY_GIT[1:])} '
+        f'{verb} --abort'
+    )
+
+
+class WedgedWorktreeError(RuntimeError):
+    """A guarded abort failed and left its interrupted operation in progress."""
+
+    def __init__(self, outcome: AbortOutcome) -> None:
+        if not outcome.wedged:
+            raise ValueError(
+                f'the git {outcome.verb} --abort in {outcome.worktree} did not wedge it',
+            )
+        failure = (outcome.stderr or outcome.stdout).strip() or 'no output'
+        super().__init__(
+            f'The abort of git {outcome.verb} failed in {outcome.worktree} '
+            f'(rc {outcome.rc}: {failure}); the interrupted {outcome.verb} is still '
+            'in progress, or the worktree could not be inspected to rule it out. '
+            f'{abort_recovery_hint(outcome.worktree, outcome.verb)}',
+        )
+        self.outcome = outcome
+
+
+async def _preflight_then_report(command: str, cwd: Path) -> None:
+    """Run the preflight off-thread and log what it left un-repaired before *command* runs."""
+    result = await asyncio.to_thread(preflight_rebase_recovery, cwd)
+    if result.verdict == VERDICT_BLOCKED:
+        logger.warning(
+            'Proceeding with %s in %s despite findings this run did not repair: %s',
+            command, cwd, '; '.join(result.unrepaired),
+        )
+
+
+async def guarded_rebase(
+    run: AbortRunner, worktree: Path, *args: str,
 ) -> tuple[int, str, str]:
+    """Run ``git rebase *args`` in *worktree* behind the same guard as an abort.
+
+    The preflight runs first, so an abandoned ``index.lock`` cannot turn a
+    clean rebase into a spurious failure (measured on git 2.43: rc 1 before
+    any rebase state exists).  The rebase carries :data:`RECOVERY_GIT`, so a
+    stale ``MERGE_RR.lock`` cannot kill it before it writes its stop state,
+    and ``rerere.autoupdate`` cannot silently stage a stale recorded
+    resolution.  Returns *run*'s ``(rc, stdout, stderr)``.
+    """
+    await _preflight_then_report('git rebase', worktree)
+    return await run([*RECOVERY_GIT, 'rebase', *args], cwd=worktree)
+
+
+async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
     """Run ``git <verb> --abort`` in *cwd* behind the recovery guard.
 
     THE single abort path for the orchestrator.  Every ``rebase --abort`` and
@@ -1011,8 +1094,9 @@ async def guarded_abort(
     process seems to be running", whose remedy is exactly the holder pid this
     line carries.
 
-    Returns *run*'s ``(rc, stdout, stderr)`` unchanged, so no call site's
-    control flow or return value has to change.  A FAILED abort is logged
+    Returns an :class:`AbortOutcome` carrying *run*'s rc and output, plus
+    ``wedged``, the one computation of "the abort failed and the operation is
+    still there", so no caller re-derives it.  A FAILED abort is logged
     here, at the one point that sees every abort's exit code, rather than at
     each of the four call sites: a caller that discards the rc would otherwise
     report "aborted" for an abort that did not happen, and the worktree it
@@ -1023,61 +1107,351 @@ async def guarded_abort(
     Only a WEDGED failure is logged, not every non-zero abort: git exits
     non-zero just as readily because there was nothing to abort, which is the
     ordinary outcome of a defensive abort and of a rebase that failed before
-    starting one.  :func:`_operation_still_in_progress` separates the two, and
-    it runs only on the failure path.
+    starting one.  :func:`verb_still_in_progress` separates the two, and it
+    runs only on the failure path.  It looks only at *verb*'s own state: a
+    stale ``CHERRY_PICK_HEAD`` beside a refused rebase is not a wedged rebase.
     """
-    result = await asyncio.to_thread(preflight_rebase_recovery, cwd)
-    if result.verdict == VERDICT_BLOCKED:
-        logger.warning(
-            'Proceeding with git %s --abort in %s despite findings this run '
-            'did not repair: %s',
-            verb, cwd, '; '.join(result.unrepaired),
-        )
+    await _preflight_then_report(f'git {verb} --abort', cwd)
     rc, out, err = await run([*RECOVERY_GIT, verb, '--abort'], cwd=cwd)
-    if rc != 0 and await asyncio.to_thread(_operation_still_in_progress, cwd):
+    wedged = rc != 0 and await asyncio.to_thread(verb_still_in_progress, cwd, verb)
+    if wedged:
         logger.warning(
             'git %s --abort FAILED in %s (rc %d) and the interrupted operation '
             'is STILL THERE: %s. The worktree is not clean, so any step that '
             'runs next sees a half-applied tree.',
             verb, cwd, rc, (err or out or '').strip() or '(no output)',
         )
-    return rc, out, err
+    return AbortOutcome(
+        verb=verb, worktree=Path(cwd), rc=rc, stdout=out, stderr=err, wedged=wedged,
+    )
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# Interrupted operations: detected after a failed abort, moved aside at handover
 # ---------------------------------------------------------------------------
 
 #: Files and directories whose PRESENCE means git has an interrupted operation
-#: to undo.  Checked only AFTER a failed abort, where they are what separates
-#: "the abort did not clean up" from "there was nothing to abort" -- two states
-#: git reports with the same non-zero exit.
-_IN_PROGRESS_MARKERS = (
-    'rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
-)
+#: to undo.  After a failed abort they separate "the abort did not clean up"
+#: from "there was nothing to abort" -- two states git reports with the same
+#: non-zero exit.  Before a lane is handed on they are what a previous
+#: occupant left behind.
+_REBASE_MARKERS = ('rebase-merge', 'rebase-apply')
+_IN_PROGRESS_MARKERS = (*_REBASE_MARKERS, 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD')
+
+#: The markers that mean the operation ``git <verb> --abort`` undoes is still
+#: on disk.  A verb not listed falls back to every marker.
+_VERB_MARKERS = {'rebase': _REBASE_MARKERS, 'merge': ('MERGE_HEAD',)}
+
+#: Written inside ``rebase-apply/`` by ``git am`` alone; the apply rebase
+#: backend writes ``rebasing`` there instead.
+_AM_SESSION_MARKER = 'applying'
+
+#: State git writes BESIDE a marker for the same operation.  Moved with it, so
+#: a specimen is the whole operation and the worktree is left with no half of
+#: one; never looked for on its own, since none of these means "in progress".
+_OPERATION_COMPANIONS = ('MERGE_MSG', 'MERGE_MODE', 'AUTO_MERGE', 'sequencer')
+
+#: Directory under the COMMON git dir that holds moved-aside operations, for
+#: the same outlives-the-worktree reason :func:`_quarantine_dir` gives.
+_OPERATION_SPECIMENS_DIRNAME = 'interrupted-operation-specimens'
 
 
-def _operation_still_in_progress(worktree: Path) -> bool:
+def _present(git_dir: Path, names: Iterable[str]) -> tuple[str, ...]:
+    """The subset of *names* present directly under *git_dir*.
+
+    ``os.path.lexists`` answers False on every OSError, so a directory this
+    cannot stat reads as holding nothing rather than raising out of a recovery
+    path.
+    """
+    return tuple(name for name in names if os.path.lexists(git_dir / name))
+
+
+def operation_still_in_progress(worktree: Path) -> bool:
     """Does *worktree* still carry an interrupted git operation?
 
-    Answers the question a failed abort cannot: ``git rebase --abort`` exits
-    non-zero BOTH when it could not undo an interrupted rebase AND when there
-    was no rebase to undo ("fatal: No rebase in progress?").  Only the first is
-    a wedged worktree; the second is the ordinary outcome of aborting
-    defensively, or of a rebase that failed BEFORE it started one (an unstaged
-    change, a bad revision).  Warning about the second would cry wolf on a
-    routine path and, worse, assert a half-applied tree that does not exist.
+    Any operation counts, whatever started it: this is the predicate for
+    refusing to start or settle a replay.  Whether a failed abort left the
+    worktree wedged is :func:`verb_still_in_progress`'s question, answered
+    once inside :func:`guarded_abort` as :attr:`AbortOutcome.wedged`, because
+    ``git rebase --abort`` also exits non-zero when there was no rebase to
+    undo, and a leftover marker of another operation is not the abort's.
+    Read that field after an abort rather than re-deriving it with this.
 
     Unresolvable answers TRUE: a worktree this cannot inspect is unknown, and
     an unknown one is reported rather than passed over in silence -- the same
     direction every other degraded answer in this module takes.
     """
+    return _any_marker_or_unknown(worktree, _IN_PROGRESS_MARKERS)
+
+
+def _any_marker_or_unknown(worktree: Path, markers: tuple[str, ...]) -> bool:
     dirs = resolve_git_dirs(worktree)
     if dirs is None:
         return True
     git_dir, _ = dirs
-    return any((git_dir / marker).exists() for marker in _IN_PROGRESS_MARKERS)
+    return bool(_present(git_dir, markers))
 
+
+def verb_still_in_progress(worktree: Path, verb: str) -> bool:
+    """Is the operation ``git <verb> --abort`` undoes still on disk in *worktree*?
+
+    :func:`operation_still_in_progress` narrowed to *verb*'s own markers, so a
+    leftover marker of a different operation cannot make a failed abort read
+    as wedged.  Unresolvable answers TRUE, for the same reason.
+    """
+    return _any_marker_or_unknown(
+        worktree, _VERB_MARKERS.get(verb, _IN_PROGRESS_MARKERS),
+    )
+
+
+@dataclass(frozen=True)
+class InterruptedOperation:
+    """An operation git left half-done in one worktree, and whose it was.
+
+    ``entries`` are the names present under ``git_dir``: markers first, then
+    their companions.  ``head_ref`` is the ref HEAD is attached to, or ``None``
+    when HEAD is detached (or unreadable, which is answered the same way so
+    that nothing treats an unknown HEAD as an attached one).
+    ``rebase_head_name`` is the branch a rebase was rewriting, read from its
+    own state -- the evidence of whose rebase this is.  ``am_session`` is a
+    ``git am`` stopped mid-mailbox: it keeps ``rebase-apply/`` but, unlike a
+    rebase, leaves HEAD attached, so it is never a rebase in progress.
+    """
+
+    git_dir: Path
+    common_dir: Path
+    entries: tuple[str, ...]
+    head_ref: str | None
+    rebase_head_name: str | None
+    am_session: bool
+
+    @property
+    def rebase_in_progress(self) -> bool:
+        return not self.am_session and any(
+            entry in _REBASE_MARKERS for entry in self.entries
+        )
+
+
+def _read_stripped(path: Path) -> str | None:
+    try:
+        return path.read_text(errors='surrogateescape').strip()
+    except OSError:
+        return None
+
+
+def _attached_head_ref(git_dir: Path) -> str | None:
+    head = _read_stripped(git_dir / 'HEAD')
+    if head is None or not head.startswith('ref:'):
+        return None
+    return head.removeprefix('ref:').strip()
+
+
+def _rebase_head_name(git_dir: Path) -> str | None:
+    for marker in _REBASE_MARKERS:
+        name = _read_stripped(git_dir / marker / 'head-name')
+        if name:
+            return name
+    return None
+
+
+def _interrupted_operation(worktree: Path) -> InterruptedOperation | None:
+    """What *worktree* has left half-done, or ``None`` for nothing or unknown.
+
+    Unresolvable answers ``None`` here, unlike
+    :func:`operation_still_in_progress`: every caller of this reader is about
+    to MOVE something, and a worktree that cannot be identified is not one to
+    move anything out of.  One probe, then pure filesystem reads.  A path that
+    is not a directory -- a lane not created yet -- is answered without the
+    probe, whose spawn would fail and log as if something were wrong.
+    """
+    if not os.path.isdir(worktree):
+        return None
+    dirs = resolve_git_dirs(worktree)
+    if dirs is None:
+        return None
+    git_dir, common_dir = dirs
+    markers = _present(git_dir, _IN_PROGRESS_MARKERS)
+    if not markers:
+        return None
+    return InterruptedOperation(
+        git_dir=git_dir,
+        common_dir=common_dir,
+        entries=markers + _present(git_dir, _OPERATION_COMPANIONS),
+        head_ref=_attached_head_ref(git_dir),
+        rebase_head_name=_rebase_head_name(git_dir),
+        am_session=os.path.lexists(git_dir / 'rebase-apply' / _AM_SESSION_MARKER),
+    )
+
+
+def _claim_specimen_dir(git_dir: Path, common_dir: Path) -> Path | None:
+    """Exclusively create ``<common>/interrupted-operation-specimens/<wt>-<stamp>``.
+
+    ``os.mkdir`` fails with ``FileExistsError`` on a name another run holds,
+    so the claim is the guarantee no specimen is ever merged into another's;
+    the counter only supplies the next name, as in :func:`quarantine_merge_rr`.
+    """
+    root = common_dir / _OPERATION_SPECIMENS_DIRNAME
+    stamp = datetime.now(UTC).strftime(_QUARANTINE_STAMP)
+    base = f'{_worktree_token(git_dir, common_dir)}-{stamp}'
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        for attempt in range(1, _QUARANTINE_CLAIM_ATTEMPTS + 1):
+            candidate = root / (base if attempt == 1 else f'{base}-{attempt}')
+            try:
+                os.mkdir(candidate)
+            except FileExistsError:
+                continue      # another run claimed it; take the next name
+            return candidate
+    except OSError as exc:
+        logger.warning(
+            'Could not claim a specimen directory under %s for %s: %s.',
+            root, git_dir, exc,
+        )
+        return None
+    logger.warning(
+        'Could not claim a free specimen name under %s for %s after %d attempts.',
+        root, git_dir, _QUARANTINE_CLAIM_ATTEMPTS,
+    )
+    return None
+
+
+def claim_specimen_dir(worktree: Path) -> Path | None:
+    """A new, exclusively claimed specimen directory for evidence from *worktree*.
+
+    It sits beside the operations :func:`quarantine_interrupted_operation`
+    moves aside, in the common git dir, so it outlives every recycle of the
+    worktree.  For a caller that refuses to touch state of unknown provenance
+    and must keep a record of it first.  ``None`` when *worktree* cannot be
+    identified or no name could be claimed; never raises.
+    """
+    if not os.path.isdir(worktree):
+        return None
+    dirs = resolve_git_dirs(Path(worktree))
+    return None if dirs is None else _claim_specimen_dir(*dirs)
+
+
+def _move_aside(op: InterruptedOperation) -> Path | None:
+    """Rename every entry of *op* into a claimed specimen; the path means MOVED.
+
+    A rename changes no ref, HEAD, index or working tree, which is the whole
+    reason this is not an abort.  The specimen is returned only when no marker
+    is left in the git dir, so a partial move reports failure while keeping
+    whatever did move.
+    """
+    specimen = _claim_specimen_dir(op.git_dir, op.common_dir)
+    if specimen is None:
+        logger.warning('The interrupted operation in %s is left in place.', op.git_dir)
+        return None
+    for entry in op.entries:
+        try:
+            os.rename(op.git_dir / entry, specimen / entry)
+        except OSError as exc:
+            logger.warning(
+                'Could not move %s aside to %s: %s.',
+                op.git_dir / entry, specimen, exc,
+            )
+    remaining = _present(op.git_dir, _IN_PROGRESS_MARKERS)
+    if remaining:
+        logger.warning(
+            'Interrupted operation in %s is STILL THERE after the move to %s '
+            '(left: %s).', op.git_dir, specimen, ', '.join(remaining),
+        )
+        return None
+    return specimen
+
+
+def quarantine_interrupted_operation(worktree: Path) -> Path | None:
+    """Move whatever git left half-done in *worktree* aside; never abort it.
+
+    A lane handed to a new occupant can still carry the previous one's
+    interrupted rebase or merge: a checkout does not remove ``rebase-merge/``.
+    Aborting it there resets the PREVIOUS occupant's branch to its orig-head
+    and checks that branch out (reify ``_lane-20``, task 10991).  Moving the
+    state into a claimed common-dir specimen instead changes no ref, HEAD,
+    index or tree, and keeps ``head-name`` and ``orig-head`` as the record of
+    whose operation it was.  MERGE_RR is not moved: rerere state stays with
+    :func:`preflight_rebase_recovery`.
+
+    Returns the specimen, or ``None`` when there was nothing to move, the
+    worktree could not be identified, or the move did not complete.  Never
+    raises.
+    """
+    op = _interrupted_operation(Path(worktree))
+    if op is None:
+        return None
+    specimen = _move_aside(op)
+    if specimen is not None:
+        logger.warning(
+            'Moved an interrupted git operation in %s aside to %s without '
+            'aborting it: entries %s; rebase head-name %s; HEAD %s.',
+            worktree, specimen, ', '.join(op.entries), op.rebase_head_name,
+            op.head_ref or 'detached',
+        )
+    return specimen
+
+
+class PriorRebase(Enum):
+    """What a rebase about to start found already in its worktree."""
+
+    NONE = 'none'                # nothing there; git itself reports anything odd
+    QUARANTINED = 'quarantined'  # a stale rebase was moved aside; proceed
+    IN_PROGRESS = 'in_progress'  # state that may be live, or would not move; leave it
+
+
+def quarantine_stale_rebase(worktree: Path) -> PriorRebase:
+    """Classify, and if stale move aside, a rebase *worktree* already carries.
+
+    A rebase (merge or apply backend) detaches HEAD and re-attaches it only on
+    finish, so rebase state under an ATTACHED HEAD means a branch was checked
+    out over an abandoned rebase: it is stale by construction, and moving it
+    aside changes no ref.  Under a DETACHED HEAD it may be a live or crashed
+    rebase of any branch, and nothing here can say whose; the caller must not
+    abort it, because an abort resets that rebase's head-name to its
+    orig-head and checks it out (task 10991).  A stopped ``git am`` shares
+    ``rebase-apply/`` but keeps HEAD attached, so an attached HEAD proves
+    nothing about it: it is left in place too.  So is stale state the move
+    could not complete for.
+
+    An unresolvable worktree answers ``NONE``: git itself then reports
+    whatever is wrong, as it did before this check existed.  Never raises.
+    """
+    op = _interrupted_operation(Path(worktree))
+    if op is not None and op.am_session:
+        logger.warning(
+            'A git am session is stopped in %s. Not rebasing over it and not '
+            'touching it: it keeps HEAD attached, so nothing says it is stale.',
+            worktree,
+        )
+        return PriorRebase.IN_PROGRESS
+    if op is None or not op.rebase_in_progress:
+        return PriorRebase.NONE
+    if op.head_ref is None:
+        logger.warning(
+            'A rebase of %s is already in progress in %s under a detached '
+            'HEAD. Not starting another and not aborting it: nothing here can '
+            'attribute it to the branch being rebased now.',
+            op.rebase_head_name, worktree,
+        )
+        return PriorRebase.IN_PROGRESS
+    specimen = _move_aside(op)
+    if specimen is None:
+        logger.warning(
+            'A stale rebase of %s sits under HEAD %s in %s and could not be '
+            'moved aside; refusing to rebase over it.',
+            op.rebase_head_name, op.head_ref, worktree,
+        )
+        return PriorRebase.IN_PROGRESS
+    logger.warning(
+        'Moved a stale rebase of %s aside to %s: HEAD in %s is attached to %s, '
+        'which a running rebase never leaves it. Nothing was aborted.',
+        op.rebase_head_name, specimen, worktree, op.head_ref,
+    )
+    return PriorRebase.QUARANTINED
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(

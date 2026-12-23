@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -45,10 +46,13 @@ from _campaign_gate_helpers import (
 from _campaign_gate_helpers import (
     eval_base_config as _base_config,
 )
+from _eval_config_lookup import named_eval_config
+from _terminal_report_doubles import ended
 
 from orchestrator.evals.configs import EvalConfig
-from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
+from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest, dispatched_models, off_pin_roles
 from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.routing import DispatchedRoute, PlanShape, RoutingDecision
 from orchestrator.workflow import WorkflowOutcome
 
 
@@ -66,14 +70,18 @@ def _judge_cfg() -> EvalConfig:
 
 
 def _fake_collect_metrics(collect_side_effect: BaseException | None) -> AsyncMock:
-    """A collect_metrics stand-in that honours its role/replay_frame keywords."""
+    """A collect_metrics stand-in that honours its executor-stamp keywords."""
 
-    async def fake_collect(_wf, _wt, _task, *, role, replay_frame=None):
+    async def fake_collect(
+        _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend=None, endpoint_kind=None,
+        outcome, final_gate,
+    ):
         if collect_side_effect is not None:
             raise collect_side_effect
         return EvalMetrics(
             composite_score=0.9, tests_pass=True,
-            role_under_test=role, replay_frame=replay_frame,
+            role_under_test=role, replay_frame=replay_frame, sandbox_backend=sandbox_backend,
+            endpoint_kind=endpoint_kind,
         )
 
     return AsyncMock(side_effect=fake_collect)
@@ -131,6 +139,267 @@ class TestBuildEvalOrchConfigArchitectOverride:
         base = _base_config(tmp_path)
         cfg = build_eval_orch_config(_impl_cfg(), {}, base)
         assert cfg.models.architect == 'opus'
+
+
+# ---------------------------------------------------------------------------
+# task 8371 — every claude-backend seat's model (implementer, architect, judge)
+# that is outside the project's routing.allowed_models is admitted into the
+# CELL's allowlist, so resolve_route does not silently fall back to the role
+# default model. Non-claude seats are never checked against it, so never admitted.
+# ---------------------------------------------------------------------------
+
+def _endpoint_impl_cfg() -> EvalConfig:
+    return EvalConfig(
+        'mimo-v2.6-pro-endpoint', 'claude', 'mimo-v2.6-pro', 'high',
+        env_overrides={
+            'ANTHROPIC_BASE_URL': 'https://endpoint.invalid/anthropic',
+            'ANTHROPIC_AUTH_TOKEN': 'dummy',
+        },
+    )
+
+
+def _fable_arch_cfg() -> EvalConfig:
+    from orchestrator.evals.configs import get_config_by_name
+
+    arch = get_config_by_name('architect-fable-high')
+    assert arch is not None
+    return arch
+
+
+def _off_allowlist_judge_cfg() -> EvalConfig:
+    return EvalConfig('judge-fable', 'claude', 'claude-fable-5', 'medium', role=RoleUnderTest.JUDGE)
+
+
+_NO_SPEND: Mapping[str, float | None] = MappingProxyType({})
+
+
+def _route(
+    cfg,
+    role_name: str,
+    *,
+    plan_shape: PlanShape | None = None,
+    routing_tier: int = 0,
+    spend_by_model: Mapping[str, float | None] = _NO_SPEND,
+):
+    from orchestrator.routing import RoleDefaults, RouteInputs, resolve_route
+
+    return resolve_route(
+        RouteInputs(
+            role_name=role_name,
+            task_id='shadow_1_a',
+            task_metadata={},
+            plan_shape=plan_shape,
+            routing_tier=routing_tier,
+            dispatch_count=0,
+            role_defaults=RoleDefaults('sonnet', 'high', 5.0, 50),
+            spend_by_model=spend_by_model,
+        ),
+        cfg,
+    )
+
+
+class TestBuildEvalOrchConfigAdmitsCandidateModel:
+    @pytest.mark.parametrize(
+        ('role_name', 'build_kwargs'),
+        [
+            ('implementer', lambda: {'config': _endpoint_impl_cfg()}),
+            ('architect', lambda: {'config': _impl_cfg(), 'architect_config': _fable_arch_cfg()}),
+            ('judge', lambda: {'config': _impl_cfg(), 'judge_config': _off_allowlist_judge_cfg()}),
+            ('implementer', lambda: {'config': named_eval_config('implementer-fable52-high')}),
+            ('implementer', lambda: {'config': named_eval_config('implementer-fable52-medium')}),
+        ],
+        ids=[
+            'implementer', 'architect', 'judge',
+            'fable52-high-implementer', 'fable52-medium-implementer',
+        ],
+    )
+    def test_claude_candidate_seat_is_admitted_and_routes_unrejected(
+        self, tmp_path: Path, role_name: str, build_kwargs,
+    ):
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        kwargs = build_kwargs()
+        base = _base_config(tmp_path)
+        cfg = build_eval_orch_config(task={}, base_config=base, **kwargs)
+        candidate_model = getattr(cfg.models, role_name)
+        assert candidate_model not in base.routing.allowed_models
+
+        assert candidate_model in cfg.routing.allowed_models
+        decision = _route(cfg, role_name)
+        assert decision.model == candidate_model
+        assert decision.source_layer == 'config'
+        assert decision.rejected == ()
+        assert candidate_model not in base.routing.allowed_models
+        assert cfg.routing.ladder == base.routing.ladder
+
+    def test_stock_candidate_leaves_allowed_models_unchanged(self, tmp_path: Path):
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        base = _base_config(tmp_path)
+        cfg = build_eval_orch_config(_impl_cfg(), {}, base)
+
+        assert cfg.routing.allowed_models == base.routing.allowed_models
+
+    def test_non_claude_candidate_model_is_not_admitted(self, tmp_path: Path):
+        from orchestrator.evals.configs import get_config_by_name
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        codex = get_config_by_name('codex-gpt6.2-sol')
+        assert codex is not None and codex.backend != 'claude'
+        base = _base_config(tmp_path)
+        cfg = build_eval_orch_config(codex, {}, base)
+
+        assert cfg.routing.allowed_models == base.routing.allowed_models
+
+
+# ---------------------------------------------------------------------------
+# task 8499 — the cell's routing pins every role's model against the policy
+# rules it inherits from the base (large-plan-steps, the large-plan-modules
+# split pair, retry-tier-up), while the same rule still matches and still
+# supplies its non-model set fields.
+# ---------------------------------------------------------------------------
+
+_LARGE_BY_STEPS = PlanShape(20, ('pkg/a.py',))
+_LARGE_BY_MODULES = PlanShape(3, ('a/x.py', 'b/y.py', 'c/z.py', 'd/w.py'))
+
+
+def _assert_pinned_against_base_rule(base, cfg, role_name: str, **route_inputs) -> None:
+    base_decision = _route(base, role_name, **route_inputs)
+    model_setting_rules = {r.id for r in base.routing.rules if r.set.model is not None}
+    assert base_decision.rule_id in model_setting_rules
+
+    decision = _route(cfg, role_name, **route_inputs)
+    assert decision.model == getattr(cfg.models, role_name)
+    assert decision.source_layer == 'config'
+    assert decision.rejected == ()
+    assert decision.rule_id == base_decision.rule_id
+    assert decision.max_turns == base_decision.max_turns
+
+
+class TestCellRoutingPinsEveryRoleModel:
+    @pytest.mark.parametrize('role_name', ['implementer', 'debugger'])
+    @pytest.mark.parametrize(
+        'plan_shape', [_LARGE_BY_STEPS, _LARGE_BY_MODULES], ids=['by-steps', 'by-modules'],
+    )
+    def test_large_plan_rule_keeps_the_candidate_model(
+        self, tmp_path: Path, plan_shape: PlanShape, role_name: str,
+    ):
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        base = _base_config(tmp_path)
+        cfg = build_eval_orch_config(_impl_cfg(), {}, base)
+
+        assert _route(base, role_name, plan_shape=plan_shape).model == 'opus'
+        _assert_pinned_against_base_rule(base, cfg, role_name, plan_shape=plan_shape)
+
+    @pytest.mark.parametrize(
+        ('role_name', 'build_kwargs'),
+        [
+            ('implementer', lambda: {'config': _impl_cfg()}),
+            ('implementer', lambda: {'config': _endpoint_impl_cfg()}),
+            ('architect', lambda: {'config': _impl_cfg(), 'architect_config': _arch_cfg()}),
+        ],
+        ids=['implementer', 'off-ladder-implementer', 'architect'],
+    )
+    def test_retry_tier_rule_keeps_the_candidate_model(
+        self, tmp_path: Path, role_name: str, build_kwargs,
+    ):
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        base = _base_config(tmp_path)
+        cfg = build_eval_orch_config(task={}, base_config=base, **build_kwargs())
+
+        _assert_pinned_against_base_rule(base, cfg, role_name, routing_tier=1)
+
+    def test_non_claude_candidate_on_a_large_plan_keeps_its_model(self, tmp_path: Path):
+        from orchestrator.evals.configs import get_config_by_name
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        codex = get_config_by_name('codex-gpt6.2-sol')
+        assert codex is not None and codex.backend != 'claude'
+        cfg = build_eval_orch_config(codex, {}, _base_config(tmp_path))
+
+        decision = _route(cfg, 'implementer', plan_shape=_LARGE_BY_STEPS)
+        assert decision.model == codex.model
+        assert decision.model != 'opus'
+
+    def test_building_a_cell_leaves_base_and_rule_table_intact(self, tmp_path: Path):
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        base = _base_config(tmp_path)
+        cfg = build_eval_orch_config(_impl_cfg(), {}, base)
+
+        base_by_id = {r.id: r for r in base.routing.rules}
+        assert base_by_id['large-plan-steps'].set.model == 'opus'
+        assert [r.id for r in cfg.routing.rules] == [r.id for r in base.routing.rules]
+        assert [r.match for r in cfg.routing.rules] == [r.match for r in base.routing.rules]
+        for rule in cfg.routing.rules:
+            assert rule.set.model is None
+            assert rule.set.model_dump(exclude={'model'}) == (
+                base_by_id[rule.id].set.model_dump(exclude={'model'})
+            )
+
+    def test_a_role_without_a_seat_on_its_default_is_not_off_pin(self, tmp_path: Path):
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        cfg = build_eval_orch_config(_impl_cfg(), {}, _base_config(tmp_path))
+        names = ('implementer', 'reviewer_comprehensive', 'resettled_adjudicator')
+        decisions = {name: _route(cfg, name, plan_shape=_LARGE_BY_STEPS) for name in names}
+
+        assert decisions['resettled_adjudicator'].source_layer == 'role_default'
+        assert decisions['resettled_adjudicator'].rejected == ()
+        routes = [DispatchedRoute(name, decision, None) for name, decision in decisions.items()]
+        assert off_pin_roles(dispatched_models(routes, cfg.models)) == []
+
+
+# ---------------------------------------------------------------------------
+# task 5366 — an eval cell is built with no cost_store
+# (evals/hermeticity.py::refuse_production_writers), so it has no spend to read.
+# A per-model ceiling inherited from production would be unevaluated, and the
+# candidate on that model would be refused onto the role default. The cell
+# carries no ceilings, so its candidate keeps its model.
+# ---------------------------------------------------------------------------
+
+def _base_with_fable52_ceiling(tmp_path: Path):
+    base = _base_config(tmp_path)
+    return base.model_copy(update={'routing': base.routing.model_copy(update={
+        'allowed_models': [*base.routing.allowed_models, 'claude-fable-5-2'],
+        'per_model_daily_ceiling_usd': {'claude-fable-5-2': 150.0},
+    })})
+
+
+class TestEvalCellIsNotGatedByProductionCeilings:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('role_name', 'build_kwargs'),
+        [
+            ('implementer', lambda: {'config': named_eval_config('implementer-fable52-high')}),
+            ('implementer', lambda: {'config': named_eval_config('implementer-fable52-medium')}),
+            (
+                'architect',
+                lambda: {
+                    'config': _impl_cfg(),
+                    'architect_config': named_eval_config('architect-fable52-high'),
+                },
+            ),
+        ],
+        ids=['fable52-high-implementer', 'fable52-medium-implementer', 'fable52-high-architect'],
+    )
+    async def test_a_candidate_on_a_ceilinged_model_routes_unrejected(
+        self, tmp_path: Path, role_name: str, build_kwargs,
+    ):
+        from orchestrator.evals.runner import build_eval_orch_config
+        from orchestrator.routing_dispatch import ceiling_spend_by_model
+
+        base = _base_with_fable52_ceiling(tmp_path)
+        cfg = build_eval_orch_config(task={}, base_config=base, **build_kwargs())
+        spend = await ceiling_spend_by_model(cfg, None)
+
+        decision = _route(cfg, role_name, spend_by_model=spend)
+        assert decision.model == 'claude-fable-5-2'
+        assert decision.source_layer == 'config'
+        assert decision.rejected == ()
+        assert base.routing.per_model_daily_ceiling_usd == {'claude-fable-5-2': 150.0}
 
 
 # ---------------------------------------------------------------------------
@@ -254,10 +523,10 @@ async def test_run_eval_verify_pin_follows_project_root_not_worktree(
 # ---------------------------------------------------------------------------
 # task 2875 amendment — the SAME project_root-sourced verify pin must hold for
 # the OTHER both-live executor, run_end_to_end, not run_eval alone (reviewer
-# test-coverage finding). run_end_to_end has NO worktree_path param — it always
-# create_eval_worktree()s a fresh worktree at the fixture's old pre_task_commit —
-# so this capturing test fakes that boundary and asserts the pin still follows
-# project_root's CURRENT checkout. (run_architect_eval calls build_eval_orch_
+# test-coverage finding). Without a worktree_path, run_end_to_end
+# create_eval_worktree()s a fresh worktree at the fixture's old pre_task_commit;
+# this capturing test takes that fresh-worktree path, fakes the boundary and
+# asserts the pin still follows project_root's CURRENT checkout. (run_architect_eval calls build_eval_orch_
 # config identically but INSIDE a try/finally, so a _Sentinel short-circuit is
 # swallowed there; its build path stays covered by the build-level
 # TestBuildEvalOrchConfigVerifyPythonPin, which asserts the pin sources from
@@ -288,7 +557,7 @@ async def test_run_end_to_end_verify_pin_follows_project_root_not_worktree(
         raise _Sentinel
 
     async def fake_create_wt(*_a, **_k):
-        # run_end_to_end has no worktree_path param — it ALWAYS creates a fresh
+        # No worktree_path is passed, so run_end_to_end creates a fresh
         # worktree; return the pinless one without any real git work.
         return wt, 'run-e2e'
 
@@ -412,6 +681,7 @@ async def _run_eval_hermetic(
     run_side_effect: BaseException | None = None,
     collect_side_effect: BaseException | None = None,
     worktree_path: Path | None = None,
+    dispatched_routes: Iterable[DispatchedRoute] = (),
 ):
     """Drive run_eval with the worktree/workflow/metrics boundaries mocked.
 
@@ -440,6 +710,9 @@ async def _run_eval_hermetic(
     / ``collect_metrics`` raise, the two ways a cell can fail after the gate is
     resolved — which is what proves the owned teardown really is in a
     ``finally``.
+
+    The fake workflow carries the cell config build_workflow received and
+    ``dispatched_routes=`` as the routes its invocations ran on.
     """
     from orchestrator.evals import eval_gate, runner
 
@@ -448,11 +721,13 @@ async def _run_eval_hermetic(
 
     fake_wf = MagicMock()
     fake_wf.run = AsyncMock(
-        return_value=SimpleNamespace(outcome=outcome), side_effect=run_side_effect,
+        return_value=ended(outcome), side_effect=run_side_effect,
     )
+    fake_wf.metrics.dispatched_routes = dispatched_routes
 
     def fake_build_workflow(**kwargs):
         captured['build_workflow'] = kwargs
+        fake_wf.config = kwargs['config']
         return fake_wf
 
     mock_collect = _fake_collect_metrics(collect_side_effect)
@@ -557,6 +832,8 @@ async def _run_end_to_end_hermetic(
     injected_gate=_NO_INJECTED_GATE,
     run_side_effect: BaseException | None = None,
     collect_side_effect: BaseException | None = None,
+    dispatched_routes: Iterable[DispatchedRoute] = (),
+    worktree_path: Path | None = None,
 ):
     """Drive run_end_to_end with the worktree/workflow/metrics boundaries mocked.
 
@@ -566,9 +843,9 @@ async def _run_end_to_end_hermetic(
     ``owned_usage_gate`` was bound to.
 
     The gate knobs (``gate`` / ``injected_gate`` / ``run_side_effect`` /
-    ``collect_side_effect``) mean exactly what they mean in
-    :func:`_run_eval_hermetic` — see its docstring for why the builder is
-    replaced unconditionally.
+    ``collect_side_effect``) and ``dispatched_routes`` mean exactly what they
+    mean in :func:`_run_eval_hermetic` — see its docstring for why the builder
+    is replaced unconditionally.
     """
     from orchestrator.evals import eval_gate, runner
 
@@ -577,11 +854,13 @@ async def _run_end_to_end_hermetic(
 
     fake_wf = MagicMock()
     fake_wf.run = AsyncMock(
-        return_value=SimpleNamespace(outcome=outcome), side_effect=run_side_effect,
+        return_value=ended(outcome), side_effect=run_side_effect,
     )
+    fake_wf.metrics.dispatched_routes = dispatched_routes
 
     def fake_build_workflow(**kwargs):
         captured['build_workflow'] = kwargs
+        fake_wf.config = kwargs['config']
         return fake_wf
 
     mock_collect = _fake_collect_metrics(collect_side_effect)
@@ -600,6 +879,8 @@ async def _run_end_to_end_hermetic(
     extra: dict[str, Any] = (
         {} if injected_gate is _NO_INJECTED_GATE else {'usage_gate': injected_gate}
     )
+    if worktree_path is not None:
+        extra['worktree_path'] = worktree_path
     result = await runner.run_end_to_end(
         Path('/fake/task.json'), arch_cfg, impl_cfg, base, store=mock_store, **extra,
     )
@@ -651,6 +932,20 @@ class TestRunEndToEnd:
         # (d) persisted through the injected store — the very cell returned.
         mocks['save'].assert_called_once()
         assert mocks['save'].call_args.args[0] is result
+
+    async def test_adopts_a_prepared_worktree_named_by_its_run_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        wt = tmp_path / 'shadow_4242_cell'
+        wt.mkdir()
+        result, captured, mocks = await _run_end_to_end_hermetic(
+            _arch_cfg(), _impl_cfg(), _base_config(tmp_path), _e2e_task(tmp_path), monkeypatch,
+            worktree_path=wt,
+        )
+
+        mocks['create_wt'].assert_not_awaited()
+        assert (result.worktree_path, result.run_id) == (str(wt), wt.name)
+        assert captured['build_workflow']['initial_plan'] is None
 
 
 @pytest.mark.asyncio
@@ -837,6 +1132,18 @@ class TestWorkflowCellContract:
         assert result.outcome == outcome
         assert captured['save'].call_args.args[0].outcome == outcome
 
+    @pytest.mark.parametrize(
+        'run_side_effect', [TimeoutError(), RuntimeError('boom'), None],
+        ids=['timed_out', 'raised', 'healthy'],
+    )
+    async def test_collection_is_handed_the_cell_outcome(
+        self, drive, run_side_effect: BaseException | None,
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        result, captured = await drive(tmp_path, monkeypatch, run_side_effect=run_side_effect)
+
+        assert captured['collect'].await_args.kwargs['outcome'] == result.outcome
+
     async def test_the_saved_cell_is_the_result_at_the_created_worktree(
         self, drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
@@ -848,6 +1155,45 @@ class TestWorkflowCellContract:
         assert result.run_id == run_id
         assert result.worktree_path == str(worktree)
         assert result.wall_clock_ms >= 0
+
+    async def test_a_failed_collection_still_records_the_dispatched_models(
+        self, drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        decision = RoutingDecision(
+            model='sonnet', effort='max', budget_usd=10.0, max_turns=120,
+            source_layer='config', rule_id=None,
+        )
+        route = DispatchedRoute('implementer', decision, 'claude-sonnet-5-5')
+
+        result, _captured = await drive(
+            tmp_path, monkeypatch, dispatched_routes=[route],
+            collect_side_effect=RuntimeError('x'),
+        )
+
+        assert result.metrics['dispatched_models'] == {'implementer': [{
+            'model': 'sonnet', 'served_model_id': 'claude-sonnet-5-5',
+            'source_layer': 'config', 'rule_id': None,
+            'configured_model': 'sonnet', 'rejected': [],
+        }]}
+
+    async def test_an_unreadable_dispatch_record_still_saves_the_failed_cell(
+        self, drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        result, captured = await drive(
+            tmp_path, monkeypatch, dispatched_routes=_UnreadableRoutes(),
+            collect_side_effect=RuntimeError('x'),
+        )
+
+        assert captured['save'].call_args.args[0] is result
+        assert result.metrics['dispatched_models'] is None
+        assert 'role_under_test' in result.metrics
+
+
+class _UnreadableRoutes:
+    """A dispatched-route record that raises when read."""
+
+    def __iter__(self) -> Iterator[DispatchedRoute]:
+        raise RuntimeError('unreadable')
 
 
 @pytest.mark.asyncio
@@ -868,12 +1214,12 @@ class TestRunEvalPlan:
     async def test_a_reused_worktree_resumes_its_relocated_plan(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        from orchestrator.workflow import _meta_root_for_worktree
+        from orchestrator.artifacts import meta_root_for_worktree
 
         wt = tmp_path / 'wt'
         wt.mkdir()
         resumed = {'steps': [{'id': 's1', 'status': 'done'}, {'id': 's2', 'status': 'pending'}]}
-        meta_root = _meta_root_for_worktree(wt)
+        meta_root = meta_root_for_worktree(wt)
         meta_root.mkdir(parents=True)
         (meta_root / 'plan.json').write_text(json.dumps(resumed))
 
@@ -1065,8 +1411,8 @@ def _ofat_task_loader(path: Path) -> dict:
 # wall-clock win φ's failover was added for, which a per-cell gate forfeits.
 #
 # The probe, the sentinels and the assertion bodies live in
-# _campaign_gate_helpers so test_runner_matrix and test_eval_architect pin the
-# same contract from the same code.
+# _campaign_gate_helpers so test_runner_matrix and test_eval_architect_usage_gate
+# pin the same contract from the same code.
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -1653,13 +1999,14 @@ class TestBuildEvalOrchConfigAutoSeedsProxiedPrices:
         # feeds the REAL resolve_cost_usd (evals/metrics.py) with no manual
         # price seed on `base` — the auto-seed alone must be enough to land on
         # cost_source='price_table'.
+        from orchestrator.agents.token_pricing import TokenUsage
         from orchestrator.evals.configs import MINIMAX_BASE_URL, MINIMAX_MODEL
         from orchestrator.evals.metrics import resolve_cost_usd
         from orchestrator.evals.runner import build_eval_orch_config
 
         base = _base_config(tmp_path)
         proxied = EvalConfig(
-            'minimax-m3-endpoint', 'claude', MINIMAX_MODEL, 'high',
+            'minimax-m3.1-flash-endpoint', 'claude', MINIMAX_MODEL, 'high',
             env_overrides={
                 'ANTHROPIC_BASE_URL': MINIMAX_BASE_URL,
                 'ANTHROPIC_AUTH_TOKEN': 'dummy',
@@ -1669,14 +2016,42 @@ class TestBuildEvalOrchConfigAutoSeedsProxiedPrices:
         cfg = build_eval_orch_config(proxied, {}, base)
 
         cost, source = resolve_cost_usd(
-            1_000_000, 1_000_000,
+            TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000),
             model=cfg.models.implementer,
             prices=cfg.prices,
             cli_cost_usd=999.0,           # deliberately wrong CLI figure —
-            is_local_model=True,          # must be IGNORED once price_table hits
+            cli_cost_untrusted=True,          # must be IGNORED once price_table hits
         )
         assert source == 'price_table'
         assert cost != 999.0
+
+    def test_proxied_architect_beside_a_native_implementer_resolves_price_table(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.agents.token_pricing import TokenUsage
+        from orchestrator.evals.configs import MINIMAX_BASE_URL, MINIMAX_MODEL
+        from orchestrator.evals.metrics import resolve_cost_usd, role_cli_cost_untrusted
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        proxied_architect = EvalConfig(
+            'minimax-architect', 'claude', MINIMAX_MODEL, 'high', role=RoleUnderTest.ARCHITECT,
+            env_overrides={'ANTHROPIC_BASE_URL': MINIMAX_BASE_URL, 'ANTHROPIC_AUTH_TOKEN': 'dummy'},
+        )
+
+        cfg = build_eval_orch_config(
+            _impl_cfg(), {}, _base_config(tmp_path), architect_config=proxied_architect,
+        )
+
+        untrusted = role_cli_cost_untrusted(
+            'architect', env_overrides=cfg.env_overrides, role_env_overrides=cfg.role_env_overrides,
+        )
+        _, source = resolve_cost_usd(
+            TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000),
+            model=cfg.models.architect, prices=cfg.prices,
+            cli_cost_usd=999.0, cli_cost_untrusted=untrusted,
+        )
+        assert untrusted
+        assert source == 'price_table'
 
     def test_existing_config_prices_entry_wins_over_auto_seed(
         self, tmp_path: Path,
@@ -1690,7 +2065,7 @@ class TestBuildEvalOrchConfigAutoSeedsProxiedPrices:
             update={'prices': {MINIMAX_MODEL: manual_rate}},
         )
         proxied = EvalConfig(
-            'minimax-m3-endpoint', 'claude', MINIMAX_MODEL, 'high',
+            'minimax-m3.1-flash-endpoint', 'claude', MINIMAX_MODEL, 'high',
             env_overrides={
                 'ANTHROPIC_BASE_URL': MINIMAX_BASE_URL,
                 'ANTHROPIC_AUTH_TOKEN': 'dummy',

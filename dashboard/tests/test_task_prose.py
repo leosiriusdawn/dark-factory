@@ -13,6 +13,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
@@ -20,11 +21,12 @@ import httpx
 import pytest
 from _dashboard_helpers import mcp_init_response, mcp_notify_response, mcp_tool_response
 from fastapi import FastAPI
+from shared.mcp_envelope import McpErrorType, error_envelope
 
 from dashboard.api.task_prose import router as task_prose_router
 from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import task_uid
-from dashboard.data.memory import reset_sessions
+from dashboard.data.mcp_client import reset_sessions
 from dashboard.data.tasks import (
     DEFAULT_PER_CALL_TIMEOUT,
     TaskNotFound,
@@ -115,6 +117,17 @@ async def _read(fused_memory: _FusedMemory, config: DashboardConfig, root: Path,
         return await fetch_task_prose(client, config, root, task_id)
 
 
+async def _open_session(client: httpx.AsyncClient, config: DashboardConfig, root: Path) -> None:
+    """Open the MCP session for config's FIRST fused-memory URL through *client*.
+
+    Only a later read through the same *client* reuses it: the session cache
+    binds a session to the client it was opened through
+    (``dashboard/src/dashboard/data/mcp_client.py::_get_session``). *client*'s
+    fused-memory must answer task 19's prose as ``d`` / ``t``.
+    """
+    assert await fetch_task_prose(client, config, root, 19) == TaskProse(description='d', details='t')
+
+
 def _prose_path(uid: str) -> str:
     """The route path for a row uid, each segment percent-encoded as the client does."""
     return '/api/v2/dashboard/task/' + '/'.join(
@@ -126,15 +139,22 @@ async def _get_prose(
     config: DashboardConfig, fused_memory: _FusedMemory, path: str,
 ) -> httpx.Response:
     """GET *path* from an app serving ONLY the prose router, fused-memory mocked."""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fused_memory)) as mcp_client:
+        return await _get_prose_through(config, mcp_client, path)
+
+
+async def _get_prose_through(
+    config: DashboardConfig, mcp_client: httpx.AsyncClient, path: str,
+) -> httpx.Response:
+    """GET *path* from an app serving ONLY the prose router, its MCP egress on *mcp_client*."""
     app = FastAPI()
     app.include_router(task_prose_router)
     app.state.config = config
-    async with httpx.AsyncClient(transport=httpx.MockTransport(fused_memory)) as mcp_client:
-        app.state.http_client = mcp_client
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url='http://test',
-        ) as client:
-            return await client.get(path)
+    app.state.http_client = mcp_client
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test',
+    ) as client:
+        return await client.get(path)
 
 
 class TestRowIdentity:
@@ -196,6 +216,32 @@ class TestFetchTaskProse:
             'a missing task is a definitive answer; asking the next URL treats '
             'it as a soft failure and reports an absent task as an outage'
         )
+
+    async def test_not_found_routes_on_the_declared_wire_code_not_the_class_name(self, tmp_path):
+        """A renamed exception that declares TASK_NOT_FOUND still stops the fan-out.
+
+        fused-memory renders its reply with ``shared.mcp_envelope.error_envelope``,
+        so the dashboard must route on the declared ``McpErrorType`` code, never on
+        an exception class name.
+        """
+
+        class RenamedMissingTask(Exception):
+            error_type: ClassVar[McpErrorType] = McpErrorType.TASK_NOT_FOUND
+
+        root, config = _project(tmp_path, _URL_1, _URL_2)
+        message = 'No tasks found for ID(s): 19'
+        envelope = error_envelope(RenamedMissingTask(message))
+        assert envelope['error_type'] != RenamedMissingTask.__name__
+        fused_memory = _FusedMemory({
+            9101: envelope,
+            9102: {'id': '19', 'description': 'd', 'details': 't'},
+        })
+
+        read = await _read(fused_memory, config, root, 19)
+
+        assert isinstance(read, TaskNotFound)
+        assert message in read.detail
+        assert 9102 not in fused_memory.ports_contacted()
 
     async def test_a_generic_tool_error_falls_through_to_the_next_url(self, tmp_path):
         root, config = _project(tmp_path, _URL_1, _URL_2)
@@ -274,7 +320,6 @@ class TestFetchTask:
         assert row == {
             'id': 19,
             'title': 'merge attempts as one datum',
-            'description': 'd',
             'status': 'done',
             'priority': 'high',
             'dependencies': [3, 4],
@@ -282,6 +327,8 @@ class TestFetchTask:
             'updated_at': '2026-09-30T12:00:00+00:00',
             'claimant_run_id': 'run-7',
             'heartbeat_at': '2026-09-30T11:59:00+00:00',
+            'created_at': None,
+            'created_at_source': None,
         }
 
     async def test_one_get_task_call_names_the_id_and_root(self, tmp_path):
@@ -430,20 +477,36 @@ class TestTaskProseRoute:
         assert _URL_1 in body['detail']
 
     async def test_a_hung_read_is_cut_at_the_budget_as_504(self, tmp_path, monkeypatch, caplog):
-        """Bounded: neither a hang nor a 500, and the expiry leaves a journal line."""
-        monkeypatch.setattr('dashboard.api.task_prose._TASK_PROSE_BUDGET', 0.05)
-        _root, config = _project(tmp_path, _URL_1)
-        fused_memory = _FusedMemory({9101: asyncio.Event()})
+        """Bounded: neither a hang nor a 500, and the expiry leaves a journal line.
 
-        with caplog.at_level(logging.WARNING, logger='dashboard.api.task_prose'):
-            async with asyncio.timeout(5):
-                response = await _get_prose(config, fused_memory, _prose_path('proj/T-19'))
+        The session is opened first so the budgeted read is the single get_task post:
+        on a cold session the budget can expire mid-handshake under load, before
+        get_task is sent (task 8370).
+        """
+        monkeypatch.setattr('dashboard.api.task_prose._TASK_PROSE_BUDGET', 0.05)
+        root, config = _project(tmp_path, _URL_1)
+        fused_memory = _FusedMemory({9101: {'id': '19', 'description': 'd', 'details': 't'}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fused_memory)) as mcp_client:
+            await _open_session(mcp_client, config, root)
+            fused_memory.answers[9101] = asyncio.Event()
+            fused_memory.posts.clear()
+            with caplog.at_level(logging.WARNING, logger='dashboard.api.task_prose'):
+                async with asyncio.timeout(5):
+                    response = await _get_prose_through(
+                        config, mcp_client, _prose_path('proj/T-19'),
+                    )
 
         assert response.status_code == 504
         body = response.json()
         assert body['error'] == 'budget_exceeded'
         assert body['detail']
-        assert fused_memory.tool_calls(), 'the read must have reached get_task before hanging'
+        assert [
+            (post.method, (post.params or {}).get('name')) for post in fused_memory.posts
+        ] == [('tools/call', 'get_task')], (
+            'the budgeted read must be the single get_task post, sent on an already-open '
+            'session, before it hangs'
+        )
         [record] = [r for r in caplog.records if r.name == 'dashboard.api.task_prose']
         assert 'proj' in record.getMessage()
         assert '19' in record.getMessage()

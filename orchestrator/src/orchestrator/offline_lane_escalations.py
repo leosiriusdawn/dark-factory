@@ -11,13 +11,21 @@ import shlex
 from dataclasses import dataclass
 from datetime import datetime
 
-from escalation.models import Escalation
+from escalation.categories import EscalationCategory
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingPolicy,
+    SentinelSubject,
+    expect_written,
+)
+from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
 
 from orchestrator.offline_lane_records import ProbeResult, command_key
 
 LANE_ESCALATION_ROLE = 'orchestrator-offline-lane'
-OFFLINE_LANE_SENTINEL_PREFIX = '__offline_lane__'
+OFFLINE_LANE_SENTINEL_PREFIX: str = Sentinel.OFFLINE_LANE.value
 UNLANDED_RED_CATEGORY = 'dependency_discovered'
 STUCK_FILING_CATEGORY = 'infra_issue'
 OUTAGE_CATEGORY = 'infra_issue'
@@ -27,14 +35,17 @@ PENDING_ESCALATION = 'pending'
 
 _SUMMARY_LIMIT = 200
 _SEVERITY = 'blocking'
-_LEVEL = 1
 _HOLDER_LEVEL = 2
 _STILL_PENDING = frozenset({'amended', 'repeat_framing'})
 _NO_LONGER_PENDING = frozenset({'not_found', 'not_pending'})
 
 
+def _subject(command: str) -> SentinelSubject:
+    return SentinelSubject(Sentinel.OFFLINE_LANE, command_key(command))
+
+
 def sentinel_task_id(command: str) -> str:
-    return OFFLINE_LANE_SENTINEL_PREFIX + command_key(command)
+    return _subject(command).task_id
 
 
 @dataclass(frozen=True)
@@ -183,19 +194,17 @@ def _broken_detail(report: ProbeReport) -> str:
 
 
 def _file(queue: EscalationQueue, command: str, category: str, summary: str, detail: str) -> str:
-    sentinel = sentinel_task_id(command)
-    return queue.submit(
-        Escalation(
-            id=queue.make_id(sentinel),
-            task_id=sentinel,
-            agent_role=LANE_ESCALATION_ROLE,
-            severity=_SEVERITY,
-            category=category,
-            summary=summary,
-            detail=detail,
-            level=_LEVEL,
-        )
+    """File one lane record at level 1, undeduped; call it from a thread that runs no event loop."""
+    draft = EscalationDraft(
+        subject=_subject(command),
+        agent_role=LANE_ESCALATION_ROLE,
+        severity=_SEVERITY,
+        category=EscalationCategory(category),
+        summary=summary,
+        detail=detail,
     )
+    outcome = EscalationFiler(queue).file_blocking(draft, FilingPolicy.none())
+    return expect_written(outcome, f'offline-lane filing for command {command!r} (FilingPolicy.none())')
 
 
 def file_unlanded_red(queue: EscalationQueue, red: UnlandedRed) -> str:
@@ -224,6 +233,7 @@ def resolve_stuck_filing(queue: EscalationQueue, escalation_id: str) -> None:
         escalation_id,
         'No filing of this command has stayed due; the lane closed its own record.',
         resolved_by=LANE_ESCALATION_ROLE,
+        resolution_class='benign',
     )
 
 
@@ -249,6 +259,7 @@ def resolve_tick_failure(queue: EscalationQueue, escalation_id: str) -> None:
         "This command's tick no longer fails: it ran clean again, or the command has no record "
         "left in the lane's store to tick. The lane closed its own record.",
         resolved_by=LANE_ESCALATION_ROLE,
+        resolution_class='benign',
     )
 
 
@@ -285,12 +296,16 @@ def release_lane_record(queue: EscalationQueue, escalation_id: str, resolution: 
     amended to say the record closed.  Idempotent: a repeat resolves and amends nothing new.
     """
     if escalation_state(queue, escalation_id) == PENDING_ESCALATION:
-        queue.resolve(escalation_id, resolution, resolved_by=LANE_ESCALATION_ROLE)
+        queue.resolve(
+            escalation_id, resolution, resolved_by=LANE_ESCALATION_ROLE, resolution_class='benign',
+        )
     for holder in queue.get_pending():
         if holder.level != _HOLDER_LEVEL or escalation_id not in holder.members:
             continue
         if list(dict.fromkeys(holder.members)) == [escalation_id]:
-            queue.resolve(holder.id, resolution, resolved_by=LANE_ESCALATION_ROLE)
+            queue.resolve(
+                holder.id, resolution, resolved_by=LANE_ESCALATION_ROLE, resolution_class='benign',
+            )
         else:
             queue.amend(
                 holder.id,

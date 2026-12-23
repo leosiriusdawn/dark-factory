@@ -44,10 +44,13 @@ from unittest.mock import AsyncMock
 
 import _psi_admission_yaml
 import pytest
+from _orch_helpers import HermeticMcpSession
 from _psi_admission_yaml import cpu_arm_cfg
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample, read_psi_sample
 
-from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, PsiAdmissionConfig
+from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.scheduler import Scheduler
 
@@ -200,6 +203,7 @@ class _Driver:
     @classmethod
     def build(
         cls,
+        schedulers: Schedulers,
         config: OrchestratorConfig,
         tasks: list[dict],
         *,
@@ -208,7 +212,10 @@ class _Driver:
         psi_feed: _PsiFeed | None = None,
     ) -> _Driver:
         """Without *psi_feed* the scheduler keeps the reader bound at construction."""
-        scheduler = Scheduler(config, event_store=event_store, time_source=time_source)
+        scheduler = schedulers.own(Scheduler(
+            config, event_store=event_store, time_source=time_source,
+            mcp_session=HermeticMcpSession(),
+        ))
         scheduler.finish_startup()
         if psi_feed is not None:
             scheduler._read_psi_sample = psi_feed
@@ -337,7 +344,7 @@ class TestPsiSaturationTransition:
     against the REAL Scheduler.acquire_next() + ModuleLockTable + SQLite
     EventStore (task 2329)."""
 
-    async def test_full_transition_idle_saturated_idle(self, tmp_path) -> None:
+    async def test_full_transition_idle_saturated_idle(self, schedulers: Schedulers, tmp_path) -> None:
         """Scenario 1: idle -> saturated -> idle, full transition.
 
         Backlog: 4 heavy (H1..H4, distinct files/modules) + 1 deterministic
@@ -362,6 +369,7 @@ class TestPsiSaturationTransition:
 
         feed = _PsiFeed()  # starts idle
         driver = _Driver.build(
+            schedulers,
             config, tasks, event_store=event_store, time_source=clock, psi_feed=feed,
         )
 
@@ -426,7 +434,7 @@ class TestPsiSaturationTransition:
     # unreachable by construction.
     # -----------------------------------------------------------------------
 
-    async def test_floor_holds_under_sustained_saturation(self, tmp_path) -> None:
+    async def test_floor_holds_under_sustained_saturation(self, schedulers: Schedulers, tmp_path) -> None:
         """Scenario 2: deadlock-freedom at the PEAK of sustained saturation.
 
         PSI is saturated for the ENTIRE scenario (never flipped back to
@@ -454,6 +462,7 @@ class TestPsiSaturationTransition:
         feed = _PsiFeed()
         feed.set_saturated(cpu_some10=90.0)  # saturated from tick 1, never recovers
         driver = _Driver.build(
+            schedulers,
             config, tasks, event_store=event_store, time_source=clock, psi_feed=feed,
         )
 
@@ -503,7 +512,7 @@ class TestPsiSaturationTransition:
     # after the recovery flip (no residual hold).
     # -----------------------------------------------------------------------
 
-    async def test_recovery_restores_full_dispatch_up_to_cap(self, tmp_path) -> None:
+    async def test_recovery_restores_full_dispatch_up_to_cap(self, schedulers: Schedulers, tmp_path) -> None:
         """Scenario 3: work-conserving restore up to max_concurrent_tasks,
         with NO residual PSI hold after recovery.
 
@@ -530,6 +539,7 @@ class TestPsiSaturationTransition:
 
         feed = _PsiFeed()  # starts idle
         driver = _Driver.build(
+            schedulers,
             config, tasks, event_store=event_store, time_source=clock, psi_feed=feed,
         )
 
@@ -573,7 +583,7 @@ class TestPsiSaturationTransition:
     # -----------------------------------------------------------------------
 
     async def test_runqueue_transition_through_the_real_reader(
-        self, tmp_path, monkeypatch
+        self, schedulers: Schedulers, tmp_path, monkeypatch
     ) -> None:
         """Scenario 4: idle -> runqueue-saturated -> idle, with no injected
         feed: the scheduler reads through the REAL reader over a fixture tree.
@@ -585,18 +595,20 @@ class TestPsiSaturationTransition:
         # Before construction: the scheduler binds the module-level reader.
         monkeypatch.setattr('orchestrator.scheduler.read_psi_sample', tree.reader())
         event_store = EventStore(db_path=tmp_path / 'psi.db', run_id='row-6')
+        project_root = tmp_path / 'x'
+        project_root.mkdir()
         config = OrchestratorConfig(
             max_per_module=1,
             max_concurrent_tasks=6,
             psi_admission=PsiAdmissionConfig(runqueue_ratio=4.0),
-            fused_memory=FusedMemoryConfig(project_id='x'),
+            project_root=project_root,
         )
         heavy_ids = {'H1', 'H2', 'H3', 'H4'}
         tasks = [
             *(_heavy_task(t, priority='high', files=[f'src/{t}.py']) for t in sorted(heavy_ids)),
             _det_task('D1', files=['src/d1.py']),
         ]
-        driver = _Driver.build(config, tasks, event_store=event_store, time_source=_FakeClock())
+        driver = _Driver.build(schedulers, config, tasks, event_store=event_store, time_source=_FakeClock())
 
         # --- (A) idle ---
         await driver.run_ticks(2)

@@ -165,15 +165,23 @@ submit_task(project_root=<root>, agent_id=<overlay>, priority=<severity>,
 resolve_ticket(...)   # → the task id, or the curator's drop/combine target
 ```
 
+A `latent-bug` is a correctness finding, so its `metadata` also carries `defects` (contract §8):
+
+<!-- findings-defect-pointer:begin  mirrored in docs/quality-findings-contract.md §8 and the three filing skills; pinned by tests/scripts/test_findings_defect_pointer_mirror.py -->
+Correctness findings declare `metadata.defects` with `origin = review_instrument` and `ref = finding:<fk-key>`; maintainability findings never do. The entry's shape and the filing recipe are in `docs/task-authoring.md` §8, "Defect keys".
+<!-- findings-defect-pointer:end -->
+
+Tickets filed here go through the curator, which stamps a complexity hint and, on the treated arm of `routing-exp-2`, may set `complexity="simple"` on a ticket that names files: see `docs/task-authoring.md` §4, "Curator complexity hint".
+
 Record `filed:<id>` (or the `filed:`/`accepted:` a dedup step found) on the finding, and the deciding step in the report. A store that cannot be reached for step 1 means nothing is filed and the report says so; the findings stay `open`. Weakened findings and every `structural` finding go to deliberation.
 
-Then write the two artefacts (shape: `references/report-format.md`) — `<output_dir>/bug-hotspot-survey-<date>[-<n>].md` and `<output_dir>/bug-hotspot-survey-<date>[-<n>]-full-findings.json`; a rerun never overwrites an earlier report (contract §5) — and run the conformance check:
+Then write the two artefacts (shape: `references/report-format.md`) in a landing worktree on a branch from main's tip (`git -C "$ROOT" worktree add "$ROOT/.claude/worktrees/<run_id>-land" -b <run_id> main`), never in the main checkout — `<output_dir>/bug-hotspot-survey-<date>[-<n>].md` and `<output_dir>/bug-hotspot-survey-<date>[-<n>]-full-findings.json`; a rerun never overwrites an earlier report (contract §5) — and run the conformance check:
 
 ```bash
 python3 <skill>/scripts/findings_artefact.py check --findings <json> --report <md> --repo "$ROOT"
 ```
 
-Do not commit until it exits 0. Commit both with `git commit --only <paths>` (a live merge queue races broad commits). Display an in-chat summary: ranked table, latent bugs with their filed ids, carried-forward outcomes, top priorities.
+Do not commit until it exits 0. Commit both on the landing branch and land it through `/merge-queue`: docs reach main through the merge queue (dark-factory `CLAUDE.md` §"Working in the main checkout"; a project whose own instructions name another docs route follows that route). Remove the landing worktree once it lands. Display an in-chat summary: ranked table, latent bugs with their filed ids, carried-forward outcomes, top priorities.
 
 ## Hand-off — deliberation, program doc, /prd, trigger chain
 

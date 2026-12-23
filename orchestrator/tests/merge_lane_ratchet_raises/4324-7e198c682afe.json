@@ -1,0 +1,18 @@
+{
+  "task_id": "4324",
+  "reason": "Net-additive defect fix: task 4324 adds TaskMetadataPort and its scheduler-backed and null adapters to merge_lane/ports.py so the merge worker can read branch_base_sha and refuse to report a zero-commit branch as already_merged; nothing was refactored",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/ports.py",
+      "baseline": 1,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6062,
+      "current": 6066
+    }
+  ]
+}

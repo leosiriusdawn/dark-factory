@@ -15,17 +15,74 @@ mirroring task β's test_merge_gates.py:
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
+
+pytestmark = pytest.mark.medium
+
+
+@pytest.mark.asyncio
+class TestColdShadowRowsAreLocalByRule:
+    """Both cold-shadow legs run on a local-only pool, so their merge_verify
+    rows report ``local_only_rule`` and no base relation (task 8523)."""
+
+    @staticmethod
+    def _req(repo: Path) -> MagicMock:
+        req = MagicMock()
+        req.task_id = 'task-8523-shadow'
+        req.task_files = None
+        req.module_configs = []
+        req.config = OrchestratorConfig(project_root=repo)
+        return req
+
+    @staticmethod
+    def _dispatch_facts(event_store: MagicMock) -> list[tuple]:
+        from orchestrator.event_store import EventType
+
+        return [
+            (call.kwargs['data']['runner_reason'], call.kwargs['data']['base_relation'])
+            for call in event_store.emit.call_args_list
+            if call.args[0] == EventType.merge_verify
+        ]
+
+    async def test_per_test_cold_shadow_row(
+        self, shadow_git_ops: GitOps, shadow_git_repo: Path,
+    ) -> None:
+        from _merge_lane_fakes import FakeVerifier
+
+        from orchestrator.merge_lane.shadow import _run_cold_shadow_verify
+
+        head = await _shadow_head_sha(shadow_git_ops.project_root)
+        event_store = MagicMock()
+        await _run_cold_shadow_verify(
+            shadow_git_ops, self._req(shadow_git_repo), head, event_store,
+            verifier=FakeVerifier(),
+        )
+        assert self._dispatch_facts(event_store) == [('local_only_rule', None)]
+
+    async def test_suite_cold_shadow_row(
+        self, shadow_git_ops: GitOps, shadow_git_repo: Path,
+    ) -> None:
+        from _merge_lane_fakes import FakeVerifier
+
+        from orchestrator.merge_lane.shadow import _run_cold_shadow_verify_suite
+
+        head = await _shadow_head_sha(shadow_git_ops.project_root)
+        event_store = MagicMock()
+        await _run_cold_shadow_verify_suite(
+            shadow_git_ops, self._req(shadow_git_repo), head, event_store,
+            verifier=FakeVerifier(),
+        )
+        assert self._dispatch_facts(event_store) == [('local_only_rule', None)]
 
 
 def test_merge_shadow_exports_moved_public_symbols() -> None:
@@ -534,8 +591,10 @@ def test_did_not_pass_subset_all_pass_is_empty() -> None:
 #     cargo nextest list -E 'test(=mymod::mytest)'          -> MATCHES
 #     cargo nextest list -E 'test(=nxprobe mymod::mytest)'  -> MATCHES NOTHING
 #
-# reify wraps each filter-file line as `test(=<line>)` (verify.sh
-# emit_nextest_pass), so shipping full parse keys yields a file that is
+# reify wraps each filter-file line as `test(=<line>)`
+# (scripts/reify_verify/render.py::_filter_fragments, for the pass
+# scripts/reify_verify/nextest.py::emit_pass builds), so shipping full parse
+# keys yields a file that is
 # non-empty — reify's "retry refused: no subset" loud fallback therefore never
 # fires — and that matches ZERO tests: a narrowed retry that runs nothing and
 # reports PASS.  A latent FALSE GREEN, not mere inertness.
@@ -834,9 +893,9 @@ def test_parse_failed_run_all_members_human_summary_not_double_counted() -> None
 def test_parse_failed_run_all_members_no_marker_is_empty() -> None:
     """No marker line -> [] — NOT an error.
 
-    An empty subset means reify runs the FULL run_all suite
-    (verify.sh:2545 gates on `[ -n "${REIFY_RUN_ALL_MEMBER_SUBSET:-}" ]`), which
-    is the safe direction.
+    An empty subset means reify runs the FULL run_all suite (run_all.sh's
+    member-subset branch engages only on a non-empty `_ra_member_subset` set),
+    which is the safe direction.
     """
     from orchestrator.merge_lane.shadow import parse_failed_run_all_members
 
@@ -910,9 +969,9 @@ def test_parse_failed_run_all_members_partial_marker_without_names_refuses() -> 
        expands to nothing and the bare line is `FAILED (partial)`.
     2. A parser that returns the sentinel as a member name yields
        `['(partial)']` — NON-EMPTY.
-    3. DF then sets `REIFY_RUN_ALL_MEMBER_SUBSET='(partial)'`, so verify.sh's
-       `[ -n "${REIFY_RUN_ALL_MEMBER_SUBSET:-}" ]` gate PASSES and the safe
-       full-suite fallback never fires.
+    3. DF then sets `REIFY_RUN_ALL_MEMBER_SUBSET='(partial)'`, so run_all.sh's
+       member-subset branch ENGAGES on its non-empty `_ra_member_subset` set
+       and the safe full-suite fallback never fires.
     4. run_all.sh:1327 warns `REIFY_RUN_ALL_MEMBER_SUBSET member '(partial)' not
        found in $INFRA_DIR (ignored)` and runs ZERO members — reporting green
        with no coverage at all.
@@ -1237,7 +1296,8 @@ def test_build_warm_shadow_results_empty_parse_returned_unchanged() -> None:
 #
 # Task 3018 promoted `reap_orphaned_merge_worktrees` from a startup-only sweep
 # to a steady-state one fired from the merge worker's `_heartbeat_loop`, which
-# silently turned RESOURCE_AUDIT_WORKTREE_GRACE_SECS from a *detection*
+# silently turned the worktree grace (LaneTimingBudgets.worktree_grace_secs)
+# from a *detection*
 # threshold into a *destruction* deadline.  The cold-shadow throwaway
 # `_merge-<uuid>` worktree is neither registered in `_owned_merge_worktrees`
 # nor touched by `_touch_owned_merge_worktrees`, so its measured age is real
@@ -1253,15 +1313,6 @@ def test_build_warm_shadow_results_empty_parse_returned_unchanged() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _setup_shadow_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 async def _shadow_head_sha(repo: Path) -> str:
     rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
     assert rc == 0
@@ -1270,10 +1321,7 @@ async def _shadow_head_sha(repo: Path) -> str:
 
 @pytest.fixture
 def shadow_git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_shadow_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture

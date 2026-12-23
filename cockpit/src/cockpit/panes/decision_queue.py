@@ -14,7 +14,7 @@ Widths throughout are CELLS, not characters -- Textual crops a column by
 rich's cell measurement, so a bound counted in characters would let
 double-width text overrun its column (and lose its ellipsis with it).
 
-Consumers import orchestrator.session_registry directly (mirrors
+Consumers import shared.session.records directly (mirrors
 registry_reader.py/session_table.py -- PRD §6 G5: consumers import the
 frozen C1 record shape, never re-derive it).
 """
@@ -26,14 +26,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Protocol
 
-from orchestrator.session_registry import (
-    DecisionRecord,
-    DecisionState,
-    Display,
-    SessionRecord,
-    Status,
-)
 from rich.cells import cell_len, set_cell_size
+from shared.session.decisions import DecisionRecord, DecisionState
+from shared.session.records import Display, SessionRecord, Status
 from textual.events import Resize
 from textual.widgets import DataTable
 from textual.widgets.data_table import RowDoesNotExist
@@ -383,6 +378,8 @@ def _to_display_target(display: Display | None) -> DisplayTarget | None:
         wm_title=display.wm_title,
         wm_window_id=display.wm_window_id,
         tmux_target=display.tmux_target,
+        t3_thread_id=display.t3_thread_id,
+        t3_environment_id=display.t3_environment_id,
     )
 
 

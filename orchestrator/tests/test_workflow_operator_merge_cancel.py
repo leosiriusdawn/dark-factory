@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _merge_lane_fakes import make_lane
+from _merge_lane_fakes import lane_scene_config, make_lane
 from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
@@ -27,17 +27,17 @@ from orchestrator.merge_lane import MergeLane
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 def _config(tmp_path: Path) -> OrchestratorConfig:
-    return OrchestratorConfig(
-        project_root=tmp_path,
-        max_concurrent_tasks=1,
-        git=GitConfig(
+    return lane_scene_config(
+        tmp_path,
+        GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',
             worktree_dir='.worktrees',
         ),
+        max_concurrent_tasks=1,
     )
 
 

@@ -24,6 +24,8 @@ from _watched_module_removals import ModuleRemovals, removals_since
 
 from df_pytest_isolation import synthetic_unit
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
 # Saved before any test wraps subprocess.run, so the fixture's own git calls

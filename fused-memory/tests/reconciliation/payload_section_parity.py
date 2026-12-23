@@ -17,7 +17,7 @@ precedent — would silently skip the other. Importing the helpers out of the
 Stage-1 test module instead is the reach-into-a-test-module smell that
 ``consolidator_fixtures.py`` documents and moved away from.
 
-Follows the ``plural_enum_shapes.py`` / ``consolidator_fixtures.py`` precedent:
+Follows the ``consolidator_fixtures.py`` precedent:
 a plain non-test module (never collected), imported as ``from
 reconciliation.payload_section_parity import …``, with PUBLIC names because it
 exists to be imported. What each guard's predicate selects and rejects in its
@@ -40,7 +40,8 @@ AGGREGATOR = '_render_required_sections'
 SECTION_HEADER_PREFIX = '### '
 
 # A payload builder returns a WHOLE payload, which in the recon stage modules
-# always means an f-string opening with the top-level markdown header.
+# always means an f-string opening with the top-level markdown header, returned
+# bare or as a PayloadResult's text.
 PAYLOAD_HEADER_PREFIX = '## '
 
 
@@ -103,16 +104,33 @@ class PayloadBuilder(NamedTuple):
     payload_returns: tuple[ast.Return, ...]
 
 
+def _payload_fstring(node: ast.Return) -> ast.JoinedStr | None:
+    """The f-string *node* returns as a payload: returned bare, or as a ``PayloadResult``'s text.
+
+    The text is the ``text=`` keyword or the first positional argument of a
+    ``PayloadResult(...)`` call; anything else returns None.
+    """
+    value = node.value
+    if isinstance(value, ast.JoinedStr):
+        return value
+    if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == 'PayloadResult'):
+        return None
+    text = next((kw.value for kw in value.keywords if kw.arg == 'text'), value.args[0] if value.args else None)
+    return text if isinstance(text, ast.JoinedStr) else None
+
+
 def _is_a_whole_payload(node: ast.Return) -> bool:
     """True when *node* returns a whole stage payload.
 
-    A whole payload is an f-string whose LEADING literal chunk opens with
-    ``'## '`` — the top-level markdown header that makes a string an entire
-    payload rather than one section of one.
+    A whole payload is an f-string — returned bare or as a ``PayloadResult``'s
+    text — whose LEADING literal chunk opens with ``'## '``, the top-level
+    markdown header that makes a string an entire payload rather than one
+    section of one.
     """
-    if not isinstance(node.value, ast.JoinedStr):
+    fstring = _payload_fstring(node)
+    if fstring is None:
         return False
-    values = node.value.values
+    values = fstring.values
     lead = values[0] if values else None
     return (
         isinstance(lead, ast.Constant)
@@ -156,7 +174,8 @@ def discover_payload_builders(source: pathlib.Path, class_name: str) -> dict[str
     5113 close.
 
     Predicate: a method directly in the class body with at least one
-    ``Return`` of an f-string opening with ``'## '``. The class body is
+    ``Return`` of an f-string opening with ``'## '``, bare or as a
+    ``PayloadResult``'s text. The class body is
     iterated DIRECTLY rather than via ``ast.walk``: a helper function nested
     inside a builder is not itself a builder.
     """
@@ -229,8 +248,9 @@ def _names_bound_to_the_aggregator(builder: ast.AST) -> set[str]:
 def _payload_interpolates_the_aggregator(builder: ast.AST, payload_return: ast.Return) -> bool:
     """True when the returned payload f-string carries the aggregator's output."""
     bound = _names_bound_to_the_aggregator(builder)
-    assert isinstance(payload_return.value, ast.JoinedStr)
-    for value in payload_return.value.values:
+    fstring = _payload_fstring(payload_return)
+    assert fstring is not None
+    for value in fstring.values:
         if not isinstance(value, ast.FormattedValue):
             continue
         if _aggregator_call(value.value):

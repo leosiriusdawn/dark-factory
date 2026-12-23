@@ -17,13 +17,47 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import _async_mock_orphans
+import _leaked_task_drain
 import pytest
 import pytest_asyncio
+from _agent_cli_guard import assert_no_agent_cli_spawns, install_agent_cli_guard
+from _harness_store_paths import point_harness_stores_at
 from _live_mcp_guard import (
     REAL_MCP_SESSION_MARKER,
     assert_no_live_attempts,
     install_live_mcp_guard,
 )
+from _tree_pass_workers import TreePass, tree_pass_for
+from _tree_scan import builder_first
+
+# Repo root of this worktree.  Also used by the autouse ``_isolate_orch_config``
+# fixture to pin ``ORCH_CONFIG_PATH`` at the canonical top-level
+# ``dark-factory-orchestrator.yaml`` (task 2719: the transitional
+# ``orchestrator/config.yaml`` symlink was retired, so the old CWD-relative
+# ``Path('config.yaml')`` fallback no longer resolves to the operational config).
+#
+# Suite-wide git isolation (task 3355, incident esc-3072-3).  The verify lane
+# runs `cd orchestrator && uv run pytest tests/`, which makes rootdir the
+# SUBPROJECT — the repo-root conftest.py is never loaded, so this suite wires
+# the defence itself.  APPEND the repo root, never insert(0, ...): at sys.path[0]
+# it would make orchestrator/, shared/ etc. resolve as namespace packages
+# pointing at the project folder instead of src/<pkg>/, and the src dirs
+# inserted below would lose.
+if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
+
+from df_pytest_cost_class import arm_cost_class_enforcement
+from df_pytest_isolation import (
+    arm_fleet_dir_isolation,
+    arm_leaked_drain_process_guard,
+    arm_test_root_isolation,
+    arm_usage_gate_sweep_confinement,
+    reject_unsafe_basetemp,
+)
+from df_pytest_scratch_temp import arm_scratch_temp_root
+from df_pytest_stable_ids import arm_stable_node_id_guard
+from df_test_environment import arm_test_environment
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Insert this worktree's src directories at the front of sys.path so that
 # `import orchestrator` and `import shared` load the local (possibly modified)
@@ -41,50 +75,42 @@ if str(_ESCALATION_SRC) not in sys.path:
 _TESTS_DIR = Path(__file__).parent
 if str(_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_TESTS_DIR))
+_CROSS_SUITE_HELPERS_DIR = _TESTS_DIR / "cross_suite_helpers"
+if str(_CROSS_SUITE_HELPERS_DIR) not in sys.path:
+    sys.path.insert(0, str(_CROSS_SUITE_HELPERS_DIR))
 
-# Repo root of this worktree.  Used by the autouse ``_isolate_orch_config``
-# fixture to pin ``ORCH_CONFIG_PATH`` at the canonical top-level
-# ``dark-factory-orchestrator.yaml`` (task 2719: the transitional
-# ``orchestrator/config.yaml`` symlink was retired, so the old CWD-relative
-# ``Path('config.yaml')`` fallback no longer resolves to the operational config).
-REPO_ROOT = Path(__file__).resolve().parents[2]
-
-# Suite-wide git isolation (task 3355, incident esc-3072-3).  The verify lane
-# runs `cd orchestrator && uv run pytest tests/`, which makes rootdir the
-# SUBPROJECT — the repo-root conftest.py is never loaded, so this suite wires
-# the defence itself.  APPEND the repo root, never insert(0, ...): at sys.path[0]
-# it would make orchestrator/, shared/ etc. resolve as namespace packages
-# pointing at the project folder instead of src/<pkg>/, and the src dirs
-# inserted above would lose.
-if str(REPO_ROOT) not in sys.path:
-    sys.path.append(str(REPO_ROOT))
 
 # Suite-wide single-writer debug asserts (task 1999 / MQ-invariants ξ, I7).
 # Must be set BEFORE any `orchestrator.merge_lane.worker` import so the module-level
 # `_DEBUG_ASSERTS = os.environ.get(...)` seed picks it up.
 os.environ.setdefault('ORCH_DEBUG_ASSERTS', '1')
 
+# Why: test_suite_loads_no_dotenv.py.
+os.environ['PYTHON_DOTENV_DISABLED'] = '1'
+
 from _git_fixtures import RepoTemplates, session_templates  # noqa: E402
 from _orch_helpers import (  # noqa: E402
     CLAIMANT_TTL_SECS,
     ExitContractViolationCollector,
     ample_disk_usage,
+    give_lane_timing_inputs,
     idle_psi_sample,
     pydantic_spec,
     reap_leaked_aiosqlite_connections,
-    reap_leaked_claimant_heartbeats,
     stamp_stock_routing_config,
-)
-from df_pytest_isolation import (  # noqa: E402
-    _df_deploy_clocks_unwritten,  # noqa: F401  — the binding IS the wiring
-    _df_fleet_dir_redirect,  # noqa: F401  — the binding IS the wiring
-    _df_git_ceiling_at_basetemp,  # noqa: F401  — the binding IS the wiring
-    _df_git_env_hermetic,  # noqa: F401  — the binding IS the wiring
-    _df_no_synthetic_heartbeats_in_live_fleet,  # noqa: F401  — the binding IS the wiring
-    arm_leaked_drain_process_guard,
-    reject_unsafe_basetemp,
+    unchanged_dispatch_row,
 )
 from shared.config_models import UsageCapConfig  # noqa: E402
+from shared.durability import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    Durability,
+    use_durability,
+)
+from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    fake_clock as fake_clock,
+)
+from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    scrub_secret_env as scrub_secret_env,
+)
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
@@ -92,8 +118,10 @@ from orchestrator.config import (  # noqa: E402
     FusedMemoryConfig,
     GitConfig,
     OrchestratorConfig,
+    ProgressAgeConfig,
     ReviewConfig,
     SandboxConfig,
+    TaskMetaGcConfig,
 )
 from orchestrator.merge_lane import worker  # noqa: E402
 
@@ -107,26 +135,32 @@ _async_mock_orphans.track_async_mock_coroutines()
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _drain_leaked_tasks(_no_unexpected_exit_contract_violation):
-    """Cancel every task a test left pending, then wait, before its loop closes.
+async def _drain_leaked_tasks(monkeypatch, _no_unexpected_exit_contract_violation):
+    """Fail this test if it leaves a task on its event loop, draining every such task first.
 
-    A task cancelled between spawning a subprocess and connecting its pipes
-    survives ONE cancel: asyncio then awaits a transport exit that an
-    unconnected pipe can never signal. pytest-asyncio's ``Runner.close``
-    delivers exactly one, and hung on it. This cancel is the first of the two
-    such a task needs, and the bounded wait lets it land before ``Runner.close``
-    throws the second. Pinned end to end by test_leaked_task_drain.py.
-    Requesting ``_no_unexpected_exit_contract_violation`` keeps that guard
-    tearing down AFTER this drain, so a leaked run() that exits while being
-    cancelled is judged against the test that leaked it.
+    Task 5741; mechanism and bound in ``_leaked_task_drain.py``
+    (``CANCEL_ROUND_SECS``). The drain re-cancels each round and, as a last
+    resort, closes the coroutine of a task that ignores every cancel, so
+    ``asyncio.runners._cancel_all_tasks`` meets no leak and cannot hang. The
+    one exception is a coroutine that also swallows that close's
+    ``GeneratorExit``: it is still pending, and the failure names it
+    ``unstoppable`` and warns that loop teardown may hang on it.
+
+    Unlike the ``_reap_leaked_*`` fixtures, which silently clean up KNOWN leak
+    classes and never fail a test, this backstop names whatever they leave:
+    ``_drain_*`` fixtures fail the test, ``_reap_*`` fixtures never do.
+
+    It must tear down LAST of the async fixtures, so a task an inner fixture
+    leaks in its own teardown is still seen: both reapers request it, and it is
+    the first async fixture set up. Requesting ``monkeypatch`` keeps a test's
+    patches live while leaked tasks run their cancel handlers. Requesting
+    ``_no_unexpected_exit_contract_violation`` keeps that guard tearing down
+    AFTER this drain, so a leaked run() that exits while being cancelled is
+    judged against the test that leaked it. Pinned end to end, the
+    inner-fixture case included, by test_leaked_task_drain.py.
     """
     yield
-    own = asyncio.current_task()
-    pending = [t for t in asyncio.all_tasks() if t is not own and not t.done()]
-    for task in pending:
-        task.cancel()
-    if pending:
-        await asyncio.wait(pending, timeout=5.0)
+    await _leaked_task_drain.fail_on_leaked_tasks()
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -138,11 +172,12 @@ async def _reap_leaked_merge_workers(_drain_leaked_tasks):
     subprocess work. The graceful ``worker.stop()`` (sets ``_running=False`` +
     sends sentinels + bounded drain) lets each loop FINISH its in-flight
     subprocess and exit cleanly; the abrupt cancel that loop teardown would
-    apply instead can wedge. Requesting ``_drain_leaked_tasks`` keeps that net
-    tearing down AFTER this one even if fixture names change. There are 100+
-    ``create_task(worker.run())`` sites with inline-only cleanup, so per-test
-    ``try/finally`` is not tractable. Best-effort and bounded: it never fails a
-    test and is a cheap no-op for tests that leak nothing.
+    apply instead can wedge. Requesting ``_drain_leaked_tasks`` keeps that
+    failing backstop tearing down AFTER this one even if fixture names change.
+    There are 100+ ``create_task(worker.run())`` sites with inline-only
+    cleanup, so per-test ``try/finally`` is not tractable. Best-effort and
+    bounded: it never fails a test and is a cheap no-op for tests that leak
+    nothing. Whatever it leaves on the loop, ``_drain_leaked_tasks`` fails loudly.
 
     Works for sync and async tests alike: pytest-asyncio (strict mode) provides a
     loop for this async fixture even under a sync test, where ``all_tasks()`` is
@@ -172,7 +207,7 @@ async def _reap_leaked_merge_workers(_drain_leaked_tasks):
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _reap_leaked_aiosqlite_connections():
+async def _reap_leaked_aiosqlite_connections(_drain_leaked_tasks):
     """Close any leaked aiosqlite connection before the per-test event loop closes.
 
     Task 2413 — fix for the scheduler-test xdist flake. ``aiosqlite.Connection``
@@ -203,7 +238,8 @@ async def _reap_leaked_aiosqlite_connections():
     never touch a closed loop. Best-effort and bounded (see
     ``reap_leaked_aiosqlite_connections`` in ``_orch_helpers.py``): it never
     fails a test and is a cheap no-op for the (vast majority of) tests that
-    leak no connection.
+    leak no connection. Requesting ``_drain_leaked_tasks`` tears that failing
+    backstop down after this; whatever this leaves on the loop, it fails loudly.
 
     ASSUMPTION: every aiosqlite connection in this suite is function-scoped
     (verified at task-2413 authorship time — no test uses a
@@ -218,35 +254,6 @@ async def _reap_leaked_aiosqlite_connections():
     """
     yield
     await reap_leaked_aiosqlite_connections()
-
-
-@pytest_asyncio.fixture(autouse=True)
-async def _reap_leaked_claimant_heartbeats():
-    """Cancel any leaked TaskWorkflow._claimant_heartbeat_loop before the loop closes.
-
-    Task 2780 — fix for the orchestrator merge-queue/workflow xdist load-flake.
-    ``TaskWorkflow._setup_worktree_and_artifacts`` starts a background
-    ``_claimant_heartbeat_loop`` task; production ``run()``'s finally stops it
-    via ``_stop_claimant_heartbeat``. A co-scheduled TaskWorkflow test that
-    raises before its own inline ``_stop_claimant_heartbeat`` (or never starts
-    one) orphans that loop onto the shared per-worker event loop, where it is
-    destroyed-while-pending at teardown — or, under a fully-mocked config with
-    a ``MagicMock`` ``claimant_heartbeat_interval_secs``, raises an
-    un-retrieved ``TypeError`` from ``asyncio.sleep(<MagicMock>)`` — and
-    pytest attributes the fallout to a later, innocent test (observed victim:
-    ``TestB7SingleHostNewPath``'s serial-order assertion).
-
-    Reaping here — in the test's own loop, before it is closed — cancels and
-    bounded-drains any live heartbeat loop so it can never later touch a
-    closed loop or pollute the shared worker. Best-effort and bounded (see
-    ``reap_leaked_claimant_heartbeats`` in ``_orch_helpers.py``): it never
-    fails a test and is a cheap no-op for the (vast majority of) tests that
-    leak no loop. Mirrors the sibling autouse reapers ``_reap_leaked_merge_workers``
-    (task 1907) and ``_reap_leaked_aiosqlite_connections`` (task 2413), and the
-    fused-memory ``_reap_leaked_ticket_workers`` (task 2737).
-    """
-    yield
-    await reap_leaked_claimant_heartbeats()
 
 
 @pytest.fixture(scope="session")
@@ -279,7 +286,7 @@ def repo_root() -> Path | None:
 
 @pytest.fixture(scope='session', autouse=True)
 def pristine_repo_templates(
-    tmp_path_factory: pytest.TempPathFactory,
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest,
 ) -> Iterator[RepoTemplates]:
     """Install the process-wide ``_git_fixtures`` templates that ``seed_repo`` copies from.
 
@@ -289,22 +296,45 @@ def pristine_repo_templates(
     gets its own, mirroring the set-and-restore shape of
     ``df_pytest_isolation.py::_df_git_ceiling_at_basetemp``.  Templates build
     lazily: an unused worker pays one mkdir.
+
+    Scene templates are the exception to per-worker: loadgroup hands a class's
+    tests to many workers, so scenes publish into the controller's per-run
+    basetemp (an xdist worker's basetemp parent) and publish once per RUN; a
+    worker that finds the build in flight builds its own instead of waiting.
     """
-    with session_templates(tmp_path_factory.mktemp('git-templates')) as templates:
+    if hasattr(request.config, 'workerinput'):
+        scene_root = tmp_path_factory.getbasetemp().parent / 'git-scenes'
+    else:
+        scene_root = tmp_path_factory.mktemp('git-scenes')
+    with session_templates(
+        tmp_path_factory.mktemp('git-templates'),
+        scene_root=scene_root,
+        build_root=tmp_path_factory.mktemp('git-scene-builds'),
+    ) as templates:
         yield templates
+
+
+@pytest.fixture(scope='session')
+def tree_pass(request: pytest.FixtureRequest) -> TreePass:
+    """The one streaming whole-tree pass every ``TREE_ANALYSES`` consumer shares, kept in the config stash.
+
+    Billed to ``test_tree_pass_build.py``, which :func:`pytest_collection_modifyitems`
+    puts first; a run without it bills its first consumer for a pass over the
+    selected modules only, at the default ceiling.  NOT prebuilt at collection
+    time: every xdist worker collects every item, so a prebuild would make
+    every worker parse.  ``_tree_pass_workers`` runs it in worker processes.
+    """
+    return tree_pass_for(request.config, request.session.items)
 
 
 @pytest.fixture
 def briefing(tmp_path: Path) -> BriefingAssembler:
     """Minimal BriefingAssembler over a stub OrchestratorConfig (no I/O).
 
-    Shared by ``test_roles_wait_pattern.py`` and
-    ``test_roles_background_warning.py`` (task 3747 — the two files were
-    forked from a common ancestor and carried byte-identical copies of this
-    fixture until they were consolidated here).
+    The suite's one shared ``briefing``, so no test module imports one.
     """
     config = OrchestratorConfig(
-        project_root=tmp_path,
+        project_root=tmp_path / 'dark-factory',
         git=GitConfig(
             main_branch='main',
             branch_prefix='task/',
@@ -315,8 +345,50 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
     return BriefingAssembler(config)
 
 
+#: Guaranteed-absent ORCH_VERIFY_HOSTS_FILE (orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV); fixed like _ABSENT_WARM_LANE_SCRIPT_DIR below.
+_ABSENT_VERIFY_HOSTS_FILE = "/nonexistent/df-verify-hosts.yaml"
+#: Guaranteed-absent ORCH_EVAL_PRICE_SHEET (orchestrator/src/orchestrator/evals/price_sheet.py::PRICE_SHEET_ENV), so no test reads the operator's sheet.
+_ABSENT_EVAL_PRICE_SHEET = "/nonexistent/df-eval-price-sheet.yaml"
+
+@pytest.fixture(scope="session")
+def _session_roster_locating_env() -> dict[str, str]:
+    """HOME and XDG_CONFIG_HOME as the session holds them before any test pins them.
+
+    Read at session setup, not at import, because DF_TEST_EMPTY_HOME masks both in
+    pytest_configure, after this conftest loads.
+    """
+    return {
+        name: value for name in ("HOME", "XDG_CONFIG_HOME") if (value := os.environ.get(name)) is not None
+    }
+
+
+def _refuse_the_operators_roster_file(monkeypatch, session_roster_locating_env: dict[str, str]) -> None:
+    """Make any config load that would resolve the session's default roster path fail the test.
+
+    The ORCH_VERIFY_HOSTS_FILE pin alone cannot see a test that rebuilds the
+    environment (stripping every ORCH_ variable) before calling load_config.
+    """
+    from orchestrator.verify_host_roster_file import RosterFileError, roster_file_path
+
+    try:
+        operators_roster = roster_file_path(session_roster_locating_env)
+    except RosterFileError:
+        return
+
+    def guarded_roster_file_path(env):
+        resolved = roster_file_path(env)
+        if resolved == operators_roster:
+            raise AssertionError(
+                f"a config load under test resolved the operator's roster file {resolved}; "
+                "keep ORCH_VERIFY_HOSTS_FILE pinned (conftest.py::_isolate_orch_config)"
+            )
+        return resolved
+
+    monkeypatch.setattr("orchestrator.config.roster_file_path", guarded_roster_file_path)
+
+
 @pytest.fixture(autouse=True)
-def _isolate_orch_config(monkeypatch, tmp_path):
+def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env):
     """Isolate OrchestratorConfig from the real project tree for every test.
 
     ORCH_CONFIG_PATH is pinned to the canonical top-level
@@ -336,22 +408,32 @@ def _isolate_orch_config(monkeypatch, tmp_path):
 
     Precedence keeps this safe: explicit kwargs still win over the env, which overrides
     only ``project_root`` and the host-reaching knobs: laptop runner, ``prefer_remote``
-    (task 5053), ``verify_use_cgroup_scope`` (task 5206) and
-    ``verify_cold_preprovision_command`` (task 6917), so a bare config never ssh's the
-    laptop, spawns a real systemd scope or runs a real ``uv sync``; all else loads from
+    (task 5053), ``verify_use_cgroup_scope`` (task 5206),
+    ``verify_cold_preprovision_command`` (task 6917) and the verify-host roster file
+    (task 11734), so a bare config never ssh's the laptop, spawns a real systemd scope,
+    runs a real ``uv sync`` or reads the operator's roster; all else loads from
     yaml/defaults.
     Config-loading tests already use ``tmp_path`` as their project_root, so the
     env value agrees with the YAML they write.  The opt-in
     ``code_default_config`` fixture runs after this autouse fixture and still
     wins (re-pointing ORCH_CONFIG_PATH at a guaranteed-absent file) for the
-    default-asserting / scoped-behaviour tests.
+    default-asserting tests.
+
+    The audit lane runs this suite with DF_VERIFY_CACHE=off, which forces every cache mode off
+    (verify_cache/modes.py::forced_off), so a test that wants the flag sets it explicitly.
     """
     monkeypatch.setenv("ORCH_CONFIG_PATH", str(REPO_ROOT / "dark-factory-orchestrator.yaml"))
     monkeypatch.setenv("ORCH_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCH_VERIFY_RUNNERS", "[]")
+    monkeypatch.setenv("ORCH_VERIFY_HOSTS_FILE", _ABSENT_VERIFY_HOSTS_FILE)
+    monkeypatch.setenv("ORCH_EVAL_PRICE_SHEET", _ABSENT_EVAL_PRICE_SHEET)
+    _refuse_the_operators_roster_file(monkeypatch, _session_roster_locating_env)
     monkeypatch.setenv("ORCH_VERIFY_HOST_POLICY", "prefer_local")
     monkeypatch.setenv("ORCH_VERIFY_USE_CGROUP_SCOPE", "false")
     monkeypatch.setenv("ORCH_VERIFY_COLD_PREPROVISION_COMMAND", "")
+    from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV
+
+    monkeypatch.delenv(VERIFY_CACHE_ENV, raising=False)
 
 
 @pytest.fixture
@@ -368,23 +450,23 @@ def code_default_config(monkeypatch, tmp_path):
     live operational overrides (commit b012af0e0e:
     ``merge_verify_breadth='full'``, ``merge_train_former_enabled=true``,
     ``merge_train_coalesce_enabled=true``) then bleed into any bare
-    ``OrchestratorConfig()``.
+    ``OrchestratorConfig()``.  Since task 7008 the code defaults carry
+    ``merge_verify_breadth='full'`` too, so breadth no longer differs between
+    them.
 
-    Tests that assert the CODE DEFAULTS (``defaults.yaml``:
-    ``merge_verify_breadth='scoped'``, trains OFF) — or that exercise the
-    default *scoped* merge-verify behaviour — must construct the config in
-    isolation from those live overrides.  Pointing ``ORCH_CONFIG_PATH`` at a
-    guaranteed-absent file makes ``YamlSettingsSource.__call__`` skip the
-    layer-2 project file (its ``.exists()`` is False) and load ONLY the
-    package-bundled ``defaults.yaml`` -> pure code defaults.  ``project_root``
-    still resolves to ``tmp_path`` via ``ORCH_PROJECT_ROOT`` (set by the autouse
-    fixture, which runs first), so bare-config tests still never write into the
-    live tree.
+    Tests that assert the CODE DEFAULTS (``defaults.yaml``: trains OFF) must be
+    isolated from those live overrides; scoped-merge tests pin breadth to
+    ``'scoped'`` explicitly rather than rely on this hatch.  Pointing
+    ``ORCH_CONFIG_PATH`` at a guaranteed-absent file makes
+    ``YamlSettingsSource.__call__`` skip the layer-2 project file (its
+    ``.exists()`` is False) and load ONLY the package-bundled ``defaults.yaml``
+    -> pure code defaults.  ``project_root`` still resolves to ``tmp_path`` via
+    ``ORCH_PROJECT_ROOT`` (set by the autouse fixture, which runs first), so
+    bare-config tests still never write into the live tree.
 
     Opt-in via ``@pytest.mark.usefixtures("code_default_config")`` (or a direct
-    request) on exactly the default-asserting / scoped-behaviour tests — NEVER
-    autouse, which would strip config.yaml from the ~10k tests that legitimately
-    rely on it.
+    request) on exactly the default-asserting tests — NEVER autouse, which
+    would strip config.yaml from the ~10k tests that legitimately rely on it.
     """
     monkeypatch.setenv("ORCH_CONFIG_PATH", str(tmp_path / "no-such-config.yaml"))
     monkeypatch.delenv("ORCH_VERIFY_RUNNERS", raising=False)
@@ -440,56 +522,85 @@ def _isolate_warm_lane_script_dir(monkeypatch):
     )
 
 
+#: Guaranteed-absent T3 home for the autouse pin below; fixed like _ABSENT_WARM_LANE_SCRIPT_DIR above.
+_ABSENT_T3_HOME = "/nonexistent/df-t3-home"
+
+
 @pytest.fixture(autouse=True)
-def _no_mock_derived_stray_dirs(request):
-    """Fail any test that leaves a ``MagicMock/`` DIRECTORY in the process CWD.
+def _isolate_t3_home(monkeypatch):
+    """Pin T3CODE_HOME ABSENT so no test reaches the workstation's real T3 server.
 
-    **Mechanism.**  ``unittest.mock.MagicMock`` configures ``__fspath__`` as a
-    supported magic method whose default return value is a genuine ``str``.  A
-    MagicMock is therefore a *fully valid* ``os.PathLike[str]``, and
-    ``os.fspath()`` of one is derived from its repr, so it ALWAYS begins with a
-    literal ``MagicMock`` path component::
-
-        os.fspath(MagicMock().project_root / 'data' / 'x.json')
-        # -> 'MagicMock/mock.project_root.__truediv__()...()/1404727137'
-
-    Any production code that coerces such an object with ``Path()`` and then
-    creates directories materialises that tree for real, relative to the
-    process CWD.  Task 3223 hit exactly this: ``merge_queue`` read
-    ``project_root`` off a MagicMock, handed the derived path to
-    ``LandedOutbox``, and ``shared.safe_io.atomic_write_text(..., mkdir=True)``
-    dutifully created it — landing a junk tree in a commit.  The write
-    primitive cannot detect this (there is no type-level signal separating a
-    mock from a genuine relative path), so the fence belongs here.
-
-    The fixture REMOVES the tree as well as failing, so a single polluting test
-    does not cascade into a failure for every subsequent test sharing the same
-    xdist worker's CWD.
-
-    **Deliberately narrow — directory shape only.**  This does NOT match the
-    ``<MagicMock name='...' id='...'>`` FILE shape.  That is the
-    ``str(mock)``/repr shape, it is pre-existing on main and unrelated to task
-    3223 (produced by ``sqlite3.connect(str(...))`` at
-    ``park_eviction_requests.py:84``, not by ``safe_io``), and it is already
-    contained by the ``<MagicMock*`` entry at ``.gitignore:50`` — dozens of
-    such files currently sit untracked in the main checkout, so a guard
-    matching them would go red on day one for reasons this task cannot fix.
-    That pollution is tracked separately as follow-up ticket
-    ``tkt_0RRXS67RDHVVRVM811KFCAPSX8``.
+    The orchestrator-startup T3 session sweep
+    (``orchestrator/src/orchestrator/harness.py::Harness._sweep_t3_sessions``)
+    would otherwise read the real ``~/.t3/userdata/server-runtime.json``, call
+    the live T3 server and mark records in the real ``~/.claude/fleet``.  With
+    the home absent, ``spawn_t3_lane.py::read_server_runtime`` finds nothing and
+    the sweep answers ``no-launcher reason=server-runtime-missing`` before any
+    network or fleet access.  ``tests/scripts/test_spawn_claude.py`` pins
+    T3CODE_HOME to a /nonexistent path the same way; a test needing a T3 home
+    sets its own with ``monkeypatch.setenv``, which wins.
     """
+    monkeypatch.setenv("T3CODE_HOME", _ABSENT_T3_HOME)
+
+
+# Fixed and uncreatable, like ``_ABSENT_T3_HOME`` above.
+_ABSENT_CODEX_HOME = "/nonexistent/df-codex-home"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_codex_home(monkeypatch):
+    """Pin CODEX_HOME ABSENT so no test reaches the operator's real ``~/.codex``.
+
+    A codex-backed sandboxed role derives its codex rows from CODEX_HOME, else
+    ``~/.codex``: ``orchestrator/src/orchestrator/agents/write_set.py::ensure_codex_home``
+    writes there and ``_codex_auth_grant`` reads the login.  With the home pinned
+    absent a read sees no login and a write fails loudly.  A test needing a codex
+    home sets its own with ``monkeypatch.setenv``, which wins (for example via
+    ``_codex_login_fixture.write_symlinked_chatgpt_login``).
+    """
+    monkeypatch.setenv("CODEX_HOME", _ABSENT_CODEX_HOME)
+
+
+#: The repr of every unittest.mock class, plus its sqlite -wal/-shm/-journal sidecars.
+_MOCK_REPR_ENTRY_GLOB = '<*Mock *'
+
+
+def _mock_repr_entries(directory: Path) -> frozenset[Path]:
+    return frozenset(directory.glob(_MOCK_REPR_ENTRY_GLOB))
+
+
+@pytest.fixture(autouse=True)
+def _no_mock_repr_stray_entries(request):
+    """Fail any test that leaves a NEW ``<...Mock ...>`` repr-named entry in the CWD.
+
+    ``str()`` of a mock is its repr, so a mock-derived path reaching
+    ``sqlite3.connect(str(...))`` or ``open()`` creates a real file named after
+    it.  Only entries absent from the setup snapshot are blamed and removed, so
+    strays that predate the test can neither turn it red nor cascade onto later
+    tests.  Pinned by ``test_mock_repr_stray_guard.py``.
+    """
+    cwd = Path.cwd()
+    before = _mock_repr_entries(cwd)
     yield
-    stray = Path.cwd() / "MagicMock"
-    if not stray.exists():
+    new = sorted(_mock_repr_entries(cwd) - before)
+    if not new:
         return
-    shutil.rmtree(stray, ignore_errors=True)
+    for entry in new:
+        if entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink(missing_ok=True)
     pytest.fail(
-        f"{request.node.nodeid} left a mock-derived directory at {stray}. "
-        "A MagicMock is a valid os.PathLike[str] whose os.fspath() is "
-        "repr-derived, so passing one where real code calls Path(...).mkdir() "
-        "creates a real tree under the CWD. Give the mock a genuine path "
-        "(e.g. `git_ops.project_root = tmp_path`) rather than leaving the "
-        "attribute to auto-spec into a child mock. The stray tree has been "
-        "removed so following tests are unaffected."
+        f"{request.node.nodeid} left mock-repr entries in {cwd}: "
+        f"{[entry.name for entry in new]}. str() of a MagicMock is its repr, so "
+        "a mock-derived path reaching sqlite3.connect(str(...)) or open() "
+        "creates a real file in the CWD. Give the mock a genuine path (e.g. "
+        "`req.config.project_root = tmp_path`); for a locally built Harness "
+        "config, call `_harness_store_paths.point_harness_stores_at(config, "
+        "tmp_path)` or use conftest's mock_orch_config. The entries have been "
+        "removed. Under xdist every worker shares this CWD, so a test running "
+        "concurrently on another worker may be the true source; rerun that "
+        "module with `-n 0` to attribute exactly."
     )
 
 
@@ -557,13 +668,30 @@ def df_warm_lane_script_dir(monkeypatch, tmp_path: Path):
     return _pin
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    """Refuse an unsafe ``--basetemp``, arm the drain-leak guard, register the opt-out markers.
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Put the shared tree pass's builder first, so it is the one item billed the pass."""
+    items[:] = builder_first(items)
 
-    The ``reject_unsafe_basetemp`` call comes FIRST and is unrelated to the
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Choose the scratch temp root, refuse an unsafe ``--basetemp``, arm the suite-wide defences, register plugins and markers.
+
+    ``arm_scratch_temp_root`` comes first, so ``reject_unsafe_basetemp`` and
+    ``arm_cost_class_enforcement`` both see the basetemp and temp root it chose
+    (df_pytest_scratch_temp.py, task 13893).
+
+    The ``reject_unsafe_basetemp`` call comes next and is unrelated to the
     marker below: it aborts collection when ``--basetemp`` points inside a live
     task worktree, where every git command this suite runs would resolve against
     the enclosing worktree's repo (task 3355, incident esc-3072-3).
+
+    It also arms the UsageGate probe-dir sweep confinement (task 6275) and
+    registers the ``_orch_suite_fixtures`` fixture plugin, importing both here
+    because a module-level import after this file's ``sys.path`` setup would
+    need a new ``E402`` suppression. It registers the ``_spawn_seam_guard``
+    hook plugin too, which fails a test that leaves a spawn seam stubbed
+    (``_spawn_seam_guard.py``, ``test_spawn_seam_guard.py``; task 12094).
 
     ``orchestrator/pyproject.toml``'s ``[tool.pytest.ini_options] markers``
     list is outside this task's locked scope, so the marker used by the
@@ -575,8 +703,20 @@ def pytest_configure(config: pytest.Config) -> None:
     ``addopts`` doesn't set that flag, so this is precautionary rather than
     load-bearing yet.
     """
+    arm_scratch_temp_root(config)
     reject_unsafe_basetemp(config)
+    arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
+    arm_verify_cache_plugin(config)
+    arm_test_environment(config)
+    arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
+    from shared import usage_gate
+
+    arm_usage_gate_sweep_confinement(config, usage_gate)
+    config.pluginmanager.import_plugin('_orch_suite_fixtures')
+    config.pluginmanager.import_plugin('_spawn_seam_guard')
     config.addinivalue_line(
         'markers',
         'real_psi_reader: opt a test OUT of the autouse `_hermetic_psi_reader` '
@@ -586,10 +726,23 @@ def pytest_configure(config: pytest.Config) -> None:
     )
     config.addinivalue_line(
         'markers',
+        'real_dispatch_row_refresh: opt a test OUT of the autouse '
+        '`_hermetic_dispatch_row` patch so the Scheduler re-reads its dispatch '
+        'winner through its own read_task/get_statuses (task 11430).',
+    )
+    config.addinivalue_line(
+        'markers',
         f'{REAL_MCP_SESSION_MARKER}: opt a test OUT of the autouse forbid_live_mcp '
         'guard so shared.mcp_session.McpSession runs for real (stub server / '
         'mocked transport only) — task 7802',
     )
+
+
+def _patch_unless_marked(monkeypatch, request, marker: str, target: str, hermetic: object) -> None:
+    """Install the *hermetic* default at *target* unless the test carries the opt-out *marker*."""
+    if request.node.get_closest_marker(marker):
+        return
+    monkeypatch.setattr(target, hermetic)
 
 
 @pytest.fixture(autouse=True)
@@ -639,7 +792,7 @@ def _hermetic_psi_reader(monkeypatch, request):
     assert reader identity, or to exercise genuine ``/proc/pressure/*``
     reads — mark themselves with ``@pytest.mark.real_psi_reader`` to skip
     the monkeypatch, restoring the real binding. Mirrors the
-    ``exercise_merge_verify`` opt-out pattern elsewhere in this file.
+    ``exercise_dry_run_unblock`` opt-out of ``_no_dry_run_unblock`` in this file.
     Registered via this file's ``pytest_configure`` hook above (not in
     ``orchestrator/pyproject.toml``'s ``markers = [...]`` list, which
     remains outside this task's locked scope), so the marker survives a
@@ -649,9 +802,26 @@ def _hermetic_psi_reader(monkeypatch, request):
     A test may instead reassign ``scheduler._read_psi_sample``
     post-construction, as the saturation tests do.
     """
-    if request.node.get_closest_marker('real_psi_reader'):
-        return
-    monkeypatch.setattr('orchestrator.scheduler.read_psi_sample', idle_psi_sample)
+    _patch_unless_marked(
+        monkeypatch, request, 'real_psi_reader',
+        'orchestrator.scheduler.read_psi_sample', idle_psi_sample,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_dispatch_row(monkeypatch, request):
+    """Default every Scheduler's re-read of its dispatch winner to an echo of the snapshot row (task 11430).
+
+    Patches the module-level ``orchestrator.scheduler.refresh_dispatch_row``,
+    bound at ``Scheduler.__init__``, with ``_orch_helpers.py::unchanged_dispatch_row``:
+    a per-dispatch fused-memory read in every bare-Scheduler test would trip
+    ``forbid_live_mcp``.  Same seam pattern as ``_hermetic_psi_reader`` above.
+    A test marked ``real_dispatch_row_refresh`` keeps the real re-read.
+    """
+    _patch_unless_marked(
+        monkeypatch, request, 'real_dispatch_row_refresh',
+        'orchestrator.scheduler.refresh_dispatch_row', unchanged_dispatch_row,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -664,6 +834,28 @@ def _hermetic_disk_usage(monkeypatch):
     patches ``shutil.disk_usage`` over this one with its own numbers.
     """
     monkeypatch.setattr(shutil, 'disk_usage', ample_disk_usage)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _scratch_durability():
+    """The suite's throwaway tmp-dir stores apply ``shared.sqlite_durability.SCRATCH_TRIAD``: synchronous OFF only.
+
+    SCRATCH also skips Python-level fsync through ``shared.durability.durable_fsync``. A
+    ``production_durability`` test sees FULL. Guard: test_scratch_durability.py. The selection
+    lasts the whole session, so a package tested after this one in a shared session would inherit SCRATCH.
+    """
+    with use_durability(Durability.SCRATCH):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _production_durability_when_marked(request):
+    """A ``production_durability`` test's stores apply ``shared.sqlite_durability.DURABILITY_TRIAD`` and its files fsync."""
+    if request.node.get_closest_marker('production_durability') is None:
+        yield
+        return
+    with use_durability(Durability.FULL):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -683,6 +875,26 @@ def forbid_live_mcp(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_mcp_lifecycle_session(monkeypatch):
+    """Every test starts with no McpLifecycle session, and one its own start() makes is undone at teardown.
+
+    ``orchestrator/src/orchestrator/mcp_lifecycle.py::McpLifecycle.start`` assigns that
+    global, only stop() clears it, and ``mcp_call`` prefers it over its url (task 9528).
+    """
+    monkeypatch.setattr('orchestrator.mcp_lifecycle._session', None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_build_cache_observer(monkeypatch):
+    """Every test starts with no process build-cache observer, and one bound during it is undone at teardown.
+
+    ``orchestrator/src/orchestrator/harness.py::Harness._start_escalation_server`` binds
+    one and only ``_stop_escalation_server`` unbinds it (task 10786, esc-10786-1).
+    """
+    monkeypatch.setattr('orchestrator.build_cache_observer._PROCESS.observer', None)
+
+
+@pytest.fixture(autouse=True)
 def _no_dry_run_unblock(monkeypatch, request):
     """Replace ``orchestrator.workflow.run_dry_run_unblock`` with an async no-op.
 
@@ -699,6 +911,21 @@ def _no_dry_run_unblock(monkeypatch, request):
         return None
 
     monkeypatch.setattr('orchestrator.workflow.run_dry_run_unblock', _noop)
+
+
+@pytest.fixture(autouse=True)
+def _forbid_agent_cli_spawn(monkeypatch, request):
+    """Fail any test that starts an agent CLI (``_agent_cli_guard.AGENT_CLI_BINARIES``).
+
+    Fails at the spawn seam, and again at teardown for a spawn whose raise a
+    caller absorbed. Mechanism and the opt-out marker: ``_agent_cli_guard.py``;
+    tests: ``test_agent_cli_guard.py``.
+    """
+    guard = install_agent_cli_guard(monkeypatch, request.node)
+
+    yield guard
+
+    assert_no_agent_cli_spawns(guard)
 
 
 @pytest.fixture(autouse=True)
@@ -771,53 +998,6 @@ def _isolated_merge_provenance(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _mock_merge_queue_verification(monkeypatch, request):
-    """Patch merge_queue's run_scoped_verification to return passed=True by default.
-
-    A lane on the production verifier (``ports.py::ProductionVerifier``) resolves
-    orchestrator.merge_lane.worker.run_scoped_verification on every call; tests that run
-    one need it patched or pytest/ruff/pyright cause BLOCKED outcomes.
-    Tests that need specific merge-verification behaviour override this with their
-    own monkeypatch.setattr call in the test body.
-
-    **Opt-out via ``exercise_merge_verify`` marker** (task 1829):
-    Tests whose purpose IS to assert that a compile-broken member is CAUGHT by the
-    post-merge verify gate must run the REAL ``run_scoped_verification`` (e.g. real
-    cargo), not the passed=True stub — otherwise the gate always returns 'done' and
-    the correctness-invariant assertion ``outcome.status != 'done'`` fails
-    immediately without cargo ever running.  Marking such a test with
-    ``@pytest.mark.exercise_merge_verify`` causes this fixture to return early
-    (skip the monkeypatch), restoring the real binding.
-
-    An Explore audit (task 1829) confirmed that only two tests are in this at-risk
-    category — tests whose correctness assertion requires the blocked outcome and
-    which use the marker as the SOLE restore mechanism (no in-body patch):
-      - test_train_integration.py::TestTrainIntegrationB2::test_lower_member_break_blocks_train
-      - test_atomic_train_merge.py::TestScenario5GroupMergeVerify::test_group_merge_workspace_verify_red
-    Do NOT add a redundant in-body ``patch('orchestrator.merge_lane.worker.run_scoped_verification',
-    ...)`` to these tests — the marker is sufficient and is the authoritative mechanism
-    (pinned by test_merge_verify_mock_autouse.py).
-    Every other test that drives the real merge path either overrides
-    run_scoped_verification itself, injects verify via a different seam
-    (run_scoped= param / workflow-layer patch), tests a failure that occurs BEFORE
-    verify (rebase conflict / incomplete-train), or expects the passed/happy path.
-
-    Mirrors ``_no_dry_run_unblock`` (conftest.py:102-118) exactly.
-    """
-    if request.node.get_closest_marker('exercise_merge_verify'):
-        return
-
-    from orchestrator.verify import VerifyResult
-    monkeypatch.setattr(
-        'orchestrator.merge_lane.worker.run_scoped_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, test_output='', lint_output='',
-            type_output='', summary='mocked merge verify',
-        )),
-    )
-
-
-@pytest.fixture(autouse=True)
 def _neutralize_verify_admission(monkeypatch, request):
     """Patch verify._verify_admission_active to False for every test except
     those marked ``real_verify_admission``.
@@ -844,7 +1024,7 @@ def _neutralize_verify_admission(monkeypatch, request):
     every commit before that stays green without this fixture touching
     anything.
 
-    Mirrors ``_mock_merge_queue_verification`` (conftest.py:231-275).
+    Mirrors ``_no_dry_run_unblock``'s marker opt-out in this file.
     """
     if request.node.get_closest_marker('real_verify_admission'):
         return
@@ -852,6 +1032,24 @@ def _neutralize_verify_admission(monkeypatch, request):
     if not hasattr(verify, '_verify_admission_active'):
         return
     monkeypatch.setattr('orchestrator.verify._verify_admission_active', lambda config: False)
+
+
+@pytest.fixture(autouse=True)
+def _no_stale_root_reap_on_leg_exit(monkeypatch, request):
+    """Stop every in-process verify leg from starting its stale-root reap, except in tests marked ``real_stale_root_reap``.
+
+    Since task 13270, a leg that ends starts its reap on a daemon thread that it
+    does not wait for. In a test, that thread reaps the host's shared
+    ``/tmp/dfpt-<uid>``, which can hold roots of several hundred thousand files,
+    and it keeps running into later tests on the same worker. Any of those tests
+    that patches ``os.rmdir`` breaks ``shutil.rmtree``'s identity check in that
+    thread, and the thread's failure lands in that test's ``caplog``.
+    Guard: ``test_pytest_temp_root.py::test_a_leg_in_an_unmarked_test_starts_no_stale_root_reap``.
+    """
+    _patch_unless_marked(
+        monkeypatch, request, 'real_stale_root_reap',
+        'orchestrator.pytest_temp_root.start_stale_root_reap', lambda roots_dir: None,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -912,14 +1110,7 @@ def make_steward(tmp_path: Path):
       (which task 3514 promoted from convention to an enforced invariant) to
       serve exactly one consumer.  That factory instead adopted this one's
       ``project_root`` recipe directly (task 3551), so the sandbox invariant is
-      shared even though the construction is not;
-    * ``test_verdict_servers_integration_gate.py``'s ``_build_steward_for_triage``
-      (task 2488, after 3514) was FOLDED onto this fixture by task 4452 with NO
-      ``config=`` passthrough: its real config was only needed for
-      ``config.routing.*``, which ``stamp_stock_routing_config`` supplies, and its
-      meta-root pre-init is test-side seeding (``triage_steward``).  A passthrough
-      is a second mode with no consumer; add one only when a caller needs a real
-      config's VALUES, not just its routing containers.
+      shared even though the construction is not.
 
     ENFORCEMENT, so the ruling is checkable rather than merely asserted in prose
     a fourth time: ``test_steward_scaffolding_guards.py`` censuses every steward
@@ -940,7 +1131,7 @@ def make_steward(tmp_path: Path):
     'wt'``, then ``'wt-2'``, ``'wt-3'``, …) and creates it plus a ``.task`` subdir,
     so the common case is structurally safe, no caller needs to name a path, and
     two default builds in one test never share mutable state (``.task/`` and the
-    ``.task-meta`` sibling that holds ``verdicts/triage.json``).  A
+    ``.task-meta`` sibling that holds ``verdicts/``).  A
     caller-supplied path is asserted to resolve *strictly below* ``tmp_path``
     before anything is created, because the steward derives its artifacts root as
     a SIBLING of the worktree — ``<worktree.parent>/.task-meta/<worktree.name>``,
@@ -956,7 +1147,7 @@ def make_steward(tmp_path: Path):
         below (``test_steward.py``'s ``steward_max_attempts=1`` rides this channel)
       - ``task`` — the task dict; ``task_id`` is derived from ``task['id']`` so
         the two can never disagree
-      - ``event_store`` / ``cost_store`` — forwarded verbatim
+      - ``event_store`` / ``cost_store`` / ``shadow`` — forwarded verbatim
       - ``escalation_queue`` — substitutes a caller-built queue (e.g. a real
         filesystem-backed ``EscalationQueue``) for the mock one; when supplied,
         no mock queue is built and the caller's own ``queue_dir`` is left alone
@@ -967,12 +1158,17 @@ def make_steward(tmp_path: Path):
       - ``steward_lifetime_budget`` = 12.0, ``steward_max_attempts`` = 3
       - ``steward_max_timeouts_per_escalation`` = 3,
         ``steward_max_empty_outputs_per_escalation`` = 2
-      - ``suggestion_triage_threshold`` = 10
-      - triage + steward ``models`` / ``budgets`` / ``max_turns`` / ``effort`` / ``backends``
+      - ``steward_session_mode`` = the Field's own production default, read off
+        ``OrchestratorConfig.model_fields`` so mode-agnostic tests run the
+        shipped arm (an unassigned knob would be a MagicMock that silently
+        selects one)
+      - steward ``models`` / ``budgets`` / ``max_turns`` / ``effort`` / ``backends``
       - ``escalation.host`` / ``escalation.port``
       - ``timeouts.steward`` / ``steward_completion_timeout`` — the
         spawn/completion-timeout path
       - ``fused_memory.url`` / ``fused_memory.project_id``
+      - ``strict_mcp_config`` = False, the code default (unassigned, a truthy
+        Mock would reach the dispatch kwargs through ``invocation_scope``)
       - ``stamp_stock_routing_config(config)`` — real ``routing.*`` containers, so
         anything NOT patching the invoke seam reaches the real ``resolve_route``
         (which does membership/dict ops a bare ``MagicMock`` cannot satisfy)
@@ -998,6 +1194,7 @@ def make_steward(tmp_path: Path):
         event_store=None,
         cost_store=None,
         escalation_queue=None,
+        shadow=None,
     ):
         from orchestrator.steward import TaskSteward
 
@@ -1034,12 +1231,7 @@ def make_steward(tmp_path: Path):
         config.steward_max_attempts = 3
         config.steward_max_timeouts_per_escalation = 3
         config.steward_max_empty_outputs_per_escalation = 2
-        config.suggestion_triage_threshold = 10
-        config.models.triage = 'sonnet'
-        config.budgets.triage = 2.0
-        config.max_turns.triage = 25
-        config.effort.triage = 'medium'
-        config.backends.triage = 'claude'
+        config.steward_session_mode = OrchestratorConfig.model_fields['steward_session_mode'].default
         config.models.steward = 'opus'
         config.budgets.steward = 5.0
         config.max_turns.steward = 100
@@ -1051,6 +1243,7 @@ def make_steward(tmp_path: Path):
         config.steward_completion_timeout = 300.0
         config.fused_memory.url = 'http://localhost:8002'
         config.fused_memory.project_id = 'dark_factory'
+        config.strict_mcp_config = False
         # Real routing.* containers: anything not patching the invoke seam reaches
         # the real resolve_route, which does membership/dict ops a bare MagicMock
         # child cannot satisfy.  Stock values => byte-equivalent role_default routes.
@@ -1094,6 +1287,7 @@ def make_steward(tmp_path: Path):
             usage_gate=None,
             event_store=event_store,
             cost_store=cost_store,
+            shadow=shadow,
         )
 
     return _make
@@ -1111,9 +1305,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
       - ``sandbox.backend`` = 'auto'
       - ``fused_memory`` = pre-created sub-section mock (no default value)
       - ``escalation`` = pre-created sub-section mock (no default value)
-      - ``overrides_db_path`` = ``tmp_path / 'overrides.db'``
-      - ``park_eviction_requests_db_path`` = ``tmp_path / 'park_eviction_requests.db'``
-      - ``eligibility_clock_db_path`` = ``tmp_path / 'scheduler_eligibility.db'``
+      - every Harness-wired sqlite store's ``*_db_path`` under ``tmp_path``
+        (``_harness_store_paths.point_harness_stores_at``)
 
     The top-level mock and each sub-section (usage_cap, review, sandbox,
     fused_memory, escalation) are spec_set'd against their pydantic model's
@@ -1156,12 +1349,11 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.escalation = MagicMock(spec_set=pydantic_spec(EscalationConfig))
     # Real numeric defaults for fields read by harness lifecycle loops —
     # MagicMock values would crash ``asyncio.sleep(<MagicMock>)``.
-    # claimant_heartbeat_interval_secs mirrors the identical guard in
-    # test_workflow_already_done.py:54 -- without it, a spec'd-MagicMock
-    # config can leak into asyncio.sleep(MagicMock) in
-    # _claimant_heartbeat_loop (workflow.py:2113) under load-exposed
-    # teardown ordering, raising TypeError.
+    # claimant_heartbeat_interval_secs is the cadence of
+    # orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease's loop.
     config.claimant_heartbeat_interval_secs = 60.0
+    # Harness.run builds RunSlots from this; a spec'd MagicMock raises TypeError in asyncio.Semaphore.
+    config.main_health_fix_reserved_slots = 1
     # Task 3540: harness._resume_repend_liveness feeds this straight into
     # timedelta(seconds=...); a spec_set MagicMock attribute raises
     # TypeError there. THIS is the single owner of the value for the suite —
@@ -1172,6 +1364,9 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.orphan_l0_check_interval_secs = 60.0
     config.orphan_l0_reaper_enabled = False
     config.orphan_l0_timeout_secs = 600.0
+    config.stale_l0_surface_enabled = False
+    config.stale_l0_surface_interval_secs = 900.0
+    config.stale_l0_surface_threshold_secs = 3600.0
     config.terminal_status_watcher_enabled = False
     config.terminal_status_poll_interval_secs = 30.0
     # Stranded-in-progress reconcile sweep — disabled by default in tests so
@@ -1209,22 +1404,22 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # asyncio.sleep() argument instead of a MagicMock crash.
     config.warm_lane_gc_enabled = False
     config.warm_lane_gc_interval_secs = 600.0
-    # Real Path so OverrideStore.__init__ can call .parent.mkdir() and
-    # sqlite3.connect(str(...)) without crashing — config.overrides_db_path
-    # is a @property on OrchestratorConfig (see config.py) and Harness wires
-    # OverrideStore.from_config(config) at construction (task 1313).
-    config.overrides_db_path = tmp_path / 'overrides.db'
-    # Real Path so ParkEvictionRequestStore.from_config(config) can call
-    # .parent.mkdir() and sqlite3.connect(str(...)) without stringifying an
-    # unpatched MagicMock into a stray on-disk file — park_eviction_requests_db_path
-    # is a @property on OrchestratorConfig (see config.py) and Harness wires
-    # ParkEvictionRequestStore.from_config(config) at construction (task 1871).
-    # Same failure mode as overrides_db_path above (tasks 1313/1339); this
-    # instance of it is task 2045.
-    config.park_eviction_requests_db_path = tmp_path / 'park_eviction_requests.db'
-    # Real Path for EligibilityClockStore.from_config(config), which Harness
-    # wires at construction (task 3821); same stray-file failure mode as above.
-    config.eligibility_clock_db_path = tmp_path / 'scheduler_eligibility.db'
+    config.ptodo_liveness_sweep_enabled = False
+    config.ptodo_liveness_sweep_interval_secs = 21600.0
+    # Disabled like warm-lane-gc; a real model so its interval is a float (task 3159).
+    config.task_meta_gc = TaskMetaGcConfig(enabled=False)
+    # Always registered, so a real model gives it a float interval; disabled, so a
+    # pass reads nothing off the mock harness (task 3171).
+    config.progress_age = ProgressAgeConfig(enabled=False)
+    # Gates both the deterministic recon sweep and the scheduled-deploy
+    # settler, which share this interval.
+    config.deterministic_recon_sweep_enabled = False
+    config.deterministic_recon_sweep_interval_secs = 900.0
+    # Always-on services (task 5344): no enable gate, so the interval must be real.
+    config.merge_heartbeat_interval_secs = 15.0
+    config.stale_service_restart_interval_secs = 15.0
+    give_lane_timing_inputs(config)
+    point_harness_stores_at(config, tmp_path)
     # Production default (task 4757). Unassigned, TaskWorkflow._invoke would
     # read a truthy Mock and run every mock-config workflow test strictly scoped.
     config.strict_mcp_config = False

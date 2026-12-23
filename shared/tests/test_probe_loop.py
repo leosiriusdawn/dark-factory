@@ -1,4 +1,17 @@
-"""Exhaustive tests for UsageGate._account_resume_probe_loop and _run_probe."""
+"""The UsageGate's probes, through its public seam.
+
+Covers the resume loop the gate starts on a cap (its backoff, how it ends,
+its cost rows, a reset moved or reached under it), what a probe's run proves
+(shared.account_probe.probe_verdict) and how it is spawned (run_probe, and
+the gate's own probe environment), and what the gate does when a probe
+cannot be spawned at all: the per-account consecutive count it narrates, the
+probe_infra_fault latch and its row, SIGHUP on a broken host, and the loop's
+cadence and state meanwhile. A probe the gate starts runs a fake CLI pinned
+through CLAUDE_BINARY (an inert one unless a test scripts answers, an
+unspawnable path for a host fault); a SleepRecorder stands in for the loops'
+asyncio.sleep; completion is a cost row, the recorder parking, the gate's own
+tasks ending, or shutdown().
+"""
 
 from __future__ import annotations
 
@@ -6,13 +19,45 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _usage_gate_seam import (
+    NOT_SERVED,
+    SERVED,
+    RecordingCostStore,
+    SleepRecorder,
+    TaskWatch,
+    account,
+    break_probe_cli,
+    cap_result,
+    capture_sighup,
+    failed_attempt,
+    held_lease,
+    install_env_recording_probe_cli,
+    install_probe_cli,
+    isolate_dotenv,
+    pass_a_clock_tick,
+    pin_inert_probe_cli,
+    reset_ahead,
+    spawn_fault_log,
+    token_for,
+)
+from _usage_gate_test_helpers import cap_banner
 from _usage_gate_test_helpers import spawn_fault as _spawn_fault
 
-from shared.cli_invoke import AgentResult, parse_claude_cli_output
+from shared.account_probe import ProbeFinding, ProbeVerdict, probe_argv, probe_verdict, run_probe
+from shared.account_state import (
+    AccountPhase,
+    AccountState,
+    ProbeSpawnError,
+    is_legal_edge,
+)
+from shared.cli_result import AgentResult, parse_claude_cli_output
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import (
     CAP_HIT_PREFIXES,
@@ -23,14 +68,10 @@ from shared.invocation_outcome import (
     NearCap,
     classify_invocation,
 )
-from shared.usage_gate import (
-    _SPAWN_FAULT_THRESHOLD,
-    AccountPhase,
-    AccountState,
-    IllegalTransitionError,
-    ProbeSpawnError,
-    UsageGate,
-)
+from shared.testing import drive_to, observe_alone
+from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, AccountVerdict, InvokeSlot, UsageGate
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -45,12 +86,13 @@ def make_gate(
     session_budget_usd: float | None = None,
     probe_interval_secs: int = 300,
     max_probe_interval_secs: int = 1800,
+    auth_reprobe_secs: int = 3600,
 ) -> UsageGate:
     acct_cfgs = []
     env_vars: dict[str, str] = {}
     for name in account_names:
         env_key = f'TEST_TOKEN_{name.upper().replace("-", "_")}'
-        env_vars[env_key] = f'fake-token-{name}'
+        env_vars[env_key] = token_for(name)
         acct_cfgs.append(AccountConfig(name=name, oauth_token_env=env_key))
     config = UsageCapConfig(
         accounts=acct_cfgs,
@@ -58,32 +100,25 @@ def make_gate(
         session_budget_usd=session_budget_usd,
         probe_interval_secs=probe_interval_secs,
         max_probe_interval_secs=max_probe_interval_secs,
+        auth_reprobe_secs=auth_reprobe_secs,
     )
     with patch.dict(os.environ, env_vars):
         gate = UsageGate(config, cost_store=cost_store)
     return gate
 
 
-def make_mock_cost_store() -> AsyncMock:
-    store = AsyncMock()
-    store.save_account_event = AsyncMock(return_value=None)
-    return store
+def cap_until_now(gate: UsageGate, name: str = 'a') -> None:
+    """Cap account *name* with a reset already reached: its resume loop probes without a wait."""
+    decision = observe_alone(gate, name, failed_attempt(cap_banner(timedelta(0))))
+    assert decision.verdict is AccountVerdict.CAPPED
 
 
-def _capped_account(
-    gate: UsageGate,
-    *,
-    resets_at: datetime | None = None,
-    probe_count: int = 0,
-    pause_started_at: datetime | None = None,
-) -> AccountState:
-    """Return the first account on *gate*, marked as capped with the given fields."""
-    acct = gate._accounts[0]
-    acct.capped = True
-    acct.probe_count = probe_count
-    acct.resets_at = resets_at
-    acct.pause_started_at = pause_started_at
-    return acct
+@pytest.fixture(autouse=True)
+def probe_cli(tmp_path, monkeypatch):
+    """Pin the probe's CLI at a fake with no answers: a probe the gate starts is
+    not served, and never reaches the real claude. A test that scripts answers
+    installs its own fake over this one."""
+    return pin_inert_probe_cli(tmp_path, monkeypatch)
 
 
 # ---------------------------------------------------------------------------
@@ -93,146 +128,76 @@ def _capped_account(
 
 @pytest.mark.asyncio
 class TestProbeLoopBackoff:
-    """Backoff interval calculations in _account_resume_probe_loop."""
+    """The resume loop's wait before each probe.
 
-    async def _run_single_iteration(
+    The n-th probe waits ``probe_interval_secs * 2**n`` (n counting the probes
+    already fired), clipped at ``max_probe_interval_secs`` and, when the reset
+    is known, by the time left until it. The gate starts the loop itself on
+    the cap; every probe here is not served (the inert fake), and the
+    recorder lets *probes* waits pass before it parks the next one.
+    """
+
+    async def _waits(
         self,
-        gate: UsageGate,
-        acct: AccountState,
-    ) -> float:
-        """Run exactly one iteration of the probe loop, capturing sleep_for.
+        monkeypatch,
+        *,
+        probes: int,
+        base: int,
+        ceiling: int,
+        resets_at: datetime | None,
+    ):
+        recorder = SleepRecorder(returns=probes).install(monkeypatch)
+        gate = make_gate(
+            ['a'], wait_for_reset=True,
+            probe_interval_secs=base, max_probe_interval_secs=ceiling,
+        )
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=resets_at)
+            await recorder.wait_parked()
+            snap = account(gate, 'a')
+        finally:
+            await gate.shutdown()
+        return recorder.slept, snap
 
-        Mocks asyncio.sleep to capture the argument, then uncaps the account
-        so the loop exits on the capped check after sleep.
+    async def test_the_wait_doubles_per_failed_probe_up_to_the_ceiling(
+        self, monkeypatch, probe_cli,
+    ):
+        """Doubling to the ceiling, then holding there for the rest of the outage."""
+        slept, snap = await self._waits(
+            monkeypatch, probes=4, base=300, ceiling=1200,
+            resets_at=reset_ahead(timedelta(hours=10)),
+        )
+        assert slept == [300, 600, 1200, 1200, 1200]
+        assert len(probe_cli.recorded_argv()) == 4
+        assert snap.phase is AccountPhase.CAPPED
+
+    async def test_a_near_reset_bounds_the_wait(self, monkeypatch, probe_cli):
+        """The reset is closer than the backoff: the loop waits only until the reset."""
+        resets_at = reset_ahead(timedelta(minutes=2))
+        left = (resets_at - datetime.now(UTC)).total_seconds()
+        slept, _ = await self._waits(
+            monkeypatch, probes=0, base=3600, ceiling=7200, resets_at=resets_at,
+        )
+        assert slept == [pytest.approx(left, abs=5)]
+        assert slept[0] < 3600
+        assert probe_cli.recorded_argv() == []
+
+    async def test_an_unknown_reset_waits_the_plain_backoff(self, monkeypatch, caplog):
+        """No resets_at -> the plain exponential backoff, and no invented reset.
+
+        Task 9804 (fk-005378a1b462): the loop used to invent a reset one hour
+        out and bound its sleep by it. One failed probe puts the second wait,
+        min(1920 * 2**1, 7200) = 3840 s, beyond that invented 3600 s target,
+        so an invented reset would show as a ~3600 s wait.
         """
-        captured_sleep: list[float] = []
-
-        original_sleep = asyncio.sleep
-
-        async def capture_sleep(duration: float) -> None:
-            captured_sleep.append(duration)
-            # Uncap after capturing so the loop exits
-            acct.capped = False
-            await original_sleep(0)
-
-        # _run_probe should not be reached because we uncap during sleep
-        gate._run_probe = AsyncMock(return_value=False)
-
-        with patch('asyncio.sleep', side_effect=capture_sleep):
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
+        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
+            slept, snap = await self._waits(
+                monkeypatch, probes=1, base=1920, ceiling=7200, resets_at=None,
             )
-
-        if captured_sleep:
-            return captured_sleep[0]
-        return 0.0
-
-    async def test_probe_count_0_interval_equals_base(self):
-        """probe_count=0 -> interval = base * 2^0 = base."""
-        gate = make_gate(['a'], probe_interval_secs=300, max_probe_interval_secs=1800)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=2),
-            probe_count=0,
-        )
-        slept = await self._run_single_iteration(gate, acct)
-        assert slept == pytest.approx(300, abs=2)
-
-    async def test_probe_count_1_interval_doubles(self):
-        """probe_count=1 -> interval = base * 2."""
-        gate = make_gate(['a'], probe_interval_secs=300, max_probe_interval_secs=1800)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=2),
-            probe_count=1,
-        )
-        slept = await self._run_single_iteration(gate, acct)
-        assert slept == pytest.approx(600, abs=2)
-
-    async def test_probe_count_2_interval_quadruples(self):
-        """probe_count=2 -> interval = base * 4."""
-        gate = make_gate(['a'], probe_interval_secs=300, max_probe_interval_secs=1800)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=2),
-            probe_count=2,
-        )
-        slept = await self._run_single_iteration(gate, acct)
-        assert slept == pytest.approx(1200, abs=2)
-
-    async def test_probe_count_5_interval_base_times_32(self):
-        """probe_count=5 -> interval = base * 32."""
-        gate = make_gate(['a'], probe_interval_secs=10, max_probe_interval_secs=100000)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=2),
-            probe_count=5,
-        )
-        slept = await self._run_single_iteration(gate, acct)
-        assert slept == pytest.approx(320, abs=2)
-
-    async def test_probe_count_10_capped_at_ceiling(self):
-        """probe_count=10 -> interval capped at ceiling (1800), not 300*1024=307200."""
-        gate = make_gate(['a'], probe_interval_secs=300, max_probe_interval_secs=1800)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=2),
-            probe_count=10,
-        )
-        slept = await self._run_single_iteration(gate, acct)
-        assert slept == pytest.approx(1800, abs=2)
-
-    async def test_ceiling_enforcement(self):
-        """base=300, ceiling=1800, count=10 -> 1800 not 307200."""
-        gate = make_gate(['a'], probe_interval_secs=300, max_probe_interval_secs=1800)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=10),
-            probe_count=10,
-        )
-        slept = await self._run_single_iteration(gate, acct)
-        assert slept == 1800
-
-    async def test_sleep_bounded_by_resets_at(self):
-        """When resets_at is closer than interval, sleep = remaining."""
-        gate = make_gate(['a'], probe_interval_secs=3600, max_probe_interval_secs=7200)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(seconds=60),
-            probe_count=0,
-        )
-        slept = await self._run_single_iteration(gate, acct)
-        assert slept == pytest.approx(60, abs=3)
-
-    async def test_sleep_zero_when_resets_at_in_past(self):
-        """resets_at in the past -> remaining=0 -> sleep_for=0."""
-        gate = make_gate(['a'], probe_interval_secs=300, max_probe_interval_secs=1800)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=10),
-            probe_count=0,
-        )
-
-        # sleep_for=0 means asyncio.sleep is NOT called. The loop proceeds
-        # directly to probe. Mock _run_probe to succeed so the loop exits.
-        gate._run_probe = AsyncMock(return_value=True)
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
-
-        assert not acct.capped
-
-    async def test_very_high_probe_count_no_overflow(self):
-        """probe_count=50 -> no overflow, just ceiling."""
-        gate = make_gate(['a'], probe_interval_secs=300, max_probe_interval_secs=1800)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=10),
-            probe_count=50,
-        )
-        slept = await self._run_single_iteration(gate, acct)
-        assert slept == 1800
+        assert slept == [1920, 3840]
+        messages = [r.getMessage() for r in caplog.records]
+        assert not [m for m in messages if 'resets in' in m]
+        assert snap.resets_at is None
 
 
 # ---------------------------------------------------------------------------
@@ -242,239 +207,117 @@ class TestProbeLoopBackoff:
 
 @pytest.mark.asyncio
 class TestProbeLoopLifecycle:
-    """Lifecycle behavior of _account_resume_probe_loop."""
+    """How the resume loop the gate starts on a cap ends: a served probe, the
+    clock reaching the reset during the wait, or shutdown."""
 
-    async def test_probe_succeeds_first_try(self):
-        """Probe succeeds first try -> acct uncapped, probing=True, probe_count=0, gate opens."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
+    async def test_a_served_probe_resumes_the_account(self, tmp_path, monkeypatch):
+        """A reset already reached: no wait, one probe, served -> PROBING and the gate opens."""
+        fake = install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        recorder = SleepRecorder().install(monkeypatch)
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        try:
+            cap_until_now(gate)
+            assert gate.is_paused
 
-        gate._run_probe = AsyncMock(return_value=True)
+            await store.wait_for('resumed')
 
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
+            assert account(gate, 'a').phase is AccountPhase.PROBING
+            assert not gate.is_paused
+            assert recorder.slept == []
+            assert len(fake.recorded_argv()) == 1
+        finally:
+            await gate.shutdown()
 
-        assert not acct.capped
-        assert acct.probing is True
-        assert acct.probe_count == 0
-        assert gate._open.is_set()
+    async def test_failed_probes_back_off_until_one_is_served(self, tmp_path, monkeypatch):
+        """Two probes not served, the third served: the account resumes, and its
+        backoff starts over from the base on the next cap."""
+        fake = install_probe_cli(tmp_path, monkeypatch, [NOT_SERVED, NOT_SERVED, SERVED])
+        recorder = SleepRecorder(returns=3).install(monkeypatch)
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
 
-    async def test_probe_fails_once_then_succeeds(self):
-        """Probe fails once then succeeds -> probe_count=0 on success, acct uncapped."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
+            await store.wait_for('resumed')
 
-        gate._run_probe = AsyncMock(side_effect=[False, True])
+            assert account(gate, 'a').phase is AccountPhase.PROBING
+            assert recorder.slept == [300, 600, 1200]
+            assert len(fake.recorded_argv()) == 3
 
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
+            await recorder.wait_parked()
+            assert recorder.slept[-1] == 300
+        finally:
+            await gate.shutdown()
 
-        assert not acct.capped
-        assert acct.probe_count == 0
-        gate._run_probe.assert_awaited()
-        assert gate._run_probe.await_count == 2
+    async def test_a_reset_reached_during_the_wait_ends_the_loop_without_a_probe(
+        self, monkeypatch, probe_cli,
+    ):
+        """The clock reopens the cap while the loop waits: the loop ends and fires no probe."""
+        resets_at = reset_ahead(timedelta(hours=1))
+        gate = make_gate(['a'], wait_for_reset=True, probe_interval_secs=1, max_probe_interval_secs=10)
+        recorder = SleepRecorder(
+            returns=1, on_sleep=lambda _: gate.reopen_expired_caps(now=resets_at),
+        ).install(monkeypatch)
+        watch = TaskWatch()
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=resets_at)
 
-    async def test_multiple_failures_then_success(self):
-        """3 failures then success -> verify backoff progression."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
+            await watch.settle()
 
-        gate._run_probe = AsyncMock(side_effect=[False, False, False, True])
+            assert recorder.slept == [1]
+            assert account(gate, 'a').phase is AccountPhase.PROBING
+            assert probe_cli.recorded_argv() == []
+        finally:
+            await gate.shutdown()
 
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
+    async def test_shutdown_during_the_wait_ends_the_loop_and_keeps_the_cap(
+        self, monkeypatch, probe_cli,
+    ):
+        recorder = SleepRecorder().install(monkeypatch)
+        watch = TaskWatch()
+        gate = make_gate(['a'], wait_for_reset=True, probe_interval_secs=1, max_probe_interval_secs=10)
+        drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+        await recorder.wait_parked()
 
-        assert not acct.capped
-        assert acct.probe_count == 0
-        assert gate._run_probe.await_count == 4
+        await gate.shutdown()
 
-    async def test_already_uncapped_by_refresh_exits_early(self):
-        """acct.capped set to False externally during sleep -> early exit, no probe fired."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=1,
-            max_probe_interval_secs=10,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=1),
-            probe_count=0,
-        )
+        assert watch.live() == set()
+        assert account(gate, 'a').phase is AccountPhase.CAPPED
+        assert probe_cli.recorded_argv() == []
 
-        async def uncap_during_sleep(duration: float) -> None:
-            acct.capped = False  # simulate external uncap
+    async def test_the_pause_is_consumed_when_the_probe_resumes(self, tmp_path, monkeypatch):
+        """The gate's only account was capped, so the gate paused; the served
+        probe reopens it, and the pause stops counting."""
+        install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        try:
+            cap_until_now(gate)
+            await store.wait_for('resumed')
 
-        gate._run_probe = AsyncMock(return_value=True)
+            paused = gate.total_pause_secs
+            assert paused > 0
+            pass_a_clock_tick()  # a pause clock still running would now read more
+            assert gate.total_pause_secs == paused
+        finally:
+            await gate.shutdown()
 
-        with patch('asyncio.sleep', side_effect=uncap_during_sleep):
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
+    async def test_no_pause_is_counted_while_another_account_serves(self, tmp_path, monkeypatch):
+        """One of two accounts capped never pauses the gate, so resuming it adds no pause."""
+        install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['a', 'b'], wait_for_reset=True, cost_store=store)
+        try:
+            cap_until_now(gate, 'a')
+            assert not gate.is_paused
+            await store.wait_for('resumed')
 
-        # _run_probe should NOT have been called — loop exits after checking capped
-        gate._run_probe.assert_not_awaited()
-
-    async def test_cancellation_during_sleep(self):
-        """CancelledError during asyncio.sleep -> returns cleanly, acct stays capped."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=1,
-            max_probe_interval_secs=10,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=1),
-            probe_count=0,
-        )
-
-        async def cancel_during_sleep(duration: float) -> None:
-            raise asyncio.CancelledError()
-
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch('asyncio.sleep', side_effect=cancel_during_sleep):
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        assert acct.capped is True
-        gate._run_probe.assert_not_awaited()
-
-    async def test_no_resets_at_defaults_to_1h(self):
-        """No resets_at -> defaults target to 1h from now, sleep doesn't complete quickly."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=60,
-            max_probe_interval_secs=3600,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=None,
-            probe_count=0,
-        )
-
-        captured_sleep: list[float] = []
-
-        async def capture_and_uncap(duration: float) -> None:
-            captured_sleep.append(duration)
-            acct.capped = False  # exit the loop
-
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch('asyncio.sleep', side_effect=capture_and_uncap):
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        assert len(captured_sleep) == 1
-        # base=60, ceiling=3600, count=0 -> interval=60
-        # remaining ~ 3600 (1h default), so sleep_for = min(60, ~3600) = 60
-        assert captured_sleep[0] == pytest.approx(60, abs=2)
-
-    async def test_pause_duration_tracked(self):
-        """pause_started_at consumed, _total_pause_secs updated on success."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        start_time = datetime.now(UTC) - timedelta(seconds=120)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-            pause_started_at=start_time,
-        )
-
-        gate._run_probe = AsyncMock(return_value=True)
-        gate._total_pause_secs = 0.0
-        # step-29/30: _total_pause_secs is gate-level-only. _capped_account
-        # builds CAPPED state without calling _transition, so the gate clock
-        # is never stamped — do it here to match the per-account backdate.
-        gate._pause_started_at = start_time
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
-
-        assert acct.pause_started_at is None
-        assert gate._total_pause_secs >= 119  # at least 119s of 120s pause
-
-    async def test_pause_started_at_none_no_crash(self):
-        """pause_started_at is None -> no duration tracking crash."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-            pause_started_at=None,
-        )
-
-        gate._run_probe = AsyncMock(return_value=True)
-        gate._total_pause_secs = 0.0
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
-
-        assert gate._total_pause_secs == 0.0  # unchanged
-        assert acct.pause_started_at is None
-
-    async def test_gate_opened_on_successful_probe(self):
-        """self._open.set() called on successful probe."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
-
-        # Close the gate first
-        gate._open.clear()
-        assert not gate._open.is_set()
-
-        gate._run_probe = AsyncMock(return_value=True)
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
-
-        assert gate._open.is_set()
+            assert account(gate, 'a').phase is AccountPhase.PROBING
+            assert gate.total_pause_secs == 0.0
+        finally:
+            await gate.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -484,179 +327,61 @@ class TestProbeLoopLifecycle:
 
 @pytest.mark.asyncio
 class TestProbeLoopCostEvents:
-    """Cost event emission in _account_resume_probe_loop."""
+    """The rows the resume loop writes: one ``resumed``, labelled with the
+    probe that confirmed, and nothing for a probe that was not served."""
 
-    async def test_emits_resumed_event_on_success(self):
-        """Emits 'resumed' event via _write_cost_event on success when cost_store is set."""
-        store = make_mock_cost_store()
-        gate = make_gate(
-            ['a'],
-            cost_store=store,
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
+    async def test_a_served_probe_writes_one_resumed_row_naming_probe_1(
+        self, tmp_path, monkeypatch,
+    ):
+        install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        try:
+            cap_until_now(gate)
+            await store.wait_for('resumed')
+            await gate.flush_events()
 
-        gate._run_probe = AsyncMock(return_value=True)
+            assert [(row.account_name, row.event_type) for row in store.rows] == [
+                ('a', 'cap_hit'), ('a', 'resumed'),
+            ]
+            assert store.of_type('resumed')[0].details == {'label': 'probe #1 confirmed'}
+        finally:
+            await gate.shutdown()
 
-        with patch.object(
-            gate, '_write_cost_event', new_callable=AsyncMock,
-        ) as mock_write:
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
+    async def test_failed_probes_write_no_row_and_the_label_counts_them(
+        self, tmp_path, monkeypatch,
+    ):
+        install_probe_cli(tmp_path, monkeypatch, [NOT_SERVED, NOT_SERVED, SERVED])
+        SleepRecorder(returns=3).install(monkeypatch)
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+            await store.wait_for('resumed')
+            await gate.flush_events()
 
-        mock_write.assert_awaited_once()
-        args = mock_write.call_args[0]
-        assert args[0] == 'a'        # account_name
-        assert args[1] == 'resumed'  # event_type
+            assert [row.event_type for row in store.rows] == ['cap_hit', 'resumed']
+            assert store.of_type('resumed')[0].details == {'label': 'probe #3 confirmed'}
+        finally:
+            await gate.shutdown()
 
-    async def test_event_details_include_label_key(self):
-        """Event details JSON includes 'label' key."""
-        store = make_mock_cost_store()
-        gate = make_gate(
-            ['a'],
-            cost_store=store,
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
+    async def test_without_a_store_the_loop_still_resumes(self, tmp_path, monkeypatch):
+        fake = install_probe_cli(tmp_path, monkeypatch, [SERVED])
+        watch = TaskWatch()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=None)
+        try:
+            cap_until_now(gate)
+            await watch.settle()
 
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch.object(
-            gate, '_write_cost_event', new_callable=AsyncMock,
-        ) as mock_write:
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        details = json.loads(mock_write.call_args[0][2])
-        assert 'label' in details
-
-    async def test_no_write_cost_event_when_cost_store_none(self):
-        """No _write_cost_event call when cost_store=None."""
-        gate = make_gate(
-            ['a'],
-            cost_store=None,
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
-
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch.object(
-            gate, '_write_cost_event', new_callable=AsyncMock,
-        ) as mock_write:
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        mock_write.assert_not_awaited()
-
-    async def test_no_event_on_probe_failure(self):
-        """No event emitted on probe failure."""
-        store = make_mock_cost_store()
-        gate = make_gate(
-            ['a'],
-            cost_store=store,
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
-
-        # Fail once, then succeed to exit loop
-        gate._run_probe = AsyncMock(side_effect=[False, True])
-
-        with patch.object(
-            gate, '_write_cost_event', new_callable=AsyncMock,
-        ) as mock_write:
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        # Only the 'resumed' event on success, not a 'failed' event
-        assert mock_write.await_count == 1
-        assert mock_write.call_args[0][1] == 'resumed'
-
-    async def test_label_reflects_probe_count_on_first_try(self):
-        """After a successful first-try probe, the label should reflect the probe number that confirmed (1, not 0)."""
-        store = make_mock_cost_store()
-        gate = make_gate(
-            ['a'],
-            cost_store=store,
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
-
-        gate._run_probe = AsyncMock(return_value=True)
-
-        with patch.object(
-            gate, '_write_cost_event', new_callable=AsyncMock,
-        ) as mock_write:
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        details = json.loads(mock_write.call_args[0][2])
-        assert details['label'] == 'probe #1 confirmed'
-
-    async def test_label_reflects_actual_probe_count_after_multiple_failures(self):
-        """With probe_count=0 and [False, False, True] side_effect: iteration 1 increments to 1
-        then fails, iteration 2 increments to 2 then fails, iteration 3 increments to 3 then
-        succeeds — label should read 'probe #3 confirmed'."""
-        store = make_mock_cost_store()
-        gate = make_gate(
-            ['a'],
-            cost_store=store,
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
-
-        gate._run_probe = AsyncMock(side_effect=[False, False, True])
-
-        with patch.object(
-            gate, '_write_cost_event', new_callable=AsyncMock,
-        ) as mock_write:
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        assert mock_write.await_count == 1
-        details = json.loads(mock_write.call_args[0][2])
-        assert details['label'] == 'probe #3 confirmed'
-        assert gate._run_probe.await_count == 3
+            assert account(gate, 'a').phase is AccountPhase.PROBING
+            assert len(fake.recorded_argv()) == 1
+        finally:
+            await gate.shutdown()
 
 
 # ---------------------------------------------------------------------------
-# TestRunProbe — mock asyncio.create_subprocess_exec
+# TestRunProbe — shared.account_probe: the verdict, the spawn, and the gate's
+# probe environment
 # ---------------------------------------------------------------------------
 
 
@@ -672,12 +397,12 @@ def _make_mock_proc(
     return proc
 
 
-def _served_stdout(result_text: str = 'ok') -> bytes:
+def _served_stdout(result_text: str = 'ok') -> str:
     """CLI JSON result proving the call WAS served (exit 0 + subtype success).
 
     With this on stdout the cap-prefix check is the only thing that can make
-    ``_run_probe`` return False, so a test feeding cap text alongside it pins
-    that check rather than the served-result rule.
+    the verdict anything but SERVED, so a test feeding cap text alongside it
+    pins that check rather than the served-result rule.
     """
     return json.dumps({
         'type': 'result',
@@ -686,372 +411,210 @@ def _served_stdout(result_text: str = 'ok') -> bytes:
         'result': result_text,
         'num_turns': 1,
         'total_cost_usd': 0.002,
-    }).encode()
+    })
 
 
-def _budget_cap_stdout() -> bytes:
-    """CLI JSON result of the probe's own $0.01 cap: served, returns True alone."""
+def _budget_cap_stdout() -> str:
+    """CLI JSON result of the probe's own $0.01 cap: served on its own."""
     return json.dumps({
         'type': 'result',
         'subtype': 'error_max_budget_usd',
         'total_cost_usd': 0.053,
-    }).encode()
+    })
 
 
-@pytest.mark.asyncio
+def _verdict(returncode: int, *, stdout: str = '', stderr: str = '') -> ProbeVerdict:
+    """The probe's verdict on a finished run that printed *stdout* / *stderr*."""
+    return probe_verdict(
+        returncode,
+        parse_claude_cli_output(stdout=stdout, stderr=stderr, returncode=returncode),
+    )
+
+
+def _config_dir(tmp_path: Path) -> Path:
+    config_dir = tmp_path / 'probe-config'
+    config_dir.mkdir()
+    return config_dir
+
+
 class TestRunProbe:
-    """Tests for _run_probe — mock asyncio.create_subprocess_exec."""
+    """What a probe's run proves, and how it is spawned.
 
-    async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        acct.capped = True
-        return gate, acct
+    The verdict cases call ``probe_verdict`` on the parsed CLI result; the
+    spawn cases call ``run_probe`` against a fake CLI pinned through
+    ``CLAUDE_BINARY``; the gate's own probe environment (its token, its
+    per-account config dir) is read from an env-recording fake the gate's
+    resume loop spawns.
+    """
 
-    async def test_success_exit_0_no_cap_patterns(self):
-        """Exit 0 with a served success result -> True"""
-        gate, acct = await self._make_probing_gate()
-        served = json.dumps({
-            'type': 'result',
-            'subtype': 'success',
-            'is_error': False,
-            'result': 'ok',
-            'num_turns': 1,
-            'total_cost_usd': 0.002,
-        }).encode()
-        proc = _make_mock_proc(returncode=0, stdout=served)
+    # --- the verdict: cap text keeps the account blocked ---
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
+    def test_cap_text_beside_a_served_result_is_capped(self):
+        verdict = _verdict(0, stdout=_served_stdout(), stderr="You've hit your usage limit")
 
-        assert result is True
+        assert verdict.finding is ProbeFinding.CAPPED
+        assert verdict.served is False
 
-    async def test_cap_hit_pattern_in_stderr(self):
-        """Cap pattern 'You've hit your' in stderr -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=0,
-            stdout=_served_stdout(),
-            stderr=b"You've hit your usage limit",
+    def test_near_cap_text_in_a_served_result_is_capped_without_a_reset(self):
+        verdict = _verdict(
+            0,
+            stdout=_served_stdout("You're close to your usage limit for this billing period"),
+            stderr='Some info',
         )
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
+        assert verdict.finding is ProbeFinding.CAPPED
+        assert verdict.resets_at is None
 
-        assert result is False
+    def test_cap_text_outranks_the_budget_abort(self):
+        """Exit 1 with the probe's budget abort AND cap text: still capped."""
+        verdict = _verdict(1, stdout=_budget_cap_stdout(), stderr="You've hit your usage limit")
 
-    async def test_cap_pattern_in_stdout(self):
-        """Cap pattern 'You're close to' in stdout -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=0,
-            stdout=_served_stdout("You're close to your usage limit"),
-        )
+        assert verdict.finding is ProbeFinding.CAPPED
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
+    @pytest.mark.parametrize('prefix', CAP_HIT_PREFIXES, ids=lambda p: p[:30])
+    def test_every_cap_hit_prefix_is_capped_beside_a_served_result(self, prefix):
+        assert _verdict(0, stdout=_served_stdout(), stderr=prefix).finding is ProbeFinding.CAPPED
 
-        assert result is False
+    @pytest.mark.parametrize('prefix', NEAR_CAP_PREFIXES, ids=lambda p: p[:30])
+    def test_every_near_cap_prefix_is_capped(self, prefix):
+        assert _verdict(0, stdout=_served_stdout(prefix)).finding is ProbeFinding.CAPPED
 
-    async def test_near_cap_pattern_in_combined(self):
-        """Near-cap pattern in combined output -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=0,
-            stderr=b'Some info',
-            stdout=_served_stdout(
-                "You're close to your usage limit for this billing period",
-            ),
-        )
+    def test_cap_text_matches_case_insensitively(self):
+        verdict = _verdict(0, stdout=_served_stdout(), stderr="YOU'VE HIT YOUR USAGE LIMIT")
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
+        assert verdict.finding is ProbeFinding.CAPPED
 
-        assert result is False
+    def test_probe_prefix_only_without_confirm_keyword_still_returns_false(self):
+        """The probe reads a bare CAP_HIT prefix with no CAP_CONFIRM_KEYWORDS keyword as capped.
 
-    async def test_nonzero_exit_code_no_cap_pattern(self):
-        """Non-zero exit code (no cap pattern) -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=1, stdout=b'error')
-
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
-    async def test_timeout_returns_false(self):
-        """Timeout (asyncio.wait_for raises TimeoutError) -> returns False."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-
-        async def fake_wait_for(coro, *args, **kwargs):
-            coro.close()
-            raise TimeoutError()
-
-        with (
-            patch('asyncio.create_subprocess_exec', return_value=proc),
-            patch('shared.usage_gate.asyncio.wait_for', side_effect=fake_wait_for),
-        ):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_cancelled_error_propagates(self):
-        """CancelledError must propagate so shutdown() can drain the probe task.
-
-        Previously _run_probe swallowed the cancel and returned False, which
-        left ``_account_resume_probe_loop`` looping forever and made
-        ``UsageGate.shutdown()`` hang waiting for the task to finish.
-        """
-        gate, acct = await self._make_probing_gate()
-
-        async def cancel_exec(*args, **kwargs):
-            raise asyncio.CancelledError()
-
-        with (
-            patch('asyncio.create_subprocess_exec', side_effect=cancel_exec),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await gate._run_probe(acct)
-
-    async def test_general_exception_returns_false(self):
-        """A non-OSError exception from the spawn -> still returns False.
-
-        The generic ``except Exception`` arm is unchanged. Its EXAMPLE changed
-        (task 4512): this test used to raise ``FileNotFoundError`` here and
-        assert ``False``, which is precisely the defect — a missing binary is
-        an infrastructure fault, and it now raises ``ProbeSpawnError`` (see
-        ``TestRunProbeSpawnFault``). ``RuntimeError`` is not an ``OSError``, so
-        it still falls through to the generic arm and keeps the old verdict:
-        only the OSError-at-spawn case was reclassified, not everything.
-        """
-        gate, acct = await self._make_probing_gate()
-
-        with patch(
-            'asyncio.create_subprocess_exec',
-            side_effect=RuntimeError('something unexpected'),
-        ):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    @pytest.mark.filterwarnings('ignore::RuntimeWarning')
-    async def test_credentials_written_before_subprocess(self):
-        """Credentials written to probe_config_dir before subprocess call."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-
-        call_order: list[str] = []
-
-        original_write = gate._probe_config_dir.write_credentials
-
-        def track_write(token: str) -> None:
-            call_order.append('write_creds')
-            original_write(token)
-
-        async def track_exec(*args, **kwargs):
-            call_order.append('subprocess')
-            return proc
-
-        # Test-only monkeypatch of a method — pyright flags the assign.
-        gate._probe_config_dir.write_credentials = track_write  # type: ignore[method-assign]
-
-        with patch('asyncio.create_subprocess_exec', side_effect=track_exec):
-            await gate._run_probe(acct)
-
-        assert call_order == ['write_creds', 'subprocess']
-
-    async def test_env_oauth_token_set(self):
-        """Env var CLAUDE_CODE_OAUTH_TOKEN set to acct.token."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_env: list[dict] = []
-
-        async def capture_exec(*args, **kwargs):
-            captured_env.append(kwargs.get('env', {}))
-            return proc
-
-        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
-            await gate._run_probe(acct)
-
-        assert captured_env[0]['CLAUDE_CODE_OAUTH_TOKEN'] == acct.token
-
-    async def test_env_config_dir_set(self):
-        """Env var CLAUDE_CONFIG_DIR set to probe_config_dir.path."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_env: list[dict] = []
-
-        async def capture_exec(*args, **kwargs):
-            captured_env.append(kwargs.get('env', {}))
-            return proc
-
-        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
-            await gate._run_probe(acct)
-
-        assert captured_env[0]['CLAUDE_CONFIG_DIR'] == str(gate._probe_config_dir.path)
-
-    async def test_anthropic_api_key_stripped(self):
-        """ANTHROPIC_API_KEY stripped from env."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_env: list[dict] = []
-
-        async def capture_exec(*args, **kwargs):
-            captured_env.append(kwargs.get('env', {}))
-            return proc
-
-        with (
-            patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'secret-key'}),
-            patch('asyncio.create_subprocess_exec', side_effect=capture_exec),
-        ):
-            await gate._run_probe(acct)
-
-        assert 'ANTHROPIC_API_KEY' not in captured_env[0]
-
-    async def test_command_includes_expected_args(self):
-        """Command includes 'haiku', '--max-turns', '1', etc."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_args: list[tuple] = []
-
-        async def capture_exec(*args, **kwargs):
-            captured_args.append(args)
-            return proc
-
-        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
-            await gate._run_probe(acct)
-
-        cmd = captured_args[0]
-        assert 'claude' in cmd
-        assert '--print' in cmd
-        assert '--output-format' in cmd
-        assert 'json' in cmd
-        assert '--model' in cmd
-        assert 'haiku' in cmd
-        assert '--max-turns' in cmd
-        assert '1' in cmd
-        assert '--max-budget-usd' in cmd
-        assert '0.01' in cmd
-        assert '--permission-mode' in cmd
-        assert 'bypassPermissions' in cmd
-        assert 'Say ok' in cmd
-
-    async def test_empty_stdout_and_stderr_returns_false(self):
-        """Empty stdout and stderr -> False even on exit 0: nothing proves the
-        call was served."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(returncode=0, stdout=b'', stderr=b'')
-
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_nonzero_exit_with_cap_pattern_returns_false(self):
-        """Non-zero exit code WITH cap pattern -> returns False.
-
-        Cap patterns are checked before return code in the source, so this
-        should hit the cap pattern branch. Either way the result is False.
-        """
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=1,
-            stdout=_budget_cap_stdout(),
-            stderr=b"You've hit your usage limit",
-        )
-
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_all_cap_hit_prefixes_detected(self):
-        """Every prefix in CAP_HIT_PREFIXES triggers False even on a served result."""
-        gate, acct = await self._make_probing_gate()
-
-        for prefix in CAP_HIT_PREFIXES:
-            proc = _make_mock_proc(
-                returncode=0, stdout=_served_stdout(), stderr=prefix.encode(),
-            )
-            with patch('asyncio.create_subprocess_exec', return_value=proc):
-                result = await gate._run_probe(acct)
-            assert result is False, f'CAP_HIT prefix {prefix!r} not detected'
-
-    async def test_all_near_cap_prefixes_detected(self):
-        """Every prefix in NEAR_CAP_PREFIXES triggers False."""
-        gate, acct = await self._make_probing_gate()
-
-        for prefix in NEAR_CAP_PREFIXES:
-            proc = _make_mock_proc(
-                returncode=0, stdout=_served_stdout(prefix),
-            )
-            with patch('asyncio.create_subprocess_exec', return_value=proc):
-                result = await gate._run_probe(acct)
-            assert result is False, f'NEAR_CAP prefix {prefix!r} not detected'
-
-    async def test_case_insensitive_cap_pattern_match(self):
-        """Cap pattern matching is case-insensitive."""
-        gate, acct = await self._make_probing_gate()
-        proc = _make_mock_proc(
-            returncode=0,
-            stdout=_served_stdout(),
-            stderr=b"YOU'VE HIT YOUR USAGE LIMIT",
-        )
-
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False
-
-    async def test_probe_prefix_only_without_confirm_keyword_still_returns_false(self):
-        """Probe returns False on a bare CAP_HIT prefix with no CAP_CONFIRM_KEYWORDS keyword.
-
-        Deliberate asymmetry with detect_cap_hit:
-        - detect_cap_hit requires BOTH a prefix AND a confirm keyword ('resets', 'usage
+        Deliberate asymmetry with the slot's classification (InvokeSlot.observe,
+        classify_invocation with strict_confirm=True):
+        - the slot requires BOTH a prefix AND a confirm keyword ('resets', 'usage
           limit', 'upgrade your plan') to avoid false positives on generic phrases.
-        - _run_probe intentionally does NOT apply the confirm-keyword guard.  The probe
-          runs only while an account is already capped; any whiff of a cap prefix in the
-          probe output means the account is still capped and we must NOT unpause it.
-          Being conservative here avoids the far worse outcome of unpausing a capped
-          account and burning quota.
+        - the probe's verdict (shared.account_probe.probe_verdict) intentionally does
+          NOT apply the confirm-keyword guard. The probe runs only while an account is
+          already capped; any whiff of a cap prefix in the probe output means the
+          account is still capped and we must NOT unpause it. Being conservative here
+          avoids the far worse outcome of unpausing a capped account and burning quota.
 
-        DO NOT 'fix' this asymmetry by adding the confirm-keyword guard to _run_probe.
-        If you think the asymmetry is a bug, read the inline comment above the prefix
-        loop in _run_probe and this docstring — then escalate rather than silently change
-        the behavior.
+        DO NOT 'fix' this asymmetry by adding the confirm-keyword guard to the probe.
+        If you think the asymmetry is a bug, read probe_verdict's docstring and this
+        one — then escalate rather than silently change the behavior.
         """
-        gate, acct = await self._make_probing_gate()
         prefix = CAP_HIT_PREFIXES[0]  # e.g. "You've hit your"
         # Deliberately no 'resets', 'usage limit', or 'upgrade your plan' in the string.
-        stderr_content = f'{prefix} quota'.encode()
-        proc = _make_mock_proc(
-            returncode=0, stdout=_served_stdout(), stderr=stderr_content,
-        )
+        verdict = _verdict(0, stdout=_served_stdout(), stderr=f'{prefix} quota')
 
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-
-        assert result is False, (
-            '_run_probe must return False on a bare cap prefix even without a confirm keyword; '
-            'see docstring for the deliberate asymmetry with detect_cap_hit'
+        assert verdict.served is False, (
+            'the probe must not read a bare cap prefix as served, even without a confirm '
+            'keyword; see docstring for the deliberate asymmetry with the slot\'s '
+            'classification (InvokeSlot.observe, strict_confirm=True)'
         )
+        assert verdict.finding is ProbeFinding.CAPPED
+
+    # --- the verdict: nothing proves the call was served ---
+
+    def test_a_nonzero_exit_without_cap_text_is_not_served(self):
+        assert _verdict(1, stdout='error').finding is ProbeFinding.NOT_SERVED
+
+    def test_an_empty_run_is_not_served_even_on_exit_0(self):
+        """Exit 0 with nothing on stdout or stderr: nothing proves the call was served."""
+        assert _verdict(0).finding is ProbeFinding.NOT_SERVED
+
+    # --- the spawn: argv and environment ---
+
+    @pytest.mark.asyncio
+    async def test_the_probe_argv_is_one_haiku_turn_on_a_one_cent_budget(
+        self, tmp_path, monkeypatch,
+    ):
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+
+        verdict = await run_probe(token='tok', config_dir=_config_dir(tmp_path))
+
+        assert verdict.finding is ProbeFinding.SERVED
+        (run,) = fake.runs()
+        assert run.argv == [
+            '--print', '--output-format', 'json', '--model', 'haiku', '--max-turns', '1',
+            '--max-budget-usd', '0.01', '--permission-mode', 'bypassPermissions',
+            '--', 'Say ok',
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_child_gets_the_token_and_config_dir_and_no_api_key(
+        self, tmp_path, monkeypatch,
+    ):
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+        monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret-key')
+        config_dir = _config_dir(tmp_path)
+
+        await run_probe(token='tok', config_dir=config_dir)
+
+        (run,) = fake.runs()
+        assert run.token == 'tok'
+        assert run.config_dir == str(config_dir)
+        assert run.api_key_present is False
+
+    # --- the gate's probe: its token, its own config dir ---
+
+    @pytest.mark.asyncio
+    async def test_the_gate_probes_with_the_accounts_token_in_a_bare_config_dir(
+        self, tmp_path, monkeypatch,
+    ):
+        """The resume loop's probe carries the account's token and a config dir
+        of its own, which exists and holds no ``.credentials.json``."""
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch, [SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        try:
+            cap_until_now(gate)
+            await store.wait_for('resumed')
+
+            (run,) = fake.runs()
+            assert run.token == token_for('a')
+            assert run.config_dir is not None
+            assert run.config_dir_existed is True
+            assert run.credentials_file_existed is False
+        finally:
+            await gate.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_a_removed_probe_config_dir_is_back_before_the_next_spawn(
+        self, tmp_path, monkeypatch,
+    ):
+        fake = install_env_recording_probe_cli(tmp_path, monkeypatch)
+
+        def remove_the_dir_before_the_second_probe(index: int) -> None:
+            if index == 1:
+                (first,) = fake.runs()
+                assert first.config_dir is not None
+                shutil.rmtree(first.config_dir)
+
+        recorder = SleepRecorder(returns=2, on_sleep=remove_the_dir_before_the_second_probe).install(monkeypatch)
+        gate = make_gate(['a'], wait_for_reset=True)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await recorder.wait_parked()
+
+            first, second = fake.runs()
+            assert second.config_dir == first.config_dir
+            assert second.config_dir_existed is True
+        finally:
+            await gate.shutdown()
 
 
 # ---------------------------------------------------------------------------
-# task 2129 (W4-beta) step-3: _run_probe's cap detection must route through
+# task 2129 (W4-beta) step-3: the probe's cap detection must route through
 # classify_invocation(strict_confirm=False) — the DD-2 probe regime — so
-# CliLocalError precedence (reify-3604) applies here too, not just at
-# detect_cap_hit/cli_invoke.
+# CliLocalError precedence (reify-3604) applies here too, not just at the
+# slot's classification (InvokeSlot.observe, strict_confirm=True).
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 class TestRunProbeSpawnFault:
-    """_run_probe must distinguish "could not spawn" from "ran, still capped".
+    """run_probe must distinguish "could not spawn" from "ran, still capped".
 
-    Task 4512. Both used to be ``return False``, which made a permanent host
+    Task 4512. Both used to be a ``False`` verdict, which made a permanent host
     fault (unresolvable ``claude`` binary) indistinguishable from a usage cap
     all the way up the stack. The spawn fault now raises ``ProbeSpawnError``.
 
@@ -1066,36 +629,41 @@ class TestRunProbeSpawnFault:
     ever see the spawn; these tests pin that boundary from both sides.
     """
 
-    async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        acct.capped = True
-        return gate, acct
-
     # --- RAISES: every OSError from the spawn is an infrastructure fault ---
 
-    async def test_missing_binary_raises_probe_spawn_error(self, caplog):
-        """The observed incident: `claude` is not on PATH."""
-        gate, acct = await self._make_probing_gate()
+    async def test_missing_binary_raises_probe_spawn_error(self, tmp_path):
+        """The observed incident: the binary cannot be found."""
         cause = FileNotFoundError(2, 'No such file or directory', 'claude')
 
         with (
-            caplog.at_level(logging.ERROR, logger='shared.usage_gate'),
             patch('asyncio.create_subprocess_exec', side_effect=cause),
             pytest.raises(ProbeSpawnError) as excinfo,
         ):
-            await gate._run_probe(acct)
+            await run_probe(token='tok', config_dir=tmp_path)
 
-        assert excinfo.value.binary == 'claude'
+        assert excinfo.value.binary == probe_argv()[0]
         assert isinstance(excinfo.value.cause, FileNotFoundError)
 
-        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert errors, (
-            'a spawn fault must be logged at ERROR, not the WARNING an '
-            'ordinary probe failure gets — it is an operator action item'
-        )
-        rendered = ' '.join(r.getMessage() for r in errors)
-        assert acct.name in rendered, rendered
+    async def test_the_gate_logs_a_spawn_fault_at_error_naming_binary_and_cause(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """A spawn fault is logged at ERROR, not the WARNING an ordinary probe
+        failure gets — it is an operator action item."""
+        binary = break_probe_cli(tmp_path, monkeypatch)
+        recorder = SleepRecorder(returns=1).install(monkeypatch)
+        gate = make_gate(['a'], wait_for_reset=True)
+        try:
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await recorder.wait_parked()
+        finally:
+            await gate.shutdown()
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert errors, 'a spawn fault must be logged at ERROR'
+        rendered = ' '.join(errors)
+        assert 'Account a' in rendered, rendered
+        assert binary in rendered, rendered
         assert 'No such file or directory' in rendered, rendered
 
     @pytest.mark.parametrize(
@@ -1106,7 +674,7 @@ class TestRunProbeSpawnFault:
         ],
         ids=['permission-denied', 'not-a-directory'],
     )
-    async def test_every_oserror_at_spawn_is_a_spawn_fault(self, cause):
+    async def test_every_oserror_at_spawn_is_a_spawn_fault(self, cause, tmp_path):
         """Not just ENOENT.
 
         A non-executable binary (chmod loss) and a broken self-update symlink
@@ -1115,29 +683,26 @@ class TestRunProbeSpawnFault:
         about the account's capacity. Enumerating errnos would leave the next
         variant silently classified as a cap.
         """
-        gate, acct = await self._make_probing_gate()
-
         with (
             patch('asyncio.create_subprocess_exec', side_effect=cause),
             pytest.raises(ProbeSpawnError) as excinfo,
         ):
-            await gate._run_probe(acct)
+            await run_probe(token='tok', config_dir=tmp_path)
 
         assert excinfo.value.cause is cause
-        assert excinfo.value.binary == 'claude'
+        assert excinfo.value.binary == probe_argv()[0]
 
-    # --- DOES NOT RAISE: the probe ran, so its bool verdict stands ---
+    # --- DOES NOT RAISE: the probe ran, so its verdict stands ---
 
     @pytest.mark.filterwarnings('error::pytest.PytestUnraisableExceptionWarning')
-    async def test_timeout_is_not_a_spawn_fault(self):
-        """THE ORDERING TRAP. A 30s probe timeout still returns False.
+    async def test_timeout_is_not_a_spawn_fault(self, tmp_path):
+        """THE ORDERING TRAP. A 30s probe timeout is still NOT_SERVED.
 
         `TimeoutError` IS an `OSError` subclass, so this is the single test
         that distinguishes the split-try fix from the tempting one-line
         `except OSError` added to the combined try. If it ever goes red with a
         ProbeSpawnError, the OSError arm has drifted onto the read.
         """
-        gate, acct = await self._make_probing_gate()
         proc = _make_mock_proc(returncode=0, stdout=b'ok')
 
         async def fake_wait_for(coro, *args, **kwargs):
@@ -1146,14 +711,15 @@ class TestRunProbeSpawnFault:
 
         with (
             patch('asyncio.create_subprocess_exec', return_value=proc),
-            patch('shared.usage_gate.asyncio.wait_for', side_effect=fake_wait_for),
+            patch('shared.account_probe.asyncio.wait_for', side_effect=fake_wait_for),
         ):
-            result = await gate._run_probe(acct)
+            verdict = await run_probe(token='tok', config_dir=tmp_path)
 
-        assert result is False
+        assert verdict.finding is ProbeFinding.NOT_SERVED
+        assert verdict.reason == 'probe timed out'
 
-    async def test_broken_pipe_during_read_is_not_a_spawn_fault(self):
-        """A mid-read BrokenPipeError (also an OSError) still returns False.
+    async def test_broken_pipe_during_read_is_not_a_spawn_fault(self, tmp_path):
+        """A mid-read BrokenPipeError (also an OSError) is still NOT_SERVED.
 
         The spawn SUCCEEDED here, so the probe ran; whatever broke afterwards
         is not evidence that the host cannot start `claude`. Latching the
@@ -1163,10 +729,9 @@ class TestRunProbeSpawnFault:
         The verdict is only half of it: the spawn succeeded, so a live
         `claude` is sitting in its own session (`start_new_session=True`) and
         the generic read-side handler must reap it exactly as the timeout and
-        cancellation handlers do. Asserting only `result is False` would
-        bless a leaked process group (task 4512 review).
+        cancellation handlers do. Asserting only the verdict would bless a
+        leaked process group (task 4512 review).
         """
-        gate, acct = await self._make_probing_gate()
         proc = MagicMock()
         proc.returncode = None  # still running: the read failed, not the child
         proc.pid = 4512
@@ -1177,13 +742,13 @@ class TestRunProbeSpawnFault:
         with (
             patch('asyncio.create_subprocess_exec', return_value=proc),
             patch(
-                'shared.usage_gate.terminate_process_group',
+                'shared.account_probe.terminate_process_group',
                 new_callable=AsyncMock,
             ) as mock_terminate,
         ):
-            result = await gate._run_probe(acct)
+            verdict = await run_probe(token='tok', config_dir=tmp_path)
 
-        assert result is False
+        assert verdict.finding is ProbeFinding.NOT_SERVED
         mock_terminate.assert_awaited_once()
         call = mock_terminate.await_args
         assert call is not None
@@ -1191,34 +756,30 @@ class TestRunProbeSpawnFault:
         assert call.args[1] == proc.pid, 'the pgid captured at spawn, not a re-read one'
         assert call.kwargs == {'grace_secs': 5.0}
 
-    async def test_non_oserror_at_spawn_is_not_a_spawn_fault(self):
-        """A RuntimeError from the spawn still returns False.
+    async def test_non_oserror_at_spawn_is_not_a_spawn_fault(self, tmp_path):
+        """A RuntimeError from the spawn is still NOT_SERVED.
 
         The reclassification is scoped to OSError specifically. A caller-side
         bug or a mocking accident must not masquerade as a host fault and
         latch the gate unhealthy.
         """
-        gate, acct = await self._make_probing_gate()
-
         with patch(
             'asyncio.create_subprocess_exec',
             side_effect=RuntimeError('not an OSError'),
         ):
-            result = await gate._run_probe(acct)
+            verdict = await run_probe(token='tok', config_dir=tmp_path)
 
-        assert result is False
+        assert verdict.finding is ProbeFinding.NOT_SERVED
 
-    async def test_cancelled_error_still_propagates(self):
-        """CancelledError must keep propagating past the new OSError arm.
+    async def test_cancelled_error_still_propagates(self, tmp_path):
+        """CancelledError must keep propagating past the OSError arm.
 
         `asyncio.CancelledError` derives from BaseException, so it cannot be
-        caught by `except OSError` — but the spawn's new arm sits ahead of
-        every existing handler, so the shutdown-drain contract
-        (`UsageGate.shutdown()` waits on this task) is re-pinned here rather
-        than assumed.
+        caught by `except OSError` — but the spawn's arm sits ahead of
+        every other handler, so the shutdown-drain contract
+        (`UsageGate.shutdown()` waits on the probe's task) is re-pinned here
+        rather than assumed.
         """
-        gate, acct = await self._make_probing_gate()
-
         async def cancel_exec(*args, **kwargs):
             raise asyncio.CancelledError()
 
@@ -1226,60 +787,56 @@ class TestRunProbeSpawnFault:
             patch('asyncio.create_subprocess_exec', side_effect=cancel_exec),
             pytest.raises(asyncio.CancelledError),
         ):
-            await gate._run_probe(acct)
+            await run_probe(token='tok', config_dir=tmp_path)
 
 
-async def _drive_loop(
-    gate: UsageGate,
-    acct: AccountState,
-    *,
-    max_sleeps: int,
-) -> list[float]:
-    """Run `_account_resume_probe_loop` for a bounded number of iterations.
-
-    Same fake-clock shape as `TestProbeLoopBackoff._run_single_iteration`:
-    `asyncio.sleep` is replaced by a capture that never really waits, and the
-    account is uncapped on the last one so the loop's own `if not acct.capped:
-    return` terminates it. A persistently spawn-faulting probe would otherwise
-    loop forever — which is precisely the production symptom under test.
-
-    Note the off-by-one this shape implies: the uncapping sleep is followed by
-    the capped-check and a return, so N sleeps drive N-1 probes.
-    """
-    captured: list[float] = []
-    original_sleep = asyncio.sleep
-
-    async def capture_sleep(duration: float) -> None:
-        captured.append(duration)
-        if len(captured) >= max_sleeps:
-            acct.capped = False
-        await original_sleep(0)
-
-    with patch('asyncio.sleep', side_effect=capture_sleep):
-        await asyncio.wait_for(gate._account_resume_probe_loop(acct), timeout=5)
-    return captured
+_T = _SPAWN_FAULT_THRESHOLD
 
 
 def _count_matching(caplog, needle: str) -> int:
     return sum(1 for r in caplog.records if needle in r.getMessage())
 
 
-async def _drain_cost_events(gate: UsageGate) -> None:
-    """Let `_fire_cost_event`'s fire-and-forget tasks reach the writer.
+def _spawn_fault_gate(tmp_path, monkeypatch, names=('a',), **kwargs) -> tuple[UsageGate, str]:
+    """A gate whose probes cannot spawn, on a 1 s base / 8 s ceiling backoff; and that binary."""
+    binary = break_probe_cli(tmp_path, monkeypatch)
+    gate = make_gate(
+        list(names), wait_for_reset=True, probe_interval_secs=1, max_probe_interval_secs=8,
+        **kwargs,
+    )
+    return gate, binary
 
-    `_fire_cost_event` schedules `_write_cost_event` via `loop.create_task`
-    and returns immediately, so asserting on the writer straight after the
-    loop would race it — and race it in the direction that makes a missing
-    event look like a correctly-suppressed one.
+
+class _LoopScript:
+    """A SleepRecorder for *gate*'s probe loops that samples the gate at every wait it lets pass.
+
+    ``latch[i]`` and ``capped[i]`` are ``probe_infra_fault`` and
+    ``capped_account_names`` at sleep *i* (counted across every loop, parked
+    sleeps included), which for a single loop is the state after *i* probes.
+    ``actions[i]`` then runs, before the probe that follows: the binary
+    swapped, the clock reaching a reset. Raise ``recorder.returns`` to let a
+    loop started later run further.
     """
-    for _ in range(5):
-        if not gate._background_tasks:
-            return
-        await asyncio.gather(*list(gate._background_tasks))
 
+    def __init__(
+        self,
+        gate: UsageGate,
+        monkeypatch,
+        *,
+        returns: int,
+        actions: dict[int, Callable[[], object]] | None = None,
+    ) -> None:
+        self.gate = gate
+        self.actions = actions or {}
+        self.latch: dict[int, str | None] = {}
+        self.capped: dict[int, tuple[str, ...]] = {}
+        self.recorder = SleepRecorder(returns=returns, on_sleep=self._on_sleep).install(monkeypatch)
 
-def _events_of(mock_write, event_type: str) -> list[tuple]:
-    return [c[0] for c in mock_write.call_args_list if c[0][1] == event_type]
+    def _on_sleep(self, index: int) -> None:
+        self.latch[index] = self.gate.probe_infra_fault
+        self.capped[index] = self.gate.capped_account_names
+        if index in self.actions:
+            self.actions[index]()
 
 
 class TestProbeInfraFaultLatch:
@@ -1295,28 +852,19 @@ class TestProbeInfraFaultLatch:
     transient and must clear; a window counter would still latch on three
     errors interleaved with successes, which is a flaky host, not one that
     cannot start the binary at all.
+
+    Each failure here is one iteration of the resume loop the gate starts on
+    a cap, against a CLAUDE_BINARY that does not exist.
     """
-
-    def _fresh(self) -> tuple[UsageGate, AccountState]:
-        """A gate whose account is CAPPED — i.e. actually running a probe loop.
-
-        The phase is not incidental: `_note_probe_spawn_failure` only
-        ACCUMULATES for an account that can still produce a probe to clear the
-        count (task 4512 review), so driving it against the default AVAILABLE
-        account would exercise a state the production callers never reach —
-        `_account_resume_probe_loop` runs `while acct.capped` and
-        `_auth_reprobe_loop` runs `while acct.auth_failed`.
-        """
-        gate = make_gate(['a'])
-        return gate, _capped_account(gate)
 
     def test_fresh_gate_reports_no_fault(self):
         gate = make_gate(['a', 'b'])
 
         assert gate.probe_infra_fault is None
-        assert [a.probe_spawn_failures for a in gate._accounts] == [0, 0]
 
-    def test_below_threshold_counts_and_logs_but_does_not_latch(self, caplog):
+    async def test_below_threshold_logs_every_fault_but_does_not_latch(
+        self, tmp_path, monkeypatch, caplog,
+    ):
         """Loud immediately; latched only at the threshold.
 
         The two are separate on purpose. Every spawn fault is an ERROR the
@@ -1324,90 +872,114 @@ class TestProbeInfraFaultLatch:
         is the durable "an operator must fix this host" claim, and staking that
         on a single failure would flap.
         """
-        gate, acct = self._fresh()
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(gate, monkeypatch, returns=_T - 1)
+        try:
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await script.recorder.wait_parked()
 
-        with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
-            for expected_count in range(1, _SPAWN_FAULT_THRESHOLD):
-                gate._note_probe_spawn_failure(acct, _spawn_fault())
-                assert acct.probe_spawn_failures == expected_count
-                assert gate.probe_infra_fault is None, (
-                    f'latched after {expected_count} failure(s); the threshold '
-                    f'is {_SPAWN_FAULT_THRESHOLD}'
-                )
+            assert gate.probe_infra_fault is None, (
+                f'latched after {_T - 1} failure(s); the threshold is {_T}'
+            )
+            assert set(script.latch.values()) == {None}
+            assert spawn_fault_log(caplog, 'a') == list(range(1, _T)), (
+                'every spawn fault must log at ERROR, not only the latching one'
+            )
+        finally:
+            await gate.shutdown()
 
-        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(errors) == _SPAWN_FAULT_THRESHOLD - 1, (
-            'every spawn fault must log at ERROR, not only the latching one'
-        )
+    async def test_threshold_arms_the_latch_naming_binary_and_cause(self, tmp_path, monkeypatch):
+        gate, binary = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(gate, monkeypatch, returns=_T)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await script.recorder.wait_parked()
 
-    def test_threshold_arms_the_latch_naming_binary_and_cause(self, caplog):
-        gate, acct = self._fresh()
+            assert set(script.latch.values()) == {None}
+            fault = gate.probe_infra_fault
+            assert isinstance(fault, str) and fault, (
+                f'expected a latched description after {_T} consecutive spawn '
+                f'failures, got {fault!r}'
+            )
+            assert binary in fault, fault
+            assert 'No such file or directory' in fault, fault
+            assert f'{_T} consecutive' in fault, fault
+        finally:
+            await gate.shutdown()
 
-        with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
-            for _ in range(_SPAWN_FAULT_THRESHOLD):
-                gate._note_probe_spawn_failure(acct, _spawn_fault())
-
-        fault = gate.probe_infra_fault
-        assert isinstance(fault, str) and fault, (
-            f'expected a latched description after {_SPAWN_FAULT_THRESHOLD} '
-            f'consecutive spawn failures, got {fault!r}'
-        )
-        assert 'claude' in fault, fault
-        assert 'No such file or directory' in fault, fault
-
-    def test_a_probe_that_ran_clears_the_counter_and_the_latch(self):
+    async def test_a_probe_that_ran_clears_the_latch(self, tmp_path, monkeypatch):
         """Recovery is proof-based: the binary is resolvable again.
 
-        A probe that returned at all — True or False — spawned, so the host
-        fault is over. Nothing else clears the latch; it is explicitly NOT
-        time-based, because no amount of waiting fixes a missing binary.
+        A probe that returned at all — served or not — spawned, so the host
+        fault is over: here the binary comes back and the probe is not served,
+        so the account stays CAPPED and the latch still clears. Nothing else
+        clears the latch; it is explicitly NOT time-based, because no amount
+        of waiting fixes a missing binary.
         """
-        gate, acct = self._fresh()
-        for _ in range(_SPAWN_FAULT_THRESHOLD):
-            gate._note_probe_spawn_failure(acct, _spawn_fault())
-        assert gate.probe_infra_fault is not None
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(
+            gate, monkeypatch, returns=_T + 1,
+            actions={_T: lambda: pin_inert_probe_cli(tmp_path, monkeypatch)},
+        )
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await script.recorder.wait_parked()
 
-        gate._clear_probe_spawn_failures(acct)
+            assert script.latch[_T] is not None
+            assert gate.probe_infra_fault is None
+            assert gate.capped_account_names == ('a',)
+        finally:
+            await gate.shutdown()
 
-        assert acct.probe_spawn_failures == 0
-        assert gate.probe_infra_fault is None
+    async def test_non_consecutive_failures_never_latch(self, tmp_path, monkeypatch, caplog):
+        """fault x (T-1), a probe that ran, fault x (T-1) -> still None.
 
-    def test_non_consecutive_failures_never_latch(self):
-        """note, note, clear, note, note -> still None.
-
-        Four failures total, more than the threshold, but never three in a
+        More failures in total than the threshold, but never that many in a
         row. This is what makes the counter CONSECUTIVE rather than windowed.
         """
-        gate, acct = self._fresh()
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(
+            gate, monkeypatch, returns=2 * _T - 1,
+            actions={
+                _T - 1: lambda: pin_inert_probe_cli(tmp_path, monkeypatch),
+                _T: lambda: break_probe_cli(tmp_path, monkeypatch),
+            },
+        )
+        try:
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await script.recorder.wait_parked()
 
-        gate._note_probe_spawn_failure(acct, _spawn_fault())
-        gate._note_probe_spawn_failure(acct, _spawn_fault())
-        gate._clear_probe_spawn_failures(acct)
-        gate._note_probe_spawn_failure(acct, _spawn_fault())
-        gate._note_probe_spawn_failure(acct, _spawn_fault())
+            assert gate.probe_infra_fault is None
+            assert spawn_fault_log(caplog, 'a') == [*range(1, _T), *range(1, _T)]
+        finally:
+            await gate.shutdown()
 
-        assert gate.probe_infra_fault is None
-        assert acct.probe_spawn_failures == _SPAWN_FAULT_THRESHOLD - 1
-
-    def test_counters_are_per_account(self):
+    async def test_counters_are_per_account(self, tmp_path, monkeypatch, caplog):
         """Matching the observed incident, where all six accounts fault.
 
         Each account runs its own probe loop, so a shared counter would reach
-        the threshold in a third of the time on a six-account fleet and make
-        the threshold mean something different per deployment size.
+        the threshold in a fraction of the time on a multi-account fleet and
+        make the threshold mean something different per deployment size. Here
+        `a` faults T-1 times and then `b` once: T faults in all, no latch.
         """
-        gate = make_gate(['a', 'b'])
-        acct_a, acct_b = gate._accounts
-        acct_a.capped = True
-        acct_b.capped = True
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch, names=('a', 'b'))
+        script = _LoopScript(gate, monkeypatch, returns=_T - 1)
+        try:
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await script.recorder.wait_parked()
+                # a's loop parked on sleep T-1; b's first sleep is number T.
+                script.recorder.returns = _T + 1
+                drive_to(gate, 'b', AccountPhase.CAPPED)
+                await script.recorder.wait_parked(2)
 
-        gate._note_probe_spawn_failure(acct_a, _spawn_fault())
-        gate._note_probe_spawn_failure(acct_a, _spawn_fault())
-        gate._note_probe_spawn_failure(acct_b, _spawn_fault())
-
-        assert acct_a.probe_spawn_failures == 2
-        assert acct_b.probe_spawn_failures == 1
-        assert gate.probe_infra_fault is None
+            assert spawn_fault_log(caplog, 'a') == list(range(1, _T))
+            assert spawn_fault_log(caplog, 'b') == [1]
+            assert gate.probe_infra_fault is None
+        finally:
+            await gate.shutdown()
 
     def test_new_built_gate_never_raises_attribute_error(self):
         """A gate built via `UsageGate.__new__`, as orchestrator tests build one.
@@ -1438,24 +1010,21 @@ class TestProbeInfraFaultLatch:
 
 
 class TestStaleSpawnFailureCounter:
-    """A spawn-failure counter must not outlive the account's probing phase.
+    """A spawn-failure count must not outlive the account's probing phase.
 
-    Task 4512 review finding. `probe_spawn_failures` counts CONSECUTIVE
-    failures to SPAWN a probe, and only CAPPED/AUTH_FAILED accounts spawn
-    probes at all (`_account_resume_probe_loop` and `_reprobe_account`
-    respectively). But it was zeroed ONLY by `_clear_probe_spawn_failures` —
-    i.e. by a probe that actually RAN for that same account — and an account
+    Task 4512 review finding. The count is of CONSECUTIVE failures to SPAWN a
+    probe, and only CAPPED/AUTH_FAILED accounts spawn probes at all (the
+    resume loop and the auth re-probe respectively). It used to be zeroed
+    ONLY by a probe that actually RAN for that same account, and an account
     can leave the probing phases without ever running another probe:
 
-    - `_refresh_capped_accounts` takes CAPPED -> PROBING purely on
-      `now >= acct.resets_at` (a `resets_at` written by the ORIGINAL genuine
-      cap detection, which the spawn-fault branch deliberately never
-      touches); `_account_resume_probe_loop` then exits at its
-      `if not acct.capped: return` without clearing anything.
-    - `_on_sighup_async` force-resets every non-AUTH_FAILED account to
-      AVAILABLE.
+    - the clock takes CAPPED -> PROBING purely on its reset (a reset written
+      by the ORIGINAL genuine cap detection, which the spawn-fault branch
+      deliberately never touches), and the resume loop then exits without
+      clearing anything;
+    - SIGHUP force-resets every non-AUTH_FAILED account to AVAILABLE.
 
-    The counter left behind is stale forever, because the account will never
+    A count left behind is stale forever, because the account will never
     probe again to zero it, and it breaks the latch in BOTH directions:
 
     1. it pins `probe_infra_fault` non-None long after the host is fixed,
@@ -1465,380 +1034,259 @@ class TestStaleSpawnFailureCounter:
        own comment promises `_SPAWN_FAULT_THRESHOLD` CONSECUTIVE failures.
     """
 
-    def _capped_gate(self, names: list[str]) -> tuple[UsageGate, AccountState]:
-        gate = make_gate(names)
-        return gate, _capped_account(gate)
-
-    def test_recovery_edge_resets_the_counter(self):
-        """CAPPED -> PROBING is recovery: the pending run of failures is over.
-
-        This is the exact edge `_refresh_capped_accounts` takes when
-        `resets_at` elapses, and the one that stranded the counter.
-        """
-        gate, acct = self._capped_gate(['a'])
-
-        for _ in range(_SPAWN_FAULT_THRESHOLD - 1):
-            gate._note_probe_spawn_failure(acct, _spawn_fault())
-        assert acct.probe_spawn_failures == _SPAWN_FAULT_THRESHOLD - 1
-
-        gate._transition(acct, AccountPhase.PROBING)
-
-        assert acct.probe_spawn_failures == 0, (
-            'an account that left the probing phases cannot produce another '
-            'probe to zero this counter, so leaving it set strands it forever'
+    async def test_leaving_the_blocked_set_on_the_clock_clears_the_latch(
+        self, tmp_path, monkeypatch,
+    ):
+        """Consequence 1: `a` latched, then left CAPPED on the clock without
+        another probe; it can never produce the probe that would clear its
+        count, so the latch must not stay armed on it."""
+        resets_at = reset_ahead(timedelta(hours=1))
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(
+            gate, monkeypatch, returns=_T + 1,
+            actions={_T: lambda: gate.reopen_expired_caps(now=resets_at)},
         )
+        watch = TaskWatch()
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=resets_at)
+            await watch.settle()
 
-    def test_a_stale_counter_must_not_latch_a_later_transient_error(self):
-        """Consequence 2, driven through the real recovery path.
+            assert script.latch[_T] is not None
+            assert account(gate, 'a').phase is AccountPhase.PROBING
+            assert gate.probe_infra_fault is None, (
+                'an account that left the probing phases cannot produce another '
+                'probe to zero its count, so leaving it counted pins the latch'
+            )
+        finally:
+            await gate.shutdown()
 
-        The count is deliberately reached by `_note_probe_spawn_failure` and
-        cleared by a real `_transition`, never by assigning the field: the
-        bug is that the REAL edges leave it behind.
-        """
-        gate, acct = self._capped_gate(['a'])
-
-        for _ in range(_SPAWN_FAULT_THRESHOLD - 1):
-            gate._note_probe_spawn_failure(acct, _spawn_fault())
-        gate._transition(acct, AccountPhase.PROBING)  # recovery
-        gate._transition(acct, AccountPhase.CAPPED)  # a fresh, unrelated cap much later
-
-        gate._note_probe_spawn_failure(acct, _spawn_fault())
-
-        assert acct.probe_spawn_failures == 1
-        assert gate.probe_infra_fault is None, (
-            f'one spawn error after a recovery latched the gate; '
-            f'_SPAWN_FAULT_THRESHOLD is {_SPAWN_FAULT_THRESHOLD} CONSECUTIVE '
-            f'failures, and the run before the recovery is not consecutive '
-            f'with this one'
+    async def test_a_stale_counter_must_not_latch_a_later_transient_error(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """Consequence 2, driven through the real recovery path: T-1 faults,
+        the clock reopens the cap, a fresh unrelated cap, one fault."""
+        resets_at = reset_ahead(timedelta(hours=1))
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(
+            gate, monkeypatch, returns=_T + 1,
+            actions={_T - 1: lambda: gate.reopen_expired_caps(now=resets_at)},
         )
+        watch = TaskWatch()
+        try:
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=resets_at)
+                await watch.settle()  # the recovery ended the first loop
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await script.recorder.wait_parked()
 
-    def test_a_stale_counter_must_not_pin_the_latch_unhealthy(self):
-        """Consequence 1: the gate reports UNHEALTHY after the host is fixed."""
-        gate, acct_a = self._capped_gate(['a', 'b'])
-        acct_b = gate._accounts[1]
+            assert spawn_fault_log(caplog, 'a') == [*range(1, _T), 1]
+            assert gate.probe_infra_fault is None, (
+                f'one spawn error after a recovery latched the gate; '
+                f'_SPAWN_FAULT_THRESHOLD is {_T} CONSECUTIVE failures, and the '
+                f'run before the recovery is not consecutive with this one'
+            )
+        finally:
+            await gate.shutdown()
 
-        for _ in range(_SPAWN_FAULT_THRESHOLD):
-            gate._note_probe_spawn_failure(acct_a, _spawn_fault())
-        assert gate.probe_infra_fault is not None
-
-        # `a` leaves CAPPED the way _refresh_capped_accounts does — on the
-        # clock, without ever running another probe.
-        gate._transition(acct_a, AccountPhase.PROBING)
-
-        # `b`'s probe spawned fine, so the binary is demonstrably resolvable.
-        gate._clear_probe_spawn_failures(acct_b)
-
-        assert gate.probe_infra_fault is None, (
-            "the only account still probing has proven it can spawn; the "
-            "latch is held open solely by a non-probing account's stale count"
-        )
-
-    def test_counter_survives_edges_inside_the_blocked_set(self):
-        """AUTH_FAILED -> CAPPED preserves it: both phases still spawn probes.
+    async def test_counter_survives_edges_inside_the_blocked_set(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """AUTH_FAILED -> CAPPED keeps the count: both phases still spawn probes.
 
         The guard against fixing this too broadly. Recovery is "left the
-        blocked SET", not "left CAPPED" — an account moving between the two
+        blocked SET", not "left CAPPED": an account moving between the two
         blocked phases keeps producing probe evidence, so the run of
-        consecutive failures must keep accumulating across that edge.
+        consecutive failures keeps accumulating across that edge. Here the
+        auth re-probe faults T-1 times, a cap observed on a lease an in-flight
+        call took before the auth failure moves the account to CAPPED, and the
+        resume loop's first fault is number T and latches.
         """
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        acct.auth_failed = True
+        isolate_dotenv(monkeypatch)
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch, auth_reprobe_secs=1)
+        script = _LoopScript(gate, monkeypatch, returns=_T - 1)
+        held = held_lease(gate, 'a')
+        try:
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+                await script.recorder.wait_parked()
+                assert gate.probe_infra_fault is None
+                # The auth loop parked on sleep T-1; the resume loop's first is number T.
+                script.recorder.returns = _T + 1
+                decision = InvokeSlot(gate, held).observe(
+                    failed_attempt("You've hit your usage limit"),
+                )
+                assert decision.verdict is AccountVerdict.CAPPED
+                await script.recorder.wait_parked(2)
 
-        for _ in range(_SPAWN_FAULT_THRESHOLD - 1):
-            gate._note_probe_spawn_failure(acct, _spawn_fault())
-
-        gate._transition(acct, AccountPhase.CAPPED)
-
-        assert acct.probe_spawn_failures == _SPAWN_FAULT_THRESHOLD - 1
-        assert acct.phase is AccountPhase.CAPPED
+            assert account(gate, 'a').phase is AccountPhase.CAPPED
+            assert spawn_fault_log(caplog, 'a') == list(range(1, _T + 1))
+            assert gate.probe_infra_fault is not None
+        finally:
+            await gate.shutdown()
 
     def test_capped_to_auth_failed_is_not_a_reachable_edge(self):
         """Why the test above can only exercise one direction of that pair.
 
-        `_LEGAL_TRANSITIONS[CAPPED]` is `{PROBING}` alone, so the CAPPED ->
-        AUTH_FAILED direction is unreachable through the sole phase writer
-        and needs no counter behaviour of its own. Pinned here so a later
-        widening of the transition table is forced back through this class.
+        The phase machine has no CAPPED -> AUTH_FAILED edge, so that direction
+        needs no counter behaviour of its own. Pinned here so a later widening
+        of the transition table is forced back through this class.
         """
-        gate, acct = self._capped_gate(['a'])
-        gate._note_probe_spawn_failure(acct, _spawn_fault())
+        assert not is_legal_edge(AccountPhase.CAPPED, AccountPhase.AUTH_FAILED)
+        assert is_legal_edge(AccountPhase.AUTH_FAILED, AccountPhase.CAPPED)
 
-        with pytest.raises(IllegalTransitionError):
-            gate._transition(acct, AccountPhase.AUTH_FAILED)
-
-        assert acct.phase is AccountPhase.CAPPED
-        assert acct.probe_spawn_failures == 1
-
-    def test_a_still_blocked_account_with_a_live_counter_blocks_the_clear(self):
+    @pytest.mark.parametrize(
+        'holder', [AccountPhase.CAPPED, AccountPhase.AUTH_FAILED], ids=['capped', 'auth-failed'],
+    )
+    async def test_a_still_blocked_account_with_a_live_counter_blocks_the_clear(
+        self, tmp_path, monkeypatch, holder,
+    ):
         """Regression control: recovery must not become "any good probe wins".
 
-        `a` genuinely still cannot spawn, so one good probe on `b` says
-        nothing about `a` and the latch must hold. This pins that the fix
-        does not overshoot into clearing on the first successful probe
-        anywhere on the fleet.
+        `a` (CAPPED, or AUTH_FAILED: both still probe, so both keep a vote)
+        latched the gate. The binary then comes back and `b`'s probe runs; that
+        says nothing about `a`, whose run of failures has not ended, so the
+        latch must hold. This pins that the fix does not overshoot into
+        clearing on the first successful probe anywhere on the fleet.
         """
-        gate, acct_a = self._capped_gate(['a', 'b'])
-        acct_b = gate._accounts[1]
-        acct_b.capped = True
+        isolate_dotenv(monkeypatch)
+        gate, _ = _spawn_fault_gate(
+            tmp_path, monkeypatch, names=('a', 'b'), auth_reprobe_secs=1,
+        )
+        script = _LoopScript(gate, monkeypatch, returns=_T)
+        try:
+            drive_to(gate, 'a', holder)
+            await script.recorder.wait_parked()
+            assert gate.probe_infra_fault is not None
 
-        for _ in range(_SPAWN_FAULT_THRESHOLD):
-            gate._note_probe_spawn_failure(acct_a, _spawn_fault())
-        assert gate.probe_infra_fault is not None
-        gate._note_probe_spawn_failure(acct_b, _spawn_fault())
+            working = pin_inert_probe_cli(tmp_path, monkeypatch)
+            # a's loop parked on sleep T; b's first sleep is number T+1.
+            script.recorder.returns = _T + 2
+            drive_to(gate, 'b', AccountPhase.CAPPED)
+            await script.recorder.wait_parked(2)
 
-        gate._clear_probe_spawn_failures(acct_b)
+            assert len(working.recorded_argv()) == 1, "b's probe must really have run"
+            assert gate.probe_infra_fault is not None
+        finally:
+            await gate.shutdown()
 
-        assert acct_b.probe_spawn_failures == 0
-        assert acct_a.probe_spawn_failures == _SPAWN_FAULT_THRESHOLD
-        assert gate.probe_infra_fault is not None
-
-    async def test_sighup_hard_reset_clears_every_counter_and_the_latch(self):
+    async def test_sighup_against_a_still_broken_host_restarts_the_count(
+        self, tmp_path, monkeypatch,
+    ):
         """An operator "refresh everything" must not stay latched on evidence
-        it just discarded.
+        it just discarded, nor re-latch early on it.
 
-        `_reprobe_account` is what is stubbed here, NOT `_run_probe`: a probe
-        that RAN would zero the counters through `_clear_probe_spawn_failures`
-        and mask the thing under test. What must hold is that the hard reset
-        ITSELF discards the counts, since after it no account is in a phase
-        that would ever produce another probe to clear them.
+        `a` latched; the operator sends SIGHUP while the binary is still
+        missing. The hard reset leaves every account AVAILABLE, so the
+        fan-out re-probes' faults are not counted (see
+        `TestSighupSpawnFailureCounter`), and the latch clears. A fresh cap
+        then has to re-establish the fault from scratch: T-1 faults leave the
+        latch clear, the T-th arms it.
         """
-        gate = make_gate(['a', 'b'])
-        acct_a, acct_b = gate._accounts
-        acct_a.capped = True  # exits the blocked set on the SIGHUP edge
-        # acct_b stays AVAILABLE: a force=True self-loop, which the
-        # edge-specific bookkeeping does not cover.
+        isolate_dotenv(monkeypatch)
+        sighup = capture_sighup(monkeypatch)
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch, names=('a', 'b'))
+        script = _LoopScript(gate, monkeypatch, returns=_T)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await script.recorder.wait_parked()
+            assert gate.probe_infra_fault is not None
 
-        for _ in range(_SPAWN_FAULT_THRESHOLD):
-            gate._note_probe_spawn_failure(acct_a, _spawn_fault())
-        gate._note_probe_spawn_failure(acct_b, _spawn_fault())
-        assert gate.probe_infra_fault is not None
+            await sighup(gate)
 
-        gate._reprobe_account = AsyncMock(return_value=None)
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
+            assert [snap.phase for snap in gate.account_snapshot()] == [AccountPhase.AVAILABLE] * 2
+            assert gate.probe_infra_fault is None
 
-        assert [a.probe_spawn_failures for a in gate._accounts] == [0, 0]
-        assert gate.probe_infra_fault is None
+            # a's first loop parked on sleep T; the fresh loop's first is T+1.
+            script.recorder.returns = 2 * _T + 1
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await script.recorder.wait_parked(2)
 
-    async def test_sighup_against_a_still_broken_host_restarts_the_count(self):
-        """The same SIGHUP end to end, with the real `_reprobe_account`.
-
-        The operator refreshes while the binary is still missing. Every
-        account's run of failures restarts from the reset, so the fault has
-        to be re-established from scratch rather than re-latching instantly
-        on counts the SIGHUP already invalidated.
-
-        The post-SIGHUP counts are ZERO, not one (task 4512 review). The
-        fan-out reprobe does fault on every account, but by then the hard
-        reset has left them all AVAILABLE, and `_note_probe_spawn_failure`
-        no longer accumulates for an account with no probe loop to clear the
-        count again — see `TestSighupSpawnFailureCounter` for why a residue
-        of 1 was itself a stale counter.
-        """
-        gate = make_gate(['a', 'b'])
-        acct_a, acct_b = gate._accounts
-        acct_a.capped = True
-
-        for _ in range(_SPAWN_FAULT_THRESHOLD):
-            gate._note_probe_spawn_failure(acct_a, _spawn_fault())
-        for _ in range(_SPAWN_FAULT_THRESHOLD - 1):
-            gate._note_probe_spawn_failure(acct_b, _spawn_fault())
-        assert gate.probe_infra_fault is not None
-
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
-
-        assert gate._run_probe.await_count == 2, (
-            'both accounts must really have been reprobed — a SIGHUP that '
-            'never reached _reprobe_account would zero the counts trivially'
-        )
-        assert [a.probe_spawn_failures for a in gate._accounts] == [0, 0]
-        assert gate.probe_infra_fault is None, (
-            'a single post-reset spawn failure must not re-arm a latch the '
-            'operator-driven reset had just cleared'
-        )
-
-    # --- Only accounts that can still PRODUCE evidence may veto a clear ----
-    #
-    # Defence in depth ALONGSIDE the reset above, not instead of it. Three
-    # guards now share the same rule — `probe_spawn_failures` is a
-    # PROBING-PHASE quantity — and none subsumes the others:
-    #
-    # 1. `_transition`'s reset stops a stale counter being LEFT BEHIND when a
-    #    still-counting account leaves the blocked set.
-    # 2. `_note_probe_spawn_failure`'s accumulate-side guard stops one being
-    #    CREATED on an account that has no probe loop at all — the
-    #    `_on_sighup_async` fan-out, which reprobes AVAILABLE accounts and so
-    #    is invisible to (1) (see `TestSighupSpawnFailureCounter`).
-    # 3. The narrowed clear-side vote below stops a stale counter that exists
-    #    ANYWAY — reached through a future exit path that bypasses
-    #    `_transition`, or a `UsageGate.__new__` fixture that assigns its
-    #    fields by hand — from pinning the latch UNHEALTHY forever.
-
-    def _orphan_counter_gate(
-        self, orphan_phase: AccountPhase
-    ) -> tuple[UsageGate, AccountState, AccountState]:
-        """Gate where `a` holds an orphaned counter in *orphan_phase* and `b`,
-        CAPPED, has just armed the latch.
-
-        `a`'s count is assigned DIRECTLY, deliberately bypassing `_transition`:
-        it stands in for a counter that exists anyway, which is exactly the
-        case the reset in the sole phase writer cannot police.
-        """
-        gate = make_gate(['a', 'b'])
-        acct_a, acct_b = gate._accounts
-        acct_a.phase = orphan_phase
-        acct_a.probe_spawn_failures = _SPAWN_FAULT_THRESHOLD - 1
-
-        acct_b.capped = True
-        for _ in range(_SPAWN_FAULT_THRESHOLD):
-            gate._note_probe_spawn_failure(acct_b, _spawn_fault())
-        assert gate.probe_infra_fault is not None
-        return gate, acct_a, acct_b
-
-    def test_a_non_probing_account_cannot_veto_the_clear(self):
-        """The only account that can still spawn probes has just proven it can.
-
-        `a` is AVAILABLE: it runs neither a resume loop nor an auth re-probe,
-        so it will never spawn a probe to zero its own counter. Letting it
-        vote is what makes the latch unclearable. `probe_infra_fault`'s
-        contract is "None whenever probes CAN spawn", and an account that
-        does not probe says nothing at all about that.
-        """
-        gate, _acct_a, acct_b = self._orphan_counter_gate(AccountPhase.AVAILABLE)
-
-        gate._clear_probe_spawn_failures(acct_b)
-
-        assert gate.probe_infra_fault is None, (
-            'a non-probing account is holding the latch open on a count it '
-            'can never clear, because it will never probe again'
-        )
-
-    def test_narrowing_the_vote_mutates_nobody_else(self):
-        """Who gets a vote changes; nobody else's counter does.
-
-        The guard must not quietly become a fleet-wide zeroing pass — an
-        orphaned count stays visible for diagnosis, it just stops voting.
-        """
-        gate, acct_a, acct_b = self._orphan_counter_gate(AccountPhase.AVAILABLE)
-
-        gate._clear_probe_spawn_failures(acct_b)
-
-        assert acct_b.probe_spawn_failures == 0
-        assert acct_a.probe_spawn_failures == _SPAWN_FAULT_THRESHOLD - 1
-
-    def test_an_auth_failed_account_does_get_a_vote(self):
-        """AUTH_FAILED still probes, so its pending failures are still live.
-
-        `_reprobe_account` -> `_run_probe` runs for an auth-failed account
-        exactly as the resume loop does for a capped one. This pins the
-        narrowing at `capped or auth_failed` rather than `capped` alone —
-        dropping the auth path would take it back out of the accounting
-        surface it was deliberately joined to.
-        """
-        gate, _acct_a, acct_b = self._orphan_counter_gate(AccountPhase.AUTH_FAILED)
-
-        gate._clear_probe_spawn_failures(acct_b)
-
-        assert gate.probe_infra_fault is not None
-
-    def test_a_capped_account_still_gets_a_vote_after_the_narrowing(self):
-        """Belt and braces that the reset and the narrowing compose.
-
-        The regression control above, restated through the narrowed guard:
-        `a` is still CAPPED, still running its resume loop, and still
-        genuinely cannot spawn — so one good probe on `b` must not clear it.
-        """
-        gate, _acct_a, acct_b = self._orphan_counter_gate(AccountPhase.CAPPED)
-
-        gate._clear_probe_spawn_failures(acct_b)
-
-        assert gate.probe_infra_fault is not None
+            assert script.latch[2 * _T] is None, (
+                'a post-reset spawn failure must not re-arm the latch the '
+                'operator-driven reset had just cleared'
+            )
+            assert gate.probe_infra_fault is not None
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio
 class TestSighupSpawnFailureCounter:
-    """SIGHUP on a broken host must leave no counter behind (task 4512 review).
+    """SIGHUP on a broken host must leave no count behind (task 4512 review).
 
-    The one path that reaches `_note_probe_spawn_failure` for an account which
-    is NOT in a probing phase. `_on_sighup_async` force-resets every
-    non-AUTH_FAILED account to AVAILABLE — zeroing `probe_spawn_failures` via
-    `_transition` — and only THEN fans out `_reprobe_account` across all of
-    them. With the host broken, every one of those reprobes raised `ProbeSpawnError` and left an AVAILABLE
-    account holding a count of 1.
+    The one path that reaches the spawn-failure accounting for an account
+    which is NOT in a probing phase. SIGHUP force-resets every
+    non-AUTH_FAILED account to AVAILABLE and only THEN re-probes all of them.
+    With the host broken, every one of those re-probes faulted and used to
+    leave an AVAILABLE account holding a count of 1.
 
-    Nothing could ever clear it: an AVAILABLE account runs neither
-    `_account_resume_probe_loop` (`while acct.capped`) nor `_auth_reprobe_loop`
-    (`while acct.auth_failed`), so it never produces a probe to zero the count,
-    and `_transition`'s compensating reset fires on LEAVING the blocked set —
-    AVAILABLE -> CAPPED is an ENTRY. The residue re-created, in miniature,
-    exactly the defect `TestStaleSpawnFailureCounter` above says it fixed: a
-    later genuine outage latched after `_SPAWN_FAULT_THRESHOLD - 1` real
-    consecutive failures.
+    Nothing could ever clear it: an AVAILABLE account runs neither the resume
+    loop nor the auth re-probe loop, so it never produces a probe to zero the
+    count, and the reset on leaving the blocked set does not fire on
+    AVAILABLE -> CAPPED, an ENTRY. The residue latched a later genuine outage
+    after `_SPAWN_FAULT_THRESHOLD - 1` real consecutive failures.
 
-    The fix narrows the ACCUMULATE side of `_note_probe_spawn_failure` to the
-    same set as the clear-side vote, so a non-probing account never acquires a
-    count in the first place.
+    The fix narrows the accumulate side to the probing phases, so a
+    non-probing account never acquires a count in the first place.
     """
 
     async def _sighup_against_a_broken_host(
-        self, names: list[str],
-    ) -> UsageGate:
-        gate = make_gate(names)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
-        with patch('shared.usage_gate.load_dotenv'):
-            await gate._on_sighup_async()
-        return gate
+        self, tmp_path, monkeypatch, names: tuple[str, ...],
+    ) -> tuple[UsageGate, _LoopScript]:
+        isolate_dotenv(monkeypatch)
+        sighup = capture_sighup(monkeypatch)
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch, names=names)
+        script = _LoopScript(gate, monkeypatch, returns=_T)
+        await sighup(gate)
+        return gate, script
 
-    async def test_sighup_leaves_no_counter_on_an_available_account(self, caplog):
+    async def test_sighup_leaves_no_counter_on_an_available_account(
+        self, tmp_path, monkeypatch, caplog,
+    ):
         """The fault is still ERROR-loud; only the meaningless COUNT is dropped."""
         with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
-            gate = await self._sighup_against_a_broken_host(['a', 'b'])
+            gate, _ = await self._sighup_against_a_broken_host(tmp_path, monkeypatch, ('a', 'b'))
+        try:
+            assert [snap.phase for snap in gate.account_snapshot()] == [AccountPhase.AVAILABLE] * 2
+            assert gate.probe_infra_fault is None
+            errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+            assert _count_matching(caplog, 'NOT counted toward the fault latch') == 2, (
+                'dropping the count must not also drop the ERROR: an operator '
+                'still needs to see that the binary could not be spawned'
+            )
+            assert errors and all('INFRASTRUCTURE FAULT' in m for m in errors), errors
+            assert spawn_fault_log(caplog, 'a') == [None]
+            assert spawn_fault_log(caplog, 'b') == [None]
+        finally:
+            await gate.shutdown()
 
-        assert [a.phase for a in gate._accounts] == [AccountPhase.AVAILABLE] * 2
-        assert [a.probe_spawn_failures for a in gate._accounts] == [0, 0], (
-            'a SIGHUP-driven reprobe left a count on an account that runs no '
-            'probe loop, so nothing will ever clear it'
-        )
-        assert gate.probe_infra_fault is None
-        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(errors) == 2, (
-            'dropping the count must not also drop the ERROR: an operator '
-            'still needs to see that the binary could not be spawned'
-        )
-        assert all('INFRASTRUCTURE FAULT' in r.getMessage() for r in errors)
-
-    async def test_a_later_genuine_outage_still_needs_the_full_threshold(self):
+    async def test_a_later_genuine_outage_still_needs_the_full_threshold(
+        self, tmp_path, monkeypatch, caplog,
+    ):
         """The consequence the residue caused, driven end to end.
 
         SIGHUP against a broken host, then a fresh cap on the same account,
-        then `_SPAWN_FAULT_THRESHOLD - 1` genuine consecutive faults. With a
-        stale count of 1 carried over, that run latched the gate one failure
-        early — and the latch's message claimed `_SPAWN_FAULT_THRESHOLD`
-        consecutive failures when only `_SPAWN_FAULT_THRESHOLD - 1` had
-        happened.
+        then `_SPAWN_FAULT_THRESHOLD` genuine consecutive faults. With a stale
+        count of 1 carried over, that run latched one failure early, and the
+        latch's message claimed more consecutive failures than had happened.
         """
-        gate = await self._sighup_against_a_broken_host(['a'])
-        acct = gate._accounts[0]
+        gate, script = await self._sighup_against_a_broken_host(tmp_path, monkeypatch, ('a',))
+        try:
+            with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await script.recorder.wait_parked()
 
-        gate._transition(acct, AccountPhase.CAPPED)  # a fresh, unrelated cap
-
-        for _ in range(_SPAWN_FAULT_THRESHOLD - 1):
-            gate._note_probe_spawn_failure(acct, _spawn_fault())
-
-        assert acct.probe_spawn_failures == _SPAWN_FAULT_THRESHOLD - 1
-        assert gate.probe_infra_fault is None, (
-            f'latched after {_SPAWN_FAULT_THRESHOLD - 1} genuine consecutive '
-            f'failures; the SIGHUP reprobe before the cap is not consecutive '
-            f'with them'
-        )
-
-        gate._note_probe_spawn_failure(acct, _spawn_fault())
-
-        assert gate.probe_infra_fault is not None
-        assert f'{_SPAWN_FAULT_THRESHOLD} consecutive' in gate.probe_infra_fault
+            assert script.latch[_T - 1] is None, (
+                f'latched after {_T - 1} genuine consecutive failures; the SIGHUP '
+                f're-probe before the cap is not consecutive with them'
+            )
+            # The SIGHUP's fault, on an AVAILABLE account, is logged uncounted;
+            # the genuine run after the cap counts from 1.
+            assert spawn_fault_log(caplog, 'a') == [None, *range(1, _T + 1)]
+            assert gate.probe_infra_fault is not None
+            assert f'{_T} consecutive' in gate.probe_infra_fault
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1852,99 +1300,75 @@ class TestProbeInfraFaultCostEvents:
     buried the one fact that matters.
     """
 
-    def _faulting_gate(self, store) -> tuple[UsageGate, AccountState]:
-        gate = make_gate(
-            ['a'], cost_store=store, probe_interval_secs=1, max_probe_interval_secs=8,
-        )
-        return gate, _capped_account(gate, resets_at=None)
+    async def _outage(self, tmp_path, monkeypatch, store, *, returns, actions=None):
+        """Cap 'a' on a host whose probes cannot spawn; run *returns* probes; return the binary."""
+        gate, binary = _spawn_fault_gate(tmp_path, monkeypatch, cost_store=store)
+        script = _LoopScript(gate, monkeypatch, returns=returns, actions=actions)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await script.recorder.wait_parked()
+            await gate.flush_events()
+            latch = gate.probe_infra_fault
+        finally:
+            await gate.shutdown()
+        return binary, latch
 
-    async def test_exactly_one_event_for_a_long_outage(self):
-        store = make_mock_cost_store()
-        gate, acct = self._faulting_gate(store)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+    async def test_one_event_for_a_long_outage_diagnosable_without_the_log(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        store = RecordingCostStore()
+        with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
+            binary, _ = await self._outage(tmp_path, monkeypatch, store, returns=9)
 
-        with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
-            await _drive_loop(gate, acct, max_sleeps=10)
-            await _drain_cost_events(gate)
+        assert spawn_fault_log(caplog, 'a') == list(range(1, 10)), 'drove the wrong depth'
+        (event,) = store.of_type('probe_infra_fault')
+        assert event.account_name == 'a'
+        assert event.details is not None
+        assert event.details['binary'] == binary
+        assert 'No such file or directory' in event.details['cause']
+        assert event.details['consecutive'] == _T
 
-        assert gate._run_probe.await_count == 9, 'harness drove the wrong depth'
-        assert len(_events_of(mock_write, 'probe_infra_fault')) == 1, (
-            'the latch must be edge-triggered: 9 faulted probes, one row'
-        )
-
-    async def test_event_details_are_diagnosable_without_the_log(self):
-        store = make_mock_cost_store()
-        gate, acct = self._faulting_gate(store)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
-
-        with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
-            await _drive_loop(gate, acct, max_sleeps=10)
-            await _drain_cost_events(gate)
-
-        (event,) = _events_of(mock_write, 'probe_infra_fault')
-        assert event[0] == 'a'
-        details = json.loads(event[2])
-        assert details['binary'] == 'claude'
-        assert 'No such file or directory' in details['cause']
-        assert details['consecutive'] == _SPAWN_FAULT_THRESHOLD
-
-    async def test_no_cap_hit_event_is_written_on_the_spawn_fault_path(self):
+    async def test_no_cap_hit_event_is_written_on_the_spawn_fault_path(
+        self, tmp_path, monkeypatch,
+    ):
         """The defect at the data layer.
 
         A host fault recorded as `cap_hit` would be absorbed by every cap
         dashboard and cap-history query as genuine load — the same
         indistinguishable-from-a-real-cap failure this task removes, one
-        layer below the logs.
+        layer below the logs. The one `cap_hit` row is the cap itself.
         """
-        store = make_mock_cost_store()
-        gate, acct = self._faulting_gate(store)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+        store = RecordingCostStore()
+        await self._outage(tmp_path, monkeypatch, store, returns=9)
 
-        with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
-            await _drive_loop(gate, acct, max_sleeps=10)
-            await _drain_cost_events(gate)
+        assert [row.event_type for row in store.rows] == ['cap_hit', 'probe_infra_fault']
 
-        assert _events_of(mock_write, 'cap_hit') == []
-        assert _events_of(mock_write, 'resumed') == []
-
-    async def test_a_recovered_then_broken_host_is_reported_twice(self):
+    async def test_a_recovered_then_broken_host_is_reported_twice(self, tmp_path, monkeypatch):
         """Re-latching, not deduped forever.
 
-        Three faults latch and fire; a probe that RUNS (returns False, so the
-        account is still capped) clears the latch; three more faults latch and
-        fire again. Without the clear re-arming the event, a host that broke,
-        healed, and broke again would be silently reported once.
+        T faults latch and write a row; a probe that RUNS (not served, so the
+        account is still capped) clears the latch; T more faults latch and
+        write again. Without the clear re-arming the event, a host that
+        broke, healed, and broke again would be silently reported once.
         """
-        store = make_mock_cost_store()
-        gate, acct = self._faulting_gate(store)
-        gate._run_probe = AsyncMock(
-            side_effect=[
-                *[_spawn_fault()] * _SPAWN_FAULT_THRESHOLD,
-                False,
-                *[_spawn_fault()] * _SPAWN_FAULT_THRESHOLD,
-            ],
+        store = RecordingCostStore()
+        await self._outage(
+            tmp_path, monkeypatch, store, returns=2 * _T + 1,
+            actions={
+                _T: lambda: pin_inert_probe_cli(tmp_path, monkeypatch),
+                _T + 1: lambda: break_probe_cli(tmp_path, monkeypatch),
+            },
         )
 
-        with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
-            await _drive_loop(gate, acct, max_sleeps=2 * _SPAWN_FAULT_THRESHOLD + 2)
-            await _drain_cost_events(gate)
+        assert len(store.of_type('probe_infra_fault')) == 2
 
-        assert len(_events_of(mock_write, 'probe_infra_fault')) == 2
+    async def test_store_less_gate_takes_the_same_path_without_raising(
+        self, tmp_path, monkeypatch,
+    ):
+        """No store, no row; the latch still arms."""
+        _, latch = await self._outage(tmp_path, monkeypatch, None, returns=_T)
 
-    async def test_store_less_gate_takes_the_same_path_without_raising(self):
-        """`_fire_cost_event` no-ops without a store; the latch still arms."""
-        gate = make_gate(
-            ['a'], cost_store=None, probe_interval_secs=1, max_probe_interval_secs=8,
-        )
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
-
-        with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
-            await _drive_loop(gate, acct, max_sleeps=10)
-            await _drain_cost_events(gate)
-
-        mock_write.assert_not_awaited()
-        assert gate.probe_infra_fault is not None
+        assert latch is not None
 
 
 @pytest.mark.asyncio
@@ -1952,253 +1376,215 @@ class TestProbeLoopSpawnFault:
     """The resume loop must stop inventing a reset clock it cannot know.
 
     Task 4512, the user-observable half. With `claude` unresolvable, every
-    probe failed to spawn and returned False; the loop read that as "still
-    capped", found `resets_at is None`, fabricated `now + 1h`, and logged
-    "no resets_at - defaulting to 1h" plus a synthetic "resets in 3600s"
+    probe failed to spawn and read as not served; the loop read that as
+    "still capped", found no reset, fabricated `now + 1h`, and logged "no
+    resets_at - defaulting to 1h" plus a synthetic "resets in 3600s"
     countdown — forever. A permanent host fault presented as a self-inflicted
     usage cap, indefinitely, with a confident-looking clock attached.
 
     The second half of this class is the CONTROL: a genuine cap must not get
-    noisier or behave differently. Those tests are green before AND after the
-    fix, which is what makes them worth having — they pin that the non-fault
-    branch stayed byte-identical rather than merely still passing.
+    noisier or behave differently.
     """
 
     # --- the fault path -------------------------------------------------
 
-    async def test_spawn_fault_stops_repeating_the_fabricated_clock(self, caplog):
-        """The misleading lines fire once, pre-evidence, and never again.
+    async def test_spawn_fault_never_invents_a_reset_clock(self, tmp_path, monkeypatch, caplog):
+        """The misleading lines never fire, and no reset is written.
 
-        Exactly once, not never. On the FIRST iteration the loop has not yet
-        run a probe, so it cannot know a spawn fault is coming — and it must
-        behave identically to a genuine cap at that point, or the control
-        tests below would be describing a different code path. What the fix
-        removes is the REPETITION: every iteration after the first knows, and
-        must not keep asserting a reset time it has no evidence for.
-
-        Driven well past the threshold (7 probes) so a still-repeating loop
-        would show 7 occurrences, not 1.
+        Task 4512 removed their REPETITION once the loop knew the probe could
+        not spawn; task 9804 removed the invented reset itself, so not even the
+        first, pre-evidence iteration reports a reset time or a countdown for
+        an account whose reset is unknown. Driven well past the threshold
+        (7 probes) so a still-repeating loop would show 7 occurrences.
         """
-        gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(gate, monkeypatch, returns=7)
+        try:
+            with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await script.recorder.wait_parked()
 
-        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            await _drive_loop(gate, acct, max_sleeps=8)
+            assert spawn_fault_log(caplog, 'a') == list(range(1, 8)), 'drove the wrong depth'
+            assert account(gate, 'a').resets_at is None, (
+                'no reset may be invented for an account whose reset is unknown'
+            )
+            assert _count_matching(caplog, 'resets in') == 0, (
+                'a synthetic countdown must not be reported for an account whose '
+                'reset time is genuinely unknown'
+            )
+        finally:
+            await gate.shutdown()
 
-        assert gate._run_probe.await_count == 7, 'test harness drove the wrong depth'
-        assert _count_matching(caplog, 'no resets_at') == 1, (
-            'the fabricated-1h default must not repeat once the loop knows '
-            'the probe cannot spawn'
-        )
-        assert _count_matching(caplog, 'resets in') == 1, (
-            'a synthetic countdown must not be reported for an account whose '
-            'reset time is genuinely unknown'
-        )
-
-    async def test_spawn_fault_never_writes_a_reset_time(self):
-        """`acct.resets_at` stays None — the unknown is preserved as unknown."""
-        gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
-
-        await _drive_loop(gate, acct, max_sleeps=8)
-
-        assert acct.resets_at is None
-
-    async def test_spawn_fault_is_reported_as_infrastructure_and_latches(self, caplog):
-        gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
-
-        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            await _drive_loop(gate, acct, max_sleeps=_SPAWN_FAULT_THRESHOLD + 1)
-
-        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert errors, 'a host fault must reach ERROR level'
-        rendered = ' '.join(r.getMessage() for r in errors)
-        assert 'claude' in rendered, rendered
-        assert gate.probe_infra_fault is not None, (
-            f'{_SPAWN_FAULT_THRESHOLD} consecutive spawn faults must latch'
-        )
-
-    async def test_spawn_fault_still_backs_off_instead_of_hot_spinning(self):
+    async def test_spawn_fault_still_backs_off_instead_of_hot_spinning(
+        self, tmp_path, monkeypatch,
+    ):
         """Retry cadence is preserved, so a missing binary is not a busy loop.
 
-        `probe_count` is still incremented for a faulted attempt — deliberately
-        — so the interval still doubles toward the ceiling. What the fix drops
-        is only the fabricated `resets_at`, not the backoff.
+        A faulted attempt still counts as a probe — deliberately — so the
+        interval still doubles toward the ceiling. What the fix drops is only
+        the fabricated reset, not the backoff.
         """
-        gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(gate, monkeypatch, returns=7)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await script.recorder.wait_parked()
 
-        sleeps = await _drive_loop(gate, acct, max_sleeps=8)
+            assert script.recorder.slept == [1, 2, 4, 8, 8, 8, 8, 8]
+        finally:
+            await gate.shutdown()
 
-        assert sleeps, 'the loop must sleep between spawn attempts'
-        assert all(s > 0 for s in sleeps), sleeps
-        assert all(s <= 8 for s in sleeps), (
-            f'a sleep exceeded max_probe_interval_secs: {sleeps}'
-        )
-        assert sleeps[-1] > sleeps[0], f'backoff did not grow: {sleeps}'
-
-    async def test_spawn_fault_leaves_the_account_capped(self):
+    async def test_spawn_fault_leaves_the_account_capped(self, tmp_path, monkeypatch):
         """Fail-visible, not fail-open.
 
         We could not verify capacity, and an invocation would die at the same
-        missing binary anyway — so the account stays CAPPED. The honest
-        difference from today is that its reset time stays unknown rather than
+        missing binary anyway — so the account stays CAPPED at every wait. The
+        honest difference is that its reset time stays unknown rather than
         invented.
         """
-        gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=_spawn_fault())
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch)
+        script = _LoopScript(gate, monkeypatch, returns=5)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await script.recorder.wait_parked()
 
-        captured: list[bool] = []
-        original_sleep = asyncio.sleep
-
-        async def capture_sleep(duration: float) -> None:
-            captured.append(acct.capped)
-            if len(captured) >= 5:
-                acct.capped = False
-            await original_sleep(0)
-
-        with patch('asyncio.sleep', side_effect=capture_sleep):
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
+            assert list(script.capped.values()) == [('a',)] * 5, (
+                'the account was uncapped mid-fault: a probe that never ran is '
+                'not evidence of capacity'
             )
+            assert gate.capped_account_names == ('a',)
+        finally:
+            await gate.shutdown()
 
-        assert all(captured), (
-            'the account was uncapped mid-fault: a probe that never ran is '
-            'not evidence of capacity'
-        )
+    async def test_recovery_clears_the_latch_and_then_resumes(self, tmp_path, monkeypatch):
+        """fault x THRESHOLD (latched), ran-and-not-served, ran-and-served.
 
-    async def test_recovery_clears_the_latch_and_then_resumes(self):
-        """fault x THRESHOLD (latched), ran-and-capped, ran-and-free.
-
-        The `False` is the load-bearing one: it clears BOTH the counter and
-        the latch even though the account is still capped, because a probe
-        that returned at all proves the binary spawns.
+        The not-served probe is the load-bearing one: it clears the latch even
+        though the account is still capped, because a probe that returned at
+        all proves the binary spawns.
 
         The fault run is driven all the way to `_SPAWN_FAULT_THRESHOLD` on
         purpose (task 4512 review). A shorter run never ARMS the latch, which
-        would make the closing `probe_infra_fault is None` pass vacuously —
-        green even if `_clear_probe_spawn_failures` stopped re-evaluating the
-        latch entirely. `latch_seen` is what turns that into a real
-        before/after: it samples the property at the top of each probe, so
-        the sample taken by the `False` probe is the state left behind by the
-        last of the THRESHOLD consecutive faults.
+        would make the closing `probe_infra_fault is None` pass vacuously.
+        The latch sampled at each wait is what turns that into a real
+        before/after.
         """
-        gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
-        acct = _capped_account(gate, resets_at=None)
-
-        script: list[object] = [
-            *(_spawn_fault() for _ in range(_SPAWN_FAULT_THRESHOLD)),
-            False,
-            True,
-        ]
-        latch_seen: list[str | None] = []
-
-        async def scripted_probe(_acct: AccountState) -> bool:
-            latch_seen.append(gate.probe_infra_fault)
-            outcome = script[len(latch_seen) - 1]
-            if isinstance(outcome, BaseException):
-                raise outcome
-            return bool(outcome)
-
-        gate._run_probe = AsyncMock(side_effect=scripted_probe)
-
-        await _drive_loop(gate, acct, max_sleeps=20)
-
-        assert gate._run_probe.await_count == len(script)
-        assert latch_seen[_SPAWN_FAULT_THRESHOLD] is not None, (
-            f'the latch was never armed after {_SPAWN_FAULT_THRESHOLD} '
-            f'consecutive spawn faults, so the post-recovery assertions below '
-            f'would pass vacuously; saw {latch_seen!r}'
+        store = RecordingCostStore()
+        gate, _ = _spawn_fault_gate(tmp_path, monkeypatch, cost_store=store)
+        script = _LoopScript(
+            gate, monkeypatch, returns=_T + 2,
+            actions={_T: lambda: install_probe_cli(tmp_path, monkeypatch, [NOT_SERVED, SERVED])},
         )
-        assert acct.probe_spawn_failures == 0
-        assert gate.probe_infra_fault is None
-        assert not acct.capped, 'the final successful probe must still resume'
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await store.wait_for('resumed')
+
+            assert script.latch[_T] is not None, (
+                f'the latch was never armed after {_T} consecutive spawn faults, '
+                f'so the post-recovery assertions below would pass vacuously'
+            )
+            assert script.latch[_T + 1] is None
+            assert script.capped[_T + 1] == ('a',)
+            assert gate.probe_infra_fault is None
+            assert account(gate, 'a').phase is AccountPhase.PROBING, (
+                'the final served probe must still resume'
+            )
+        finally:
+            await gate.shutdown()
 
     # --- the control: a genuine cap must not get noisier ----------------
 
-    async def test_genuine_cap_keeps_every_existing_log_line(self, caplog):
-        """The non-fault branch is byte-identical, and this is what says so.
+    async def test_genuine_cap_keeps_every_existing_log_line(self, tmp_path, monkeypatch, caplog):
+        """The non-fault branch's narration, pinned.
 
         A fix that made real caps noisier — or quieter — would be a
         regression in the opposite direction, and nothing else in the suite
         would catch it: every other cap test asserts on state, not on the
         operator-facing narration.
         """
-        gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=[False, True])
-
-        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            await _drive_loop(gate, acct, max_sleeps=20)
-
-        assert _count_matching(caplog, 'no resets_at') >= 1
-        assert _count_matching(caplog, 'resets in') >= 1
-        assert _count_matching(caplog, 'retrying after backoff') == 1
-        warnings = [
-            r for r in caplog.records
-            if r.levelno == logging.WARNING and 'no resets_at' in r.getMessage()
-        ]
-        assert warnings, 'the 1h-default line must stay a WARNING'
-
-    async def test_genuine_cap_is_not_an_infrastructure_fault(self):
-        """A probe that RAN and found the account capped latches nothing."""
-        gate = make_gate(['a'], probe_interval_secs=1, max_probe_interval_secs=8)
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=[False, True])
-
-        await _drive_loop(gate, acct, max_sleeps=20)
-
-        assert gate.probe_infra_fault is None
-        assert acct.probe_spawn_failures == 0
-
-    async def test_genuine_cap_still_resumes_and_fires_one_resumed_event(self):
-        store = make_mock_cost_store()
+        install_probe_cli(tmp_path, monkeypatch, [NOT_SERVED, SERVED])
+        store = RecordingCostStore()
         gate = make_gate(
-            ['a'], cost_store=store, probe_interval_secs=1, max_probe_interval_secs=8,
+            ['a'], wait_for_reset=True, cost_store=store,
+            probe_interval_secs=1, max_probe_interval_secs=8,
         )
-        acct = _capped_account(gate, resets_at=None)
-        gate._run_probe = AsyncMock(side_effect=[False, True])
+        SleepRecorder(returns=2).install(monkeypatch)
+        try:
+            with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
+                drive_to(gate, 'a', AccountPhase.CAPPED)
+                await store.wait_for('resumed')
 
-        with patch.object(gate, '_write_cost_event', new_callable=AsyncMock) as mock_write:
-            await _drive_loop(gate, acct, max_sleeps=20)
+            # An unknown reset reports no countdown (task 9804).
+            assert _count_matching(caplog, 'resets in') == 0
+            assert _count_matching(caplog, 'retrying after backoff') == 1
+        finally:
+            await gate.shutdown()
 
-        assert not acct.capped
-        assert mock_write.await_count == 1
-        assert mock_write.call_args[0][1] == 'resumed'
+    async def test_genuine_cap_is_no_infrastructure_fault_and_resumes_with_one_row(
+        self, tmp_path, monkeypatch,
+    ):
+        """A probe that RAN and found the account capped latches nothing."""
+        install_probe_cli(tmp_path, monkeypatch, [NOT_SERVED, SERVED])
+        store = RecordingCostStore()
+        gate = make_gate(
+            ['a'], wait_for_reset=True, cost_store=store,
+            probe_interval_secs=1, max_probe_interval_secs=8,
+        )
+        SleepRecorder(returns=2).install(monkeypatch)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED)
+            await store.wait_for('resumed')
+            await gate.flush_events()
+
+            assert gate.probe_infra_fault is None
+            assert account(gate, 'a').phase is AccountPhase.PROBING
+            assert [row.event_type for row in store.rows] == ['cap_hit', 'resumed']
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio
 class TestRunProbeClassifyInvocationConsistency:
-    """_run_probe's verdicts must agree with classify_invocation(strict_confirm=False).
+    """The probe's verdicts must agree with classify_invocation(strict_confirm=False).
 
     ``test_non_cap_marker_is_not_misread_as_still_capped`` pins CliLocalError
     precedence (reify-3604): a message containing both a cap-like prefix and a
     local-CLI-error marker is not read as "still capped". Since task 5944 such
-    a probe is also not SERVED, so both readings return False; the one place
-    they still differ is the AUTH_FAILED -> CAPPED demotion, which a "still
-    capped" reading would take and a CliLocalError reading must not. The other
-    test pins the prefix-only (no confirm keyword) behavior against the
-    classifier as a regression guard. A third pins AuthFailed precedence: a
-    401/403 result whose body carries a cap prefix is an auth failure, so an
-    AUTH_FAILED account is not demoted to CAPPED.
+    a probe is also not SERVED; the one place the two readings still differ
+    is the AUTH_FAILED -> CAPPED demotion, which a "still capped" reading
+    would take and a CliLocalError reading must not. Another test pins the
+    prefix-only (no confirm keyword) behavior against the classifier as a
+    regression guard. A third pins AuthFailed precedence: a 401/403 result
+    whose body carries a cap prefix is an auth failure, so an AUTH_FAILED
+    account is not demoted to CAPPED.
+
+    The demotion cases drive the gate's own auth re-probe loop: the account is
+    AUTH_FAILED with a 1 s re-probe interval and wait_for_reset=True, so a
+    demotion would start the resume loop and its first wait would be the
+    300 s backoff, while no demotion means the auth loop's next 1 s wait.
     """
 
-    async def _make_probing_gate(self) -> tuple[UsageGate, AccountState]:
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        acct.capped = True
-        return gate, acct
+    async def _auth_reprobe_waits(self, tmp_path, monkeypatch, answer: str):
+        """Run one auth re-probe of AUTH_FAILED account 'a' answered *answer*.
+
+        Returns the recorded waits (the auth loop's first, then whichever
+        loop waits next) and the account's snapshot.
+        """
+        isolate_dotenv(monkeypatch)
+        install_probe_cli(tmp_path, monkeypatch, [answer])
+        recorder = SleepRecorder(returns=1).install(monkeypatch)
+        gate = make_gate(['a'], wait_for_reset=True, auth_reprobe_secs=1)
+        try:
+            drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
+            await recorder.wait_parked()
+            snap = account(gate, 'a')
+        finally:
+            await gate.shutdown()
+        return recorder.slept, snap
 
     async def test_prefix_only_without_confirm_keyword_agrees_with_classifier(self):
         """DD-2: the probe regime (strict_confirm=False) accepts a bare prefix
-        with no CAP_CONFIRM_KEYWORDS keyword — still "capped", still False."""
-        gate, acct = await self._make_probing_gate()
+        with no CAP_CONFIRM_KEYWORDS keyword — still "capped", not served."""
         prefix = CAP_HIT_PREFIXES[0]  # e.g. "You've hit your"
         text = f'{prefix} quota'  # deliberately no confirm keyword
         outcome = classify_invocation(
@@ -2206,19 +1592,12 @@ class TestRunProbeClassifyInvocationConsistency:
         )
         assert isinstance(outcome, (CapHit, NearCap))
 
-        proc = _make_mock_proc(
-            returncode=0, stdout=_served_stdout(), stderr=text.encode(),
-        )
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-        assert result is False
+        verdict = _verdict(0, stdout=_served_stdout(), stderr=text)
+        assert verdict.finding is ProbeFinding.CAPPED
 
-    async def test_non_cap_marker_is_not_misread_as_still_capped(self):
-        """reify-3604 applied to _run_probe: a local CLI/usage error occurring
+    async def test_non_cap_marker_is_not_misread_as_still_capped(self, tmp_path, monkeypatch):
+        """reify-3604 applied to the probe: a local CLI/usage error occurring
         alongside cap-like text must not be treated as "still capped"."""
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        acct.auth_failed = True
         text = (
             f'{CAP_HIT_PREFIXES[0]} usage limit. Your plan resets in 3h. '
             'permission denied: /tmp/x'
@@ -2227,18 +1606,22 @@ class TestRunProbeClassifyInvocationConsistency:
             AgentResult(success=False, output=text), strict_confirm=False,
         )
         assert isinstance(outcome, CliLocalError)
+        assert _verdict(0, stdout=text).finding is ProbeFinding.NOT_SERVED, (
+            'a local CLI error is not evidence of a served call'
+        )
 
-        proc = _make_mock_proc(returncode=0, stderr=text.encode())
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-        assert result is False, 'a local CLI error is not evidence of a served call'
-        assert acct.phase == AccountPhase.AUTH_FAILED, (
-            '_run_probe must not misread a local CLI error co-occurring with '
+        slept, snap = await self._auth_reprobe_waits(tmp_path, monkeypatch, text)
+
+        assert snap.phase is AccountPhase.AUTH_FAILED, (
+            'the probe must not misread a local CLI error co-occurring with '
             'cap-like text as "still capped" and demote AUTH_FAILED -> CAPPED '
             '(CliLocalError precedence, reify-3604)'
         )
+        assert slept == [1, 1]
 
-    async def test_auth_failure_status_outranks_cap_text_like_the_classifier(self):
+    async def test_auth_failure_status_outranks_cap_text_like_the_classifier(
+        self, tmp_path, monkeypatch,
+    ):
         stdout = json.dumps({
             'type': 'result',
             'subtype': 'success',
@@ -2252,14 +1635,20 @@ class TestRunProbeClassifyInvocationConsistency:
         )
         assert isinstance(outcome, AuthFailed)
 
-        gate = make_gate(['a'])
-        acct = gate._accounts[0]
-        acct.auth_failed = True
-        proc = _make_mock_proc(returncode=1, stdout=stdout.encode())
-        with patch('asyncio.create_subprocess_exec', return_value=proc):
-            result = await gate._run_probe(acct)
-        assert result is False
-        assert acct.phase == AccountPhase.AUTH_FAILED
+        slept, snap = await self._auth_reprobe_waits(tmp_path, monkeypatch, stdout)
+
+        assert snap.phase is AccountPhase.AUTH_FAILED
+        assert slept == [1, 1]
+
+    async def test_cap_text_does_demote_auth_failed(self, tmp_path, monkeypatch):
+        """Positive control for the two above: a real cap banner on the re-probe
+        demotes the account, so the next wait is the resume loop's backoff."""
+        slept, snap = await self._auth_reprobe_waits(
+            tmp_path, monkeypatch, cap_result("You're out of extra usage · resets in 2h"),
+        )
+
+        assert snap.phase is AccountPhase.CAPPED
+        assert slept == [1, 300]
 
 
 # ---------------------------------------------------------------------------
@@ -2269,141 +1658,65 @@ class TestRunProbeClassifyInvocationConsistency:
 
 @pytest.mark.asyncio
 class TestProbeEdgeCases:
-    """Edge cases in probe loop behavior."""
+    """The resume loop when the cap changes under it: a reset moved during the
+    wait, and a reset reached while the probe runs."""
 
-    async def test_probe_count_100_no_overflow(self):
-        """probe_count very high (100) -> no integer overflow, uses ceiling."""
-        gate = make_gate(['a'], probe_interval_secs=300, max_probe_interval_secs=1800)
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=10),
-            probe_count=100,
-        )
-
-        captured_sleep: list[float] = []
-
-        async def capture_and_uncap(duration: float) -> None:
-            captured_sleep.append(duration)
-            acct.capped = False
-
-        gate._run_probe = AsyncMock(return_value=False)
-
-        with patch('asyncio.sleep', side_effect=capture_and_uncap):
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        assert captured_sleep[0] == 1800
-
-    async def test_resets_at_exactly_now(self):
-        """resets_at exactly equal to now -> remaining=0, sleep_for=0."""
+    async def test_a_reset_moved_during_the_wait_bounds_the_next_wait(
+        self, monkeypatch, probe_cli,
+    ):
+        """A repeat cap during the first wait brings the reset to 2 minutes out:
+        the second wait (backoff 1200 s) is cut to the time left. The repeat
+        arrives on a lease an in-flight call took before the first cap."""
         gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
+            ['a'], wait_for_reset=True, probe_interval_secs=600, max_probe_interval_secs=7200,
         )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC),
-            probe_count=0,
-        )
+        held = held_lease(gate, 'a')
 
-        gate._run_probe = AsyncMock(return_value=True)
+        def move_the_reset(_index: int) -> None:
+            InvokeSlot(gate, held).observe(failed_attempt(cap_banner(timedelta(minutes=2))))
 
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
+        recorder = SleepRecorder(returns=1, on_sleep=move_the_reset).install(monkeypatch)
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+            await recorder.wait_parked()
 
-        assert not acct.capped
+            assert recorder.slept[0] == 600
+            assert recorder.slept[1] == pytest.approx(120, abs=5)
+            assert len(probe_cli.recorded_argv()) == 1
+        finally:
+            await gate.shutdown()
 
-    async def test_resets_at_changes_mid_loop(self):
-        """resets_at changes mid-loop (external code updates it) -> next iteration uses new value."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=1,
-            max_probe_interval_secs=100,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) + timedelta(hours=1),
-            probe_count=0,
-        )
+    @pytest.mark.parametrize('answer', [NOT_SERVED, SERVED], ids=['not-served', 'served'])
+    async def test_a_reset_reached_during_the_probe_wins(self, tmp_path, monkeypatch, answer):
+        """The clock reopens the cap while the probe spawns.
 
-        call_count = 0
-        captured_sleeps: list[float] = []
-
-        async def capture_sleep(duration: float) -> None:
-            nonlocal call_count
-            captured_sleeps.append(duration)
-            call_count += 1
-            if call_count == 1:
-                # Simulate external code changing resets_at to something very close
-                acct.resets_at = datetime.now(UTC) + timedelta(seconds=0.2)
-            elif call_count >= 2:
-                acct.capped = False
-
-        gate._run_probe = AsyncMock(return_value=False)
-
-        with patch('asyncio.sleep', side_effect=capture_sleep):
-            await asyncio.wait_for(
-                gate._account_resume_probe_loop(acct), timeout=5,
-            )
-
-        # First sleep used the original resets_at (far future), interval=1
-        assert captured_sleeps[0] == pytest.approx(1, abs=0.5)
-        # Second sleep should use the new resets_at (very close), so remaining is small
-        # interval = 1 * 2^1 = 2, but remaining ~0.2 => sleep_for ~ 0.2
-        assert captured_sleeps[1] < 1.0
-
-    async def test_uncapped_account_immediate_return(self):
-        """Probe loop called on already-uncapped account -> immediate return."""
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = gate._accounts[0]
-        acct.capped = False  # NOT capped
-
-        gate._run_probe = AsyncMock(return_value=True)
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
-
-        gate._run_probe.assert_not_awaited()
-
-    async def test_external_uncap_during_probe_execution(self):
-        """Account uncapped externally while _run_probe is running.
-
-        If acct.capped becomes False BEFORE _run_probe returns (e.g.
-        _refresh_capped_accounts ran concurrently), the loop should still
-        handle this gracefully. Since the check is `while acct.capped`
-        at loop top and `if not acct.capped` after sleep, but probe runs
-        after that check, the probe result still applies.
+        Whatever the probe then answers, the account stays where the clock put
+        it (PROBING, one ``resumed`` row labelled by the clock) and the loop
+        ends cleanly: a served probe on an account no longer CAPPED takes no
+        second edge, which would raise IllegalTransitionError inside the loop.
         """
-        gate = make_gate(
-            ['a'],
-            probe_interval_secs=0,
-            max_probe_interval_secs=0,
-        )
-        acct = _capped_account(
-            gate,
-            resets_at=datetime.now(UTC) - timedelta(minutes=1),
-            probe_count=0,
-        )
+        fake = install_probe_cli(tmp_path, monkeypatch, [answer])
+        resets_at = reset_ahead(timedelta(hours=1))
+        store = RecordingCostStore()
+        gate = make_gate(['a'], wait_for_reset=True, cost_store=store)
+        real_spawn = asyncio.create_subprocess_exec
 
-        async def probe_that_uncaps(a: AccountState) -> bool:
-            # Simulate external uncap during probe execution
-            # The probe still returns False, but acct is uncapped
-            a.capped = False
-            return False
+        async def spawn_after_the_reset(*args, **kwargs):
+            gate.reopen_expired_caps(now=resets_at)
+            return await real_spawn(*args, **kwargs)
 
-        gate._run_probe = AsyncMock(side_effect=probe_that_uncaps)
+        monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn_after_the_reset)
+        SleepRecorder(returns=1).install(monkeypatch)
+        watch = TaskWatch()
+        try:
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=resets_at)
 
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=5,
-        )
+            await watch.settle()
 
-        # Loop should exit on the `while acct.capped` check at next iteration
-        assert not acct.capped
+            assert account(gate, 'a').phase is AccountPhase.PROBING
+            assert len(fake.recorded_argv()) == 1
+            assert [row.details for row in store.of_type('resumed')] == [
+                {'label': 'reset time passed'},
+            ]
+        finally:
+            await gate.shutdown()

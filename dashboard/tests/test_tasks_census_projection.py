@@ -13,12 +13,14 @@ so the real ``fetch_tasks`` / ``fetch_statuses`` / unit cache run underneath.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _canned_mcp import CannedMCP, _raw_row
+from _canned_mcp import ByRoot, CannedMCP, _raw_row
+from _data_js_node import run_data_js_driver
 from shared.task_statuses import ACTIVE
 
 pytestmark = pytest.mark.usefixtures('fresh_task_snapshot_state')
@@ -110,16 +112,20 @@ class TestWithholdRows:
         _assert_withheld(withhold_rows(unit), unit)
 
     async def test_a_stale_rows_half_served_from_last_good_is_withheld_too(
-        self, dashboard_config, dummy_client, monkeypatch,
+        self, dashboard_config, dummy_client, fake_clock,
     ):
-        import dashboard.data.task_snapshot as snapshot_mod
         from dashboard.data.datum import DatumState
         from dashboard.data.task_snapshot import withhold_rows
+        from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
+        ttl = 15.0
+        install_caches(CacheRegistry.build(
+            {'task_snapshot': CachePolicy(ttl_seconds=ttl, clock=fake_clock)},
+        ))
         canned = _canned()
         root = dashboard_config.project_root
         await _acquire(canned, dummy_client, dashboard_config, root, now=NOW)
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        fake_clock.advance(ttl)
         canned.fail_when = lambda call: call['tool'] == 'get_tasks'
         unit = await _acquire(
             canned, dummy_client, dashboard_config, root, now=NOW + timedelta(seconds=20),
@@ -185,16 +191,34 @@ class TestCollectCensusSnapshots:
             assert isinstance(rows_wire, dict), rows_wire
             assert rows_wire['value'] is None
 
-        assert {call['tool'] for call in canned.calls} == {'get_statuses', 'get_tasks'}, (
+        assert {call['tool'] for call in canned.calls} == {'get_status_counts', 'get_tasks'}, (
             [call['tool'] for call in canned.calls]
         )
-        assert len(canned.calls_to('get_statuses')) == 2, 'one map page per root'
+        assert len(canned.calls_to('get_status_counts')) == 2, 'one count read per root'
         row_reads = canned.calls_to('get_tasks')
         assert len(row_reads) == 2, 'exactly the unit\'s one row read per root'
         for call in row_reads:
             assert sorted(call['args'].get('statuses') or []) == sorted(ACTIVE), call
         probe.assert_not_awaited()
         external.assert_not_awaited()
+
+    async def test_only_a_root_whose_rows_reference_outside_ids_reads_them_by_id(
+        self, two_roots, dummy_client, no_runtime,
+    ):
+        from dashboard.data.active_tasks import collect_census_snapshots
+
+        referencing = _canned()
+        referencing.rows[1]['dependencies'] = [4]
+        quiet = _canned()
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=ByRoot({'alpha': referencing, 'beta': quiet})):
+            await collect_census_snapshots(dummy_client, two_roots, now=NOW)
+
+        for substrate in (referencing, quiet):
+            assert len(substrate.calls_to('get_status_counts')) == 1
+        [by_id] = referencing.calls_to('get_statuses')
+        assert by_id['args']['ids'] == ['4']
+        assert quiet.calls_to('get_statuses') == []
 
     async def test_it_is_served_the_unit_the_full_render_just_acquired(
         self, two_roots, dummy_client, no_runtime,
@@ -207,7 +231,7 @@ class TestCollectCensusSnapshots:
 
         canned = _canned()
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-            _rows, full = await collect_tasks_with_counts(dummy_client, two_roots, now=NOW)
+            full = await collect_tasks_with_counts(dummy_client, two_roots, now=NOW)
             reads = len(canned.calls)
             census = await collect_census_snapshots(
                 dummy_client, two_roots, now=NOW + timedelta(seconds=5),
@@ -249,7 +273,7 @@ class TestCollectCensusSnapshots:
                 dummy_client, two_roots, now=NOW, budget=budget,
             )
             reset_task_snapshot_state()
-            _rows, full = await collect_tasks_with_counts(
+            full = await collect_tasks_with_counts(
                 dummy_client, two_roots, now=NOW, budget=budget,
             )
 
@@ -272,7 +296,8 @@ _CENSUS = f'{_TASKS}?projection=census'
 
 _BANNER_KEYS = (
     'TASKS_OFFLINE', 'TASKS_OFFLINE_PROJECTS', 'TASKS_DEGRADED_PROJECTS',
-    'TASKS_COUNT_UNKNOWN_PROJECTS', 'TASKS_PROJECT_COUNT',
+    'TASKS_COUNT_UNKNOWN_PROJECTS', 'TASKS_COUNT_STALE_PROJECTS',
+    'TASKS_PROJECT_COUNT',
 )
 
 
@@ -374,18 +399,12 @@ class TestCensusProjectionEndpoint:
 # The two halves meet: the URL the real client polls, served by the real endpoint
 # ---------------------------------------------------------------------------
 
-# The REAL client, in index.html's order and with no `document`, so data.js
-# loads inert (dashboard/tests/js/_data_loader.mjs::loadDataJs records why).
+# The REAL client, run by dashboard/tests/_data_js_node.py::run_data_js_driver.
 # `url` prints the /tasks url pollSetFor polls on the Scheduler tab; `apply`
 # runs a served body through the real refreshOne under endpointsFor's /tasks
 # key specs and prints what the rail reads back: censusOver(DF_DATA, null).
 _CENSUS_CLIENT = r"""
-const fs = require('fs');
-const path = require('path');
-const [redux, mode, url] = process.argv.slice(1);
-globalThis.window = { dispatchEvent() {} };
-for (const name of ['poll_scope.js', 'endpoint_staleness.js', 'datum.js']) require(path.join(redux, name));
-const api = require(path.join(redux, 'data.js'));
+const [mode, url] = args;
 for (const name of ['task_vocab.js', 'task_snapshot.js']) require(path.join(redux, name));
 const TASKS = '/api/v2/dashboard/tasks';
 if (mode === 'url') {
@@ -407,24 +426,10 @@ if (mode === 'url') {
 
 
 def _census_client(mode: str, url: str = '', body: dict | None = None):
-    import json
-    import subprocess
-    from pathlib import Path
-
-    from _dashboard_helpers import node_path
-
-    redux = Path(__file__).parent.parent / 'src' / 'dashboard' / 'static' / 'redux'
-    result = subprocess.run(
-        [node_path(), '-e', _CENSUS_CLIENT, str(redux), mode, url],
-        input=json.dumps(body or {}), capture_output=True, text=True, timeout=60,
-    )
-    assert result.returncode == 0, (
-        f'the client driver exited {result.returncode}\n'
-        f'--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}'
-    )
-    return json.loads(result.stdout)
+    return run_data_js_driver(_CENSUS_CLIENT, mode, url, stdin=json.dumps(body or {}))
 
 
+@pytest.mark.large
 def test_the_census_the_client_polls_on_a_rowless_tab_is_the_census_the_rail_reads(two_root_app):
     (polled,) = _census_client('url')
     assert polled == _CENSUS, f'the Scheduler tab polls {polled}, not the census projection'

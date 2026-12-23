@@ -6,9 +6,17 @@ that prior incarnation aside and starts on a branch freshly cut from main.
 The marker lives in the TASK record's metadata under ``recut_ruling``, since
 a ruling is a human-issued, task-lifetime fact. It is satisfied only by the
 explicit ``recut_executed`` record naming the same ruling id. Provenance:
-esc-2896-8, task 3154.
+esc-2896-8, task 3154. A ruling is issued by a restart resolution with
+``recut=True`` (``harness.py::Harness._action_teardown_and_set_status``), by
+hand, or automatically when a dependency a task was built on will never land
+(:func:`built_on_dependency_ruling`, plans/start-on-queued-work-prd.md 5.8).
 
-Dependency-light (stdlib + ``shared.task_metadata_wire``), like
+Every executed re-cut clears the task's stored first-enqueue time in the
+patch that records the execution, so its next submission takes a new place
+(PRD 5.7), and then drops its early-start mark: the branch's stack-base
+record moved aside with the parked branch (``GitOps._carry_branch_records``).
+
+Dependency-light (stdlib, ``shared.task_metadata_wire`` and ``shared.early_start_mark``), like
 ``cross_repo_gate``: git_ops, harness and workflow import this module, never
 the reverse.
 """
@@ -16,12 +24,18 @@ the reverse.
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol
 
+from shared.early_start_mark import (
+    EARLY_START_METADATA_KEY,
+    dropped_early_start_mark,
+    has_early_start_mark,
+)
 from shared.task_metadata_wire import coerce_task_metadata
 
 logger = logging.getLogger(__name__)
@@ -47,6 +61,19 @@ class ParkedIncarnation:
 
 
 _NOTHING_PARKED = ParkedIncarnation(None, None, None, ())
+
+
+@dataclass(frozen=True)
+class RecutSupersession:
+    """What an executed re-cut ruling puts out of bounds: the parked branch and every ref whose tip predates the execution."""
+
+    parked_branch: str | None
+    executed_at: datetime | None
+
+    def supersedes(self, ref: str, tip_committed_at: datetime) -> bool:
+        return ref == self.parked_branch or (
+            self.executed_at is not None and tip_committed_at <= self.executed_at
+        )
 
 
 class RecutState(Enum):
@@ -107,6 +134,10 @@ class RecutGateResult:
     ruling: RecutRuling | None = None
     parked: ParkedIncarnation | None = None
     reason: str = ''
+    #: The metadata keys an executed re-cut cleared in the task store, as
+    #: written there: the first-enqueue time and, once its write landed, the
+    #: early-start mark.  Empty for any other verdict.
+    cleared: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def refused(self) -> bool:
@@ -115,6 +146,23 @@ class RecutGateResult:
     @property
     def executed(self) -> bool:
         return self.verdict is GateVerdict.EXECUTED
+
+    def with_execution(self, task: dict[str, Any]) -> dict[str, Any]:
+        """A copy of *task* whose metadata holds what this execution cleared, as the task store holds it.
+
+        The dispatched workflow reads its task dict, and its in-memory
+        ``retry_ledger`` wins over the store's
+        (``workflow.py::TaskWorkflow._handle_no_plan_failure``), so a stale
+        copy would bring the cleared first-enqueue time back; a stale mark
+        would make the workflow treat the fresh branch as stacked.  The
+        ``recut_executed`` record is not copied: the snapshot keeps its
+        pending ruling, which worktree creation enforces a second time
+        (``workflow.py``'s ``ruling_to_enforce(self.task)``).
+        """
+        metadata = coerce_task_metadata(task.get('metadata'))
+        if not self.cleared or metadata is None:
+            return task
+        return {**task, 'metadata': {**metadata, **self.cleared}}
 
 
 def carries_recut_ruling(task: dict[str, Any]) -> bool:
@@ -133,6 +181,10 @@ def read_recut_ruling(task: dict[str, Any]) -> RecutReading:
             task.get('id'),
         )
         return RecutReading(RecutState.SKIP)
+    return _reading_of(metadata)
+
+
+def _reading_of(metadata: dict[str, Any]) -> RecutReading:
     if RECUT_RULING_KEY not in metadata:
         return RecutReading(RecutState.ABSENT)
     ruling = _parse_ruling(metadata[RECUT_RULING_KEY])
@@ -172,6 +224,117 @@ def execution_record(
     }
 
 
+def recut_supersession(task: dict[str, Any]) -> RecutSupersession | None:
+    """What *task*'s ``recut_executed`` record supersedes, or None without one."""
+    metadata = coerce_task_metadata(task.get('metadata'))
+    record = metadata.get(RECUT_EXECUTED_KEY) if metadata is not None else None
+    if not isinstance(record, dict):
+        return None
+    parked_branch = record.get('parked_branch')
+    executed_at = _parse_ruled_at(record.get('executed_at'))
+    if executed_at is None:
+        logger.warning(
+            'recut_ruling: task %s %s.executed_at is unreadable (%r); only the '
+            'parked branch is treated as superseded',
+            task.get('id'), RECUT_EXECUTED_KEY, record.get('executed_at'),
+        )
+    return RecutSupersession(
+        parked_branch=(
+            parked_branch if isinstance(parked_branch, str) and parked_branch.strip() else None
+        ),
+        executed_at=executed_at,
+    )
+
+
+def ruling_on_record(ruling_id: str, resolved_at: object, *, now: datetime) -> RecutRuling:
+    """The ruling a record resolved at *resolved_at* issues; ruled *now* if that is unreadable."""
+    return RecutRuling(ruling_id, _parse_ruled_at(resolved_at) or now)
+
+
+def ruling_patch(ruling: RecutRuling) -> dict[str, Any]:
+    """The metadata patch that issues *ruling*; ``_parse_ruling`` reads it back."""
+    return {
+        RECUT_RULING_KEY: {
+            'ruling_id': ruling.ruling_id,
+            'ruled_at': ruling.ruled_at.isoformat(),
+        },
+    }
+
+
+def built_on_dependency_ruling(task_id: str, dependency: str, *, now: datetime) -> RecutRuling:
+    """The automatic ruling for *task_id*, whose branch is built on *dependency*'s work, which will never land (PRD 5.8)."""
+    return RecutRuling(f'queued-work-{task_id}-{dependency}-{uuid.uuid4().hex[:12]}', now)
+
+
+def with_ruling(task: dict[str, Any], ruling: RecutRuling) -> dict[str, Any]:
+    """A copy of *task* whose metadata carries *ruling*, as the task store holds it once :func:`issue_ruling` is durable."""
+    metadata = coerce_task_metadata(task.get('metadata')) or {}
+    return {**task, 'metadata': {**metadata, **ruling_patch(ruling)}}
+
+
+def first_enqueue_cleared(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The metadata patch that clears *metadata*'s stored first-enqueue time; empty when none is stored (PRD 5.7)."""
+    if metadata is None:
+        return {}
+    patch: dict[str, Any] = {}
+    ledger = metadata.get('retry_ledger')
+    if isinstance(ledger, Mapping) and ledger.get('merge_first_enqueued_at') is not None:
+        patch['retry_ledger'] = {**ledger, 'merge_first_enqueued_at': None}
+    if metadata.get('merge_first_enqueued_at') is not None:
+        patch['merge_first_enqueued_at'] = None
+    return patch
+
+
+async def issue_ruling(
+    ruling: RecutRuling,
+    *,
+    persist: Callable[[dict[str, Any]], Awaitable[bool]],
+) -> str | None:
+    """Persist *ruling*; the failure reason, or None once it is durable."""
+    return await _persist_failure(persist, ruling_patch(ruling))
+
+
+def issued_ruling_was_dropped(task: dict[str, Any], ruling: RecutRuling) -> bool:
+    """True when *task* carries neither *ruling*, its execution, nor a newer ruling.
+
+    An older ruling in its place, pending or already executed, reads as
+    dropped: a stale read-modify-write restored it. Unreadable metadata, or
+    a malformed ruling the dispatch gate will refuse loudly, reads False.
+    """
+    metadata = coerce_task_metadata(task.get('metadata'))
+    if metadata is None or _executed_ruling_id(metadata) == ruling.ruling_id:
+        return False
+    reading = _reading_of(metadata)
+    if reading.state is RecutState.ABSENT:
+        return True
+    present = reading.ruling
+    if reading.state is RecutState.MALFORMED or present is None:
+        return False
+    return present.ruling_id != ruling.ruling_id and present.ruled_at < ruling.ruled_at
+
+
+async def reassert_ruling(
+    task: dict[str, Any],
+    ruling: RecutRuling,
+    *,
+    persist: Callable[[dict[str, Any]], Awaitable[bool]],
+) -> str | None:
+    """Re-issue *ruling* if *task* dropped it; the failure reason, or None.
+
+    Re-issuing cannot re-cut twice: once ``recut_executed`` names the
+    ruling, it is neither re-issued nor enforced again.
+    """
+    if not issued_ruling_was_dropped(task, ruling):
+        return None
+    failure = await issue_ruling(ruling, persist=persist)
+    if failure is None:
+        logger.warning(
+            'RECUT RE-ASSERTED: task %s ruling %s had been dropped',
+            task.get('id'), ruling.ruling_id,
+        )
+    return failure
+
+
 async def enforce_recut_ruling(
     task: dict[str, Any],
     *,
@@ -191,12 +354,14 @@ async def enforce_recut_ruling(
         )
     if reading.state is not RecutState.PENDING or reading.ruling is None:
         return RecutGateResult(GateVerdict.PROCEED, reading.ruling)
-    return await _execute(str(task['id']), reading.ruling, ops, persist, now)
+    metadata = coerce_task_metadata(task.get('metadata'))
+    return await _execute(str(task['id']), reading.ruling, metadata, ops, persist, now)
 
 
 async def _execute(
     task_id: str,
     ruling: RecutRuling,
+    metadata: Mapping[str, Any] | None,
     ops: PriorIncarnationOps,
     persist: Callable[[dict[str, Any]], Awaitable[bool]],
     now: datetime,
@@ -210,8 +375,9 @@ async def _execute(
     evidence = await _surviving_evidence(ops, task_id)
     if evidence:
         return _refused(ruling, parked, f'still present after parking: {"; ".join(evidence)}')
+    cleared = first_enqueue_cleared(metadata)
     failure = await _persist_failure(
-        persist, {RECUT_EXECUTED_KEY: execution_record(ruling, parked, now)},
+        persist, {RECUT_EXECUTED_KEY: execution_record(ruling, parked, now), **cleared},
     )
     if failure is not None:
         where = parked.parked_branch if parked and parked.parked_branch else 'nothing'
@@ -220,7 +386,28 @@ async def _execute(
             f'parked {where} but recording the execution failed ({failure}); '
             'a re-dispatch is safe because no fresh branch was cut',
         )
-    return RecutGateResult(GateVerdict.EXECUTED, ruling, parked)
+    if has_early_start_mark(metadata):
+        cleared = {**cleared, **await _drop_early_start_mark(task_id, persist)}
+    return RecutGateResult(GateVerdict.EXECUTED, ruling, parked, cleared=cleared)
+
+
+async def _drop_early_start_mark(
+    task_id: str, persist: Callable[[dict[str, Any]], Awaitable[bool]],
+) -> dict[str, Any]:
+    """The mark-drop patch once it is written, else empty.
+
+    Best-effort: a stale mark only makes an unreadable ledger read
+    conservative, so a failure never refuses the re-cut.
+    """
+    patch = {EARLY_START_METADATA_KEY: dropped_early_start_mark()}
+    failure = await _persist_failure(persist, patch)
+    if failure is None:
+        return patch
+    logger.warning(
+        'recut_ruling: task %s was re-cut but dropping its early-start mark failed (%s)',
+        task_id, failure,
+    )
+    return {}
 
 
 async def _surviving_evidence(ops: PriorIncarnationOps, task_id: str) -> tuple[str, ...]:

@@ -1,5 +1,4 @@
-"""Tests for _parse_codex_output, _parse_gemini_output, and pi-backend parsers
-in invoke.py."""
+"""Tests for _parse_codex_output and the pi-backend parsers in invoke.py."""
 
 from __future__ import annotations
 
@@ -9,20 +8,20 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from shared.cli_invoke import _SubprocessResult
+from shared.cli_result import SubprocessResult
 from shared.invocation_outcome import CapHit, Failure, classify_invocation
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.invoke import (
     _estimate_cost,
     _parse_codex_output,
-    _parse_gemini_output,
     _parse_pi_output,
     _pi_thinking,
     _pi_tool_name,
     _warn_if_argv_near_arg_max,
     _write_pi_mcp_config,
 )
+from orchestrator.agents.token_pricing import TokenUsage, price_tokens
 from orchestrator.config import PriceEntry
 
 
@@ -31,57 +30,14 @@ def _make_subprocess_result(
     stderr: str = '',
     returncode: int = 0,
     duration_ms: int = 100,
-) -> _SubprocessResult:
-    """Construct a _SubprocessResult with sensible defaults."""
-    return _SubprocessResult(
+) -> SubprocessResult:
+    """Construct a SubprocessResult with sensible defaults."""
+    return SubprocessResult(
         stdout=stdout,
         stderr=stderr,
         returncode=returncode,
         duration_ms=duration_ms,
     )
-
-
-class TestParseGeminiNullStats:
-
-    def test_null_stats_does_not_raise(self):
-        """_parse_gemini_output does not raise AttributeError when stats is JSON null."""
-        payload = json.dumps({'response': 'ok', 'stats': None})
-        result = _make_subprocess_result(stdout=payload)
-        # Must not raise AttributeError
-        agent_result = _parse_gemini_output(result, 'gemini-3-flash')
-        assert agent_result.success is True
-        assert agent_result.output == 'ok'
-        assert agent_result.cost_usd == 0.0
-
-
-class TestParseGeminiAbsentStats:
-
-    def test_absent_stats_key_does_not_raise(self):
-        """_parse_gemini_output does not raise when the 'stats' key is absent (not null)."""
-        payload = json.dumps({'response': 'world'})  # no 'stats' key
-        result = _make_subprocess_result(stdout=payload)
-        agent_result = _parse_gemini_output(result, 'gemini-3-flash')
-        assert agent_result.success is True
-        assert agent_result.output == 'world'
-        assert agent_result.cost_usd == 0.0
-
-
-class TestParseGeminiValidStats:
-
-    def test_valid_stats_computes_nonzero_cost(self):
-        """_parse_gemini_output computes non-zero cost when stats contains token counts."""
-        payload = json.dumps({
-            'response': 'hello',
-            'stats': {'input_tokens': 100, 'output_tokens': 50},
-        })
-        result = _make_subprocess_result(stdout=payload)
-        agent_result = _parse_gemini_output(result, 'gemini-3-flash')
-        assert agent_result.success is True
-        assert agent_result.output == 'hello'
-        # gemini-3-flash: input=0.075/1M, output=0.30/1M
-        # cost = (100 * 0.075 + 50 * 0.30) / 1_000_000 = 0.0000225
-        assert agent_result.cost_usd > 0.0
-        assert agent_result.cost_basis is ProcessCostBasis.USAGE_ESTIMATE
 
 
 class TestParseCodexNullUsage:
@@ -192,27 +148,9 @@ class TestParseCodexOutputConfigPrices:
         assert 'o4-mini' not in caplog.text
 
 
-class TestParseGeminiOutputConfigPrices:
-    """`_parse_gemini_output` sources rates from a passed-in config-shaped
-    prices map (task 2459) rather than a hardcoded module-level table.
-    """
-
-    def test_plain_dict_prices_map_used_for_cost(self):
-        payload = json.dumps({
-            'response': 'hello',
-            'stats': {'input_tokens': 100, 'output_tokens': 50},
-        })
-        result = _make_subprocess_result(stdout=payload)
-        agent_result = _parse_gemini_output(
-            result, 'gemini-3-flash',
-            prices={'gemini-3-flash': {'input_per_1m': 0.075, 'output_per_1m': 0.30}},
-        )
-        assert agent_result.cost_usd == pytest.approx((100 * 0.075 + 50 * 0.30) / 1_000_000)
-
-
 class TestParseCodexOutputUnknownModelFallback:
     """An un-listed model must never silently fall back — it logs a WARNING
-    and uses the single defined `_FALLBACK_PRICE` (task 2459)."""
+    and uses the single defined `token_pricing.FALLBACK_PRICE` (task 2459)."""
 
     def test_unknown_model_logs_warning_and_uses_fallback_price(self, caplog):
         events = [
@@ -231,7 +169,7 @@ class TestParseCodexOutputUnknownModelFallback:
         assert any('totally-unknown-model' in r.getMessage() for r in warning_records), (
             f'expected a WARNING mentioning the unknown model; got: {[r.getMessage() for r in warning_records]}'
         )
-        # _FALLBACK_PRICE: input=2.0/1M, output=8.0/1M
+        # FALLBACK_PRICE: input=2.0/1M, output=8.0/1M
         assert agent_result.cost_usd == pytest.approx((200 * 2.0 + 100 * 8.0) / 1_000_000)
 
 
@@ -280,8 +218,27 @@ class TestEstimateCostCachedInput:
     def test_fallback_price_without_cached_key_does_not_raise(self) -> None:
         cost = _estimate_cost('totally-unknown-model', 300, 100, {}, cached_input_tokens=200)
 
-        # _FALLBACK_PRICE has no cached rate: (300 * 2.0 + 100 * 8.0) / 1e6
+        # FALLBACK_PRICE has no cached rate: (300 * 2.0 + 100 * 8.0) / 1e6
         assert cost == pytest.approx((300 * 2.0 + 100 * 8.0) / 1_000_000)
+
+
+class TestEstimateCostPricesThroughTheSharedFormula:
+    """The runtime estimator prices through agents.token_pricing.price_tokens,
+    the formula eval pricing uses too, so the two cannot drift apart again."""
+
+    @pytest.mark.parametrize('entry', [
+        {'input_per_1m': 1.40, 'output_per_1m': 4.40, 'cached_input_per_1m': 0.26},
+        {'input_per_1m': 1.40, 'output_per_1m': 4.40},
+    ], ids=['with_cached_rate', 'without_cached_rate'])
+    def test_estimate_cost_agrees_with_price_tokens(self, entry):
+        uncached, cached, out = 1_193, 1_370_402, 12_537
+
+        estimated = _estimate_cost(
+            'm', uncached + cached, out, {'m': entry}, cached_input_tokens=cached,
+        )
+
+        usage = TokenUsage(input_tokens=uncached, output_tokens=out, cache_read_tokens=cached)
+        assert estimated == price_tokens(entry, usage).cost_usd
 
 
 # Measured verbatim from codex-cli 0.154.0 on 2026-09-11, carried by both an
@@ -298,7 +255,7 @@ _CODEX_MODEL_METADATA_WARNING = (
 )
 
 
-def _codex_stream(*events: dict[str, Any]) -> _SubprocessResult:
+def _codex_stream(*events: dict[str, Any]) -> SubprocessResult:
     return _make_subprocess_result(stdout='\n'.join(json.dumps(e) for e in events), returncode=0)
 
 
@@ -457,12 +414,57 @@ class TestParseCodexFailedTurnReportsOnlyCodexErrors:
         assert 'review complete' in agent_result.output
 
 
+class TestParseCodexNoAgentMessageIsAFailure:
+    """Task 5366: a clean codex exit that yields no agent_message is a failure
+    whose output is codex-authored text, never the raw JSONL stream."""
+
+    def test_clean_exit_without_agent_message_fails_with_explicit_subtype(self) -> None:
+        agent_result = _parse_codex_output(_codex_stream(
+            {'type': 'thread.started', 'thread_id': 'tid-nam-1'},
+            {'type': 'turn.started'},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}},
+        ), 'gpt-6-astra')
+
+        assert agent_result.success is False
+        assert agent_result.subtype == 'error_no_agent_message'
+        assert '"type"' not in agent_result.output
+        assert 'thread.started' not in agent_result.output
+        assert 'turn.completed' not in agent_result.output
+        assert 'agent_message' in agent_result.output
+        assert agent_result.turns == 1
+        assert agent_result.session_id == 'tid-nam-1'
+        assert agent_result.output_tokens == 5
+        outcome = classify_invocation(agent_result, strict_confirm=True, backend='codex')
+        assert isinstance(outcome, Failure)
+        assert not isinstance(outcome, CapHit)
+
+    def test_item_level_error_without_agent_message_is_a_failure_carrying_the_error(self) -> None:
+        agent_result = _parse_codex_output(_codex_stream(
+            {'type': 'thread.started', 'thread_id': 'tid-nam-2'},
+            {'type': 'item.completed', 'item': {'type': 'error', 'message': _CODEX_MODEL_METADATA_WARNING}},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}},
+        ), 'gpt-6-astra')
+
+        assert agent_result.success is False
+        assert agent_result.subtype == 'error_no_agent_message'
+        assert _CODEX_MODEL_METADATA_WARNING in agent_result.output
+
+    def test_single_json_object_without_codex_events_is_a_failure(self) -> None:
+        agent_result = _parse_codex_output(
+            _make_subprocess_result(stdout=json.dumps({'result': 'x'}), returncode=0), 'gpt-6-astra',
+        )
+
+        assert agent_result.success is False
+        assert agent_result.subtype == 'error_no_agent_message'
+        assert '"result"' not in agent_result.output
+
+
 _ASTRA_PRICES = {
     'gpt-6-astra': PriceEntry(input_per_1m=10.0, output_per_1m=50.0, cached_input_per_1m=1.0),
 }
 
 
-def _codex_turns(*usages: dict[str, int]) -> _SubprocessResult:
+def _codex_turns(*usages: dict[str, int]) -> SubprocessResult:
     return _codex_stream(
         {'type': 'thread.started', 'thread_id': 'tid-usage'},
         {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}},
@@ -568,7 +570,7 @@ class TestPiToolName:
         """A wildcard `mcp__server__*` spec is not expressible as a single
         direct-tool name — callers drop it from --tools (with a logged
         warning; see TestInvokePiFlags)."""
-        assert _pi_tool_name('mcp__jcodemunch__*') is None
+        assert _pi_tool_name('mcp__verdict-tools__*') is None
 
 
 class TestPiThinking:
@@ -606,7 +608,7 @@ class TestParsePiEmptyOutput:
     def test_empty_stdout_propagates_timed_out(self):
         """timed_out propagates on the empty-stdout path too (a timeout
         with nothing captured yet still routes through this branch)."""
-        result = _SubprocessResult(
+        result = SubprocessResult(
             stdout='', stderr='timeout', returncode=1, duration_ms=100, timed_out=True,
         )
         agent_result = _parse_pi_output(result, 'anthropic/claude-haiku-4-5')

@@ -1,8 +1,11 @@
 """Tests for the TicketStore SQLite persistence layer (two-phase add_task)."""
 
 import asyncio
+import contextlib
+import functools
 import json
 import sqlite3
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -11,9 +14,12 @@ from _fm_helpers import seed_resolved_ticket
 from shared.async_sqlite_base import CheckpointResult
 from test_daemon_connect_consolidation import assert_connection_thread_is_daemon
 
-from fused_memory.middleware.curation_deferral import CurationRetryPolicy, DeferReason
+from fused_memory.middleware.curation_deferral import BacklogKind, CurationRetryPolicy, DeferReason
 from fused_memory.middleware.ticket_store import (
     CurationBacklog,
+    DedupOutageFiling,
+    FailOpenMode,
+    OrphanCause,
     OrphanedPendingRecovery,
     TicketStatus,
     TicketStore,
@@ -87,6 +93,14 @@ async def test_initialize_creates_schema_and_reinit_after_close_is_safe(tmp_path
             'attempts',
             'next_attempt_at',
             'defer_reason',
+            'last_defer_error',
+            'reason_attempts',
+            'reason_first_deferred_at',
+            'last_deferred_at',
+            'first_deferred_at',
+            'model_verdict',
+            'fail_open_mode',
+            'orphan_replays',
         }
         assert expected_columns == col_names, (
             f"Missing columns: {expected_columns - col_names}; "
@@ -258,6 +272,8 @@ async def test_get_returns_row_or_none(store):
         'ticket_id', 'project_id', 'candidate_json', 'status',
         'task_id', 'reason', 'result_json', 'created_at', 'resolved_at',
         'expires_at', 'escalated_at', 'attempts', 'next_attempt_at', 'defer_reason',
+        'last_defer_error', 'reason_attempts', 'reason_first_deferred_at', 'last_deferred_at',
+        'first_deferred_at', 'model_verdict', 'fail_open_mode', 'orphan_replays',
     }
     assert expected_keys == set(row.keys())
     assert row['ticket_id'] == ticket_id
@@ -314,33 +330,39 @@ async def test_mark_resolved_sets_terminal_status_and_resolved_at(store):
 
 
 @pytest.mark.asyncio
-async def test_flush_pending_on_startup_marks_all_pending_failed(store):
-    """flush_pending_on_startup() marks all pending tickets failed/server_restart."""
+async def test_recover_pending_on_startup_reparks_every_pending_row_for_replay(store):
+    """recover_pending_on_startup() re-parks each never-deferred pending row, due now, for replay."""
     candidate = json.dumps({'title': 'T'})
-
-    # Submit three pending tickets
     t1 = await store.submit(project_id='p', candidate_json=candidate)
     t2 = await store.submit(project_id='p', candidate_json=candidate)
     t3 = await store.submit(project_id='p', candidate_json=candidate)
-
-    # Resolve one of them before the flush
     await store.mark_resolved(t1, status='created', task_id='99')
+    created_before = await store.get(t1)
 
-    count = await store.flush_pending_on_startup()
-    assert count == 2  # two pending tickets flushed
+    recovery = await store.recover_pending_on_startup()
 
-    row2 = await store.get(t2)
-    assert row2['status'] == 'failed'
-    assert row2['reason'] == 'server_restart'
-    assert row2['resolved_at'] is not None
+    assert recovery == OrphanedPendingRecovery(failed_ids=(), reparked_ids=(t2, t3))
+    for tid in (t2, t3):
+        row = await store.get(tid)
+        assert (
+            row['status'], row['next_attempt_at'], row['resolved_at'], row['attempts'],
+            row['orphan_replays'], row['reason'], row['defer_reason'],
+        ) == (
+            TicketStatus.AWAITING_CURATION, None, None, 0, 1, 'curation-replay: server_restart', None,
+        ), tid
+        assert row['candidate_json'] == candidate
+    due = await store.fetch_due_awaiting_curation(now=datetime.now(UTC), limit=10)
+    assert [r['ticket_id'] for r in due] == [t2, t3]
+    assert await store.get(t1) == created_before
 
-    row3 = await store.get(t3)
-    assert row3['status'] == 'failed'
-    assert row3['reason'] == 'server_restart'
 
-    # The already-resolved ticket must be untouched
-    row1 = await store.get(t1)
-    assert row1['status'] == 'created'
+def test_orphan_cause_derives_its_replay_and_exhausted_reasons():
+    assert [
+        (cause.value, cause.replay_reason, cause.exhausted_reason) for cause in OrphanCause
+    ] == [
+        ('server_restart', 'curation-replay: server_restart', 'server_restart_retries_exhausted'),
+        ('worker_dead', 'curation-replay: worker_dead', 'worker_dead_retries_exhausted'),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -625,13 +647,14 @@ async def test_list_tickets_filters_by_project(store):
 
 
 @pytest.mark.asyncio
-async def test_recover_pending_for_dead_worker_returns_reaped_ids(store):
-    """recover_pending_for_dead_worker reports the never-deferred rows it failed.
+async def test_recover_pending_for_dead_worker_returns_reparked_ids(store):
+    """recover_pending_for_dead_worker reports the never-deferred rows it re-parked for replay.
 
     Verifies:
-    * failed_ids is exactly the pending ticket_ids in project A.
-    * Reaped rows are now status='failed'/reason='worker_dead' with resolved_at set.
-    * A ticket in project B (different project) is NOT reaped.
+    * reparked_ids is exactly the pending ticket_ids in project A.
+    * Those rows are parked awaiting_curation, due now, with reason
+      'curation-replay: worker_dead' and orphan_replays 1.
+    * A ticket in project B (different project) is NOT recovered.
     * An already-terminal ticket in A (forced to failed) is excluded from the result.
     """
     # Pending tickets for project A.
@@ -647,19 +670,19 @@ async def test_recover_pending_for_dead_worker_returns_reaped_ids(store):
     b1 = await store.submit(project_id='proj-b', candidate_json='{}')
 
     # Call under test.
-    recovery = await store.recover_pending_for_dead_worker('proj-a', reason='worker_dead')
+    recovery = await store.recover_pending_for_dead_worker('proj-a')
 
-    assert set(recovery.failed_ids) == {a1, a2, a3}, (
-        f'expected exactly the 3 pending A ticket_ids, got {recovery}'
+    assert recovery == OrphanedPendingRecovery(failed_ids=(), reparked_ids=(a1, a2, a3)), (
+        f'expected exactly the 3 pending A ticket_ids re-parked, got {recovery}'
     )
-    assert recovery.reparked_ids == ()
 
-    # Reaped rows are terminal with correct fields.
+    # Recovered rows are parked for replay, due now.
     for tid in (a1, a2, a3):
         row = await store.get(tid)
-        assert row['status'] == 'failed', f'{tid}: {row}'
-        assert row['reason'] == 'worker_dead', f'{tid}: {row["reason"]!r}'
-        assert row['resolved_at'] is not None, f'{tid}: resolved_at not set'
+        assert (
+            row['status'], row['reason'], row['next_attempt_at'], row['resolved_at'],
+            row['orphan_replays'], row['defer_reason'],
+        ) == (TicketStatus.AWAITING_CURATION, 'curation-replay: worker_dead', None, None, 1, None), row
 
     # Already-terminal row in A is untouched (reason remains curator_failed).
     row_af = await store.get(a_already_failed)
@@ -685,7 +708,7 @@ async def test_a_cancelled_write_does_not_discard_a_concurrent_submit(tmp_path):
     await store.initialize()
     try:
         seed = await store.submit('p', '{}')
-        victim = asyncio.create_task(store.recover_pending_for_dead_worker('p', reason='x'))
+        victim = asyncio.create_task(store.recover_pending_for_dead_worker('p'))
         survivor = asyncio.create_task(store.submit('q', '{}'))
         await asyncio.sleep(0)
         victim.cancel()
@@ -712,7 +735,7 @@ async def test_a_cancelled_write_does_not_discard_a_concurrent_submit(tmp_path):
 async def test_checkpoint_after_close_answers_unavailable(tmp_path):
     """A checkpoint tick landing after ``close()`` answers the sentinel, never a raise.
 
-    ``server/main.py::_run_checkpoint_cycle`` runs on a timer against stores
+    ``server/background_loops.py::_run_checkpoint_cycle`` runs on a timer against stores
     whose shutdown it does not own, so this is an expected race.
     """
     store = TicketStore(tmp_path / 'tickets.db')
@@ -731,7 +754,8 @@ async def test_checkpoint_after_close_answers_unavailable(tmp_path):
 
 class TestDedupHealthWindow:
     """``TicketStore.dedup_health`` summarises one project's curator verdicts
-    over a window: resolved/combined counts, raw wall-clock median resolve
+    over a window: resolved/combined counts, the fail-open creates and their
+    modes, the newest model-verdict combine, raw wall-clock median resolve
     latency, and the most common create reasons as opaque strings.
     """
 
@@ -755,13 +779,15 @@ class TestDedupHealthWindow:
             await seed_resolved_ticket(
                 store, db_path, 'proj', status='created',
                 latency_s=1.5 + i * (1.5 / 19), resolved_at=now - timedelta(minutes=i + 1),
-                reason=self._OUTAGE_REASON,
+                reason=self._OUTAGE_REASON, fail_open_mode=FailOpenMode.DEGRADED_DECISION,
             )
 
         health = await store.dedup_health('proj', since=since)
 
         assert health.resolved == 20
         assert health.combined == 0
+        assert health.fail_open == 20
+        assert health.fail_open_modes == frozenset({FailOpenMode.DEGRADED_DECISION})
         assert health.median_resolve_seconds == pytest.approx(2.25, abs=1e-3)
         assert health.top_create_reasons == ((self._OUTAGE_REASON, 20),)
 
@@ -782,6 +808,7 @@ class TestDedupHealthWindow:
 
         assert health.resolved == 20
         assert health.combined == 5
+        assert health.fail_open == 0
         assert health.median_resolve_seconds is not None
         assert 60 <= health.median_resolve_seconds <= 180
         assert health.top_create_reasons == (('create: new work', 15),)
@@ -868,8 +895,87 @@ class TestDedupHealthWindow:
 
         assert health.resolved == 0
         assert health.combined == 0
+        assert health.fail_open == 0
+        assert health.fail_open_modes == frozenset()
+        assert health.last_model_combine_at is None
         assert health.median_resolve_seconds is None
         assert health.top_create_reasons == ()
+
+    @pytest.mark.asyncio
+    async def test_a_window_mixing_modes_reports_their_distinct_set(
+        self, store, db_path, now, since,
+    ):
+        seeded = (
+            [FailOpenMode.DEGRADED_DECISION] * 3 + [FailOpenMode.ZERO_OUTPUT_HANG] * 2 + [None] * 4
+        )
+        for mode in seeded:
+            await seed_resolved_ticket(
+                store, db_path, 'proj', status='created', latency_s=5.0,
+                resolved_at=now - timedelta(minutes=5), reason='create: x', fail_open_mode=mode,
+            )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.resolved == 9
+        assert health.fail_open == 5
+        assert health.fail_open_modes == frozenset(
+            {FailOpenMode.DEGRADED_DECISION, FailOpenMode.ZERO_OUTPUT_HANG},
+        )
+
+    @pytest.mark.asyncio
+    async def test_last_model_combine_at_is_the_newest_model_verdict_combine(
+        self, store, db_path, now, since,
+    ):
+        newest = now - timedelta(minutes=10)
+        for resolved_at in (now - timedelta(minutes=50), newest, now - timedelta(minutes=30)):
+            await seed_resolved_ticket(
+                store, db_path, 'proj', status='combined', latency_s=90.0,
+                resolved_at=resolved_at, reason='combine: same as 12', model_verdict=True,
+            )
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='created', latency_s=90.0,
+            resolved_at=now - timedelta(minutes=1), reason='create: new', model_verdict=True,
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.last_model_combine_at == newest
+        assert health.last_model_combine_at.utcoffset() == timedelta(0)
+
+    @pytest.mark.asyncio
+    async def test_a_deterministic_combine_counts_but_is_no_model_combine(
+        self, store, db_path, now, since,
+    ):
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='combined', latency_s=0.5,
+            resolved_at=now - timedelta(minutes=5), reason='idempotency_hit',
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.combined == 1
+        assert health.last_model_combine_at is None
+
+    @pytest.mark.asyncio
+    async def test_rows_before_since_contribute_no_fail_open_and_no_combine_time(
+        self, store, db_path, now, since,
+    ):
+        before = since - timedelta(minutes=1)
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='created', latency_s=2.0, resolved_at=before,
+            reason=self._OUTAGE_REASON, fail_open_mode=FailOpenMode.ZERO_OUTPUT_HANG,
+        )
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='combined', latency_s=90.0, resolved_at=before,
+            reason='combine: same as 12', model_verdict=True,
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.resolved == 0
+        assert health.fail_open == 0
+        assert health.fail_open_modes == frozenset()
+        assert health.last_model_combine_at is None
 
     @pytest.mark.asyncio
     async def test_null_reason_buckets_as_unrecorded(self, store, db_path, now, since):
@@ -933,6 +1039,96 @@ class TestDedupHealthWindow:
 
 
 # ---------------------------------------------------------------------------
+# dedup_outage_filings — the janitor's durable record of what it last reported
+# ---------------------------------------------------------------------------
+
+
+_FILED_AT = datetime(2026, 11, 24, 12, 3, 0, tzinfo=UTC)
+_BOTH_MODES = frozenset({FailOpenMode.DEGRADED_DECISION, FailOpenMode.ZERO_OUTPUT_HANG})
+
+
+class TestDedupOutageFilings:
+    @pytest.mark.asyncio
+    async def test_a_fresh_store_has_no_filing(self, store):
+        assert await store.last_dedup_outage_filing('proj') is None
+
+    @pytest.mark.asyncio
+    async def test_a_filing_round_trips(self, store):
+        filing = DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        )
+
+        await store.record_dedup_outage_filing('proj', filing)
+        read_back = await store.last_dedup_outage_filing('proj')
+
+        assert read_back == filing
+        assert read_back.filed_at.utcoffset() == timedelta(0)
+
+    @pytest.mark.asyncio
+    async def test_a_second_filing_replaces_the_first(self, store):
+        await store.record_dedup_outage_filing('proj', DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        ))
+        second = DedupOutageFiling(
+            filed_at=_FILED_AT + timedelta(hours=7),
+            fail_open_modes=frozenset({FailOpenMode.CURATOR_UNAVAILABLE}),
+            escalation_id='esc-ticket-janitor-9',
+        )
+
+        await store.record_dedup_outage_filing('proj', second)
+
+        assert await store.last_dedup_outage_filing('proj') == second
+
+    @pytest.mark.asyncio
+    async def test_a_filing_belongs_to_its_project_alone(self, store):
+        await store.record_dedup_outage_filing('a', DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        ))
+
+        assert await store.last_dedup_outage_filing('b') is None
+
+    @pytest.mark.asyncio
+    async def test_a_filing_survives_a_restart(self, tmp_path):
+        db_path = tmp_path / 'tickets.db'
+        filing = DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        )
+        first = TicketStore(db_path)
+        await first.initialize()
+        try:
+            await first.record_dedup_outage_filing('proj', filing)
+        finally:
+            await first.close()
+
+        restarted = TicketStore(db_path)
+        await restarted.initialize()
+        try:
+            assert await restarted.last_dedup_outage_filing('proj') == filing
+        finally:
+            await restarted.close()
+
+    def test_a_naive_filed_at_is_refused(self):
+        naive = datetime(2026, 11, 24, 12, 3, 0)
+
+        with pytest.raises(ValueError) as raised:
+            DedupOutageFiling(
+                filed_at=naive, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+            )
+
+        assert naive.isoformat() in str(raised.value)
+
+    def test_a_filing_without_a_fail_open_mode_is_refused(self):
+        with pytest.raises(ValueError) as raised:
+            DedupOutageFiling(
+                filed_at=_FILED_AT, fail_open_modes=frozenset(),
+                escalation_id='esc-ticket-janitor-3',
+            )
+
+        assert 'fail_open_modes' in str(raised.value)
+        assert 'esc-ticket-janitor-3' in str(raised.value)
+
+
+# ---------------------------------------------------------------------------
 # Curation parking — a submission the curator could not judge (task 4503)
 # ---------------------------------------------------------------------------
 
@@ -962,9 +1158,30 @@ async def _park(
     *,
     after_seconds: float = 10.0,
     reason: DeferReason = DeferReason.ALL_ACCOUNTS_CAPPED,
+    error: str | None = None,
+    now: datetime | None = None,
 ) -> int | None:
-    now = await _submitted_at(store, ticket_id) + timedelta(seconds=after_seconds)
-    return await store.mark_awaiting_curation(ticket_id, reason=reason, policy=_POLICY, now=now)
+    if now is None:
+        now = await _submitted_at(store, ticket_id) + timedelta(seconds=after_seconds)
+    return await store.mark_awaiting_curation(
+        ticket_id, reason=reason, policy=_POLICY, error=error, now=now,
+    )
+
+
+_T1 = datetime(2026, 10, 18, 12, 0, 0, tzinfo=UTC)
+_T2 = datetime(2026, 10, 18, 12, 30, 0, tzinfo=UTC)
+_T3 = datetime(2026, 10, 18, 13, 0, 0, tzinfo=UTC)
+_HISTORY_COLUMNS = ('last_defer_error', 'reason_attempts', 'reason_first_deferred_at', 'last_deferred_at')
+
+
+def _history(row: dict) -> tuple:
+    return tuple(row[column] for column in _HISTORY_COLUMNS)
+
+
+async def _park_requeued(store: TicketStore, ticket_id: str, **park) -> None:
+    """Park *ticket_id* again, as the janitor's requeue and the worker's next deferral would."""
+    assert await store.requeue_awaiting_curation(ticket_id) is True
+    await _park(store, ticket_id, **park)
 
 
 class TestCurationParking:
@@ -1004,6 +1221,9 @@ class TestCurationParking:
             assert legacy['attempts'] == 0
             assert legacy['next_attempt_at'] is None
             assert legacy['defer_reason'] is None
+            assert _history(legacy) == (None, 0, None, None)
+            assert legacy['model_verdict'] == 0
+            assert legacy['fail_open_mode'] is None
             assert await _park(store, 'tkt_legacy') == 1
         finally:
             await store.close()
@@ -1011,8 +1231,77 @@ class TestCurationParking:
         with sqlite3.connect(db_path) as conn:
             columns = {row[1] for row in conn.execute('PRAGMA table_info(tickets)')}
             indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        assert {'attempts', 'next_attempt_at', 'defer_reason'} <= columns
+        assert {
+        'attempts', 'next_attempt_at', 'defer_reason', 'model_verdict', 'fail_open_mode',
+        *_HISTORY_COLUMNS,
+    } <= columns
         assert 'ix_tickets_status_next_attempt' in indexes
+
+    @pytest.mark.asyncio
+    async def test_a_park_records_its_error_and_opens_a_reason_streak(self, store):
+        tid = await store.submit('p', '{}')
+
+        await _park(store, tid, error='RuntimeError: boom', now=_T1)
+
+        row = await store.get(tid)
+        assert _history(row) == ('RuntimeError: boom', 1, _T1.isoformat(), _T1.isoformat())
+
+    @pytest.mark.asyncio
+    async def test_a_second_park_for_the_same_reason_extends_the_streak(self, store):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, reason=DeferReason.LLM_FAILED, error='RuntimeError: a', now=_T1)
+
+        await _park_requeued(store, tid, reason=DeferReason.LLM_FAILED, error='RuntimeError: b', now=_T2)
+
+        row = await store.get(tid)
+        assert row['attempts'] == 2
+        assert _history(row) == ('RuntimeError: b', 2, _T1.isoformat(), _T2.isoformat())
+
+    @pytest.mark.asyncio
+    async def test_a_park_for_another_reason_restarts_the_streak(self, store):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, reason=DeferReason.LLM_FAILED, error='RuntimeError: a', now=_T1)
+        await _park_requeued(store, tid, reason=DeferReason.LLM_FAILED, error='RuntimeError: b', now=_T2)
+
+        await _park_requeued(
+            store, tid, reason=DeferReason.CORPUS_FAILED, error='AttributeError: c', now=_T3,
+        )
+
+        row = await store.get(tid)
+        assert (row['defer_reason'], row['attempts']) == ('corpus-failed', 3)
+        assert _history(row) == ('AttributeError: c', 1, _T3.isoformat(), _T3.isoformat())
+        assert row['first_deferred_at'] == _T1.isoformat()
+
+    @pytest.mark.asyncio
+    async def test_the_stored_error_is_the_latest_deferrals_even_when_it_has_none(self, store):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, error='RuntimeError: boom', now=_T1)
+
+        await _park_requeued(store, tid, error=None, now=_T2)
+
+        assert (await store.get(tid))['last_defer_error'] is None
+
+    @pytest.mark.asyncio
+    async def test_the_stored_error_is_scrubbed(self, store):
+        tid = await store.submit('p', '{}')
+
+        await _park(
+            store, tid, error='HTTPStatusError: url https://h.invalid/v1/embeddings?api-key=SECRET\nmore',
+            now=_T1,
+        )
+
+        stored = (await store.get(tid))['last_defer_error']
+        assert stored == 'HTTPStatusError: url https://h.invalid/v1/embeddings?<redacted>'
+
+    @pytest.mark.asyncio
+    async def test_a_requeue_keeps_the_history(self, store):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, error='RuntimeError: boom', now=_T1)
+        parked = _history(await store.get(tid))
+
+        assert await store.requeue_awaiting_curation(tid) is True
+
+        assert _history(await store.get(tid)) == parked
 
     @pytest.mark.asyncio
     async def test_park_moves_pending_to_awaiting_curation_without_resolving(self, store):
@@ -1168,14 +1457,19 @@ class TestCurationParking:
 
         backlog = await store.summarise_awaiting_curation()
 
+        nothing = BacklogKind.NOTHING_CURATED
         assert backlog == [
-            CurationBacklog(project_id='p', defer_reason=auth_failed, count=1,
-                            oldest_created_at='2026-10-18T10:00:00+00:00', max_attempts=1),
-            CurationBacklog(project_id='p', defer_reason=capped, count=2,
-                            oldest_created_at='2026-10-18T09:00:00+00:00', max_attempts=2),
-            CurationBacklog(project_id='q', defer_reason=capped, count=1,
-                            oldest_created_at='2026-10-18T08:00:00+00:00', max_attempts=1),
+            CurationBacklog(project_id='p', defer_reason=auth_failed, kind=nothing, count=1,
+                            oldest_created_at='2026-10-18T10:00:00+00:00', max_attempts=1,
+                            max_reason_attempts=1, curated_meanwhile=0),
+            CurationBacklog(project_id='p', defer_reason=capped, kind=nothing, count=2,
+                            oldest_created_at='2026-10-18T09:00:00+00:00', max_attempts=2,
+                            max_reason_attempts=2, curated_meanwhile=0),
+            CurationBacklog(project_id='q', defer_reason=capped, kind=nothing, count=1,
+                            oldest_created_at='2026-10-18T08:00:00+00:00', max_attempts=1,
+                            max_reason_attempts=1, curated_meanwhile=0),
         ]
+        assert all(type(group.kind) is BacklogKind for group in backlog)
         assert all(type(group.defer_reason) is DeferReason for group in backlog)
 
     @pytest.mark.asyncio
@@ -1197,7 +1491,9 @@ class TestCurationParking:
         ]:
             _rewrite_row(db_path, tid, created_at=created_at)
 
-        rows = await store.oldest_awaiting_curation('p', defer_reason=capped, limit=2)
+        rows = await store.oldest_awaiting_curation(
+            'p', defer_reason=capped, kind=BacklogKind.NOTHING_CURATED, limit=2,
+        )
 
         assert [row['ticket_id'] for row in rows] == [oldest, middle]
 
@@ -1230,24 +1526,324 @@ class TestCurationParking:
 
 
 # ---------------------------------------------------------------------------
-# Restart and dead-worker recovery of curation parking (task 4503)
+# Whether a parked ticket kept failing while its project's others curated (task 7365)
 # ---------------------------------------------------------------------------
 
 
+_BETWEEN = datetime(2026, 10, 18, 12, 15, 0, tzinfo=UTC)
+
+
+async def _failing_between(
+    store: TicketStore, project: str, first: datetime, last: datetime,
+    *, reason: DeferReason = DeferReason.CORPUS_FAILED,
+) -> str:
+    """A ticket of *project* parked for *reason* at *first* and again at *last*."""
+    tid = await store.submit(project, '{}')
+    await _park(store, tid, reason=reason, error='RuntimeError: first', now=first)
+    await _park_requeued(store, tid, reason=reason, error='RuntimeError: last', now=last)
+    return tid
+
+
+async def _resolved(
+    store: TicketStore, db_path, project: str, *, status: str = 'created', at: datetime = _T2,
+    model_verdict: bool = True, reason: str | None = None,
+) -> str:
+    tid = await store.submit(project, '{}')
+    assert await store.mark_resolved(
+        tid, status=status, task_id='7', reason=reason, model_verdict=model_verdict,
+    ) is True
+    _rewrite_row(db_path, tid, resolved_at=at.isoformat())
+    return tid
+
+
+async def _kinds(store: TicketStore) -> list[tuple[str, BacklogKind, int, int]]:
+    return [
+        (group.project_id, group.kind, group.count, group.curated_meanwhile)
+        for group in await store.summarise_awaiting_curation()
+    ]
+
+
+class TestModelVerdictColumn:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['created', 'combined'])
+    async def test_a_landed_resolve_persists_its_model_verdict(self, store, status):
+        judged = await store.submit('p', '{}')
+        unjudged = await store.submit('p', '{}')
+
+        assert await store.mark_resolved(judged, status=status, task_id='7', model_verdict=True)
+        assert await store.mark_resolved(unjudged, status=status, task_id='7')
+
+        assert (await store.get(judged))['model_verdict'] == 1
+        assert (await store.get(unjudged))['model_verdict'] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['failed', 'refused', 'cancelled'])
+    async def test_a_resolve_that_landed_no_task_refuses_a_model_verdict(self, store, status):
+        tid = await store.submit('p', '{}')
+
+        with pytest.raises(ValueError) as raised:
+            await store.mark_resolved(tid, status=status, model_verdict=True)
+
+        assert 'model_verdict' in str(raised.value)
+        assert status in str(raised.value)
+        assert (await store.get(tid))['status'] == TicketStatus.PENDING
+
+
+class TestFailOpenModeColumn:
+    def test_the_modes_are_the_four_fail_open_families(self):
+        assert {mode.name: mode.value for mode in FailOpenMode} == {
+            'ZERO_OUTPUT_HANG': 'zero-output-hang',
+            'DEGRADED_DECISION': 'degraded-decision',
+            'NO_CURATOR_DECISION': 'no-curator-decision',
+            'CURATOR_UNAVAILABLE': 'curator-unavailable',
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('mode', list(FailOpenMode), ids=lambda mode: mode.value)
+    async def test_a_created_resolve_persists_its_fail_open_mode(self, store, mode):
+        tid = await store.submit('p', '{}')
+
+        assert await store.mark_resolved(tid, status=TicketStatus.CREATED, task_id='7', fail_open_mode=mode)
+
+        assert (await store.get(tid))['fail_open_mode'] == mode.value
+
+    @pytest.mark.asyncio
+    async def test_a_resolve_without_a_mode_stores_null(self, store):
+        tid = await store.submit('p', '{}')
+
+        assert await store.mark_resolved(tid, status=TicketStatus.CREATED, task_id='7')
+
+        assert (await store.get(tid))['fail_open_mode'] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['combined', 'failed', 'refused', 'cancelled'])
+    async def test_a_resolve_that_created_nothing_refuses_a_fail_open_mode(self, store, status):
+        tid = await store.submit('p', '{}')
+
+        with pytest.raises(ValueError) as raised:
+            await store.mark_resolved(tid, status=status, fail_open_mode=FailOpenMode.DEGRADED_DECISION)
+
+        assert tid in str(raised.value)
+        assert status in str(raised.value)
+        assert FailOpenMode.DEGRADED_DECISION.value in str(raised.value)
+        assert (await store.get(tid))['status'] == TicketStatus.PENDING
+
+    @pytest.mark.asyncio
+    async def test_a_fail_open_mode_never_stands_beside_a_model_verdict(self, store):
+        tid = await store.submit('p', '{}')
+
+        with pytest.raises(ValueError) as raised:
+            await store.mark_resolved(
+                tid, status=TicketStatus.CREATED, task_id='7', model_verdict=True,
+                fail_open_mode=FailOpenMode.ZERO_OUTPUT_HANG,
+            )
+
+        assert 'model_verdict' in str(raised.value)
+        assert 'fail_open_mode' in str(raised.value)
+        assert tid in str(raised.value)
+        assert (await store.get(tid))['status'] == TicketStatus.PENDING
+
+
+class TestCuratedWhileFailing:
+    @pytest.fixture
+    def db_path(self, tmp_path):
+        return tmp_path / 'tickets.db'
+
+    @pytest.mark.asyncio
+    async def test_a_ticket_failing_around_others_verdicts_is_others_curated(self, store, db_path):
+        parked = await _failing_between(store, 'p', _T1, _T3)
+        await _resolved(store, db_path, 'p', status='created')
+        await _resolved(store, db_path, 'p', status='combined')
+        created_at = (await store.get(parked))['created_at']
+
+        backlog = await store.summarise_awaiting_curation()
+
+        assert backlog == [
+            CurationBacklog(
+                project_id='p', defer_reason=DeferReason.CORPUS_FAILED,
+                kind=BacklogKind.OTHERS_CURATED, count=1, oldest_created_at=created_at,
+                max_attempts=2, max_reason_attempts=2, curated_meanwhile=2,
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('project', 'status', 'at', 'model_verdict'),
+        [
+            ('p', 'created', _T1 - timedelta(minutes=1), True),
+            ('p', 'created', _T1, True),
+            ('p', 'created', _T3, True),
+            ('p', 'created', _T3 + timedelta(minutes=1), True),
+            ('p', 'failed', _T2, False),
+            ('p', 'refused', _T2, False),
+            ('p', 'cancelled', _T2, False),
+            ('q', 'created', _T2, True),
+            ('p', 'created', _T2, False),
+            ('p', 'combined', _T2, False),
+        ],
+        ids=[
+            'before-the-window', 'at-its-start', 'at-its-end', 'after-the-window',
+            'failed', 'refused', 'cancelled', 'another-project',
+            'created-without-a-model-verdict', 'combined-without-a-model-verdict',
+        ],
+    )
+    async def test_only_a_verdict_of_the_same_project_strictly_inside_the_window_counts(
+        self, store, db_path, project, status, at, model_verdict,
+    ):
+        await _failing_between(store, 'p', _T1, _T3)
+        await _resolved(store, db_path, project, status=status, at=at, model_verdict=model_verdict)
+
+        assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['failed', 'refused', 'cancelled'])
+    async def test_a_model_verdict_bit_on_a_ticket_that_landed_no_task_does_not_count(
+        self, store, db_path, status,
+    ):
+        parked = await _failing_between(store, 'p', _T1, _T3)
+        unlanded = await _resolved(store, db_path, 'p', status=status, at=_T2, model_verdict=False)
+        _rewrite_row(db_path, unlanded, model_verdict=1)
+
+        rows = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.CORPUS_FAILED, kind=BacklogKind.NOTHING_CURATED, limit=10,
+        )
+
+        assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
+        assert [(row['ticket_id'], row['curated_meanwhile']) for row in rows] == [(parked, 0)]
+
+    @pytest.mark.asyncio
+    async def test_a_single_deferral_has_an_empty_window(self, store, db_path):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, now=_T2)
+        await _resolved(store, db_path, 'p', at=_T2)
+
+        assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
+
+    @pytest.mark.asyncio
+    async def test_an_idempotency_hit_inside_the_window_is_nothing_curated(self, store, db_path):
+        parked = await _failing_between(store, 'p', _T1, _T3, reason=DeferReason.LLM_FAILED)
+        hit = await store.submit('p', '{}')
+        assert await store.mark_resolved(hit, status='combined', task_id='7', reason='idempotency_hit')
+        _rewrite_row(db_path, hit, resolved_at=_T2.isoformat())
+
+        [group] = await store.summarise_awaiting_curation()
+        rows = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.LLM_FAILED, kind=BacklogKind.NOTHING_CURATED, limit=10,
+        )
+
+        assert (group.kind, group.curated_meanwhile) == (BacklogKind.NOTHING_CURATED, 0)
+        assert [(row['ticket_id'], row['curated_meanwhile']) for row in rows] == [(parked, 0)]
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_row_without_a_window_is_nothing_curated(self, store, db_path):
+        tid = await _failing_between(store, 'p', _T1, _T3)
+        _rewrite_row(
+            db_path, tid, reason_attempts=0, reason_first_deferred_at=None, last_deferred_at=None,
+        )
+        await _resolved(store, db_path, 'p')
+
+        [group] = await store.summarise_awaiting_curation()
+
+        assert (group.kind, group.max_reason_attempts, group.curated_meanwhile) == (
+            BacklogKind.NOTHING_CURATED, 0, 0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_one_reason_splits_into_a_stalled_and_an_others_curated_group(self, store, db_path):
+        long_streak = await _failing_between(store, 'p', _T1, _T3)
+        await _resolved(store, db_path, 'p', at=_T2)
+        inside_outage = await _failing_between(store, 'p', _T2 + timedelta(minutes=5), _T3)
+
+        backlog = await store.summarise_awaiting_curation()
+        stalled = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.CORPUS_FAILED, kind=BacklogKind.NOTHING_CURATED, limit=10,
+        )
+        others = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.CORPUS_FAILED, kind=BacklogKind.OTHERS_CURATED, limit=10,
+        )
+
+        assert [(g.defer_reason, g.kind, g.count) for g in backlog] == [
+            (DeferReason.CORPUS_FAILED, BacklogKind.NOTHING_CURATED, 1),
+            (DeferReason.CORPUS_FAILED, BacklogKind.OTHERS_CURATED, 1),
+        ]
+        assert [row['ticket_id'] for row in stalled] == [inside_outage]
+        assert [row['ticket_id'] for row in others] == [long_streak]
+
+    @pytest.mark.asyncio
+    async def test_a_group_counts_each_curated_other_once(self, store, db_path):
+        await _failing_between(store, 'p', _T1, _T3)
+        await _failing_between(store, 'p', _T1, _T3)
+        await _resolved(store, db_path, 'p')
+
+        assert await _kinds(store) == [('p', BacklogKind.OTHERS_CURATED, 2, 1)]
+
+    @pytest.mark.asyncio
+    async def test_oldest_awaiting_curation_reads_one_kind_oldest_first_and_limited(
+        self, store, db_path,
+    ):
+        oldest, middle, newest = [await _failing_between(store, 'p', _T1, _T3) for _ in range(3)]
+        stalled = await _failing_between(store, 'p', _BETWEEN, _T3)
+        await _resolved(store, db_path, 'p', at=_T2 - timedelta(minutes=20))
+        for tid, created_at in [
+            (oldest, '2026-10-18T08:00:00+00:00'), (middle, '2026-10-18T09:00:00+00:00'),
+            (newest, '2026-10-18T10:00:00+00:00'), (stalled, '2026-10-18T07:00:00+00:00'),
+        ]:
+            _rewrite_row(db_path, tid, created_at=created_at)
+
+        rows = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.CORPUS_FAILED, kind=BacklogKind.OTHERS_CURATED, limit=2,
+        )
+
+        assert [row['ticket_id'] for row in rows] == [oldest, middle]
+        assert [row['curated_meanwhile'] for row in rows] == [1, 1]
+        assert _history(rows[0]) == ('RuntimeError: last', 2, _T1.isoformat(), _T3.isoformat())
+
+
+# ---------------------------------------------------------------------------
+# Restart and dead-worker recovery: re-park for replay, bounded (tasks 4503, 3264)
+# ---------------------------------------------------------------------------
+
+
+@contextlib.asynccontextmanager
+async def _store_replaying_at_most(tmp_path, limit: int) -> AsyncIterator[TicketStore]:
+    store = TicketStore(tmp_path / 'tickets.db', orphan_replay_limit=limit)
+    await store.initialize()
+    try:
+        yield store
+    finally:
+        await store.close()
+
+
+async def _replay_to_the_limit(
+    store: TicketStore,
+    recover: Callable[[], Awaitable[OrphanedPendingRecovery]],
+    ticket_id: str,
+    limit: int,
+) -> None:
+    """Orphan *ticket_id* *limit* times, recovering it and requeueing the replay after each."""
+    for replay in range(1, limit + 1):
+        assert await recover() == OrphanedPendingRecovery(failed_ids=(), reparked_ids=(ticket_id,))
+        row = await store.get(ticket_id)
+        assert row is not None
+        assert row['orphan_replays'] == replay
+        assert await store.requeue_awaiting_curation(ticket_id) is True
+
+
 @pytest.mark.asyncio
-async def test_flush_keeps_parked_rows_and_makes_them_due(store):
+async def test_recovery_keeps_parked_rows_and_makes_them_due(store):
     parked = await store.submit('p', '{}')
     await _park(store, parked)
     assert await store.fetch_due_awaiting_curation(
         now=await _submitted_at(store, parked), limit=10,
     ) == []
 
-    failed = await store.flush_pending_on_startup()
+    recovery = await store.recover_pending_on_startup()
 
     row = await store.get(parked)
-    assert failed == 0
+    assert recovery == OrphanedPendingRecovery(failed_ids=(), reparked_ids=())
     assert row['status'] == TicketStatus.AWAITING_CURATION
     assert row['attempts'] == 1
+    assert row['orphan_replays'] == 0
     assert row['next_attempt_at'] is None
     assert row['resolved_at'] is None
     due = await store.fetch_due_awaiting_curation(now=await _submitted_at(store, parked), limit=10)
@@ -1255,28 +1851,31 @@ async def test_flush_keeps_parked_rows_and_makes_them_due(store):
 
 
 @pytest.mark.asyncio
-async def test_flush_reparks_a_requeued_pending_row(store):
+async def test_startup_recovery_reparks_a_requeued_row_keeping_its_deferral(store):
     requeued = await store.submit('p', '{}')
     await _park(store, requeued, reason=DeferReason.ACCOUNTS_AUTH_FAILED)
     await store.requeue_awaiting_curation(requeued)
     never_deferred = await store.submit('p', '{}')
 
-    failed = await store.flush_pending_on_startup()
+    recovery = await store.recover_pending_on_startup()
 
+    assert recovery == OrphanedPendingRecovery(failed_ids=(), reparked_ids=(requeued, never_deferred))
     row = await store.get(requeued)
-    assert failed == 1
-    assert row['status'] == TicketStatus.AWAITING_CURATION
-    assert row['attempts'] == 1
-    assert row['next_attempt_at'] is None
-    assert row['resolved_at'] is None
-    assert row['defer_reason'] == 'accounts-auth-failed'
-    assert row['reason'] == 'curation-deferred: accounts-auth-failed'
+    assert (
+        row['status'], row['attempts'], row['orphan_replays'], row['next_attempt_at'],
+        row['resolved_at'], row['defer_reason'], row['reason'],
+    ) == (
+        TicketStatus.AWAITING_CURATION, 1, 1, None, None,
+        'accounts-auth-failed', 'curation-deferred: accounts-auth-failed',
+    )
     fresh = await store.get(never_deferred)
-    assert (fresh['status'], fresh['reason']) == ('failed', 'server_restart')
+    assert (fresh['status'], fresh['reason'], fresh['defer_reason'], fresh['orphan_replays']) == (
+        TicketStatus.AWAITING_CURATION, 'curation-replay: server_restart', None, 1,
+    )
 
 
 @pytest.mark.asyncio
-async def test_recover_for_dead_worker_reparks_requeued_and_fails_the_rest(store):
+async def test_dead_worker_recovery_reparks_only_its_projects_pending_rows(store):
     requeued = await store.submit('p', '{}')
     await _park(store, requeued, reason=DeferReason.ACCOUNTS_AUTH_FAILED)
     await store.requeue_awaiting_curation(requeued)
@@ -1284,20 +1883,158 @@ async def test_recover_for_dead_worker_reparks_requeued_and_fails_the_rest(store
     parked = await store.submit('p', '{}')
     await _park(store, parked)
     parked_before = await store.get(parked)
+    created = await store.submit('p', '{}')
+    await store.mark_resolved(created, status='created', task_id='9')
+    created_before = await store.get(created)
     other_project = await store.submit('q', '{}')
 
-    recovery = await store.recover_pending_for_dead_worker('p', reason='worker_dead')
+    recovery = await store.recover_pending_for_dead_worker('p')
 
-    assert recovery == OrphanedPendingRecovery(failed_ids=(never_deferred,), reparked_ids=(requeued,))
+    assert recovery == OrphanedPendingRecovery(failed_ids=(), reparked_ids=(requeued, never_deferred))
     reparked = await store.get(requeued)
     assert (
-        reparked['status'], reparked['attempts'], reparked['next_attempt_at'], reparked['defer_reason'],
-        reparked['reason'],
-    ) == (TicketStatus.AWAITING_CURATION, 1, None, 'accounts-auth-failed', 'curation-deferred: accounts-auth-failed')
-    failed = await store.get(never_deferred)
-    assert (failed['status'], failed['reason']) == ('failed', 'worker_dead')
+        reparked['status'], reparked['attempts'], reparked['orphan_replays'], reparked['next_attempt_at'],
+        reparked['defer_reason'], reparked['reason'],
+    ) == (
+        TicketStatus.AWAITING_CURATION, 1, 1, None,
+        'accounts-auth-failed', 'curation-deferred: accounts-auth-failed',
+    )
+    fresh = await store.get(never_deferred)
+    assert (fresh['status'], fresh['reason'], fresh['defer_reason'], fresh['orphan_replays']) == (
+        TicketStatus.AWAITING_CURATION, 'curation-replay: worker_dead', None, 1,
+    )
     assert await store.get(parked) == parked_before
+    assert await store.get(created) == created_before
     assert (await store.get(other_project))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_a_restart_past_the_replay_limit_fails_the_row_as_retries_exhausted(tmp_path):
+    async with _store_replaying_at_most(tmp_path, 2) as store:
+        tid = await store.submit('p', '{}')
+        await _replay_to_the_limit(store, store.recover_pending_on_startup, tid, 2)
+
+        recovery = await store.recover_pending_on_startup()
+
+        assert recovery == OrphanedPendingRecovery(failed_ids=(tid,), reparked_ids=())
+        row = await store.get(tid)
+        assert row is not None
+        assert (row['status'], row['reason'], row['orphan_replays'], row['next_attempt_at']) == (
+            'failed', 'server_restart_retries_exhausted', 2, None,
+        )
+        assert row['resolved_at'] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_dead_worker_past_the_replay_limit_fails_the_row_as_retries_exhausted(tmp_path):
+    async with _store_replaying_at_most(tmp_path, 2) as store:
+        tid = await store.submit('p', '{}')
+        recover = functools.partial(store.recover_pending_for_dead_worker, 'p')
+        await _replay_to_the_limit(store, recover, tid, 2)
+
+        recovery = await recover()
+
+        assert recovery == OrphanedPendingRecovery(failed_ids=(tid,), reparked_ids=())
+        row = await store.get(tid)
+        assert row is not None
+        assert (row['status'], row['reason'], row['orphan_replays'], row['next_attempt_at']) == (
+            'failed', 'worker_dead_retries_exhausted', 2, None,
+        )
+        assert row['resolved_at'] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_zero_replay_limit_fails_every_orphan_at_once(tmp_path):
+    async with _store_replaying_at_most(tmp_path, 0) as store:
+        requeued = await store.submit('p', '{}')
+        await _park(store, requeued)
+        await store.requeue_awaiting_curation(requeued)
+        never_deferred = await store.submit('p', '{}')
+
+        recovery = await store.recover_pending_on_startup()
+
+        assert recovery == OrphanedPendingRecovery(failed_ids=(requeued, never_deferred), reparked_ids=())
+        for tid in (requeued, never_deferred):
+            row = await store.get(tid)
+            assert row is not None
+            assert (row['status'], row['reason'], row['orphan_replays']) == (
+                'failed', 'server_restart_retries_exhausted', 0,
+            ), tid
+            assert row['resolved_at'] is not None
+
+
+def test_a_negative_replay_limit_is_refused(tmp_path):
+    with pytest.raises(ValueError, match='-1'):
+        TicketStore(tmp_path / 'tickets.db', orphan_replay_limit=-1)
+
+
+@pytest.mark.asyncio
+async def test_a_replay_parked_row_is_not_a_curation_backlog(store):
+    replayed = await store.submit('p', '{}')
+    deferred = await store.submit('p', '{}')
+    await _park(store, deferred)
+    await store.recover_pending_on_startup()
+    assert (await store.get(replayed))['status'] == TicketStatus.AWAITING_CURATION
+
+    backlog = await store.summarise_awaiting_curation()
+    oldest = await store.oldest_awaiting_curation(
+        'p', defer_reason=DeferReason.ALL_ACCOUNTS_CAPPED, kind=BacklogKind.NOTHING_CURATED, limit=10,
+    )
+
+    assert [(group.project_id, group.defer_reason, group.count) for group in backlog] == [
+        ('p', DeferReason.ALL_ACCOUNTS_CAPPED, 1),
+    ]
+    assert [row['ticket_id'] for row in oldest] == [deferred]
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_db_gains_orphan_replays(tmp_path):
+    db_path = tmp_path / 'tickets.db'
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE tickets (
+                ticket_id   TEXT PRIMARY KEY,
+                project_id  TEXT NOT NULL,
+                candidate_json TEXT NOT NULL,
+                status      TEXT NOT NULL DEFAULT 'pending',
+                task_id     TEXT,
+                reason      TEXT,
+                result_json TEXT,
+                created_at  TEXT NOT NULL,
+                resolved_at TEXT,
+                expires_at  TEXT NOT NULL,
+                escalated_at TEXT,
+                attempts    INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT,
+                defer_reason TEXT,
+                last_defer_error TEXT,
+                reason_attempts INTEGER NOT NULL DEFAULT 0,
+                reason_first_deferred_at TEXT,
+                last_deferred_at TEXT,
+                first_deferred_at TEXT,
+                model_verdict INTEGER NOT NULL DEFAULT 0,
+                fail_open_mode TEXT
+            )
+        """)
+        conn.execute(
+            "INSERT INTO tickets (ticket_id, project_id, candidate_json, created_at, expires_at) "
+            "VALUES ('tkt_legacy', 'p', '{}', '2026-10-18T12:00:00+00:00', '2027-10-18T12:00:00+00:00')"
+        )
+
+    store = TicketStore(db_path)
+    await store.initialize()
+    try:
+        legacy = await store.get('tkt_legacy')
+        assert legacy is not None
+        assert legacy['orphan_replays'] == 0
+        assert await store.recover_pending_on_startup() == OrphanedPendingRecovery(
+            failed_ids=(), reparked_ids=('tkt_legacy',),
+        )
+        replayed = await store.get('tkt_legacy')
+        assert replayed is not None
+        assert replayed['orphan_replays'] == 1
+    finally:
+        await store.close()
 
 
 # ---------------------------------------------------------------------------

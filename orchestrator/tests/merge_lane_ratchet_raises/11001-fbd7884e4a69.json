@@ -1,0 +1,18 @@
+{
+  "task_id": "11001",
+  "reason": "Task 11001 review amendment (heuristic 12): DriftSample.recorded now picks the leg's field with an explicit 'if leg is DriftLeg.LOCAL' branch, mirroring DriftSample.leg, instead of routing the enum's string value into dataclasses.replace(**{str(leg): result}), which a DriftLeg value rename would break at runtime unseen by pyright. The +1 is that branch.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift_state.py",
+      "baseline": 24,
+      "current": 25
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift_state.py::DriftSample::recorded",
+      "baseline": 0,
+      "current": 1
+    }
+  ]
+}

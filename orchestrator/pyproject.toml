@@ -60,7 +60,9 @@ include = ["src", "tests", "scripts"]
 # tests/scripts/test_fallback_verify_config.py's chain-independent
 # generalisation. It only widens IMPORT RESOLUTION: the REPO-ROOT ../scripts is
 # absent from `include` above, so its files are not themselves type-checked here.
-extraPaths = ["src", "tests", "../scripts", "../shared/src", "../escalation/src", "../fused-memory/src", ".."]
+# "tests/cross_suite_helpers": test helpers shared with tests/scripts (task 8507),
+# ahead of "tests" as tests/conftest.py's sys.path puts it.
+extraPaths = ["src", "tests/cross_suite_helpers", "tests", "../scripts", "../shared/src", "../escalation/src", "../fused-memory/src", ".."]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"
 # Task 3367 / esc-3359-1: pins pyright's interpreter to THIS worktree's own
@@ -79,9 +81,20 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "UP", "B", "SIM", "I"]
 ignore = ["E501"]
+extend-select = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"asyncio.get_event_loop".msg = "Raises 'no current event loop' once asyncio.run() has cleared it (task 1711): use asyncio.get_running_loop() in an async body or helper, asyncio.run(coro) in a sync driver, or make_placeholder_future() from orchestrator/tests/_orch_helpers.py for a sync test's placeholder future."
+"asyncio.events.get_event_loop".msg = "Raises 'no current event loop' once asyncio.run() has cleared it (task 1711): use asyncio.get_running_loop() in an async body or helper, asyncio.run(coro) in a sync driver, or make_placeholder_future() from orchestrator/tests/_orch_helpers.py for a sync test's placeholder future."
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["F811"]
+# src/ still calls asyncio.get_event_loop(), outside the retired AST guard's tests-only scope.
+# Its owner is recorded in shared/tests/test_shared_governed_lists.py::RUFF_CONFIG_SUPPRESSIONS.
+"src/**/*.py" = ["TID251"]
+
+# Held by tests/scripts/test_member_ruff_first_party_isort.py.
+[tool.ruff.lint.isort]
+known-first-party = ["orchestrator"]
 
 # NOT an enforced gate — style config only: it shapes an ad-hoc or editor-on-save
 # `ruff format` into a repo-consistent single-quoted diff. Do not delete as unused,
@@ -124,10 +137,10 @@ filterwarnings = [
     #
     # GUARDS: the task-2413 autouse aiosqlite reaper
     # (tests/conftest.py::_reap_leaked_aiosqlite_connections) and its
-    # task-2780 siblings (_reap_leaked_merge_workers,
-    # _reap_leaked_claimant_heartbeats). A leaked aiosqlite Connection runs a
-    # background worker thread; once its per-test event loop closes, the
-    # thread's next `future.get_loop().call_soon_threadsafe(...)` raises
+    # task-2780 sibling (_reap_leaked_merge_workers). A leaked aiosqlite
+    # Connection runs a background worker thread; once its per-test event
+    # loop closes, the thread's next
+    # `future.get_loop().call_soon_threadsafe(...)` raises
     # RuntimeError: Event loop is closed, and pytest's threadexception plugin
     # attributes it to whatever UNRELATED test is running when the thread
     # fires (under -n auto on an oversubscribed host, reliably an innocent one).
@@ -210,8 +223,11 @@ timeout_method = "signal"
 # interrupt. Why stderr, and why below the cap:
 # test_whole_tree_scan_timeout_guard.py::TestTimeoutConstants, which pins it.
 faulthandler_timeout = 240
-# Parallelise the 2183-test orchestrator suite. ``-n auto`` picks worker
-# count from CPUs; ``--dist loadgroup`` keeps tests tagged with the same
+# Parallelise the orchestrator suite. ``-n 8`` is task 3589's cap for every
+# pytest run of this suite; which layer governs verify's legs, and the merge
+# re-pin (verify.py::_with_ini_worker_override_str), are in the
+# verify_admission_pytest_n block of dark-factory-orchestrator.yaml.
+# ``--dist loadgroup`` keeps tests tagged with the same
 # xdist_group on a single worker (see test_cargo_scope.py /
 # test_stale_escalation_cleanup.py for the unsafe-to-share fixtures).
 # ``--max-worker-restart=0`` (task 1907) is kept under signal for the worker
@@ -233,7 +249,7 @@ faulthandler_timeout = 240
 # point covers merge-verify AND a bare local ``pytest`` with no risk of the two
 # spellings drifting apart. COUPLED to the lane entry — see the marker note
 # below and test_warm_lane_bash_bucket_placement.py.
-addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not warm_lane_bash'"
+addopts = "-n 8 --dist loadgroup --max-worker-restart=0 -m 'not warm_lane_bash and not large and not host'"
 # Every marker APPLIED under orchestrator/tests/ must appear in this list, or
 # be registered via `config.addinivalue_line('markers', ...)` in
 # tests/conftest.py (e.g. real_psi_reader) — pinned by
@@ -250,12 +266,22 @@ markers = [
     "exercise_dry_run_unblock: allow workflow._mark_blocked to spawn the real run_dry_run_unblock hook (fire-and-forget Claude CLI). Default: autouse no-op installed in conftest.py.",
     "mocks_dry_run_unblock: opt the class into an AsyncMock(return_value=None) patch of orchestrator.workflow.run_dry_run_unblock so BLOCKED-driving e2e tests do not invoke the real fire-and-forget hook. Default in test_workflow_e2e.py: a fail-fast stub that records calls and asserts in teardown.",
     "guard_self_test: marks a test class as a self-test of _dry_run_unblock_e2e_guard; suppresses the fixture's teardown assertion so deliberate stub invocations inside pytest.raises do not produce a false-positive failure.",
-    "exercise_merge_verify: opt a test OUT of the autouse `_mock_merge_queue_verification` patch so its post-merge verify gate runs the REAL orchestrator.merge_lane.worker.run_scoped_verification (e.g. cargo) instead of the passed=True stub. Default: autouse mock installed in conftest.py.",
     "exit_contract_violation_expected: opt a test OUT of the autouse `_no_unexpected_exit_contract_violation` guard, for a test that DELIBERATELY drives a run()-exit contract violation (spec docs/task-escalation-state-spec.md §5; the WHY is orchestrator/src/orchestrator/exit_contract.py). Never a fix for an unexpected violation: that is a producer or test-double bug (task 3542).",
+    "spawns_agent_cli: opt a test OUT of the autouse `_forbid_agent_cli_spawn` guard (tests/_agent_cli_guard.py, task 4701) because it DELIBERATELY spawns an agent-CLI process (any binary in tests/_agent_cli_guard.py::AGENT_CLI_BINARIES), e.g. a fake `claude` script on PATH. Never a fix for a guard failure caused by a stale invoke_agent patch target: repoint that patch at the consuming module's import site instead.",
+    "real_stale_root_reap: opt a test OUT of the autouse `_no_stale_root_reap_on_leg_exit` patch so a leg ending starts its REAL background stale-root reap (orchestrator.pytest_temp_root, task 13270). Only for a test that redirects tempfile's temp dir, so the reap never touches the host's shared /tmp/dfpt-<uid>. Default: autouse no-op installed in conftest.py.",
+    "production_durability: opt a test OUT of the suite's scratch durability (conftest.py::_scratch_durability) so it sees production durability: the stores it opens apply shared.sqlite_durability.DURABILITY_TRIAD AND its durable file writes make real Python-level fsyncs (shared.durability.durable_fsync); for tests asserting the production pragma values or fsync calls (tasks 13878, 13893).",
     "real_verify_admission: opt a test OUT of the autouse `_neutralize_verify_admission` patch so it exercises the REAL orchestrator.verify admission wiring (nice-prefix wrap + shared.verify_admission.acquire_task_slot) instead of the force-inactive stub. Default: autouse neutralize installed in conftest.py (task 2390).",
     "warm_lane_bash: marks the pytest items in test_warm_lane_bash_suite.py that shell out to the ported warm-lane bash tests under tests/warm-lane/ (task 3073, PRD leaf α2). DESELECTED from the default suite in addopts and re-selected post-merge by the `warm-lane-bash` LaneCommand in dark-factory-orchestrator.yaml — PRD §11 q4 re-decided (task 3349, 2026-08-01) to take the escape the PRD itself documented. Two grounds: leaf γ (task 3075) has LANDED with this coverage green on its verify leg, consuming half the original justification; and the surviving cost ground inverted — measured 289.58s at loadavg 128.72 on 32 cores, 6.2x the README's 47s module baseline. Still selectable on demand with `-m warm_lane_bash`, which is exactly how the lane re-selects it (a CLI -m overrides the addopts -m, last wins). PRD leaves δ/δ2/ε, which still change warm-lane behaviour, must run `-m warm_lane_bash` explicitly on their own verify legs. The addopts deselection and the lane entry are COUPLED and never move independently — pinned by test_warm_lane_bash_bucket_placement.py. See orchestrator/tests/warm-lane/README.md.",
     "slow: marks heavyweight tests that shell out to real subprocesses (uv run pytest, plan-tools MCP servers) rather than mocking them, so they run materially slower than the rest of the suite. Call sites: test_verify_plan_integration.py::test_scoped_pytest_producer_and_runner_agree_on_scope (one real `uv run ... pytest` subprocess), test_merge_history_leg_runner.py::test_a_passing_leg_passes_without_the_per_test_ids_a_bare_run_collects (two) and test_plan_tools_startup_load.py::test_concurrent_startup_no_hang (six real subprocesses). Deselect with -m 'not slow and not warm_lane_bash' — NOT a bare -m 'not slow': pytest's -m is single-value, so a CLI -m overrides addopts' `-m 'not warm_lane_bash'` entirely (last wins, per the warm_lane_bash note above), and a bare 'not slow' would silently RE-SELECT that already-deselected 12-item bucket instead of speeding the run up. Unlike warm_lane_bash this marker is NOT deselected by addopts by default — registering it here only stops it being silently accepted as an unknown/typo-able marker name (task 3506).",
     "reads_git_history: the test reads the checkout's git history (log, merge-base, rev-list, describe), so a byte-identical tree under a new parent can verify differently; re-run alone on the merge gate's same-tree path by merge_gate_history_test_command. Not deselected by default.",
+    "security_invariant: the test guards a security invariant (secret or env stripping, sandboxing, write-set enforcement, credential redaction); the merge gate never suppresses a red that includes it (orchestrator/src/orchestrator/verify.py::confirm_isolated_rerun_verdict). Not deselected by default.",
+    "defect(ref): this test reproduces the declared defect <ref>; the binding is read statically by shared/src/shared/defect_enumerator.py (plans/defect-tests-prd.md decision 8). Not deselected by default.",
+    "criterion(id): this test evidences acceptance criterion <id> (plans/client-feed-prd.md §7.7). Not deselected by default.",
+    "timing(reason): a deadline, grace period or timeout is the behaviour under test, named by reason=; the timing-dependence lint (fused-memory/scripts/_timing_dependence.py) accepts a real sleep, an elapsed-vs-literal assert or a literal wait deadline only under it. Not deselected by default.",
+    "medium: test cost class medium; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "large: test cost class large; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "whole_tree_guard: enrols a module in the whole-tree guard family that task-role verify runs on every production diff in its leg; definition: shared/src/shared/whole_tree_guard_family.py",
+    "host: test cost class host; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
 ]
 
 [dependency-groups]
@@ -283,14 +309,22 @@ dev = [
     # The CEILING (<7) is not hygiene — it is what keeps the instrument from
     # becoming a timeout landmine. 7.0.1's cost grows roughly cubically
     # in file size (2,800 lines = 0.31s; 21,550 lines = 247s), so the whole
-    # 22-path cluster costs ~330s+ at 7.0.1 against 9.52s at 6.2.0. The ratchet
-    # carries @pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT) = 300s and this
-    # file's own `timeout = 300`-equivalent budget; exceeding it fails the
-    # ratchet test, and only once complexipy's Rust call returns, because signal
-    # cannot interrupt it sooner (see
-    # tests/_orch_helpers.py::WHOLE_TREE_SCAN_TEST_TIMEOUT).
+    # 22-path cluster costs ~330s+ at 7.0.1 against 9.52s at 6.2.0, unloaded.
+    # Under verify load multiply that by the tree-scan sweeps' measured ~4.8x
+    # inflation (orchestrator/tests/test_whole_tree_scan_timeout_guard.py's
+    # module docstring), which puts 7.x past the ceiling. The ratchet carries the sweep ceiling,
+    # shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT;
+    # exceeding it fails the ratchet test, and only once complexipy's Rust call
+    # returns, because signal cannot interrupt it sooner.
     # Do not relax to >=6 or drop the <7 ceiling without re-measuring.
     "complexipy>=6.2,<7",
+    # jsonschema — tests/test_shadow_report_golden.py validates the shadow
+    # report's --json against the committed shadow_report.schema.json.
+    "jsonschema>=4.20",
+    # lizard — per-function cyclomatic complexity for Cargo projects, read by
+    # its one consumer scripts/rust_metrics_snapshot.py (run as
+    # `python -m lizard`, its version recorded in the snapshot's params).
+    "lizard>=1.26,<1.27",
     # mutmut — the mutation-score baseline of task 5035 ([tool.mutmut] below).
     # <3.8 because 3.8.0 requires click>=8.4.2 and uv.lock pins click 8.3.2.
     "mutmut>=3.7,<3.8",
@@ -298,7 +332,7 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-timeout>=2.4.0",
-    "pytest-xdist>=3.0",
+    "pytest-xdist>=3.6.0",
     # radon — used ONLY for the reported-not-ratcheted maintainability-index
     # column of scripts/merge_lane_metrics.py --report (radon.metrics.mi_visit;
     # measured 0.00 for both merge_queue.py and git_ops.py, reproducing the
@@ -324,13 +358,13 @@ only_mutate = [
 do_not_mutate_patterns = ['^\s*logger\.(debug|info|warning|error|exception|critical)\(']
 # mutmut maps tests to the functions they reach in-process, so xdist is off.
 pytest_add_cli_args = ["-n", "0", "-p", "no:cacheprovider"]
-# The lane-importing test files (scripts/merge_lane_metrics.py::
+# The lane-importing test files (scripts/merge_lane_cluster.py::
 # imports_lane_module) that execute at least one function of gates.py or
 # types.py: a snapshot, re-derived as the baseline report's Method describes.
 pytest_add_cli_args_test_selection = [
     "tests/test_atomic_train_merge.py",
     "tests/test_block_disposition.py",
-    "tests/test_cli.py",
+    "tests/test_cli_verify_merge.py",
     "tests/test_coalesce_integration_gate.py",
     "tests/test_concurrent_verify_boundary.py",
     "tests/test_config_disjoint_skip_reload.py",

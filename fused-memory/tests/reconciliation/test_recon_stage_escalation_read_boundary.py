@@ -1,11 +1,16 @@
 """Row B8 of ``plans/escalation-store-ambiguity-prd.md`` §6.5: a recon stage cannot obtain an escalation read.
 
 Each real stage's ``run()`` spawns a fake ``claude``, reached through
-``CLAUDE_BINARY``, that records the argv and ``--mcp-config`` it was handed;
-those are checked against the tool surface of a real reconciliation-identity
+``CLAUDE_BINARY``, that records the argv and ``--mcp-config`` it was handed.
+Stages 1 and 3 get no escalation server at all (task 14138), so a read is
+structurally unobtainable there. Stage 2 is connected, and what it was handed
+is checked against the tool surface of a real reconciliation-identity
 escalation server. PRD §11 open question 4 was resolved during α (task 3163) as
 OMISSION — ``--disallowed-tools`` drops a tool from the agent's surface — so no
-rejection is asserted.
+rejection is asserted. The widened half of PRD §11 open question 3 (task
+6553), the orchestrator runtime snapshot, is closed by its absence: since S3 δ
+the orchestrator registers ``get_task_runtime_state`` on its own server, so
+the reconciliation server never carries it.
 """
 
 from __future__ import annotations
@@ -28,12 +33,14 @@ from fastmcp import Client, FastMCP
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
-    TaskKnowledgeSync,
-)
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
+from reconciliation.stage_builders import build_stage, run_stage
+
+pytestmark = pytest.mark.medium
 
 ESCALATION_URL = 'http://127.0.0.1:8103/mcp'
 PROJECT_ID = 'dark_factory'
@@ -67,14 +74,13 @@ print(json.dumps({
 }))
 '''
 
-STAGES = pytest.mark.parametrize(
+UNCONNECTED_STAGES = pytest.mark.parametrize(
     ('stage_cls', 'stage_id'),
     [
         (MemoryConsolidator, StageId.memory_consolidator),
-        (TaskKnowledgeSync, StageId.task_knowledge_sync),
         (IntegrityCheck, StageId.integrity_check),
     ],
-    ids=['stage1', 'stage2', 'stage3'],
+    ids=['stage1', 'stage3'],
 )
 
 
@@ -116,53 +122,81 @@ async def spawn(
     """Run the real stage to its CLI spawn and return what the child received."""
     journal = AsyncMock()
     journal.data_dir = tmp_path
-    journal.record_run_session = AsyncMock()
-    journal.clear_run_session = AsyncMock()
     memory = AsyncMock()
-    memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     taskmaster = AsyncMock()
     taskmaster.get_statuses = AsyncMock(return_value={})
-    stage = stage_cls(
-        stage_id,
-        memory,
-        taskmaster,
-        journal,
-        ReconciliationConfig(
+    stage = build_stage(
+        stage_cls,
+        stage_id=stage_id,
+        memory_service=memory,
+        taskmaster=taskmaster,
+        journal=journal,
+        config=ReconciliationConfig(
             enabled=True, sandbox_recon_agents=False, explore_codebase_root=str(tmp_path),
         ),
         scope=ProjectScope(ProjectId(PROJECT_ID), ProjectRoot(str(tmp_path))),
+        escalation_url=ESCALATION_URL,
     )
-    stage._escalation_url = ESCALATION_URL
 
-    with patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')):
-        await stage.run([], Watermark(project_id=PROJECT_ID), [], run_id='recon-b8')
+    with patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))):
+        await run_stage(stage, [], Watermark(project_id=PROJECT_ID), [], run_id='recon-b8')
 
     return json.loads(dump.read_text())
 
 
-@STAGES
-@pytest.mark.asyncio
-async def test_b8_recon_stage_cannot_obtain_an_escalation_read_result(
-    stage_cls: type[BaseStage],
-    stage_id: StageId,
-    tmp_path: Path,
-    fake_claude: Path,
-    recon_escalation_server: FastMCP,
-) -> None:
-    received = await spawn(stage_cls, stage_id, tmp_path, fake_claude)
-    async with Client(recon_escalation_server) as client:
-        registered = {tool.name for tool in await client.list_tools()}
-        answer = await client.call_tool('get_pending_escalations', {'task_id': '5534'})
-
+def visible_escalation_tools(
+    received: dict[str, Any], registered: set[str],
+) -> tuple[str, set[str]]:
+    """Return the child's escalation server key and the qualified tool names it can still see."""
     servers = received['mcp_config']['mcpServers']
     keys = [key for key, entry in servers.items() if entry.get('url') == ESCALATION_URL]
     assert len(keys) == 1, servers
     key = keys[0]
-    visible = {f'mcp__{key}__{name}' for name in registered} - denied_by(received['argv'])
+    return key, {f'mcp__{key}__{name}' for name in registered} - denied_by(received['argv'])
+
+
+@UNCONNECTED_STAGES
+@pytest.mark.asyncio
+async def test_b8_stage1_and_stage3_spawn_with_no_escalation_server(
+    stage_cls: type[BaseStage],
+    stage_id: StageId,
+    tmp_path: Path,
+    fake_claude: Path,
+) -> None:
+    received = await spawn(stage_cls, stage_id, tmp_path, fake_claude)
+
+    servers = received['mcp_config']['mcpServers']
+    assert not [key for key, entry in servers.items() if entry.get('url') == ESCALATION_URL], servers
+
+
+@pytest.mark.asyncio
+async def test_b8_recon_stage_cannot_obtain_an_escalation_read_result(
+    tmp_path: Path,
+    fake_claude: Path,
+    recon_escalation_server: FastMCP,
+) -> None:
+    received = await spawn(TaskKnowledgeSync, StageId.task_knowledge_sync, tmp_path, fake_claude)
+    async with Client(recon_escalation_server) as client:
+        registered = {tool.name for tool in await client.list_tools()}
+        answer = await client.call_tool('get_pending_escalations', {'task_id': '5534'})
+
+    key, visible = visible_escalation_tools(received, registered)
 
     assert set(PER_TASK_ESCALATION_READS) <= registered
     assert answer.structured_content == {'result': []}
     for read in PER_TASK_ESCALATION_READS:
         assert f'mcp__{key}__{read}' not in visible, read
+
+
+@pytest.mark.asyncio
+async def test_the_reconciliation_server_does_not_register_the_task_runtime_snapshot(
+    recon_escalation_server: FastMCP,
+) -> None:
+    """Harness-less, this server could only answer "online, nothing running"; it has no such tool."""
+    async with Client(recon_escalation_server) as client:
+        registered = {tool.name for tool in await client.list_tools()}
+
+    assert 'get_task_runtime_state' not in registered

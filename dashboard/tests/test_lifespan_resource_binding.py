@@ -20,7 +20,7 @@ closed ``DbPool.get()`` returns ``None``; a closed ``httpx`` client raises into
 The contract asserted here has two halves, and the asymmetry is deliberate:
 
 * **Handles bind to arguments.** ``pool`` and ``http_client`` are passed into
-  ``_metrics_loop`` by the lifespan that created them and are never re-read
+  ``metrics_loop`` by the lifespan that created them and are never re-read
   from ``app.state``.  ``lifespan`` likewise binds ``config`` to a local for
   its own startup reads — both store paths and the burndown loop's config
   argument — closing the interleave window across
@@ -35,39 +35,39 @@ The contract asserted here has two halves, and the asymmetry is deliberate:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from _dashboard_helpers import drive_metrics_loop
+from _dashboard_helpers import (
+    IDLE_BACKGROUND_LOOPS,
+    app_with_loops,
+    apply_isolated_env,
+    drive_metrics_loop,
+    enable_samplers,
+)
 from fastapi import FastAPI
 from starlette.testclient import TestClient
 
-from dashboard.app import _build_http_limits
+from dashboard.app import _build_http_limits, lifespan
 from dashboard.config import DashboardConfig
-from dashboard.loops import _BurndownStore, _MetricsStore
+from dashboard.data.ttl_cache import CacheRegistry, caches
+from dashboard.loops import BurndownStore, MetricsStore
 
 
-async def _noop_burndown_loop(*args: object, **kwargs: object) -> None:
-    """Stand-in for _burndown_loop so nesting two lifespans stays hermetic.
-
-    The burndown loop fans out over HTTP; it is irrelevant to the resource
-    binding under test and is replaced so neither lifespan does real I/O.
-    """
-    return None
-
-
-def test_nested_lifespans_each_get_their_own_pool_and_client() -> None:
+def test_nested_lifespans_each_get_their_own_pool_and_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A lifespan's metrics loop gets the DbPool/AsyncClient THAT lifespan built.
 
-    Nests two ``TestClient(app)`` contexts over the shared global ``app`` — the
+    Nests two ``TestClient(app)`` contexts over one shared ``app`` — the
     situation the suite creates routinely — and asserts each lifespan's loop was
     handed its own handles, not whatever ``app.state`` points at.
     """
-    from dashboard.app import app
-
+    enable_samplers(monkeypatch)
     recorded: list[dict[str, Any]] = []
 
     async def _recording_metrics_loop(
@@ -88,15 +88,8 @@ def test_nested_lifespans_each_get_their_own_pool_and_client() -> None:
             }
         )
 
-    with (
-        # Stays on `dashboard.app`: this patches the name as `lifespan`
-        # RESOLVES it, and app.py imports both loops back from
-        # dashboard.loops. Retargeting to `dashboard.loops.*` would
-        # silently no-op and let the real loop run under the test.
-        patch('dashboard.app._metrics_loop', new=_recording_metrics_loop),
-        patch('dashboard.app._burndown_loop', new=_noop_burndown_loop),
-        TestClient(app) as _outer,
-    ):
+    app = app_with_loops(replace(IDLE_BACKGROUND_LOOPS, metrics=_recording_metrics_loop))
+    with TestClient(app) as _outer:
         outer_pool = app.state.db
         outer_http = app.state.http_client
         with TestClient(app) as _inner:
@@ -169,16 +162,13 @@ def test_nested_lifespans_each_get_their_own_pool_and_client() -> None:
     )
 
 
-async def _noop_metrics_loop(*args: object, **kwargs: object) -> None:
-    """Stand-in for _metrics_loop where only the burndown binding is under test."""
-    return None
-
-
-def test_lifespan_binds_burndown_loop_to_the_config_it_built(tmp_path: Path) -> None:
+def test_lifespan_binds_burndown_loop_to_the_config_it_built(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Every startup read binds to the config THIS lifespan built, not a later swap.
 
     ``lifespan`` assigns ``app.state.config`` at the top of startup and then
-    consumes it three more times: ``burndown_path``, ``_burndown_loop``'s
+    consumes it three more times: ``burndown_path``, ``burndown_loop``'s
     config argument, and ``metrics_path``.  ``await burndown_store.open()``
     sits between the first and the last two, and that await is a real
     suspension point -- so a concurrently starting lifespan can install its own
@@ -189,7 +179,7 @@ def test_lifespan_binds_burndown_loop_to_the_config_it_built(tmp_path: Path) -> 
     ``app.state.config`` from inside the lifespan itself.  The swap is
     installed at the EARLIEST reachable hook -- ``_build_http_limits``, the
     first call after ``app.state.config`` is assigned -- rather than only
-    inside ``_BurndownStore.open``.  Two reasons:
+    inside ``BurndownStore.open``.  Two reasons:
 
     * ``burndown_path`` is read BEFORE the first await, so a swap confined to
       the ``open()`` window cannot reach it and an ``app.state`` re-read there
@@ -212,10 +202,9 @@ def test_lifespan_binds_burndown_loop_to_the_config_it_built(tmp_path: Path) -> 
     a connection-pool bound and touches no path or handle, so a stale read
     there is inert.
     """
-    from dashboard.app import app
-
+    enable_samplers(monkeypatch)
     real_build_http_limits = _build_http_limits
-    real_open = _BurndownStore.open
+    real_open = BurndownStore.open
     captured: dict[str, Any] = {}
 
     # A DIVERGENT project_root -- burndown_db/metrics_db derive from it, so the
@@ -231,7 +220,7 @@ def test_lifespan_binds_burndown_loop_to_the_config_it_built(tmp_path: Path) -> 
         app.state.config = swapped
         return real_build_http_limits(config)
 
-    async def _recording_open(self: _BurndownStore) -> None:
+    async def _recording_open(self: BurndownStore) -> None:
         # Real open first: the lifespan must still get a usable store.
         await real_open(self)
         # The genuine interleave window.  Recorded (not swapped again) to prove
@@ -248,27 +237,15 @@ def test_lifespan_binds_burndown_loop_to_the_config_it_built(tmp_path: Path) -> 
     ) -> None:
         recorded.append(config)
 
-    config_before = getattr(app.state, 'config', None)
-    try:
-        with (
-            patch('dashboard.app._build_http_limits', new=_swapping_limits),
-            patch.object(_BurndownStore, 'open', _recording_open),
-            # Stays on `dashboard.app`: this patches the name as `lifespan`
-            # RESOLVES it, and app.py imports both loops back from
-            # dashboard.loops. Retargeting to `dashboard.loops.*` would
-            # silently no-op and let the real loop run under the test.
-            patch('dashboard.app._burndown_loop', new=_recording_burndown_loop),
-            patch('dashboard.app._metrics_loop', new=_noop_metrics_loop),
-            TestClient(app),
-        ):
-            # Read inside the lifespan: these are what startup actually built.
-            burndown_db_path = app.state.burndown_store.db_path
-            metrics_db_path = app.state.metrics_db_path
-    finally:
-        # Do not leak a hand-built config into sibling tests; every lifespan
-        # rebuilds it from_env anyway, so this only restores the idle state.
-        if config_before is not None:
-            app.state.config = config_before
+    app = app_with_loops(replace(IDLE_BACKGROUND_LOOPS, burndown=_recording_burndown_loop))
+    with (
+        patch('dashboard.app._build_http_limits', new=_swapping_limits),
+        patch.object(BurndownStore, 'open', _recording_open),
+        TestClient(app),
+    ):
+        # Read inside the lifespan: these are what startup actually built.
+        burndown_db_path = app.state.burndown_store.db_path
+        metrics_db_path = app.state.metrics_db_path
 
     assert 'original' in captured, (
         'task 3771: _build_http_limits was never called -- the simulated interleave '
@@ -295,11 +272,11 @@ def test_lifespan_binds_burndown_loop_to_the_config_it_built(tmp_path: Path) -> 
     )
 
     assert len(recorded) == 1, (
-        f'task 3771: expected exactly one _burndown_loop start per lifespan, '
+        f'task 3771: expected exactly one burndown_loop start per lifespan, '
         f'got {len(recorded)}'
     )
     assert recorded[0] is original, (
-        'task 3771 INTERLEAVE: _burndown_loop received a config installed on app.state '
+        'task 3771 INTERLEAVE: burndown_loop received a config installed on app.state '
         'AFTER its own lifespan built one -- lifespan must bind config to a local before '
         'the first await, not re-read app.state.config across it'
     )
@@ -324,12 +301,12 @@ async def test_metrics_loop_still_rereads_config_from_app_state_each_cycle(
 
     The handles bind to arguments (see the tests above), but ``config`` must NOT:
     ~25 dashboard tests swap ``client.app.state.config`` mid-test
-    (test_tab_escalation_analytics.py, test_escalation_lifecycle_gate.py,
+    (test_api_escalation_analytics.py, test_escalation_lifecycle_gate.py,
     test_memory_evals_data.py, ...) and depend on the swap being picked up.
     This guard is what makes an over-eager "make it consistent" refactor break
     ONE test here instead of ~25 elsewhere.
 
-    Drives ``_metrics_loop`` directly, via
+    Drives ``metrics_loop`` directly, via
     dashboard/tests/_dashboard_helpers.py::drive_metrics_loop.
     """
     # Two REAL configs (not MagicMocks -- check_bare_magicmock_config.py Rule A),
@@ -353,7 +330,7 @@ async def test_metrics_loop_still_rereads_config_from_app_state_each_cycle(
             # Set from inside the hook, so the wait is racefree.
             saw_swapped.set()
 
-    async with _MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
+    async with MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
         calls = await drive_metrics_loop(
             store,
             mock_app,
@@ -385,7 +362,7 @@ async def test_metrics_loop_uses_the_handles_it_was_passed_not_app_state(
     The other tests in this module pin the CALL SITE (``lifespan`` hands each
     loop the handles it built) and the config half of the asymmetry.  None of
     them pins what ``_run_once`` does with the arguments it received: a
-    ``_metrics_loop`` whose signature still accepts ``pool``/``http_client`` but
+    ``metrics_loop`` whose signature still accepts ``pool``/``http_client`` but
     whose body re-reads ``app.state.db`` / ``app.state.http_client`` reinstates
     the exact cross-talk this task exists to remove, and was measured to leave
     the whole dashboard suite green.
@@ -396,7 +373,7 @@ async def test_metrics_loop_uses_the_handles_it_was_passed_not_app_state(
     loop still completes a cycle and the failure lands on a named binding
     assertion rather than an incidental ``TypeError`` in an unrelated test.
 
-    Drives ``_metrics_loop`` directly, via
+    Drives ``metrics_loop`` directly, via
     dashboard/tests/_dashboard_helpers.py::drive_metrics_loop.
     """
     # A REAL config, not a MagicMock -- check_bare_magicmock_config.py Rule A.
@@ -420,7 +397,7 @@ async def test_metrics_loop_uses_the_handles_it_was_passed_not_app_state(
     mock_app.state.db = state_pool
     mock_app.state.http_client = state_http_client
 
-    async with _MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
+    async with MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
         calls = await drive_metrics_loop(
             store, mock_app, pool=arg_pool, http_client=arg_http_client
         )
@@ -434,7 +411,7 @@ async def test_metrics_loop_uses_the_handles_it_was_passed_not_app_state(
     kwargs = calls[0]
     assert kwargs['http_client'] is arg_http_client, (
         'task 3771 CROSS-TALK: _run_once forwarded an http_client that is NOT the one '
-        '_metrics_loop was passed. The handle must come from the argument, never from '
+        'metrics_loop was passed. The handle must come from the argument, never from '
         'app.state -- app.state holds whichever lifespan wrote last, and its client may '
         'already be closed.'
     )
@@ -452,3 +429,30 @@ async def test_metrics_loop_uses_the_handles_it_was_passed_not_app_state(
         'app.state.db (an interleaving lifespan closed pool, whose get() silently returns '
         'None) instead of its own pool argument'
     )
+
+
+@pytest.mark.medium
+async def test_each_lifespan_installs_the_cache_registry_it_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dashboard's caches are app-scoped: lifespan builds a registry, installs it, and
+    parks it on ``app.state.caches``. A lifespan entered later installs its own, and the
+    outer's exit restores nothing, the same shape as every other app.state handle here.
+    """
+    apply_isolated_env(monkeypatch, tmp_path)
+    with (
+        patch('dashboard.loops.collect_snapshot', new=AsyncMock(return_value=None)),
+        patch('dashboard.loops.collect_metrics_snapshot', new=AsyncMock(return_value=None)),
+    ):
+        outer_app = FastAPI(lifespan=lifespan)
+        async with lifespan(outer_app):
+            outer = outer_app.state.caches
+            assert isinstance(outer, CacheRegistry)
+            assert caches() is outer, 'lifespan must install the registry it parks on app.state'
+
+            inner_app = FastAPI(lifespan=lifespan)
+            async with lifespan(inner_app):
+                inner = inner_app.state.caches
+                assert isinstance(inner, CacheRegistry)
+                assert inner is not outer, 'each lifespan builds a registry of its own'
+                assert caches() is inner, 'the lifespan entered last is the one installed'

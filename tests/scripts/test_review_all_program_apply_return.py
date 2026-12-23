@@ -26,6 +26,8 @@ from review_all_program_cli import (
 )
 from review_all_program_fixture import FIXTURE_DIR, FakeStore, load_state, running_fake_store
 
+pytestmark = pytest.mark.medium
+
 state = load_state()
 
 S1_PRD = 'plans/review-all-fixture-s1-prd.md'
@@ -222,6 +224,31 @@ def _tools_calls(store: FakeStore) -> list[str]:
     ]
 
 
+def _carrier_lines(stdout: str) -> list[int]:
+    """The carrier ids stdout names as the branch and merge-queue task_id a PRD family lands under."""
+    return [
+        carrier for line in stdout.splitlines()
+        for carrier in (114, 115) if f'carrier {carrier}' in line and f'task/{carrier}' in line
+    ]
+
+
+def test_check_on_a_decompose_return_names_its_carrier(env: ProgramEnv) -> None:
+    _applied(env, 'S1.author.json')
+    inbox_file = env.put_inbox('S1.decompose.json')
+    before = env.snapshot()
+    proc = env.run('apply_return.py', '--check', inbox_file)
+    assert proc.returncode == 0, _output(proc)
+    assert proc.stdout.splitlines()[0].startswith('check ok: ')
+    assert _carrier_lines(proc.stdout) == [114]
+    assert env.snapshot() == before
+
+
+def test_an_author_return_names_no_carrier(env: ProgramEnv) -> None:
+    proc = env.run('apply_return.py', env.put_inbox('S1.author.json'))
+    assert proc.returncode == 0, _output(proc)
+    assert 'carrier' not in proc.stdout
+
+
 def test_b4_a_decompose_return_records_its_status_and_numbered_actions(
     env: ProgramEnv, store: FakeStore,
 ) -> None:
@@ -241,6 +268,7 @@ def test_b4_a_decompose_return_records_its_status_and_numbered_actions(
     assert proc.stdout.splitlines()[0] == (
         'S1 decompose: 2 filed, 1 held, 0 questions, 2 actions → returns/S1.decompose.json'
     )
+    assert _carrier_lines(proc.stdout) == [114]
     assert set(_tools_calls(store)[calls_before:]) <= {'get_task', 'find_tasks_by_metadata'}
     assert len(_tools_calls(store)) > calls_before
 
@@ -260,6 +288,32 @@ def _with_lead_note(data: dict[str, Any]) -> None:
     data['lead_actions'] = [
         {'op': 'note', 'task': 105, 'target': None, 'text': 'Watch C1.', 'needs_human': False},
     ]
+
+
+CANCEL_CHILDREN = {
+    '105': {'action': 'repoint', 'onto': [101]},
+    '106': {'action': 'keep'},
+}
+
+
+def _with_lead_cancel(data: dict[str, Any]) -> None:
+    data['lead_actions'].append({
+        'op': 'cancel', 'task': 104, 'target': [101], 'text': 'subsumed by 101',
+        'needs_human': True, 'children': CANCEL_CHILDREN,
+    })
+
+
+def test_a_cancel_action_is_recorded_with_its_children_map(env: ProgramEnv) -> None:
+    _applied(env, 'S1.author.json')
+    proc = env.run('apply_return.py', _inbox_variant(env, 'S1.decompose.json', _with_lead_cancel))
+    assert proc.returncode == 0, _output(proc)
+    actions = {line['id']: line for line in _ledger(env) if line['op'] == 'action'}
+    assert actions['A3']['lead_op'] == 'cancel'
+    assert actions['A3']['children'] == {
+        '105': {'action': 'repoint', 'onto': (101,)},
+        '106': {'action': 'keep'},
+    }
+    assert 'children' not in actions['A1'] and 'children' not in actions['A2']
 
 
 def test_action_ids_stay_dense_across_returns(env: ProgramEnv) -> None:
@@ -503,9 +557,11 @@ def test_an_amendment_may_not_move_the_streams_prd(env: ProgramEnv) -> None:
 
 
 def _moved_with_adopted_tasks(data: dict[str, Any]) -> None:
+    """A moved PRD whose batch is empty: every filed task adopted and no held leaf to wire onto the carrier."""
     data['prd_path'] = 'plans/elsewhere-prd.md'
     for filed in data['filed']:
         filed['adopted'] = True
+    data['held'] = []
 
 
 def test_a_decompose_may_not_move_the_streams_prd(env: ProgramEnv) -> None:
@@ -538,7 +594,7 @@ def test_an_author_returns_session_rulings_become_minted_human_rulings(env: Prog
 
 
 S2_PRD = 'plans/review-all-fixture-s2-prd.md'
-LOST = 'open_questions, xrefs, lead_actions, moves'
+LOST = 'open_questions, xrefs, lead_actions, moves, carrier'
 _TIMESTAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
 
 

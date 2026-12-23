@@ -9,10 +9,19 @@ import json
 import re
 import sqlite3
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import audit_model_admission
 import pytest
+from shared.route_rejection import (
+    MODEL_REJECTIONS,
+    RejectionLayer,
+    RejectionReason,
+    RouteRejection,
+)
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # --- scan_routing_decisions: the resolver-decision surface (checks 1 and 3) ---
 
@@ -31,16 +40,18 @@ def _routing_payload(
     model,
     source_layer='config',
     rule_id=None,
-    rejected=(),
+    rejections: Sequence[RouteRejection] = (),
     routing_tier=0,
     max_turns=100,
 ):
-    """The exact 11-key `routing_decision` payload the producer emits.
+    """The exact 12-key `routing_decision` payload the post-λ producer emits.
 
     Key set taken from orchestrator/src/orchestrator/workflow.py::
     _record_routing_decision and corroborated against a live row, so a
     producer-side key rename shows up here as a failing test rather than as a
-    silently empty audit section.
+    silently empty audit section. The rejections are encoded by
+    shared.route_rejection itself, in both spellings the producer writes: the
+    mirror's rendered `rejected` strings and the event-only `rejections` values.
     """
     return {
         'role': role,
@@ -50,11 +61,26 @@ def _routing_payload(
         'max_turns': max_turns,
         'source_layer': source_layer,
         'rule_id': rule_id,
-        'rejected': list(rejected),
+        'rejected': [r.render() for r in rejections],
+        'rejections': [r.to_dict() for r in rejections],
         'routing_tier': routing_tier,
         'decided_at': _at(),
         'inputs_digest': 'a86343567ef2a2d8',
     }
+
+
+def _legacy_routing_payload(*, role, model, rejected=(), **kwargs):
+    """A pre-λ `routing_decision` payload: `rejected` strings and no `rejections` key."""
+    payload = _routing_payload(role=role, model=model, **kwargs)
+    del payload['rejections']
+    return {**payload, 'rejected': list(rejected)}
+
+
+def _refused(
+    reason: RejectionReason, model: str | None = FABLE,
+    layer: RejectionLayer = RejectionLayer.CONFIG,
+) -> RouteRejection:
+    return RouteRejection(layer, reason, model)
 
 
 def test_config_layer_selection_is_reported_with_its_source_layer(runs_db):
@@ -102,7 +128,7 @@ def test_a_rejection_on_a_decision_that_resolved_elsewhere_is_still_reported(run
         _at(hours=3), 'routing_decision', task_id='4500', role='implementer',
         data=_routing_payload(
             role='implementer', model='opus', source_layer='role_default',
-            rejected=['config:model-not-in-allowlist'],
+            rejections=[_refused(RejectionReason.NOT_IN_ALLOWLIST)],
         ),
     )
 
@@ -113,45 +139,161 @@ def test_a_rejection_on_a_decision_that_resolved_elsewhere_is_still_reported(run
     rejection = scan.rejections[0]
     assert rejection.role == 'implementer'
     assert rejection.resolved_model == 'opus'
-    assert rejection.reasons == ('config:model-not-in-allowlist',)
+    assert rejection.rejections == (_refused(RejectionReason.NOT_IN_ALLOWLIST),)
 
 
-@pytest.mark.parametrize(
-    'entry',
-    [
-        'config:model-not-in-allowlist',
-        'policy_rule:model-ceiling-exhausted',
-        'metadata_override:model-capacity-exhausted',
-    ],
-)
-def test_each_known_rejection_reason_is_recognised_behind_its_layer_prefix(runs_db, entry):
+def test_a_structured_rejection_is_attributed_to_the_model_it_names(runs_db):
+    """B8, consumer half: the refused model is a field, so the audit keeps it."""
     runs_db.seed_event(
-        _at(hours=4), 'routing_decision', task_id='4501', role='merger',
-        data=_routing_payload(role='merger', model='opus', rejected=[entry]),
+        _at(hours=3), 'routing_decision', task_id='4510', role='merger',
+        data=_routing_payload(
+            role='merger', model='opus',
+            rejections=[_refused(RejectionReason.CEILING_EXHAUSTED)],
+        ),
     )
 
     scan = audit_model_admission.scan_routing_decisions(runs_db, model=FABLE, since=APPLY)
 
-    assert [r.reasons for r in scan.rejections] == [(entry,)]
+    [rejection] = scan.rejections
+    assert rejection.rejections == (
+        RouteRejection(RejectionLayer.CONFIG, RejectionReason.CEILING_EXHAUSTED, FABLE),
+    )
+    assert rejection.legacy is False
+    assert rejection.resolved_model == 'opus'
+    assert scan.legacy_rows == 0
 
 
-def test_model_not_in_ladder_is_not_a_model_rejection(runs_db):
-    """`policy_rule:model-not-in-ladder` means no candidate was ever formed.
-
-    routing.py::resolve_route appends it when a '+N' spec cannot be resolved
-    against the ladder, BEFORE any model is validated — so it is not evidence
-    that a model was attempted and refused.
-    """
+def test_a_structured_rejection_of_another_model_is_not_reported(runs_db):
     runs_db.seed_event(
-        _at(hours=5), 'routing_decision', task_id='4502', role='debugger',
+        _at(hours=3), 'routing_decision', task_id='4511', role='merger',
         data=_routing_payload(
-            role='debugger', model='opus', rejected=['policy_rule:model-not-in-ladder'],
+            role='merger', model='opus',
+            rejections=[_refused(RejectionReason.CEILING_EXHAUSTED, model='sonnet')],
         ),
     )
 
     scan = audit_model_admission.scan_routing_decisions(runs_db, model=FABLE, since=APPLY)
 
     assert scan.rejections == ()
+
+
+def test_a_structured_rejection_naming_no_model_is_not_reported(runs_db):
+    """A structured row names no model only for a malformed candidate.
+
+    orchestrator/src/orchestrator/routing.py::_refusal records model None when a
+    rule or override model is empty or not a str. A model name is a non-empty
+    str, so that candidate is never the audited model. Only a legacy row's
+    rejections are kept without a model, because there none could be named.
+    """
+    runs_db.seed_event(
+        _at(hours=3), 'routing_decision', task_id='4512', role='merger',
+        data=_routing_payload(
+            role='merger', model='opus',
+            rejections=[_refused(RejectionReason.NOT_IN_ALLOWLIST, model=None)],
+        ),
+    )
+
+    scan = audit_model_admission.scan_routing_decisions(runs_db, model=FABLE, since=APPLY)
+
+    assert scan.rejections == ()
+    assert scan.legacy_rows == 0
+    assert scan.undecodable_entries == 0
+
+
+@pytest.mark.parametrize('reason', sorted(MODEL_REJECTIONS))
+def test_each_model_rejection_reason_naming_the_model_is_reported(runs_db, reason):
+    runs_db.seed_event(
+        _at(hours=4), 'routing_decision', task_id='4501', role='merger',
+        data=_routing_payload(role='merger', model='opus', rejections=[_refused(reason)]),
+    )
+
+    scan = audit_model_admission.scan_routing_decisions(runs_db, model=FABLE, since=APPLY)
+
+    assert [r.rejections for r in scan.rejections] == [(_refused(reason),)]
+
+
+def test_model_not_in_ladder_is_not_a_model_rejection(runs_db):
+    """`model-not-in-ladder` means no candidate was ever formed.
+
+    routing.py::resolve_route records it when a '+N' spec cannot be resolved
+    against the ladder, BEFORE any model is validated — so it is not evidence
+    that a model was attempted and refused. It is excluded by enum member.
+    """
+    runs_db.seed_event(
+        _at(hours=5), 'routing_decision', task_id='4502', role='debugger',
+        data=_routing_payload(
+            role='debugger', model='opus',
+            rejections=[RouteRejection(
+                RejectionLayer.POLICY_RULE, RejectionReason.NOT_IN_LADDER, None,
+            )],
+        ),
+    )
+
+    scan = audit_model_admission.scan_routing_decisions(runs_db, model=FABLE, since=APPLY)
+
+    assert scan.rejections == ()
+
+
+def test_legacy_rows_are_counted_and_their_rejections_kept_unattributed(runs_db):
+    """B9: a pre-λ row carries no `rejections`, so no rejection on it can be
+    attributed. Every such row is counted, so "no structured rows yet" never
+    reads as "zero rejections", and its model rejections are kept with model
+    None rather than dropped."""
+    runs_db.seed_event(
+        _at(hours=1), 'routing_decision', task_id='4520', role='merger',
+        data=_legacy_routing_payload(
+            role='merger', model='opus', rejected=['config:model-ceiling-exhausted'],
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2), 'routing_decision', task_id='4521', role='debugger',
+        data=_legacy_routing_payload(
+            role='debugger', model='opus', rejected=['policy_rule:model-not-in-ladder'],
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=3), 'routing_decision', task_id='4522', role='merger',
+        data=_legacy_routing_payload(role='merger', model=FABLE),
+    )
+
+    scan = audit_model_admission.scan_routing_decisions(runs_db, model=FABLE, since=APPLY)
+
+    assert scan.legacy_rows == 3
+    [rejection] = scan.rejections
+    assert rejection.task_id == '4520'
+    assert rejection.legacy is True
+    assert rejection.rejections == (
+        RouteRejection(RejectionLayer.CONFIG, RejectionReason.CEILING_EXHAUSTED, None),
+    )
+    assert [s.task_id for s in scan.selections] == ['4522']
+
+
+def test_undecodable_entries_are_counted_and_their_decodable_siblings_kept(runs_db):
+    bogus_structured = {'layer': 'config', 'reason': 'model-bogus', 'model': FABLE}
+    structured = _routing_payload(
+        role='merger', model='opus', rejections=[_refused(RejectionReason.CEILING_EXHAUSTED)],
+    )
+    runs_db.seed_event(
+        _at(hours=1), 'routing_decision', task_id='4530', role='merger',
+        data={**structured, 'rejections': [
+            bogus_structured, 'not-a-mapping', *structured['rejections'],
+        ]},
+    )
+    runs_db.seed_event(
+        _at(hours=2), 'routing_decision', task_id='4531', role='merger',
+        data=_legacy_routing_payload(
+            role='merger', model='opus',
+            rejected=['config:bogus', 42, 'config:model-not-in-allowlist'],
+        ),
+    )
+
+    scan = audit_model_admission.scan_routing_decisions(runs_db, model=FABLE, since=APPLY)
+
+    assert scan.undecodable_entries == 4
+    assert [(r.task_id, r.rejections) for r in scan.rejections] == [
+        ('4530', (_refused(RejectionReason.CEILING_EXHAUSTED),)),
+        ('4531', (_refused(RejectionReason.NOT_IN_ALLOWLIST, model=None),)),
+    ]
 
 
 def test_decisions_before_since_are_excluded_from_both_halves(runs_db):
@@ -162,7 +304,8 @@ def test_decisions_before_since_are_excluded_from_both_halves(runs_db):
     runs_db.seed_event(
         _at(hours=-1), 'routing_decision', task_id='4301', role='merger',
         data=_routing_payload(
-            role='merger', model='opus', rejected=['config:model-not-in-allowlist'],
+            role='merger', model='opus',
+            rejections=[_refused(RejectionReason.NOT_IN_ALLOWLIST)],
         ),
     )
 
@@ -178,6 +321,8 @@ def test_an_empty_table_yields_empty_halves_rather_than_raising(runs_db):
     assert scan.selections == ()
     assert scan.rejections == ()
     assert scan.skipped_rows == 0
+    assert scan.legacy_rows == 0
+    assert scan.undecodable_entries == 0
 
 
 def test_a_malformed_payload_is_skipped_and_counted_rather_than_raised(runs_db):
@@ -806,6 +951,152 @@ def test_an_expected_role_with_no_runs_is_a_visible_zero_not_a_missing_line(runs
     assert [(r.role, r.count) for r in containment.by_role] == [('merger', 0), ('steward', 1)]
 
 
+# --- one invocations row per attempt (S20 ζ) ---
+
+
+def test_the_attempts_of_one_merger_invocation_are_one_run_costing_every_attempt(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """Spend adds the discarded attempts; every count and the run list keep the returned one.
+
+    The run's cost is every attempt's, so section 2's records add up to
+    section 5's spend; its duration is the returned attempt's own.
+    """
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id='inv-4377', attempts=(
+            (0.5, _at(hours=2), _at(hours=2, minutes=5)),
+            (0.25, _at(hours=2, minutes=10), _at(hours=2, minutes=15)),
+            (1.25, _at(hours=2, minutes=20), _at(hours=2, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=30), 'invocation_end', task_id='4377', role='merger',
+        data=_invocation_end_payload(turns=45, model=FABLE),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=40), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(branch='4377', state='done', merge_sha='d411f107'),
+    )
+
+    spend = _spend(runs_db)
+    containment = audit_model_admission.roles_on_model(
+        runs_db, model=FABLE, since=APPLY, expected_roles=('merger',),
+    )
+    rows = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert spend.invocation_count == 1
+    assert spend.total_usd == pytest.approx(2.0)
+    assert {r.role: (r.count, r.total_usd) for r in containment.by_role} == {
+        'merger': (1, pytest.approx(2.0)),
+    }
+    assert len(rows) == 1
+    run = rows[0]
+    assert run.started_at == _at(hours=2, minutes=20)
+    assert run.cost_usd == pytest.approx(2.0)
+    assert sum(r.cost_usd for r in rows) == pytest.approx(spend.total_usd)
+    assert run.duration_ms == 600_000
+    assert run.turns == 45
+    assert run.merge_outcome is not None
+    assert run.merge_outcome.state == 'done'
+    assert run.merge_outcome.merge_sha == 'd411f107'
+
+
+def test_a_later_merger_runs_discarded_attempt_still_ends_this_runs_window(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """A later merger run took the task over when its FIRST attempt started.
+
+    Its discarded attempt may have done the work behind a merge finalized before
+    its returned attempt began, so that merge must not be lent to the audited
+    run: the error this audit must never make (see the test above on a later
+    merger on another model).
+    """
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (6.08, _at(hours=2), _at(hours=2, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=40), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(
+            branch='4377', state='blocked', reason='merge conflict', generation=1,
+        ),
+    )
+    save_invocation_attempts(
+        runs_db_path, model='opus', task_id='4377', invocation_id='inv-opus', attempts=(
+            (0.4, _at(hours=3), _at(hours=3, minutes=25)),
+            (2.0, _at(hours=4), _at(hours=4, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=3, minutes=30), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(
+            branch='4377', state='done', merge_sha='d411f107', generation=2,
+        ),
+    )
+
+    rows = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert len(rows) == 1
+    outcome = rows[0].merge_outcome
+    assert outcome is not None
+    assert outcome.state == 'blocked'
+
+
+def test_a_merge_finalized_before_this_runs_returned_attempt_is_still_its_own(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """The mirror of the test above: this run's window opens at its FIRST attempt.
+
+    That start already closes the earlier merger run's window, so a merge
+    finalized between this run's first and returned attempts belongs to this
+    run, never to no run at all.
+    """
+    save_invocation_attempts(
+        runs_db_path, model='opus', task_id='4377', invocation_id=None, attempts=(
+            (1.0, _at(hours=1), _at(hours=1, minutes=30)),
+        ),
+    )
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id='inv-fable', attempts=(
+            (0.5, _at(hours=2), _at(hours=2, minutes=25)),
+            (1.5, _at(hours=3), _at(hours=3, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=40), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(branch='4377', state='done', merge_sha='d411f107'),
+    )
+
+    [earlier] = audit_model_admission.scan_invocations(runs_db, model='opus', since=APPLY)
+    [run] = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert earlier.merge_outcome is None
+    assert run.started_at == _at(hours=3)
+    assert run.merge_outcome is not None
+    assert run.merge_outcome.merge_sha == 'd411f107'
+
+
+def test_single_shot_runs_without_an_invocation_id_keep_their_own_cost(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """Rows with no invocation_id are each their own invocation, never pooled into one."""
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (0.75, _at(hours=2), _at(hours=2, minutes=5)),
+        ),
+    )
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (1.5, _at(hours=3), _at(hours=3, minutes=5)),
+        ),
+    )
+
+    rows = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert [r.cost_usd for r in rows] == [pytest.approx(0.75), pytest.approx(1.5)]
+
+
 # --- audit / render_markdown / render_json / main (report assembly and CLI) ---
 
 WINDOW = (APPLY, APPLY + timedelta(hours=24))
@@ -989,6 +1280,98 @@ def test_render_json_carries_startups_and_reloads_under_scoped_cap(live_shaped_d
     assert reload['first_startup_after']['run_id'] == 'run-063e9795fcf6'
 
 
+def _section_1(conn):
+    body = audit_model_admission.render_markdown(_audit(conn))
+    return body.split('### 1.')[1].split('### 2.')[0]
+
+
+def _rejection_rows(section):
+    lines = section.splitlines()
+    header = next(i for i, line in enumerate(lines) if '| refused model |' in line)
+    columns = _row_cells(lines[header])
+    return [
+        dict(zip(columns, _row_cells(line), strict=True))
+        for line in lines[header + 2:] if line.startswith('|')
+    ]
+
+
+def test_section_1_names_the_refused_model_and_marks_a_legacy_row_unattributed(runs_db):
+    runs_db.seed_event(
+        _at(hours=1), 'routing_decision', task_id='4540', role='merger',
+        data=_routing_payload(
+            role='merger', model='opus',
+            rejections=[_refused(RejectionReason.CEILING_EXHAUSTED)],
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2), 'routing_decision', task_id='4541', role='merger',
+        data=_legacy_routing_payload(
+            role='merger', model='opus', rejected=['config:model-not-in-allowlist'],
+        ),
+    )
+
+    section = _section_1(runs_db)
+
+    structured, legacy = _rejection_rows(section)
+    assert structured['task'] == '4540'
+    assert structured['rejections'] == 'config:model-ceiling-exhausted'
+    assert structured['refused model'] == FABLE
+    assert legacy['task'] == '4541'
+    assert legacy['refused model'] == audit_model_admission.UNATTRIBUTED_LEGACY
+    assert 'Legacy rows: 1 ' in section
+    assert 'undecodable rejection entries: 0' in section
+
+
+def test_render_json_carries_legacy_rows_and_each_rejection_as_its_three_fields(runs_db):
+    runs_db.seed_event(
+        _at(hours=1), 'routing_decision', task_id='4542', role='merger',
+        data=_routing_payload(
+            role='merger', model='opus',
+            rejections=[_refused(RejectionReason.CEILING_EXHAUSTED)],
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2), 'routing_decision', task_id='4543', role='merger',
+        data=_legacy_routing_payload(role='merger', model=FABLE),
+    )
+
+    routing = json.loads(audit_model_admission.render_json(_audit(runs_db)))['routing_decisions']
+
+    assert routing['legacy_rows'] == 1
+    assert routing['undecodable_entries'] == 0
+    [rejection] = routing['rejections']
+    assert rejection['legacy'] is False
+    assert rejection['rejections'] == [
+        {'layer': 'config', 'reason': 'model-ceiling-exhausted', 'model': FABLE},
+    ]
+
+
+def test_main_attributes_a_structured_rejection_to_the_audited_model(
+    runs_db_path, runs_db, capsys
+):
+    runs_db.seed_event(
+        _at(hours=1), 'routing_decision', task_id='4544', role='merger',
+        data=_routing_payload(
+            role='merger', model='opus',
+            rejections=[
+                _refused(RejectionReason.CEILING_EXHAUSTED),
+                _refused(RejectionReason.CAPACITY_EXHAUSTED, model='sonnet'),
+            ],
+        ),
+    )
+
+    audit_model_admission.main([
+        '--model', FABLE, '--expect-roles', 'merger',
+        '--since', APPLY.isoformat(), '--runs-db', str(runs_db_path), '--format', 'json',
+    ])
+
+    [rejection] = json.loads(capsys.readouterr().out)['routing_decisions']['rejections']
+    assert rejection['task_id'] == '4544'
+    assert rejection['rejections'] == [
+        {'layer': 'config', 'reason': 'model-ceiling-exhausted', 'model': FABLE},
+    ]
+
+
 def _tier_section(result):
     return json.loads(audit_model_admission.render_json(result))['tier_escalation']
 
@@ -1049,26 +1432,6 @@ def test_main_without_a_ceiling_reports_no_ceiling_rather_than_a_zero_one(
     assert spend['ceiling_usd'] is None
     assert spend['headroom_usd'] is None
     assert spend['at_or_over_ceiling'] is None
-
-
-@pytest.mark.parametrize(
-    ('spec', 'expected'),
-    [('24h', timedelta(hours=24)), ('1h', timedelta(hours=1)), ('14d', timedelta(days=14))],
-)
-def test_a_window_spec_parses_to_the_span_it_names(spec, expected):
-    """24h is this report's window and 14d is task 5441's — both hand-typed."""
-    assert audit_model_admission._parse_window(spec) == expected
-
-
-@pytest.mark.parametrize(
-    'spec', ['24', '24x', '24hours', '24h ', 'h', '', '0h', '-1h', '1.5d', '24 h', '24H'],
-)
-def test_a_malformed_window_spec_is_rejected_rather_than_truncated(spec):
-    """'24' silently read as 24 hours would move the window every spend figure
-    is measured over without saying so; the anchors are the only thing
-    preventing it, and nothing else in the suite exercises them."""
-    with pytest.raises(argparse.ArgumentTypeError):
-        audit_model_admission._parse_window(spec)
 
 
 @pytest.fixture
@@ -1183,7 +1546,8 @@ def test_routing_decisions_at_or_after_until_are_excluded_from_both_halves(runs_
         runs_db.seed_event(
             _at(hours=hours), 'routing_decision', task_id=task_id, role='implementer',
             data=_routing_payload(
-                role='implementer', model='opus', rejected=['config:model-not-in-allowlist'],
+                role='implementer', model='opus',
+                rejections=[_refused(RejectionReason.NOT_IN_ALLOWLIST)],
             ),
         )
 
@@ -1359,6 +1723,54 @@ def test_main_until_ends_the_spend_window_and_is_carried_in_meta(
     assert payload['spend']['window_end'] == until.isoformat()
     assert payload['spend']['window_start'] == (until - timedelta(hours=24)).isoformat()
     assert [r['role'] for r in payload['invocations']] == ['merger']
+
+
+def test_main_takes_a_dated_spend_window(runs_db_path, live_shaped_db, capsys):
+    """The shared `<N>h | <N>d | <iso>..<iso>` grammar of scripts/_report_stats.py."""
+    lo = datetime(2026, 9, 12, 0, 0, tzinfo=UTC)
+    hi = datetime(2026, 9, 13, 0, 0, tzinfo=UTC)
+
+    audit_model_admission.main([
+        '--model', FABLE, '--expect-roles', 'merger,steward',
+        '--since', APPLY.isoformat(),
+        '--window', f'{lo.isoformat()}..{hi.isoformat()}',
+        '--runs-db', str(runs_db_path), '--format', 'json',
+    ])
+
+    spend = json.loads(capsys.readouterr().out)['spend']
+    assert spend['window_start'] == lo.isoformat()
+    assert spend['window_end'] == hi.isoformat()
+
+
+def test_main_takes_an_hours_spend_window_ending_at_until(
+    runs_db_path, live_shaped_db, capsys
+):
+    until = APPLY + timedelta(hours=10)
+
+    audit_model_admission.main([
+        '--model', FABLE, '--expect-roles', 'merger,steward',
+        '--since', APPLY.isoformat(), '--until', until.isoformat(), '--window', '6h',
+        '--runs-db', str(runs_db_path), '--format', 'json',
+    ])
+
+    spend = json.loads(capsys.readouterr().out)['spend']
+    assert spend['window_start'] == (until - timedelta(hours=6)).isoformat()
+    assert spend['window_end'] == until.isoformat()
+
+
+def test_main_rejects_a_malformed_window_with_a_usage_error(
+    runs_db_path, live_shaped_db, capsys
+):
+    """'24' silently read as 24 hours would move the spend window without saying so."""
+    with pytest.raises(SystemExit) as caught:
+        audit_model_admission.main([
+            '--model', FABLE, '--expect-roles', 'merger,steward',
+            '--since', APPLY.isoformat(), '--window', '24',
+            '--runs-db', str(runs_db_path), '--format', 'json',
+        ])
+
+    assert caught.value.code == 2
+    assert "'24'" in capsys.readouterr().err
 
 
 def test_main_without_until_still_ends_the_spend_window_now(

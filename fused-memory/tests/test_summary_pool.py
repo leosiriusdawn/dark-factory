@@ -18,14 +18,20 @@ import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _code_writer_links import assert_writes_c5
+from _memory_metadata_census_lines import census_messages
 
 from fused_memory.models.reconciliation import StageId, StageReport
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
-from fused_memory.reconciliation.recon_pool_map import STAGE1_CYCLE_SUMMARY_RECON_POOL
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
+from fused_memory.recon_state.recon_pool_map import (
+    CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
+    STAGE1_CYCLE_SUMMARY_RECON_POOL,
+    STAGE2_CYCLE_SUMMARY_RECON_POOL,
+)
 from fused_memory.reconciliation.stages.memory_consolidator import (
     STAGE1_CYCLE_SUMMARY_POOL_CAP,
 )
@@ -37,7 +43,7 @@ from fused_memory.reconciliation.summary_pool import (
     enforce_summary_pool_cap,
     write_cycle_summary,
 )
-from fused_memory.services.memory_service import _apply_cycle_summary_metadata_tagging
+from fused_memory.services.memory_metadata_policy import apply_cycle_summary_metadata_tagging
 
 _LOGGER = 'fused_memory.reconciliation.summary_pool'
 
@@ -452,17 +458,20 @@ class TestWriteCycleSummaryLedgerWrite:
 
 class TestWriteCycleSummaryRemediationFlag:
     """``write_cycle_summary``'s optional ``remediation`` flag (task 2652)
-    stamps the authoritative ledger row's ``payload_json`` and the
-    best-effort Mem0 mirror ``metadata``, so
-    ``MemoryService.get_cycle_summary_presence`` can later disambiguate a
-    Stage-2-only remediation run's expected missing Stage 1 cycle_summary
-    from a genuine Stage 1 write failure (see ``prompts/stage3.py``'s
-    Stage-2-only remediation run exception).
+    stamps ONLY the authoritative ledger row's ``payload_json``, which
+    ``MemoryService.get_cycle_summary_presence`` reads to disambiguate a
+    remediation run's expected missing Stage 1 cycle_summary from a genuine
+    Stage 1 write failure (see ``prompts/stage3.py``'s Remediation Run
+    Exception).
+
+    The best-effort Mem0 mirror omits it: no reader consumes a mirror copy,
+    and an unregistered key there is a ``code=unknown_key`` census line on
+    every cycle (task 14416).
 
     Default ``remediation=False`` stamps an explicit ``False`` (not an
-    absent key) into both the payload and the mirror metadata — the
-    anti-inversion case below — so only rows written before this change lack
-    the key entirely (parsed as ``None`` by ``get_cycle_summary_presence``).
+    absent key) into the ledger payload — the anti-inversion case below — so
+    only rows written before task 2652 lack the key entirely (parsed as
+    ``None`` by ``get_cycle_summary_presence``).
     """
 
     @pytest_asyncio.fixture
@@ -486,7 +495,7 @@ class TestWriteCycleSummaryRemediationFlag:
         return StageReport(**defaults)
 
     @pytest.mark.asyncio
-    async def test_remediation_true_stamps_ledger_payload_and_mirror_metadata(self, ledger_store):
+    async def test_remediation_true_stamps_ledger_payload_not_mirror_metadata(self, ledger_store):
         memory_service = AsyncMock()
         memory_service.recon_ledger = ledger_store
         memory_service.add_system_record = AsyncMock(
@@ -518,17 +527,21 @@ class TestWriteCycleSummaryRemediationFlag:
         assert payload['remediation'] is True
 
         memory_service.add_system_record.assert_awaited_once()
-        metadata = memory_service.add_system_record.call_args.kwargs.get('metadata') or {}
-        assert metadata.get('remediation') is True
+        metadata = memory_service.add_system_record.call_args.kwargs['metadata']
+        assert 'remediation' not in metadata
+        # C5: a cycle summary has no subject task, and names no task status.
+        assert_writes_c5(
+            memory_service.add_system_record.call_args.kwargs,
+            project_id='dark_factory', subject=None,
+        )
 
     @pytest.mark.asyncio
-    async def test_remediation_default_false_stamps_ledger_payload_and_mirror_metadata(
+    async def test_remediation_default_false_stamps_ledger_payload_not_mirror_metadata(
         self, ledger_store,
     ):
         """Anti-inversion: the default call (no ``remediation`` kwarg) yields
-        payload ``remediation=False`` and mirror metadata
-        ``['remediation'] is False`` — an explicit marker, not an absent
-        key."""
+        ledger payload ``remediation=False`` — an explicit marker, not an
+        absent key. The mirror metadata carries no ``remediation`` key."""
         memory_service = AsyncMock()
         memory_service.recon_ledger = ledger_store
         memory_service.add_system_record = AsyncMock(
@@ -559,8 +572,95 @@ class TestWriteCycleSummaryRemediationFlag:
         assert payload['remediation'] is False
 
         memory_service.add_system_record.assert_awaited_once()
-        metadata = memory_service.add_system_record.call_args.kwargs.get('metadata') or {}
-        assert metadata.get('remediation') is False
+        metadata = memory_service.add_system_record.call_args.kwargs['metadata']
+        assert 'remediation' not in metadata
+
+
+class _CensusMem0:
+    """The ``Mem0Backend`` seam the cycle-summary mirror and pool-cap trim reach.
+
+    Records the metadata each ``add_system_record`` received; the pool it
+    enumerates and counts is empty, so the trim deletes nothing.
+    """
+
+    def __init__(self) -> None:
+        self.system_records: list[dict[str, Any]] = []
+
+    async def add_system_record(
+        self, *, content: str, scope: Any, metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        self.system_records.append(dict(metadata))
+        return {'results': [{'id': 'sys-1', 'event': 'ADD'}]}
+
+    async def scroll_by_metadata(
+        self, scope: Any, filters: dict[str, Any], limit: int = 1000, **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def count_by_metadata(self, scope: Any, filters: dict[str, Any]) -> int:
+        return 0
+
+
+class TestCycleSummaryMirrorCensus:
+    """The cycle-summary Mem0 mirror censuses no unknown metadata key (task 14416).
+
+    Drives ``write_cycle_summary`` through a real ``MemoryService``, so the
+    write runs the same validation, cycle-summary tagging and census emission
+    as production. Every key the mirror writes must be one the vocabulary
+    knows; before task 14416 ``record_type`` and ``remediation`` each logged a
+    ``code=unknown_key`` census line on every Stage 1 and Stage 2 cycle.
+    """
+
+    @pytest.fixture
+    def mem0(self) -> _CensusMem0:
+        return _CensusMem0()
+
+    @pytest.fixture
+    def service(self, build_memory_service, mock_config, mem0):
+        return build_memory_service(mock_config, graphiti=MagicMock(), mem0=mem0)
+
+    @pytest.mark.parametrize('remediation', [True, False], ids=['remediation', 'full-cycle'])
+    @pytest.mark.parametrize(
+        'stage,recon_pool',
+        [
+            ('memory_consolidator', STAGE1_CYCLE_SUMMARY_RECON_POOL),
+            ('task_knowledge_sync', STAGE2_CYCLE_SUMMARY_RECON_POOL),
+        ],
+        ids=['stage1', 'stage2'],
+    )
+    @pytest.mark.asyncio
+    async def test_mirror_write_logs_no_unknown_key_census_line(
+        self, service, mem0, caplog, stage, recon_pool, remediation,
+    ):
+        caplog.set_level(logging.WARNING, logger='fused_memory.services.memory_metadata_census')
+        report = StageReport(
+            stage=StageId(stage),
+            started_at=datetime(2026, 7, 10, 11, 0, 0, tzinfo=UTC),
+            completed_at=datetime(2026, 7, 10, 11, 5, 0, tzinfo=UTC),
+            items_flagged=[],
+            stats={},
+            llm_calls=1,
+            tokens_used=10,
+        )
+
+        await write_cycle_summary(
+            service,
+            'dark_factory',
+            report,
+            'run-census',
+            stage=stage,
+            recon_pool=recon_pool,
+            trim_source='trim',
+            cap=2,
+            remediation=remediation,
+        )
+
+        assert census_messages(caplog, 'unknown_key') == []
+        # Not vacuous: the mirror was written, and still carries the
+        # discriminator enforce_summary_pool_cap and
+        # mem0_tombstone.is_protected_mirror_record read.
+        [metadata] = mem0.system_records
+        assert metadata['record_type'] == CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP
 
 
 class TestWriteCycleSummaryMirrorAndTrim:
@@ -791,7 +891,7 @@ class TestEnforceSummaryPoolCapPrecision:
     designed cap-2 bound alone:
 
     (a) the enumeration filtered ONLY on recon_pool, with no kind constraint —
-        and _apply_cycle_summary_metadata_tagging was then additive-only, never
+        and apply_cycle_summary_metadata_tagging was then additive-only, never
         stripping a caller-supplied recon_pool, so a mis-tagged non-summary
         record could join the pool and be trimmed (or evict a real mirror).
         The add path has stripped such a tag since task 3239; the kind
@@ -1383,7 +1483,7 @@ class _StatefulMem0Pool:
     Fidelity choices that matter:
 
     * ``add_system_record``/``add_memory`` both run the REAL
-      ``_apply_cycle_summary_metadata_tagging``, so the recon_pool auto-tag
+      ``apply_cycle_summary_metadata_tagging``, so the recon_pool auto-tag
       from ``metadata.stage`` is production behaviour rather than a guess.
       This is exactly how an LLM-authored narrative ends up competing for the
       same cap-2 pool slots as the deterministic ledger_stamp mirror.
@@ -1415,7 +1515,7 @@ class _StatefulMem0Pool:
 
     def _insert(self, metadata: dict, causation_id, project_id: str, agent_id) -> str:
         meta = dict(metadata or {})
-        _apply_cycle_summary_metadata_tagging(
+        apply_cycle_summary_metadata_tagging(
             meta, causation_id, project_id=project_id, agent_id=agent_id,
         )
         self._seq += 1
@@ -1547,7 +1647,7 @@ class TestMultiCycleSummaryPoolSoak:
             )
             if cycle in (2, 4):
                 # An LLM-style narrative write (prompts/stage2.py's shape).
-                # _apply_cycle_summary_metadata_tagging stamps it into the SAME
+                # apply_cycle_summary_metadata_tagging stamps it into the SAME
                 # cap-2 pool from metadata.stage, so it competes for the same
                 # two slots as the deterministic mirrors.
                 await pool.add_memory(

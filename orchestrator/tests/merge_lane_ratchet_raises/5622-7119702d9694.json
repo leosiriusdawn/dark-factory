@@ -1,0 +1,18 @@
+{
+  "task_id": "5622",
+  "reason": "net-additive: the workflow merge_queued depth test drives _submit_to_merge_queue in the existing TestMergePhaseGraceStampLifecycle scene (wf._submit_to_merge_queue, _base_commit, _module_configs) (task 5622)",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow.py",
+      "baseline": 142,
+      "current": 145
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6099,
+      "current": 6102
+    }
+  ]
+}

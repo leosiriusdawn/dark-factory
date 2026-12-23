@@ -11,13 +11,22 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
-from escalation import archive
-from escalation.models import Escalation
+from _orch_helpers import wait_responsive
+from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
+from escalation.models import IDENTITY_HEADER
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AllAccountsCappedException
+from shared import escalation_layout
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD
+from shared.cli_invoke import AgentResult
+from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import AccountLease, InvokeSlot
 
+from orchestrator.agents.codex_login import CodexAuth
+from orchestrator.agents.steward_digest import EarlierAttempts
+from orchestrator.event_store import EventType
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
 from orchestrator.steward import (
     StewardMetrics,
     TaskSteward,
@@ -25,30 +34,15 @@ from orchestrator.steward import (
     _is_timeout_kill,
 )
 from orchestrator.workflow_types import (
+    PublishedStewardOutcome,
     StewardBudgetExhausted,
     StewardInterrupted,
     StewardReescalatedL1,
     StewardResolved,
+    WorkflowState,
 )
 
-
-def _sole_invocation_end_data(emit_mock) -> dict:
-    """Return the ``data`` payload of the single ``invocation_end`` emit.
-
-    task η: ``_invoke_with_session`` now emits a ``routing_decision`` event
-    before the ``invocation_end`` event, so a bare ``emit.assert_called_once()``
-    no longer holds. Filter to the ``invocation_end`` call (asserting it fired
-    exactly once) rather than relaxing to the last-call heuristic.
-    """
-    from orchestrator.event_store import EventType
-    calls = [
-        c for c in emit_mock.call_args_list
-        if c.args and c.args[0] == EventType.invocation_end
-    ]
-    assert len(calls) == 1, (
-        f'expected exactly one invocation_end emit; got {emit_mock.call_args_list!r}'
-    )
-    return calls[0].kwargs['data']
+pytestmark = pytest.mark.medium
 
 
 def _attach_invoke_slot(gate: MagicMock) -> MagicMock:
@@ -65,7 +59,7 @@ def _attach_invoke_slot(gate: MagicMock) -> MagicMock:
     ``gate.release_probe_slot`` on the mock.
     """
     @contextlib.asynccontextmanager
-    async def _cm(scope=None, *, park=True, max_wait_secs=None):
+    async def _cm(**_kw):
         token = await gate.before_invoke()
         # gate.before_invoke() is mocked to return a bare token (task W4-δ
         # changed the real UsageGate.before_invoke to return an AccountLease
@@ -109,7 +103,12 @@ def steward(make_steward):
     set it explicitly, and the rest either resolve successfully, start at
     ``retry_count=0`` (``0 >= 1`` is False), or hit the budget guard first.
     """
-    steward = make_steward(config_overrides={'steward_max_attempts': 1})
+    steward = make_steward(config_overrides={
+        'steward_max_attempts': 1,
+        # This module characterises the resume arm's session bookkeeping; the
+        # default arm is covered in test_steward_session_mode.py.
+        'steward_session_mode': 'resume',
+    })
     # Deliberately distinct from _make_escalation's default id 'esc-42-1' —
     # which is exactly conftest's make_id default.  A steward-minted escalation
     # must stay distinguishable from the escalation under test, or the two
@@ -147,26 +146,6 @@ def mock_briefing(steward):
     return steward.briefing
 
 
-def _make_result(
-    cost=1.0, turns=5, session_id='sess-abc', success=True,
-    duration_ms=5000, stderr='', timed_out=False, subtype='',
-    ended_awaiting_background=False,
-):
-    from shared.cli_invoke import AgentResult
-    return AgentResult(
-        success=success,
-        output='done',
-        stderr=stderr,
-        cost_usd=cost,
-        duration_ms=duration_ms,
-        turns=turns,
-        session_id=session_id,
-        timed_out=timed_out,
-        subtype=subtype,
-        ended_awaiting_background=ended_awaiting_background,
-    )
-
-
 def _make_capped_result(session_id='sess-capped', cost=1.0):
     from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
     from shared.cli_invoke import AgentResult
@@ -179,19 +158,6 @@ def _make_capped_result(session_id='sess-capped', cost=1.0):
         turns=1,
         session_id=session_id,
     )
-
-
-def _make_escalation(**overrides):  # type: ignore[no-untyped-def]
-    defaults: dict = dict(
-        id='esc-42-1',
-        task_id='42',
-        agent_role='orchestrator',
-        severity='blocking',
-        category='limit_exhausted',
-        summary='execute limit exhausted',
-    )
-    defaults.update(overrides)
-    return Escalation(**defaults)  # type: ignore[arg-type]
 
 
 def _assert_cap_fire_pops_counters(steward, esc_id, mock_invoke):  # type: ignore[no-untyped-def]
@@ -209,13 +175,10 @@ def _assert_cap_fire_pops_counters(steward, esc_id, mock_invoke):  # type: ignor
     return submitted
 
 
-def _make_pre_triage_gate(token: str = 'tok-a', cap_effects=None) -> MagicMock:
-    """Build a pre-triage-flavoured mock gate wired with a real InvokeSlot.
+def _make_invoke_slot_gate(token: str = 'tok-a', cap_effects=None) -> MagicMock:
+    """Build a mock gate wired with a real InvokeSlot.
 
-    Lifted from ``TestPreTriageUsageGateCleanup._gate`` (task 1458 step-9) to
-    module scope so that ``TestMakePreTriageGate`` can exercise it as a
-    standalone contract and any future test can call it directly without
-    inheriting from the fixture class.
+    ``TestMakeInvokeSlotGate`` exercises it as a standalone contract.
 
     Parameters
     ----------
@@ -364,7 +327,7 @@ class TestStewardResumeDeliversContinuationPrompt:
 @pytest.mark.asyncio
 class TestStewardInvokeWithCapRetryWiring:
     """_invoke_with_session must delegate the main session to the shared
-    ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``rebuild_prompt``
+    ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``build_prompt``
     and ``max_cap_retries`` hooks and doing ONLY session-id bookkeeping itself.
 
     These tests patch ``invoke_with_cap_retry`` directly so the wiring contract
@@ -374,8 +337,7 @@ class TestStewardInvokeWithCapRetryWiring:
 
     FAILS RED against the current fork: today's ``_invoke_with_session`` calls
     ``orchestrator.steward.invoke_agent`` directly in a hand-rolled loop and
-    never calls ``invoke_with_cap_retry`` from the main-session path (that
-    helper is only used by ``_pre_triage_suggestions``).
+    never calls ``invoke_with_cap_retry`` from the main-session path.
     """
 
     async def test_forwards_kwargs_no_prior_session(
@@ -416,8 +378,8 @@ class TestStewardInvokeWithCapRetryWiring:
         assert kwargs['max_cap_retries'] == _MAX_CAP_RETRIES
         assert kwargs['backend'] == mock_config.backends.steward
         assert kwargs['config_dir'] == steward._config_dir
-        assert callable(kwargs['rebuild_prompt'])
-        assert asyncio.iscoroutinefunction(kwargs['rebuild_prompt'])
+        assert callable(kwargs['build_prompt'])
+        assert asyncio.iscoroutinefunction(kwargs['build_prompt'])
         assert kwargs['prompt'] == 'handle this escalation'
         assert kwargs['system_prompt'] == STEWARD.system_prompt
         assert kwargs['cwd'] == worktree
@@ -471,13 +433,13 @@ class TestStewardInvokeWithCapRetryWiring:
 
         assert steward._session_id == 'sess-x'
 
-    async def test_rebuild_prompt_hook_regathers_pending_and_rebuilds_initial(
+    async def test_build_prompt_hook_regathers_pending_and_rebuilds_initial(
         self, steward, worktree, mock_mcp, mock_briefing,
     ):
-        """The rebuild_prompt closure re-reads the live record, re-queries pending
+        """The build_prompt closure re-reads the live record, re-queries pending
         escalations and calls build_steward_initial_prompt with both."""
         live = _make_escalation(detail='as filed')
-        esc = dataclasses.replace(live, detail='pre-triaged', summary='triaged summary')
+        esc = dataclasses.replace(live, detail='handled copy', summary='handled summary')
         steward.escalation_queue.get.return_value = live
         mcp_config = mock_mcp.mcp_config_json()
         fresh_pending = [_make_escalation(id='esc-42-9')]
@@ -495,8 +457,8 @@ class TestStewardInvokeWithCapRetryWiring:
                 escalation=esc,
             )
 
-        rebuild_prompt = mock_iwcr.call_args.kwargs['rebuild_prompt']
-        result = await rebuild_prompt()
+        build_prompt = mock_iwcr.call_args.kwargs['build_prompt']
+        result = await build_prompt()
 
         steward.escalation_queue.get.assert_called_with(esc.id)
         steward.escalation_queue.get_by_task.assert_called_with(
@@ -504,9 +466,11 @@ class TestStewardInvokeWithCapRetryWiring:
         )
         mock_briefing.build_steward_initial_prompt.assert_called_once_with(
             task=steward.task,
-            escalation={**live.to_dict(), 'detail': esc.detail, 'summary': esc.summary},
+            escalation=live.to_dict(),
             pending_escalations=[e.to_dict() for e in fresh_pending],
             worktree=steward.worktree,
+            handled=(),
+            earlier_attempts=EarlierAttempts(),
         )
         assert result == mock_briefing.build_steward_initial_prompt.return_value
 
@@ -581,7 +545,7 @@ class TestStewardWedgeGuardInheritance:
     guard (shared/cli_invoke.py:936-947) now that it routes through the real
     ``invoke_with_cap_retry`` instead of a hand-rolled loop.
 
-    Uses the real-InvokeSlot harness (``_make_pre_triage_gate`` /
+    Uses the real-InvokeSlot harness (``_make_invoke_slot_gate`` /
     ``_attach_invoke_slot``) so the actual ``classify_invocation`` /
     ``detect_cap_hit`` machinery runs, rather than patching
     ``invoke_with_cap_retry`` itself.
@@ -597,7 +561,7 @@ class TestStewardWedgeGuardInheritance:
         self, steward, worktree, mock_briefing,
     ):
         steward._session_id = 'sess-wedged'
-        steward.usage_gate = _make_pre_triage_gate()
+        steward.usage_gate = _make_invoke_slot_gate()
         mock_briefing.build_steward_initial_prompt.return_value = 'REBUILT-INITIAL'
         esc = _make_escalation()
         steward.escalation_queue.get.return_value = esc  # still pending: the retry proceeds
@@ -627,11 +591,123 @@ class TestStewardWedgeGuardInheritance:
         second_call = mock_invoke.call_args_list[1]
         assert 'resume_session_id' not in second_call.kwargs
         # The fresh retry must rebuild full context via the steward's
-        # rebuild_prompt closure — NOT reuse the stale continuation prompt
+        # build_prompt closure — NOT reuse the stale continuation prompt
         # ('handle this escalation') that is only valid inside the wedged
         # session (reviewer_comprehensive: robustness_context_loss).
         assert second_call.kwargs.get('prompt') == 'REBUILT-INITIAL'
         assert result is success_result
+
+
+@pytest.mark.asyncio
+class TestStewardResumeRejectionOnly:
+    """Task 5579 at the steward: only a CLI-rejected resume replaces the session.
+
+    A resumed run that did work is returned and its session kept; a proven
+    rejection is retried fresh, and the replacement is reported as a
+    ``session_resume_failed(stage='cli', role='steward')`` row.
+    """
+
+    @staticmethod
+    def _resume_failed_emits(steward) -> list:
+        return [
+            c.kwargs for c in steward.event_store.emit.call_args_list
+            if c.args and c.args[0] is EventType.session_resume_failed
+        ]
+
+    async def _invoke(self, steward, worktree, side_effect, *, gate=None):
+        steward.usage_gate = gate or _make_invoke_slot_gate()
+        steward.event_store = MagicMock(run_id='run-5579')
+        esc = _make_escalation()
+        steward.escalation_queue.get.return_value = esc
+        with (
+            patch(
+                'orchestrator.steward.invoke_agent', new_callable=AsyncMock,
+                side_effect=side_effect,
+            ) as mock_invoke,
+            patch('asyncio.sleep', new_callable=AsyncMock),
+        ):
+            result = await steward._invoke_with_session(
+                prompt='handle this escalation', cwd=worktree, mcp_config={},
+                per_invocation_budget=5.0, escalation=esc,
+            )
+        return result, mock_invoke
+
+    async def test_a_completed_resumed_run_is_kept(self, steward, worktree):
+        steward._session_id = 'sess-old'
+        downgraded = _make_result(
+            success=False, subtype='success', ended_awaiting_background=True,
+            turns=40, cost=2.195, session_id='sess-old',
+        )
+
+        result, mock_invoke = await self._invoke(steward, worktree, [downgraded])
+
+        mock_invoke.assert_awaited_once()
+        assert mock_invoke.await_args_list[0].kwargs['resume_session_id'] == 'sess-old'
+        assert result is downgraded
+        assert steward._session_id == 'sess-old'
+        assert self._resume_failed_emits(steward) == []
+
+    async def test_a_budget_kill_is_surfaced_not_rerun(self, steward, worktree):
+        steward._session_id = 'sess-old'
+        budget_kill = _make_result(
+            success=False, subtype='error_max_budget_usd', turns=1, cost=4.96,
+            session_id='sess-old',
+        )
+
+        result, mock_invoke = await self._invoke(steward, worktree, [budget_kill])
+
+        mock_invoke.assert_awaited_once()
+        assert result is budget_kill
+        assert result.cost_usd == 4.96
+        assert steward._session_id == 'sess-old'
+        assert self._resume_failed_emits(steward) == []
+
+    async def test_a_proven_rejection_is_reported_and_replaces_the_session(
+        self, steward, worktree, mock_briefing, caplog,
+    ):
+        steward._session_id = 'sess-old'
+        mock_briefing.build_steward_initial_prompt.return_value = 'REBUILT-INITIAL'
+        caplog.set_level(logging.WARNING, logger='orchestrator.steward')
+
+        result, mock_invoke = await self._invoke(
+            steward, worktree,
+            [measured_resume_rejection('sess-old'), _make_result(session_id='sess-fresh')],
+        )
+
+        assert mock_invoke.await_count == 2
+        assert 'resume_session_id' not in mock_invoke.await_args_list[1].kwargs
+        assert steward._session_id == 'sess-fresh'
+        assert self._resume_failed_emits(steward) == [{
+            'task_id': steward.task_id,
+            'data': {
+                'stage': 'cli', 'session_id': 'sess-old', 'session_ids': ['sess-old'],
+                'role': 'steward', 'fallbacks': 1,
+            },
+        }]
+        assert any(
+            r.levelno == logging.WARNING
+            and 'sess-old' in r.getMessage() and 'sess-fresh' in r.getMessage()
+            for r in caplog.records
+        )
+        assert result.session_id == 'sess-fresh'
+
+    async def test_a_loop_rearmed_rejection_is_not_reported(self, steward, worktree, mock_briefing):
+        steward._session_id = None
+        mock_briefing.build_steward_initial_prompt.return_value = 'REBUILT-INITIAL'
+
+        _result, mock_invoke = await self._invoke(
+            steward, worktree,
+            [
+                _make_capped_result(session_id='sess-capped'),
+                measured_resume_rejection('sess-capped'),
+                _make_result(session_id='sess-fresh'),
+            ],
+            gate=_make_invoke_slot_gate(cap_effects=[True, False, False]),
+        )
+
+        assert mock_invoke.await_count == 3
+        assert mock_invoke.await_args_list[1].kwargs['resume_session_id'] == 'sess-capped'
+        assert self._resume_failed_emits(steward) == []
 
 
 # ---------------------------------------------------------------------------
@@ -645,8 +721,7 @@ class TestStewardCapHitBackoff:
 
     Migrated (task W4-eta) from the fork-era fake `_make_slot`/`make_gate_yielding`
     + `patch('orchestrator.steward.asyncio.sleep', ...)` to the real-InvokeSlot
-    `_make_pre_triage_gate`/`_attach_invoke_slot` pattern (proven by
-    `TestPreTriageUsageGateCleanup`) + a global `asyncio.sleep` patch: the
+    `_make_invoke_slot_gate`/`_attach_invoke_slot` pattern + a global `asyncio.sleep` patch: the
     cap-retry loop (and its cooldown sleep) now lives in `shared.cli_invoke`,
     so patching `orchestrator.steward.asyncio.sleep` no longer intercepts it
     (that patch target would let the real cooldown sleep execute instead).
@@ -661,7 +736,7 @@ class TestStewardCapHitBackoff:
         # (correctly) make the steward's prompt builder decline the retry.
         steward.escalation_queue.get.return_value = esc
 
-        steward.usage_gate = _make_pre_triage_gate(cap_effects=[True, False])
+        steward.usage_gate = _make_invoke_slot_gate(cap_effects=[True, False])
 
         with (
             patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
@@ -704,7 +779,7 @@ class TestStewardCapHitBackoff:
         # Still pending while the cap retries run: a resolved record would
         # (correctly) make the steward's prompt builder decline the retry.
         steward.escalation_queue.get.return_value = esc
-        steward.usage_gate = _make_pre_triage_gate(cap_effects=[True, True, False])
+        steward.usage_gate = _make_invoke_slot_gate(cap_effects=[True, True, False])
 
         with (
             patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
@@ -741,7 +816,7 @@ class TestStewardCapHitBackoff:
         # (correctly) make the steward's prompt builder decline the retry.
         steward.escalation_queue.get.return_value = esc
 
-        steward.usage_gate = _make_pre_triage_gate(cap_effects=[True, False])
+        steward.usage_gate = _make_invoke_slot_gate(cap_effects=[True, False])
 
         with (
             patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
@@ -769,7 +844,7 @@ class TestStewardCapHitBackoff:
         # (correctly) make the steward's prompt builder decline the retry.
         steward.escalation_queue.get.return_value = esc
 
-        steward.usage_gate = _make_pre_triage_gate(cap_effects=[True, False])
+        steward.usage_gate = _make_invoke_slot_gate(cap_effects=[True, False])
 
         with (
             patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
@@ -783,7 +858,7 @@ class TestStewardCapHitBackoff:
             await steward._handle_escalation(esc)
 
             # Called twice: once in _handle_escalation (initial prompt, _session_id=None)
-            # and once in the rebuild_prompt hook (cap hit rebuild, no session to resume)
+            # and once in the build_prompt hook (cap hit rebuild, no session to resume)
             assert mock_briefing.build_steward_initial_prompt.call_count == 2
             # Second invoke call should NOT have resume_session_id
             second_call = mock_invoke.call_args_list[1]
@@ -796,7 +871,7 @@ class TestStewardCapHitBackoff:
             status='resolved', resolution='fixed',
         )
 
-        steward.usage_gate = _make_pre_triage_gate(cap_effects=[False])
+        steward.usage_gate = _make_invoke_slot_gate(cap_effects=[False])
 
         with (
             patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
@@ -1013,6 +1088,53 @@ class TestStewardLifetimeBudget:
         assert submitted.level == 1
         assert 'budget exhausted' in submitted.summary.lower()
 
+    @pytest.mark.parametrize('spent', [6.0, 5.0], ids=['overshot', 'exactly-spent'])
+    async def test_a_spent_budget_summary_names_no_floor(self, steward, mock_config, spent):
+        """With nothing left, the floor explains nothing: the summary keeps spent / lifetime."""
+        mock_config.steward_lifetime_budget = 5.0
+        steward.metrics.total_cost_usd = spent
+
+        await steward._handle_escalation(_make_escalation())
+
+        submitted = steward.escalation_queue.submit.call_args[0][0]
+        assert submitted.summary.endswith(f'(${spent:.2f} / $5.00)')
+        assert 'floor' not in submitted.summary
+
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_sub_floor_remaining_budget_counts_as_exhausted(self, steward, mock_config):
+        """A positive remainder below the floor cannot fund one invocation: give up."""
+        mock_config.steward_lifetime_budget = 12.0
+        mock_config.budgets.steward = 5.0
+        steward.metrics.total_cost_usd = 12.0 - INVOCATION_COST_FLOOR_USD * 0.4
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            await steward._handle_escalation(_make_escalation(id='esc-42-1'))
+
+        submitted = _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
+        assert 'budget exhausted' in submitted.summary.lower()
+        assert 'floor' in submitted.summary
+
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_remaining_budget_at_floor_still_invokes(self, steward, mock_config):
+        """The boundary: a remainder exactly at the floor still funds one invocation."""
+        mock_config.steward_lifetime_budget = 12.0
+        mock_config.budgets.steward = 5.0
+        steward.metrics.total_cost_usd = 12.0 - INVOCATION_COST_FLOOR_USD
+
+        esc = _make_escalation()
+        steward.escalation_queue.get.return_value = _make_escalation(
+            status='resolved', resolution='fixed',
+        )
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            mock_invoke.return_value = _make_result(cost=0.1)
+            await steward._handle_escalation(esc)
+
+        mock_invoke.assert_called_once()
+        assert mock_invoke.call_args.kwargs['max_budget_usd'] == pytest.approx(
+            INVOCATION_COST_FLOOR_USD,
+        )
+
     async def test_per_invocation_budget_capped_by_remaining(self, steward, mock_config):
         mock_config.steward_lifetime_budget = 12.0
         mock_config.budgets.steward = 5.0
@@ -1084,7 +1206,7 @@ class TestStewardTimeoutPassthrough:
         """
         mock_config.timeouts.steward = 900.0
 
-        steward.usage_gate = _make_pre_triage_gate(cap_effects=[True, False])
+        steward.usage_gate = _make_invoke_slot_gate(cap_effects=[True, False])
         esc = _make_escalation()
         steward.escalation_queue.get.return_value = esc  # still pending: the retry proceeds
 
@@ -1455,6 +1577,67 @@ class TestStewardTimeoutKillRecovery:
         )
         assert data['ended_awaiting_background'] is False
 
+    async def _handle_with_cap_retry_result(self, steward, mock_config, result):
+        """Drive ``_handle_escalation`` with ``invoke_with_cap_retry`` stubbed.
+
+        Patching ``invoke_agent`` would run the real cap-retry loop, which
+        re-stamps resumed / sysprompt_sha / cap_hit_resume_session_ids at its
+        exit, so the stub sits one level higher.
+        """
+        mock_config.steward_max_attempts = 2
+        mock_config.timeouts.steward = 900.0
+        esc = _make_escalation(id='esc-42-1')
+        steward.escalation_queue.get.return_value = _make_escalation(
+            id='esc-42-1', status='pending',
+        )
+        steward.event_store = MagicMock()
+        with patch(
+            'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        ) as mock_loop:
+            mock_loop.return_value = result
+            await steward._handle_escalation(esc)
+        return steward.event_store.emit
+
+    @staticmethod
+    def _cap_hit_resume_calls(emit_mock):
+        return [
+            c for c in emit_mock.call_args_list
+            if c.args and c.args[0] == EventType.cap_hit_resume
+        ]
+
+    async def test_invocation_end_records_resume_provenance(self, steward, mock_config):
+        """The steward's invocation_end carries the same resume provenance keys
+        as workflow._invoke's (task 3986), so one runs.db query covers both."""
+        emit = await self._handle_with_cap_retry_result(steward, mock_config, AgentResult(
+            success=True, output='done', cost_usd=0.5, session_id='st-1',
+            resumed=True, sysprompt_sha='ef' * 32,
+            permission_denied_tools=('Bash', 'Bash'),
+            cap_hit_resume_session_ids=('st-1',),
+        ))
+
+        data = _sole_invocation_end_data(emit)
+        assert data['resumed'] is True
+        assert data['session_id'] == 'st-1'
+        assert data['sysprompt_sha'] == 'ef' * 32
+        assert data['permission_denials'] == {'Bash': 2}
+
+        calls = self._cap_hit_resume_calls(emit)
+        assert len(calls) == 1, f'expected one cap_hit_resume emit; got {emit.call_args_list!r}'
+        assert calls[0].kwargs['task_id'] == steward.task_id
+        assert calls[0].kwargs['role'] == 'steward'
+        assert calls[0].kwargs['phase'] == WorkflowState.ESCALATED.value
+        assert calls[0].kwargs['data'] == {'role': 'steward', 'session_ids': ['st-1'], 'count': 1}
+
+    async def test_fresh_invocation_emits_no_cap_hit_resume(self, steward, mock_config):
+        emit = await self._handle_with_cap_retry_result(
+            steward, mock_config, AgentResult(success=True, output='done'),
+        )
+
+        assert self._cap_hit_resume_calls(emit) == []
+        data = _sole_invocation_end_data(emit)
+        assert data['resumed'] is False
+        assert data['permission_denials'] == {}
+
     async def test_invocation_end_event_timed_out_true_via_stderr_fallback(
         self, steward, mock_config,
     ):
@@ -1510,6 +1693,44 @@ class TestStewardTimeoutKillRecovery:
 
         data = _sole_invocation_end_data(steward.event_store.emit)
         assert data['timed_out'] is False
+
+
+@pytest.mark.asyncio
+class TestStewardInvocationEndTurnFields:
+    """The steward's invocation_end row carries the CLI's turns and agentic_turns."""
+
+    async def _invocation_end_data_for(self, steward, mock_config, result) -> dict:
+        mock_config.steward_max_attempts = 2
+        mock_config.timeouts.steward = 900.0
+        esc = _make_escalation(id='esc-42-1')
+        steward.escalation_queue.get.return_value = _make_escalation(
+            id='esc-42-1', status='resolved',
+        )
+        steward.event_store = MagicMock()
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            mock_invoke.return_value = result
+            await steward._handle_escalation(esc)
+        return _sole_invocation_end_data(steward.event_store.emit)
+
+    async def test_invocation_end_records_agentic_turns_beside_turns(
+        self, steward, mock_config,
+    ):
+        """The CLI's num_turns and the round-trips --max-turns bounds are
+        distinct quantities, and the row carries both."""
+        data = await self._invocation_end_data_for(
+            steward, mock_config, _make_result(success=True, turns=134, agentic_turns=120),
+        )
+        assert data['turns'] == 134
+        assert data['agentic_turns'] == 120
+
+    async def test_invocation_end_agentic_turns_is_present_when_unknown(
+        self, steward, mock_config,
+    ):
+        data = await self._invocation_end_data_for(
+            steward, mock_config, _make_result(success=True, turns=5, agentic_turns=None),
+        )
+        assert 'agentic_turns' in data, f'expected agentic_turns key PRESENT; got {data!r}'
+        assert data['agentic_turns'] is None
 
 
 # ---------------------------------------------------------------------------
@@ -2220,586 +2441,44 @@ class TestStewardReleaseProbeSlotOnException:
 
 
 # ---------------------------------------------------------------------------
-# Usage gate cleanup in _pre_triage_suggestions
+# Review suggestions reach the steward session directly
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestPreTriageUsageGateCleanup:
-    """_pre_triage_suggestions must delegate usage_gate cleanup to invoke_with_cap_retry."""
+class TestReviewSuggestionsReachTheSessionDirectly:
+    """A review_suggestions escalation is handled by the steward session alone."""
 
-    @pytest.fixture(autouse=True)
-    def _mock_triage(self):
-        """Replace orchestrator.agents.triage so tests focus on usage_gate, not triage logic.
+    async def test_large_batch_dispatches_only_the_steward(self, steward):
+        from orchestrator.agents.roles import STEWARD
+        from orchestrator.review_suggestions.dedup import hash_marker
 
-        TRIAGE is the REAL AgentRole (imported before the module is replaced)
-        so role.name/system_prompt/allowed_tools stay genuine — steward.py's
-        _inject_verdict_tools_mcp(None, self.worktree, TRIAGE) call reads
-        role.name for real, and a MagicMock stand-in would smuggle a Mock
-        object into the --verdict-role subprocess arg. extract_triage_verdict
-        is stubbed to always succeed, standing in for parse_triage_result's
-        old role in these usage_gate-focused tests.
-        """
-        import sys as _sys
-
-        from orchestrator.agents.triage import TRIAGE as _REAL_TRIAGE
-
-        triage_mod = MagicMock()
-        triage_mod.TRIAGE = _REAL_TRIAGE
-        triage_mod.build_triage_prompt = MagicMock(return_value='triage prompt')
-        triage_mod.extract_triage_verdict = MagicMock(
-            return_value={'accepted': [], 'skipped': [], 'proposed_task_groups': []}
-        )
-        triage_mod.format_pretriaged_detail = MagicMock(return_value='## Pre-triaged')
-        with patch.dict(_sys.modules, {'orchestrator.agents.triage': triage_mod}):
-            yield triage_mod
-
-    @staticmethod
-    def _esc(n: int = 12) -> Escalation:
-        """Escalation with *n* JSON suggestions in detail field."""
         suggestions = [
             {
                 'description': f'suggestion {i}', 'location': f'file_{i}.py',
                 'reviewer': 'bot', 'category': 'style',
             }
-            for i in range(n)
+            for i in range(12)
         ]
-        return _make_escalation(detail=json.dumps(suggestions), category='review_suggestions')
-
-    async def test_confirm_account_ok_called_on_success(self, steward: TaskSteward):
-        """After successful _pre_triage_suggestions, gate.confirm_account_ok('tok-a') is called.
-
-        FAILS with current code because _pre_triage_suggestions never calls confirm_account_ok.
-        PASSES after refactor to invoke_with_cap_retry which calls it on the success path.
-        """
-        gate = _make_pre_triage_gate()
-        steward.usage_gate = gate
-        mock_result = _make_result(cost=0.5, session_id='sess-triage')
-
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=mock_result):
-            await steward._pre_triage_suggestions(self._esc())
-
-        gate.confirm_account_ok.assert_called_once_with('tok-a')
-
-    async def test_release_probe_slot_on_exception(self, steward: TaskSteward):
-        """When invoke_agent raises, release_probe_slot is called with the token.
-
-        FAILS with current code because _pre_triage_suggestions has no try/except
-        around invoke_agent that calls release_probe_slot.
-        PASSES after refactor to invoke_with_cap_retry which has the BaseException handler.
-        """
-        gate = _make_pre_triage_gate()
-        steward.usage_gate = gate
-
-        with (
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock,
-                  side_effect=RuntimeError('subprocess failed')),
-            pytest.raises(RuntimeError, match='subprocess failed'),
-        ):
-            await steward._pre_triage_suggestions(self._esc())
-
-        gate.release_probe_slot.assert_called_once_with('tok-a')
-
-    async def test_cap_hit_triggers_retry(self, steward: TaskSteward):
-        """detect_cap_hit=True on first call triggers a retry; invoke_agent is called twice.
-
-        FAILS with current code because _pre_triage_suggestions never calls detect_cap_hit.
-        PASSES after refactor to invoke_with_cap_retry which loops on cap hits.
-        """
-        gate = _make_pre_triage_gate(cap_effects=[True, False])
-        steward.usage_gate = gate
-
-        with (
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock,
-                  side_effect=[
-                      _make_capped_result(),
-                      _make_result(cost=0.3, session_id='sess-triage'),
-                  ]) as mock_invoke,
-            patch('asyncio.sleep', new_callable=AsyncMock),
-        ):
-            await steward._pre_triage_suggestions(self._esc())
-
-        assert mock_invoke.call_count == 2
-
-    async def test_cap_hit_triggers_retry_claude_backend(self, steward: TaskSteward):
-        """On cap hit with backend='claude' and a session_id, the retry uses resume_session_id.
-
-        Exercises the Claude-specific session-resume path in invoke_with_cap_retry
-        (lines 104-106 of invoke.py): when cap is hit the second call should receive
-        resume_session_id so the capped session is resumed rather than restarted fresh.
-        """
-        steward.config.backends.triage = 'claude'
-        gate = _make_pre_triage_gate(cap_effects=[True, False])
-        steward.usage_gate = gate
-
-        cap_result = _make_capped_result(session_id='sess-cap', cost=0.1)
-        success_result = _make_result(cost=0.3, session_id='sess-resumed')
-
-        with (
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock,
-                  side_effect=[cap_result, success_result]) as mock_invoke,
-            patch('asyncio.sleep', new_callable=AsyncMock),
-        ):
-            await steward._pre_triage_suggestions(self._esc())
-
-        assert mock_invoke.call_count == 2
-        # Second call must carry resume_session_id pointing to the capped session
-        _, second_kwargs = mock_invoke.call_args_list[1]
-        assert second_kwargs.get('resume_session_id') == 'sess-cap'
-
-    async def test_cancelled_error_releases_probe_slot(self, steward: TaskSteward):
-        """CancelledError (BaseException, not Exception) also triggers release_probe_slot."""
-        gate = _make_pre_triage_gate()
-        steward.usage_gate = gate
-
-        with (
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock,
-                  side_effect=asyncio.CancelledError()),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await steward._pre_triage_suggestions(self._esc())
-
-        gate.release_probe_slot.assert_called_once_with('tok-a')
-
-    async def test_confirm_account_ok_not_called_on_exception(self, steward: TaskSteward):
-        """On exception, confirm_account_ok is NOT called — only release_probe_slot is."""
-        gate = _make_pre_triage_gate()
-        steward.usage_gate = gate
-
-        with (
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock,
-                  side_effect=RuntimeError('crash')),
-            pytest.raises(RuntimeError),
-        ):
-            await steward._pre_triage_suggestions(self._esc())
-
-        gate.confirm_account_ok.assert_not_called()
-
-    async def test_on_agent_complete_called(self, steward: TaskSteward):
-        """gate.on_agent_complete(cost) is called after successful pre-triage.
-
-        Previously called explicitly; now delegated to invoke_with_cap_retry.
-        """
-        gate = _make_pre_triage_gate()
-        steward.usage_gate = gate
-        mock_result = _make_result(cost=0.42, session_id='sess-triage')
-
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=mock_result):
-            await steward._pre_triage_suggestions(self._esc())
-
-        gate.on_agent_complete.assert_called_once_with(0.42)
-
-    async def test_metrics_tracked_after_refactor(self, steward: TaskSteward):
-        """steward.metrics are updated from the invoke_with_cap_retry result."""
-        gate = _make_pre_triage_gate()
-        steward.usage_gate = gate
-        mock_result = _make_result(cost=0.77, duration_ms=3500, session_id='sess-triage')
-
-        steward.metrics.invocations = 0
-        steward.metrics.total_cost_usd = 0.0
-        steward.metrics.total_duration_ms = 0
-
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=mock_result):
-            await steward._pre_triage_suggestions(self._esc())
-
-        assert steward.metrics.invocations == 1
-        assert steward.metrics.total_cost_usd == pytest.approx(0.77)
-        assert steward.metrics.total_duration_ms == 3500
-
-    async def test_no_usage_gate_works(self, steward: TaskSteward):
-        """_pre_triage_suggestions completes normally when usage_gate is None."""
-        steward.usage_gate = None
-        # Explicit pre-condition: gate is truly absent — guards against accidental re-assignment
-        assert steward.usage_gate is None
-
-        mock_result = _make_result(cost=0.1, session_id='sess-triage')
-
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=mock_result):
-            result = await steward._pre_triage_suggestions(self._esc())
-
-        # parse_triage_result returns non-None so a new Escalation is returned
-        assert result is not None
-        assert isinstance(result, Escalation)
-        # invoke_with_cap_retry sets account_name='' when no gate is provided
-        assert mock_result.account_name == ''
-
-    async def test_forwards_cost_telemetry_kwargs(
-        self, steward: TaskSteward, mock_config,
-    ):
-        """cost_store/run_id/task_id/project_id/role='triage' are forwarded to
-        invoke_with_cap_retry so its guarded save_invocation block fires
-        (task 2461). FAILS RED today: none of these kwargs are forwarded."""
-        steward.cost_store = MagicMock()
-        steward.event_store = MagicMock(run_id='run-abc')
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
-        ) as mock_iwcr:
-            mock_iwcr.return_value = _make_result(session_id='sess-triage')
-            await steward._pre_triage_suggestions(self._esc())
-
-        kwargs = mock_iwcr.call_args.kwargs
-        assert kwargs['cost_store'] is steward.cost_store
-        assert kwargs['role'] == 'triage'
-        assert kwargs['run_id'] == 'run-abc'
-        assert kwargs['task_id'] == '42'
-        assert kwargs['project_id'] == steward.config.fused_memory.project_id
-        # The recorded cost row's model comes from invoke_kwargs['model']
-        # inside invoke_with_cap_retry (cli_invoke.py), not from the
-        # cost-telemetry kwargs asserted above — pin it too so a dropped
-        # `model` kwarg (which would silently fall back to 'opus' in the
-        # recorded row) is caught here.
-        assert kwargs['model'] == mock_config.models.triage
-
-
-# ---------------------------------------------------------------------------
-# Pre-triage suggestions path — _handle_escalation integration + kwarg contract
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestPreTriageSuggestionsPath:
-    """_handle_escalation threshold gate and _pre_triage_suggestions kwarg contract."""
-
-    @pytest.fixture(autouse=True)
-    def _mock_triage(self):
-        """Replace orchestrator.agents.triage so tests focus on path, not triage logic.
-
-        TRIAGE is the REAL AgentRole (imported before the module is replaced)
-        so role.name/system_prompt/allowed_tools stay genuine — steward.py's
-        _inject_verdict_tools_mcp(None, self.worktree, TRIAGE) call reads
-        role.name for real, and a MagicMock stand-in would smuggle a Mock
-        object into the --verdict-role subprocess arg. extract_triage_verdict
-        is stubbed to always succeed, standing in for parse_triage_result's
-        old role in these path/kwarg-focused tests.
-        """
-        import sys as _sys
-
-        from orchestrator.agents.triage import TRIAGE as _REAL_TRIAGE
-
-        triage_mod = MagicMock()
-        triage_mod.TRIAGE = _REAL_TRIAGE
-        triage_mod.build_triage_prompt = MagicMock(return_value='triage prompt')
-        triage_mod.extract_triage_verdict = MagicMock(
-            return_value={'accepted': [], 'skipped': [], 'proposed_task_groups': []}
-        )
-        triage_mod.format_pretriaged_detail = MagicMock(return_value='## Pre-triaged')
-        with patch.dict(_sys.modules, {'orchestrator.agents.triage': triage_mod}):
-            yield triage_mod
-
-    @staticmethod
-    def _make_suggestions(n: int) -> list:
-        """Build a list of *n* suggestion dicts (shared by factory methods below)."""
-        return [
-            {
-                'description': f'suggestion {i}', 'location': f'file_{i}.py',
-                'reviewer': 'bot', 'category': 'style',
-            }
-            for i in range(n)
-        ]
-
-    @staticmethod
-    def _esc_with_suggestions(n: int) -> Escalation:
-        """Escalation with *n* JSON suggestions in detail field."""
-        suggestions = TestPreTriageSuggestionsPath._make_suggestions(n)
-        return _make_escalation(detail=json.dumps(suggestions), category='review_suggestions')
-
-    @staticmethod
-    def _hash_esc(n: int) -> Escalation:
-        """Escalation with hash-prefixed detail containing *n* JSON suggestions."""
-        suggestions = TestPreTriageSuggestionsPath._make_suggestions(n)
-        detail = f'#hash:abcdef0123456789#{json.dumps(suggestions)}'
-        return _make_escalation(detail=detail, category='review_suggestions')
-
-    @pytest.mark.parametrize('n', [10, 15])
-    async def test_handle_escalation_triggers_pre_triage_at_threshold(
-        self, steward, n,
-    ):
-        """_handle_escalation calls _pre_triage_suggestions at and above threshold (n=10, 15)."""
-        esc = self._esc_with_suggestions(n)
-        steward.escalation_queue.get.return_value = _make_escalation(
-            status='resolved', resolution='fixed',
-        )
-        with (
-            patch.object(
-                steward, '_pre_triage_suggestions',
-                new_callable=AsyncMock, return_value=esc,
-            ) as mock_pre_triage,
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock, return_value=_make_result()),
-        ):
-            await steward._handle_escalation(esc)
-
-        mock_pre_triage.assert_called_once_with(esc)
-
-    @pytest.mark.parametrize('n', [0, 1, 9])
-    async def test_handle_escalation_skips_pre_triage_below_threshold(
-        self, steward, n,
-    ):
-        """_handle_escalation does NOT call _pre_triage_suggestions below threshold (n=0, 1, 9)."""
-        esc = self._esc_with_suggestions(n)
-        steward.escalation_queue.get.return_value = _make_escalation(
-            status='resolved', resolution='fixed',
-        )
-        with (
-            patch.object(
-                steward, '_pre_triage_suggestions',
-                new_callable=AsyncMock, return_value=esc,
-            ) as mock_pre_triage,
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock, return_value=_make_result()) as mock_invoke,
-        ):
-            await steward._handle_escalation(esc)
-
-        mock_pre_triage.assert_not_called()
-        mock_invoke.assert_called_once()
-
-    async def test_pre_triaged_detail_injected_into_steward_session(
-        self, steward,
-    ):
-        """Pre-triaged escalation (not original) is passed to briefing builder."""
-        esc = self._esc_with_suggestions(12)
-        pre_triaged_esc = _make_escalation(
-            detail='## Pre-Triaged Results\n8 accepted, 4 skipped',
-            summary='12 suggestions pre-triaged: 8 accepted, 4 skipped',
+        detail = hash_marker('abcdef0123456789') + json.dumps(suggestions)
+        esc = _make_escalation(
+            detail=detail, summary='12 review suggestions',
             category='review_suggestions',
         )
         steward.escalation_queue.get.return_value = _make_escalation(
             status='resolved', resolution='fixed',
         )
-        with (
-            patch.object(
-                steward, '_pre_triage_suggestions',
-                new_callable=AsyncMock, return_value=pre_triaged_esc,
-            ),
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock, return_value=_make_result()),
-        ):
+        with patch(
+            'orchestrator.steward.invoke_agent',
+            new_callable=AsyncMock, return_value=_make_result(),
+        ) as mock_invoke:
             await steward._handle_escalation(esc)
 
-        call_kwargs = steward.briefing.build_steward_initial_prompt.call_args.kwargs
-        assert '## Pre-Triaged Results' in call_kwargs['escalation']['detail']
-
-    async def test_pre_triage_failure_falls_back_in_handle_escalation(
-        self, steward,
-    ):
-        """When _pre_triage_suggestions returns original escalation, steward uses original detail."""
-        esc = self._esc_with_suggestions(12)
-        original_detail = esc.detail
-        steward.escalation_queue.get.return_value = _make_escalation(
-            status='resolved', resolution='fixed',
-        )
-        with (
-            patch.object(
-                steward, '_pre_triage_suggestions',
-                new_callable=AsyncMock, return_value=esc,
-            ),
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock, return_value=_make_result()) as mock_invoke,
-        ):
-            await steward._handle_escalation(esc)
-
-        call_kwargs = steward.briefing.build_steward_initial_prompt.call_args.kwargs
-        assert call_kwargs['escalation']['detail'] == original_detail
-        mock_invoke.assert_called_once()
-
-    async def test_pre_triage_passes_correct_allowed_tools(self, steward):
-        """_pre_triage_suggestions passes the exact allowed_tools list to invoke_agent."""
-        esc = self._esc_with_suggestions(12)
-        # Patches invoke_agent at definition site — invoke_with_cap_retry delegates to it
-        # via module-level reference, so patching here intercepts calls through the wrapper.
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            await steward._pre_triage_suggestions(esc)
-
-        call_kwargs = mock_invoke.call_args.kwargs
-        assert call_kwargs['allowed_tools'] == [
-            'Read', 'Glob', 'Grep',
-            'mcp__fused-memory__get_tasks',
-            'mcp__fused-memory__search',
-            'mcp__verdict-tools__submit_triage',
-        ]
-
-    async def test_pre_triage_invocation_uses_verdict_tools_mcp_config(self, steward):
-        """_pre_triage_suggestions wires the verdict-tools MCP server, drops output_schema.
-
-        The triage verdict now arrives via the submit_triage tool + on-disk
-        artifact, not --json-schema structured output, so mcp_config must
-        carry the injected verdict-tools server (keyed by role.name='triage')
-        and output_schema must no longer be passed at all.
-        """
-        esc = self._esc_with_suggestions(12)
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            await steward._pre_triage_suggestions(esc)
-
-        call_kwargs = mock_invoke.call_args.kwargs
-        assert 'verdict-tools' in call_kwargs['mcp_config']['mcpServers']
-        assert 'output_schema' not in call_kwargs
-
-    async def test_pre_triage_uses_worktree_as_cwd(self, steward):
-        """_pre_triage_suggestions runs in the task worktree, never the main checkout."""
-        esc = self._esc_with_suggestions(12)
-        # Patches invoke_agent at definition site — invoke_with_cap_retry delegates to it
-        # via module-level reference, so patching here intercepts calls through the wrapper.
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            await steward._pre_triage_suggestions(esc)
-
-        call_kwargs = mock_invoke.call_args.kwargs
-        assert call_kwargs['cwd'] == steward.worktree
-        assert call_kwargs['cwd'] != steward.config.project_root
-
-    @pytest.mark.parametrize('spent', [11.5, 10.0])
-    async def test_pre_triage_skipped_unless_remaining_exceeds_triage_budget(
-        self, steward, mock_config, spent,
-    ):
-        """Remaining at or below the triage budget falls back without invoking."""
-        mock_config.steward_lifetime_budget = 12.0
-        mock_config.budgets.triage = 2.0
-        steward.metrics.total_cost_usd = spent
-        esc = self._esc_with_suggestions(12)
-
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            result = await steward._pre_triage_suggestions(esc)
-
-        mock_invoke.assert_not_called()
-        assert result is esc
-        assert steward.metrics.total_cost_usd == pytest.approx(spent)
-
-    async def test_pre_triage_invoked_with_resolved_budget_when_remaining_exceeds_it(
-        self, steward, mock_config,
-    ):
-        mock_config.steward_lifetime_budget = 12.0
-        mock_config.budgets.triage = 2.0
-        steward.metrics.total_cost_usd = 9.5
-        esc = self._esc_with_suggestions(12)
-
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            await steward._pre_triage_suggestions(esc)
-
-        mock_invoke.assert_called_once()
-        assert mock_invoke.call_args.kwargs['max_budget_usd'] == 2.0
-
-    async def test_main_invocation_budget_positive_after_near_exhausted_skip(
-        self, steward, mock_config,
-    ):
-        """Skipped triage leaves the main --max-budget-usd at the positive remainder."""
-        mock_config.steward_lifetime_budget = 12.0
-        mock_config.budgets.steward = 5.0
-        steward.metrics.total_cost_usd = 11.5
-        esc = self._esc_with_suggestions(12)
-        steward.escalation_queue.get.return_value = _make_escalation(
-            status='resolved', resolution='fixed',
-        )
-
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            await steward._handle_escalation(esc)
-
-        mock_invoke.assert_called_once()
-        assert mock_invoke.call_args.kwargs['max_budget_usd'] == pytest.approx(0.5)
-
-    async def test_triage_overshooting_its_budget_gives_up_before_main_invocation(
-        self, steward, mock_config,
-    ):
-        """A triage that spends past the lifetime budget leaves nothing to invoke."""
-        mock_config.steward_lifetime_budget = 12.0
-        mock_config.budgets.triage = 2.0
-        steward.metrics.total_cost_usd = 9.5
-        esc = self._esc_with_suggestions(12)
-
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result(cost=3.0)) as mock_invoke:
-            await steward._handle_escalation(esc)
-
-        assert mock_invoke.call_count == 1
-        steward.escalation_queue.submit.assert_called_once()
-        submitted = steward.escalation_queue.submit.call_args[0][0]
-        assert submitted.level == 1
-        assert 'budget exhausted' in submitted.summary.lower()
-
-    async def test_second_handle_of_same_escalation_does_not_retriage(self, steward):
-        """Re-handling the same L0 reuses the cached pre-triage outcome."""
-        esc = self._esc_with_suggestions(12)
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            first = await steward._pre_triage_suggestions(esc)
-            second = await steward._pre_triage_suggestions(esc)
-
-        assert mock_invoke.call_count == 1
-        assert second is first
-
-    async def test_triage_without_verdict_is_not_rerun(self, steward, _mock_triage):
-        _mock_triage.extract_triage_verdict.return_value = None
-        esc = self._esc_with_suggestions(12)
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            first = await steward._pre_triage_suggestions(esc)
-            second = await steward._pre_triage_suggestions(esc)
-
-        assert mock_invoke.call_count == 1
-        assert first is esc
-        assert second is esc
-
-    async def test_budget_skip_is_retried_once_budget_allows(self, steward, mock_config):
-        mock_config.steward_lifetime_budget = 12.0
-        mock_config.budgets.triage = 2.0
-        steward.metrics.total_cost_usd = 11.5
-        esc = self._esc_with_suggestions(12)
-        with patch('orchestrator.steward.invoke_agent',
-                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
-            await steward._pre_triage_suggestions(esc)
-            mock_config.steward_lifetime_budget = 20.0
-            await steward._pre_triage_suggestions(esc)
-
-        mock_invoke.assert_called_once()
-
-    async def test_capped_skip_is_retried_on_next_handle(self, steward):
-        cap_exc = AllAccountsCappedException(
-            retries=2, elapsed_secs=30.0, label='Steward for task 42 [pre-triage]',
-        )
-        esc = self._esc_with_suggestions(12)
-        with patch('orchestrator.steward.invoke_with_cap_retry',
-                   new_callable=AsyncMock,
-                   side_effect=[cap_exc, _make_result()]) as mock_iwcr:
-            first = await steward._pre_triage_suggestions(esc)
-            second = await steward._pre_triage_suggestions(esc)
-
-        assert mock_iwcr.await_count == 2
-        assert first is esc
-        assert second is not esc
-
-    async def test_handle_escalation_strips_hash_prefix_for_threshold(
-        self, steward,
-    ):
-        """Hash-prefixed detail is stripped before len() check; pre-triage is triggered."""
-        esc = self._hash_esc(12)
-        steward.escalation_queue.get.return_value = _make_escalation(
-            status='resolved', resolution='fixed',
-        )
-        with (
-            patch.object(
-                steward, '_pre_triage_suggestions',
-                new_callable=AsyncMock, return_value=esc,
-            ) as mock_pre_triage,
-            patch('orchestrator.steward.invoke_agent',
-                  new_callable=AsyncMock, return_value=_make_result()),
-        ):
-            await steward._handle_escalation(esc)
-
-        mock_pre_triage.assert_called_once_with(esc)
+        mock_invoke.assert_awaited_once()
+        assert mock_invoke.call_args.kwargs['system_prompt'] == STEWARD.system_prompt
+        rendered = steward.briefing.build_steward_initial_prompt.call_args.kwargs['escalation']
+        assert rendered['detail'] == detail
+        assert rendered['summary'] == '12 review suggestions'
 
 
 # ---------------------------------------------------------------------------
@@ -3185,27 +2864,22 @@ class TestStewardEmptyOutputRecovery:
         assert steward._retry_counts.get('esc-42-1', 0) == 0
 
 
-# ── _make_pre_triage_gate helper contract ────────────────────────────────────
+# ── _make_invoke_slot_gate helper contract ────────────────────────────────────
 
 
-class TestMakePreTriageGate:
-    """Contract tests for the module-level _make_pre_triage_gate helper.
+class TestMakeInvokeSlotGate:
+    """Contract tests for the module-level _make_invoke_slot_gate helper."""
 
-    _make_pre_triage_gate is the lifted replacement for the private
-    TestPreTriageUsageGateCleanup._gate static method (step-9).  These tests
-    give the helper dedicated contract coverage so it can't silently regress.
-    """
-
-    def test_make_pre_triage_gate_default_detect_cap_hit(self):
-        """_make_pre_triage_gate() default: soonest_resets_at is None, detect_cap_hit is False."""
-        gate = _make_pre_triage_gate()
+    def test_make_invoke_slot_gate_default_detect_cap_hit(self):
+        """_make_invoke_slot_gate() default: soonest_resets_at is None, detect_cap_hit is False."""
+        gate = _make_invoke_slot_gate()
         assert gate.soonest_resets_at is None
         # default detect_cap_hit returns False
         assert gate.detect_cap_hit() is False
 
-    def test_make_pre_triage_gate_cap_effects_side_effect(self):
+    def test_make_invoke_slot_gate_cap_effects_side_effect(self):
         """cap_effects sequence is wired as side_effect on detect_cap_hit."""
-        gate = _make_pre_triage_gate(cap_effects=[True, False])
+        gate = _make_invoke_slot_gate(cap_effects=[True, False])
         assert gate.detect_cap_hit() is True
         assert gate.detect_cap_hit() is False
 
@@ -3261,7 +2935,7 @@ class TestPatchResolutionMetadataDefect2:
         assert not (queue.queue_dir / 'esc-42-7.json').exists(), (
             'queue root must be empty after resolve() archives the file'
         )
-        archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(archive_files) == 1, 'exactly one archive copy must exist after resolve()'
         archived_data = json.loads(archive_files[0].read_text())
         assert archived_data['resolved_by'] is None, (
@@ -3278,7 +2952,7 @@ class TestPatchResolutionMetadataDefect2:
             'into the queue root (should have updated the archive copy in place)'
         )
         # Post-condition (b): archive still has exactly one copy (no duplication).
-        post_archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        post_archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(post_archive_files) == 1, 'archive must still have exactly one copy'
         # Post-condition (c): archive copy carries the patched fields.
         patched = json.loads(post_archive_files[0].read_text())
@@ -3364,8 +3038,38 @@ class TestStewardOutcomeChannelResolved:
             mock_invoke.return_value = _make_result(session_id='sess-abc')
             await steward._handle_escalation(esc)
 
-        outcome = channel.get_nowait()
-        assert outcome == StewardResolved(resolution_text='the fix')
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardResolved(resolution_text='the fix'),
+        )
+
+    async def test_each_publication_is_tagged_with_its_own_escalation(
+        self, steward,
+    ):
+        """One steward, one channel, two escalations: every envelope names the
+        escalation it is about, so a waiter for one can never be ended by the
+        other's outcome (task 5563)."""
+        channel = asyncio.Queue()
+        steward.set_outcome_channel(channel)
+        resolved_first = _make_escalation(id='esc-42-1')
+        capped_second = _make_escalation(id='esc-42-2')
+        steward.escalation_queue.get.return_value = _make_escalation(
+            id='esc-42-1', status='resolved', resolution='older fixed',
+        )
+        steward._retry_counts['esc-42-2'] = 1  # at cap; no wip probe wired
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            mock_invoke.return_value = _make_result(session_id='sess-abc')
+            await steward._handle_escalation(resolved_first)
+            await steward._handle_escalation(capped_second)
+
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            'esc-42-1', StewardResolved(resolution_text='older fixed'),
+        )
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            'esc-42-2',
+            StewardInterrupted(reason='attempt_cap', wip_commits_present=False),
+        )
+        assert channel.empty()
 
     async def test_no_channel_set_is_a_back_compat_noop(self, steward):
         """A steward with no channel wired (the default) must still run
@@ -3411,8 +3115,10 @@ class TestStewardOutcomeChannelGiveUpGuards:
 
         mock_invoke.assert_not_called()
         steward.escalation_queue.submit.assert_not_called()
-        assert channel.get_nowait() == StewardInterrupted(
-            reason='attempt_cap', wip_commits_present=True,
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardInterrupted(
+                reason='attempt_cap', wip_commits_present=True,
+            ),
         )
 
     async def test_retry_cap_wip_absent_publishes_interrupted_and_files_l1(
@@ -3429,8 +3135,10 @@ class TestStewardOutcomeChannelGiveUpGuards:
             await steward._handle_escalation(esc)
 
         _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
-        assert channel.get_nowait() == StewardInterrupted(
-            reason='attempt_cap', wip_commits_present=False,
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardInterrupted(
+                reason='attempt_cap', wip_commits_present=False,
+            ),
         )
 
     async def test_budget_guard_publishes_budget_exhausted(
@@ -3448,7 +3156,29 @@ class TestStewardOutcomeChannelGiveUpGuards:
             await steward._handle_escalation(esc)
 
         _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
-        assert channel.get_nowait() == StewardBudgetExhausted()
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardBudgetExhausted(),
+        )
+
+    @pytest.mark.defect('review:9793:f8e95f2872f0')
+    async def test_sub_floor_budget_guard_publishes_budget_exhausted(
+        self, steward, mock_config,
+    ):
+        mock_config.steward_lifetime_budget = 5.0
+        steward.metrics.total_cost_usd = 5.0 - INVOCATION_COST_FLOOR_USD * 0.4
+        channel = asyncio.Queue()
+        steward.set_outcome_channel(channel)
+        esc = _make_escalation(id='esc-42-1')
+        steward._retry_counts['esc-42-1'] = 1
+        steward._timeout_counts['esc-42-1'] = 1
+
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            await steward._handle_escalation(esc)
+
+        _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardBudgetExhausted(),
+        )
 
     async def test_timeout_cap_wip_present_publishes_interrupted_no_l1(
         self, steward, mock_config,
@@ -3465,8 +3195,10 @@ class TestStewardOutcomeChannelGiveUpGuards:
 
         mock_invoke.assert_not_called()
         steward.escalation_queue.submit.assert_not_called()
-        assert channel.get_nowait() == StewardInterrupted(
-            reason='timeout', wip_commits_present=True,
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardInterrupted(
+                reason='timeout', wip_commits_present=True,
+            ),
         )
 
     async def test_timeout_cap_wip_absent_publishes_interrupted_and_files_l1(
@@ -3483,8 +3215,10 @@ class TestStewardOutcomeChannelGiveUpGuards:
             await steward._handle_escalation(esc)
 
         _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
-        assert channel.get_nowait() == StewardInterrupted(
-            reason='timeout', wip_commits_present=False,
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardInterrupted(
+                reason='timeout', wip_commits_present=False,
+            ),
         )
 
     async def test_empty_output_cap_publishes_reescalated_l1(
@@ -3500,7 +3234,9 @@ class TestStewardOutcomeChannelGiveUpGuards:
             await steward._handle_escalation(esc)
 
         submitted = _assert_cap_fire_pops_counters(steward, 'esc-42-1', mock_invoke)
-        assert channel.get_nowait() == StewardReescalatedL1(esc_id=submitted.id)
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardReescalatedL1(esc_id=submitted.id),
+        )
 
     async def test_worktree_missing_preflight_publishes_reescalated_l1(
         self, steward,
@@ -3520,7 +3256,9 @@ class TestStewardOutcomeChannelGiveUpGuards:
         steward.escalation_queue.submit.assert_called_once()
         submitted = steward.escalation_queue.submit.call_args[0][0]
         assert submitted.level == 1
-        assert channel.get_nowait() == StewardReescalatedL1(esc_id=submitted.id)
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardReescalatedL1(esc_id=submitted.id),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3591,8 +3329,10 @@ class TestGiveUpAlwaysDismissesOwnL0:
         # Task-2060 resume-plan semantics are preserved: dismissal is NOT an
         # L1 hand-off.  The workflow resumes the plan; it does not triage.
         steward.escalation_queue.submit.assert_not_called()
-        assert channel.get_nowait() == StewardInterrupted(
-            reason='attempt_cap', wip_commits_present=True,
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardInterrupted(
+                reason='attempt_cap', wip_commits_present=True,
+            ),
         )
         assert channel.empty(), 'exactly one outcome must be published'
 
@@ -3622,8 +3362,10 @@ class TestGiveUpAlwaysDismissesOwnL0:
         mock_invoke.assert_not_called()
         _assert_dismissed_own_l0(steward, 'esc-42-1')
         steward.escalation_queue.submit.assert_not_called()
-        assert channel.get_nowait() == StewardInterrupted(
-            reason='timeout', wip_commits_present=True,
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardInterrupted(
+                reason='timeout', wip_commits_present=True,
+            ),
         )
         assert channel.empty(), 'exactly one outcome must be published'
 
@@ -3840,3 +3582,224 @@ class TestCappedEscalationIsTerminal:
             f'entry into it; got {len(idle_lines)} lines'
         )
         assert idle_lines[0].levelno == logging.WARNING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('strict', [True, False])
+class TestStewardDispatchArgv:
+    """The steward session renders to an argv that denies the uncalled
+    built-ins and follows config.strict_mcp_config (task 10451)."""
+
+    async def test_steward_session_argv(self, make_steward, strict):
+        steward = make_steward(config_overrides={'strict_mcp_config': strict})
+        with patch(
+            'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+            return_value=_make_result(session_id='sess-x'),
+        ) as mock_iwcr:
+            await steward._invoke_with_session(
+                prompt='p',
+                cwd=steward.worktree,
+                mcp_config={'mcpServers': {
+                    'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:1/mcp'},
+                }},
+                per_invocation_budget=3.0,
+                escalation=_make_escalation(),
+            )
+
+        argv = await invoke_agent_argv(mock_iwcr.call_args.kwargs)
+        assert_uncalled_builtins_denied(argv, 'steward')
+        assert ('--strict-mcp-config' in argv) is strict
+        # Its tool surface (task 14137): curation tools hidden, its own levers kept.
+        denied = flag_values(argv, '--disallowed-tools')
+        assert 'mcp__fused-memory__delete_memory' in denied
+        assert 'mcp__escalation__resolve_issue' not in denied
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('listed', 'expected'), [(['steward'], True), ([], False)], ids=['on', 'off'],
+)
+async def test_steward_session_forwards_the_claude_md_switch(make_steward, listed, expected):
+    """The steward forwards its claude_md_in_system_prompt decision (task 10454)."""
+    steward = make_steward(config_overrides={'claude_md_in_system_prompt': listed})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['claude_md_in_system_prompt'] is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('codex_auth', list(CodexAuth), ids=[auth.value for auth in CodexAuth])
+async def test_steward_session_forwards_the_configs_codex_auth(make_steward, codex_auth):
+    """The steward forwards its codex_auth decision (task 14423)."""
+    steward = make_steward(config_overrides={'codex_auth': codex_auth})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['codex_auth'] is codex_auth
+
+
+@pytest.mark.asyncio
+async def test_steward_session_env_names_its_escalation_identity(make_steward):
+    """The steward's env carries its own id for the ambient .mcp.json (task 9817, row 26a)."""
+    steward = make_steward()
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['env_overrides'] == {
+        ESCALATION_IDENTITY_ENV: f'claude-task-{steward.task_id}-steward',
+    }
+
+
+@pytest.mark.asyncio
+async def test_steward_escalation_entry_sends_its_identity(make_steward):
+    """The steward's escalation MCP entry names it (task 9817, row 26)."""
+    steward = make_steward()
+    steward.mcp = McpLifecycle(steward.config)
+    steward.escalation_queue.get.return_value = _make_escalation(
+        status='resolved', resolution='fixed',
+    )
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._handle_escalation(_make_escalation())
+
+    escalation_entry = mock_iwcr.call_args.kwargs['mcp_config']['mcpServers']['escalation']
+    assert escalation_entry['headers'] == {
+        IDENTITY_HEADER: f'claude-task-{steward.task_id}-steward',
+    }
+
+
+
+# ---------------------------------------------------------------------------
+# escalation_in_hand: the steward's read-only "busy with this record" signal
+# (task 12346)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestEscalationInHand:
+    """``escalation_in_hand`` names the record whose handling is in progress.
+
+    The workflow's adjudication wait reads it to decide whether a grace expiry
+    is an idle steward (stop it) or one mid-invocation (wait once more).
+    """
+
+    @contextlib.asynccontextmanager
+    async def _gated_loop(self, steward, pending):
+        """Run the real loop with a gated agent invocation and an idle watcher.
+
+        Yields ``(started, release, relooked, channel, polled)``: ``started``
+        is set once the stubbed agent invocation is entered, ``release`` lets
+        it return a successful result, ``relooked`` is set when the loop asks
+        for its next level-0 record after an outcome was published on
+        ``channel``, and ``polled`` is set on the loop's first level-0 lookup.
+        ``get_by_task`` reports *pending* only until an outcome is published,
+        so the loop does not re-handle it.
+        """
+        channel: asyncio.Queue = asyncio.Queue()
+        steward.set_outcome_channel(channel)
+        relooked = asyncio.Event()
+        polled = asyncio.Event()
+        concluded = False
+
+        def _pending(*args, **kwargs):
+            nonlocal concluded
+            concluded = concluded or not channel.empty()
+            if kwargs.get('level') == 0:
+                polled.set()
+                if concluded:
+                    relooked.set()
+            return [] if concluded else list(pending)
+
+        steward.escalation_queue.get_by_task.side_effect = _pending
+        if pending:
+            steward.escalation_queue.get.return_value = _make_escalation(
+                id=pending[0].id, status='resolved', resolution='the fix',
+            )
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _gated_invoke(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return _make_result()
+
+        async def _blocking_watch():
+            await asyncio.Event().wait()
+
+        with (
+            patch(
+                'orchestrator.steward.invoke_agent', new_callable=AsyncMock,
+                side_effect=_gated_invoke,
+            ),
+            patch.object(
+                steward, '_watch_for_escalation', new_callable=AsyncMock,
+                side_effect=_blocking_watch,
+            ),
+        ):
+            await steward.start()
+            try:
+                yield started, release, relooked, channel, polled
+            finally:
+                await steward.stop()
+
+    async def test_names_the_record_while_its_invocation_runs(self, steward):
+        esc = _make_escalation(id='esc-42-1')
+        async with self._gated_loop(steward, [esc]) as (started, release, *_):
+            await wait_responsive(started.wait(), label='the gated steward invocation to start')
+            assert steward.escalation_in_hand == esc.id
+            release.set()
+
+    async def test_is_none_once_the_outcome_is_published(self, steward):
+        esc = _make_escalation(id='esc-42-1')
+        async with self._gated_loop(steward, [esc]) as (started, release, relooked, channel, _):
+            await wait_responsive(started.wait(), label='the gated steward invocation to start')
+            release.set()
+            await wait_responsive(relooked.wait(), label='the steward loop to look for its next record')
+            assert channel.get_nowait() == PublishedStewardOutcome(
+                esc.id, StewardResolved(resolution_text='the fix'),
+            )
+            assert steward.escalation_in_hand is None
+
+    async def test_is_none_for_a_steward_with_nothing_pending(self, steward):
+        async with self._gated_loop(steward, []) as (started, *_, polled):
+            await wait_responsive(polled.wait(), label='the steward loop to look for a record')
+            assert not started.is_set()
+            assert steward.escalation_in_hand is None
+
+    async def test_stop_mid_invocation_clears_it(self, steward):
+        esc = _make_escalation(id='esc-42-1')
+        async with self._gated_loop(steward, [esc]) as (started, *_):
+            await wait_responsive(started.wait(), label='the gated steward invocation to start')
+            assert steward.escalation_in_hand == esc.id
+            await steward.stop()
+            assert steward.escalation_in_hand is None

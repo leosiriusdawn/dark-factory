@@ -3,7 +3,7 @@
 ## The two defects this module fixes
 
 **Defect 1 — the gate-filing instruction is silent on the target END STATE.**
-:func:`fused_memory.reconciliation.recon_self_model.render_source_completion_section`
+:func:`fused_memory.recon_state.recon_self_model.render_source_completion_section`
 is today the whole instruction a recon stage gets for filing a consolidation
 gate, and it prescribes no end-state shape, no enumeration policy and no
 re-search guard.  Every gate therefore invents its own (dark-factory gates
@@ -49,8 +49,8 @@ outside tests.
 ``middleware/task_interceptor.py`` imports this module, so this module's import
 weight becomes the interceptor's.  Imports are restricted to the standard
 library plus :mod:`fused_memory.memory_metadata`,
-:mod:`fused_memory.utils.validation` and the two human-curator keys from
-:mod:`shared.task_metadata`.  PRD D4 records a
+:mod:`fused_memory.utils.validation`, the two human-curator keys from
+:mod:`shared.task_metadata` and :mod:`shared.gate_declaration`.  PRD D4 records a
 *measured* hard import cycle from a careless import of exactly this kind
 (``config/schema.py`` → ``memory_metadata`` → ``backends.mem0_client`` →
 ``config.schema`` raising ``ImportError: cannot import name
@@ -68,10 +68,10 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from shared.gate_declaration import CONSOLIDATION_GATE_METADATA_KEY, gate_declaration
 from shared.task_metadata import HUMAN_CURATOR_ADJUDICATED_AT_KEY, HUMAN_CURATOR_GATE_KEY
 
 from fused_memory.memory_metadata import (
-    EXPERIMENTAL_KEY_PREFIX,
     is_canonical,
     is_valid_topic_slug,
     normalize_supersedes,
@@ -101,12 +101,12 @@ __all__ = [
 ]
 
 # The Tier-C ``x_``-prefixed gate block under which a consolidation gate carries
-# its working TOPIC (plus any inert provenance and audited waivers).  Composed
-# from EXPERIMENTAL_KEY_PREFIX rather than re-spelling the ``x_`` literal — the
-# precedent set by ``server/grouped_read.py::CONTESTED_METADATA_KEY``.  A Tier-C
+# its working TOPIC (plus any inert provenance and audited waivers).  Owned by
+# ``shared/src/shared/gate_declaration.py::CONSOLIDATION_GATE_METADATA_KEY``;
+# tests/test_consolidation_gate.py pins it to EXPERIMENTAL_KEY_PREFIX.  A Tier-C
 # key passes the metadata boundary silently and generates no unknown-key census
 # line, so it needs no amendment to RESERVED_VOCABULARY_KEYS.
-GATE_METADATA_KEY = f'{EXPERIMENTAL_KEY_PREFIX}recon_consolidation_gate'
+GATE_METADATA_KEY = CONSOLIDATION_GATE_METADATA_KEY
 
 
 # --------------------------------------------------------------------------- #
@@ -320,18 +320,17 @@ HANDROLLED_MEMBER_KEYS = frozenset({'memory_ids', 'related_memory_ids'})
 def handrolled_member_enumeration(metadata: Any) -> tuple[str, list[Any]] | None:
     """Detect a consolidation gate that hand-rolled its own member list.
 
-    Returns ``(key, ids)`` when *metadata* declares
-    ``operational_mode == 'gate'``, carries NO :data:`GATE_METADATA_KEY`
-    block, and carries a non-empty :data:`HANDROLLED_MEMBER_KEYS` entry —
-    otherwise ``None``.  PURE, and defensive on every shape.
+    Returns ``(key, ids)`` when *metadata* is a curator gate
+    (``shared/src/shared/gate_declaration.py::GateDeclaration.is_curator_gate``),
+    carries NO :data:`GATE_METADATA_KEY` block, and carries a non-empty
+    :data:`HANDROLLED_MEMBER_KEYS` entry — otherwise ``None``.  PURE, and
+    defensive on every shape.
 
     THE DECISION THIS ENCODES: FLAG, DO NOT REFUSE.
 
-    (i) ``operational_mode == 'gate'`` is a GENERIC human-gate marker, not a
-    consolidation marker — ``curator_gate_resolution_sweep.py::
-    extract_open_gate_task_ids`` selects on exactly that value across the
-    whole population.  So a blanket seam refusal for a block-less gate is not
-    available: it would brick every unrelated gate.
+    (i) A curator gate is not necessarily a consolidation gate: the curator
+    gates in general carry the same markers.  So a blanket seam refusal for a
+    block-less gate is not available: it would brick every unrelated gate.
 
     (ii) MEASURED BASIS, live tasks.db, 2026-08-28.  127 tasks carry
     ``operational_mode == 'gate'``.  Only 4 carry a real gate block (4747,
@@ -360,11 +359,8 @@ def handrolled_member_enumeration(metadata: Any) -> tuple[str, list[Any]] | None
     Key selection is deterministic (sorted, first match) when a task carries
     more than one, so the emitted warning text is stable across runs.
     """
-    if not isinstance(metadata, Mapping):
-        return None
-    if metadata.get('operational_mode') != _GATE_OPERATIONAL_MODE:
-        return None
-    if isinstance(metadata.get(GATE_METADATA_KEY), Mapping):
+    declaration = gate_declaration(metadata)
+    if not declaration.is_curator_gate or declaration.has_gate_block:
         return None
     for key in sorted(HANDROLLED_MEMBER_KEYS):
         value = metadata.get(key)
@@ -383,15 +379,13 @@ def declared_gate_topic(metadata: Any) -> str | None:
     The topic is the cluster that
     ``middleware/task_interceptor.py::TaskInterceptor._consolidation_closure_error``
     resolves in the gate's OWN project's memory store.  This is the positive
-    counterpart of :func:`handrolled_member_enumeration`: it requires
-    ``operational_mode == 'gate'`` and a :data:`GATE_METADATA_KEY` block whose
-    topic is a well-formed slug.  PURE, and defensive on every shape.
+    counterpart of :func:`handrolled_member_enumeration`: it requires a curator
+    gate (``GateDeclaration.is_curator_gate``) and a :data:`GATE_METADATA_KEY`
+    block whose topic is a well-formed slug.  PURE, and defensive on every shape.
 
     Consumer: the path-scope prose-advisory attribution (task 2948).
     """
-    if not isinstance(metadata, Mapping):
-        return None
-    if metadata.get('operational_mode') != _GATE_OPERATIONAL_MODE:
+    if not gate_declaration(metadata).is_curator_gate:
         return None
     block = metadata.get(GATE_METADATA_KEY)
     if not isinstance(block, Mapping):
@@ -1087,7 +1081,7 @@ def build_consolidation_gate_task(
     deterministic task that neither runs an action nor escalates, and invariant
     3b rejects ``always_escalates`` on a normal task, so it is the only legal
     shape for a pure human gate.  It is also exactly what
-    ``TaskInterceptor._inject_deterministic_pure_gate`` produces, so the
+    ``shared/src/shared/pure_gate_provenance.py::pure_gate_stamped`` produces, so the
     declared submission and the post-coercion task agree either way.  No
     ``before_done`` is referenced: that coercion unconditionally pops one, and
     ``docs/task-authoring.md`` records that ``before_done.kind='predicate'``

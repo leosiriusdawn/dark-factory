@@ -8,6 +8,7 @@ from __future__ import annotations
 import itertools
 import sqlite3
 import subprocess
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -23,6 +24,8 @@ from canary_predicate_summary import (
 )
 from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.event_store import EventStore, EventType
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _PREDICATE = Path(__file__).resolve().parents[1] / 'merge-deep-canary-predicate.sh'
 _PREDICATE_TIMEOUT = cli_timeout_from_env('MERGE_DEEP_CANARY_PREDICATE_CLI_TIMEOUT_SECS')
@@ -325,6 +328,19 @@ class TestPooledStores:
         assert result.returncode == 2, f'{result.stdout=} {result.stderr=}'
         assert str(bare) in result.stderr
 
+    def test_a_row_no_writer_could_have_written_is_an_infra_fault_naming_it(self, make_runs_db):
+        """A payload that is not JSON is a corrupt store, reported as a fault and never as a health verdict."""
+        corrupt = {'timestamp': (_AS_OF - timedelta(days=1)).isoformat(), 'event_type': 'merge_verify', 'data': '{not json'}
+        store = make_runs_db([*_healthy_rounds(8), corrupt], name='reify.db')
+        with closing(sqlite3.connect(f'file:{store}?mode=ro', uri=True)) as conn:
+            (row_id,) = conn.execute("SELECT id FROM events WHERE data = '{not json'").fetchone()
+
+        result = _run(store, *_NOW_ARGS)
+
+        assert result.returncode == 2, f'{result.stdout=} {result.stderr=}'
+        assert str(store) in result.stderr
+        assert f'events row {row_id}:' in result.stderr
+
 
 class TestMinimumSample:
     @pytest.mark.parametrize(('reify_rounds', 'df_rounds'), [
@@ -408,6 +424,32 @@ class TestItemsPerPassedDeepRound:
         assert population(result.stdout, 'landed_via_chain') == 4
         assert population(result.stdout, 'passed_deep_rounds') == 2
         assert store_population(result.stdout, str(store), 'passed_deep_rounds') == 2
+
+    def test_an_adopted_heads_landing_counts_toward_its_tips_yield(self, make_runs_db):
+        """Task 7810: a passing deep tip lands the adopted head, its owner and a link."""
+        at = _AS_OF - timedelta(days=2)
+        tips_vouch = {
+            'vouching_request_id': 'mr-owner', 'vouching_merge_sha': 'tip-a', 'vouching_host': 'local',
+        }
+        own_verify = dict.fromkeys(tips_vouch)
+        landed = [
+            {'state': 'done', 'landed_via_chain': 1, **tips_vouch},
+            {'state': 'done', 'landed_via_chain': 1, **own_verify},
+            {'state': 'done', 'landed_via_chain': 1, **tips_vouch},
+        ]
+        events = [
+            _verify_event(at, passed=True, merge_sha='tip-a', chain_items=2),
+            _verify_event(at - timedelta(minutes=1), passed=True, chain_items=1),
+            *(_event(at + timedelta(minutes=k + 1), 'merge_finalized', row) for k, row in enumerate(landed)),
+        ]
+        store = make_runs_db(events, name='reify.db')
+
+        result = _run(store, *_NOW_ARGS, '--min-deep-verifies', '1')
+
+        assert result.returncode == 0, f'{result.stdout=} {result.stderr=}'
+        assert population(result.stdout, 'landed_via_chain') == 3
+        assert population(result.stdout, 'passed_deep_rounds') == 1
+        assert metric(result.stdout, 'items_per_verify') == 3.0
 
     def test_a_window_with_no_passed_deep_round_has_no_items_signal(self, make_runs_db):
         first = _AS_OF - timedelta(days=2)

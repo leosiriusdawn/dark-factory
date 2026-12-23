@@ -1,0 +1,36 @@
+{
+ "median_py_files": 7,
+ "landings_without_py_add_or_remove": 86,
+ "updates": [
+  {
+   "landing": "31e7e17cbad0521d95f69b1e5bace5cfa1cea138",
+   "py_files_changed": 7,
+   "reparse_cpu": 0.9726938059999952,
+   "edge_files_rebuilt": 916,
+   "edges_cpu": 4.125735411999983,
+   "scc_hash_cpu": 2.620527392000014,
+   "total_cpu": 7.836388234999987,
+   "definitions_whose_hash_moved": 8140
+  },
+  {
+   "landing": "2bb0ecea58dcf4aacc6fdffaa186afc453ae103c",
+   "py_files_changed": 7,
+   "reparse_cpu": 0.7362533949999772,
+   "edge_files_rebuilt": 400,
+   "edges_cpu": 1.7373771949999934,
+   "scc_hash_cpu": 2.462195044999987,
+   "total_cpu": 5.099325660999995,
+   "definitions_whose_hash_moved": 1056
+  },
+  {
+   "landing": "619861e47d7525f1290398c1a02356c3008958ba",
+   "py_files_changed": 7,
+   "reparse_cpu": 0.5104819680000219,
+   "edge_files_rebuilt": 254,
+   "edges_cpu": 2.063530969999988,
+   "scc_hash_cpu": 2.579347845999962,
+   "total_cpu": 5.336583410999992,
+   "definitions_whose_hash_moved": 51
+  }
+ ]
+}

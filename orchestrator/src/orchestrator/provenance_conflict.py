@@ -42,6 +42,7 @@ __all__ = [
     'PROVENANCE_CONFLICT_AGENT_ROLE',
     'PROVENANCE_CONFLICT_CATEGORY',
     'ProvenanceConflictSink',
+    'evidence_proven_stale',
     'stale_evidence_fingerprint',
 ]
 
@@ -87,20 +88,12 @@ def _dedupe_config() -> DedupeConfig:
     )
 
 
-def _parse_reopen_at(value: object) -> datetime | None:
-    """Best-effort parse of a ``reopen_at`` value to an aware UTC datetime.
+def _parse_aware_utc(value: object) -> datetime | None:
+    """Best-effort parse of an ISO-8601 string to an aware datetime.
 
-    ``should_skip``'s memo comparison receives ``reopen_at`` strings from
-    two different code paths: the memo'd side originates from the
-    fused-memory interceptor's rejection payload (``StaleEvidenceRejection.
-    reopen_at``), and the caller-supplied side is typically a live
-    ``metadata.get('reopen_at')`` read (e.g. harness.py's dispatch-gate and
-    stranded-sweep call sites). Both are stamped from the same underlying
-    ``metadata.reopen_at`` field, so raw string equality is exact today —
-    but this parses both sides as a defensive guard against any future
-    ISO-8601 formatting drift between the two read paths (trailing ``Z``
-    vs. ``+00:00``, microsecond precision, …). Returns ``None`` for
-    anything not confidently parseable (non-string, empty, malformed).
+    Accepts a trailing ``Z``; a naive value is read as UTC. Returns ``None``
+    for anything not confidently parseable (non-string, empty, malformed,
+    or the ``'None'`` a JSON null becomes on the way through the scheduler).
     """
     if not isinstance(value, str) or not value:
         return None
@@ -112,22 +105,104 @@ def _parse_reopen_at(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+def evidence_proven_stale(exc: StaleEvidenceRejection) -> bool:
+    """True when *exc*'s own dates show its evidence commit predates ``reopen_at``.
+
+    That is the gate's date-comparison verdict; its fail-closed verdict (the
+    evidence date was unresolvable, reaching us as ``'None'``) proves nothing.
+    """
+    evidence_at = _parse_aware_utc(exc.evidence_committed_at)
+    reopen_at = _parse_aware_utc(exc.reopen_at)
+    return evidence_at is not None and reopen_at is not None and evidence_at < reopen_at
+
+
 def _reopen_at_matches(caller_value: object, memo_value: str) -> bool:
     """True when *caller_value* denotes the same instant as *memo_value*.
 
-    Tries exact string equality first (the common, expected case — see
-    ``_parse_reopen_at``). Falls back to a parsed-instant comparison so
-    ``should_skip`` is not defeated by incidental ISO-8601 formatting
-    drift between the memo'd and caller-supplied ``reopen_at`` strings. An
-    unparseable *caller_value* keeps the (already negative) raw-string
-    verdict — never less safe than a plain ``==``.
+    ``should_skip``'s memo comparison receives ``reopen_at`` strings from
+    two different code paths: the memo'd side originates from the
+    fused-memory interceptor's rejection payload (``StaleEvidenceRejection.
+    reopen_at``), and the caller-supplied side is typically a live
+    ``metadata.get('reopen_at')`` read (e.g. harness.py's dispatch-gate and
+    stranded-sweep call sites). Both are stamped from the same underlying
+    ``metadata.reopen_at`` field, so exact string equality, tried first, is
+    the common case. The parsed-instant fallback guards against ISO-8601
+    formatting drift between the two read paths (trailing ``Z`` vs.
+    ``+00:00``, microsecond precision, …). An unparseable *caller_value*
+    keeps the (already negative) raw-string verdict — never less safe than
+    a plain ``==``.
     """
     if caller_value == memo_value:
         return True
-    parsed_caller = _parse_reopen_at(caller_value)
+    parsed_caller = _parse_aware_utc(caller_value)
     if parsed_caller is None:
         return False
-    return parsed_caller == _parse_reopen_at(memo_value)
+    return parsed_caller == _parse_aware_utc(memo_value)
+
+
+def _record_binds(record: Any, reopen_at: object) -> bool:
+    """True when the pending conflict *record* still binds a caller at *reopen_at*.
+
+    The single definition shared by the read side
+    (:meth:`ProvenanceConflictSink.arbitration_pending`) and the write side
+    (:func:`_refresh_folded_parent`).  The recorded values are the
+    ``reopen_at`` in the record's own ``detail`` plus the one in every fold
+    refresh — an amendment whose ``agent_role`` is
+    ``PROVENANCE_CONFLICT_AGENT_ROLE``.  Amendments by any other role are not
+    reopen evidence and are skipped, so a human note can never wedge a task.
+
+    ANY recorded value matching binds: a task's live ``reopen_at`` only moves
+    forward, so no caller presents a value older than the newest entry and
+    "any" agrees with "newest" without ordering the amendments.  Every
+    ambiguity binds too — an unparseable ``detail``, or a recorded value that
+    is absent or not a string.
+
+    Residual: refreshes share the amendment list with every other writer, and
+    ``escalation/src/escalation/amendments.py::MAX_AMENDMENTS`` sheds the
+    oldest entry, so that many foreign amendments after the newest refresh
+    shed it and a cold sink releases at the live ``reopen_at``.  Closing that
+    needs an atomic fold-plus-refresh primitive in the escalation package.
+    """
+    details = [getattr(record, 'detail', None)]
+    details.extend(
+        amendment.get('detail')
+        for amendment in getattr(record, 'amendments', None) or ()
+        if isinstance(amendment, dict)
+        and amendment.get('agent_role') == PROVENANCE_CONFLICT_AGENT_ROLE
+    )
+    for detail in details:
+        try:
+            recorded = json.loads(detail or '{}').get('reopen_at')
+        except (TypeError, ValueError, AttributeError):
+            return True
+        if not isinstance(recorded, str) or _reopen_at_matches(reopen_at, recorded):
+            return True
+    return False
+
+
+def _refresh_folded_parent(
+    queue: EscalationQueue, parent_id: str, esc: Escalation, reopen_at: str,
+) -> None:
+    """Make the folded-into parent bind *reopen_at* by appending *esc*'s framing.
+
+    A dedupe fold never touches the parent's ``detail``, so after a re-reopen
+    the durable record would still carry only the first ``reopen_at`` and a
+    cold sink would release a live hold.  The refresh is written only when
+    the parent does not already bind *reopen_at*, so same-reopen repeats from
+    any writer site add nothing (INV-4).  The ``get``/``amend`` pair is not
+    atomic, so two writers folding at once can each append a refresh; both
+    bind the same value, and the amendment cap bounds them.  ``amend``'s
+    status is ignored:
+    ``not_pending`` / ``not_found`` mean the parent was resolved in between,
+    which already released the hold.
+    """
+    parent = queue.get(parent_id)
+    if parent is None or _record_binds(parent, reopen_at):
+        return
+    queue.amend(
+        parent_id, summary=esc.summary, detail=esc.detail,
+        agent_role=PROVENANCE_CONFLICT_AGENT_ROLE,
+    )
 
 
 class ProvenanceConflictSink:
@@ -188,6 +263,10 @@ class ProvenanceConflictSink:
         ``None`` when no queue is bound yet — the memo is still updated
         (with a ``None`` escalation id) so ``should_skip`` still gates the
         in-process retry even before the queue is late-bound.
+
+        A fold at a ``reopen_at`` the parent does not yet bind appends a
+        sink-authored amendment, so the durable record binds the newest
+        ``reopen_at`` (see :func:`_refresh_folded_parent`).
         """
         if self.escalation_queue is None:
             # task 2677 amendment (reviewer_comprehensive
@@ -239,6 +318,8 @@ class ProvenanceConflictSink:
         )
         result = submit_or_dedupe(self.escalation_queue, esc, _dedupe_config())
         escalation_id = str(result['id'])
+        if result.get('status') == 'dedup_skipped':
+            _refresh_folded_parent(self.escalation_queue, escalation_id, esc, reopen_at)
         self._memo[task_id] = (reopen_at, evidence_commit, escalation_id)
         return escalation_id
 
@@ -255,11 +336,21 @@ class ProvenanceConflictSink:
             gate_source=gate_source,
         )
 
-    def should_skip(self, task_id: str, *, reopen_at: str | object = _UNKNOWN_REOPEN) -> bool:
+    def should_skip(
+        self,
+        task_id: str,
+        *,
+        reopen_at: str | object = _UNKNOWN_REOPEN,
+        evidence_commit: str | None = None,
+    ) -> bool:
         """True while a conflict is memo'd for *task_id* — the caller must not retry.
 
         Invalidates (returns False) when:
         - no rejection has been memo'd for this task, OR
+        - *evidence_commit* is given and differs from the memo'd one: a memo
+          holds only writes citing its own evidence commit, matching the
+          ``(task_id, evidence_commit)`` dedupe fingerprint. The memo is
+          kept, since writers citing its evidence still need the hold, OR
         - *reopen_at* is given and differs from the memo'd value (the task
           was reopened again since the conflict was recorded — a fresh
           write attempt is warranted). Compared via ``_reopen_at_matches``
@@ -292,7 +383,9 @@ class ProvenanceConflictSink:
         memo = self._memo.get(task_id)
         if memo is None:
             return False
-        memo_reopen_at, _evidence_commit, escalation_id = memo
+        memo_reopen_at, memo_evidence_commit, escalation_id = memo
+        if evidence_commit is not None and evidence_commit != memo_evidence_commit:
+            return False
         if reopen_at is not _UNKNOWN_REOPEN and not _reopen_at_matches(reopen_at, memo_reopen_at):
             del self._memo[task_id]
             return False
@@ -338,8 +431,9 @@ class ProvenanceConflictSink:
         pending, keeping the ambiguity-holds asymmetry below.
 
         Shares :meth:`should_skip`'s reopen_at INVALIDATION ARM, comparing
-        the caller's value against the one ``record()`` serialised into the
-        escalation's ``detail`` JSON.  That arm is load-bearing, not
+        the caller's value against every ``reopen_at`` the record carries: its
+        own ``detail`` JSON plus each fold refresh ``record()`` appended (see
+        :func:`_record_binds`).  That arm is load-bearing, not
         incidental — ``merge_queue.py`` names it as the self-heal for a task
         reopened after its conflict was filed — so a hold that ignored it
         would trade the cold-memo bug for a permanent wedge (neither
@@ -370,15 +464,7 @@ class ProvenanceConflictSink:
                 # depending on every present and future caller having
                 # remembered `status='pending'` on its read.
                 continue
-            if reopen_at is _UNKNOWN_REOPEN:
-                return True
-            try:
-                recorded = json.loads(
-                    getattr(record, 'detail', None) or '{}',
-                ).get('reopen_at')
-            except (TypeError, ValueError, AttributeError):
-                return True
-            if not isinstance(recorded, str) or _reopen_at_matches(reopen_at, recorded):
+            if reopen_at is _UNKNOWN_REOPEN or _record_binds(record, reopen_at):
                 return True
         return False
 

@@ -26,13 +26,19 @@ Covers:
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import typing
 from pathlib import Path
 
 import pytest
 
-from escalation.models import BORN_AT_L2_SEVERITIES, KNOWN_SEVERITIES, Escalation
+from escalation.models import (
+    BORN_AT_L2_SEVERITIES,
+    KNOWN_SEVERITIES,
+    Escalation,
+    UnknownEscalationValue,
+)
 from escalation.pins import (
     ClusterPinRecord,
     PinClass,
@@ -40,6 +46,7 @@ from escalation.pins import (
     PinReport,
     classify_pins,
     is_queue_handoff,
+    needs_human,
     pinned_only_by_human_parked,
 )
 
@@ -133,6 +140,7 @@ class TestPinsModuleExports:
 
         assert {
             'PinClass', 'PinRecord', 'PinReport', 'classify_pins', 'is_queue_handoff',
+            'needs_human',
         } <= set(pins_mod.__all__)
 
 
@@ -160,7 +168,7 @@ class _Rec:
 
 def _rec(
     *,
-    id: str = 'esc-42-1',  # noqa: A002 — mirrors the PinRecord attribute name
+    id: str = 'esc-42-1',  # mirrors the PinRecord attribute name
     level: int = 0,
     severity: str | None = 'blocking',
     filing: str | None = None,
@@ -743,16 +751,17 @@ class TestPurity:
 
 def _esc(
     *,
-    id: str = 'esc-42-1',  # noqa: A002 — mirrors the PinRecord attribute name
+    id: str = 'esc-42-1',  # mirrors the PinRecord attribute name
     level: int = 0,
     severity: str = 'blocking',
     filing_claimant_run_id: str | None = None,
     members: tuple[str, ...] = (),
+    task_id: str = '42',
 ) -> Escalation:
     """A real ``escalation.models.Escalation`` — the server-side PinRecord."""
     return Escalation(
         id=id,
-        task_id='42',
+        task_id=task_id,
         agent_role='implementer',
         severity=severity,
         category='infra_issue',
@@ -785,15 +794,17 @@ class TestRealEscalationRecordsClassify:
         assert report.non_pinning == ('esc-42-1',)
         assert report.pins is False
 
-    def test_escalation_rehydrated_with_null_severity_fails_safe_to_pinning(self) -> None:
-        """The `or ''` in the classifier's severity normalisation is
-        load-bearing: `Escalation.severity` is annotated `str`, but a record
-        rehydrated from a payload carrying `"severity": null` really does hold
-        None, and must fail safe to pinning rather than raising."""
+    def test_null_severity_fails_safe_to_pinning(self) -> None:
+        """A `"severity": null` payload no longer rehydrates into an Escalation
+        (task 9687: construction parses severity), so readers skip it as
+        unparseable.  The classifier's `or ''` still guards a PinRecord that
+        is not an Escalation: such a record must fail safe to pinning rather
+        than raising."""
         payload = _esc(level=0, filing_claimant_run_id=OTHER_ID).to_dict()
         payload['severity'] = None
-        record = Escalation.from_dict(payload)
-        assert record.severity is None
+        with pytest.raises(UnknownEscalationValue):
+            Escalation.from_dict(payload)
+        record = _rec(level=0, severity=None, filing=OTHER_ID)
 
         report = classify_pins('42', [record], live_claimant=False)
 
@@ -835,11 +846,14 @@ class TestPinnedOnlyByHumanParked:
         *,
         live_claimant: bool = False,
         live_claimant_id: str | None = None,
+        holder_candidates: typing.Any = (),
     ) -> bool:
         report = classify_pins(
             '42', records, live_claimant=live_claimant, live_claimant_id=live_claimant_id,
         )
-        return pinned_only_by_human_parked(report, records)
+        return pinned_only_by_human_parked(
+            report, records, holder_candidates=holder_candidates,
+        )
 
     def test_a_single_l2_is_human_parked(self) -> None:
         assert self._parked([_esc(level=2)]) is True
@@ -994,18 +1008,127 @@ class TestPinnedOnlyByHumanParked:
 
         assert pinned_only_by_human_parked(report, records) is False
 
+    # -- task 7716: a holder outside the read --
+
+    def test_an_l1_an_outside_l2_holds_is_human_parked(self) -> None:
+        """``promote_to_l2`` mints a cluster L2 under ONE task id, so the L2
+        holding this task's L1 may sit outside the task's own read."""
+        records = [_rec(id='esc-42-1', level=1)]
+        candidates = [_rec(id='esc-7-2', level=2, members=('esc-42-1',))]
+
+        assert self._parked(records, holder_candidates=candidates) is True
+        assert self._parked(records) is False
+
+    def test_an_l1_an_outside_l2_holds_is_human_parked_on_real_escalations(self) -> None:
+        records = [_esc(id='esc-42-1', level=1)]
+        candidates = [_esc(id='esc-7-2', level=2, members=('esc-42-1',), task_id='7')]
+
+        assert self._parked(records, holder_candidates=candidates) is True
+
+    def test_an_outside_candidate_holding_another_id_holds_nothing(self) -> None:
+        records = [_rec(id='esc-42-1', level=1)]
+        candidates = [_rec(id='esc-7-2', level=2, members=('esc-7-1',))]
+
+        assert self._parked(records, holder_candidates=candidates) is False
+
+    def test_an_info_outside_candidate_holds_nothing(self) -> None:
+        records = [_rec(id='esc-42-1', level=1)]
+        candidates = [_rec(id='esc-7-2', level=2, severity='info', members=('esc-42-1',))]
+
+        assert self._parked(records, holder_candidates=candidates) is False
+
+    def test_an_outside_candidate_below_human_level_holds_nothing(self) -> None:
+        records = [_rec(id='esc-42-1', level=1)]
+        candidates = [_rec(id='esc-7-2', level=1, members=('esc-42-1',))]
+
+        assert self._parked(records, holder_candidates=candidates) is False
+
+    @pytest.mark.parametrize('level', ['2', 2.0, True, None])
+    def test_an_outside_candidate_level_that_is_not_an_int_holds_nothing(
+        self, level: typing.Any,
+    ) -> None:
+        """Never coerced, exactly as for an in-scope holder."""
+        records = [_rec(id='esc-42-1', level=1)]
+        candidates = [_rec(id='esc-7-2', level=level, members=('esc-42-1',))]
+
+        assert self._parked(records, holder_candidates=candidates) is False
+
+    @pytest.mark.parametrize('members', [None, 'esc-42-1'], ids=['none', 'bare-string'])
+    def test_outside_candidate_members_that_are_not_a_list_or_tuple_hold_nothing(
+        self, members: typing.Any,
+    ) -> None:
+        records = [_rec(id='esc-42-1', level=1)]
+        candidates = [_rec(id='esc-7-2', level=2, members=members)]
+
+        assert self._parked(records, holder_candidates=candidates) is False
+
+    def test_an_outside_candidate_parks_nothing_on_its_own(self) -> None:
+        """A candidate only holds members; it never pins this task."""
+        candidates = [_rec(id='esc-7-2', level=2, members=('esc-42-1',))]
+
+        assert self._parked([], holder_candidates=candidates) is False
+
+    def test_an_unheld_l1_beside_an_outside_held_one_is_not(self) -> None:
+        records = [_rec(id='esc-42-1', level=1), _rec(id='esc-42-3', level=1)]
+        candidates = [_rec(id='esc-7-2', level=2, members=('esc-42-1',))]
+
+        assert self._parked(records, holder_candidates=candidates) is False
+
+    def test_an_outside_candidate_cannot_park_an_l0_it_names(self) -> None:
+        """A held member must be a genuine int L1, wherever its holder sits."""
+        records = [_rec(id='esc-42-1', level=0, severity='blocking', filing=LIVE_ID)]
+        candidates = [_rec(id='esc-7-2', level=2, members=('esc-42-1',))]
+
+        parked = self._parked(
+            records, holder_candidates=candidates,
+            live_claimant=True, live_claimant_id=LIVE_ID,
+        )
+
+        assert parked is False
+
+    def test_in_scope_and_outside_holders_combine(self) -> None:
+        records = [
+            _rec(id='esc-42-1', level=1),
+            _rec(id='esc-42-2', level=1),
+            _rec(id='esc-42-3', level=2, members=('esc-42-1',)),
+        ]
+        candidates = [_rec(id='esc-7-2', level=2, members=('esc-42-2',))]
+
+        assert self._parked(records, holder_candidates=candidates) is True
+
+    def test_an_unreadable_store_is_not_even_with_an_outside_holder(self) -> None:
+        report = classify_pins('42', None, live_claimant=False)
+        candidates = [_rec(id='esc-7-2', level=2, members=('esc-42-1',))]
+
+        parked = pinned_only_by_human_parked(report, None, holder_candidates=candidates)
+
+        assert parked is False
+
+    def test_holder_candidates_are_not_mutated(self) -> None:
+        """Candidates are the pending queue's own rows, whose ``members`` is a
+        mutable list."""
+        records = [_esc(id='esc-42-1', level=1)]
+        candidates = [_esc(id='esc-7-2', level=2, members=('esc-42-1',), task_id='7')]
+        before = copy.deepcopy(candidates)
+
+        assert self._parked(records, holder_candidates=candidates) is True
+        assert candidates == before
+
 
 # ---------------------------------------------------------------------------
 # is_queue_handoff — the one-record gating answer (task 5221)
 # ---------------------------------------------------------------------------
 
-#: (record, expected is_queue_handoff) over the severity x level table.
-_HANDOFF_TABLE: list[tuple[Escalation, bool]] = [
+#: (record, expected is_queue_handoff) over the severity x level table.  A real
+#: Escalation cannot hold a severity outside the vocabulary (task 9687), so the
+#: re-spelt and unknown severities ride the PinRecord stand-in ``_rec``: the
+#: chain's resolver-side records (EscalationRef) can still carry them.
+_HANDOFF_TABLE: list[tuple[Escalation | _Rec, bool]] = [
     # Link 1: info never gates, at any level, whatever its spelling.
     (_esc(id='esc-42-1', severity='info', level=0), False),
     (_esc(id='esc-42-2', severity='info', level=1), False),
     (_esc(id='esc-42-3', severity='info', level=2), False),
-    (_esc(id='esc-42-4', severity=' INFO ', level=0), False),
+    (_rec(id='esc-42-4', severity=' INFO ', level=0), False),
     # Link 3: queue-backed L1/L2 handoffs gate.
     (_esc(id='esc-42-5', severity='blocking', level=1), True),
     (_esc(id='esc-42-6', severity='blocking', level=2), True),
@@ -1016,9 +1139,13 @@ _HANDOFF_TABLE: list[tuple[Escalation, bool]] = [
     (_esc(id='esc-42-9', severity='critical', level=2), True),
     (_esc(id='esc-42-10', severity='critical', level=0), True),
     # Link 2: an unknown severity fails safe to a handoff.
-    (_esc(id='esc-42-11', severity='', level=2), True),
-    (_esc(id='esc-42-12', severity='weird', level=2), True),
+    (_rec(id='esc-42-11', severity='', level=2), True),
+    (_rec(id='esc-42-12', severity='weird', level=2), True),
 ]
+
+
+def _snapshot(record: Escalation | _Rec) -> dict:
+    return record.to_dict() if isinstance(record, Escalation) else dataclasses.asdict(record)
 
 
 class TestIsQueueHandoff:
@@ -1026,16 +1153,80 @@ class TestIsQueueHandoff:
     by delegating to the shared chain, never by a second predicate (INV-5)."""
 
     @pytest.mark.parametrize(('record', 'expected'), _HANDOFF_TABLE, ids=lambda v: getattr(v, 'id', None))
-    def test_answer_over_the_severity_level_table(self, record: Escalation, expected: bool) -> None:
+    def test_answer_over_the_severity_level_table(self, record: Escalation | _Rec, expected: bool) -> None:
         assert is_queue_handoff(record) is expected
 
     @pytest.mark.parametrize(('record', 'expected'), _HANDOFF_TABLE, ids=lambda v: getattr(v, 'id', None))
-    def test_parity_with_the_shared_chain(self, record: Escalation, expected: bool) -> None:
-        report = classify_pins(record.task_id, [record], live_claimant=True)
+    def test_parity_with_the_shared_chain(self, record: Escalation | _Rec, expected: bool) -> None:
+        report = classify_pins('42', [record], live_claimant=True)
         assert is_queue_handoff(record) == (record.id in report.queue_handoff)
 
     @pytest.mark.parametrize(('record', 'expected'), _HANDOFF_TABLE, ids=lambda v: getattr(v, 'id', None))
-    def test_is_pure(self, record: Escalation, expected: bool) -> None:
-        before = record.to_dict()
+    def test_is_pure(self, record: Escalation | _Rec, expected: bool) -> None:
+        before = _snapshot(record)
         is_queue_handoff(record)
-        assert record.to_dict() == before
+        assert _snapshot(record) == before
+
+
+# ---------------------------------------------------------------------------
+# needs_human — can only a human dispose of this ONE record? (task 6145)
+# ---------------------------------------------------------------------------
+
+#: (record, expected needs_human) over the severity x level table; spellings a
+#: real Escalation cannot hold ride ``_rec``, as in ``_HANDOFF_TABLE``.
+_NEEDS_HUMAN_TABLE: list[tuple[Escalation | _Rec, bool]] = [
+    # Info never needs a human, at any level, whatever its spelling.
+    (_esc(id='esc-42-1', severity='info', level=0), False),
+    (_esc(id='esc-42-2', severity='info', level=2), False),
+    (_rec(id='esc-42-3', severity=' INFO ', level=2), False),
+    # A blocking record needs a human only once it reaches L2.
+    (_esc(id='esc-42-4', severity='blocking', level=0), False),
+    (_esc(id='esc-42-5', severity='blocking', level=1), False),
+    (_esc(id='esc-42-6', severity='blocking', level=2), True),
+    (_esc(id='esc-42-7', severity='blocking', level=3), True),
+    # A born-at-L2 severity needs a human at any level.
+    (_esc(id='esc-42-8', severity='critical', level=0), True),
+    (_esc(id='esc-42-9', severity='critical', level=1), True),
+    (_esc(id='esc-42-10', severity='critical', level=2), True),
+    (_esc(id='esc-42-11', severity='urgent', level=0), True),
+    # An unknown severity is a handoff, so it needs a human at L2 only.
+    (_rec(id='esc-42-12', severity='weird', level=2), True),
+    (_rec(id='esc-42-13', severity='weird', level=1), False),
+    (_rec(id='esc-42-14', severity='', level=2), True),
+    # The born-at-L2 membership is raw, unlike the chain's normalised
+    # severity, so a re-spelt critical below L2 needs no human.  Normalising
+    # it would change what gates merge entry.
+    (_rec(id='esc-42-15', severity='CRITICAL', level=0), False),
+    (_rec(id='esc-42-16', severity=' critical ', level=1), False),
+]
+
+_NON_BORN_AT_L2_TABLE_SEVERITIES = sorted(
+    {record.severity for record, _ in _NEEDS_HUMAN_TABLE} - BORN_AT_L2_SEVERITIES,
+)
+
+
+class TestNeedsHuman:
+    """``needs_human`` answers "can only a human dispose of this ONE record?"
+    with a raw ``BORN_AT_L2_SEVERITIES`` membership check, or, at L2 and
+    above, the shared chain's handoff answer."""
+
+    @pytest.mark.parametrize(('record', 'expected'), _NEEDS_HUMAN_TABLE, ids=lambda v: getattr(v, 'id', None))
+    def test_answer_over_the_severity_level_table(self, record: Escalation | _Rec, expected: bool) -> None:
+        assert needs_human(record) is expected
+
+    @pytest.mark.parametrize('record', [record for record, _ in _NEEDS_HUMAN_TABLE], ids=lambda v: v.id)
+    def test_is_pure(self, record: Escalation | _Rec) -> None:
+        before = _snapshot(record)
+        needs_human(record)
+        assert _snapshot(record) == before
+
+    @pytest.mark.parametrize('level', [2, 3])
+    @pytest.mark.parametrize('severity', _NON_BORN_AT_L2_TABLE_SEVERITIES)
+    def test_a_human_level_record_needs_a_human_iff_it_is_a_queue_handoff(
+        self, severity: str, level: int,
+    ) -> None:
+        record = (
+            _esc(severity=severity, level=level) if severity in KNOWN_SEVERITIES
+            else _rec(severity=severity, level=level)
+        )
+        assert needs_human(record) is is_queue_handoff(record)

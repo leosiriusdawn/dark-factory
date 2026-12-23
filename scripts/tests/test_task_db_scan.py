@@ -1,28 +1,28 @@
-"""Tests for scripts/_task_db_scan.py — the shared plumbing extracted out of
-the four READ-ONLY tasks.db sweep scripts (tasks 3336 and 3616, following task
-3286's "~134 identical lines" finding).
+"""Tests for scripts/_task_db_scan.py — the shared plumbing of the READ-ONLY
+tasks.db sweep scripts (tasks 3336 and 3616, following task 3286's "~134
+identical lines" finding).
 
-Tier 1 (discovery: tasks_db_path / runs_db_path / decode_metadata /
-resolve_project_roots / discover_project_roots / discover_db_paths) is adopted
-by ALL FOUR sweep scripts — except decode_metadata, which is Tier 1 by SHAPE
-(pure, no per-script semantics) rather than by adoption count, and is used only
-by the two AUDIT scripts (task 4782). Tier 2 (leak-scanner CLI plumbing) is
-adopted by the two LEAK SCANNERS only; Tier 3 (audit-script CLI plumbing:
-run_audit_cli / sweep_project_roots / the AUDIT_EXIT_* codes / format_kv_line /
-format_coverage_block) by the two AUDIT scripts only. The split is
+Tier 1 is discovery: tasks_db_path / runs_db_path / decode_metadata /
+resolve_project_roots / discover_project_roots / discover_db_paths. Tier 2 is
+the leak-scanner CLI plumbing (run_scan_cli / sweep_databases / ScanExit).
+Tier 3 is the audit-script CLI plumbing (run_audit_cli / sweep_project_roots /
+AuditExit / format_kv_line / format_coverage_block). The Tier-2/Tier-3 split is
 load-bearing rather than cosmetic: Tier 2 sweeps db PATHS and accumulates
 MATCHES, Tier 3 sweeps project ROOTS and collects exactly one audit per root,
 which is why their exit-3 gates are spelled differently (see
 test_run_audit_cli_exits_0_when_some_roots_unreadable_and_rest_clean and its
 Tier-2 sibling).
 
-Both audit scripts keep their own format_report/format_json/_build_parser,
-whose --min-fidelity filter, --project-id handling, object-shaped JSON, epilog
-wording and COVERAGE caveat/labels are genuinely different behaviour rather
-than duplication. Exit 3 is NOT one of those differences: task 3474 gave
-run_scan_cli the same "nothing was scanned, so this is not a clean run"
-semantics (see test_run_scan_cli_exits_3_when_every_db_is_unreadable below), so
-that exit code is shared by every tier rather than a differentiator.
+connect_ro's own contract is pinned in shared/tests/test_tasks_db_readonly.py;
+this file keeps only the sweep tiers' handling of its refusal.
+
+Each audit script keeps its own format_report/format_json/_build_parser, whose
+filters, JSON shape, epilog note and COVERAGE caveat/labels are genuinely
+different behaviour rather than duplication. Exit 3 is NOT one of those
+differences: task 3474 gave run_scan_cli the same "nothing was scanned, so
+this is not a clean run" semantics (see
+test_run_scan_cli_exits_3_when_every_db_is_unreadable below), so that exit
+code is shared by every tier rather than a differentiator.
 
 The precedence cases below are the consolidated single home for assertions
 that previously lived duplicated across test_scan_task_toolcall_leaks.py,
@@ -56,27 +56,25 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sqlite3
 import sys
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from _exit_table import never_clean, render_exit_table
 from _task_db_scan import (
-    _SQLITE_NOTADB_ERRORCODE,
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
     NO_DB_RESOLVED_MESSAGE,
     NO_PROJECT_ROOT_RESOLVED_MESSAGE,
-    TaskDbProblem,
-    TaskDbUnreadable,
+    SCAN_EXIT_CODE_EPILOG,
+    SCAN_EXIT_MEANINGS,
+    AuditExit,
+    ScanExit,
     add_db_discovery_args,
-    connect_ro,
+    audit_exit_meanings,
     decode_metadata,
     discover_db_paths,
+    discover_or_report_no_default_root,
     discover_project_roots,
     format_coverage_block,
     format_json,
@@ -92,11 +90,13 @@ from _task_db_scan import (
     truncate,
 )
 from shared.project_layout import (
+    CheckoutRootError,
     default_project_root,
     known_project_roots,
     runs_db,
     tasks_db,
 )
+from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable, connect_ro
 
 # ---------------------------------------------------------------------------
 # tasks_db_path(project_root) -> Path
@@ -129,357 +129,6 @@ def test_runs_db_path_is_the_shared_layouts_runs_db(tmp_path, as_type):
 
     assert result == runs_db(tmp_path)
     assert isinstance(result, Path)
-
-
-# ---------------------------------------------------------------------------
-# connect_ro(path) -> sqlite3.Connection (task 5330)
-#
-# Tier 1 already owned the PATH; this is the missing "...and open it" half.
-# The contract under test is REFUSAL: a forensic reader who points at the
-# wrong file must be told which mistake they made, not handed a connection
-# whose first query answers `no such table: tasks`.
-# ---------------------------------------------------------------------------
-
-def test_connect_ro_refuses_a_path_that_does_not_exist(tmp_path):
-    absent = tmp_path / "absent" / "tasks.db"
-
-    with pytest.raises(TaskDbUnreadable) as excinfo:
-        connect_ro(absent)
-
-    assert excinfo.value.reason is TaskDbProblem.ABSENT
-    assert excinfo.value.path == absent.resolve()
-
-
-def test_connect_ro_refusal_names_the_path_in_its_message(tmp_path):
-    """A reason a caller can branch on AND prose a human can act on.
-
-    The discriminator is the FIELD asserted above, never a substring of this
-    message — tests and callers that match on prose are an ad-hoc parser
-    (heuristic 12) and pin wording that is free to improve.
-    """
-    absent = tmp_path / "absent" / "tasks.db"
-
-    with pytest.raises(TaskDbUnreadable) as excinfo:
-        connect_ro(absent)
-
-    assert str(excinfo.value.path) in str(excinfo.value)
-
-
-def test_connect_ro_does_not_create_the_database_it_refuses(tmp_path):
-    """The load-bearing one: refusing must not leave a store behind.
-
-    A read-WRITE ``sqlite3.connect`` on a path that does not exist silently
-    CREATES an empty database — which is how a worktree-relative guess turns
-    into a real 0-byte file whose every query then answers `no such table:
-    tasks`. That error is recorded four times in the confusion codebook, and
-    every one of them reads as "the store is empty" rather than "you are
-    looking in the wrong place".
-    """
-    absent = tmp_path / "absent" / "tasks.db"
-
-    with pytest.raises(TaskDbUnreadable):
-        connect_ro(absent)
-
-    assert not absent.exists()
-    assert not absent.parent.exists()
-
-
-def test_connect_ro_refuses_a_zero_byte_stub_with_its_own_reason(tmp_path):
-    """A stub is a DIFFERENT mistake from an absent path, so it gets its own
-    discriminator: the reader pointed at a real file that is not a store."""
-    stub = tmp_path / "tasks.db"
-    stub.write_bytes(b"")
-
-    with pytest.raises(TaskDbUnreadable) as excinfo:
-        connect_ro(stub)
-
-    assert excinfo.value.reason is TaskDbProblem.EMPTY_STUB
-    assert excinfo.value.path == stub.resolve()
-
-
-def test_connect_ro_refuses_a_directory_rather_than_reporting_a_disk_io_error(
-    tmp_path,
-):
-    """A directory is a fifth mistake, and sqlite's own answer to it is unusable.
-
-    Measured: a read-only open of a directory raises ``disk I/O error``
-    (``SQLITE_IOERR``) from ``sqlite3.connect`` itself — a message that names
-    no path and reads as failing hardware rather than as a mistyped argument.
-    Two spellings land here and both are live: naming ``.taskmaster/tasks``
-    instead of the store inside it, and an empty path string, which
-    ``Path("").resolve()`` turns into the current working directory.
-    """
-    with pytest.raises(TaskDbUnreadable) as excinfo:
-        connect_ro(tmp_path)
-
-    assert excinfo.value.reason is TaskDbProblem.IS_A_DIRECTORY
-    assert excinfo.value.path == tmp_path.resolve()
-    assert str(tmp_path.resolve()) in str(excinfo.value)
-
-
-def test_connect_ro_refuses_an_empty_path_as_the_directory_it_resolves_to(tmp_path,
-                                                                          monkeypatch):
-    """``Path("")`` is not "no path" — it resolves to the cwd.
-
-    A caller forwarding an empty ``--db``/``--project-root`` therefore hands
-    this function a real, existing directory, which is why the arm above is
-    reached by an argument the reader typed rather than only by a path they
-    chose.
-    """
-    monkeypatch.chdir(tmp_path)
-
-    with pytest.raises(TaskDbUnreadable) as excinfo:
-        connect_ro("")
-
-    assert excinfo.value.reason is TaskDbProblem.IS_A_DIRECTORY
-    assert excinfo.value.path == tmp_path.resolve()
-
-
-def _empty_the_tables_of(path: Path) -> Path:
-    """Make *path* a READABLE sqlite database carrying zero tables.
-
-    Creating then dropping a table leaves 8192 bytes of valid sqlite behind —
-    so this shape passes both the existence check and the size check while
-    being exactly as useless as the 0-byte decoy.
-    """
-    conn = sqlite3.connect(path)
-    try:
-        conn.execute("CREATE TABLE placeholder (x INTEGER)")
-        conn.execute("DROP TABLE placeholder")
-        conn.commit()
-    finally:
-        conn.close()
-    return path
-
-
-def test_connect_ro_refuses_a_readable_store_that_has_no_tables(tmp_path):
-    """A third mistake with a third remedy: a real sqlite file, wrong file."""
-    table_less = _empty_the_tables_of(tmp_path / "tasks.db")
-
-    with pytest.raises(TaskDbUnreadable) as excinfo:
-        connect_ro(table_less)
-
-    assert excinfo.value.reason is TaskDbProblem.NO_TABLES
-    assert excinfo.value.path == table_less.resolve()
-    assert str(excinfo.value.path) in str(excinfo.value)
-
-
-def test_every_refusal_of_one_path_reads_differently(tmp_path):
-    """No two refusals may read the same, and EVERY arm is covered.
-
-    Collapsing any of them into one "unusable store" message would restore
-    exactly the unactionable signal this guard exists to remove — the whole
-    point of the enum is that the reader learns WHICH mistake they made, and
-    each has its own remedy (resolve the main checkout; you named the
-    containing directory; you are one directory too high; you are pointing at
-    some other .db; that is not a database at all).
-
-    The expected arms are read off ``TaskDbProblem`` rather than counted here,
-    so a new arm shipped without its own remedy prose fails THIS test instead
-    of waiting for someone to notice the count. The SAME path takes every
-    shape in turn, so a difference between the messages can only come from the
-    remedy prose and never from the path each of them names.
-    """
-    path = tmp_path / "tasks.db"
-
-    path.write_bytes(b"")
-    with pytest.raises(TaskDbUnreadable) as stub_refusal:
-        connect_ro(path)
-
-    _empty_the_tables_of(path)
-    with pytest.raises(TaskDbUnreadable) as table_less_refusal:
-        connect_ro(path)
-
-    path.write_text('{"tasks": []}')
-    with pytest.raises(TaskDbUnreadable) as not_a_database_refusal:
-        connect_ro(path)
-
-    path.unlink()
-    with pytest.raises(TaskDbUnreadable) as absent_refusal:
-        connect_ro(path)
-
-    path.mkdir()
-    with pytest.raises(TaskDbUnreadable) as directory_refusal:
-        connect_ro(path)
-
-    refusals = (
-        stub_refusal,
-        table_less_refusal,
-        not_a_database_refusal,
-        absent_refusal,
-        directory_refusal,
-    )
-    assert {r.value.reason for r in refusals} == set(TaskDbProblem)
-    assert len({str(r.value) for r in refusals}) == len(refusals)
-
-
-def test_connect_ro_refuses_a_stub_that_grew_past_zero_bytes_without_tables(tmp_path):
-    """The guard has to be SEMANTIC, not size-based — measured here.
-
-    Give the 0-byte decoy one read-write open and a ``PRAGMA
-    journal_mode=WAL`` and it becomes 4096 bytes with still no tables: the
-    ``st_size == 0`` arm stops firing on the very shape it was written to
-    catch, while the file stays exactly as unusable. Size is evidence, never
-    the question.
-    """
-    grown = tmp_path / "tasks.db"
-    grown.write_bytes(b"")
-    conn = sqlite3.connect(grown)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    finally:
-        conn.close()
-    assert grown.stat().st_size > 0
-
-    with pytest.raises(TaskDbUnreadable) as excinfo:
-        connect_ro(grown)
-
-    assert excinfo.value.reason is TaskDbProblem.NO_TABLES
-
-
-def test_an_unguarded_read_only_open_of_a_stub_answers_no_such_table(tmp_path):
-    """WHY the guard earns its place — the error it replaces, reproduced.
-
-    ``mode=ro`` alone does not refuse a 0-byte file: it hands back a working
-    connection to a database with no tables in it. This is the state behind
-    the four ``no such table: tasks`` sightings in the confusion codebook, and
-    behind the verified decoy at the main checkout's ``.taskmaster/tasks.db``
-    — one directory above the real store, 0 bytes.
-    """
-    stub = tmp_path / "tasks.db"
-    stub.write_bytes(b"")
-
-    conn = sqlite3.connect(f"file:{stub}?mode=ro", uri=True)
-    try:
-        with pytest.raises(sqlite3.OperationalError) as excinfo:
-            conn.execute("SELECT * FROM tasks")
-    finally:
-        conn.close()
-
-    assert "no such table: tasks" in str(excinfo.value)
-
-
-def test_connect_ro_refuses_a_file_that_is_not_a_sqlite_database(tmp_path):
-    """The probe is now the first code to touch the file's bytes, so the
-    "not a database at all" error surfaces HERE.
-
-    `connect_ro` promises to open the store or refuse with
-    `TaskDbUnreadable`; letting `sqlite3.DatabaseError` escape would leave a
-    fresh instance of the same "the contract says X, the code does Y" defect
-    this round exists to close — and the reader would get a raw traceback
-    instead of a diagnosis.
-    """
-    not_a_database = tmp_path / "tasks.db"
-    not_a_database.write_text('{"tasks": []}')
-
-    with pytest.raises(TaskDbUnreadable) as excinfo:
-        connect_ro(not_a_database)
-
-    assert excinfo.value.reason is TaskDbProblem.NOT_A_DATABASE
-    assert excinfo.value.path == not_a_database.resolve()
-    assert str(excinfo.value.path) in str(excinfo.value)
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="mode 000 does not deny root")
-def test_a_store_that_cannot_be_OPENED_is_not_relabelled_not_a_database(make_tasks_db):
-    """The discrimination that keeps the diagnosis honest.
-
-    `sqlite3.OperationalError` is a SUBCLASS of `sqlite3.DatabaseError`, so a
-    catch that branched on the exception CLASS would report every unreadable
-    store as "not a database" — turning a permissions problem, a locked
-    store, or one that vanished mid-open into a confident wrong answer.
-
-    Measured here: non-sqlite bytes report `SQLITE_NOTADB` (26) while a real
-    store at mode 000 reports `SQLITE_CANTOPEN` (14). Only the structured
-    code tells them apart, so only the structured code may be branched on.
-
-    Asserted as the POSITIVE fact, not as "the reason is not NOT_A_DATABASE".
-    That negative was satisfied by several genuine regressions it read as
-    covering — a `connect_ro` that relabelled this store `ABSENT` or
-    `EMPTY_STUB`, or that stopped refusing in some other way, would have
-    passed. Requiring the original `sqlite3.OperationalError` through, with
-    `SQLITE_CANTOPEN` on it, pins the discrimination the production
-    `if exc.sqlite_errorcode != _SQLITE_NOTADB_ERRORCODE` branch implements.
-    """
-    unopenable = make_tasks_db([{"id": 1, "status": "done"}])
-    unopenable.chmod(0o000)
-    try:
-        with pytest.raises(sqlite3.OperationalError) as excinfo:
-            connect_ro(unopenable)
-    finally:
-        unopenable.chmod(0o600)
-
-    assert excinfo.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
-    assert excinfo.value.sqlite_errorcode != _SQLITE_NOTADB_ERRORCODE
-    assert not isinstance(excinfo.value, TaskDbUnreadable)
-
-
-def test_an_unguarded_read_only_open_of_a_table_less_store_answers_no_such_table(
-    tmp_path,
-):
-    """WHY the third arm earns its place — the error it replaces, reproduced.
-
-    A store that once had tables and no longer does is 8192 bytes of perfectly
-    valid sqlite, so neither the existence check nor the size check can see
-    it. ``mode=ro`` opens it happily and every query then answers `no such
-    table: tasks` — the same unactionable signal, now from a file that looks
-    entirely real.
-    """
-    table_less = _empty_the_tables_of(tmp_path / "tasks.db")
-
-    conn = sqlite3.connect(f"file:{table_less}?mode=ro", uri=True)
-    try:
-        with pytest.raises(sqlite3.OperationalError) as excinfo:
-            conn.execute("SELECT * FROM tasks")
-    finally:
-        conn.close()
-
-    assert "no such table: tasks" in str(excinfo.value)
-
-
-def test_connect_ro_reads_the_rows_of_a_real_store(make_tasks_db):
-    db = make_tasks_db([{"id": 1, "status": "done"}, {"id": 2, "status": "pending"}])
-
-    conn = connect_ro(db)
-    try:
-        rows = conn.execute("SELECT id, status FROM tasks ORDER BY id").fetchall()
-    finally:
-        conn.close()
-
-    assert rows == [(1, "done"), (2, "pending")]
-
-
-def test_connect_ro_connection_cannot_write_to_the_store(make_tasks_db):
-    """``mode=ro`` is actually in force, so a forensic reader can never mutate
-    the live store it is measuring — including by accident."""
-    db = make_tasks_db([{"id": 1, "status": "done"}])
-
-    conn = connect_ro(db)
-    try:
-        with pytest.raises(sqlite3.OperationalError) as update_refusal:
-            conn.execute("UPDATE tasks SET status = 'cancelled'")
-        with pytest.raises(sqlite3.OperationalError) as insert_refusal:
-            conn.execute(
-                "INSERT INTO tasks (tag, id, title, status, updated_at) "
-                "VALUES ('master', 2, 't', 'done', 'now')"
-            )
-    finally:
-        conn.close()
-
-    assert "readonly" in str(update_refusal.value)
-    assert "readonly" in str(insert_refusal.value)
-
-
-def test_connect_ro_returns_a_plain_connection_not_a_wrapper(make_tasks_db):
-    """Callers keep the whole stdlib API — this helper adds guards, not a
-    facade with its own surface to learn and keep in sync."""
-    db = make_tasks_db([{"id": 1}])
-
-    conn = connect_ro(db)
-    try:
-        assert type(conn) is sqlite3.Connection
-    finally:
-        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -645,6 +294,33 @@ def test_discover_db_paths_skips_project_root_without_tasks_db(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# discover_or_report_no_default_root(discover) -> list[str]
+# ---------------------------------------------------------------------------
+
+def test_discover_or_report_no_default_root_passes_a_discovery_result_through(capsys):
+    assert discover_or_report_no_default_root(lambda: ["/a", "/b"]) == ["/a", "/b"]
+    assert capsys.readouterr().err == ""
+
+
+def test_discover_or_report_no_default_root_maps_an_underivable_default_to_empty(capsys):
+    def discover() -> list[str]:
+        raise CheckoutRootError("no git checkout encloses /x: no ancestor has .git")
+
+    assert discover_or_report_no_default_root(discover) == []
+    err = capsys.readouterr().err
+    assert "default project root could not be derived" in err
+    assert "no git checkout encloses /x" in err
+
+
+def test_discover_or_report_no_default_root_lets_any_other_error_surface():
+    def discover() -> list[str]:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        discover_or_report_no_default_root(discover)
+
+
+# ---------------------------------------------------------------------------
 # decode_metadata(raw) -> dict
 #
 # Promoted from a copy verbatim-duplicated across
@@ -694,10 +370,11 @@ def test_decode_metadata_accepts_bytes():
 
 
 # ---------------------------------------------------------------------------
-# Tier 2 — leak-scanner CLI plumbing (the two leak scanners only).
+# Tier 2 — leak-scanner CLI plumbing.
 #
-# audit_wiped_metadata_files.py deliberately does NOT adopt this tier; see the
-# module docstring of scripts/_task_db_scan.py for why.
+# Sweeps db PATHS into MATCHES. The audit scripts sweep ROOTS into one audit
+# each, so they use Tier 3 instead; see the Tier 2 section comment in
+# scripts/_task_db_scan.py.
 # ---------------------------------------------------------------------------
 
 class _Match(NamedTuple):
@@ -873,7 +550,7 @@ def test_sweep_databases_does_not_swallow_non_sqlite_errors():
     raise AssertionError("a non-sqlite3 error must propagate, not be skipped")
 
 
-# --- run_scan_cli(argv, parser=, scan_fn=, render=) -> int ------------------
+# --- run_scan_cli(argv, parser=, scan_fn=, render=) -> ScanExit -------------
 
 def _cli(argv, scan_fn, render=lambda matches, args: f"rendered:{len(matches)}"):
     parser = argparse.ArgumentParser()
@@ -884,7 +561,9 @@ def _cli(argv, scan_fn, render=lambda matches, args: f"rendered:{len(matches)}")
 def test_run_scan_cli_exits_2_when_nothing_resolves(tmp_path, capsys):
     missing = tmp_path / "nope.db"
 
-    assert _cli(["--db", str(missing)], lambda db_path: []) == 2
+    exit_code = _cli(["--db", str(missing)], lambda db_path: [])
+    assert exit_code == 2
+    assert exit_code is ScanExit.NO_DB
     assert NO_DB_RESOLVED_MESSAGE in capsys.readouterr().err
 
 
@@ -892,7 +571,9 @@ def test_run_scan_cli_exits_0_when_the_scan_finds_nothing(tmp_path, capsys):
     db = tmp_path / "a.db"
     db.write_text("")
 
-    assert _cli(["--db", str(db)], lambda db_path: []) == 0
+    exit_code = _cli(["--db", str(db)], lambda db_path: [])
+    assert exit_code == 0
+    assert exit_code is ScanExit.CLEAN
     assert capsys.readouterr().out.strip() == "rendered:0"
 
 
@@ -900,7 +581,9 @@ def test_run_scan_cli_exits_1_when_the_scan_finds_a_match(tmp_path, capsys):
     db = tmp_path / "a.db"
     db.write_text("")
 
-    assert _cli(["--db", str(db)], lambda db_path: [_match(db_path=db_path)]) == 1
+    exit_code = _cli(["--db", str(db)], lambda db_path: [_match(db_path=db_path)])
+    assert exit_code == 1
+    assert exit_code is ScanExit.MATCHES
     assert capsys.readouterr().out.strip() == "rendered:1"
 
 
@@ -922,7 +605,9 @@ def test_run_scan_cli_exits_3_when_every_db_is_unreadable(tmp_path, capsys):
     def scan(db_path):
         raise sqlite3.Error("file is not a database")
 
-    assert _cli(["--db", str(db)], scan) == 3
+    exit_code = _cli(["--db", str(db)], scan)
+    assert exit_code == 3
+    assert exit_code is ScanExit.NOTHING_SCANNED
 
     captured = capsys.readouterr()
     # The report is still printed, so stdout alone STILL reads clean — it is
@@ -946,6 +631,7 @@ def test_run_scan_cli_exits_3_when_connect_ro_refuses_every_real_stub(tmp_path, 
     exit_code = _cli(["--db", str(stub_a), "--db", str(stub_b)], _scan_through_connect_ro)
 
     assert exit_code == 3
+    assert exit_code is ScanExit.NOTHING_SCANNED
     err = capsys.readouterr().err
     assert str(TaskDbUnreadable(stub_a.resolve(), TaskDbProblem.EMPTY_STUB)) in err
     assert "NOTHING was scanned" in err
@@ -1011,36 +697,57 @@ def test_run_scan_cli_prints_exactly_the_render_output(tmp_path, capsys):
 # audits` here while Tier 2 must count (see run_scan_cli's comment).
 # ---------------------------------------------------------------------------
 
-# --- AUDIT_EXIT_* constants ------------------------------------------------
+# --- AuditExit / ScanExit -----------------------------------------------
 #
-# Numerically frozen in lockstep with repair_wiped_metadata_files.py's EXIT_*
-# ladder; guard: tests/scripts/test_repair_wiped_metadata_files.py::
+# AuditExit is numerically frozen in lockstep with repair_wiped_metadata_files.py's
+# RepairExit; guard: tests/scripts/test_repair_wiped_metadata_files.py::
 # test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder (task 3817,
-# rationale in _task_db_scan.py's module docstring).
+# rationale in its record, plans/review-all-s25-scripts-instruments-prd.md D12).
 
-def test_audit_exit_constants_carry_the_documented_values():
-    assert AUDIT_EXIT_OK == 0
-    assert AUDIT_EXIT_FINDINGS == 1
-    assert AUDIT_EXIT_NO_ROOT == 2
-    assert AUDIT_EXIT_NOTHING_AUDITED == 3
+def test_scan_exit_values_and_names_are_the_frozen_contract():
+    """These numbers are the operator/cron contract; a renumber breaks consumers."""
+    assert [m.value for m in ScanExit] == [0, 1, 2, 3]
+    assert [m.name for m in ScanExit] == ["CLEAN", "MATCHES", "NO_DB", "NOTHING_SCANNED"]
 
 
-def test_audit_exit_constants_are_pairwise_distinct():
-    """3 must never collapse into 0.
+def test_audit_exit_values_and_names_are_the_frozen_contract():
+    """3 must never collapse into 0: each member denotes EXACTLY ONE outcome.
 
-    Each constant denotes EXACTLY ONE outcome. Folding "audited nothing at all"
-    into "audited everything, found nothing" is the silent fail-soft that
-    docs/legibility/design-invariants.md's no-silent-fail-soft rule forbids, and
-    a careless renumbering is exactly how it would come back.
+    The enum is @unique, so a careless renumber that duplicated a value would
+    fail at import; this pin catches a renumber that stays distinct.
     """
-    codes = [
-        AUDIT_EXIT_OK,
-        AUDIT_EXIT_FINDINGS,
-        AUDIT_EXIT_NO_ROOT,
-        AUDIT_EXIT_NOTHING_AUDITED,
-    ]
+    assert [m.value for m in AuditExit] == [0, 1, 2, 3]
+    assert [m.name for m in AuditExit] == ["OK", "FINDINGS", "NO_ROOT", "NOTHING_AUDITED"]
 
-    assert len(set(codes)) == len(codes)
+
+def test_scan_exit_meanings_cover_every_member_and_render_the_epilog():
+    assert set(SCAN_EXIT_MEANINGS) == set(ScanExit)
+    assert render_exit_table(SCAN_EXIT_MEANINGS) == SCAN_EXIT_CODE_EPILOG
+
+
+def test_scan_exit_meanings_is_read_only():
+    assert not hasattr(SCAN_EXIT_MEANINGS, "__setitem__")
+
+
+def test_each_tier_s_exit_3_sentence_carries_the_never_clean_clause():
+    assert never_clean(ScanExit.NOTHING_SCANNED) in SCAN_EXIT_MEANINGS[ScanExit.NOTHING_SCANNED]
+    meanings = audit_exit_meanings(ok="o", findings="f")
+    assert never_clean(AuditExit.NOTHING_AUDITED) in meanings[AuditExit.NOTHING_AUDITED]
+
+
+def test_audit_exit_meanings_takes_ok_and_findings_verbatim_and_owns_the_rest():
+    first = audit_exit_meanings(ok="o", findings="f")
+    second = audit_exit_meanings(ok="other ok", findings="other findings")
+
+    assert set(first) == set(AuditExit)
+    assert first[AuditExit.OK] == "o"
+    assert first[AuditExit.FINDINGS] == "f"
+    for member in (AuditExit.NO_ROOT, AuditExit.NOTHING_AUDITED):
+        assert first[member] == second[member]
+
+
+def test_audit_exit_meanings_returns_a_read_only_mapping():
+    assert not hasattr(audit_exit_meanings(ok="o", findings="f"), "__setitem__")
 
 
 # --- sweep_project_roots(roots, audit_fn) -> (audits, unreadable) ----------
@@ -1173,7 +880,9 @@ def test_run_audit_cli_exits_2_when_no_root_resolves(tmp_path, capsys):
     """
     missing = tmp_path / "nope"
 
-    assert _audit_cli(["--project-root", str(missing)], lambda root, args: "a") == 2
+    exit_code = _audit_cli(["--project-root", str(missing)], lambda root, args: "a")
+    assert exit_code == 2
+    assert exit_code is AuditExit.NO_ROOT
 
     captured = capsys.readouterr()
     assert NO_PROJECT_ROOT_RESOLVED_MESSAGE in captured.err
@@ -1191,6 +900,7 @@ def test_run_audit_cli_exits_0_when_nothing_is_dirty(project_root_with_tasks_db,
     )
 
     assert exit_code == 0
+    assert exit_code is AuditExit.OK
     assert capsys.readouterr().out.strip() == "rendered:1"
 
 
@@ -1205,6 +915,7 @@ def test_run_audit_cli_exits_1_when_is_dirty_fires(project_root_with_tasks_db, t
     )
 
     assert exit_code == 1
+    assert exit_code is AuditExit.FINDINGS
 
 
 def test_run_audit_cli_exits_3_when_every_root_is_unreadable(
@@ -1220,7 +931,9 @@ def test_run_audit_cli_exits_3_when_every_root_is_unreadable(
     root = tmp_path / "proj"
     project_root_with_tasks_db(root)
 
-    assert _audit_cli(["--project-root", str(root)], _unreadable) == 3
+    exit_code = _audit_cli(["--project-root", str(root)], _unreadable)
+    assert exit_code == 3
+    assert exit_code is AuditExit.NOTHING_AUDITED
 
     captured = capsys.readouterr()
     assert captured.out.strip() == "rendered:0"
@@ -1244,7 +957,7 @@ def test_run_audit_cli_exits_3_when_connect_ro_refuses_every_real_stub(
         ["--project-root", str(root_a), "--project-root", str(root_b)], audit
     )
 
-    assert exit_code == AUDIT_EXIT_NOTHING_AUDITED
+    assert exit_code is AuditExit.NOTHING_AUDITED
     err = capsys.readouterr().err
     assert str(TaskDbUnreadable(stub_a.resolve(), TaskDbProblem.EMPTY_STUB)) in err
 

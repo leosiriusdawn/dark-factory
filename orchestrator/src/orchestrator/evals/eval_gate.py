@@ -23,14 +23,18 @@ class _UnsetGate:
 GATE_UNSET = _UnsetGate()
 
 InjectedGate = UsageGate | None | _UnsetGate
-"""A ``usage_gate=`` argument: a borrowed gate, ``None`` (deliberately ungated), or
-:data:`GATE_UNSET` (build one and own it)."""
+"""A ``usage_gate=`` argument: a borrowed gate, ``None`` (no account pool: dispatch on
+the ambient credential; a cap is still waited out, see
+``shared/src/shared/cli_invoke.py``), or :data:`GATE_UNSET` (build one and own it)."""
 
 GateFactory = Callable[[OrchestratorConfig], Awaitable[UsageGate | None]]
 
 
 async def build_eval_usage_gate(orch_config: OrchestratorConfig) -> UsageGate | None:
-    """The account-failover gate for an eval, or ``None`` when it degrades to ungated."""
+    """The account-failover gate for an eval, or ``None`` when it degrades to ungated.
+
+    ``None`` means no failover, not no cap wait: the retry loop still waits a cap out.
+    """
     if not orch_config.usage_cap.enabled:
         return None
     try:
@@ -40,9 +44,9 @@ async def build_eval_usage_gate(orch_config: OrchestratorConfig) -> UsageGate | 
         return None
     if gate.account_count == 0:
         logger.warning(
-            'UsageGate resolved ZERO accounts (no CLAUDE_OAUTH_* env and no '
-            'default credential?) — running without failover rather than '
-            'refusing every invocation'
+            'UsageGate: no accounts resolved; running '
+            "UNGATED on the CLI's ambient login "
+            '(usage_cap.fallback_to_default_credential is off)'
         )
         await _shut_down_best_effort(gate, 'the discarded zero-account gate')
         return None

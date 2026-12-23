@@ -11,18 +11,23 @@ Directory/file path classifier (α/γ shared predicate)
 ``strip_directory_locks`` live here so the orchestrator scheduler (α
 enforcement point) can import them without a ``fused_memory`` dependency
 (the orchestrator must not import fused_memory; see
-``agents/triage.py:78-95``).
+``orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16``).
 
-``lock_charter_guard.py`` keeps **verbatim duplicate definitions** of these
-names so it remains self-contained in the fused-memory virtual environment
-(the editable shared package in ``.venv`` may be pinned to a release that
-predates this relocation).  The two copies are **not** connected by a
-re-export; drift between them is caught by explicit equality tests:
+This is their one Python home.  ``fused_memory.middleware.lock_charter_guard``
+(γ) holds no copy and re-exports none (task 9204): its callers import these
+names from here, and it imports only ``FILE_EXTENSIONS``.  The tier-1 literal
+pin of both vectors is ``shared/tests/test_locking.py``'s
+(``TestFileExtensionsDriftGuard``, ``TestExtensionlessFilenamesDriftGuard``).
 
-- ``shared/tests/test_locking.py::TestFileExtensionsDriftGuard``
-  (pins this copy)
-- ``fused-memory/tests/test_lock_charter_guard.py::test_extension_drift_guard``
-  (pins the lock_charter_guard.py copy)
+Extension allowlist rationale (reify PRD §11 Q2):
+- PRD-explicit: rs ri toml cpp c h hpp md json yaml yml lock py sh ts tsx js txt step stl
+- Corpus-evidenced: css mjs html jsonc gcode service
+- Common source siblings: cc cxx hh mts cts cjs jsx scss svg png
+- The rest came from tracked-file sweeps, listed with their dates on the
+  ``FILE_EXTENSIONS`` definition below, with its admission rule.
+
+The extension-LESS filename vector (dark_factory #3248), its evidence and its
+admission rule are on the ``EXTENSIONLESS_FILENAMES`` definition below.
 
 STATUS — cross-repo agreement on the extension-less vector (#3248)
 -------------------------------------------------------------------
@@ -35,25 +40,18 @@ script — the two vectors are identical, and ``classify hooks/project-checks``
 returns ACCEPT, not REJECT.  So this change CONVERGED the seam rather than
 opening one; no reify follow-up is owed.
 
-The extension-half Tier-2 drift guard
-(``test_extension_drift_guard_vs_reify_script``) compares
-``sorted(FILE_EXTENSIONS)`` against ``--list-extensions``, i.e. an EXTENSION
-vector only, and is structurally blind to this frozenset.  That gap is closed
-by its extension-less sibling (``test_extensionless_drift_guard_vs_reify_script``),
-which pins this vector against ``--list-extensionless``.
+WHAT IS ACTUALLY ENFORCED, precisely, and where:
 
-WHAT IS ACTUALLY ENFORCED, precisely — the Tier-1 guards compare each Python
-copy against a literal in its OWN test file, so they cannot see the other two
-copies; only the Tier-2 guards reach across a source boundary.  Both vectors
-are therefore pinned against the bash emitters from BOTH sides — α in
-``shared/tests/test_locking.py`` and γ in
-``fused-memory/tests/test_lock_charter_guard.py`` — and α↔γ agreement follows
-transitively (α == bash and γ == bash ⇒ α == γ).  That two-sided arrangement is
-what makes three-way α/γ/bash agreement ENFORCED rather than merely asserted in
-prose; a single-sided Tier-2 would NOT, because an edit changing one Python copy
-together with its own local literal would pass every guard in that package.
-The Tier-2 guards hard-fail (never skip) when the reify script is present but
-its emitter is gone, so the enforcement cannot silently retire itself.
+  * Tier 1, on the gate: each vector against a literal in
+    ``shared/tests/test_locking.py``.  γ holds no copy of these objects, so
+    there is no second Python copy to compare.
+  * α/γ == bash, OFF the gate: ``scripts/check_lock_charter_drift.py``
+    compares both vectors with reify's ``--list-extensions`` and
+    ``--list-extensionless``, and sweeps reify's tracked corpus, nightly via
+    ``lock-charter-drift-check.timer``.  A drift files one heal task
+    (``OPERATIONS.md`` section 9a).  It used to be an in-suite guard, which
+    let a reify-only commit red every dark-factory merge (task 11623).  It has
+    no skip state: a missing reify checkout is reported as loudly as drift.
 """
 
 from __future__ import annotations
@@ -102,8 +100,7 @@ __all__ = [
 # Widened 58 -> 59 on 2026-08-06: `csv` — caught by the corpus->allowlist guard
 # (test_every_tracked_extension_is_allowlisted) once plans/evidence/
 # scheduler-scoring-2026-08-06/*.csv landed on dark-factory main (e1c51efa8d).
-# Drift guard (this shared copy): shared/tests/test_locking.py::TestFileExtensionsDriftGuard
-# Drift guard (γ copy in lock_charter_guard.py): fused-memory/tests/test_lock_charter_guard.py::test_extension_drift_guard
+# Drift guard: shared/tests/test_locking.py::TestFileExtensionsDriftGuard
 # ---------------------------------------------------------------------------
 
 FILE_EXTENSIONS: frozenset[str] = frozenset(
@@ -155,6 +152,8 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
         'scss',
         'service',
         'sh',
+        'sql',
+        'stderr',
         'step',
         'stl',
         'svg',
@@ -185,7 +184,8 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
 # to the 2026-07-31 measurement) — every tracked path whose final segment
 # contains no '.'.  dark-factory contributes Dockerfile LICENSE pre-commit
 # pre-merge-commit project-checks; reify adds cargo cargo-audit-orphans
-# reference-transaction.  Union = the 8 below.
+# reference-transaction, and sccache (scripts/canon-bin/guard/sccache, reify
+# task 10232, measured on reify main 2026-11-23).  Union = the 9 below.
 #
 # GITLINK EXCLUSION — load-bearing, and a deliberate decision rather than an
 # accident of the sweep: `git ls-files -s` entries with mode 160000 are submodule
@@ -208,9 +208,10 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
 # CROSS-PROJECT SCOPE — the limitation this enumeration knowingly accepts, and
 # the reason the admission rule above is stricter than it looks.  Members are
 # matched as BARE FINAL SEGMENTS and several are generic: `cargo`, `Dockerfile`,
-# `LICENSE`, `pre-commit`.  The collision guard that bounds this risk
-# (test_no_canonical_name_is_also_a_directory) sweeps only the dark-factory and
-# reify checkouts — but this predicate governs lock charters for EVERY project
+# `LICENSE`, `pre-commit`.  The collision checks that bound this risk
+# (test_no_canonical_name_is_also_a_directory on the gate for dark-factory, and
+# scripts/check_lock_charter_drift.py::check_extensionless nightly for reify)
+# sweep only those two checkouts — but this predicate governs lock charters for EVERY project
 # the orchestrator targets.  In a third project containing `tools/cargo/` or
 # `docker/Dockerfile/` as a real DIRECTORY, that directory now classifies as a
 # FILE: directory_locks stops rejecting it and derive_modules RETAINS it,
@@ -221,11 +222,11 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
 # local one: weigh a candidate against every targeted repo, not only the two
 # that are actually swept.
 #
-# Drift guard (this shared copy): shared/tests/test_locking.py::TestExtensionlessFilenamesDriftGuard
-# Drift guard (γ copy in lock_charter_guard.py): fused-memory/tests/test_lock_charter_guard.py::test_extensionless_drift_guard
-# Self-audit (both copies): test_every_tracked_extensionless_file_is_allowlisted
-#   sweeps both repos' tracked corpora, so the 9th extension-less file surfaces
-#   as a red test rather than as another LockCharterViolation incident.
+# Drift guard: shared/tests/test_locking.py::TestExtensionlessFilenamesDriftGuard
+# Self-audit: test_every_tracked_extensionless_file_is_allowlisted sweeps this
+#   repo's tracked corpus on the gate, and check_extensionless sweeps reify's
+#   nightly, so a newly tracked extension-less file surfaces as a red test or a
+#   heal task rather than as another LockCharterViolation incident.
 # ---------------------------------------------------------------------------
 
 EXTENSIONLESS_FILENAMES: frozenset[str] = frozenset(
@@ -238,6 +239,7 @@ EXTENSIONLESS_FILENAMES: frozenset[str] = frozenset(
         'pre-merge-commit',
         'project-checks',
         'reference-transaction',
+        'sccache',
     }
 )
 
@@ -306,10 +308,9 @@ def is_file_path(path: str) -> bool:
 def directory_locks(files: list[Any]) -> list[str]:
     """Return the ordered, de-duplicated list of directory-like entries in *files*.
 
-    Non-string, empty, and whitespace-only tokens are silently skipped
-    (mirrors ``_extract_metadata_files`` benign-absent convention).
-    Order is preserved from the input; duplicates are collapsed to the first
-    occurrence.
+    Non-string, empty, and whitespace-only tokens are silently skipped, as
+    ``shared.declared_files.declared_files`` drops them.  Order is preserved
+    from the input; duplicates are collapsed to the first occurrence.
     """
     seen: set[str] = set()
     result: list[str] = []

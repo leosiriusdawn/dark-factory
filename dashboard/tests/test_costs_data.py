@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import aiosqlite
 import pytest
+from _curator_ledger import CuratorInvocation, write_curator_invocations
+from shared.account_reserve import ReserveEvent
+from shared.cost_store import CostStore
 
 # ---------------------------------------------------------------------------
 # Schema — all four tables that coexist in runs.db
@@ -1262,6 +1266,41 @@ class TestAccountEvents:
         assert len(result) == 1
         assert result[0]['account_name'] == 'max-a'
 
+    @pytest.mark.asyncio
+    async def test_reserve_served_rows_do_not_push_cap_rows_off(self, tmp_path):
+        db_path = tmp_path / 'served_events.db'
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(COSTS_SCHEMA)
+        now = datetime.now(UTC)
+        served = ReserveEvent.SERVED.value
+        conn.executemany(
+            'INSERT INTO account_events '
+            '(account_name, event_type, project_id, run_id, details, created_at) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            [
+                ('max-a', 'cap_hit', 'proj', 'r1', None,
+                 (now - timedelta(minutes=30)).isoformat()),
+                ('max-b', 'failover', 'proj', 'r1', None,
+                 (now - timedelta(minutes=20)).isoformat()),
+                *[
+                    ('max-h', served, 'proj', 'r1', None,
+                     (now - timedelta(minutes=10 - i)).isoformat())
+                    for i in range(5)
+                ],
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        async with aiosqlite.connect(str(db_path)) as aconn:
+            aconn.row_factory = aiosqlite.Row
+            result = await get_account_events(aconn, limit=3)
+
+        event_types = [e['event_type'] for e in result]
+        assert 'cap_hit' in event_types
+        assert 'failover' in event_types
+        assert served not in event_types
+
 
 # ---------------------------------------------------------------------------
 # Tests: get_run_cost_breakdown
@@ -1553,8 +1592,8 @@ class TestSchema:
         critical index. This test creates a fresh DB using _SCHEMA (production)
         and asserts the index is present.
         """
-        import sys  # noqa: PLC0415
-        from pathlib import Path  # noqa: PLC0415
+        import sys
+        from pathlib import Path
 
         # shared is not a dashboard venv dependency; locate it via relative path
         # parents[2] = worktree root (e.g. .worktrees/317)
@@ -1564,7 +1603,7 @@ class TestSchema:
         sys.path.insert(0, shared_src)
         try:
             from shared.cost_store import (
-                _SCHEMA as PROD_SCHEMA,  # noqa: PLC0415
+                _SCHEMA as PROD_SCHEMA,
             )
         finally:
             sys.path.remove(shared_src)
@@ -2409,31 +2448,8 @@ _LEDGER_NOW = datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC)
 
 
 async def _write_curator_ledger_row(db_path) -> None:
-    """One curator invocation, written through the ledger's own writer."""
-    from shared.cost_store import CostStore
-
-    store = CostStore(db_path)
-    await store.open()
-    try:
-        await store.save_invocation(
-            run_id='fused-memory-x',
-            task_id=None,
-            project_id='dark_factory',
-            account_name='a',
-            model='opus',
-            role='task_curator',
-            cost_usd=0.02,
-            input_tokens=None,
-            output_tokens=None,
-            cache_read_tokens=None,
-            cache_create_tokens=None,
-            duration_ms=1234,
-            capped=False,
-            started_at=(_LEDGER_NOW - timedelta(minutes=1)).isoformat(),
-            completed_at=_LEDGER_NOW.isoformat(),
-        )
-    finally:
-        await store.close()
+    """One $0.02 curator invocation completed at ``_LEDGER_NOW``."""
+    await write_curator_invocations(db_path, [CuratorInvocation(0.02, _LEDGER_NOW)])
 
 
 class TestCuratorLedgerSource:
@@ -2479,13 +2495,13 @@ class TestCuratorLedgerSource:
 
     @pytest.mark.asyncio
     async def test_sources_are_runs_dbs_then_curator_ledger(self, ledger_config, pool):
-        from dashboard.project_dbs import _cost_dbs, _cost_sources
+        from dashboard.project_dbs import cost_dbs, cost_sources
 
         await _write_curator_ledger_row(ledger_config.curator_events_db)
 
-        sources = await _cost_sources(ledger_config, pool)
+        sources = await cost_sources(ledger_config, pool)
 
-        runs_dbs = await _cost_dbs(ledger_config, pool)
+        runs_dbs = await cost_dbs(ledger_config, pool)
         curator_ledger = await pool.get(ledger_config.curator_events_db)
         assert curator_ledger is not None
         assert sources == [*runs_dbs, curator_ledger]
@@ -2494,26 +2510,50 @@ class TestCuratorLedgerSource:
     async def test_curator_row_keeps_project_and_is_labelled_by_role(
         self, ledger_config, pool,
     ):
-        from dashboard.project_dbs import _cost_sources
+        from dashboard.project_dbs import cost_sources
 
         await _write_curator_ledger_row(ledger_config.curator_events_db)
 
         by_role = await aggregate_cost_by_role(
-            await _cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
+            await cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
         )
 
         assert by_role['dark_factory']['task_curator'] == {'opus': pytest.approx(0.02)}
         assert by_role['dark_factory']['implementer'] == {'opus': pytest.approx(2.0)}
 
     @pytest.mark.asyncio
+    async def test_model_role_rollup_includes_curator_ledger(
+        self, ledger_config, pool, caplog,
+    ):
+        from dashboard.data.model_role import aggregate_model_role_rollup
+        from dashboard.project_dbs import cost_sources
+
+        await _write_curator_ledger_row(ledger_config.curator_events_db)
+
+        with caplog.at_level(logging.WARNING, logger='dashboard.data.db'):
+            rollup = await aggregate_model_role_rollup(
+                await cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
+            )
+
+        by_key = {(row['model'], row['role']): row for row in rollup['rows']}
+        assert by_key[('opus', 'task_curator')]['invocation_count'] == 1
+        assert by_key[('opus', 'task_curator')]['total_cost_usd'] == pytest.approx(0.02)
+        assert by_key[('opus', 'implementer')]['invocation_count'] == 1
+        assert by_key[('opus', 'implementer')]['total_cost_usd'] == pytest.approx(2.0)
+        assert not [
+            r for r in caplog.records
+            if r.name == 'dashboard.data.db' and r.levelno >= logging.WARNING
+        ]
+
+    @pytest.mark.asyncio
     async def test_missing_curator_ledger_is_a_strict_no_op(self, ledger_config, pool):
         from dashboard.data.model_role import aggregate_model_role_rollup
-        from dashboard.project_dbs import _cost_dbs, _cost_sources
+        from dashboard.project_dbs import cost_dbs, cost_sources
 
         assert not ledger_config.curator_events_db.exists()
 
-        sources = await _cost_sources(ledger_config, pool)
-        runs_dbs = await _cost_dbs(ledger_config, pool)
+        sources = await cost_sources(ledger_config, pool)
+        runs_dbs = await cost_dbs(ledger_config, pool)
 
         assert sources == [*runs_dbs, None]
         for aggregate in (
@@ -2529,3 +2569,140 @@ class TestCuratorLedgerSource:
             with_ledger_slot = await aggregate(sources, days=7, now=_LEDGER_NOW)
             runs_only = await aggregate(runs_dbs, days=7, now=_LEDGER_NOW)
             assert with_ledger_slot == runs_only, aggregate.__name__
+
+
+# ---------------------------------------------------------------------------
+# One invocations row per attempt (S20 ζ): counts keep the returned attempt,
+# spend keeps every attempt
+# ---------------------------------------------------------------------------
+
+_B9_NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+# Three attempts of one invocation: two discarded, then the returned one.
+_B9_ATTEMPTS = ((1, 0.5, False), (2, 0.25, False), (3, 1.25, True))
+
+
+def _legacy_costs_db(path, *, account_name: str, cost_usd: float) -> None:
+    """A pre-ζ runs.db (COSTS_SCHEMA) holding one in-window row, built with plain sqlite3."""
+    conn = sqlite3.connect(str(path))
+    conn.executescript(COSTS_SCHEMA)
+    conn.execute(
+        'INSERT INTO invocations '
+        '(run_id, task_id, project_id, account_name, model, role, '
+        ' cost_usd, capped, started_at, completed_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ('run-legacy', 'tl', 'dark_factory', account_name, 'opus', 'implementer',
+         cost_usd, 0, (_B9_NOW - timedelta(hours=2)).isoformat(),
+         (_B9_NOW - timedelta(hours=2) + timedelta(minutes=1)).isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+
+async def _attempt_costs_db(path) -> None:
+    """The legacy db above, migrated by CostStore.open(), plus one invocation's three attempts."""
+    _legacy_costs_db(path, account_name='acct-legacy', cost_usd=0.75)
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        'INSERT INTO task_results (run_id, task_id, project_id, title, outcome, completed_at) '
+        'VALUES (?, ?, ?, ?, ?, ?)',
+        ('run-b9', 'tb9', 'dark_factory', 'B9 task', 'done', _B9_NOW.isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+    async with CostStore(path) as store:
+        for attempt, cost_usd, returned in _B9_ATTEMPTS:
+            started = _B9_NOW - timedelta(hours=1) + timedelta(minutes=attempt)
+            await store.save_invocation(
+                run_id='run-b9',
+                task_id='tb9',
+                project_id='dark_factory',
+                account_name='acct-b9',
+                model='opus',
+                role='implementer',
+                cost_usd=cost_usd,
+                input_tokens=None,
+                output_tokens=None,
+                cache_read_tokens=None,
+                cache_create_tokens=None,
+                duration_ms=1000,
+                capped=False,
+                started_at=started.isoformat(),
+                completed_at=(started + timedelta(seconds=30)).isoformat(),
+                invocation_id='inv-b9',
+                attempt=attempt,
+                returned=returned,
+            )
+
+
+class TestReturnedAttemptCounts:
+    """A discarded attempt adds to spend but is not an invocation.
+
+    The fixture is a legacy-shaped runs.db migrated by the real writer, so the
+    legacy row it already held reads as its call's returned attempt.
+    """
+
+    @pytest.fixture()
+    async def attempt_conn(self, tmp_path):
+        path = tmp_path / 'runs.db'
+        await _attempt_costs_db(path)
+        async with aiosqlite.connect(str(path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            yield conn
+
+    @pytest.mark.asyncio
+    async def test_by_account_counts_the_invocation_once_and_sums_every_attempt(
+        self, attempt_conn,
+    ):
+        result = await get_cost_by_account(attempt_conn, days=7, now=_B9_NOW)
+
+        assert result['acct-b9']['invocations'] == 1
+        assert result['acct-b9']['spend'] == pytest.approx(2.0)
+        assert result['acct-legacy']['invocations'] == 1
+        assert result['acct-legacy']['spend'] == pytest.approx(0.75)
+
+    @pytest.mark.asyncio
+    async def test_summary_spend_covers_every_attempt(self, attempt_conn):
+        result = await get_cost_summary(attempt_conn, days=7, now=_B9_NOW)
+
+        assert result['dark_factory']['total_spend'] == pytest.approx(2.75)
+
+    @pytest.mark.asyncio
+    async def test_run_breakdown_lists_one_entry_carrying_the_invocations_whole_spend(
+        self, attempt_conn,
+    ):
+        """The entry stands for the invocation, so its cost adds every attempt
+        and the entries sum to their task's cost."""
+        result = await get_run_cost_breakdown(attempt_conn, days=7, now=_B9_NOW)
+
+        by_run = {run['run_id']: run for run in result}
+        run = by_run['run-b9']
+        assert run['total_cost'] == pytest.approx(2.0)
+        [task] = run['tasks']
+        assert task['task_id'] == 'tb9'
+        assert task['title'] == 'B9 task'
+        assert task['cost'] == pytest.approx(2.0)
+        assert [inv['cost_usd'] for inv in task['invocations']] == [pytest.approx(2.0)]
+        [legacy_task] = by_run['run-legacy']['tasks']
+        assert by_run['run-legacy']['total_cost'] == pytest.approx(0.75)
+        assert len(legacy_task['invocations']) == 1
+
+    @pytest.mark.asyncio
+    async def test_mixed_fleet_keeps_an_unmigrated_db_counting_every_row(self, tmp_path):
+        """Deploy safety: a project whose runs.db no writer has migrated yet still contributes."""
+        migrated = tmp_path / 'migrated.db'
+        await _attempt_costs_db(migrated)
+        unmigrated = tmp_path / 'unmigrated.db'
+        _legacy_costs_db(unmigrated, account_name='acct-legacy', cost_usd=0.4)
+
+        async with aiosqlite.connect(str(migrated)) as a, aiosqlite.connect(str(unmigrated)) as b:
+            a.row_factory = aiosqlite.Row
+            b.row_factory = aiosqlite.Row
+            unmigrated_alone = await get_cost_by_account(b, days=7, now=_B9_NOW)
+            result = await aggregate_cost_by_account([a, b], days=7, now=_B9_NOW)
+
+        assert unmigrated_alone['acct-legacy']['invocations'] == 1
+        assert result['acct-b9']['invocations'] == 1
+        assert result['acct-b9']['spend'] == pytest.approx(2.0)
+        assert result['acct-legacy']['invocations'] == 2
+        assert result['acct-legacy']['spend'] == pytest.approx(1.15)

@@ -1,19 +1,25 @@
 """Tests for SQLite-backed reconciliation event buffer."""
 
+import inspect
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import get_type_hints
 
 import aiosqlite
 import pytest
 import pytest_asyncio
+from _parked_queue_fixtures import queue_holding_parked_rows
+from reconciliation.legacy_drains import drain_unattributed
+from shared.write_queue_statuses import WriteQueueStatus
 
 from fused_memory.models.reconciliation import (
     EventSource,
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation import event_buffer as event_buffer_mod
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state import event_buffer as event_buffer_mod
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 
 def _make_event(
@@ -33,10 +39,15 @@ def _make_event(
     )
 
 
+@pytest.fixture
+def buf_db_path(tmp_path) -> Path:
+    return tmp_path / 'test.db'
+
+
 @pytest_asyncio.fixture
-async def buf(tmp_path):
+async def buf(buf_db_path):
     b = EventBuffer(
-        db_path=tmp_path / 'test.db',
+        db_path=buf_db_path,
         buffer_size_threshold=5,
         max_staleness_seconds=300,
     )
@@ -128,11 +139,11 @@ async def test_drain_returns_events_and_clears(buf):
     await buf.push(_make_event())
     await buf.push(_make_event())
 
-    events = await buf.drain('test-project')
+    events = await buf.drain('test-project', run_id='R1')
     assert len(events) == 2
 
     # Buffer is now empty (drained events don't count)
-    events2 = await buf.drain('test-project')
+    events2 = await buf.drain('test-project', run_id='R1')
     assert len(events2) == 0
 
 
@@ -355,71 +366,18 @@ async def test_not_quiescent_when_bursting(tmp_path):
         await buf.close()
 
 
-@pytest.mark.asyncio
-async def test_not_quiescent_when_queue_active(tmp_path):
-    """165 events + pending queue items → no conditional trigger."""
-    async def mock_queue_stats():
-        return {'counts': {'pending': 3, 'retry': 0, 'in_flight': 0}, 'oldest_pending_age_seconds': None}
-
+async def _trigger_after_165_events(db_path: Path, queue_stats_fn) -> tuple[bool, str]:
     buf = EventBuffer(
-        db_path=tmp_path / 'no_q_queue.db',
+        db_path=db_path,
         buffer_size_threshold=500,
         conditional_trigger_ratio=0.33,
-        queue_stats_fn=mock_queue_stats,
+        queue_stats_fn=queue_stats_fn,
     )
     await buf.initialize()
     try:
         for _ in range(165):
             await buf.push(_make_event())
-
-        should, reason = await buf.should_trigger('test-project')
-        assert not should
-    finally:
-        await buf.close()
-
-
-@pytest.mark.asyncio
-async def test_not_quiescent_when_queue_has_in_flight(tmp_path):
-    """165 events + in-flight queue items → no conditional trigger."""
-    async def mock_queue_stats():
-        return {'counts': {'in_flight': 1}, 'oldest_pending_age_seconds': None}
-
-    buf = EventBuffer(
-        db_path=tmp_path / 'no_q_inflight.db',
-        buffer_size_threshold=500,
-        conditional_trigger_ratio=0.33,
-        queue_stats_fn=mock_queue_stats,
-    )
-    await buf.initialize()
-    try:
-        for _ in range(165):
-            await buf.push(_make_event())
-
-        should, reason = await buf.should_trigger('test-project')
-        assert not should
-    finally:
-        await buf.close()
-
-
-@pytest.mark.asyncio
-async def test_not_quiescent_when_queue_has_retries(tmp_path):
-    """165 events + retry queue items → no conditional trigger."""
-    async def mock_queue_stats():
-        return {'counts': {'retry': 2}, 'oldest_pending_age_seconds': 10.0}
-
-    buf = EventBuffer(
-        db_path=tmp_path / 'no_q_retry.db',
-        buffer_size_threshold=500,
-        conditional_trigger_ratio=0.33,
-        queue_stats_fn=mock_queue_stats,
-    )
-    await buf.initialize()
-    try:
-        for _ in range(165):
-            await buf.push(_make_event())
-
-        should, reason = await buf.should_trigger('test-project')
-        assert not should
+        return await buf.should_trigger('test-project')
     finally:
         await buf.close()
 
@@ -427,49 +385,34 @@ async def test_not_quiescent_when_queue_has_retries(tmp_path):
 @pytest.mark.asyncio
 async def test_quiescent_when_queue_truly_empty(tmp_path):
     """165 events + empty queue → conditional trigger fires."""
-    async def mock_queue_stats():
+    async def empty_queue():
         return {'counts': {}, 'oldest_pending_age_seconds': None}
 
-    buf = EventBuffer(
-        db_path=tmp_path / 'q_empty.db',
-        buffer_size_threshold=500,
-        conditional_trigger_ratio=0.33,
-        queue_stats_fn=mock_queue_stats,
-    )
-    await buf.initialize()
-    try:
-        for _ in range(165):
-            await buf.push(_make_event())
+    decision = await _trigger_after_165_events(tmp_path / 'q_empty.db', empty_queue)
 
-        should, reason = await buf.should_trigger('test-project')
-        assert should
-        assert reason == 'quiescent:165'
-    finally:
-        await buf.close()
+    assert decision == (True, 'quiescent:165')
 
 
 @pytest.mark.asyncio
-async def test_quiescent_when_queue_all_completed(tmp_path):
-    """165 events + only completed items in queue → conditional trigger fires."""
-    async def mock_queue_stats():
-        return {'counts': {'completed': 50}, 'oldest_pending_age_seconds': None}
+async def test_parked_rows_do_not_hold_reconciliation_off(tmp_path):
+    async with queue_holding_parked_rows(tmp_path, rows=3) as q:
+        decision = await _trigger_after_165_events(tmp_path / 'q_parked.db', q.get_stats)
 
-    buf = EventBuffer(
-        db_path=tmp_path / 'q_completed.db',
-        buffer_size_threshold=500,
-        conditional_trigger_ratio=0.33,
-        queue_stats_fn=mock_queue_stats,
-    )
-    await buf.initialize()
-    try:
-        for _ in range(165):
-            await buf.push(_make_event())
+    assert decision == (True, 'quiescent:165')
 
-        should, reason = await buf.should_trigger('test-project')
-        assert should
-        assert reason == 'quiescent:165'
-    finally:
-        await buf.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', list(WriteQueueStatus), ids=str)
+async def test_only_rows_the_workers_will_finish_hold_reconciliation_off(tmp_path, status):
+    async def one_row_of(status=status):
+        return {'counts': {status.value: 1}}
+
+    should, _ = await _trigger_after_165_events(tmp_path / 'q_status.db', one_row_of)
+
+    lets_reconciliation_run = {
+        WriteQueueStatus.PARKED, WriteQueueStatus.DEAD, WriteQueueStatus.COMPLETED,
+    }
+    assert should is (status in lets_reconciliation_run)
 
 
 @pytest.mark.asyncio
@@ -678,7 +621,7 @@ async def test_cleanup_drained(tmp_path):
         await buf.push(_make_event())  # recent
 
         # Drain all
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
 
         # Cleanup with 1h cutoff
         deleted = await buf.cleanup_drained(max_age_seconds=3600)
@@ -735,7 +678,7 @@ async def test_cleanup_drained_rolls_arrivals_up_per_hour_and_event_type(tmp_pat
             await buf.push(_make_event(
                 timestamp=hour_b, event_type=EventType.task_status_changed))
 
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
         deleted = await buf.cleanup_drained(max_age_seconds=0)
         assert deleted == 6
 
@@ -759,7 +702,7 @@ async def test_cleanup_drained_rollup_accumulates_across_sweeps(tmp_path):
         for _ in range(2):
             await buf.push(_make_event(
                 timestamp=hour, event_type=EventType.task_modified))
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
         await buf.cleanup_drained(max_age_seconds=0)
         assert await _arrival_rollup(buf) == {
             ('test-project', '2026-07-25T13', 'task_modified'): 2,
@@ -769,7 +712,7 @@ async def test_cleanup_drained_rollup_accumulates_across_sweeps(tmp_path):
         for _ in range(5):
             await buf.push(_make_event(
                 timestamp=hour, event_type=EventType.task_modified))
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
         await buf.cleanup_drained(max_age_seconds=0)
 
         assert await _arrival_rollup(buf) == {
@@ -796,7 +739,7 @@ async def test_cleanup_drained_rollup_skips_locked_projects(tmp_path):
             await buf.push(_make_event(
                 project_id='locked-project', timestamp=hour,
                 event_type=EventType.memory_added))
-        await buf.drain('locked-project')
+        await buf.drain('locked-project', run_id='R1')
 
         assert await buf.mark_run_active('locked-project') is True
         assert await buf.cleanup_drained(max_age_seconds=0) == 0
@@ -825,7 +768,7 @@ async def test_cleanup_drained_rollup_ignores_still_buffered_rows(tmp_path):
         hour = datetime(2026, 7, 25, 13, 30, tzinfo=UTC)
         await buf.push(_make_event(
             timestamp=hour, event_type=EventType.memory_added))
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
         # This one arrives after the drain and stays buffered.
         await buf.push(_make_event(
             timestamp=hour, event_type=EventType.memory_added))
@@ -864,7 +807,7 @@ async def test_cleanup_drained_is_not_blockable_by_an_unparseable_timestamp(tmp_
         hour = datetime(2026, 7, 25, 13, 30, tzinfo=UTC)
         await buf.push(_make_event(timestamp=hour, event_type=EventType.memory_added))
         await buf.push(_make_event(timestamp=hour, event_type=EventType.memory_added))
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
 
         # Corrupt one drained row's timestamp behind the buffer's back — a
         # legacy/hand-edited row is the only way this can arise, since push()
@@ -956,7 +899,7 @@ async def test_cleanup_drained_consumes_the_returning_cursor_in_bounded_chunks(
         for _ in range(3):
             await buf.push(_make_event(
                 timestamp=hour_b, event_type=EventType.memory_added))
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
 
         calls.clear()
         deleted = await buf.cleanup_drained(max_age_seconds=0)
@@ -1024,7 +967,7 @@ async def test_cleanup_drained_poison_timestamp_does_not_truncate_a_multi_chunk_
         hour = datetime(2026, 7, 25, 13, 30, tzinfo=UTC)
         for _ in range(7):
             await buf.push(_make_event(timestamp=hour, event_type=EventType.memory_added))
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
 
         # Corrupt one drained row's timestamp behind the buffer's back — same
         # recipe as test_cleanup_drained_is_not_blockable_by_an_unparseable_timestamp:
@@ -1080,7 +1023,7 @@ async def test_cleanup_drained_mid_stream_fault_rolls_the_whole_sweep_back(
         hour = datetime(2026, 7, 25, 13, 30, tzinfo=UTC)
         for _ in range(7):
             await buf.push(_make_event(timestamp=hour, event_type=EventType.memory_added))
-        await buf.drain('test-project')
+        await buf.drain('test-project', run_id='R1')
 
         # event_buffer.py does `from ...throughput import utc_hour_bucket`,
         # rebinding the name into event_buffer's own module namespace — so
@@ -1517,7 +1460,7 @@ async def test_drain_by_ids_marks_specific_events(buf):
     assert stats['size'] == 1
 
     # Drain the remaining one
-    remaining = await buf.drain('test-project')
+    remaining = await buf.drain('test-project', run_id='R2')
     assert len(remaining) == 1
     assert remaining[0].id == e2.id
 
@@ -1576,6 +1519,19 @@ async def test_drain_by_ids_stamps_run_id_for_run_scoped_restore(buf):
     assert await buf.restore_drained('test-project', run_id='R1') == 2
     assert await buf.count_buffered('test-project') == 2
     assert [e.id for e in await buf.get_drained_events('test-project', 'R2')] == [e3.id]
+
+
+@pytest.mark.parametrize(
+    'drain_path',
+    [EventBuffer.drain, EventBuffer.drain_oldest_chunk, EventBuffer.drain_by_ids],
+)
+def test_every_drain_method_requires_a_str_run_id(drain_path):
+    """An unattributed drained row is what restore_drained(include_unattributed=True)
+    folds into another run's recovery, so no drain path may produce one (task 6784).
+    A new drain method belongs both here and in restore_drained's list of drain paths."""
+    run_id = inspect.signature(drain_path).parameters['run_id']
+    assert run_id.default is inspect.Parameter.empty
+    assert get_type_hints(drain_path)['run_id'] is str
 
 
 # ── _debug_get_deferred_row tests ─────────────────────────────────────
@@ -1760,7 +1716,7 @@ async def test_mark_project_dead_letter_transitions_buffered_only(buf):
 
     await buf.push(_make_event(project_id='dark_factory'))
     # Drain that one 'dark_factory' event so we have a 'drained' row.
-    dark_events = await buf.drain('dark_factory')
+    dark_events = await buf.drain('dark_factory', run_id='R1')
     assert len(dark_events) == 1, 'Expected 1 drained dark_factory event'
 
     # Push one more 'dark_factory' buffered event (stays buffered).
@@ -1930,80 +1886,9 @@ async def test_get_drained_events_reads_run_scoped_without_restoring(buf):
 
 
 @pytest.mark.asyncio
-async def test_mark_drained_run_id_attributes_pre_drained_events_to_a_run(buf):
-    """mark_drained_run_id lets an already-drained (NULL-attributed) row be
-    retroactively attributed to the run about to process it — run_full_cycle's
-    attribution of caller-supplied events."""
-    events = [_make_event() for _ in range(4)]
-    for e in events:
-        await buf.push(e)
-
-    # drain() with no run_id — rows land 'drained' with NULL drained_by_run_id.
-    drained = await buf.drain('test-project')
-    assert len(drained) == 4
-    id1, id2, id3, id4 = (e.id for e in events)
-
-    # Attribute a subset to run 'RX'.
-    updated = await buf.mark_drained_run_id('test-project', [id1, id2], 'RX')
-    assert updated == 2
-
-    # restore_drained(run_id='RX') restores exactly that subset...
-    restored_rx = await buf.restore_drained('test-project', run_id='RX')
-    assert restored_rx == 2
-
-    # ...and id3/id4 (never attributed) remain 'drained'.
-    async def _status(event_id: str) -> str:
-        async with buf._require_access().connection.execute(
-            'SELECT status, drained_by_run_id FROM event_buffer WHERE id = ?',
-            (event_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
-        return row['status']
-
-    assert await _status(id3) == 'drained'
-    assert await _status(id4) == 'drained'
-
-    # A bogus id (no matching row) is silently ignored — no error, and the
-    # rowcount reflects only ids that actually matched a 'drained' row.
-    ignored = await buf.mark_drained_run_id('test-project', ['bogus-id-xyz'], 'RY')
-    assert ignored == 0
-
-    # Empty id list is a no-op.
-    assert await buf.mark_drained_run_id('test-project', [], 'RZ') == 0
-
-    # A currently-'buffered' (not 'drained') id is silently ignored: id1 was
-    # already restored to 'buffered' above by the restore_drained(run_id='RX')
-    # call, so attempting to (re-)attribute it now must not match.
-    assert await _status(id1) == 'buffered'
-    reattribute_buffered = await buf.mark_drained_run_id('test-project', [id1], 'RQ')
-    assert reattribute_buffered == 0, (
-        'mark_drained_run_id must not touch a row that is not currently drained'
-    )
-
-    # Attribute id3 to run 'RY' — a call naming id3 legitimately re-stamps it.
-    updated_id3 = await buf.mark_drained_run_id('test-project', [id3], 'RY')
-    assert updated_id3 == 1
-    assert await _status(id3) == 'drained'
-
-    # A DIFFERENT (non-matching, i.e. id3 not included) call for another run_id
-    # must not overwrite id3's existing 'RY' attribution.
-    await buf.mark_drained_run_id('test-project', [id4], 'RW')
-    async with buf._require_access().connection.execute(
-        'SELECT drained_by_run_id FROM event_buffer WHERE id = ?', (id3,)
-    ) as cursor:
-        row = await cursor.fetchone()
-    assert row['drained_by_run_id'] == 'RY', (
-        "id3's run attribution must survive a call that does not name id3"
-    )
-
-    # And restore_drained(run_id='RY') now restores exactly id3.
-    restored_ry = await buf.restore_drained('test-project', run_id='RY')
-    assert restored_ry == 1
-    assert await _status(id4) == 'drained'
-
-
-@pytest.mark.asyncio
-async def test_restore_drained_include_unattributed_sweeps_null_rows_for_recovered_run(buf):
+async def test_restore_drained_include_unattributed_sweeps_null_rows_for_recovered_run(
+    buf, buf_db_path,
+):
     """include_unattributed=True additionally restores drained_by_run_id IS
     NULL rows (pre-task-2711 leftovers, drained before drains stamped run
     attribution) when recovering a specific run — closing the upgrade-
@@ -2018,13 +1903,12 @@ async def test_restore_drained_include_unattributed_sweeps_null_rows_for_recover
         await buf.push(e)
     await buf.drain('test-project', run_id='orphan-run')
 
-    # Pre-task-2711 leftovers: drained with NO run_id, so drained_by_run_id
-    # is NULL — simulates events drained by the old code before this
-    # upgrade, which an exact-match run-scoped restore alone would never
-    # restore.
+    # Pre-task-2711 leftovers, seeded as a pre-task-2711 process left them:
+    # drained with drained_by_run_id NULL, which an exact-match run-scoped
+    # restore alone would never restore.
     for e in events_legacy_null:
         await buf.push(e)
-    await buf.drain('test-project')
+    assert drain_unattributed(buf_db_path, 'test-project') == 2
 
     # A different, concurrent run's drained events must survive.
     for e in events_concurrent:
@@ -2055,18 +1939,19 @@ async def test_restore_drained_include_unattributed_sweeps_null_rows_for_recover
 
 
 @pytest.mark.asyncio
-async def test_restore_drained_default_excludes_unattributed_rows(buf):
+async def test_restore_drained_default_excludes_unattributed_rows(buf, buf_db_path):
     """Without include_unattributed (the default), a run-scoped restore must
-    NOT touch NULL-attributed rows — locks in the exact-match contract relied
-    on by test_mark_drained_run_id_attributes_pre_drained_events_to_a_run."""
+    NOT touch NULL-attributed rows — locks in the exact-match contract a live
+    run's own restore relies on to leave every other run's rows drained."""
     events_run = [_make_event()]
     events_null = [_make_event()]
     for e in events_run:
         await buf.push(e)
     await buf.drain('test-project', run_id='R1')
+    # Seeded as a pre-task-2711 process left it: drained with no run stamp.
     for e in events_null:
         await buf.push(e)
-    await buf.drain('test-project')
+    assert drain_unattributed(buf_db_path, 'test-project') == 1
 
     restored = await buf.restore_drained('test-project', run_id='R1')
     assert restored == 1

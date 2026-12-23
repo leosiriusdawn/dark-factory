@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _edge_detail_builder import edge_detail
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import STAGE_REPORT_SCHEMA, StageResult
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.server.recon_report import ReconReportState
+from reconciliation.stage_builders import build_stage, run_stage
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
@@ -46,8 +52,8 @@ class _StubStage(BaseStage):
     def get_report_schema(self) -> dict:
         return STAGE_REPORT_SCHEMA
 
-    async def assemble_payload(self, events, watermark, prior_reports) -> str:
-        return 'test payload'
+    async def assemble_payload(self, events, watermark, prior_reports, run) -> PayloadResult[Any]:
+        return PayloadResult(text='test payload', stats={})
 
 
 def _make_stub_stage(
@@ -55,12 +61,13 @@ def _make_stub_stage(
     recon_report_state: ReconReportState,
 ) -> _StubStage:
     config = ReconciliationConfig()
-    stage = _StubStage(
-        stage_id,
-        AsyncMock(),  # memory_service
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
+    stage = build_stage(
+        _StubStage,
+        stage_id=stage_id,
+        memory_service=AsyncMock(),
+        taskmaster=AsyncMock(),
+        journal=AsyncMock(),
+        config=config,
         scope=_scope(_PROJECT_ID, _PROJECT_ROOT),
         recon_report_port=8003,
         recon_report_state=recon_report_state,
@@ -82,10 +89,9 @@ def _build_state_with_service_mocks() -> ReconReportState:
             {'uuid': 'ent-uuid-1111-1111-111111111111', 'name': 'TaskEntity'},
         ]
     })
-    # cite_edge: returns a fact dict
-    memory_service.get_edge = AsyncMock(return_value={
-        'fact': 'task was completed on 2026-01-01',
-    })
+    memory_service.get_edge = AsyncMock(
+        return_value=edge_detail(fact='task was completed on 2026-01-01'),
+    )
     # cite_memory: returns a metadata fingerprint string
     memory_service.get_memory = AsyncMock(return_value='fingerprint-abc123')
 
@@ -279,7 +285,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage1_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assert isinstance(report.items_flagged, list)
         assert len(report.items_flagged) == 1, (
@@ -308,7 +314,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage2_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assert len(report.items_flagged) == 2
 
@@ -335,7 +341,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage3_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assert len(report.items_flagged) == 1
         item = report.items_flagged[0]
@@ -364,7 +370,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage1_agent(state),
         ):
-            await stage.run([], watermark, [], run_id=_RUN_ID)
+            await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assembled = state.get_assembled_report(_RUN_ID, StageId.memory_consolidator.value)
         assert assembled is not None
@@ -384,7 +390,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage3_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         import json
         serialized = json.dumps(report.items_flagged)
@@ -403,7 +409,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage1_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assert report.started_at is not None
         assert report.completed_at is not None

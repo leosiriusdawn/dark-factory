@@ -30,6 +30,8 @@ from orchestrator.plan_descope import (
     RESCOPED_NOTE_KEY,
 )
 
+pytestmark = pytest.mark.medium
+
 _ENTRY_KEYS = {'step_id', 'commit', 'disposition', 'authority', 'note'}
 _NOTE = 'superseded by the ratified code-only scope'
 
@@ -61,7 +63,7 @@ def _record(artifacts: TaskArtifacts, **overrides) -> dict:
 
 
 def _plan_bytes(artifacts: TaskArtifacts) -> bytes:
-    return (artifacts.root / 'plan.json').read_bytes()
+    return (artifacts.artifact_path('plan.json')).read_bytes()
 
 
 class TestRecordDescopedStep:
@@ -89,6 +91,7 @@ class TestRecordDescopedStep:
 
     def test_rescoped_by_is_the_agent_session_sidecar(self, artifacts):
         _seed_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-1')
         artifacts.write_agent_session('claude-sess-1', 'architect', '2026-10-30T07:00:00+00:00')
 
@@ -98,6 +101,7 @@ class TestRecordDescopedStep:
 
     def test_rescoped_by_falls_back_to_the_plan_session_id(self, artifacts):
         _seed_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-1')
 
         _record(artifacts)
@@ -194,6 +198,7 @@ class TestStampingLeavesTheRecordAlone:
         _record(artifacts)
         before = json.dumps({key: artifacts.read_plan()[key] for key in DESCOPE_PLAN_KEYS})
 
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-2', task_text_fp='tfp:abc')
         artifacts.bump_revalidation_stamp('orch-sess-3')
 

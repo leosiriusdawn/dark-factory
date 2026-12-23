@@ -65,6 +65,7 @@ from typing import Any
 
 from shared.secret_env import secret_env_values
 from shared.secret_redaction import Needle, RedactionError, redact_in_place, redaction_needles
+from shared.transcript import transcript_path
 
 logger = logging.getLogger(__name__)
 
@@ -671,7 +672,7 @@ def durable_archive_path(
     Contract (plans/session-resume-eligibility-seam-prd.md §8):
 
     * **I-A total** — never raises, for any input. Modelled on
-      :func:`shared.cli_invoke._resolve_transcript_path`: one blanket
+      :func:`shared.transcript.transcript_path`: one blanket
       ``except Exception`` → ``None``, not an enumeration of ``OSError``
       subclasses. Callers on the dispatch path (the orchestrator's
       session-resume guard and its fallback emit) lean on that totality to
@@ -681,14 +682,16 @@ def durable_archive_path(
       assumed, so a session archived from one worktree lane is still found
       after re-dispatch into a different lane.
     * **I-C format-agnostic** — matches both the gzipped ``.jsonl.gz`` shape
-      and the plain ``.jsonl`` shape task 3618 moves to, so the cutover needs
+      and the plain ``.jsonl`` shape task 3618 moved to, so the cutover needs
       no flag day and this locator carries no dependency on it.
     * **I-D read-only** — glob and ``stat`` only. Nothing is created, moved,
       deleted or decompressed here; *restoration* is task 3578's, under task
       3619's archive-before-delete guard.
     * **I-E sole locator** — this is the only session-id-keyed lookup into the
       archive. Consumers call it rather than re-deriving the layout, so the
-      producer and every reader cannot drift (INV-5).
+      producer and every reader cannot drift (INV-5). It keys on the exact
+      session id by decision, not omission: no task-level most-recent
+      fallback (PRD decision D10).
     * **I-F deterministic** — when several lanes archived the same session,
       the newest-mtime match wins, with a stable tiebreak.
 
@@ -703,17 +706,19 @@ def durable_archive_path(
         archive_root = Path(archive_root)
         task_id = str(task_id)
         session_id = str(session_id)
-        # Two load-bearing details in this one line:
+        # Three load-bearing details in this one line:
+        #   * the task_id is joined, not globbed, so it matches literally and
+        #     only that key's own subtree is walked;
         #   * the trailing `*` on `.jsonl*` spans task 3618's gzip drop — it
-        #     matches today's `.jsonl.gz` AND tomorrow's plain `.jsonl`, so the
-        #     cutover needs no flag day and this locator no dependency on it;
+        #     matches the historical `.jsonl.gz` AND the current plain `.jsonl`,
+        #     so the cutover needed no flag day and this locator no dependency on it;
         #   * `is_file()` excludes the SUBAGENT directory, which _archive_one
-        #     names for the session itself (`<enc>/<sid>/subagents/agent-*.gz`).
+        #     names for the session itself (`<enc>/<sid>/subagents/agent-*.jsonl`).
         #     That dir carries no `.jsonl` suffix so the pattern misses it by
         #     luck today; the filter makes returning a directory as "the
         #     transcript" structurally impossible, not incidentally avoided.
         matches = [
-            p for p in archive_root.glob(f'{task_id}/*/{session_id}.jsonl*') if p.is_file()
+            p for p in (archive_root / task_id).glob(f'*/{session_id}.jsonl*') if p.is_file()
         ]
         if not matches:
             return None
@@ -732,7 +737,7 @@ def durable_archive_path(
         # enforced, so a miss and a race degrade to the same answer.
         return max(matches, key=lambda p: (p.stat().st_mtime, str(p)))
     except Exception as exc:
-        # I-A: one blanket swallow, mirroring cli_invoke._resolve_transcript_path
+        # I-A: one blanket swallow, mirroring shared.transcript.transcript_path
         # rather than enumerating OSError subclasses — the whole point of the
         # contract is that NOTHING escapes, which is what lets the orchestrator's
         # session-resume guard and its fallback emit stay total on the dispatch
@@ -747,9 +752,9 @@ def durable_archive_path(
         # GC unlinking mid-lookup), or a non-coercible id from a caller bug.
         # Each of those is a real breakage an operator should see, so silence or
         # DEBUG here would be exactly the silent degradation design-invariants
-        # INV-2/INV-4 forbid — and shared/tests/test_silent_fallthrough_gate.py
+        # INV-2/INV-4 forbid — and tests/repo_guards/test_silent_fallthrough_gate.py
         # enforces that for new code (its baseline allowlist is a burn-down
-        # ratchet for pre-existing sites like _resolve_transcript_path, not a
+        # ratchet for pre-existing sites like transcript_path, not a
         # hatch new code may add to). Structured extra=, matching the shape
         # _record_failure already emits, so both archive-side failure signals
         # are greppable the same way.
@@ -826,19 +831,6 @@ def restore_archived_transcript(
     raise. The orchestrator's arm site is currently the sole production
     caller, making this an additive seam rather than a migration.
     """
-    # Imported lazily, NOT at module scope: transcript_archive is a leaf on the
-    # PURE_STDLIB_LEAVES contract and cli_invoke is a heavy sibling, so a
-    # module-level edge here would drag it into every archival import.
-    #
-    # _resolve_transcript_path, not its transcript_exists wrapper, and that is
-    # deliberate rather than a reach past the underscore: transcript_exists IS
-    # `_resolve_transcript_path(...) is not None` (cli_invoke.py:403), so this
-    # is the SAME single-homed locator the CLI guard, the harness eligibility
-    # guard and the cap-hit precedent all key on — it simply also yields the
-    # path the no-clobber branch has to return, without globbing twice for one
-    # answer.
-    from shared.cli_invoke import _resolve_transcript_path
-
     try:
         archived = durable_archive_path(archive_root, task_id, session_id)
         if archived is None:
@@ -856,7 +848,7 @@ def restore_archived_transcript(
         # predicate the CLI and the resume guards use, not on the destination
         # path: the live copy may sit under a different encoded-cwd dir than
         # the archive's, and it is still the one to keep.
-        live = _resolve_transcript_path(config_dir, session_id)
+        live = transcript_path(config_dir, session_id)
         if live is not None:
             return live
 

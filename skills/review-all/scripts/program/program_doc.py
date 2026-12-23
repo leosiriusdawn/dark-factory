@@ -13,22 +13,22 @@ from __future__ import annotations
 import argparse
 import enum
 import json
-import os
 import string
 import sys
-import tempfile
 import types
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import atomic_write
 import program_facts
 import questions
 import run_cli
 import state
+import triage
 from program_facts import HomeRead, ProgramState, StoreFacts
 
 
@@ -345,27 +345,14 @@ def _report_refusal(check: HeadingCheck, published: Path, *, exists: bool) -> No
     print('nothing written', file=sys.stderr)
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    """Write *path* through a temp file in its existing directory, so a reader never sees half of it."""
-    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
-    try:
-        with os.fdopen(handle, 'wb') as out:
-            out.write(data)
-        os.chmod(temp, 0o644)
-        os.replace(temp, path)
-    except BaseException:
-        Path(temp).unlink(missing_ok=True)
-        raise
-
-
 def _write_render(home: HomeRead, text: str) -> Path:
     """The snapshot first and the doc last, so a freshly written doc means its snapshot is complete."""
     run_home, program = home.run.home, home.run.program
     run_home.render_state_dir.mkdir(parents=True, exist_ok=True)
     for name, data in home.files.items():
-        _write_atomic(run_home.render_state_dir / name, data)
+        atomic_write.write(run_home.render_state_dir / name, data)
     doc = run_home.render_doc(program)
-    _write_atomic(doc, text.encode('utf-8'))
+    atomic_write.write(doc, text.encode('utf-8'))
     return doc
 
 
@@ -454,14 +441,19 @@ def _refuse_missing_parents(copies: Sequence[Copy], made: Path) -> None:
                                    'nothing published')
 
 
-def copy_plan(render: Render) -> tuple[Copy, ...]:
+def copy_plan(render: Render, into: Path | None = None) -> tuple[Copy, ...]:
     """Every copy publish makes, in the order it makes them, each refusal checked before any is made.
 
+    Each lands at its project_root-relative path under *into*, project_root itself when None.
     The program doc comes last, so a published doc that changed means every copy before it landed.
     """
     run, program = render.home.run, render.home.run.program
-    if not Path(program.project_root).is_dir():
+    project_root = Path(program.project_root)
+    if not project_root.is_dir():
         raise state.StateError(f'project_root {program.project_root} is not a directory; nothing published')
+    root = project_root if into is None else into
+    if not root.is_dir():
+        raise state.StateError(f'--into {root} is not a directory; nothing published')
     snapshot = state.snapshot_dir(program)
     copies = [
         *(Copy(run.home.render_state_dir / name, snapshot / name, 'the snapshot')
@@ -469,9 +461,15 @@ def copy_plan(render: Render) -> tuple[Copy, ...]:
         *(copy for stream in program.stream_ids for copy in _drafts(run, stream)),
         Copy(render.doc, state.published_doc(program), 'the program doc'),
     ]
+    copies = [replace(copy, destination=_rebased(copy.destination, project_root, root)) for copy in copies]
     _refuse_clashes(copies)
-    _refuse_missing_parents(copies, snapshot)
+    _refuse_missing_parents(copies, _rebased(snapshot, project_root, root))
     return tuple(copies)
+
+
+def _rebased(path: Path, project_root: Path, root: Path) -> Path:
+    """*path*, under *project_root*, at the same relative path under *root*."""
+    return root / path.relative_to(project_root)
 
 
 def _checkout_path(copy: Copy, root: Path) -> str:
@@ -483,7 +481,7 @@ def _copy_all(copies: Sequence[Copy], root: Path) -> None:
     made: list[Copy] = []
     try:
         for copy in copies:
-            _write_atomic(copy.destination, copy.source.read_bytes())
+            atomic_write.write(copy.destination, copy.source.read_bytes())
             made.append(copy)
     except OSError as failed:
         copied = ', '.join(_checkout_path(copy, root) for copy in made) or 'nothing'
@@ -496,12 +494,14 @@ def _publish(args: argparse.Namespace) -> Exit:
     render = _checked_render(args)
     if render is None:
         return Exit.REFUSED
-    copies = copy_plan(render)
     program = render.home.run.program
-    root = Path(program.project_root)
-    state.snapshot_dir(program).mkdir(exist_ok=True)
+    root = Path(program.project_root) if args.into is None else Path(args.into)
+    copies = copy_plan(render, root)
+    _rebased(state.snapshot_dir(program), Path(program.project_root), root).mkdir(exist_ok=True)
     _copy_all(copies, root)
-    print(f'published {len(copies)} paths into {root}; commit them with one git commit --only')
+    print(f'published {len(copies)} paths into {root}; land them as one docs change through the '
+          'merge queue (/merge-queue from that worktree on dark-factory; another project by its own '
+          'docs rule)')
     for copy in copies:
         print(_checkout_path(copy, root))
     print(f'store read {render.store.measured_at}')
@@ -557,54 +557,47 @@ def _roster(args: argparse.Namespace) -> Exit:
     return Exit.DONE
 
 
-SCREEN_SIZE = 4
-CLOSING_BLOCK = 'lead_rulable — one uncontested yes/no block'
 NOTHING_PENDING = 'nothing pending'
+UNTRIAGED = '[untriaged]'
 
 
-def _draft(run: run_cli.Run, stream: str) -> str:
+def draft_path(run: run_cli.Run, stream: str) -> str:
+    """Where *stream*'s draft PRD lives in the home, or why there is none."""
     prd_path = run.views[stream].prd_path
     if prd_path is None:
         return f'no PRD is recorded for {stream}'
     return str(draft_copy(run, stream, PurePosixPath(prd_path).name).source)
 
 
-def _sitting_item(run: run_cli.Run, question: questions.RecordedQuestion) -> list[str]:
+def _sitting_item(run: run_cli.Run, question: questions.RecordedQuestion, *, untriaged: bool) -> list[str]:
     """One item in the shape the sitting puts it: the question, its options, recommendation and draft."""
+    marks = f'[{question.source}]' + (f' {UNTRIAGED}' if untriaged else '')
     return [
-        f'{question.ref} [{question.source}] {_line(question.question)}',
+        f'{question.ref} {marks} {_line(question.question)}',
         f'  options: {" · ".join(map(_line, question.options)) or NONE}',
         f'  recommendation: {_line(question.recommendation)}',
-        f'  draft: {_draft(run, question.ref.stream)}',
+        f'  draft: {draft_path(run, question.ref.stream)}',
     ]
 
 
-def _wave_streams(run: run_cli.Run, wave: int) -> frozenset[str]:
-    waves = state.waves(run.views)
-    streams = frozenset(stream for stream, number in waves.items() if number == wave)
-    if not streams:
-        known = ', '.join(map(str, sorted(set(waves.values()))))
-        raise state.StateError(f'wave {wave} is no wave of {run.program.run_id}; its waves are {known}')
-    return streams
+def _for_lead_entry(row: triage.TriageRow) -> str:
+    if row.class_ is triage.TriageClass.DUPLICATE:
+        return f'{row.ref} (duplicate of {row.twin})'
+    return f'{row.ref} ({row.class_})'
 
 
 def _sitting_lines(home: HomeRead, wave: int) -> list[str]:
     run = home.run
-    streams = _wave_streams(run, wave)
-    pending = [q for q in program_facts.pending_questions(home) if q.ref.stream in streams]
-    if not pending:
+    scope = triage.read_scope(home, wave)
+    human = scope.human_questions
+    if not human and not scope.for_lead:
         return [NOTHING_PENDING]
-    screened = [q for q in pending if not q.lead_rulable]
-    lead_rulable = [q for q in pending if q.lead_rulable]
-    screens = [screened[i:i + SCREEN_SIZE] for i in range(0, len(screened), SCREEN_SIZE)]
-    lines = [f'sitting wave {wave}: {len(screened)} pending on {len(screens)} screen(s), '
-             f'{len(lead_rulable)} lead_rulable']
-    for number, screen in enumerate(screens, 1):
-        lines.append(f'screen {number} of {len(screens)}')
-        lines += [line for question in screen for line in _sitting_item(run, question)]
-    if lead_rulable:
-        lines.append(CLOSING_BLOCK)
-        lines += [line for question in lead_rulable for line in _sitting_item(run, question)]
+    lines = [f'sitting wave {wave}: {len(human)} for the human, {len(scope.untriaged)} untriaged, '
+             f'{len(scope.for_lead)} for the lead']
+    for question in human:
+        lines += _sitting_item(run, question, untriaged=question.ref in scope.untriaged)
+    if scope.for_lead:
+        lines.append('for the lead: ' + ', '.join(map(_for_lead_entry, scope.for_lead)))
     return lines
 
 
@@ -725,7 +718,7 @@ def _handoff(args: argparse.Namespace) -> Exit:
     extra = _record_extra(Path(program.project_root) / program.record_path)
     if isinstance(extra, str):
         print(f'warning: {extra}; HANDOFF.md says so under Inherited duties', file=sys.stderr)
-    _write_atomic(home.run.home.handoff, handoff_text(home, store, extra).encode('utf-8'))
+    atomic_write.write(home.run.home.handoff, handoff_text(home, store, extra).encode('utf-8'))
     print(f'wrote {home.run.home.handoff}')
     print(f'store read {store.measured_at}')
     return Exit.DONE
@@ -776,12 +769,16 @@ def _parser() -> argparse.ArgumentParser:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--publish', action='store_true',
                        help='render, then copy the doc, its snapshot and every prds/<S>/ file '
-                            'into the checkout and list the paths for one commit')
+                            'into the checkout and list the paths for one docs landing')
+    parser.add_argument('--into', type=Path, metavar='PATH',
+                        help='with --publish, the checkout to publish into (on dark-factory the '
+                             "session's own worktree on a branch); default: the program's project_root")
     modes.add_argument('--roster', action='store_true',
                        help='print one line per stream, each unreleased held leaf and the gate')
     modes.add_argument('--sitting', type=int, metavar='WAVE',
-                       help="print WAVE's pending design questions as screens of "
-                            f'{SCREEN_SIZE}; reads the run home only, never the store')
+                       help="print WAVE's pending design questions for the human from the triage "
+                            'record, and name the points for the lead; reads the run home only, '
+                            'never the store')
     modes.add_argument('--handoff', action='store_true',
                        help="write the home's HANDOFF.md for a successor lead")
     return parser
@@ -793,6 +790,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode = _selected(args)
     if not mode.renders and (args.template is not None or args.allow_drop):
         parser.error('--template and --allow-drop go only with a render or --publish')
+    if args.into is not None and mode.flag != 'publish':
+        parser.error('--into goes only with --publish')
     try:
         return mode.body(args)
     except (state.StateError, OSError) as failed:

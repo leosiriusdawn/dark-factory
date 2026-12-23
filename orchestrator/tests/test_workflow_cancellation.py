@@ -57,8 +57,10 @@ from _workflow_helpers import (
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow_types import (
     CancellationScope,
     TerminalReport,
@@ -67,6 +69,8 @@ from orchestrator.workflow_types import (
     WorkflowState,
     outcome_allows_status,
 )
+
+pytestmark = pytest.mark.medium
 
 
 def _make_recording_on_terminal(
@@ -671,6 +675,7 @@ class TestRunSingleCatchHardCancel:
         # registered slot task).
         run_task.cancel()
         report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.CANCELLED)
+        assert report.hard_cancelled is True
 
         # The live scheduler row was claimed 'in-progress' by
         # _setup_worktree_and_artifacts and never advanced (no terminal
@@ -707,7 +712,6 @@ class TestCancelFromMergeDeferred:
         async def _release_lane(_task_id: str) -> bool:
             return True
 
-        workflow._stop_claimant_heartbeat = _noop_async  # type: ignore[method-assign]
         workflow._steward = SimpleNamespace(stop=_noop_async)
         workflow._maybe_cleanup_done_worktree = _noop_async  # type: ignore[method-assign]
         workflow._cleanup_config_dir = lambda *_a, **_k: None  # type: ignore[method-assign]
@@ -783,7 +787,7 @@ class TestCancelFromMergeDeferred:
 # Exercises _on_terminal_cleanups() directly (no run()/_drive() involved) —
 # a real TaskWorkflow (config/git_ops/task_assignment fixtures shared with
 # step-07 above), its .state staged directly (the setter bypasses transition
-# validation), and the five cleanup targets replaced with spies that append
+# validation), and the four cleanup targets replaced with spies that append
 # their name to a shared `calls` log. This pins the 1:1 replacement of the
 # deleted exc_info `_hard_cancel` skip: release iff
 # `kind != 'hard' and not _worktree_external and (kind is not None or
@@ -799,9 +803,6 @@ class TestOnTerminalCleanups:
     kind-aware lane-release guard."""
 
     def _wire_spies(self, workflow, calls: list[str]) -> None:
-        async def _heartbeat() -> None:
-            calls.append('stop_claimant_heartbeat')
-
         async def _steward_stop() -> None:
             calls.append('stop_steward')
 
@@ -815,7 +816,6 @@ class TestOnTerminalCleanups:
             calls.append('release_lane')
             return True
 
-        workflow._stop_claimant_heartbeat = _heartbeat  # type: ignore[method-assign]
         workflow._steward = SimpleNamespace(stop=_steward_stop)
         workflow._maybe_cleanup_done_worktree = _cleanup_worktree  # type: ignore[method-assign]
         workflow._cleanup_config_dir = _cleanup_config  # type: ignore[method-assign]
@@ -831,7 +831,7 @@ class TestOnTerminalCleanups:
         git_ops,
         task_assignment,
     ):
-        """A genuine DONE exit (kind=None): all five run, in order, release fires."""
+        """A genuine DONE exit (kind=None): all four run, in order, release fires."""
         stub = AgentStub()
         workflow, _scheduler = _build_workflow(config, git_ops, task_assignment, stub)
         workflow.state = WorkflowState.DONE
@@ -841,7 +841,6 @@ class TestOnTerminalCleanups:
         await self._run_cleanups(workflow, None)
 
         assert calls == [
-            'stop_claimant_heartbeat',
             'stop_steward',
             'cleanup_done_worktree',
             'release_lane',
@@ -866,14 +865,13 @@ class TestOnTerminalCleanups:
         await self._run_cleanups(workflow, None)
 
         assert calls == [
-            'stop_claimant_heartbeat',
             'stop_steward',
             'cleanup_done_worktree',
             'release_lane',
             'cleanup_config_dir',
         ]
 
-    async def test_kind_hard_skips_lane_release_but_other_four_still_run(
+    async def test_kind_hard_skips_lane_release_but_other_three_still_run(
         self,
         config,
         git_ops,
@@ -891,7 +889,6 @@ class TestOnTerminalCleanups:
 
         assert 'release_lane' not in calls
         assert calls == [
-            'stop_claimant_heartbeat',
             'stop_steward',
             'cleanup_done_worktree',
             'cleanup_config_dir',
@@ -1012,7 +1009,8 @@ class TestSoftCancelCoversNewAwait:
         # Mirrors a human release_workflow / watcher-triggered soft-cancel
         # arriving while wedged on a wait _await_cancellable never sees.
         workflow._cancel_event.set()
-        await _assert_cancel_report(run_task, workflow, WorkflowOutcome.SOFT_CANCELLED)
+        report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.SOFT_CANCELLED)
+        assert report.hard_cancelled is False
 
         assert release_calls == ['42'], (
             'kind=soft must release the lane even from a still-working state'
@@ -1176,6 +1174,8 @@ def _make_harness_for_run_slot() -> Harness:
     h._merge_queue = None  # type: ignore[assignment]
     h._merge_worker = None
     h._merge_inflight_registry = None  # type: ignore[assignment]
+    h._task_verify_dispatcher = MagicMock()
+    h._verify_cache = MagicMock()
     h.cost_store = None
     h._run_store = None
     h._run_id = None
@@ -1235,7 +1235,7 @@ class TestHarnessSyntheticCancelRetirement:
             mock_wf.run = _wedge
             mock_wf_cls.return_value = mock_wf
 
-            wrapper_task = asyncio.create_task(h._run_slot(assignment, sem))
+            wrapper_task = asyncio.create_task(h._run_slot(assignment, SlotLease(assignment.task_id, h.scheduler, sem)))
 
             # Poll until _run_slot registers itself in _workflow_slot_tasks.
             # task 3307: monotonic-deadline poll (house idiom, e.g.

@@ -14,7 +14,8 @@ real producer and asserts byte equality with the checked-in golden:
   ``orchestrator/src/orchestrator/lane_lifecycle.py::LaneState``, in enum order,
   framed by this module as an indent-2 JSON list with a trailing newline;
 - ``plan.json``: the bytes ``orchestrator/src/orchestrator/mcp/plan_tools.py::create_server``'s
-  tools persist through ``orchestrator/src/orchestrator/artifacts.py::TaskArtifacts``.
+  tools persist through ``orchestrator/src/orchestrator/artifacts.py::TaskArtifacts``,
+  with plan_tools' clock held at ``GOLDEN_PLAN_CLOCK`` so the step stamps are fixed.
 
 Refresh procedure. Never hand-edit a golden. When a deliberate serialiser change
 turns this module red, copy the produced bytes named in the failure message over
@@ -24,6 +25,7 @@ the golden. Then copy every golden byte-for-byte into reify's
 """
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -55,7 +57,7 @@ GOLDEN_PLAN_ANALYSIS = 'Fixed analysis for the golden plan record.'
 GOLDEN_PLAN_FILES = ['orchestrator/src/example.py', 'orchestrator/tests/test_example.py']
 PREREQ_COMMIT = 'a1' * 20
 STEP_COMMIT = 'b2' * 20
-
+GOLDEN_PLAN_CLOCK = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
 GOLDEN_PLAN_CALLS: list[tuple[str, dict[str, object]]] = [
     (
         'create_plan',
@@ -102,12 +104,13 @@ def _assert_matches_golden(name: str, produced: bytes, scratch: Path) -> None:
 async def _produce_plan_bytes(worktree: Path) -> bytes:
     worktree.mkdir()
     artifacts = TaskArtifacts(worktree)
-    server = plan_tools.create_server(artifacts)
+    artifacts.task_root.mkdir(parents=True)
+    server = plan_tools.create_server(artifacts, added_at_clock=lambda: GOLDEN_PLAN_CLOCK)
     async with Client(server) as client:
         for tool, arguments in GOLDEN_PLAN_CALLS:
             result = await client.call_tool(tool, arguments)
             assert result.data['status'] == 'ok', f'{tool} refused: {result.data!r}'
-    return (artifacts.root / 'plan.json').read_bytes()
+    return artifacts.artifact_path('plan.json').read_bytes()
 
 
 def test_lane_state_golden_is_lane_record_to_json(tmp_path):

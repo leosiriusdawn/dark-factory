@@ -1,0 +1,18 @@
+{
+  "task_id": "5245",
+  "reason": "task 5245: snapshot/heartbeat report a verify the merger runs inline; net-additive held-verify rows and verify_in_progress fallback",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1525,
+      "current": 1529
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5820,
+      "current": 5824
+    }
+  ]
+}

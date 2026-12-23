@@ -1,8 +1,7 @@
 """Contract tests for the shared escalation HTTP call helper (``_escalation_http``).
 
-``_escalation_http`` is the SINGLE construction site of the
-``X-Escalation-Levels`` / ``X-Escalation-Identity`` capability headers across
-``escalation/tests/`` (INV-5; task 3736 deduped the server-lifecycle half into
+``_escalation_http`` is the SINGLE call site of the ``LEVELS_HEADER`` /
+``IDENTITY_HEADER`` capability headers across ``escalation/tests/`` (INV-5; task 3736 deduped the server-lifecycle half into
 ``conftest.py``, task 4345 this call half). Because every other module reaches
 the wire protocol only through it, a silent regression here would flip the
 meaning of ~25 capability-guard tests and the C1-C4 status-authority cells at
@@ -32,32 +31,28 @@ from pathlib import Path
 import pytest
 from _escalation_http import capability_headers, escalation_http_call
 
-from escalation.models import Escalation
+from escalation.models import IDENTITY_HEADER, LEVELS_HEADER, Escalation
 
-# The capability headers whose construction must live in exactly one module.
-_CAPABILITY_HEADER_NAMES = frozenset({'X-Escalation-Levels', 'X-Escalation-Identity'})
+pytestmark = pytest.mark.medium
 
-# Modules the INV-5 scan below skips, as paths relative to ``escalation/tests/``
+# The capability header names no test module may spell as a literal (C6): they
+# have one home, escalation/src/escalation/models.py. These are the exact
+# title-case wire spellings only. The lower-case keys parse_caller_identity
+# looks up (fastmcp's get_http_headers folds names) still appear as literals in the
+# monkeypatched get_http_headers dicts of test_server.py and
+# test_level_forbidden_audit.py; S2's repo-wide C6 scan (task 9760 lineage)
+# owns those. A rename of either constant still fails them, so they cannot
+# drift silently.
+_CAPABILITY_HEADER_NAMES = frozenset({LEVELS_HEADER, IDENTITY_HEADER})
+
+# Modules the C6 scan below skips, as paths relative to ``escalation/tests/``
 # (for a top-level module that is just its basename).
 #
-# This module is exempt from its own scan -- not a loophole.
-# ``TestCapabilityHeaders`` asserts exact equality against dict literals naming
-# both headers (``== {'X-Escalation-Levels': '0,1'}``), which the scan cannot
-# distinguish from construction. Those literals are the PIN, not a drift risk:
-# they are the deliberate INDEPENDENT restatement of the wire contract.
-# Rewriting them to reference the helper's own output to satisfy the scan would
-# make the test follow a rename anywhere and go green on a break -- exactly the
-# failure ``_escalation_http``'s docstring refuses when it keeps the header
-# names as literals rather than importing the server constants.
-#
-# So the SET is the extension point, deliberately: a future module that also
-# needs an independent restatement of the wire contract belongs here, with a
-# comment saying why. It does not belong rewritten to assert against
-# ``capability_headers``' own output -- that would couple the new pin to the
-# implementation it exists to check. Every module that could carry a drifting
-# SECOND COPY is still scanned.
-_THIS_MODULE = Path(__file__).name
-_EXEMPT_MODULES = frozenset({_THIS_MODULE})
+# The one entry is the single INDEPENDENT pin of the external wire names:
+# deployed MCP configs and archived ``resolved_by`` values spell them, so a
+# rename must fail loudly there rather than follow the constant. Any other
+# module reads the names from ``escalation.models``.
+_EXEMPT_MODULES = frozenset({'test_caller_identity.py'})
 
 # ---------------------------------------------------------------------------
 # Pure seam: capability_headers
@@ -65,7 +60,7 @@ _EXEMPT_MODULES = frozenset({_THIS_MODULE})
 
 
 class TestCapabilityHeaders:
-    """``capability_headers`` — the one place the wire header names are built.
+    """``capability_headers`` — the one place the tests build the headers from parts.
 
     Every assertion below is on RUNTIME BEHAVIOUR (the returned mapping), never
     on the function's source or signature, so the helper stays free to be
@@ -84,30 +79,30 @@ class TestCapabilityHeaders:
     def test_levels_only_omits_identity_key(self) -> None:
         """*levels* alone sends only ``X-Escalation-Levels``."""
         headers = capability_headers(levels='0,1')
-        assert headers == {'X-Escalation-Levels': '0,1'}
-        assert 'X-Escalation-Identity' not in headers
+        assert headers == {LEVELS_HEADER: '0,1'}
+        assert IDENTITY_HEADER not in headers
 
     def test_identity_only_omits_levels_key(self) -> None:
         """*identity* alone sends only ``X-Escalation-Identity``."""
         headers = capability_headers(identity='agent:auto-watcher')
-        assert headers == {'X-Escalation-Identity': 'agent:auto-watcher'}
-        assert 'X-Escalation-Levels' not in headers
+        assert headers == {IDENTITY_HEADER: 'agent:auto-watcher'}
+        assert LEVELS_HEADER not in headers
 
     def test_both_set_sends_both_verbatim(self) -> None:
         """Both set -> both keys present, both values sent verbatim."""
         assert capability_headers(levels='0,1,2', identity='agent:steward') == {
-            'X-Escalation-Levels': '0,1,2',
-            'X-Escalation-Identity': 'agent:steward',
+            LEVELS_HEADER: '0,1,2',
+            IDENTITY_HEADER: 'agent:steward',
         }
 
     @pytest.mark.parametrize(
         ('kwargs', 'expected'),
         [
-            ({'levels': ''}, {'X-Escalation-Levels': ''}),
-            ({'identity': ''}, {'X-Escalation-Identity': ''}),
+            ({'levels': ''}, {LEVELS_HEADER: ''}),
+            ({'identity': ''}, {IDENTITY_HEADER: ''}),
             ({'levels': '', 'identity': ''}, {
-                'X-Escalation-Levels': '',
-                'X-Escalation-Identity': '',
+                LEVELS_HEADER: '',
+                IDENTITY_HEADER: '',
             }),
         ],
         ids=['levels', 'identity', 'both'],
@@ -121,11 +116,28 @@ class TestCapabilityHeaders:
         gate is ``is not None``, so a "tidy-up" to ``if levels:`` would silently
         collapse ``''`` (send an empty header) into ``None`` (send nothing).
         Those are different requests on the wire and the server distinguishes
-        them — ``server.py::stamp_triage`` does ``if identity is not None``, so
-        an empty identity header stamps ``triaged_by == ''`` while an omitted
-        one leaves the tool arg intact.
+        them on the levels header: an empty one is malformed
+        (``bad_capability_header``) while an omitted one is no restriction.
+        Since S2 ε an empty identity header counts as none
+        (``escalation.models.parse_caller_identity``).
         """
         assert capability_headers(**kwargs) == expected
+
+
+@pytest.mark.asyncio
+async def test_verbatim_headers_refuse_identity() -> None:
+    """``headers=`` is sent verbatim, so mixing it with ``identity=`` is refused.
+
+    The refusal happens before any connection is opened, so no server runs.
+    """
+    with pytest.raises(ValueError, match='verbatim'):
+        await escalation_http_call(
+            'http://127.0.0.1:9',
+            'stamp_triage',
+            headers={IDENTITY_HEADER: 'agent:a'},
+            identity='agent:b',
+            escalation_id='esc-none',
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -141,8 +153,8 @@ class TestHeaderReachesServer:
     so identity forwarding is observable here without entangling the level
     gate. Its ``triaged_by`` attribution makes the contract a visible PRODUCT
     OUTCOME rather than a claim about a mock's call args:
-    ``server.py::stamp_triage`` reads ``get_http_headers().get(...)`` and
-    overrides *triaged_by* only ``if identity is not None``.
+    ``server.py::stamp_triage`` reads the identity through ``parse_caller_identity`` and
+    overrides *triaged_by* only when an identity is asserted.
     """
 
     @pytest.fixture
@@ -208,11 +220,13 @@ class TestHeaderReachesServer:
     ) -> None:
         """``identity=None`` sends NO header — never an empty one.
 
-        The load-bearing assertion of this module. ``stamp_triage`` overrides
-        *triaged_by* ``if identity is not None``, so a helper that sent ``''``
-        instead of omitting the header would stamp ``triaged_by == ''`` here.
-        That makes "omitted entirely, never an empty string" directly OBSERVABLE
-        end-to-end instead of mock-asserted.
+        Since S2 ε an empty identity header also counts as none
+        (``escalation.models.parse_caller_identity``), so this test no longer
+        tells an omitted identity header from an empty one: the tool arg
+        survives either way. The omission stays observable end to end on the
+        levels header, where an empty value is malformed
+        (``bad_capability_header``). The assertions stay: an omitted identity
+        header must leave *triaged_by* to the tool arg.
         """
         base_url, queue, seed = seeded
         esc = seed('probe-4345-omitted')
@@ -235,76 +249,71 @@ class TestHeaderReachesServer:
         assert reread is not None
         assert reread.triaged_by == 'from-tool-arg'
 
+    @pytest.mark.asyncio
+    async def test_verbatim_headers_reach_server_and_override_tool_arg(
+        self, seeded,
+    ) -> None:
+        """A mapping passed as ``headers=`` is sent as-is and read server-side.
+
+        This is the path the watcher's ``watcher_connection_headers()`` takes
+        in ``test_capability_guard_http.py``.
+        """
+        base_url, queue, seed = seeded
+        esc = seed('probe-9173-verbatim')
+
+        result = await escalation_http_call(
+            base_url,
+            'stamp_triage',
+            headers={IDENTITY_HEADER: 'agent:probe-9173'},
+            escalation_id=esc.id,
+            triaged_by='spoofed',
+        )
+
+        assert 'error' not in result, f'Unexpected error: {result}'
+        assert result['triaged_by'] == 'agent:probe-9173'
+        reread = queue.get(esc.id)
+        assert reread is not None
+        assert reread.triaged_by == 'agent:probe-9173'
+
 
 # ---------------------------------------------------------------------------
-# INV-5: exactly one module constructs the capability headers
+# C6: no test module spells a capability header name
 # ---------------------------------------------------------------------------
 
 
-def _constructs_capability_headers(source: str) -> bool:
-    """True iff *source* NAMES a capability header anywhere but a READ subscript.
+def _spells_capability_header(source: str) -> bool:
+    """True iff *source* has a str ``ast.Constant`` equal to a title-case header name.
 
-    The rule is deliberately BROAD: any ``ast.Constant`` whose value is exactly
-    ``'X-Escalation-Levels'`` or ``'X-Escalation-Identity'`` counts, wherever it
-    appears — with one structural exception, the constant SLICE of a
-    Load-context ``ast.Subscript``, i.e. the
-    ``_WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']`` read form.
+    The comparison is case-SENSITIVE: a lower-case spelling is not detected (see
+    the comment on ``_CAPABILITY_HEADER_NAMES`` for where those live and why).
 
-    An earlier version matched only two construction SHAPES (an ``Assign`` onto
-    a subscript with a constant slice, and a ``Dict`` with a constant key). That
-    left the guard weaker than its own purpose, because a reintroduced second
-    copy that binds the wire name to a local first::
+    The rule is deliberately BROAD: any bare-name Constant counts, wherever it
+    appears -- an assignment, a dict key, a ``setdefault`` argument, an alias
+    bound to a local, or a read subscript. Under C6 every one of those is a
+    second copy of a name whose one home is ``escalation/src/escalation/models.py``.
 
-        _LEVELS = 'X-Escalation-Levels'   # Name target, not a Subscript
-        headers[_LEVELS] = levels         # Name slice, not a Constant
-
-    matched neither shape and slipped through completely — as did
-    ``headers.setdefault('X-Escalation-Levels', v)``. Since the ENTIRE value of
-    this guard is that a *later* copy cannot go unnoticed, and aliasing is a
-    natural thing to write when you think you are being tidy, matching on the
-    name itself rather than on a catalogue of spellings is the only version that
-    stays honest.
-
-    Prose needs no special case, and that measurement is what makes an AST scan
-    viable where a text grep is not. Comments never enter the AST at all; a
-    docstring that DISCUSSES a header is a single Constant holding the whole
-    paragraph, and a paragraph is not EQUAL to a bare header name. Measured
-    across ``escalation/tests/``: 78 textual occurrences, but only 31 bare-name
-    Constants — and outside this module and ``_escalation_http.py`` all 17 of
-    those are read subscripts. Hence an exception list exactly one entry long.
-
-    The breadth over-approximates on purpose. A legitimate READ spelled some
-    other way — ``headers.get('X-Escalation-Identity')`` — would trip this and
-    is not construction. That direction of error is the chosen one: a false
-    positive is a loud failure closed by one documented ``_EXEMPT_MODULES``
-    entry, whereas a false negative silently voids INV-5 and nobody finds out.
+    Prose needs no special case, and that is what makes an AST scan viable
+    where a text grep is not. Comments never enter the AST; a docstring that
+    DISCUSSES a header is a single Constant holding the whole paragraph, and a
+    paragraph is not EQUAL to a bare header name.
     """
-    # Materialised so every node stays referenced while its ``id()`` is in use:
-    # ids are unique only among LIVE objects.
-    nodes = list(ast.walk(ast.parse(source)))
-    read_slices = {
-        id(node.slice)
-        for node in nodes
-        if isinstance(node, ast.Subscript)
-        and isinstance(node.ctx, ast.Load)
-        and isinstance(node.slice, ast.Constant)
-    }
     return any(
         isinstance(node, ast.Constant)
         and isinstance(node.value, str)
         and node.value in _CAPABILITY_HEADER_NAMES
-        and id(node) not in read_slices
-        for node in nodes
+        for node in ast.walk(ast.parse(source))
     )
 
 
-class TestConstructionDetector:
-    """Pin the detector itself — an unchecked guard is not a guard.
+class TestHeaderNameDetector:
+    """Pin the detector itself -- an unchecked guard is not a guard.
 
-    ``_constructs_capability_headers`` is the whole mechanism behind INV-5, so
-    its own true/false boundary is pinned here rather than left implied by the
-    suite-wide scan below (which, on a healthy tree, passes whether or not the
-    detector can see anything at all).
+    ``_spells_capability_header`` is the whole mechanism behind the C6 scan,
+    so its own true/false boundary is pinned here rather than left implied by
+    the suite-wide scan below (which, on a healthy tree, passes whether or not
+    the detector can see anything at all). The cells below spell the wire names
+    inside SOURCE STRINGS, which are whole-snippet Constants and so do not trip
+    the scan of this module.
     """
 
     @pytest.mark.parametrize(
@@ -330,24 +339,23 @@ class TestConstructionDetector:
                 "send(headers={'X-Escalation-Identity': who})",
                 id='inline-kwarg-dict',
             ),
+            pytest.param(
+                "expected = headers['X-Escalation-Identity']",
+                id='read-subscript',
+            ),
         ],
     )
-    def test_construction_spellings_are_detected(self, source: str) -> None:
-        """Every way of naming the wire header to BUILD it counts as a site.
+    def test_spellings_are_detected(self, source: str) -> None:
+        """Every way of naming a header as a literal counts as a site.
 
-        The aliased and ``setdefault`` cells are the regression pins: both were
-        invisible to the earlier shape-matching version, so a second copy
-        written either way would have passed the suite-wide scan silently.
+        The aliased and ``setdefault`` cells are regression pins: both were
+        invisible to an earlier shape-matching detector.
         """
-        assert _constructs_capability_headers(source) is True
+        assert _spells_capability_header(source) is True
 
     @pytest.mark.parametrize(
         'source',
         [
-            pytest.param(
-                "expected = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']",
-                id='read-subscript',
-            ),
             pytest.param(
                 '"""Prose about the X-Escalation-Levels capability header."""',
                 id='docstring-prose',
@@ -360,57 +368,51 @@ class TestConstructionDetector:
                 "headers['X-Some-Other-Header'] = value",
                 id='unrelated-header',
             ),
+            pytest.param(
+                'headers[LEVELS_HEADER] = levels',
+                id='constant-reference',
+            ),
         ],
     )
-    def test_reads_and_prose_are_not_construction(self, source: str) -> None:
-        """Reading, discussing or mentioning a header is not constructing one.
-
-        These are the false positives that would make the guard unusable: the
-        read-subscript cell alone accounts for 17 of the 31 bare-name Constants
-        in this suite, and prose accounts for the gap between 31 and the 78
-        textual occurrences a grep would have had to triage.
-        """
-        assert _constructs_capability_headers(source) is False
+    def test_prose_and_constant_references_are_not_detected(
+        self, source: str,
+    ) -> None:
+        """Discussing a header, or naming it through the constant, is fine."""
+        assert _spells_capability_header(source) is False
 
 
-def test_exactly_one_module_constructs_the_capability_headers() -> None:
-    """INV-5: ``_escalation_http.py`` is the only construction site in this suite.
+def test_no_module_spells_a_title_case_capability_header_name() -> None:
+    """C6: no module under ``escalation/tests/`` spells a title-case header name literally.
 
-    The point of folding the two ``_call_over_http`` copies together is that the
-    ``X-Escalation-Levels`` / ``X-Escalation-Identity`` wire protocol cannot
-    drift between them. That property is only durable if it is asserted — a
-    second copy reintroduced later would otherwise pass every existing test,
-    since both copies would be individually correct on the day they were
-    written. This is the assertion.
+    Only the exact title-case wire spellings are scanned. The lower-case keys in
+    the monkeypatched ``get_http_headers`` dicts of ``test_server.py`` and
+    ``test_level_forbidden_audit.py`` are left to S2's repo-wide C6 scan.
+
+    Every module reads ``LEVELS_HEADER`` / ``IDENTITY_HEADER`` from
+    ``escalation.models``, the names' one home, which the server and every
+    client also read. A literal copy reintroduced later would pass every other
+    test on the day it was written; this is the assertion that catches it.
     """
     tests_dir = Path(__file__).parent
     sites: list[str] = []
     for path in sorted(tests_dir.rglob('*.py')):
-        # rglob, not glob: ``escalation/tests/`` already has a subdirectory
-        # (``fixtures/``), and this suite already keeps child-process modules
-        # (``_concurrent_queue_child.py``) as plain siblings -- so a helper that
-        # migrated one level down is a realistic way for a second construction
-        # site to land somewhere a top-level-only scan would never look. The
-        # assertion claims "this suite"; the scan now covers it.
+        # rglob, not glob: ``escalation/tests/`` has subdirectories
+        # (``fixtures/``), and a helper that migrated one level down is a
+        # realistic place for a literal copy to land.
         if '__pycache__' in path.parts:
             continue
         relpath = path.relative_to(tests_dir).as_posix()
         if relpath in _EXEMPT_MODULES:
             continue
-        if _constructs_capability_headers(path.read_text(encoding='utf-8')):
+        if _spells_capability_header(path.read_text(encoding='utf-8')):
             sites.append(relpath)
 
-    assert set(sites) == {'_escalation_http.py'}, (
-        f'Expected exactly one module under {tests_dir.name}/ to construct the '
-        f'capability headers ({sorted(_CAPABILITY_HEADER_NAMES)}), found: {sites}.\n'
-        'If that is a second COPY: put the construction in '
-        '_escalation_http.capability_headers and call it (via '
-        'escalation_http_call, or directly) instead of building the header dict '
-        'locally -- that is the INV-5 property this task established.\n'
-        'If it is instead an intentional INDEPENDENT restatement of the wire '
-        'contract (as in this module\'s TestCapabilityHeaders, which asserts '
-        'against literal header dicts on purpose), add it to _EXEMPT_MODULES '
-        'with a comment saying why. Do NOT rewrite it to assert against '
-        "capability_headers' own output: a pin that reads the wire name out of "
-        'the code under test follows a rename and goes green on a break.'
+    assert sites == [], (
+        f'Expected no module under {tests_dir.name}/ to spell a title-case '
+        f'capability header name ({sorted(_CAPABILITY_HEADER_NAMES)}) as a '
+        f'literal, found: '
+        f'{sites}.\n'
+        'Import LEVELS_HEADER / IDENTITY_HEADER from escalation.models instead. '
+        'The one independent pin of the wire values lives in '
+        'test_caller_identity.py (the _EXEMPT_MODULES entry).'
     )

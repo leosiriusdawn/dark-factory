@@ -52,7 +52,7 @@ See `references/author-mode.md`.
 
 ### Decompose mode
 
-Read a committed PRD, re-walk gates, then file the whole task batch via fused-memory `submit_task` with **`planning_mode=True` on every task, no exceptions** (synchronous, curator-bypassing; lands them as `deferred`, returns `task_id` directly). After filing, wire **all** dependencies, then flip the **entire batch** `deferred` → `pending` in a single bulk `commit_planning` call — fused-memory persists the flip directly; there's no separate git-commit step.
+Read a committed PRD, re-walk gates, then file the whole task batch via fused-memory `submit_task` with **`planning_mode=True` on every task, no exceptions** (synchronous, curator-bypassing; lands them as `deferred`, returns `task_id` directly). After filing, wire **all** dependencies, then flip the **entire batch** `deferred` → `pending` in a single bulk `commit_planning` call. The PRD family lands with the batch in **one** merge-queue landing under a parked carrier task that every root task depends on; the lane marks the carrier done when it lands (`decompose-mode.md` Steps 3–5.5).
 
 `planning_mode` bypasses the curator-side routing guards, so **every filed leaf must self-declare its execution path** (`task_kind`, plus `metadata.execution_class` for genuinely non-code leaves) — a `task_kind="normal"` leaf whose own text declares a different path (e.g. "DO NOT IMPLEMENT", "no-code", "deterministic; no worktree") is flagged by the `submit_task` routing-intent lint. See `references/decompose-mode.md` Step 3.
 
@@ -81,13 +81,13 @@ Each gate has a calibrated response level. See `references/gates.md` for what ea
 ## Outputs
 
 **Author mode:**
-- A saved PRD at the project's PRD path convention (from the overlay; generic default is a path the user names). Committed to git in the same skill turn — task agents run in worktrees branched from main and need the PRD on disk before decompose references it.
+- A saved PRD at the project's PRD path convention (from the overlay; generic default is a path the user names). Committed in the same skill turn on the session's own branch, in its worktree (never in the main checkout); it reaches main with its task batch in decompose's one landing.
 - Section structure follows the audit-derived shape (match by content, not literal numbering): consumer + user-observable surface; sketch of approach; pre-conditions; resolved design decisions; out of scope; cross-PRD relationship + seam-owner table; decomposition plan (one bullet per task naming its observable signal); open (tactical) questions.
 
 **Decompose mode:**
 - A batch of tasks filed via `submit_task` with `planning_mode=True` (always). Each carries metadata fields `user_observable_signal`, `consumer_ref`, and a substrate-confirmed flag (e.g. `grammar_confirmed`).
 - All declared dependencies (intra-batch and out-of-batch, including cross-PRD) wired via `add_dependency` while the batch is still `deferred`.
-- A committed **capability manifest** beside the PRD binding each leaf signal's asserted capabilities to evidence (mechanizing G3+G6) — plus its machine-readable **YAML sidecar twin** (`<prd-stem>.capability-manifest.yaml`) carrying the same bindings' optional `delivered_check`s. Any FAIL binding blocks the batch until resolved. `commit_planning` stamps real task ids into the sidecar and copies its mechanical checks into producer `metadata.delivered_checks` automatically (landed via task 2578, live since 2026-07-16 — see `decompose-mode.md` Step 5.5); the session commits the stamped sidecar in the same turn.
+- A committed **capability manifest** beside the PRD binding each leaf signal's asserted capabilities to evidence (mechanizing G3+G6) — plus its machine-readable **YAML sidecar twin** (`<prd-stem>.capability-manifest.yaml`) carrying the same bindings' optional `delivered_check`s. Any FAIL binding blocks the batch until resolved. `commit_planning` stamps real task ids into the sidecar and copies its mechanical checks into producer `metadata.delivered_checks` automatically (landed via task 2578, live since 2026-07-16 — see `decompose-mode.md` Step 5.5); the session commits the stamped sidecar on its branch in the same turn and submits the branch through `/merge-queue` under the carrier's id.
 - The whole batch flipped `deferred` → `pending` together in a single bulk `commit_planning` call — never one-at-a-time.
 - The orchestrator does **not** currently read the `user_observable_signal` / `consumer_ref` / substrate-confirmed metadata fields; they are substrate for a future tracking-infra session. Surface this in the hand-back.
 

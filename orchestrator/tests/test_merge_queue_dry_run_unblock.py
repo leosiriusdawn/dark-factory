@@ -2,7 +2,7 @@
 
 Closes the AFK coverage gap: today metadata.dry_run_proposals[] is written
 ONLY by workflow._spawn_dry_run_unblock at agent-block time — merge_queue's
-post-merge-verify block path (_run_post_merge_verify) produces a
+post-merge-verify block path (run_post_merge_verify) produces a
 MergeOutcome('blocked') but never spawned a dry-run investigation, so
 b3_gate.check_proposal returned ABORT 'no proposal to gate' for the entire
 merge-verify-RED class.
@@ -13,21 +13,25 @@ timeouts / disabled unblock_auto / duplicate in-flight investigations, and the
 exclusion of the sibling blocked classes (flock-contention, persistent
 ENOSPC, disk-guard-skip, main-health-red). Reuses the
 test_merge_queue_main_health.py driver (_make_config/_make_git_ops/_make_req,
-COMPILE_ERROR_RESULT) to reach _run_post_merge_verify's blocked outcomes.
+COMPILE_ERROR_RESULT) to reach run_post_merge_verify's blocked outcomes.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import shutil
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _merge_lane_fakes import FakeVerifier, VerifyScript, make_lane
+from _git_fixtures import seed_repo
+from _leaked_task_shapes import survives_one_cancel, swallows_generator_exit
+from _merge_lane_fakes import FakeVerifier, LaneRun, VerifyScript, lane_scene_config, make_lane
 from _orch_helpers import wait_responsive
 from test_dry_run_unblock import _init_git_repo, _make_agent_result, _RecordingScheduler
 from test_merge_queue_main_health import (
@@ -44,17 +48,19 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.dry_run_unblock import investigation_task_name
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.git_ops import _run as _run_git
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
+from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
+from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+from orchestrator.merge_lane.verify_failure_outcome import (
+    TRANSIENT_INFRA_REASON_PREFIX,
+    DryRunInvestigationHandles,
+)
 from orchestrator.merge_lane.worker import (
-    MAIN_HEALTH_RED_REASON_PREFIX,
     PRODUCTION_CLOCK,
     PRODUCTION_VERIFIER,
-    TRANSIENT_INFRA_REASON_PREFIX,
     MergeOutcome,
     MergeRequest,
     QueuedBranch,
-    _DryRunInvestigationHandles,
-    _run_post_merge_verify,
 )
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import VerifyResult
@@ -63,6 +69,8 @@ from orchestrator.verify_runner import (
     UNSCOPED_TYPECHECK_FAILED_CATEGORY,
     UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY,
 )
+
+pytestmark = pytest.mark.medium
 
 PERSISTENT_ENOSPC_RESULT = VerifyResult(
     passed=False,
@@ -141,13 +149,13 @@ class _SpawnIsdirVerifier(FakeVerifier):
 
 def _make_handles(
     *, scheduler: object | None = None, mcp: object | None = None,
-) -> _DryRunInvestigationHandles:
+) -> DryRunInvestigationHandles:
     """Build a handles bundle with a live (non-None) scheduler by default.
 
-    A live scheduler is required for _spawn_merge_verify_dry_run to proceed
+    A live scheduler is required for spawn_merge_verify_dry_run to proceed
     past its `handles is None or handles.scheduler is None` early return.
     """
-    return _DryRunInvestigationHandles(
+    return DryRunInvestigationHandles(
         scheduler=MagicMock() if scheduler is None else scheduler,
         mcp=MagicMock() if mcp is None else mcp,
     )
@@ -159,7 +167,7 @@ async def _drive_verify_with_handles(
     git_ops,
     *,
     verifier: FakeVerifier,
-    dry_run_handles: _DryRunInvestigationHandles | None,
+    dry_run_handles: DryRunInvestigationHandles | None,
 ) -> MergeOutcome | None:
     """test_merge_queue_main_health._drive_verify + the dry_run_handles kwarg.
 
@@ -167,7 +175,7 @@ async def _drive_verify_with_handles(
     result, answers the disk guard, and records (instead of running) the
     dry-run investigation the block path spawns.
     """
-    return await _run_post_merge_verify(
+    return await run_post_merge_verify(
         git_ops, req, merge_wt,
         timeouts={},
         enospc_retries={},
@@ -459,15 +467,15 @@ class TestUnscopedTypecheckFailedSpawns:
             # The ONE patch this file still needs (PRD γ9 residual). Every
             # sibling arm produces its condition for real -- the RED verify
             # through the injected port, "not pre-existing" through
-            # `escalate_preexisting_main_break=False`, the disk skip through
-            # the port's disk guard -- but a genuinely RED main has no such
-            # seam: `verify_failure_is_preexisting_on_main` lives in
+            # `_make_config(tmp_path, escalate_preexisting=False)`, the disk
+            # skip through the port's disk guard -- but a genuinely RED main
+            # has no such seam: `verify_failure_is_preexisting_on_main` lives in
             # `orchestrator.verify`, takes no port, and probes by running a
             # real scoped verification in a real `_mainprobe-` worktree.
             with (
                 patch(
-                    'orchestrator.merge_lane.worker.verify_failure_is_preexisting_on_main',
-                    new=AsyncMock(return_value=(True, MAIN_SHA)),
+                    'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                    new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
                 ),
             ):
                 outcome = await _drive_verify_with_handles(
@@ -597,7 +605,7 @@ class TestInflightDedupSkipsDuplicate:
         assert verifier.investigations == [], verifier.investigations
 
 
-async def _lane_repo(tmp_path: Path) -> tuple[GitOps, OrchestratorConfig]:
+def _lane_repo(tmp_path: Path) -> tuple[GitOps, OrchestratorConfig]:
     """A real one-commit repo, its GitOps and a matching config.
 
     The handles contract below is about what the LANE hands the
@@ -605,29 +613,32 @@ async def _lane_repo(tmp_path: Path) -> tuple[GitOps, OrchestratorConfig]:
     in, MergeOutcome out) over a real repository -- the idiom
     test_merge_lane_package.py established for the ports.
     """
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    await _run_git(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run_git(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run_git(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run_git(['git', 'add', '-A'], cwd=repo)
-    await _run_git(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+    repo = seed_repo(tmp_path / 'repo')
 
     git_config = GitConfig(
         main_branch='main', branch_prefix='task/', remote='origin',
         worktree_dir='.worktrees', push_after_advance=False,
     )
     git_ops = GitOps(git_config, repo)
-    config = OrchestratorConfig(
-        project_root=repo,
-        git=git_config,
-        # The main-health probe is out of scope here and would run a REAL
-        # scoped verification against a probe worktree; the production guard
-        # that skips it is this flag (_classify_main_health_red).
-        escalate_preexisting_main_break=False,
-    )
+    config = lane_scene_config(repo, git_config)
     return git_ops, config
+
+
+async def _red_merge_request(git_ops: GitOps, config: OrchestratorConfig) -> MergeRequest:
+    """Commit work.py on task 99's worktree and return the request to merge it."""
+    worktree = (await git_ops.create_worktree('99')).path
+    (worktree / 'work.py').write_text('x = 1\n')
+    await git_ops.commit(worktree, 'Add work.py')
+    return MergeRequest(
+        task_id='99',
+        branch=QueuedBranch.parse('task/99', config.git.branch_prefix),
+        worktree=worktree,
+        pre_rebased=False,
+        task_files=None,
+        module_configs=[],
+        config=config,
+        result=asyncio.get_running_loop().create_future(),
+    )
 
 
 async def _drive_red_merge_through_lane(
@@ -637,9 +648,7 @@ async def _drive_red_merge_through_lane(
     **lane_handles: object,
 ) -> MergeOutcome:
     """Land one branch through a real lane whose verify is scripted RED."""
-    worktree = (await git_ops.create_worktree('99')).path
-    (worktree / 'work.py').write_text('x = 1\n')
-    await git_ops.commit(worktree, 'Add work.py')
+    req = await _red_merge_request(git_ops, config)
 
     queue: asyncio.Queue = asyncio.Queue()
     lane = make_lane(
@@ -647,16 +656,6 @@ async def _drive_red_merge_through_lane(
     )
     lane_task = asyncio.create_task(lane.run())
     try:
-        req = MergeRequest(
-            task_id='99',
-            branch=QueuedBranch.parse('task/99', config.git.branch_prefix),
-            worktree=worktree,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=config,
-            result=asyncio.get_running_loop().create_future(),
-        )
         await queue.put(req)
         return await wait_responsive(req.result, label='merge outcome')
     finally:
@@ -672,7 +671,7 @@ class TestLaneHandsItsHandlesToTheInvestigation:
     Replaces three construction-site tests that read
     ``worker._scheduler`` / ``._mcp`` / ``._usage_gate`` / ``._cost_store`` /
     ``._dry_run_handles`` / ``._background_tasks`` and spied on
-    ``_run_post_merge_verify`` to watch ``dry_run_handles`` being threaded:
+    ``run_post_merge_verify`` to watch ``dry_run_handles`` being threaded:
     the same contract, observed where it actually matters -- on the
     investigation the port is asked to run.
     """
@@ -680,7 +679,7 @@ class TestLaneHandsItsHandlesToTheInvestigation:
     async def test_a_red_merge_spawns_the_investigation_with_the_lane_handles(
         self, tmp_path: Path,
     ) -> None:
-        git_ops, config = await _lane_repo(tmp_path)
+        git_ops, config = _lane_repo(tmp_path)
         scheduler, mcp = MagicMock(), MagicMock()
         usage_gate, cost_store = MagicMock(), MagicMock()
         verifier = FakeVerifier(
@@ -712,7 +711,7 @@ class TestLaneHandsItsHandlesToTheInvestigation:
         """The git_ops+queue-only construction convention stays green: with no
         scheduler there is nobody to file a proposal with, so the same RED
         merge spawns no investigation."""
-        git_ops, config = await _lane_repo(tmp_path)
+        git_ops, config = _lane_repo(tmp_path)
         verifier = FakeVerifier(
             default=VerifyScript(result=COMPILE_ERROR_RESULT),
         )
@@ -722,6 +721,127 @@ class TestLaneHandsItsHandlesToTheInvestigation:
         assert outcome.status == 'blocked', outcome
         assert verifier.investigations == [], verifier.investigations
 
+
+class _InvestigationAbsorbingCancels(FakeVerifier):
+    """A RED verify whose spawned investigation runs *absorbs*, a shape that swallows cancels.
+
+    A detached task cancelled between spawning a child and connecting its
+    pipes swallows the first cancel: a single cancel followed by an unbounded
+    await never returns.
+    """
+
+    def __init__(self, absorbs: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(default=VerifyScript(result=COMPILE_ERROR_RESULT))
+        self.entered = asyncio.Event()
+        self.task: asyncio.Task | None = None
+        self._absorbs = absorbs
+
+    def dry_run_unblock(self, **investigation: Any):
+        self.investigations.append(investigation)
+        return self._investigate()
+
+    async def _investigate(self) -> None:
+        self.task = asyncio.current_task()
+        self.entered.set()
+        await self._absorbs()
+
+
+# How long the test lets stop() run before calling it wedged. It only makes a
+# RED run fail fast: a green stop() returns in well under a second.
+_STOP_RETURNS_WITHIN_SECS = 10.0
+
+
+async def _stop_once_investigating(
+    tmp_path: Path, verifier: _InvestigationAbsorbingCancels, caplog: pytest.LogCaptureFixture,
+) -> bool:
+    """Drive a RED merge through a lane until its investigation starts, then stop the lane.
+
+    Returns whether stop() returned within the bound, capturing its
+    WARNING-and-above log in *caplog*.
+    """
+    git_ops, config = _lane_repo(tmp_path)
+    queue: asyncio.Queue = asyncio.Queue()
+    lane = make_lane(
+        git_ops, queue, verifier=verifier, clock=PRODUCTION_CLOCK,
+        scheduler=MagicMock(), mcp=MagicMock(),
+        usage_gate=MagicMock(), cost_store=MagicMock(),
+    )
+    lane.DETACHED_TASK_DRAIN_SECS = 0.3
+    req = await _red_merge_request(git_ops, config)
+    run = LaneRun(asyncio.create_task(lane.run()))
+    stopping: asyncio.Task | None = None
+    done: set[asyncio.Task] = set()
+    try:
+        await queue.put(req)
+        assert (await run.outcome(req, timeout=None)).status == 'blocked'
+        await run.reaches(verifier.entered, label='investigation started')
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            stopping = asyncio.create_task(lane.stop())
+            done, _ = await asyncio.wait({stopping}, timeout=_STOP_RETURNS_WITHIN_SECS)
+    finally:
+        if stopping is None:
+            await lane.stop()
+        elif not stopping.done():
+            # The second cancel that unwedges an unfixed stop(), so a red
+            # run leaks nothing.
+            stopping.cancel()
+            await asyncio.wait({stopping})
+        await run.task
+    return stopping in done
+
+
+def _lane_logs_naming(caplog: pytest.LogCaptureFixture, level: int, name: str) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.levelno == level and record.name == 'orchestrator.merge_lane' and name in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+class TestLaneStopDrainsAnInvestigationThatSurvivesOneCancel:
+    """stop() ends a detached investigation that absorbs its first cancel (task 5817).
+
+    stop() is run as its own task and bounded with ``asyncio.wait``, never
+    ``asyncio.wait_for``: wait_for's own timeout cancel would reach the
+    investigation as the second cancel and unwedge the unfixed stop(), so
+    the test could not fail.
+    """
+
+    @pytest.mark.timing(reason='stop() must return within its bounded detached-task drain')
+    async def test_stop_cancels_the_investigation_twice_returns_and_names_it(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        verifier = _InvestigationAbsorbingCancels(survives_one_cancel)
+
+        assert await _stop_once_investigating(tmp_path, verifier, caplog), (
+            f'stop() did not return within {_STOP_RETURNS_WITHIN_SECS}s of an '
+            'investigation that survives one cancel'
+        )
+        assert verifier.task is not None and verifier.task.cancelled()
+        assert _lane_logs_naming(caplog, logging.WARNING, investigation_task_name('99')), [
+            record.getMessage() for record in caplog.records
+        ]
+
+    @pytest.mark.timing(reason='stop() must return within its bounded detached-task drain')
+    async def test_stop_returns_without_an_investigation_that_outlives_both_cancels_and_names_it(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        released = asyncio.Event()
+        verifier = _InvestigationAbsorbingCancels(lambda: swallows_generator_exit(released))
+        try:
+            assert await _stop_once_investigating(tmp_path, verifier, caplog), (
+                f'stop() did not return within {_STOP_RETURNS_WITHIN_SECS}s of an '
+                'investigation that outlives every cancel'
+            )
+            assert verifier.task is not None and not verifier.task.done()
+            assert _lane_logs_naming(caplog, logging.ERROR, investigation_task_name('99')), [
+                record.getMessage() for record in caplog.records
+            ]
+        finally:
+            released.set()
+            if verifier.task is not None:
+                verifier.task.cancel()
+                await asyncio.wait({verifier.task})
 
 
 class TestHarnessWiresDryRunHandlesIntoWorker:
@@ -769,15 +889,14 @@ class TestHarnessWiresDryRunHandlesIntoWorker:
                 pass
 
         async def _run() -> None:
-            # The other γ9 residual: the contract IS the construction site, and
-            # Harness offers no seam for the worker it builds (no factory
-            # argument, no accessor) -- so substituting the class is the only
-            # way to see the kwargs it is constructed with. Observing this
+            # The other γ9 residual: the contract IS the construction site, so
+            # the test substitutes harness's own SpeculativeMergeWorker binding
+            # to see the kwargs the worker is constructed with. Observing this
             # behaviourally would mean driving a real merge through a worker
             # whose verify port the harness gives us no way to inject.
             with (
                 patch(
-                    'orchestrator.merge_lane.worker.SpeculativeMergeWorker',
+                    'orchestrator.harness.SpeculativeMergeWorker',
                     CapturingWorker,
                 ),
                 patch.object(
@@ -813,7 +932,7 @@ class TestMergeVerifyRedProducesGateableProposal:
     with block_class='merge_verify_red' that b3_gate.check_proposal accepts
     as non-ABORT — AND the investigation must emit the same
     invocation_end/'blocked' telemetry event the agent-block path emits
-    (observability parity).  Today _spawn_merge_verify_dry_run receives
+    (observability parity).  Today spawn_merge_verify_dry_run receives
     event_store but discards it (`_ = event_store`), so the investigation's
     emit never fires through this MagicMock — RED on the event assertion.
 
@@ -835,7 +954,7 @@ class TestMergeVerifyRedProducesGateableProposal:
         head_sha = _init_git_repo(req.worktree)
 
         scheduler = _RecordingScheduler({'dry_run_proposals': []})
-        handles = _DryRunInvestigationHandles(scheduler=scheduler)
+        handles = DryRunInvestigationHandles(scheduler=scheduler)
         event_store = MagicMock()
 
         structured = {
@@ -872,7 +991,7 @@ class TestMergeVerifyRedProducesGateableProposal:
                     return_value=True,
                 ),
             ):
-                outcome = await _run_post_merge_verify(
+                outcome = await run_post_merge_verify(
                     git_ops, req, merge_wt,
                     timeouts={},
                     enospc_retries={},
@@ -961,7 +1080,7 @@ class TestMergeVerifyRedClampedWithoutCompletionEvidence:
         head_sha = _init_git_repo(req.worktree)
 
         scheduler = _RecordingScheduler({'dry_run_proposals': []})
-        handles = _DryRunInvestigationHandles(scheduler=scheduler)
+        handles = DryRunInvestigationHandles(scheduler=scheduler)
         # Bare event_store: no workflow_verify(passed) and no phase_enter(merge)
         # rows -> the real merge_completion_eligible returns False -> clamp fires.
         event_store = MagicMock()
@@ -991,7 +1110,7 @@ class TestMergeVerifyRedClampedWithoutCompletionEvidence:
                 # here — the real predicate runs against the evidence-free
                 # event_store and returns False, so the clamp fires.
             ):
-                outcome = await _run_post_merge_verify(
+                outcome = await run_post_merge_verify(
                     git_ops, req, merge_wt,
                     timeouts={},
                     enospc_retries={},
@@ -1051,7 +1170,7 @@ class TestInvestigationWorktreeSurvivesCleanup:
     which is exactly what hid this bug), *merge_wt* is actually removed
     before the fire-and-forget investigation task runs. The investigation
     must be pointed at the task's OWN retained worktree (``req.worktree`` —
-    which is never touched by ``_run_post_merge_verify`` and survives while
+    which is never touched by ``run_post_merge_verify`` and survives while
     the task stays blocked), not the ephemeral merge worktree that has
     already been deleted by the time the spawned task reads it.
     """

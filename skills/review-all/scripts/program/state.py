@@ -23,7 +23,7 @@ from typing import Any, NamedTuple, Protocol, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'shared' / 'src'))
 
-from shared import mcp_post, task_statuses
+from shared import mcp_envelope, mcp_post, mcp_unknown_arguments, merge_carrier_hold, task_statuses
 
 CHECKOUT_ROOT = Path(__file__).resolve().parents[4]
 
@@ -216,7 +216,8 @@ LEDGER_OPS: Mapping[LedgerOp, FieldSpec] = types.MappingProxyType({
     LedgerOp.AMEND_PROGRAM: _field_spec(('section', 'value'), ('ruling',), section=ProgramSection),
     LedgerOp.XREF: _field_spec(('from', 'to', 'text', 'return')),
     LedgerOp.ACTION: _field_spec(
-        ('id', 'lead_op', 'task', 'target', 'text', 'needs_human', 'return'), lead_op=LeadActionOp,
+        ('id', 'lead_op', 'task', 'target', 'text', 'needs_human', 'return'), ('children',),
+        lead_op=LeadActionOp,
     ),
     LedgerOp.ACTION_RESULT: _field_spec(
         ('id', 'state', 'batch', 'detail'), state=ActionResultState,
@@ -780,6 +781,44 @@ class BatchFiles(NamedTuple):
 
 
 @dataclass(frozen=True)
+class SittingFiles:
+    """One sitting round's files: its writer seats' briefs and sections, the carried-over points,
+    the rendered document and its answer key."""
+
+    root: Path
+
+    @property
+    def carried(self) -> Path:
+        return self.root / 'carried.json'
+
+    @property
+    def document(self) -> Path:
+        return self.root / 'sitting.md'
+
+    @property
+    def answer_key(self) -> Path:
+        return self.root / 'answer-key.json'
+
+    def section(self, stream: str) -> Path:
+        return self.root / 'sections' / f'{_segment(stream, "stream")}.json'
+
+    def sections_present(self) -> Mapping[str, Path]:
+        """Each section file the round holds, by the stream its name gives, in name order."""
+        return types.MappingProxyType({
+            path.stem: path for path in sorted((self.root / 'sections').glob('*.json'))
+        })
+
+    def brief(self, stream: str) -> Path:
+        return self.root / 'briefs' / f'{_segment(stream, "stream")}.md'
+
+
+def _positive(number: int, what: str) -> int:
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise StateError(f'{what} {number!r} is not a positive integer')
+    return number
+
+
+@dataclass(frozen=True)
 class Home:
     """The run's working state home and every file and directory of its layout."""
 
@@ -830,6 +869,15 @@ class Home:
     ) -> Path:
         suffix = '' if checkpoint is None else f'.checkpoint-{checkpoint}'
         return self.root / 'handbacks' / f'{_pass_stem(stream, pass_, item)}{suffix}.md'
+
+    @property
+    def triage(self) -> Path:
+        return self.root / 'triage.json'
+
+    def sitting(self, wave: int, round_: int = 1) -> SittingFiles:
+        return SittingFiles(
+            self.root / 'sittings' / f'wave-{_positive(wave, "wave")}' / f'round-{_positive(round_, "round")}'
+        )
 
     def batch_files(self, number: int) -> BatchFiles:
         actions = self.root / 'actions'
@@ -1083,15 +1131,9 @@ def read_rulings(home: Home) -> tuple[Mapping[str, Any], ...]:
 
 
 MCP_CLIENT_NAME = 'review-all-program'
-_TASK_NOT_FOUND = 'TaskNotFoundError'
-def _undeclared_argument(argument: str) -> re.Pattern[str]:
-    """FastMCP's refusal of an argument its tool does not declare: pydantic's extra_forbidden."""
-    return re.compile(rf'^{re.escape(argument)}\n\s+Extra inputs are not permitted', re.MULTILINE)
-
-
-_CAPABILITY_REFUSALS: Mapping[str, re.Pattern[str]] = types.MappingProxyType({
-    'include_rows': _undeclared_argument('include_rows'),
-})
+#: Arguments the reader sends to probe for a server capability; a server that
+#: refuses one as undeclared lacks the capability (INV-11).
+_CAPABILITY_ARGUMENTS: frozenset[str] = frozenset({'include_rows'})
 FIND_PAGE_LIMIT = 100
 
 
@@ -1221,9 +1263,11 @@ def _raise_for_failure(tool: str, reply: Mapping[str, Any], sent_args: Mapping[s
     if failure is None:
         return
     text, error_type = failure
-    for argument, refusal in _CAPABILITY_REFUSALS.items():
-        if argument in sent_args and refusal.search(text):
-            raise StoreReaderUnsupported(argument, f'{tool} does not declare the argument: {text}')
+    refused = mcp_unknown_arguments.refused_arguments(text)
+    if refused and refused <= _CAPABILITY_ARGUMENTS & set(sent_args):
+        raise StoreReaderUnsupported(
+            ', '.join(sorted(refused)), f'{tool} does not declare the argument: {text}',
+        )
     raise _ToolRefused(tool, text, error_type)
 
 
@@ -1308,7 +1352,7 @@ class StoreReader:
         try:
             payload = self._session.call_tool('get_task', arguments)
         except _ToolRefused as refused:
-            if refused.error_type == _TASK_NOT_FOUND:
+            if refused.error_type == mcp_envelope.McpErrorType.TASK_NOT_FOUND:
                 return None
             raise
         return _task_row(payload, 'id', 'updatedAt')
@@ -1468,6 +1512,7 @@ class LeadAction:
     text: str
     needs_human: bool
     target: Any = None
+    children: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1537,6 +1582,7 @@ class PrdReturn:
     lead_actions: tuple[LeadAction, ...] = ()
     notes: str | None = None
     touches: tuple[str, ...] = ()
+    carrier: int | None = None
     filed: tuple[Filed, ...] = ()
     held: tuple[Held, ...] = ()
     released: tuple[Released, ...] = ()
@@ -1560,7 +1606,7 @@ _AUTHOR_OPTIONAL_KEYS = frozenset({
 RETURN_KEYS: Mapping[Pass, PassKeys] = types.MappingProxyType({
     Pass.AUTHOR: PassKeys(_COMMON_RETURN_KEYS | {'prd_path', 'touches'}, _AUTHOR_OPTIONAL_KEYS),
     Pass.DECOMPOSE: PassKeys(
-        _COMMON_RETURN_KEYS | {'prd_path', 'filed', 'moves'},
+        _COMMON_RETURN_KEYS | {'prd_path', 'carrier', 'filed', 'moves'},
         _AUTHOR_OPTIONAL_KEYS | {'held', 'released', 'commit_planning', 'other_filed'},
     ),
     Pass.INVESTIGATE: PassKeys(
@@ -1629,10 +1675,25 @@ _TARGET_CHECKS: Mapping[TargetKind, _FieldCheck] = types.MappingProxyType({
     TargetKind.NONE: _no_target,
 })
 
+def _children_map(value: Any, field: str, rejections: list[Rejection]) -> Any:
+    """A cancel's disposition map, by shape only: an object of objects.
+
+    The dispositions themselves are validated by shared/src/shared/cancel_dispositions.py when
+    the clerk's ``set_task_status(children=...)`` reaches the store; these scripts run without
+    site-packages, so they cannot import it.
+    """
+    if not isinstance(value, Mapping):
+        return _reject(rejections, field, f'expected an object, got {value!r}')
+    not_objects = sorted(key for key, entry in value.items() if not isinstance(entry, Mapping))
+    if not_objects:
+        return _reject(rejections, field, f'the dispositions of {not_objects} are not objects')
+    return _frozen(value)
+
+
 _LEAD_ACTION_FIELDS = _record(
     lambda f: LeadAction(**f),
     {'op': _vocabulary(LeadActionOp), 'task': _INT, 'text': _TEXT, 'needs_human': _BOOL},
-    {'target': _unchecked},
+    {'target': _unchecked, 'children': _children_map},
 )
 
 
@@ -1640,6 +1701,8 @@ def _lead_action(value: Any, field: str, rejections: list[Rejection]) -> Any:
     action = _LEAD_ACTION_FIELDS(value, field, rejections)
     if action is _INVALID:
         return _INVALID
+    if action.children is not None and action.op is not LeadActionOp.CANCEL:
+        return _reject(rejections, f'{field}.children', 'only a cancel carries children')
     target = _TARGET_CHECKS[LEAD_ACTION_TARGETS[action.op]](
         action.target, f'{field}.target', rejections,
     )
@@ -1682,6 +1745,7 @@ def _return_checks(program: Program) -> Mapping[str, _FieldCheck]:
         'lead_actions': _list_of(_lead_action),
         'notes': _capped_notes,
         'touches': _list_of(_repo_path),
+        'carrier': _INT,
         'filed': _list_of(_record(
             lambda f: Filed(**f),
             {'label': _TEXT, 'task_id': _INT, 'priority': _vocabulary(Priority),
@@ -1893,6 +1957,69 @@ def _released_rejections(ret: PrdReturn, reads: _StoreReads) -> list[Rejection]:
     return rejections
 
 
+def _carrier_listed_rejections(ret: PrdReturn) -> list[Rejection]:
+    listed = [*(f'filed[{i}]' for i, filed in enumerate(ret.filed) if filed.task_id == ret.carrier),
+              *(f'held[{i}]' for i, held in enumerate(ret.held) if held.task_id == ret.carrier)]
+    return [_contradiction('carrier', f'task {ret.carrier} is also {where}; the carrier is no '
+                           'program task of the batch') for where in listed]
+
+
+def _carrier_parked_rejections(row: TaskRow) -> list[Rejection]:
+    """A carrier holds its batch merge-deferred under its carrier hold until its PRD family lands."""
+    statuses = task_statuses.TaskStatus
+    if row.status == statuses.DONE or (
+            row.status == statuses.MERGE_DEFERRED and merge_carrier_hold.carrier_held(row.metadata)):
+        return []
+    key = merge_carrier_hold.MERGE_CARRIER_HOLD_KEY
+    hold = row.metadata.get(key)
+    return [_contradiction(
+        'carrier', f'task {row.task_id} is {row.status} with {key} {hold!r}; a carrier '
+        f'must be parked {statuses.MERGE_DEFERRED} under {key} until its PRD family lands')]
+
+
+def _carrier_family_rejections(prd_path: str | None, row: TaskRow) -> list[Rejection]:
+    """A carrier lands this stream's PRD family, so its files name the stream's PRD."""
+    files = row.metadata.get('files')
+    if prd_path is None or (isinstance(files, list) and prd_path in files):
+        return []
+    return [_contradiction(
+        'carrier', f'task {row.task_id} carries files {files!r}, which do not name '
+        f'{prd_path!r}; a carrier lands its own stream\'s PRD family')]
+
+
+def _unwired_root(row: TaskRow, batch: set[int], carrier: int) -> bool:
+    """A batch task with no batch prerequisite that does not wait on the carrier."""
+    return not batch.intersection(row.dependencies) and carrier not in row.dependencies
+
+
+def _carrier_root_rejections(ret: PrdReturn, carrier: int, reads: _StoreReads) -> list[Rejection]:
+    batch = {f.task_id for f in ret.filed if not f.adopted} | {h.task_id for h in ret.held}
+    batch.discard(carrier)
+    rows = [row for row in map(reads.task, sorted(batch)) if row is not None]
+    return [
+        _contradiction('carrier', f'task {row.task_id} is a root of the batch (no batch '
+                       f'prerequisite) and does not depend on carrier {carrier}: {list(row.dependencies)}')
+        for row in rows if _unwired_root(row, batch, carrier)
+    ]
+
+
+def _carrier_rejections(ret: PrdReturn, view: StreamView, reads: _StoreReads) -> list[Rejection]:
+    """The carrier is no program task, is parked, lands this PRD, and every batch root waits on it.
+
+    The PRD is the stream's recorded one once authored, so a return that also moves its
+    PRD is refused once, by _moved_prd_rejections, not again here.
+    """
+    if ret.carrier is None:
+        return []
+    listed = _carrier_listed_rejections(ret)
+    row = reads.task(ret.carrier)
+    if row is None:
+        return [*listed, _contradiction('carrier', f'task {ret.carrier} is absent from the store')]
+    prd_path = view.prd_path if view.authored else ret.prd_path
+    return [*listed, *_carrier_parked_rejections(row), *_carrier_family_rejections(prd_path, row),
+            *_carrier_root_rejections(ret, ret.carrier, reads)]
+
+
 def _check_store(
     ret: PrdReturn, views: Mapping[str, StreamView], store: StoreView,
 ) -> tuple[list[Rejection], str | None]:
@@ -1906,5 +2033,6 @@ def _check_store(
         *_gate_dep_rejections(ret, reads),
         *_held_rejections(ret, reads),
         *_released_rejections(ret, reads),
+        *_carrier_rejections(ret, view, reads),
     ]
     return rejections, reads.measured_at

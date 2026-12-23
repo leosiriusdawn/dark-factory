@@ -1,43 +1,48 @@
 """Tests for L2 severity-gated born-at-L2 path and get_pending_escalations level filter.
 
-Uses the async FastMCP unit-test pattern from test_server_chokepoint.py:
-    tool = await server.get_tool(name)
-    result = await tool.fn(...)
-
-and tmp_path isolation with EscalationQueue.
+Drives tools through ``_tool_calls.py::call_tool``, directly or via a shared
+per-family wrapper, and uses tmp_path isolation with EscalationQueue.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import types
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from _escalation_seed import seed_escalation
-from _filing_tools import call_promote
-from _merge_tool_calls import call_merge_cancel, call_merge_request, call_merge_status
+from _filing_tools import call_blocker, call_info, call_promote
+from _merge_tool_calls import (
+    call_get_merge_queue,
+    call_merge_cancel,
+    call_merge_request,
+    call_merge_status,
+)
+from _pending_tool_fixtures import _get_pending
+from _raw_records import write_raw_record
 from _resolve_issue_call import call_resolve_issue
+from _tool_calls import call_tool
 from shared.merge_state import MergeReason
 
 from escalation import server as escalation_server
+from escalation.amendments import MAX_AMENDMENTS
 from escalation.canonical import canonical_root_cause
-from escalation.dedupe import DedupeConfig, summary_dedupe_key
+from escalation.dedupe import DedupeConfig
 from escalation.grant_delivery import GrantDelivery
 from escalation.merge_status_answer import hint_for
-from escalation.models import Escalation
-from escalation.queue import _MAX_AMENDMENTS, EscalationQueue
+from escalation.models import Escalation, Sentinel
+from escalation.queue import EscalationQueue
 from escalation.server import (
-    _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
     _AMENDMENT_TRUNCATION_STORM_THRESHOLD,
     _AMENDMENT_TRUNCATION_STORM_WINDOW_SECONDS,
     _COMPACT_ESCALATION_FIELDS,
-    _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID,
     _ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD,
     create_server,
 )
@@ -77,6 +82,11 @@ except ImportError:
     TerminalOutcomeRecord: Any = None
     TerminalOutcomeRetention: Any = None
 
+if TYPE_CHECKING:
+    # Annotation-only: the EventStore stub above is a variable, which pyright
+    # refuses in a type expression.
+    from orchestrator.event_store import EventStore as OrchestratorEventStore
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -89,45 +99,20 @@ _COMMON_KWARGS: dict[str, Any] = {
 }
 
 
-async def _blocker(server, **kwargs: Any) -> dict[str, Any]:
-    tool = await server.get_tool('escalate_blocker')
-    return await tool.fn(**kwargs)
-
-
-async def _info(server, **kwargs: Any) -> dict[str, Any]:
-    tool = await server.get_tool('escalate_info')
-    return await tool.fn(**kwargs)
-
-
-async def _get_pending(server, **kwargs: Any) -> list[dict[str, Any]]:
-    tool = await server.get_tool('get_pending_escalations')
-    # async def as of task 3543 — it awaits a batched scheduler status read to
-    # compute each record's pins_recovery annotation.
-    return await tool.fn(**kwargs)
-
-
 async def _stamp_triage(server, **kwargs: Any) -> dict[str, Any]:
-    tool = await server.get_tool('stamp_triage')
-    # stamp_triage is a sync def, so tool.fn(...) returns directly
-    return tool.fn(**kwargs)
+    return await call_tool(server, 'stamp_triage', **kwargs)
 
 
 async def _declare_pin(server, **kwargs: Any) -> dict[str, Any]:
-    tool = await server.get_tool('declare_pin')
-    # declare_pin is a sync def, so tool.fn(...) returns directly
-    return tool.fn(**kwargs)
+    return await call_tool(server, 'declare_pin', **kwargs)
 
 
 async def _get_task_escalations(server, **kwargs: Any) -> list[dict[str, Any]]:
-    tool = await server.get_tool('get_task_escalations')
-    # get_task_escalations is a sync def, so tool.fn(...) returns directly
-    return tool.fn(**kwargs)
+    return await call_tool(server, 'get_task_escalations', **kwargs)
 
 
 async def _get_escalation(server, **kwargs: Any) -> dict[str, Any]:
-    tool = await server.get_tool('get_escalation')
-    # get_escalation is a sync def, so tool.fn(...) returns directly
-    return tool.fn(**kwargs)
+    return await call_tool(server, 'get_escalation', **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -144,7 +129,7 @@ class TestBornAtL2:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, severity='critical', **_COMMON_KWARGS)
+        result = await call_blocker(server, severity='critical', **_COMMON_KWARGS)
 
         assert result['status'] == 'queued', f"Expected 'queued', got: {result}"
 
@@ -158,7 +143,7 @@ class TestBornAtL2:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(
+        result = await call_blocker(
             server, severity='critical',
             **{**_COMMON_KWARGS, 'agent_role': 'orchestrator-watcher-supervisor'},
         )
@@ -178,7 +163,7 @@ class TestBornAtL2:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(
+        result = await call_blocker(
             server, severity=severity,
             **{**_COMMON_KWARGS, 'agent_role': 'orchestrator-watcher-supervisor'},
         )
@@ -198,7 +183,7 @@ class TestBornAtL2:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _info(
+        result = await call_info(
             server, severity=severity,
             **{**_COMMON_KWARGS, 'agent_role': 'orchestrator-watcher-supervisor'},
         )
@@ -215,7 +200,7 @@ class TestBornAtL2:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, **_COMMON_KWARGS)
+        result = await call_blocker(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -227,7 +212,7 @@ class TestBornAtL2:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _info(server, **_COMMON_KWARGS)
+        result = await call_info(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -239,7 +224,7 @@ class TestBornAtL2:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, severity='blocking', **_COMMON_KWARGS)
+        result = await call_blocker(server, severity='blocking', **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -251,7 +236,7 @@ class TestBornAtL2:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _info(server, severity='info', **_COMMON_KWARGS)
+        result = await call_info(server, severity='info', **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -592,7 +577,7 @@ class TestGetTaskEscalations:
         """
         queue = EscalationQueue(tmp_path / 'esc')
         self._seed(queue, 'esc-42-1', level=2, agent_role='deterministic')
-        queue.resolve('esc-42-1', 'Human reviewed the gate')
+        queue.resolve('esc-42-1', 'Human reviewed the gate', resolution_class='actionable')
         self._seed(queue, 'esc-42-2', level=0, agent_role='implementer')
         return queue
 
@@ -762,7 +747,7 @@ class TestStampTriageTool:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         esc = self._seed_pending_l2(queue)
-        queue.resolve(esc.id, 'Fixed')
+        queue.resolve(esc.id, 'Fixed', resolution_class='actionable')
 
         result = await _stamp_triage(
             server, escalation_id=esc.id,
@@ -873,7 +858,7 @@ class TestL2DedupeBypass:
         # Child call: same category, overlapping summary, but born-at-L2.
         # Uses sentinel agent_role so the C4/D3 downgrade is bypassed —
         # dedupe-bypass coverage requires level==2 on the child record.
-        result = await _info(
+        result = await call_info(
             server,
             task_id='task-999',
             agent_role='orchestrator-watcher-supervisor',
@@ -908,7 +893,7 @@ class TestL2DedupeBypass:
         queue.submit(parent)
         parent_id = parent.id
 
-        await _info(
+        await call_info(
             server,
             task_id='task-999',
             agent_role='orchestrator-watcher-supervisor',
@@ -941,7 +926,7 @@ class TestL2DedupeBypass:
 
         # Uses sentinel agent_role so the C4/D3 downgrade is bypassed and
         # the born-at-L2 + terminal-task auto-resolve combination is covered.
-        result = await _blocker(
+        result = await call_blocker(
             server, severity='critical',
             **{**_COMMON_KWARGS, 'agent_role': 'orchestrator-watcher-supervisor'},
         )
@@ -969,7 +954,7 @@ class TestL2DedupeBypass:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, task_status_lookup=_lookup)
 
-        result = await _info(
+        result = await call_info(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -1003,7 +988,7 @@ class TestL2DedupeBypass:
 
         # Uses sentinel agent_role so the C4/D3 downgrade is bypassed —
         # dedupe-bypass coverage requires the urgent escalation to stay at L2.
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role='orchestrator-watcher-supervisor',
@@ -1034,7 +1019,7 @@ class TestSeverityValidation:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, severity='CRITICAL', **_COMMON_KWARGS)
+        result = await call_blocker(server, severity='CRITICAL', **_COMMON_KWARGS)
 
         assert 'error' in result, f"Expected error for 'CRITICAL' (case-sensitive), got: {result}"
 
@@ -1044,7 +1029,7 @@ class TestSeverityValidation:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _info(server, severity='Urgent', **_COMMON_KWARGS)
+        result = await call_info(server, severity='Urgent', **_COMMON_KWARGS)
 
         assert 'error' in result, f"Expected error for 'Urgent' (case-sensitive), got: {result}"
 
@@ -1054,7 +1039,7 @@ class TestSeverityValidation:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, severity='criticial', **_COMMON_KWARGS)
+        result = await call_blocker(server, severity='criticial', **_COMMON_KWARGS)
 
         assert 'error' in result, f"Expected error for typo severity 'criticial', got: {result}"
         assert len(queue.get_pending()) == 0, (
@@ -1068,7 +1053,7 @@ class TestSeverityValidation:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, severity=severity, **_COMMON_KWARGS)
+        result = await call_blocker(server, severity=severity, **_COMMON_KWARGS)
 
         assert 'error' in result, (
             f"Expected error for severity={severity!r} (case-sensitive gate), got: {result}"
@@ -1082,7 +1067,7 @@ class TestSeverityValidation:
         server = create_server(queue)
 
         for sev in KNOWN_SEVERITIES:
-            result = await _blocker(
+            result = await call_blocker(
                 server,
                 task_id=f'task-{sev}',
                 agent_role='implementer',
@@ -1816,13 +1801,13 @@ class TestChokepointSeverityDowngrade:
     (A) AGENT-ROLE DOWNGRADE — agent_role='implementer', severity in critical/urgent:
         - result['status'] == 'queued'
         - on-disk record: severity=='blocking', level==0
-        - summary has '[downgraded:critical]' / '[downgraded:urgent]' appended as suffix
-          (appended so summary_dedupe_key's first-three-token slice is preserved)
-        - a WARNING is emitted on logger 'escalation.server'
+        - original_severity records the requested 'critical' / 'urgent'; the
+          summary is kept as written
+        - a WARNING is emitted on logger 'escalation.filing'
 
     (B) SENTINEL EXEMPTION — harness-/orchestrator- prefixed roles keep born-at-L2:
         - on-disk record: severity unchanged, level==2
-        - summary NOT modified (no marker appended)
+        - summary kept as written, no original_severity
         - NO WARNING logged
     """
 
@@ -1837,7 +1822,7 @@ class TestChokepointSeverityDowngrade:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -1859,7 +1844,7 @@ class TestChokepointSeverityDowngrade:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -1879,20 +1864,15 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('severity', ['critical', 'urgent'])
-    async def test_blocker_agent_role_downgrade_summary_suffixed(
+    async def test_blocker_agent_role_downgrade_keeps_the_summary_and_the_original_severity(
         self, tmp_path: Path, severity: str,
     ):
-        """escalate_blocker agent downgrade: summary has '[downgraded:<original>]' appended as suffix.
-
-        The marker is appended (not prepended) so summary_dedupe_key's first-three-token
-        slice stays equal to the original summary's key (PRD C4 — marker visible on the
-        summary line, placed at the suffix to preserve the dedupe key).
-        """
+        """escalate_blocker agent downgrade: the summary as written, the request in original_severity (C4)."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = f'original {severity} summary'
 
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -1903,15 +1883,11 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        expected_suffix = f' [downgraded:{severity}]'
-        assert esc.summary.startswith(original_summary), (
-            f"severity={severity!r}: expected summary to start with original text, got: {esc.summary!r}"
+        assert esc.summary == original_summary, (
+            f"severity={severity!r}: expected the summary as written, got: {esc.summary!r}"
         )
-        assert esc.summary.endswith(expected_suffix), (
-            f"severity={severity!r}: expected summary to end with {expected_suffix!r}, got: {esc.summary!r}"
-        )
-        assert summary_dedupe_key(esc.summary) == summary_dedupe_key(original_summary), (
-            f"severity={severity!r}: dedupe key must be preserved after appending marker"
+        assert esc.original_severity == severity, (
+            f"severity={severity!r}: expected original_severity={severity!r}, got: {esc.original_severity!r}"
         )
 
     @pytest.mark.asyncio
@@ -1919,13 +1895,13 @@ class TestChokepointSeverityDowngrade:
     async def test_blocker_agent_role_downgrade_emits_warning(
         self, tmp_path: Path, severity: str, caplog,
     ):
-        """escalate_blocker agent downgrade: WARNING emitted on logger 'escalation.server'."""
+        """escalate_blocker agent downgrade: WARNING emitted on logger 'escalation.filing'."""
         import logging
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        with caplog.at_level(logging.WARNING, logger='escalation.server'):
-            await _blocker(
+        with caplog.at_level(logging.WARNING, logger='escalation.filing'):
+            await call_blocker(
                 server,
                 task_id='task-999',
                 agent_role='implementer',
@@ -1935,9 +1911,9 @@ class TestChokepointSeverityDowngrade:
             )
 
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING
-                    and r.name == 'escalation.server']
+                    and r.name == 'escalation.filing']
         assert warnings, (
-            f"severity={severity!r}: expected a WARNING on logger 'escalation.server', got: {caplog.records}"
+            f"severity={severity!r}: expected a WARNING on logger 'escalation.filing', got: {caplog.records}"
         )
 
     # --- (A) Agent-role downgrade via escalate_info ---
@@ -1951,7 +1927,7 @@ class TestChokepointSeverityDowngrade:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _info(
+        result = await call_info(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -1974,20 +1950,15 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('severity', ['critical', 'urgent'])
-    async def test_info_agent_role_downgrade_summary_suffixed(
+    async def test_info_agent_role_downgrade_keeps_the_summary_and_the_original_severity(
         self, tmp_path: Path, severity: str,
     ):
-        """escalate_info agent downgrade: summary has '[downgraded:<original>]' appended as suffix.
-
-        The marker is appended (not prepended) so summary_dedupe_key's first-three-token
-        slice stays equal to the original summary's key (PRD C4 — marker visible on the
-        summary line, placed at the suffix to preserve the dedupe key).
-        """
+        """escalate_info agent downgrade: the summary as written, the request in original_severity (C4)."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = f'original {severity} info summary'
 
-        result = await _info(
+        result = await call_info(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -1998,12 +1969,11 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        expected_suffix = f' [downgraded:{severity}]'
-        assert esc.summary.startswith(original_summary), (
-            f"severity={severity!r}: expected summary to start with original text, got: {esc.summary!r}"
+        assert esc.summary == original_summary, (
+            f"severity={severity!r}: expected the summary as written, got: {esc.summary!r}"
         )
-        assert esc.summary.endswith(expected_suffix), (
-            f"severity={severity!r}: expected summary to end with {expected_suffix!r}, got: {esc.summary!r}"
+        assert esc.original_severity == severity, (
+            f"severity={severity!r}: expected original_severity={severity!r}, got: {esc.original_severity!r}"
         )
 
     # --- (B) Sentinel exemption (harness- and orchestrator- prefixes) ---
@@ -2020,7 +1990,7 @@ class TestChokepointSeverityDowngrade:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role=sentinel_role,
@@ -2046,15 +2016,15 @@ class TestChokepointSeverityDowngrade:
         'harness-stranded-blocked-reaper',
         'orchestrator-watcher-supervisor',
     ])
-    async def test_sentinel_role_summary_not_prefixed(
+    async def test_sentinel_role_summary_and_severity_kept(
         self, tmp_path: Path, sentinel_role: str,
     ):
-        """Sentinel roles are exempt: summary is NOT prefixed with '[downgraded:...]'."""
+        """Sentinel roles are exempt: the summary as written, no original_severity."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = 'sentinel critical escalation'
 
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role=sentinel_role,
@@ -2065,8 +2035,8 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        assert not esc.summary.startswith('[downgraded:'), (
-            f"sentinel_role={sentinel_role!r}: summary must NOT be prefixed, got: {esc.summary!r}"
+        assert esc.original_severity is None, (
+            f"sentinel_role={sentinel_role!r}: no downgrade, so no original_severity; got: {esc.original_severity!r}"
         )
         assert esc.summary == original_summary, (
             f"sentinel_role={sentinel_role!r}: summary must be unchanged, got: {esc.summary!r}"
@@ -2085,8 +2055,8 @@ class TestChokepointSeverityDowngrade:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        with caplog.at_level(logging.WARNING, logger='escalation.server'):
-            await _blocker(
+        with caplog.at_level(logging.WARNING, logger='escalation.filing'):
+            await call_blocker(
                 server,
                 task_id='task-999',
                 agent_role=sentinel_role,
@@ -2109,16 +2079,16 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.parametrize('agent_role', [None, ''])
     def test_none_or_empty_agent_role_is_not_sentinel(self, agent_role):
-        """_is_harness_sentinel_role(None/'') returns False, not AttributeError.
+        """is_harness_sentinel_role(None/'') returns False, not AttributeError.
 
         The MCP tool validates agent_role as str, but legacy/deserialized records
         may carry None or empty strings.  The defensive ``(agent_role or '')``
         guard ensures these fall through to the downgrade (non-sentinel) path
         rather than crashing with AttributeError inside the hot submit path.
         """
-        from escalation.server import _is_harness_sentinel_role
+        from escalation.models import is_harness_sentinel_role
         # Must not raise, must return False (non-sentinel → downgrade path)
-        result = _is_harness_sentinel_role(agent_role)
+        result = is_harness_sentinel_role(agent_role)
         assert result is False, (
             f"agent_role={agent_role!r}: expected False (non-sentinel), got: {result!r}"
         )
@@ -2137,6 +2107,27 @@ _L2_DEFAULTS: dict[str, Any] = {
     'options': ['A: rollback merge', 'B: fix forward', 'C: something else'],
     'summary': 'Merge regression cluster',
 }
+
+
+def _seed_raw_l1_with_severity(
+    queue: EscalationQueue, esc_id: str, task_id: str, severity: str,
+) -> None:
+    """Write a pending L1 whose severity is outside the vocabulary, as raw JSON.
+
+    No Escalation can hold such a severity (task 9687: construction parses
+    it), so a legacy or externally-written member is written straight to the
+    queue root.  Every reader then sees an unparseable record.
+    """
+    valid = Escalation(
+        id=esc_id,
+        task_id=task_id,
+        agent_role='steward',
+        severity='blocking',
+        category='design_concern',
+        summary='L1 cluster member',
+        level=1,
+    )
+    write_raw_record(queue.queue_dir, valid, severity=severity)
 
 
 def _seed_l1(
@@ -2501,7 +2492,7 @@ class TestPromoteToL2Dedup:
         first = await call_promote(
             server, **{**_L2_DEFAULTS, 'member_ids': ['esc-l1-1']},
         )
-        queue.resolve(first['id'], 'Previous resolution')
+        queue.resolve(first['id'], 'Previous resolution', resolution_class='actionable')
 
         # Second call: same root_cause, but first is resolved → new L2 (status='created')
         second = await call_promote(
@@ -2531,9 +2522,15 @@ class TestPromoteToL2Dedup:
         server = create_server(queue)
 
         # Simulate the race via monkeypatching:
-        # find_pending_l2_by_root_cause returns a stale id,
-        # but add_members_to_l2 returns None (archived between calls).
-        monkeypatch.setattr(queue, 'find_pending_l2_by_root_cause', lambda rc: 'esc-stale-id')
+        # find_pending_l2_by_root_cause returns a stale id to the tool's read,
+        # but add_members_to_l2 returns None (archived between calls).  Only the
+        # FIRST lookup is stale: the filing door re-runs the lookup under its
+        # root-cause lock, and by then the archived L2 is really gone.
+        real_find = queue.find_pending_l2_by_root_cause
+        stale = iter(['esc-stale-id'])
+        monkeypatch.setattr(
+            queue, 'find_pending_l2_by_root_cause', lambda rc: next(stale, None) or real_find(rc),
+        )
         # **kwargs so the stub tolerates the keyword-only severity_floor the real
         # method now takes (task 3976) — this test is about the None return.
         monkeypatch.setattr(
@@ -2722,19 +2719,16 @@ class TestPromoteToL2SeverityInheritance:
     ):
         """A corrupt member severity must not be minted onto the L2 verbatim.
 
-        Nothing validates a record's severity on write — `Escalation` is a
-        plain dataclass and `queue.submit`/`_rewrite` are field-agnostic
-        passthroughs — so a legacy or externally-written member can carry an
-        out-of-vocabulary string.  `max_severity` ranks an unknown at 0, but
-        its `>=` tie-break would let that string WIN over a genuine `'info'`
-        sibling and be reported back through the response `severity` key,
-        breaking the tool's promise that a filed severity is in
-        KNOWN_SEVERITIES (and falling through cockpit's severity_weights).
+        A legacy or externally-written member file can carry an
+        out-of-vocabulary severity.  Since task 9687 such a file is an
+        unparseable record the server reads as absent, so it is an unusable
+        member: it can never reach the fold, nor be reported back through the
+        response `severity` key outside KNOWN_SEVERITIES.
         """
         from escalation.models import KNOWN_SEVERITIES
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
-        _seed_l1(queue, 'esc-l1-warn', 'task-1', 'warn')
+        _seed_raw_l1_with_severity(queue, 'esc-l1-warn', 'task-1', 'warn')
 
         with caplog.at_level(logging.WARNING, logger='escalation.server'):
             result = await call_promote(
@@ -2770,7 +2764,7 @@ class TestPromoteToL2SeverityInheritance:
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
-        _seed_l1(queue, 'esc-l1-warn', 'task-1', 'warn')
+        _seed_raw_l1_with_severity(queue, 'esc-l1-warn', 'task-1', 'warn')
         _seed_l1(queue, 'esc-l1-info', 'task-2', 'info')
 
         for order in (['esc-l1-warn', 'esc-l1-info'], ['esc-l1-info', 'esc-l1-warn']):
@@ -3122,7 +3116,7 @@ class TestAmendmentTruncationStorm:
 
         # Fill the amendment list exactly to the cap — no truncation yet, so
         # nothing may be filed.  Bound derived from the NAME, never the value.
-        for i in range(_MAX_AMENDMENTS):
+        for i in range(MAX_AMENDMENTS):
             filled = await self._fold(server, f'fill-{i}')
             assert filled['status'] == 'updated', f'Expected a fold, got {filled}'
         at_cap = queue.get(l2_id)
@@ -3182,7 +3176,7 @@ class TestAmendmentTruncationStorm:
         # directly, bypassing the terminal-task chokepoint) could land it
         # PENDING on an already-terminal task.  Same synthetic-anchor discipline
         # as markup_tripwire._ANCHOR_TASK_ID.
-        assert storm.task_id == _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID, (
+        assert storm.task_id == Sentinel.L2_AMENDMENT_TRUNCATION.value, (
             f'a system-scoped report must file under the synthetic anchor, not '
             f'the triggering promote\'s task: {storm.task_id!r}'
         )
@@ -3202,7 +3196,7 @@ class TestAmendmentTruncationStorm:
         assert crossed['status'] == 'updated', f'Expected a fold, got {crossed}'
         assert crossed['id'] == l2_id
         assert crossed['amendment_recorded'] is True, f'framing must still land: {crossed}'
-        assert crossed['amendments'] == _MAX_AMENDMENTS, (
+        assert crossed['amendments'] == MAX_AMENDMENTS, (
             f'the list stays capped while truncating: {crossed}'
         )
         assert crossed['severity'] == 'blocking', f'severity must still report: {crossed}'
@@ -3246,7 +3240,7 @@ class TestAmendmentTruncationStorm:
         assert created['status'] == 'created', f'Unexpected first result: {created}'
 
         # Fill to the cap, then burst past the threshold on server #1.
-        for i in range(_MAX_AMENDMENTS + _AMENDMENT_TRUNCATION_STORM_THRESHOLD):
+        for i in range(MAX_AMENDMENTS + _AMENDMENT_TRUNCATION_STORM_THRESHOLD):
             await self._fold(server, f'first-{i}')
         known = pending_ids()
         assert len(known) == 2, (
@@ -3529,7 +3523,7 @@ class TestPromoteToL2Cascade:
         l2_id = l2_result['id']
 
         # Resolve the L2 via MCP tool
-        resolve_result = await call_resolve_issue(server, escalation_id=l2_id, resolution='Root cause fixed')
+        resolve_result = await call_resolve_issue(server, escalation_id=l2_id, resolution='Root cause fixed', resolution_class='actionable')
 
         assert resolve_result.get('status') == 'resolved', (
             f'Expected L2 resolved, got: {resolve_result}'
@@ -3555,7 +3549,7 @@ class TestPromoteToL2Cascade:
             **{**_L2_DEFAULTS, 'member_ids': ['esc-l1-1']},
         )
 
-        await call_resolve_issue(server, escalation_id=l2_result['id'], resolution='Fix confirmed in prod')
+        await call_resolve_issue(server, escalation_id=l2_result['id'], resolution='Fix confirmed in prod', resolution_class='actionable')
 
         m1 = queue.get('esc-l1-1')
         assert m1 is not None
@@ -3564,8 +3558,8 @@ class TestPromoteToL2Cascade:
         )
 
     @pytest.mark.asyncio
-    async def test_cascade_sets_resolved_by_audit_attribution(self, tmp_path: Path):
-        """(e) Members carry resolved_by='l2-cascade:{l2_id}' for audit attribution."""
+    async def test_cascade_names_the_parent_and_keeps_the_l2s_resolver(self, tmp_path: Path):
+        """(e) Members carry the L2's resolver and the L2 in cascade_parent_id for audit attribution."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
@@ -3576,12 +3570,14 @@ class TestPromoteToL2Cascade:
         )
         l2_id = l2_result['id']
 
-        await call_resolve_issue(server, escalation_id=l2_id, resolution='Fixed')
+        await call_resolve_issue(server, escalation_id=l2_id, resolution='Fixed', resolution_class='actionable')
 
         m1 = queue.get('esc-l1-1')
-        assert m1 is not None
-        assert m1.resolved_by == f'l2-cascade:{l2_id}', (
-            f"Expected l2-cascade attribution, got {m1.resolved_by!r}"
+        l2 = queue.get(l2_id)
+        assert m1 is not None and l2 is not None
+        assert m1.cascade_parent_id == l2_id, f'got {m1.cascade_parent_id!r}'
+        assert m1.resolved_by == l2.resolved_by, (
+            f"Expected the L2's resolver {l2.resolved_by!r}, got {m1.resolved_by!r}"
         )
 
     @pytest.mark.asyncio
@@ -3602,6 +3598,7 @@ class TestPromoteToL2Cascade:
             escalation_id=l2_result['id'],
             resolution='Not actionable',
             action='abandon',
+            resolution_class='benign',
         )
 
         m1 = queue.get('esc-l1-1')
@@ -4039,13 +4036,13 @@ class TestMergeRequestDedup:
         # The disk-scan arm needs a real git repo + worktree to reach, so return
         # its exact result shape directly: no inflight_task_id, no
         # inflight_request_id, source='worktree'.
-        async def _fake_coalesce(*args, **kwargs):
+        async def _fake_dedupe(*args, **kwargs):
             return MergeDispatchResult(
                 dispatched=False, in_flight=True, branch='X', source='worktree',
             )
 
         monkeypatch.setattr(
-            intake, 'coalesce_or_enqueue_merge_request', _fake_coalesce,
+            intake, 'dedupe_merge_request', _fake_dedupe,
         )
 
         server = create_server(
@@ -4269,7 +4266,7 @@ class TestMergeRequestDedup:
         The background worker captures the dequeued MergeRequest so the test
         can assert ``req.retry_failed_only is True`` — i.e. the caller-vouched
         bool reaches the worker's retry path (``req`` is the same object
-        ``_run_post_merge_verify`` reads).
+        ``run_post_merge_verify`` reads).
         """
         import asyncio
 
@@ -4522,7 +4519,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
@@ -4539,14 +4536,83 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 # merge-skew classifier's I5 branch-green fact (merge_disposition.
 # _branch_pre_merge_verify_green, keyed by task_id, reads only data['passed'])
 # can source from non-orchestrator submission pathways (/merge-queue,
-# /unblock, /do) — mirroring the orchestrator's own emission at
-# workflow.py:1724-1733 (task 2381 alpha / 2383 beta).
+# /unblock, /do). Both emitters build the row with
+# orchestrator/src/orchestrator/verify_evidence.py::workflow_verify_event_data (task 5409).
 
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not _ORCHESTRATOR_AVAILABLE, reason='orchestrator package not installed')
 class TestMergeRequestWorkflowVerifyEmission:
     """merge_request(verified_green=True) emits a workflow_verify row."""
+
+    _BASE_SHA = 's' * 40
+
+    @contextlib.asynccontextmanager
+    async def _queued_merge_request(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        task_id: str,
+        branch_tip: str | None,
+        **merge_kwargs: Any,
+    ) -> AsyncIterator[OrchestratorEventStore]:
+        """merge_request for *task_id* through the fresh-dispatch path, its branch
+        resolving to *branch_tip*; yields the event store, then cancels the queued request."""
+        from unittest.mock import AsyncMock
+
+        import orchestrator.merge_lane.inflight_verify as inflight_verify
+
+        monkeypatch.setattr(
+            inflight_verify,
+            'resolve_dispatch_time_merge_base',
+            AsyncMock(return_value=self._BASE_SHA),
+        )
+        # is_ancestor False → reach the dispatch path; the task-2945 patch-id
+        # backstop then runs.  Stub it False (SimpleNamespace git_ops has no
+        # project_root for `git cherry`; a fresh dispatch is not contained).
+        _stub_patch_content_contained(monkeypatch, AsyncMock(return_value=False))
+
+        branch = f'task/{task_id}'
+        stub_git = types.SimpleNamespace(
+            resolve_branch_sha=AsyncMock(
+                side_effect=lambda b: branch_tip if b == branch else None
+            ),
+            is_ancestor=AsyncMock(return_value=False),
+            find_inflight_merge_worktree=AsyncMock(return_value=None),
+        )
+        stub_harness = types.SimpleNamespace(
+            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+        )
+        event_store = EventStore(tmp_path / 'runs.db', f'run-wf-verify-{task_id}')
+        server = create_server(
+            EscalationQueue(tmp_path / 'esc'),
+            harness=stub_harness,
+            orch_config=OrchestratorConfig(project_root=tmp_path / 'repo'),
+            event_store=event_store,
+            merge_queue=asyncio.Queue(),
+        )
+
+        result = await call_merge_request(
+            server,
+            task_id=task_id,
+            branch=task_id,
+            worktree=str(tmp_path / 'wt'),
+            description='',
+            wait_secs=0,
+            **merge_kwargs,
+        )
+
+        try:
+            yield event_store
+        finally:
+            # Fresh dispatch with no worker draining the queue leaves the
+            # waiter future pending — cancel it via merge_cancel (mirrors the
+            # never_future.cancel() cleanup in TestMergeRequestDedup).
+            assert result.get('status') == 'queued', (
+                f'Expected status queued, got: {result}'
+            )
+            await call_merge_cancel(server, request_id=result['request_id'])
 
     async def test_verified_green_emits_workflow_verify(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -4559,59 +4625,14 @@ class TestMergeRequestWorkflowVerifyEmission:
         RED (pre step-2): merge_request has no verified_green parameter, so
         this call raises TypeError; even once accepted, no row is emitted.
         """
-        import asyncio
-        from unittest.mock import AsyncMock
-
-        import orchestrator.merge_lane.worker as orchestrator_merge_queue
+        from orchestrator.stranded_verified_green import last_verified_green_tip
+        from orchestrator.verify_checkpoint import green_checkpoint_at_tip
+        from orchestrator.verify_evidence import VerifySite, workflow_verify_event_data
 
         tip = 't' * 40
-        sentinel_base_sha = 's' * 40
-        monkeypatch.setattr(
-            orchestrator_merge_queue,
-            'resolve_dispatch_time_merge_base',
-            AsyncMock(return_value=sentinel_base_sha),
-        )
-        # is_ancestor is stubbed False to reach the fresh-dispatch path; the
-        # task-2945 patch-id backstop then runs after that miss.  Stub it False
-        # (this SimpleNamespace git_ops has no project_root for a real
-        # `git cherry`, and a genuine fresh dispatch is not patch-id-contained).
-        _stub_patch_content_contained(monkeypatch, AsyncMock(return_value=False))
-
-        stub_git = types.SimpleNamespace(
-            resolve_branch_sha=AsyncMock(
-                side_effect=lambda b: tip if b == 'task/777' else None
-            ),
-            # False so the already_merged fast-path is NOT taken — the
-            # request must reach the fresh-dispatch/coalesce path below.
-            is_ancestor=AsyncMock(return_value=False),
-            find_inflight_merge_worktree=AsyncMock(return_value=None),
-        )
-        stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
-        )
-        esc_queue = EscalationQueue(tmp_path / 'esc')
-        orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
-        event_store = EventStore(tmp_path / 'runs.db', 'run-wf-verify')
-
-        server = create_server(
-            esc_queue,
-            harness=stub_harness,
-            orch_config=orch_config,
-            event_store=event_store,
-            merge_queue=asyncio.Queue(),
-        )
-
-        result = await call_merge_request(
-            server,
-            task_id='777',
-            branch='777',
-            worktree=str(tmp_path / 'wt'),
-            description='',
-            verified_green=True,
-            wait_secs=0,
-        )
-
-        try:
+        async with self._queued_merge_request(
+            tmp_path, monkeypatch, task_id='777', branch_tip=tip, verified_green=True,
+        ) as event_store:
             rows = event_store.fetch_events_by_type(EventType.workflow_verify)
             assert len(rows) == 1, (
                 f'Expected exactly one workflow_verify row, got: {rows}'
@@ -4624,17 +4645,42 @@ class TestMergeRequestWorkflowVerifyEmission:
             assert row['data']['branch'] == 'task/777', (
                 f"Expected data['branch']=='task/777', got: {row}"
             )
-            assert row['data']['base_sha'] == sentinel_base_sha, (
-                f"Expected data['base_sha']=={sentinel_base_sha!r}, got: {row}"
+            assert row['data']['base_sha'] == self._BASE_SHA, (
+                f"Expected data['base_sha']=={self._BASE_SHA!r}, got: {row}"
             )
-        finally:
-            # Fresh dispatch with no worker draining the queue leaves the
-            # waiter future pending — cancel it via merge_cancel (mirrors the
-            # never_future.cancel() cleanup in TestMergeRequestDedup).
-            assert result.get('status') == 'queued', (
-                f'Expected status queued, got: {result}'
-            )
-            await call_merge_cancel(server, request_id=result['request_id'])
+            # Task 5409: one constructor builds both emitters' rows, and the
+            # vouch records the tip the server resolved.
+            assert (
+                row['data']['tip_sha'], row['data']['tip_sha_unresolved'],
+                row['data']['site'], row['data']['runner'],
+            ) == (tip, False, 'mcp:merge_request', 'local'), row
+            assert row['data'].keys() == workflow_verify_event_data(
+                True, tip_sha=tip, base_sha=self._BASE_SHA, branch='task/777',
+                result=None, site=VerifySite.MCP_MERGE_REQUEST, runner='local',
+            ).keys()
+            # esc-5422-5: the vouch now arms the reaper, the architect's
+            # ready_to_merge gate and the VERIFY checkpoint.
+            assert last_verified_green_tip(event_store, '777') == tip
+            assert green_checkpoint_at_tip(event_store, EventType.workflow_verify, '777', tip)
+
+    async def test_verified_green_with_unresolvable_branch_records_why(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A vouch whose branch ref cannot be resolved still records the green,
+        with tip_sha_unresolved and the reason, and says so in a WARNING."""
+        with caplog.at_level(logging.WARNING, logger='escalation.server'):
+            async with self._queued_merge_request(
+                tmp_path, monkeypatch, task_id='779', branch_tip=None, verified_green=True,
+            ) as event_store:
+                [row] = event_store.fetch_events_by_type(EventType.workflow_verify)
+                assert (
+                    row['data']['tip_sha'], row['data']['tip_sha_unresolved'],
+                    row['data']['tip_sha_unresolved_reason'],
+                ) == (None, True, 'branch_unresolved'), row
+                assert any(
+                    record.levelno == logging.WARNING and 'task/779' in record.getMessage()
+                    for record in caplog.records
+                ), caplog.text
 
     async def test_default_verified_green_emits_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -4644,59 +4690,11 @@ class TestMergeRequestWorkflowVerifyEmission:
         INDETERMINATE-preserving gate for pathways that cannot vouch a
         verify actually ran.
         """
-        from unittest.mock import AsyncMock
-
-        import orchestrator.merge_lane.worker as orchestrator_merge_queue
-
-        tip = 't' * 40
-        monkeypatch.setattr(
-            orchestrator_merge_queue,
-            'resolve_dispatch_time_merge_base',
-            AsyncMock(return_value='s' * 40),
-        )
-        # is_ancestor False → reach the dispatch path; the task-2945 patch-id
-        # backstop then runs.  Stub it False (SimpleNamespace git_ops has no
-        # project_root for `git cherry`; a fresh dispatch is not contained).
-        _stub_patch_content_contained(monkeypatch, AsyncMock(return_value=False))
-
-        stub_git = types.SimpleNamespace(
-            resolve_branch_sha=AsyncMock(
-                side_effect=lambda b: tip if b == 'task/778' else None
-            ),
-            is_ancestor=AsyncMock(return_value=False),
-            find_inflight_merge_worktree=AsyncMock(return_value=None),
-        )
-        stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
-        )
-        orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
-        event_store = EventStore(tmp_path / 'runs.db', 'run-wf-verify-default')
-
-        server = create_server(
-            EscalationQueue(tmp_path / 'esc'),
-            harness=stub_harness,
-            orch_config=orch_config,
-            event_store=event_store,
-            merge_queue=asyncio.Queue(),
-        )
-
-        result = await call_merge_request(
-            server,
-            task_id='778',
-            branch='778',
-            worktree=str(tmp_path / 'wt'),
-            description='',
-            wait_secs=0,
-        )
-
-        try:
+        async with self._queued_merge_request(
+            tmp_path, monkeypatch, task_id='778', branch_tip='t' * 40,
+        ) as event_store:
             rows = event_store.fetch_events_by_type(EventType.workflow_verify)
             assert rows == [], f'Expected zero workflow_verify rows, got: {rows}'
-        finally:
-            assert result.get('status') == 'queued', (
-                f'Expected status queued, got: {result}'
-            )
-            await call_merge_cancel(server, request_id=result['request_id'])
 
     async def test_verified_green_false_explicit_emits_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -4705,60 +4703,11 @@ class TestMergeRequestWorkflowVerifyEmission:
         pinned separately from the implicit-default case above since the
         gate is ``if verified_green:``, not an ``is None`` check.
         """
-        from unittest.mock import AsyncMock
-
-        import orchestrator.merge_lane.worker as orchestrator_merge_queue
-
-        tip = 't' * 40
-        monkeypatch.setattr(
-            orchestrator_merge_queue,
-            'resolve_dispatch_time_merge_base',
-            AsyncMock(return_value='s' * 40),
-        )
-        # is_ancestor False → reach the dispatch path; the task-2945 patch-id
-        # backstop then runs.  Stub it False (SimpleNamespace git_ops has no
-        # project_root for `git cherry`; a fresh dispatch is not contained).
-        _stub_patch_content_contained(monkeypatch, AsyncMock(return_value=False))
-
-        stub_git = types.SimpleNamespace(
-            resolve_branch_sha=AsyncMock(
-                side_effect=lambda b: tip if b == 'task/779' else None
-            ),
-            is_ancestor=AsyncMock(return_value=False),
-            find_inflight_merge_worktree=AsyncMock(return_value=None),
-        )
-        stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
-        )
-        orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
-        event_store = EventStore(tmp_path / 'runs.db', 'run-wf-verify-explicit-false')
-
-        server = create_server(
-            EscalationQueue(tmp_path / 'esc'),
-            harness=stub_harness,
-            orch_config=orch_config,
-            event_store=event_store,
-            merge_queue=asyncio.Queue(),
-        )
-
-        result = await call_merge_request(
-            server,
-            task_id='779',
-            branch='779',
-            worktree=str(tmp_path / 'wt'),
-            description='',
-            verified_green=False,
-            wait_secs=0,
-        )
-
-        try:
+        async with self._queued_merge_request(
+            tmp_path, monkeypatch, task_id='779', branch_tip='t' * 40, verified_green=False,
+        ) as event_store:
             rows = event_store.fetch_events_by_type(EventType.workflow_verify)
             assert rows == [], f'Expected zero workflow_verify rows, got: {rows}'
-        finally:
-            assert result.get('status') == 'queued', (
-                f'Expected status queued, got: {result}'
-            )
-            await call_merge_cancel(server, request_id=result['request_id'])
 
     async def test_verified_green_true_but_already_merged_emits_nothing(
         self, tmp_path: Path,
@@ -4827,14 +4776,14 @@ class TestMergeRequestWorkflowVerifyEmission:
         """
         from unittest.mock import AsyncMock
 
-        import orchestrator.merge_lane.worker as orchestrator_merge_queue
+        import orchestrator.merge_lane.inflight_verify as inflight_verify
 
         tip = 't' * 40
         # Monkeypatched for determinism even though the post-step-4 gate
         # short-circuits before this would ever be called when event_store
         # is None — avoids relying on a real git subprocess pre-step-4.
         monkeypatch.setattr(
-            orchestrator_merge_queue,
+            inflight_verify,
             'resolve_dispatch_time_merge_base',
             AsyncMock(return_value='s' * 40),
         )
@@ -4961,12 +4910,6 @@ class TestMergeRequestWorkflowVerifyEmission:
 # ---------------------------------------------------------------------------
 
 
-async def _call_get_merge_queue(server) -> dict[str, Any]:
-    """Invoke the get_merge_queue MCP tool directly (sync tool)."""
-    tool = await server.get_tool('get_merge_queue')
-    return tool.fn()
-
-
 @pytest.mark.asyncio
 @pytest.mark.skipif(not _ORCHESTRATOR_AVAILABLE, reason='orchestrator package not installed')
 class TestGetMergeQueue:
@@ -4975,14 +4918,34 @@ class TestGetMergeQueue:
     @staticmethod
     async def _finalize_through_gate(worker, entry) -> bool:
         """``_finalize_inflight`` *entry*, resuming it while it parks on a gate
-        re-verify (task 6155), as
+        re-verify (task 6155) and following its rebased head when the gate's
+        re-verify became a dispatch (task 8525), as
         ``orchestrator/tests/_merge_queue_harness.py::finalize_through_gate``
         does for the orchestrator suite.  Returns True iff main advanced.
+
+        This suite's entries carry ``verify_task=None``, a pre-established
+        pass, so the followed head is launched as one too.
         """
+        from orchestrator.merge_lane.worker import InflightEntry
+
+        async def _launch_passed(head):
+            return InflightEntry(
+                item=head, lease=None, verify_task=None, merge_wt=head.merge_wt,
+                was_speculative=False,
+            )
+
         while True:
             advanced = await worker._finalize_inflight(entry)
-            if entry.gate is None:
-                return advanced
+            if entry.gate is not None:
+                continue
+            if advanced:
+                return True
+            followed = await worker.dispatch_parked_rebased_head(
+                entry.item.request.request_id, _launch_passed,
+            )
+            if followed is None:
+                return False
+            entry = followed
 
     def _make_finalize_fixture(
         self,
@@ -5082,7 +5045,7 @@ class TestGetMergeQueue:
         esc_queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(esc_queue)  # NO merge_queue — standalone
 
-        result = await _call_get_merge_queue(server)
+        result = await call_get_merge_queue(server)
 
         assert isinstance(result, dict), f'Expected dict, got {type(result)}'
         assert 'error' in result, f'Expected error key, got: {result}'
@@ -5181,7 +5144,7 @@ class TestGetMergeQueue:
         esc_queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(esc_queue, merge_queue=mq, harness=stub_harness)
 
-        result = await _call_get_merge_queue(server)
+        result = await call_get_merge_queue(server)
 
         assert isinstance(result, dict), f'Expected dict, got: {result}'
         assert 'error' not in result, f'Unexpected error: {result}'
@@ -5235,7 +5198,7 @@ class TestGetMergeQueue:
         esc_queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(esc_queue, merge_queue=mq, harness=stub_harness)
 
-        result = await _call_get_merge_queue(server)
+        result = await call_get_merge_queue(server)
         entries = result.get('entries', [])
 
         live_entry = next((e for e in entries if e['task_id'] == 'LIVE'), None)
@@ -5342,7 +5305,7 @@ class TestGetMergeQueue:
         esc_queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(esc_queue, merge_queue=mq, harness=stub_harness)
 
-        result = await _call_get_merge_queue(server)
+        result = await call_get_merge_queue(server)
 
         assert 'error' not in result, f'Unexpected error: {result}'
         entries = result['entries']
@@ -5672,16 +5635,18 @@ class TestGetMergeQueue:
             f'reverify, got: {captured_snapshot_reverify}'
         )
 
-        # The SHAs forwarded to the reverify gate must come from the
-        # AdvanceOutcome return value — the stub has no getattr side channel.
+        # The rebased SHAs forwarded to the reverify gate come from the
+        # AdvanceOutcome return value — the stub has no getattr side channel —
+        # and the delta is measured from the verified base (the item's
+        # base_sha), never from advance_main's rebased_from echo (task 6232).
         assert captured_reverify_kwargs == {
-            'rebased_from': REBASED_FROM,
+            'rebased_from': 'base0sha',
             'rebased_onto': REBASED_ONTO,
             'merge_sha': REBASED_SHA,
         }, (
             f'_reverify_rebased_tree must be called with the AdvanceOutcome '
-            f'fields, not the (unset) getattr side channel; got '
-            f'{captured_reverify_kwargs!r}'
+            f'rebased fields from the verified base, not the echo '
+            f'{REBASED_FROM!r}; got {captured_reverify_kwargs!r}'
         )
 
         # advance_main must have been called twice
@@ -5905,22 +5870,19 @@ class TestGetMergeQueue:
 
 
 class TestDowngradeDedupeCorrectness:
-    """Downgraded marker must not corrupt the summary_dedupe_key.
+    """A downgrade must not change the summary_dedupe_key.
 
-    summary_dedupe_key() keys on the FIRST three whitespace tokens.  When the
-    marker was PREPENDED ('[downgraded:critical] {summary}'), every token
-    shifted: downgraded criticals never matched equivalent normally-filed
-    'blocking' parents (defeating dedupe), and unrelated criticals whose first
-    two words matched could false-merge on the constant leading token.
+    summary_dedupe_key() keys on the FIRST three whitespace tokens.  A
+    downgrade records the requested severity in original_severity and keeps
+    the summary as written (S2 PRD C4), so a downgraded filing keys exactly as
+    the same summary filed at 'blocking':
 
-    The fix (step-6) APPENDS the marker so the leading tokens are unchanged.
-    All four tests below fail on current (prepend) code and pass once the
-    marker is appended:
-
-    (1) PRISTINE KEY — key(esc.summary) == key(original)
+    (1) PRISTINE KEY — the summary as written, the request in original_severity
     (2) FOLDS INTO BLOCKING PARENT — downgraded critical matches blocking parent
     (3) TWO AGENT-CRITICALS DEDUPE — second downgraded critical folds into first
     (4) DISTINCT SUMMARIES DO NOT MERGE — different 3rd token keeps them separate
+    (5) SHORT SUMMARIES FOLD — boundary row 12: a summary of fewer than three
+        tokens folds into an identical earlier blocking filing
     """
 
     # IMPORTANT: DedupeConfig() folds only category='infra_issue' (default
@@ -5933,20 +5895,17 @@ class TestDowngradeDedupeCorrectness:
 
     @pytest.mark.asyncio
     async def test_pristine_key_equals_original_summary_key(self, tmp_path: Path):
-        """(1) PRISTINE KEY — downgraded record key == original summary key.
+        """(1) PRISTINE KEY — the downgraded record keeps the summary as written.
 
-        After downgrade, summary_dedupe_key(esc.summary) must equal
-        summary_dedupe_key(original_summary) so the record can fold into a
-        normally-filed 'blocking' parent with the same summary.
-
-        On current (prepend) code this FAILS because the key shifts to
-        ('downgradedcritical', first, second) instead of (first, second, third).
+        So summary_dedupe_key(esc.summary) equals the original summary's key,
+        and the record can fold into a normally-filed 'blocking' parent with
+        the same summary.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
         S = self._SUMMARY_A
 
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -5958,20 +5917,9 @@ class TestDowngradeDedupeCorrectness:
         assert result['status'] == 'queued', f'Expected queued, got: {result}'
         esc = queue.get(result['id'])
         assert esc is not None
-        # The marker must be present somewhere in the summary (not stripped)
-        assert '[downgraded:critical]' in esc.summary, (
-            f'Expected downgrade marker in summary, got: {esc.summary!r}'
-        )
-        # KEY INVARIANT: downgraded summary's key must equal the original key
-        assert summary_dedupe_key(esc.summary) == summary_dedupe_key(S), (
-            f'summary_dedupe_key mismatch after downgrade:\n'
-            f'  downgraded key: {summary_dedupe_key(esc.summary)}\n'
-            f'  original key:   {summary_dedupe_key(S)}\n'
-            f'  esc.summary: {esc.summary!r}'
-        )
-        # The original text must appear FIRST (not after the marker)
-        assert esc.summary.startswith(S), (
-            f'Expected summary to start with original text {S!r}, got: {esc.summary!r}'
+        assert esc.summary == S, f'Expected the summary as written, got: {esc.summary!r}'
+        assert esc.original_severity == 'critical', (
+            f'Expected original_severity critical, got: {esc.original_severity!r}'
         )
 
     @pytest.mark.asyncio
@@ -5981,9 +5929,6 @@ class TestDowngradeDedupeCorrectness:
         Pre-seed a pending severity='blocking', category='infra_issue' parent
         with summary S; then file an agent critical infra_issue with the SAME
         summary S via escalate_blocker; assert result['status']=='dedup_skipped'.
-
-        On current (prepend) code this FAILS because the downgraded key
-        ('downgradedcritical', ...) never matches the parent's ('fused', ...).
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6001,7 +5946,7 @@ class TestDowngradeDedupeCorrectness:
         queue.submit(parent)
 
         # File an agent critical with the SAME summary — should fold into parent
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -6024,16 +5969,12 @@ class TestDowngradeDedupeCorrectness:
         File two agent critical infra_issue escalations with the same summary S:
         first must be 'queued', second must be 'dedup_skipped' with parent_id
         pointing at the first.
-
-        This passes on BOTH current (prepend) and fixed (append) code because
-        both records get the same marker → same key.  It locks the invariant
-        so any future change that breaks the folding fails this test.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
         S = self._SUMMARY_A
 
-        first = await _blocker(
+        first = await call_blocker(
             server,
             task_id='task-1',
             agent_role='implementer',
@@ -6043,7 +5984,7 @@ class TestDowngradeDedupeCorrectness:
         )
         assert first['status'] == 'queued', f'Expected first to be queued, got: {first}'
 
-        second = await _blocker(
+        second = await call_blocker(
             server,
             task_id='task-2',
             agent_role='implementer',
@@ -6067,15 +6008,11 @@ class TestDowngradeDedupeCorrectness:
           _SUMMARY_A = 'fused memory connection timeout'
           _SUMMARY_B = 'fused memory disk full'
         Both must be 'queued' — their keys differ at the 3rd token.
-
-        On current (prepend) code this FAILS because both summaries collapse
-        to ('downgradedcritical', 'fused', 'memory'), causing the second to
-        return 'dedup_skipped' instead of 'queued'.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
 
-        first = await _blocker(
+        first = await call_blocker(
             server,
             task_id='task-1',
             agent_role='implementer',
@@ -6087,7 +6024,7 @@ class TestDowngradeDedupeCorrectness:
             f'Expected first (SUMMARY_A) to be queued, got: {first}'
         )
 
-        second = await _blocker(
+        second = await call_blocker(
             server,
             task_id='task-2',
             agent_role='implementer',
@@ -6102,35 +6039,17 @@ class TestDowngradeDedupeCorrectness:
             'SUMMARY_A and SUMMARY_B must produce separate records'
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "<3-token summaries: appended '[downgraded:...]' marker leaks into the "
-            "dedupe key, so the downgraded record won't fold into its blocking parent. "
-            "Fix requires stripping the trailing marker inside summary_dedupe_key "
-            "(dedupe.py) before taking the 3-token slice — outside α2 scope."
-        ),
-    )
     @pytest.mark.asyncio
     @pytest.mark.parametrize('summary', ['merge', 'lost link'])
     async def test_short_summary_folds_into_blocking_parent(
         self, tmp_path: Path, summary: str,
     ):
-        """KNOWN LIMITATION: <3-token summaries don't fold into equivalently-worded parents.
+        """(5) Boundary row 12: a two-token summary folds with an identical earlier blocking filing.
 
-        summary_dedupe_key() takes the first 3 normalised tokens.  For a summary
-        with fewer than 3 real tokens (e.g. 'merge' or 'lost link'), the appended
-        '[downgraded:critical]' marker becomes a key token:
-          'merge'      → key ('merge',)                  (original)
-          'merge [downgraded:critical]' → key ('merge','downgradedcritical')  (downgraded)
-          'lost link'  → key ('lost','link')              (original)
-          'lost link [downgraded:critical]' → key ('lost','link','downgradedcritical')
-
-        These keys differ, so the downgraded record is filed as a new escalation
-        instead of folding into the existing blocking parent.
-
-        To make these tests green, strip a trailing '[downgraded:...]' inside
-        summary_dedupe_key (or use a dedicated severity field) — see dedupe.py.
+        summary_dedupe_key() takes up to the first 3 normalised tokens, so a
+        summary of fewer than three tokens keys on all of them.  The downgrade
+        leaves the summary as written, so the downgraded filing keys exactly as
+        the blocking parent does and folds into it.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6147,7 +6066,7 @@ class TestDowngradeDedupeCorrectness:
         queue.submit(parent)
 
         # File an agent critical with the same summary — should fold into parent
-        result = await _blocker(
+        result = await call_blocker(
             server,
             task_id='task-999',
             agent_role='implementer',
@@ -6754,184 +6673,6 @@ class TestCreateServerStartupSweep:
         assert not (queue.queue_dir / 'archive').exists()
 
 
-async def _call_tool(server: Any, name: str, **kwargs: Any) -> Any:
-    """Invoke an async MCP tool by name.
-
-    *server* is intentionally typed ``Any`` so pyright does not reach into
-    FastMCP's ``Tool`` internals (``.fn``) — mirroring the ``_blocker`` /
-    ``_info`` helpers above and ``_merge_tool_calls.py::call_merge_status``,
-    which the type-check gate accepts for exactly this reason.
-    """
-    tool = await server.get_tool(name)
-    return await tool.fn(**kwargs)
-
-
-@pytest.mark.asyncio
-class TestOperatorHaltTools:
-    """halt_merge_queue / halt_scheduler — operator-only halt-direction tools.
-
-    Siblings of unhalt_merge_queue / resume_scheduler.  Each guards the
-    standalone (no-harness) case, requires a non-empty reason, and forwards the
-    stripped reason to the harness.  Restriction from autonomous agents is by
-    allow-list omission (see test_roles_operator_tools.py), not a server gate.
-    """
-
-    async def test_tools_registered(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server: Any = create_server(queue)
-        assert await server.get_tool('halt_merge_queue') is not None
-        assert await server.get_tool('halt_scheduler') is not None
-
-    # ── halt_merge_queue ──────────────────────────────────────────────────
-
-    async def test_halt_merge_queue_standalone_returns_wired_error(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-        result = await _call_tool(server, 'halt_merge_queue', reason='bad main')
-        assert result['halted'] is False
-        assert 'standalone' in result['error']
-
-    async def test_halt_merge_queue_forwards_stripped_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[str] = []
-
-        def _halt(reason: str) -> dict[str, Any]:
-            calls.append(reason)
-            return {'halted': True, 'reason': reason}
-
-        stub_harness = types.SimpleNamespace(halt_merge_queue=_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await _call_tool(server, 'halt_merge_queue', reason='  infra incident  ')
-
-        assert calls == ['infra incident'], 'reason must be forwarded stripped'
-        assert result == {'halted': True, 'reason': 'infra incident'}
-
-    async def test_halt_merge_queue_rejects_empty_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        called: list[str] = []
-        stub_harness = types.SimpleNamespace(
-            halt_merge_queue=lambda r: called.append(r),
-        )
-        server = create_server(queue, harness=stub_harness)
-
-        result = await _call_tool(server, 'halt_merge_queue', reason='   ')
-
-        assert result['halted'] is False
-        assert 'reason' in result['error']
-        assert called == [], 'harness must NOT be invoked on an empty reason'
-
-    # ── halt_scheduler ────────────────────────────────────────────────────
-
-    async def test_halt_scheduler_standalone_returns_wired_error(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-        result = await _call_tool(server, 'halt_scheduler', reason='runaway')
-        assert result['halted'] is False
-        assert 'standalone' in result['error']
-
-    async def test_halt_scheduler_forwards_stripped_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[str] = []
-
-        async def _force_halt(reason: str) -> dict[str, Any]:
-            calls.append(reason)
-            return {
-                'halted': True, 'was_paused': False,
-                'prior_reason': None, 'reason': reason,
-            }
-
-        stub_harness = types.SimpleNamespace(force_halt_scheduler=_force_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await _call_tool(server, 'halt_scheduler', reason='  bad deploy  ')
-
-        assert calls == ['bad deploy'], 'reason must be forwarded stripped'
-        assert result['halted'] is True
-        assert result['reason'] == 'bad deploy'
-
-    async def test_halt_scheduler_rejects_empty_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        called: list[str] = []
-
-        async def _force_halt(reason: str) -> dict[str, Any]:
-            called.append(reason)
-            return {}
-
-        stub_harness = types.SimpleNamespace(force_halt_scheduler=_force_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await _call_tool(server, 'halt_scheduler', reason='')
-
-        assert result['halted'] is False
-        assert 'reason' in result['error']
-        assert called == [], 'harness must NOT be invoked on an empty reason'
-
-
-@pytest.mark.asyncio
-class TestReloadConfigTool:
-    """reload_config — operator-only config hot-reload trigger (task 2007, PRD gamma).
-
-    Unlike halt_scheduler / halt_merge_queue, this tool takes NO parameters: it
-    always re-reads the process's own ORCH_CONFIG_PATH, so a reload can never
-    retarget the orchestrator at another project.  It is a thin standalone-guard
-    + verbatim delegate to ``harness.reload_config()`` (task 2006), which does
-    the actual load/apply/audit work.  Restriction from autonomous agents is by
-    allow-list omission (see test_roles_operator_tools.py), not a server gate.
-    """
-
-    async def test_tool_registered(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server: Any = create_server(queue)
-        assert await server.get_tool('reload_config') is not None
-
-    async def test_standalone_returns_wired_error(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-
-        result = await _call_tool(server, 'reload_config')
-
-        assert result['reloaded'] is False
-        assert 'standalone' in result['error']
-        assert 'no harness wired' in result['error']
-
-    async def test_wired_path_returns_report_verbatim(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        canned_report = {
-            'reloaded': True,
-            'config_path': '/x/orchestrator.yaml',
-            'applied': {'some_field': 'new_value'},
-            'restart_required': {},
-            'unchanged': 3,
-            'error': None,
-        }
-
-        async def _reload_config(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            calls.append((args, kwargs))
-            return canned_report
-
-        stub_harness = types.SimpleNamespace(reload_config=_reload_config)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await _call_tool(server, 'reload_config')
-
-        assert result == canned_report, 'must return the harness report verbatim'
-        assert calls == [((), {})], 'harness.reload_config must be awaited exactly once with no arguments'
-
-
 # ---------------------------------------------------------------------------
 # TestEscalateEvidenceParam: escalate_blocker/escalate_info structured evidence
 # ---------------------------------------------------------------------------
@@ -6950,7 +6691,7 @@ class TestEscalateEvidenceParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, evidence=self._EVIDENCE, **_COMMON_KWARGS)
+        result = await call_blocker(server, evidence=self._EVIDENCE, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -6962,7 +6703,7 @@ class TestEscalateEvidenceParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _info(server, evidence=self._EVIDENCE, **_COMMON_KWARGS)
+        result = await call_info(server, evidence=self._EVIDENCE, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -6974,7 +6715,7 @@ class TestEscalateEvidenceParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, **_COMMON_KWARGS)
+        result = await call_blocker(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -6986,11 +6727,144 @@ class TestEscalateEvidenceParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _info(server, **_COMMON_KWARGS)
+        result = await call_info(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
         assert esc.evidence == [], f"Expected evidence=[], got: {esc.evidence!r}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_an_entry_with_an_extra_key_is_stored_with_the_key(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+        evidence = [{**self._EVIDENCE[0], 'rerun_count': 3}]
+
+        result = await call(server, evidence=evidence, **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.evidence == evidence
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_an_entry_missing_ref_is_refused_and_writes_nothing(self, tmp_path: Path, call):
+        queue_dir = tmp_path / 'esc'
+        queue = EscalationQueue(queue_dir)
+        server = create_server(queue, startup_sweep=False)
+        partial = {'observation': 'exit code 134', 'measured_at': 'sha=abc123'}
+
+        result = await call(server, evidence=[partial], **_COMMON_KWARGS)
+
+        assert set(result) == {'error'}, result
+        assert 'evidence[0].ref' in result['error']
+        assert list(queue_dir.glob('esc-*.json')) == []
+
+
+class TestEscalateDeclaredFacts:
+    """escalate_info/escalate_blocker take hypothesis and failure_signature (S2 PRD C4).
+
+    The hypothesis is stored apart from the observations; a declared
+    failure_signature folds same-signature infra filings whatever their
+    summaries (boundary row 13 at the tool).
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_the_hypothesis_is_stored_apart_from_the_summary_and_detail(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(
+            server, hypothesis='H: stale lock', detail='observed: exit 134', **_COMMON_KWARGS,
+        )
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.hypothesis == 'H: stale lock'
+        assert esc.summary == _COMMON_KWARGS['summary']
+        assert esc.detail == 'observed: exit 134'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_the_failure_signature_is_stored(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, failure_signature='sig-1', **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.failure_signature == 'sig-1'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_omitting_both_leaves_them_unset(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert (esc.hypothesis, esc.failure_signature) == (None, None)
+
+    async def _file_infra(self, server, summary: str, **kwargs: Any) -> dict[str, Any]:
+        return await call_blocker(
+            server, task_id='task-row13', agent_role='implementer', category='infra_issue',
+            summary=summary, **kwargs,
+        )
+
+    @pytest.mark.asyncio
+    async def test_row13_same_signature_filings_fold_whatever_their_summaries(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature='sig-x')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature='sig-x')
+
+        assert first['status'] == 'queued', first
+        assert second['status'] == 'dedup_skipped', second
+        assert second['parent_id'] == first['id']
+
+    @pytest.mark.asyncio
+    async def test_a_padded_signature_folds_with_the_bare_one(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature='sig-x')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature=' sig-x ')
+
+        assert second['status'] == 'dedup_skipped', second
+        assert second['parent_id'] == first['id']
+
+    @pytest.mark.asyncio
+    async def test_blank_signatures_are_absent_and_do_not_fold_together(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature=' ')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature='\t')
+
+        assert first['status'] == 'queued', first
+        assert second['status'] == 'queued', second
+        stored = queue.get(first['id'])
+        assert stored is not None
+        assert stored.failure_signature is None
+
+    @pytest.mark.asyncio
+    async def test_row13_unsigned_filings_fold_on_the_summary_prefix_as_before(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one')
+        same_prefix = await self._file_infra(server, 'alpha beta gamma two')
+        other_prefix = await self._file_infra(server, 'alpha beta delta three')
+
+        assert first['status'] == 'queued', first
+        assert same_prefix['status'] == 'dedup_skipped', same_prefix
+        assert same_prefix['parent_id'] == first['id']
+        assert other_prefix['status'] == 'queued', other_prefix
 
 
 class TestResolveIssueEscalateModel:
@@ -7083,6 +6957,27 @@ class TestResolveIssueEscalateModel:
 
         harness.pre_increment_routing_tier.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_restart_with_flag_on_an_l2_bumps_each_member_task(self, tmp_path: Path):
+        from unittest.mock import call
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness = self._harness()
+        server = create_server(queue, harness=harness)
+        first = seed_escalation(queue, level=1, task_id='t-em-1')
+        second = seed_escalation(queue, level=1, task_id='t-em-2')
+        head = seed_escalation(queue, level=2, task_id='t-em-1', members=[first.id, second.id])
+
+        result = await call_resolve_issue(
+            server, escalation_id=head.id, resolution='fixed',
+            action='restart', escalate_model=True, resolution_class='actionable',
+        )
+
+        assert 'error' not in result, f'Unexpected error: {result}'
+        assert harness.pre_increment_routing_tier.call_args_list == [
+            call('t-em-1'), call('t-em-2'),
+        ]
+
 
 # ---------------------------------------------------------------------------
 # TestEscalateBlockerLevelParam: explicit `level` argument (task 3236)
@@ -7107,7 +7002,7 @@ class TestEscalateBlockerLevelParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, level=1, **_COMMON_KWARGS)
+        result = await call_blocker(server, level=1, **_COMMON_KWARGS)
 
         assert 'error' not in result, f'Unexpected error: {result}'
         esc = queue.get(result['id'])
@@ -7120,7 +7015,7 @@ class TestEscalateBlockerLevelParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, **_COMMON_KWARGS)
+        result = await call_blocker(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -7132,7 +7027,7 @@ class TestEscalateBlockerLevelParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, level=0, **_COMMON_KWARGS)
+        result = await call_blocker(server, level=0, **_COMMON_KWARGS)
 
         assert 'error' not in result, f'Unexpected error: {result}'
         esc = queue.get(result['id'])
@@ -7150,7 +7045,7 @@ class TestEscalateBlockerLevelParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, level=2, **_COMMON_KWARGS)
+        result = await call_blocker(server, level=2, **_COMMON_KWARGS)
 
         assert 'error' in result, f'Expected an error response, got: {result}'
         assert 'id' not in result, f'Nothing should be submitted, got: {result}'
@@ -7181,7 +7076,7 @@ class TestEscalateBlockerLevelParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, level=bad_level, **_COMMON_KWARGS)
+        result = await call_blocker(server, level=bad_level, **_COMMON_KWARGS)
 
         assert 'error' in result, f'level={bad_level!r}: expected error, got: {result}'
         assert queue.get_pending() == [], f'level={bad_level!r} must not submit any record'
@@ -7197,7 +7092,7 @@ class TestEscalateBlockerLevelParam:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(
+        result = await call_blocker(
             server, level=1, severity='critical',
             **{**_COMMON_KWARGS, 'agent_role': 'orchestrator-watcher-supervisor'},
         )
@@ -7228,7 +7123,7 @@ class TestUnexpectedLevel1FilerIsObservable:
         server = create_server(queue)
 
         with caplog.at_level(logging.WARNING, logger='escalation.server'):
-            result = await _blocker(
+            result = await call_blocker(
                 server, level=1,
                 **{**_COMMON_KWARGS, 'agent_role': 'implementer', 'task_id': 'task-777'},
             )
@@ -7253,7 +7148,7 @@ class TestUnexpectedLevel1FilerIsObservable:
         server = create_server(queue)
 
         with caplog.at_level(logging.WARNING, logger='escalation.server'):
-            result = await _blocker(
+            result = await call_blocker(
                 server, level=1, **{**_COMMON_KWARGS, 'agent_role': 'steward'},
             )
 
@@ -7273,7 +7168,7 @@ class TestUnexpectedLevel1FilerIsObservable:
         server = create_server(queue)
 
         with caplog.at_level(logging.WARNING, logger='escalation.server'):
-            await _blocker(server, **{**_COMMON_KWARGS, 'agent_role': 'implementer'})
+            await call_blocker(server, **{**_COMMON_KWARGS, 'agent_role': 'implementer'})
 
         unexpected = [
             r.message for r in caplog.records
@@ -7298,7 +7193,7 @@ class TestLevelEchoIsPresentOnEveryResponseBranch:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        result = await _blocker(server, level=1, **_COMMON_KWARGS)
+        result = await call_blocker(server, level=1, **_COMMON_KWARGS)
 
         assert result.get('level') == 1, f'Expected level echo on queued, got: {result}'
 
@@ -7321,7 +7216,7 @@ class TestLevelEchoIsPresentOnEveryResponseBranch:
 
         queue.get = _boom  # type: ignore[method-assign]
         try:
-            result = await _blocker(server, level=1, **_COMMON_KWARGS)
+            result = await call_blocker(server, level=1, **_COMMON_KWARGS)
         finally:
             queue.get = real_get  # type: ignore[method-assign]
 
@@ -7344,8 +7239,8 @@ class TestLevelEchoIsPresentOnEveryResponseBranch:
             'category': 'infra_issue',
             'summary': 'docker daemon unreachable',
         }
-        first = await _blocker(server, level=1, **kwargs)
-        second = await _blocker(server, level=1, **kwargs)
+        first = await call_blocker(server, level=1, **kwargs)
+        second = await call_blocker(server, level=1, **kwargs)
 
         assert second.get('status') == 'dedup_skipped', (
             f'Expected the second filing to fold into the first ({first}), got: {second}'
@@ -7364,7 +7259,7 @@ class TestLevelEchoIsPresentOnEveryResponseBranch:
 
         server = create_server(queue, task_status_lookup=_terminal_lookup)
 
-        result = await _blocker(server, level=1, **_COMMON_KWARGS)
+        result = await call_blocker(server, level=1, **_COMMON_KWARGS)
 
         assert result.get('status') != 'queued', (
             f'Expected the terminal-task auto-resolve branch, got: {result}'
@@ -7454,9 +7349,11 @@ class TestPromoteToL2CanonicalFold:
     ):
         """The over-fold evidence trail: the incoming spelling lands in `amendments`.
 
-        This is also what proves ``_framing_view`` was NOT canonicalised — if it
-        had been, a spelling-only difference would read as a REPEAT and be
-        suppressed, emptying the slot task 3997 built for exactly this.
+        This is also what proves
+        ``escalation/src/escalation/amendments.py::_framing_view`` was NOT
+        canonicalised — if it had been, a spelling-only difference would read
+        as a REPEAT and be suppressed, emptying the slot task 3997 built for
+        exactly this.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
@@ -7607,7 +7504,7 @@ class TestRootCauseOverfoldReport:
     def _overfold_reports(self, queue: EscalationQueue) -> list[Escalation]:
         return [
             e for e in queue.get_pending()
-            if e.task_id == _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID
+            if e.task_id == Sentinel.L2_ROOT_CAUSE_OVERFOLD.value
         ]
 
     @pytest.mark.asyncio
@@ -7653,7 +7550,7 @@ class TestRootCauseOverfoldReport:
         report = reports[0]
         assert report.severity == 'info', f'a notification, not a page: {report.severity!r}'
         assert report.category == 'infra_issue', f'got {report.category!r}'
-        assert report.task_id == _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID, (
+        assert report.task_id == Sentinel.L2_ROOT_CAUSE_OVERFOLD.value, (
             'the condition is system-scoped and must not be attributed to '
             f"whichever promote crossed it: {report.task_id!r}"
         )
@@ -7916,7 +7813,7 @@ class TestFilingClaimantIdentityStamp:
             startup_sweep=False,
         )
 
-        result = await _blocker(server, **_COMMON_KWARGS)
+        result = await call_blocker(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -7932,7 +7829,7 @@ class TestFilingClaimantIdentityStamp:
             startup_sweep=False,
         )
 
-        result = await _info(server, **_COMMON_KWARGS)
+        result = await call_info(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -7948,7 +7845,7 @@ class TestFilingClaimantIdentityStamp:
             startup_sweep=False,
         )
 
-        await _blocker(server, **_COMMON_KWARGS)
+        await call_blocker(server, **_COMMON_KWARGS)
 
         assert calls == ['task-999']
 
@@ -7962,7 +7859,7 @@ class TestFilingClaimantIdentityStamp:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, startup_sweep=False)
 
-        result = await _blocker(server, **_COMMON_KWARGS)
+        result = await call_blocker(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -7985,7 +7882,7 @@ class TestFilingClaimantIdentityStamp:
         server = create_server(queue, task_claimant_lookup=_boom, startup_sweep=False)
 
         with caplog.at_level(logging.WARNING):
-            result = await _blocker(server, **_COMMON_KWARGS)
+            result = await call_blocker(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -8013,7 +7910,7 @@ class TestFilingClaimantIdentityStamp:
             startup_sweep=False,
         )
 
-        result = await _blocker(server, **_COMMON_KWARGS)
+        result = await call_blocker(server, **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
@@ -8039,7 +7936,7 @@ class TestFilingClaimantIdentityStamp:
             startup_sweep=False,
         )
 
-        result = await _blocker(server, **_COMMON_KWARGS)
+        result = await call_blocker(server, **_COMMON_KWARGS)
 
         assert result['status'] == 'resolved', f'expected auto-resolve, got: {result}'
         esc = queue.get(result['id'])
@@ -8057,7 +7954,7 @@ class TestFilingClaimantIdentityStamp:
             startup_sweep=False,
         )
 
-        result = await _blocker(
+        result = await call_blocker(
             server, severity='critical',
             **{**_COMMON_KWARGS, 'agent_role': 'orchestrator-watcher-supervisor'},
         )
@@ -8069,8 +7966,8 @@ class TestFilingClaimantIdentityStamp:
 
     @pytest.mark.asyncio
     async def test_stamp_survives_the_c4_d3_severity_downgrade(self, tmp_path: Path):
-        """A non-sentinel role's 'critical' is rewritten to 'blocking' with a
-        '[downgraded:critical]' summary suffix — and still carries the identity."""
+        """A non-sentinel role's 'critical' is rewritten to 'blocking', the request
+        kept in original_severity — and still carries the identity."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(
             queue,
@@ -8078,12 +7975,12 @@ class TestFilingClaimantIdentityStamp:
             startup_sweep=False,
         )
 
-        result = await _blocker(server, severity='critical', **_COMMON_KWARGS)
+        result = await call_blocker(server, severity='critical', **_COMMON_KWARGS)
 
         esc = queue.get(result['id'])
         assert esc is not None
         assert esc.severity == 'blocking'
-        assert '[downgraded:critical]' in esc.summary
+        assert esc.original_severity == 'critical'
         assert esc.filing_claimant_run_id == self._ID
 
     @pytest.mark.asyncio
@@ -8097,7 +7994,7 @@ class TestFilingClaimantIdentityStamp:
             startup_sweep=False,
         )
 
-        result = await _blocker(
+        result = await call_blocker(
             server, level=1, **{**_COMMON_KWARGS, 'agent_role': 'steward'},
         )
 
@@ -8628,6 +8525,7 @@ class TestResolveIssueDeclaredPinGuard:
 
         result = await call_resolve_issue(
             server, escalation_id=l2.id, resolution='bulk close', action='close_only',
+            resolution_class='benign',
         )
 
         assert 'code' not in result, result
@@ -8664,6 +8562,7 @@ class TestResolveIssueDeclaredPinGuard:
 
         result = await call_resolve_issue(
             server, escalation_id=l2.id, resolution='bulk close', action='close_only',
+            resolution_class='benign',
         )
 
         assert 'code' not in result, result
@@ -8700,6 +8599,7 @@ class TestResolveIssueDeclaredPinGuard:
 
         result = await call_resolve_issue(
             server, escalation_id=l2.id, resolution='bulk close', action='close_only',
+            resolution_class='benign',
         )
 
         assert 'code' not in result, result
@@ -8755,6 +8655,7 @@ class TestResolveIssueDeclaredPinGuard:
         result = await call_resolve_issue(
             server, escalation_id=l2.id, resolution='deliberately spending it',
             action='close_only', acknowledge_declared_pins=['esc-3371-2'],
+            resolution_class='benign',
         )
 
         assert 'code' not in result, result

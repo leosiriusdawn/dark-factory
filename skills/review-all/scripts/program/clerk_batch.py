@@ -108,7 +108,7 @@ _STANDING_RULES = (
     '`get_task` first, for every action; act on what the store says now.',
     f'Skip, recording `{_SKIPPED}` with why, a task that is in-progress or '
     f'{" or ".join(state.TERMINAL_STATUSES)}, or whose task branch already carries commits.',
-    'Metadata writes merge; never pass `append=True`.',
+    "Every metadata write states `metadata_mode='merge'`; `text_mode='append'` is for `details` only.",
     'Never write a task whose metadata carries `trigger_chain` (the gate), nor its dependencies.',
     f'An action whose effect the task already shows is recorded `{_APPLIED}` with no write, so '
     'an action batched twice is applied once.',
@@ -132,8 +132,16 @@ _RELEASED_RECORD = ', '.join(
 
 _RECIPES: Mapping[state.LeadActionOp, str] = types.MappingProxyType({
     state.LeadActionOp.CANCEL: (
-        '`target` lists the subsuming leaf ids. Merge `metadata.x_acceptance_reason` = `text`, '
-        'then `set_task_status(status="cancelled")`.'
+        '`target` lists the ids replacing the task, passed as `superseded_by` when non-empty. '
+        '`children`, when present, is the disposition map for the task\'s live children (the '
+        '`/cancel-with-children` table), passed verbatim. Merge `metadata.x_acceptance_reason` '
+        '= `text`, then make ONE `set_task_status(status="cancelled", superseded_by=<target>, '
+        'children=<children>, cancel_reason=<reason>)`, where `<reason>` is '
+        '`{"kind": "superseded_by"}` when `target` is non-empty, else '
+        '`{"kind": "wont_fix", "note": <text cut to 500 characters>}` (docs/task-authoring.md '
+        '§9). A '
+        f'`cancel_children_*` or `cancel_reason_*` refusal goes to `{_REJECTED}` with its '
+        '`error` and the ids it lists; never retry it without the map.'
     ),
     state.LeadActionOp.EDGE: (
         '`add_dependency(id=<task>, depends_on=<id>)` for each id in `target`; a non-empty '

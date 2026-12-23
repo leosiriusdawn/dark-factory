@@ -1,4 +1,4 @@
-"""The starvation watchdog's predicate, its lock-refusal counter and its filing text.
+"""The starvation watchdog's predicate and its filing text.
 
 The predicate (plans/scheduler-dispatch-scoring-and-lock-layer-prd.md C4, as
 retuned by esc-4851-3): a task is starving only when it has BOTH a durable
@@ -14,22 +14,27 @@ age alone never fires.
 - ``park_blocked`` — the task's live park has a module held by another task,
   and the park is at least ``park_blocked_age_secs`` old.  It takes precedence:
   a task parked behind a holder is never routed to a pinning gate.
+- ``heal_blocked_by_merge_waiter`` — a main-health fix's live park waits on a
+  holder whose merge request waits, undecided, in a halted merge lane, and the
+  park is at least ``heal_blocked_by_merge_waiter_age_secs`` old (task 12013).
+  That wait cannot end on its own, so it precedes ``park_blocked``.
 
 This module owns the predicate and the text; ``Scheduler`` gathers the facts
-and delivers the consequence (event, pin, escalation).
+(the durable counts live in ``starvation_state.py``) and delivers the
+consequence (event, pin, escalation).
 """
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import assert_never
+
+from shared.scheduler_overrides import OverrideRow, OverrideSource
 
 from orchestrator.config import StarvationWatchdogConfig
-from orchestrator.overrides import OverrideRow, OverrideSource
 from orchestrator.pin_reservation import Blocker
-from orchestrator.sentinel_l1 import SentinelL1
 
 STARVATION_WATCHDOG_ROLE = 'orchestrator-starvation-watchdog'
 # Grep anchor leading every watchdog summary; tests and classifiers key on it.
@@ -42,11 +47,12 @@ class StarvationGate(StrEnum):
     DUAL = 'dual'
     LOCK_REFUSED = 'lock_refused'
     PARK_BLOCKED = 'park_blocked'
+    HEAL_BLOCKED_BY_MERGE_WAITER = 'heal_blocked_by_merge_waiter'
 
     @property
     def pins(self) -> bool:
-        """Whether a firing earns an auto-pin; a park-blocked task needs its holder to finish."""
-        return self is not StarvationGate.PARK_BLOCKED
+        """Whether a firing earns an auto-pin; a parked task needs its holder to finish."""
+        return self in (StarvationGate.DUAL, StarvationGate.LOCK_REFUSED)
 
     @property
     def escalation_level(self) -> int:
@@ -59,6 +65,7 @@ class StarvationDisposition(StrEnum):
     OPERATOR_OVERRIDE = 'operator_override'
     CAP_REACHED = 'cap_reached'
     ESCALATED_L1 = 'escalated_l1'
+    MAIN_HEALTH_FIX_PIN = 'main_health_fix_pin'
 
 
 @dataclass(frozen=True)
@@ -69,12 +76,26 @@ class ParkBlock:
 
 
 @dataclass(frozen=True)
+class HaltedLaneWaiter:
+    """A lock holder whose merge request waits, undecided, in a halted merge lane."""
+
+    task_id: str
+    request_id: str
+    lane: str
+
+    def as_payload(self) -> dict[str, str]:
+        return {'task_id': self.task_id, 'request_id': self.request_id, 'lane': self.lane}
+
+
+@dataclass(frozen=True)
 class CandidateFacts:
     task_id: str
     eligible_age_secs: float
     skip_count: int
     lock_refusals: int
     park_block: ParkBlock | None
+    # Filled only for a main-health fix with a park: its holders waiting in a halted lane.
+    heal_blocked_by: tuple[HaltedLaneWaiter, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -102,6 +123,20 @@ class PinOutcome:
             return cls(disposition)
         return cls(disposition, pin_order=row.pin_order, source=row.source)
 
+    @classmethod
+    def of_standing_row(cls, row: OverrideRow) -> PinOutcome:
+        """The outcome for a pin-gate finding whose task already has *row*: its owner's, never written."""
+        match row.source:
+            case OverrideSource.STARVATION_WATCHDOG:
+                disposition = StarvationDisposition.AUTO_PINNED
+            case OverrideSource.OPERATOR:
+                disposition = StarvationDisposition.OPERATOR_OVERRIDE
+            case OverrideSource.MAIN_HEALTH_FIX:
+                disposition = StarvationDisposition.MAIN_HEALTH_FIX_PIN
+            case _:
+                assert_never(row.source)
+        return cls.of_row(disposition, row)
+
     @property
     def auto_pinned(self) -> bool:
         return self.source is OverrideSource.STARVATION_WATCHDOG
@@ -117,7 +152,10 @@ class PinOutcome:
 
 def classify(facts: CandidateFacts, cfg: StarvationWatchdogConfig) -> StarvationGate | None:
     if facts.park_block is not None:
-        if facts.park_block.park_age_secs >= cfg.park_blocked_age_secs:
+        park_age = facts.park_block.park_age_secs
+        if facts.heal_blocked_by and park_age >= cfg.heal_blocked_by_merge_waiter_age_secs:
+            return StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER
+        if park_age >= cfg.park_blocked_age_secs:
             return StarvationGate.PARK_BLOCKED
         return None
     age = facts.eligible_age_secs
@@ -126,25 +164,6 @@ def classify(facts: CandidateFacts, cfg: StarvationWatchdogConfig) -> Starvation
     if facts.lock_refusals >= cfg.skip_threshold and age >= cfg.idle_only_secs:
         return StarvationGate.LOCK_REFUSED
     return None
-
-
-class LockRefusals:
-    """Per-task count of scans that refused the task its locks while a lower-ranked task dispatched."""
-
-    def __init__(self) -> None:
-        self._counts: Counter[str] = Counter()
-
-    def note_scan(self, refused: Iterable[str]) -> None:
-        self._counts.update(set(refused))
-
-    def count(self, task_id: str) -> int:
-        return self._counts.get(task_id, 0)
-
-    def forget(self, task_id: str) -> None:
-        self._counts.pop(task_id, None)
-
-    def task_ids(self) -> frozenset[str]:
-        return frozenset(self._counts)
 
 
 def _hours(secs: float) -> str:
@@ -164,88 +183,119 @@ def _blocker_lines(blockers: Sequence[Blocker]) -> str:
     return '\n'.join(f'  - {b.module}: {b.kind.value} by task {b.owner}' for b in blockers)
 
 
+def _heal_blocked_text(
+    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
+) -> tuple[str, str]:
+    park = facts.park_block
+    assert park is not None and facts.heal_blocked_by
+    first = facts.heal_blocked_by[0]
+    summary = (
+        f'{head} main-health fix parked behind task {first.task_id}, whose '
+        f'merge request {first.request_id} waits in halted lane {first.lane}'
+    )
+    waiters = '\n'.join(
+        f'  - task {w.task_id}: merge request {w.request_id}, lane {w.lane} (halted)'
+        for w in facts.heal_blocked_by
+    )
+    detail = (
+        f'Task {facts.task_id} is a main-health fix.  It owns a live park '
+        f'{park.park_age_secs:.0f}s old (heal_blocked_by_merge_waiter_age_secs='
+        f'{cfg.heal_blocked_by_merge_waiter_age_secs}) on modules held by '
+        f'tasks whose merge requests wait in a halted merge lane:\n'
+        f'{waiters}\n\n'
+        f'This wait cannot end on its own.  A holder keeps its locks until its '
+        f'merge lands, and its lane resumes only after this fix lands.  The '
+        f'held lock is never preempted '
+        f'(plans/scheduler-dispatch-scoring-and-lock-layer-prd.md §7), and an '
+        f'auto-pin cannot help.  A human or the steward can cancel or requeue '
+        f'the waiter\'s merge request so it releases its locks.\n\n'
+        f'{tail}'
+    )
+    return summary, detail
+
+
+def _park_blocked_text(
+    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
+) -> tuple[str, str]:
+    park = facts.park_block
+    assert park is not None
+    summary = (
+        f'{head} parked {_hours(park.park_age_secs)} behind live holder '
+        f'task {park.blocking_holder}'
+    )
+    detail = (
+        f'Task {facts.task_id} owns a live park, and its module '
+        f'{park.blocking_module} is held by task {park.blocking_holder}.  The '
+        f'park is {park.park_age_secs:.0f}s old (park_blocked_age_secs='
+        f'{cfg.park_blocked_age_secs}).  An auto-pin cannot help: the task '
+        f'waits on that holder finishing, so check whether task '
+        f'{park.blocking_holder} is progressing or wedged.\n\n'
+        f'{tail}'
+    )
+    return summary, detail
+
+
+def _dual_text(
+    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
+    blockers: Sequence[Blocker],
+) -> tuple[str, str]:
+    age = facts.eligible_age_secs
+    summary = (
+        f'{head} eligible {_hours(age)}, {facts.skip_count} top-skips '
+        f'(threshold {cfg.skip_threshold}); first blocker {_first_blocker(blockers)}'
+    )
+    detail = (
+        f'Task {facts.task_id} has been dispatch-eligible for {age:.0f}s (idle_secs='
+        f'{cfg.idle_secs}) and was skipped {facts.skip_count} times as the '
+        f'top-scored candidate because it could not take its module locks.  '
+        f'No reservation has resolved the contention.\n\n'
+        f'{tail}'
+    )
+    return summary, detail
+
+
+def _lock_refused_text(
+    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
+    blockers: Sequence[Blocker],
+) -> tuple[str, str]:
+    age = facts.eligible_age_secs
+    summary = (
+        f'{head} eligible {_hours(age)}, refused its locks in '
+        f'{facts.lock_refusals} scans while lower-ranked tasks dispatched; '
+        f'first blocker {_first_blocker(blockers)}'
+    )
+    detail = (
+        f'Task {facts.task_id} has been dispatch-eligible for {age:.0f}s (idle_only_secs='
+        f'{cfg.idle_only_secs}) and in {facts.lock_refusals} scans was refused '
+        f'its module locks while a lower-ranked candidate dispatched, so its '
+        f'priority does not explain the wait: its locks do.\n\n'
+        f'{tail}'
+    )
+    return summary, detail
+
+
 def escalation_text(
     facts: CandidateFacts,
     gate: StarvationGate,
     cfg: StarvationWatchdogConfig,
     blockers: Sequence[Blocker],
 ) -> tuple[str, str]:
-    """The (summary, detail) of one task's watchdog escalation."""
-    tid, age = facts.task_id, facts.eligible_age_secs
-    head = f'{STARVATION_WATCHDOG_MARKER} [{gate.value}]: task {tid}'
-    counts = (
-        f'eligible_age_secs={age:.0f}, skip_count={facts.skip_count}, '
+    """The (summary, detail) of one task's watchdog escalation: one text builder per gate."""
+    head = f'{STARVATION_WATCHDOG_MARKER} [{gate.value}]: task {facts.task_id}'
+    tail = (
+        f'eligible_age_secs={facts.eligible_age_secs:.0f}, skip_count={facts.skip_count}, '
         f'lock_refusals={facts.lock_refusals}, skip_threshold={cfg.skip_threshold}'
+        f'\nBlockers:\n{_blocker_lines(blockers)}'
     )
-    if gate is StarvationGate.PARK_BLOCKED:
-        park = facts.park_block
-        assert park is not None
-        summary = (
-            f'{head} parked {_hours(park.park_age_secs)} behind live holder '
-            f'task {park.blocking_holder}'
-        )
-        detail = (
-            f'Task {tid} owns a live fairness park, and its module '
-            f'{park.blocking_module} is held by task {park.blocking_holder}.  The '
-            f'park is {park.park_age_secs:.0f}s old (park_blocked_age_secs='
-            f'{cfg.park_blocked_age_secs}).  An auto-pin cannot help: the task '
-            f'waits on that holder finishing, so check whether task '
-            f'{park.blocking_holder} is progressing or wedged.\n\n'
-            f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
-        )
-    elif gate is StarvationGate.DUAL:
-        summary = (
-            f'{head} eligible {_hours(age)}, {facts.skip_count} top-skips '
-            f'(threshold {cfg.skip_threshold}); first blocker {_first_blocker(blockers)}'
-        )
-        detail = (
-            f'Task {tid} has been dispatch-eligible for {age:.0f}s (idle_secs='
-            f'{cfg.idle_secs}) and was skipped {facts.skip_count} times as the '
-            f'top-scored candidate because it could not take its module locks.  '
-            f'The fairness parks have not resolved the contention.\n\n'
-            f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
-        )
-    else:
-        summary = (
-            f'{head} eligible {_hours(age)}, refused its locks in '
-            f'{facts.lock_refusals} scans while lower-ranked tasks dispatched; '
-            f'first blocker {_first_blocker(blockers)}'
-        )
-        detail = (
-            f'Task {tid} has been dispatch-eligible for {age:.0f}s (idle_only_secs='
-            f'{cfg.idle_only_secs}) and in {facts.lock_refusals} scans was refused '
-            f'its module locks while a lower-ranked candidate dispatched, so its '
-            f'priority does not explain the wait: its locks do.\n\n'
-            f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
-        )
+    match gate:
+        case StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER:
+            summary, detail = _heal_blocked_text(facts, cfg, head, tail)
+        case StarvationGate.PARK_BLOCKED:
+            summary, detail = _park_blocked_text(facts, cfg, head, tail)
+        case StarvationGate.DUAL:
+            summary, detail = _dual_text(facts, cfg, head, tail, blockers)
+        case StarvationGate.LOCK_REFUSED:
+            summary, detail = _lock_refused_text(facts, cfg, head, tail, blockers)
+        case _:
+            assert_never(gate)
     return summary[:_SUMMARY_LIMIT], detail
-
-
-def cap_escalation(cohort: Sequence[Finding], cfg: StarvationWatchdogConfig) -> SentinelL1:
-    """One L1 naming every pin-worthy firing the auto-pin cap turned away."""
-    lines = '\n'.join(
-        f'- task {f.facts.task_id}: gate {f.gate.value}, eligible_age_secs='
-        f'{f.facts.eligible_age_secs:.0f}, skip_count={f.facts.skip_count}, '
-        f'lock_refusals={f.facts.lock_refusals}, first blocker '
-        + (f'{f.blockers[0].module} {_first_blocker(f.blockers)}' if f.blockers else 'none recorded')
-        for f in cohort
-    )
-    return SentinelL1(
-        AUTO_PIN_CAP_SENTINEL,
-        category='risk_identified',
-        summary=(
-            f'{STARVATION_WATCHDOG_MARKER}: {len(cohort)} starving task(s) not '
-            f'auto-pinned: the cap of {cfg.auto_pin_max_concurrent} watchdog pins is full'
-        ),
-        detail=(
-            f'The starvation watchdog fired on these tasks, but '
-            f'starvation_watchdog.auto_pin_max_concurrent='
-            f'{cfg.auto_pin_max_concurrent} watchdog-owned pins already exist, so '
-            f'none was pinned and no per-task escalation was filed:\n{lines}\n\n'
-            f'Several tasks starving at once usually share one long lock holder.'
-        ),
-        suggested_action=(
-            'Check the first blockers for a wedged holder; pin by hand any task '
-            'that must go first, or raise auto_pin_max_concurrent.'
-        ),
-    )

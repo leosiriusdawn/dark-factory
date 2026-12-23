@@ -4,7 +4,7 @@ This module covers γ-specific tests that require multi-host verify infrastructu
 Tests are grouped per plan step:
 
   pre-1  SCAFFOLD — shared fixtures/helpers (git repo, gated runner, fake remote)
-  step-1 RED      — _run_post_merge_verify(runner=<fake>) + runner=None byte-identical
+  step-1 RED      — run_post_merge_verify(runner=<fake>) + runner=None byte-identical
   step-3 RED      — _inflight/redispatch-park/_n_failed/_remerge_occurred attrs + InflightEntry
   step-5 RED      — _run_inflight_verify happy paths (LOCAL + REMOTE lease)
   step-7 RED      — _run_inflight_verify abort-poll (abandon + halt)
@@ -31,17 +31,18 @@ import contextlib
 import dataclasses
 import inspect
 import logging
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TypeGuard
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
+    FakeClock,
     FakeVerifier,
-    VerifyScript,
     fails,
     hangs_until,
+    healthy_verify_clock,
     lane_scene_config,
     main_health_probe_spawned,
     raises,
@@ -53,54 +54,52 @@ from _merge_worker_drive import (
     stop_merge_worker,
 )
 from _orch_helpers import (
-    MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
     wait_responsive,
 )
+from _scene_git import gitops_task_branch
 from _verify_result_doubles import (
     fail_open_records,
     format_fail_open_records,
     real_verify_result,
 )
-from _wait_hygiene_scan import (
-    suppressed_result_wait_items,
-    unguarded_worker_teardown_items,
-)
+from _wait_hygiene_scan import suppressed_result_wait_items
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
-from orchestrator.git_ops import GitOps, _run
-from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.event_store import EventType
+from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.types import QueuedBranch, RemergeBase, RemergeReason
+from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.worker import (
     MERGE_WORKER_SHUTDOWN_REASON,
+    PRODUCTION_VERIFIER,
     MergeOutcome,
     MergeRequest,
+    SpeculativeItem,
     SpeculativeMergeWorker,
 )
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease
+
+pytestmark = pytest.mark.medium
+
+# Liveness bound for waits on a verify's gate-entry event (task 6436); a hang
+# still fails, just later.  Deliberately departs from
+# _orch_helpers.py::MERGE_GATE_BARRIER_TIMEOUT for this hub: esc-6307-1
+# measured a gate-entry wait at that bound timing out under full-suite xdist
+# load.  The tight `timeout=5.0` gate-entry waits are a deliberate exception.
+GATE_ENTRY_TIMEOUT = MERGE_RESULT_TIMEOUT
 
 # ---------------------------------------------------------------------------
 # (a) Temp-repo GitOps + branch-with-file builders
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a bare git repository with a single commit on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """Create a temporary git repository with an initial commit."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -132,10 +131,38 @@ async def _make_branch_with_file(
     content: str,
 ) -> Path:
     """Create a worktree branch with one committed file and return its path."""
-    worktree = (await git_ops.create_worktree(branch_name)).path
-    (worktree / filename).write_text(content)
-    await git_ops.commit(worktree, f'Add {filename}')
-    return worktree
+    return await gitops_task_branch(git_ops, branch_name, {filename: content}, f'Add {filename}')
+
+
+RemergeCall = tuple[str, RemergeClaim, SpeculativeItem]
+
+
+def _record_remerges(
+    worker: SpeculativeMergeWorker, monkeypatch: pytest.MonkeyPatch,
+) -> list[RemergeCall]:
+    """Wrap the worker's re-merge to record each call's task id, claim and
+    replacement (task 8524); the re-merge itself runs unchanged."""
+    calls: list[RemergeCall] = []
+    original = worker._remerge
+
+    async def _recording(
+        req: MergeRequest, started: float | None, *, claim: RemergeClaim,
+    ) -> SpeculativeItem:
+        out = await original(req, started, claim=claim)
+        calls.append((req.task_id, claim, out))
+        return out
+
+    monkeypatch.setattr(worker, '_remerge', _recording)
+    return calls
+
+
+def _one_remerge(
+    calls: list[RemergeCall], task_id: str,
+) -> tuple[RemergeClaim, SpeculativeItem]:
+    """The single re-merge of *task_id*: its claim and its replacement."""
+    mine = [(claim, out) for tid, claim, out in calls if tid == task_id]
+    assert len(mine) == 1, calls
+    return mine[0]
 
 
 # THIS FILE CARRIES DEBT under rule `wall-clock-deadline` in
@@ -211,9 +238,9 @@ def _make_config_with_runner(
         git_remote='origin',
         enabled=True,
     )
-    return OrchestratorConfig(
-        project_root=git_repo,
-        git=git_config,
+    return lane_scene_config(
+        git_repo,
+        git_config,
         verify_runners=[runner_cfg],
         verify_host_policy='prefer_local',
     )
@@ -222,53 +249,6 @@ def _make_config_with_runner(
 # ---------------------------------------------------------------------------
 # (b) _gated_runner factory: slow fake verify gated on asyncio.Event
 # ---------------------------------------------------------------------------
-
-
-class _GatedVerifier(FakeVerifier):
-    """``FakeVerifier`` plus the two things every gated test here needs.
-
-    * ``entered`` -- the ARRIVAL half of a gate.  A script carries only the
-      release half (``hangs_until``, or ``dataclasses.replace(fails(...),
-      release=...)``), so a test otherwise has no way to know a verify is
-      genuinely in flight before it releases that gate.
-      ``entered[task_id]`` -- or the ``None`` catch-all, for a test that
-      gates whichever verify arrives first -- is set the moment that task's
-      scoped verify starts, ahead of the script's own release wait.
-    * ``first`` -- a script governing ONLY the first scoped verify of the run;
-      every later one falls through to ``scripts``/``default``.  That is what
-      these tests mean by "N's verify fails, and the re-dispatch passes": the
-      head's initial attempt is the gated one, and the cascade re-dispatches
-      the SAME task as often as its successor, so keying the failure on task
-      id instead would re-fail the re-dispatched head.
-    """
-
-    def __init__(
-        self,
-        *,
-        entered: Mapping[str | None, asyncio.Event] | None = None,
-        first: VerifyScript | None = None,
-        **scripting: Any,
-    ) -> None:
-        super().__init__(**scripting)
-        self.entered = dict(entered or {})
-        self.first = first
-
-    async def run_scoped(self, *args: Any, **options: Any) -> VerifyResult:
-        task_id = options.get('task_id')
-        gate = self.entered.get(task_id) or self.entered.get(None)
-        if gate is not None:
-            gate.set()
-        script = self.first if not self.verified else None
-        if script is None:
-            return await super().run_scoped(*args, **options)
-        # Inlined rather than delegated: ``first`` is keyed on call ORDER,
-        # which the shared fake's per-task-id dispatch cannot express.
-        self.verified.append(task_id)
-        if script.release is not None:
-            await script.release.wait()
-        if script.error is not None:
-            raise script.error
-        return script.result
 
 
 def _gated_runner(
@@ -391,19 +371,19 @@ def _inject_host_allocator(
     allocator_cls: type[HostAllocator] = HostAllocator,
 ) -> HostAllocator:
     """Inject a HostAllocator over local plus every one of *fake_remotes*."""
-    allocator = allocator_cls(list(fake_remotes), quarantine=worker._runner_quarantine)
+    allocator = worker._host_quarantine.allocator_over(fake_remotes, factory=allocator_cls)
     worker._host_allocator = allocator
     return allocator
 
 
 # ---------------------------------------------------------------------------
-# step-1 RED: _run_post_merge_verify(runner=<fake>) wiring
+# step-1 RED: run_post_merge_verify(runner=<fake>) wiring
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 class TestRunPostMergeVerifyRunnerParam:
-    """_run_post_merge_verify(runner=<fake>) dispatches on the injected runner;
+    """run_post_merge_verify(runner=<fake>) dispatches on the injected runner;
     runner=None (default) stays LOCAL-ONLY byte-identical.
 
     RED until step-2 GREEN adds the runner= keyword arg.
@@ -419,19 +399,20 @@ class TestRunPostMergeVerifyRunnerParam:
 
     async def test_remote_runner_dispatched_when_runner_provided(self, tmp_path: Path) -> None:
         """runner=<fake remote> → pool is [runner], fake.run_merge_verify called."""
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         fake_remote = _make_fake_remote('laptop')
         config = OrchestratorConfig(git=GitConfig(main_branch='main'))
         req = make_merge_request('t1', 'task/t1', tmp_path, config)
         git_ops = self._make_git_ops_mock()
 
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
             merge_sha='abc123',
             runner=fake_remote,  # RED: this param doesn't exist yet
+            verifier=PRODUCTION_VERIFIER,
         )
 
         assert outcome is None  # verify passed
@@ -439,13 +420,13 @@ class TestRunPostMergeVerifyRunnerParam:
 
     async def test_runner_none_uses_local_runner_byte_identical(self, tmp_path: Path) -> None:
         """runner=None (default) → LocalRunner pool, byte-identical to today."""
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = OrchestratorConfig(git=GitConfig(main_branch='main'))
         req = make_merge_request('t2', 'task/t2', tmp_path, config)
         git_ops = self._make_git_ops_mock()
 
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -459,7 +440,7 @@ class TestRunPostMergeVerifyRunnerParam:
     async def test_merge_verify_event_carries_runner_name_when_remote(self, tmp_path: Path) -> None:
         """merge_verify event runner field == injected runner's name, not 'local'."""
         from orchestrator.event_store import EventStore
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         fake_remote = _make_fake_remote('laptop')
         config = OrchestratorConfig(git=GitConfig(main_branch='main'))
@@ -475,13 +456,14 @@ class TestRunPostMergeVerifyRunnerParam:
             def emit(self, event_type, *, task_id=None, phase=None, data=None, **kw):  # type: ignore[override]
                 emitted.append({'event_type': event_type, 'data': data or {}})
 
-        await _run_post_merge_verify(
+        await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
             merge_sha='abc123',
             runner=fake_remote,   # RED: this param doesn't exist yet
             event_store=_FakeEventStore(),
+            verifier=PRODUCTION_VERIFIER,
         )
 
         merge_verify_events = [
@@ -498,7 +480,7 @@ class TestRunPostMergeVerifyRunnerParam:
 
 
 class TestInflightStateAttrs:
-    """SpeculativeMergeWorker exposes _inflight/redispatch-park/_n_failed/_remerge_occurred.
+    """SpeculativeMergeWorker exposes _inflight/redispatch-park/_n_failed.
     InflightEntry dataclass is importable from merge_queue.
 
     RED until step-4 GREEN adds the dataclass and initialises the attrs.
@@ -524,11 +506,6 @@ class TestInflightStateAttrs:
         """_n_failed starts False."""
         worker = self._make_worker(git_ops)
         assert worker._n_failed is False
-
-    def test_remerge_occurred_is_false(self, git_ops: GitOps) -> None:
-        """_remerge_occurred starts False."""
-        worker = self._make_worker(git_ops)
-        assert worker._remerge_occurred is False
 
     def test_inflight_entry_importable(self) -> None:
         """InflightEntry is importable from merge_queue."""
@@ -600,10 +577,10 @@ class TestRunInflightVerifyHappyPath:
         fake_local.is_local = True
         lease = HostLease(name='local', runner=fake_local, is_local=True)
 
-        count_before = worker._verify_attempt_count
-        result = await worker._run_inflight_verify(item, lease)  # RED: method doesn't exist
+        count_before = worker.verify_dispatch.verify_attempts()
+        result = await worker.verify_dispatch.run_inflight_verify(item, lease)  # RED: method doesn't exist
 
-        assert worker._verify_attempt_count == count_before + 1
+        assert worker.verify_dispatch.verify_attempts() == count_before + 1
         assert result.outcome is None  # pass
 
     async def test_local_lease_verify_phase_set_to_verifying(
@@ -621,7 +598,7 @@ class TestRunInflightVerifyHappyPath:
         lease = HostLease(name='local', runner=fake_local, is_local=True)
 
 
-        result = await worker._run_inflight_verify(item, lease)
+        result = await worker.verify_dispatch.run_inflight_verify(item, lease)
 
         # After completion result.outcome is None (pass)
         assert result.outcome is None
@@ -642,11 +619,11 @@ class TestRunInflightVerifyHappyPath:
         fake_remote = _make_fake_remote('laptop')
         lease = HostLease(name='laptop', runner=fake_remote, is_local=False)
 
-        count_before = worker._verify_attempt_count
-        result = await worker._run_inflight_verify(item, lease)  # RED: method doesn't exist
+        count_before = worker.verify_dispatch.verify_attempts()
+        result = await worker.verify_dispatch.run_inflight_verify(item, lease)  # RED: method doesn't exist
 
         # REMOTE path: warm-swap NOT run → attempt count unchanged
-        assert worker._verify_attempt_count == count_before
+        assert worker.verify_dispatch.verify_attempts() == count_before
         # runner.run_merge_verify called (remote dispatch path)
         fake_remote.run_merge_verify.assert_called_once()
         # outcome is None (pass)
@@ -665,13 +642,13 @@ class TestRunInflightVerifyHappyPath:
         fake_remote = _make_fake_remote('laptop2')
         lease = HostLease(name='laptop2', runner=fake_remote, is_local=False)
 
-        result = await worker._run_inflight_verify(item, lease)
+        result = await worker.verify_dispatch.run_inflight_verify(item, lease)
 
         assert result.merge_wt is not None
 
 
 # ---------------------------------------------------------------------------
-# step-7 RED: _run_inflight_verify abort-poll (abandon + operator halt)
+# _run_inflight_verify abort-poll (abandon + operator halt)
 # ---------------------------------------------------------------------------
 
 
@@ -679,7 +656,8 @@ class TestRunInflightVerifyHappyPath:
 class TestRunInflightVerifyAbortPoll:
     """_run_inflight_verify abort-poll: abandon → DROPPED, halt → REQUEUED.
 
-    RED until step-8 GREEN ports the abort-poll loop into _run_inflight_verify.
+    The gated runner is never released, so a run whose poll loop misses the
+    abandon or the halt fails at the wait bound instead of hanging.
     """
 
     async def _make_merged_item(
@@ -725,12 +703,7 @@ class TestRunInflightVerifyAbortPoll:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         """Sole-waiter abandon mid-verify → inner task cancelled, merge_wt cleaned,
-        returns status=DROPPED.
-
-        RED (step-6): current code has no poll loop — verify runs to completion
-        when gate is released, result.status is None.
-        GREEN (step-8): poll loop detects abandon before gate released → DROPPED.
-        """
+        returns status=DROPPED."""
         from orchestrator.verify_runner import HostLease
 
         gate_release = asyncio.Event()
@@ -742,31 +715,26 @@ class TestRunInflightVerifyAbortPoll:
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.02  # fast polling for tests
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02  # fast polling for tests
         worker._register_owned_merge_worktree(item.merge_wt)
 
         lease = HostLease(name='slow-abandon', runner=gated, is_local=False)
 
         # Start verify in background (gated runner blocks until gate_release)
-        verify_future = asyncio.ensure_future(worker._run_inflight_verify(item, lease))
+        verify_future = asyncio.ensure_future(worker.verify_dispatch.run_inflight_verify(item, lease))
 
         # Wait for the gated runner to enter
-        await asyncio.wait_for(gate_entered.wait(), timeout=45.0)
+        await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
         # Trigger sole-waiter abandon
         req.result.cancel()
 
-        # Give poll loop a chance to fire (step-6: will not detect — no loop)
-        await asyncio.sleep(worker.VERIFY_ABANDON_POLL_SECS * 2)
+        # The gate is never released: the run returns only if the poll loop
+        # aborts the gated verify, and a run that never notices the abandon
+        # fails at the bound instead of hanging.
+        result = await wait_responsive(verify_future, label='the abandoned verify is aborted')
 
-        # Release gate so RED case doesn't hang
-        gate_release.set()
-
-        result = await verify_future
-
-        # GREEN: poll loop detected abandon before gate → DROPPED
-        # RED: verify ran to completion (gate released) → status=None
-        assert result.status == 'DROPPED'  # RED: fails (None != 'DROPPED')
+        assert result.status == 'DROPPED'
 
     async def test_abandon_mid_verify_cleans_merge_wt(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -783,31 +751,23 @@ class TestRunInflightVerifyAbortPoll:
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.02
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
         lease = HostLease(name='slow-wt', runner=gated, is_local=False)
 
-        verify_future = asyncio.ensure_future(worker._run_inflight_verify(item, lease))
-        await asyncio.wait_for(gate_entered.wait(), timeout=45.0)
+        verify_future = asyncio.ensure_future(worker.verify_dispatch.run_inflight_verify(item, lease))
+        await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
         req.result.cancel()
-        await asyncio.sleep(worker.VERIFY_ABANDON_POLL_SECS * 2)
-        gate_release.set()
+        result = await wait_responsive(verify_future, label='the abandoned verify is aborted')
 
-        result = await verify_future
-
-        # GREEN: wt cleaned by abort handler → result.merge_wt is None
-        # RED: verify ran normally → result.merge_wt is not None
-        assert result.merge_wt is None  # RED: fails (merge_wt is not None)
+        # The abort handler cleaned the worktree.
+        assert result.merge_wt is None
 
     async def test_operator_halt_mid_verify_returns_requeued(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """Operator halt mid-verify → inner task cancelled, req re-queued, status=REQUEUED.
-
-        RED (step-6): current code has no poll loop — verify completes normally.
-        GREEN (step-8): poll loop detects halt, requeues req, returns REQUEUED.
-        """
+        """Operator halt mid-verify → inner task cancelled, req re-queued, status=REQUEUED."""
         from orchestrator.verify_runner import HostLease
 
         gate_release = asyncio.Event()
@@ -819,25 +779,21 @@ class TestRunInflightVerifyAbortPoll:
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.02
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
         lease = HostLease(name='slow-halt', runner=gated, is_local=False)
 
-        verify_future = asyncio.ensure_future(worker._run_inflight_verify(item, lease))
-        await asyncio.wait_for(gate_entered.wait(), timeout=45.0)
+        verify_future = asyncio.ensure_future(worker.verify_dispatch.run_inflight_verify(item, lease))
+        await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
         worker.operator_halt('test: halt mid-verify')
 
-        await asyncio.sleep(worker.VERIFY_ABANDON_POLL_SECS * 2)
-        # Release gate so RED case doesn't hang
-        gate_release.set()
+        # The gate is never released: the run returns only if the poll loop
+        # aborts the gated verify on the halt.
+        result = await wait_responsive(verify_future, label='the halted verify is aborted')
 
-        result = await verify_future
-
-        # GREEN: poll loop detected halt → REQUEUED
-        # RED: verify ran to completion → status=None
-        assert result.status == 'REQUEUED'  # RED: fails (None != 'REQUEUED')
+        assert result.status == 'REQUEUED'
 
     async def test_operator_halt_requeues_request_on_queue(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -854,23 +810,19 @@ class TestRunInflightVerifyAbortPoll:
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.02
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
         lease = HostLease(name='slow-halt2', runner=gated, is_local=False)
 
-        verify_future = asyncio.ensure_future(worker._run_inflight_verify(item, lease))
-        await asyncio.wait_for(gate_entered.wait(), timeout=45.0)
+        verify_future = asyncio.ensure_future(worker.verify_dispatch.run_inflight_verify(item, lease))
+        await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
         worker.operator_halt('test: halt mid-verify')
-        await asyncio.sleep(worker.VERIFY_ABANDON_POLL_SECS * 2)
-        gate_release.set()
+        await wait_responsive(verify_future, label='the halted verify is aborted')
 
-        await verify_future
-
-        # GREEN: req put_nowait onto _queue (which is worker._queue == q)
-        # RED: _queue is empty
-        assert not q.empty(), 'req should be back on _queue after halt'  # RED: fails
+        # The abort put req back on the worker's queue, which is q.
+        assert not q.empty(), 'req should be back on _queue after halt'
 
 
 # ---------------------------------------------------------------------------
@@ -950,7 +902,7 @@ class TestRunInflightVerifyRunnerUnavailable:
         lease = HostLease(name='dead-laptop', runner=dead_remote, is_local=False)
 
         # Should not raise — RunnerUnavailable is caught internally
-        result = await worker._run_inflight_verify(item, lease)
+        result = await worker.verify_dispatch.run_inflight_verify(item, lease)
 
         # GREEN: status sentinel set, merge_wt preserved for re-dispatch
         # RED: status=None (generic except catches RunnerUnavailable)
@@ -977,7 +929,7 @@ class TestRunInflightVerifyRunnerUnavailable:
 
         lease = HostLease(name='dead-laptop2', runner=dead_remote, is_local=False)
 
-        result = await worker._run_inflight_verify(item, lease)
+        result = await worker.verify_dispatch.run_inflight_verify(item, lease)
 
         # GREEN: merge_wt intact — item re-dispatched on another host with wt intact
         # RED: merge_wt=None (generic exception handler cleans it)
@@ -1763,7 +1715,7 @@ class TestFinalizeInflightNonPass:
 class TestSingleHostSerialByteIdentical:
     """SINGLE-HOST serial byte-identical via the restructured _verifier_loop.
 
-    RED until step-16 GREEN restructures _verifier_loop, adds _dispatch_item,
+    RED until step-16 GREEN restructures _verifier_loop, adds VerifyDispatcher.dispatch,
     and makes _verify_and_advance a thin compat shim.
 
     The two structural tests (test_dispatch_item_method_exists and
@@ -1773,22 +1725,14 @@ class TestSingleHostSerialByteIdentical:
     """
 
     # ------------------------------------------------------------------
-    # RED marker 1: _dispatch_item must exist on the class
+    # RED marker 1: VerifyDispatcher.dispatch must exist on the class
     # ------------------------------------------------------------------
 
     async def test_dispatch_item_method_exists(self, git_ops: GitOps) -> None:
-        """_dispatch_item is a callable on SpeculativeMergeWorker.
-
-        RED: method not yet added (step-16 adds it).
-        GREEN: step-16 adds _dispatch_item.
-        """
+        """The worker's verify dispatcher exposes ``dispatch`` (task 5040)."""
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q)
-        assert callable(getattr(worker, '_dispatch_item', None)), (
-            '_dispatch_item not found on SpeculativeMergeWorker — '
-            'restructured loop not yet added (step-16). '
-            'RED: None (missing). GREEN: callable after step-16.'
-        )
+        assert callable(getattr(worker.verify_dispatch, 'dispatch', None))
 
     # ------------------------------------------------------------------
     # RED marker 2: _verifier_loop must update self._n_failed on the instance
@@ -1974,9 +1918,7 @@ class TestOverlapSignal:
         gated_remote = _gated_runner(gate_b_release, gate_b_entered, name='laptop')
 
         # Local verify (N's verify host) — gated through the injected port
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered}, default=hangs_until(gate_a_release),
-        )
+        verifier = FakeVerifier(hangs_until(gate_a_release, entered=gate_a_entered))
 
         # ── Branches ───────────────────────────────────────────────────────
         wt_a = await _make_branch_with_file(git_ops, 'task/ov-a', 'ov_a.py', 'a = 1\n')
@@ -2014,7 +1956,7 @@ class TestOverlapSignal:
             # N (local) should enter its gated verify quickly
             await wait_responsive(
                 gate_a_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='ov-a: local verify entered',
             )
 
@@ -2026,7 +1968,7 @@ class TestOverlapSignal:
                 # task 2376: widened from 3.0s (host-oversubscription flake — a
                 # starved worker missed the deadline while the invariant held;
                 # see the 45.0s convention already used at lines ~2251/4185).
-                await asyncio.wait_for(gate_b_entered.wait(), timeout=45.0)
+                await asyncio.wait_for(gate_b_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
             except TimeoutError:
                 # Cleanup: release gates so worker can drain cleanly
                 gate_a_release.set()
@@ -2126,9 +2068,7 @@ class TestLastItemOfBurstFinalizes:
         gate_release = asyncio.Event()
         gate_entered = asyncio.Event()
 
-        verifier = _GatedVerifier(
-            entered={None: gate_entered}, default=hangs_until(gate_release),
-        )
+        verifier = FakeVerifier(hangs_until(gate_release, entered=gate_entered))
 
         # Remote runner exists (→ free_host_count()>1 so the fill loop continues
         # past the local dispatch) but is never used by this single-item burst.
@@ -2156,7 +2096,7 @@ class TestLastItemOfBurstFinalizes:
             # waiting for either a new queue item or N's verify to complete.
             await wait_responsive(
                 gate_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='burst-n: local verify entered',
             )
 
@@ -2221,6 +2161,7 @@ class TestChainInvalidationUnderOverlap:
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """N's local verify fails; N+1's remote verify is aborted and re-verified.
 
@@ -2232,13 +2173,10 @@ class TestChainInvalidationUnderOverlap:
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
 
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered},
-            first=dataclasses.replace(
-                fails(category='test_failure', summary='test_failure'),
-                release=gate_a_release,
-            ),
-        )
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         # ── N+1's remote verify: gated (passes when gate_b_release is set) ──
         gate_b_release = asyncio.Event()
@@ -2259,6 +2197,7 @@ class TestChainInvalidationUnderOverlap:
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q, verifier=verifier)
         _inject_two_host_allocator(worker, gated_remote)
+        remerges = _record_remerges(worker, monkeypatch)
 
         loop = asyncio.get_running_loop()
         req_a = MergeRequest(
@@ -2282,8 +2221,8 @@ class TestChainInvalidationUnderOverlap:
             # NOTE (task 2350): widened from 15.0s -- fixed real-time deadlines
             # starve under heavy shared-host xdist contention even though the
             # underlying cascade logic is correct (timing flake, not a bug).
-            await asyncio.wait_for(gate_a_entered.wait(), timeout=45.0)
-            await asyncio.wait_for(gate_b_entered.wait(), timeout=45.0)
+            await asyncio.wait_for(gate_a_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
+            await asyncio.wait_for(gate_b_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
             # N's verify fails
             gate_a_release.set()
@@ -2322,6 +2261,13 @@ class TestChainInvalidationUnderOverlap:
             'GREEN (step-20): head-failure cascade clears _inflight, '
             're-dispatches N+1 via the redispatch park → "done".'
         )
+        # The head failed and the cascade cleared _inflight, so no live tip
+        # was left: N+1's replacement fell to main, holding no permit, with
+        # the reason on the item (plans/merge-lane-policy-prd.md D1).
+        claim, replacement = _one_remerge(remerges, 'ci-b')
+        assert claim.anchor.tip is None and claim.permit is None, claim
+        assert replacement.remerge_base == claim.anchor
+        assert replacement.speculative is False
 
         # ── RED: fails here (cancel_verify not called) ───────────────────────
         # Exactly 2 cancel_verify calls on the clean-cancel (rc=0) path:
@@ -2349,38 +2295,37 @@ class TestChainInvalidationUnderOverlap:
             'N (ci_a.py) must NOT be on main (verify failed)'
         )
 
-    async def test_head_failure_cascade_remerge_registers_merging_then_redispatch_parked(
+    async def test_head_failure_cascade_parks_a_dead_chained_follower_and_its_dispatch_registers_merging(
         self,
         git_ops: GitOps,
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
     ) -> None:
-        """The head-failure cascade's remerge-and-park of a downstream entry
-        must reconcile the ItemLifecycle registry (VERIFYING -> MERGING ->
-        REDISPATCH_PARKED), not just move the item onto the redispatch park.
+        """A dead-chained follower of a failed head is parked by the cascade
+        and re-merged at its own dispatch, and the ItemLifecycle registry
+        follows every hop.
 
-        task 2441: merge_queue.py:9456-9460 re-merges N+1 and appends it to
-        the redispatch park with NO ``_note_transition`` calls, so the registry
-        stays at VERIFYING while the item is physically parked on
-        the redispatch park. The later DISPATCH-FILL drain's
-        REDISPATCH_PARKED -> DISPATCHING ``_note_transition`` (9204-9209)
-        then fails its from_state cross-check against the diverged VERIFYING
-        registry state, firing a dedup'd L1
-        ``_alarm_illegal_lifecycle_transition`` escalation.
+        req_b is stacked on the failed head req_a, so its base is dead. The
+        head-failure cascade parks it with its permit through
+        orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._park_for_reanchor,
+        moving the registry VERIFYING -> REDISPATCH_PARKED; the cascade does
+        not re-merge it. At req_b's own dispatch,
+        orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._remerge_stale
+        re-merges it under the dispatch-time rule (plans/merge-lane-policy-prd.md
+        D1 as amended by task 11002), moving the registry DISPATCHING ->
+        MERGING -> DISPATCHING.
 
-        The bug is INVISIBLE to functional assertions: ``_note_transition``
-        is best-effort (never raises), so N+1 still resolves 'done' even on
-        RED. The RED signal is therefore the missing registry transitions /
-        spurious escalation, NOT the outcome — mirrors the sibling
-        ``test_runner_unavailable_cascade_finalizing_merging_redispatch_parked``
-        (test_merge_queue_lifecycle_registry.py:1219).
+        While that re-merge runs the registry must read MERGING, never
+        VERIFYING, and no illegal-lifecycle-transition alarm may fire for
+        req_b: the registry-divergence alarm task 2441 fixed, when the cascade
+        moved an item without registry transitions.
 
-        GREEN (task 2441): the cascade's remerge-and-park site wraps
-        ``_remerge`` with ``_note_transition(VERIFYING -> MERGING)`` before
-        and ``_note_transition(MERGING -> REDISPATCH_PARKED)`` after,
-        mirroring the RUNNER_UNAVAILABLE sibling template
-        (merge_queue.py:10532-10543).
+        ``_note_transition`` is best-effort (never raises), so req_b resolves
+        'done' even when the registry diverges. The signal is therefore the
+        registry transitions and the absent alarm, not the outcome, as in the
+        sibling
+        orchestrator/tests/test_merge_queue_lifecycle_registry.py::TestFinalizeInflightRegistersFinalizingAndTerminal::test_runner_unavailable_cascade_finalizing_merging_redispatch_parked.
         """
         from orchestrator.merge_lane.worker import ItemLifecycleState
 
@@ -2388,13 +2333,10 @@ class TestChainInvalidationUnderOverlap:
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
 
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered},
-            first=dataclasses.replace(
-                fails(category='test_failure', summary='test_failure'),
-                release=gate_a_release,
-            ),
-        )
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         # ── N+1's remote verify: gated (passes when gate_b_release is set) ──
         gate_b_release = asyncio.Event()
@@ -2447,10 +2389,10 @@ class TestChainInvalidationUnderOverlap:
         mid_remerge_state: list[Any] = []
         original_remerge = worker._remerge
 
-        async def _spying_remerge(req_: Any, started: Any) -> Any:
+        async def _spying_remerge(req_: Any, started: Any, claim: Any = None) -> Any:
             if req_.request_id == req_b.request_id:
                 mid_remerge_state.append(worker._lifecycle.current(req_b.request_id))
-            return await original_remerge(req_, started)
+            return await original_remerge(req_, started, claim=claim)
 
         worker._remerge = _spying_remerge  # type: ignore[method-assign]
 
@@ -2478,8 +2420,8 @@ class TestChainInvalidationUnderOverlap:
             # Wait for both verifies to enter (true concurrent overlap).
             # NOTE (task 2350): widened timeouts -- fixed real-time deadlines
             # starve under heavy shared-host xdist contention.
-            await asyncio.wait_for(gate_a_entered.wait(), timeout=45.0)
-            await asyncio.wait_for(gate_b_entered.wait(), timeout=45.0)
+            await asyncio.wait_for(gate_a_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
+            await asyncio.wait_for(gate_b_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
             # N's verify fails
             gate_a_release.set()
@@ -2489,7 +2431,8 @@ class TestChainInvalidationUnderOverlap:
                 f'Expected N to fail, got status={outcome_a.status!r}.'
             )
 
-            # Release N+1's gate so the cascade's re-dispatched verify can pass.
+            # Release N+1's gate so N+1's verify, after its dispatch-time
+            # re-merge, can pass.
             gate_b_release.set()
 
             outcome_b = await asyncio.wait_for(req_b.result, timeout=45.0)
@@ -2506,34 +2449,34 @@ class TestChainInvalidationUnderOverlap:
         )
 
         # ── RED signal 1: the registry must read MERGING (and never VERIFYING)
-        # while the cascade's _remerge() call for req_b is in flight (RED
-        # reads [VERIFYING] because merge_queue.py:9456-9460 omits the
-        # _note_transition wiring). Asserted on intent rather than exact list
-        # equality/call-count: in this harness N+1 re-merges exactly once (N
-        # failed, so main never advanced and the re-dispatch's Mechanism-2
-        # staleness check finds base_sha==main and skips a second remerge),
-        # but a future change that causes an extra remerge shouldn't fail
-        # this assertion when the lifecycle wiring under test is otherwise
-        # correct — only ever observing VERIFYING (the pre-fix stale read)
-        # is the actual defect signal.
+        # while req_b's dispatch-time re-merge (VerifyDispatcher._remerge_stale)
+        # runs. Asserted on intent rather than exact list equality/call-count:
+        # a future change that causes an extra re-merge shouldn't fail this
+        # assertion when the lifecycle wiring under test is otherwise correct
+        # — only ever observing VERIFYING (the stale registry read) is the
+        # actual defect signal.
         assert ItemLifecycleState.MERGING in mid_remerge_state, (
             f'expected the registry to read MERGING at least once while the '
-            f'cascade _remerge() ran for req_b, got {mid_remerge_state!r}'
+            f're-merge of req_b ran, got {mid_remerge_state!r}'
         )
         assert ItemLifecycleState.VERIFYING not in mid_remerge_state, (
             f'registry must never read VERIFYING (the pre-fix stale state) '
-            f'while the cascade _remerge() ran for req_b, got {mid_remerge_state!r}'
+            f'while the re-merge of req_b ran, got {mid_remerge_state!r}'
         )
 
-        # ── RED signal 2: both cascade transitions must be observed for req_b.
-        assert (ItemLifecycleState.VERIFYING, ItemLifecycleState.MERGING) in observed_b, (
-            f'expected VERIFYING -> MERGING in req_b transitions, got {observed_b!r}'
-        )
-        assert (
-            ItemLifecycleState.MERGING, ItemLifecycleState.REDISPATCH_PARKED,
-        ) in observed_b, (
-            f'expected MERGING -> REDISPATCH_PARKED in req_b transitions, got {observed_b!r}'
-        )
+        # ── RED signal 2: req_b is stacked on the failed head, so the cascade
+        # parks it straight to REDISPATCH_PARKED with its permit, and its
+        # re-merge runs at its own dispatch (task 11002,
+        # plans/merge-lane-policy-prd.md D1 as amended).
+        for transition in (
+            (ItemLifecycleState.VERIFYING, ItemLifecycleState.REDISPATCH_PARKED),
+            (ItemLifecycleState.DISPATCHING, ItemLifecycleState.MERGING),
+            (ItemLifecycleState.MERGING, ItemLifecycleState.DISPATCHING),
+        ):
+            assert transition in observed_b, (
+                f'expected {transition[0].value} -> {transition[1].value} in req_b '
+                f'transitions, got {observed_b!r}'
+            )
 
         # ── RED signal 3: no spurious illegal-transition escalation for req_b.
         # (Do NOT assert (REDISPATCH_PARKED, DISPATCHING) in observed_b as a RED
@@ -2587,9 +2530,7 @@ class TestHaltAndUnavailable:
         gate_b_entered = asyncio.Event()
 
         # N's local verify: gated (passes when released)
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered}, default=hangs_until(gate_a_release),
-        )
+        verifier = FakeVerifier(hangs_until(gate_a_release, entered=gate_a_entered))
 
         # N+1's remote verify: gated (passes when released)
         gated_remote = _gated_runner(
@@ -2602,7 +2543,7 @@ class TestHaltAndUnavailable:
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q, verifier=verifier)
         _inject_two_host_allocator(worker, gated_remote)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.01  # fast abort-poll for determinism
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.01  # fast abort-poll for determinism
 
         loop = asyncio.get_running_loop()
         req_a = MergeRequest(
@@ -2620,9 +2561,9 @@ class TestHaltAndUnavailable:
         _original_remerge = worker._remerge
         remerge_task_ids: list[str] = []
 
-        async def _spy_remerge(req: Any, started_mono: Any) -> Any:
+        async def _spy_remerge(req: Any, started_mono: Any, claim: Any = None) -> Any:
             remerge_task_ids.append(req.task_id)
-            return await _original_remerge(req, started_mono)
+            return await _original_remerge(req, started_mono, claim=claim)
 
         worker._remerge = _spy_remerge  # type: ignore[method-assign]
 
@@ -2634,12 +2575,12 @@ class TestHaltAndUnavailable:
             # Wait for both verifies to enter (true concurrent overlap)
             await wait_responsive(
                 gate_a_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='halt-a: local verify entered',
             )
             await wait_responsive(
                 gate_b_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='halt-b: remote verify entered',
             )
 
@@ -2676,6 +2617,7 @@ class TestHaltAndUnavailable:
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """RUNNER_UNAVAILABLE mid-overlap: host quarantined, item re-dispatched on LOCAL.
 
@@ -2699,9 +2641,7 @@ class TestHaltAndUnavailable:
         gate_b_entered = asyncio.Event()
 
         # N's local verify: gated (passes when released)
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered}, default=hangs_until(gate_a_release),
-        )
+        verifier = FakeVerifier(hangs_until(gate_a_release, entered=gate_a_entered))
 
         # N+1's remote runner: gates on entered, then raises RunnerUnavailable
         async def _unavailable_side(*args: Any, **kwargs: Any) -> Any:
@@ -2722,6 +2662,7 @@ class TestHaltAndUnavailable:
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q, verifier=verifier)
         _inject_two_host_allocator(worker, dead_remote)
+        remerges = _record_remerges(worker, monkeypatch)
 
         loop = asyncio.get_running_loop()
         req_a = MergeRequest(
@@ -2744,12 +2685,12 @@ class TestHaltAndUnavailable:
             # Wait for both verifies to enter
             await wait_responsive(
                 gate_a_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='unav-a: local verify entered',
             )
             await wait_responsive(
                 gate_b_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='unav-b: remote verify entered',
             )
 
@@ -2765,6 +2706,13 @@ class TestHaltAndUnavailable:
                 req_b.result,
                 label='unav-b: MergeOutcome (re-dispatched on local after quarantine)',
             )
+            # N had landed by N+1's finalize, so nothing was left to stack on:
+            # N+1's replacement fell to main and its permit was freed, not
+            # carried (plans/merge-lane-policy-prd.md D1).
+            claim, replacement = _one_remerge(remerges, 'unav-b')
+            assert claim.anchor == RemergeBase(None, RemergeReason.NO_TIP)
+            assert claim.permit is None and replacement.permit is None
+            assert worker.speculation_accounting_violations() == []
         finally:
             await stop_merge_worker(worker, worker_task)
 
@@ -3367,13 +3315,10 @@ class TestRunnerUnavailableHeadCascade:
         gate_b_entered = asyncio.Event()
         gated_remote = _gated_runner(gate_b_release, gate_b_entered, passed=True, name='remote-b')
 
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered},
-            first=dataclasses.replace(
-                raises(RunnerUnavailable('simulated host failure for cascade test')),
-                release=gate_a_release,
-            ),
-        )
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            raises(RunnerUnavailable('simulated host failure for cascade test')),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         # ── Branches ─────────────────────────────────────────────────────────
         wt_a = await _make_branch_with_file(git_ops, 'task/rucascade-a', 'rucascade_a.py', 'a=1\n')
@@ -3410,8 +3355,8 @@ class TestRunnerUnavailableHeadCascade:
         # NOTE (task 3477): widened from 15.0s -- fixed real-time deadlines
         # starve under heavy shared-host xdist contention even though the
         # underlying cascade logic is correct (timing flake, not a bug).
-        await asyncio.wait_for(gate_a_entered.wait(), timeout=45.0)
-        await asyncio.wait_for(gate_b_entered.wait(), timeout=45.0)
+        await asyncio.wait_for(gate_a_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
+        await asyncio.wait_for(gate_b_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
         # Both verifies are now in-flight.  Release N's gate → RunnerUnavailable.
         # _finalize_inflight(N) returns False → head-failure cascade fires:
@@ -3420,9 +3365,17 @@ class TestRunnerUnavailableHeadCascade:
         #   · both N and N+1 are re-dispatched via the redispatch park
         gate_a_release.set()
 
-        # Release N+1's gate so the (possibly still-running) gated task
-        # can unblock even if cancel() arrives slightly late.
-        gate_b_release.set()
+        # N+1's verify stays gated until the cascade cancels it: a verify that
+        # finished first would already have released its lease at its verdict
+        # (task 8526), leaving the cascade no remote verify to cancel.
+        async def _cascade_cancelled_b() -> None:
+            while not gated_remote.cancel_verify.called:
+                await asyncio.sleep(0.01)
+
+        try:
+            await asyncio.wait_for(_cascade_cancelled_b(), timeout=45.0)
+        finally:
+            gate_b_release.set()
 
         # Wait for both to resolve. A real timeout now fails loudly by
         # name (task 3477) instead of leaving outcome_X as a confusing
@@ -3481,6 +3434,10 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
 
     RED (step-1 / step-3) until the fix inserts cancel_verify() before
     verify_task.cancel() in both abort branches.
+
+    The scenes run on ``healthy_verify_clock()``, so the progress watch's seed
+    and probes answer in-loop instead of by a host-speed-dependent ``/proc``
+    scan and worktree walk.
     """
 
     async def _make_merged_item(
@@ -3544,8 +3501,8 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-abandon-a', 'rca_a.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.02
+        worker = SpeculativeMergeWorker(git_ops, q, clock=healthy_verify_clock())
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
         lease = HostLease(name='rca-abandon', runner=gated, is_local=False)
@@ -3558,7 +3515,7 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             return 0
         gated.cancel_verify = AsyncMock(side_effect=_signaling_cancel)
 
-        verify_future = asyncio.ensure_future(worker._run_inflight_verify(item, lease))
+        verify_future = asyncio.ensure_future(worker.verify_dispatch.run_inflight_verify(item, lease))
 
         # Wait for the gated runner to enter verify
         await asyncio.wait_for(gate_entered.wait(), timeout=5.0)
@@ -3605,8 +3562,8 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-halt-a', 'rca_halt_a.py', 'h=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.02
+        worker = SpeculativeMergeWorker(git_ops, q, clock=healthy_verify_clock())
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
         lease = HostLease(name='rca-halt', runner=gated, is_local=False)
@@ -3623,7 +3580,7 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
 
         gated.cancel_verify = AsyncMock(side_effect=_record_cancel)
 
-        verify_future = asyncio.ensure_future(worker._run_inflight_verify(item, lease))
+        verify_future = asyncio.ensure_future(worker.verify_dispatch.run_inflight_verify(item, lease))
         await asyncio.wait_for(gate_entered.wait(), timeout=5.0)
 
         worker.operator_halt('test: halt mid-verify')
@@ -3671,17 +3628,17 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
         gate_entered = asyncio.Event()
 
         # Gated scoped verify, injected through the worker's verifier port, so
-        # the local arm blocks inside _run_post_merge_verify until released.
-        verifier = _GatedVerifier(
-            entered={None: gate_entered}, default=hangs_until(gate_release),
-        )
+        # the local arm blocks inside run_post_merge_verify until released.
+        verifier = FakeVerifier(hangs_until(gate_release, entered=gate_entered))
 
         req, item = await self._make_merged_item(
             git_ops, config, 'rca-local-a', 'rca_local_a.py', 'l=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q, verifier=verifier)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.02
+        worker = SpeculativeMergeWorker(
+            git_ops, q, verifier=verifier, clock=healthy_verify_clock(),
+        )
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
         # LOCAL lease — runner is a MagicMock that has cancel_verify as AsyncMock
@@ -3691,9 +3648,9 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
         lease = HostLease(name='local', runner=mock_runner, is_local=True)
 
         verify_future = asyncio.ensure_future(
-            worker._run_inflight_verify(item, lease)
+            worker.verify_dispatch.run_inflight_verify(item, lease)
         )
-        await asyncio.wait_for(gate_entered.wait(), timeout=45.0)
+        await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
         # Trigger abandon.  The abort poll will cancel verify_task
         # (propagating CancelledError into the gated verifier's release wait),
@@ -3885,13 +3842,10 @@ class TestCascadeFiresRemoteCancel:
         # ── N's gated local verify: fails when gate_a_release is set ─────────
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered},
-            first=dataclasses.replace(
-                fails(category='test_failure', summary='test_failure'),
-                release=gate_a_release,
-            ),
-        )
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         # ── N+1's remote verify: id-liveness fake ────────────────────────────
         gate_b_release = asyncio.Event()
@@ -3934,8 +3888,8 @@ class TestCascadeFiresRemoteCancel:
         # NOTE (task 3477): widened from 15.0s -- fixed real-time deadlines
         # starve under heavy shared-host xdist contention even though the
         # underlying cascade logic is correct (timing flake, not a bug).
-        await asyncio.wait_for(gate_a_entered.wait(), timeout=45.0)
-        await asyncio.wait_for(gate_b_entered.wait(), timeout=45.0)
+        await asyncio.wait_for(gate_a_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
+        await asyncio.wait_for(gate_b_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
         # N's verify fails → triggers head-failure cascade for N+1
         gate_a_release.set()
@@ -4034,13 +3988,10 @@ class TestCascadeErrorContainment:
         # ── N's local verify: gated (fails on first call, passes thereafter) ─
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered},
-            first=dataclasses.replace(
-                fails(category='test_failure', summary='test_failure'),
-                release=gate_a_release,
-            ),
-        )
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         # ── N+1's remote verify: gated (passes when gate_b_release is set) ──
         gate_b_release = asyncio.Event()
@@ -4077,13 +4028,13 @@ class TestCascadeErrorContainment:
         # Simulates merge_to_main → _create_merge_worktree failing under ENOSPC.
         _original_remerge = worker._remerge
 
-        async def _killer_remerge(req: Any, started_mono: Any) -> Any:
+        async def _killer_remerge(req: Any, started_mono: Any, claim: Any = None) -> Any:
             if req.task_id == 'cas-b':
                 raise RuntimeError(
                     'Failed to create merge worktree: '
                     '/repo/.worktrees/cas-b No space left on device'
                 )
-            return await _original_remerge(req, started_mono)
+            return await _original_remerge(req, started_mono, claim=claim)
 
         worker._remerge = _killer_remerge  # type: ignore[method-assign]
 
@@ -4095,12 +4046,12 @@ class TestCascadeErrorContainment:
             # Wait for both verifies to enter (true concurrent overlap)
             await wait_responsive(
                 gate_a_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='cascade-err-a: gate_a_entered',
             )
             await wait_responsive(
                 gate_b_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='cascade-err-b: gate_b_entered',
             )
 
@@ -4258,13 +4209,10 @@ class TestCascadeErrorContainment:
         # ── N's local verify: gated (fails on first call, passes thereafter) ─
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered},
-            first=dataclasses.replace(
-                fails(category='test_failure', summary='test_failure'),
-                release=gate_a_release,
-            ),
-        )
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         # ── N+1's remote verify: gated ────────────────────────────────────────
         gate_b_release = asyncio.Event()
@@ -4323,8 +4271,8 @@ class TestCascadeErrorContainment:
             # NOTE (task 2350): widened from 15.0s -- fixed real-time deadlines
             # starve under heavy shared-host xdist contention even though the
             # underlying cascade logic is correct (timing flake, not a bug).
-            await asyncio.wait_for(gate_a_entered.wait(), timeout=45.0)
-            await asyncio.wait_for(gate_b_entered.wait(), timeout=45.0)
+            await asyncio.wait_for(gate_a_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
+            await asyncio.wait_for(gate_b_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
             # N fails → head-failure cascade fires → in-body cancel_and_release raises.
             gate_a_release.set()
@@ -4767,7 +4715,7 @@ class TestVerifyTeardownHelper:
 
         verify_task.cancel = _spy_cancel  # type: ignore[method-assign]
 
-        await worker._teardown_verify_task(lease, verify_task, 'df3204-order')
+        await worker._teardown_verify_task(lease, verify_task, 'df3204-order', cancel=None)
 
         assert calls == ['abort', 'cancel'], calls
         # Asserted OUT HERE, where nothing can swallow it.
@@ -4786,7 +4734,7 @@ class TestVerifyTeardownHelper:
         verify_task = _never_finishes()
         lease = HostLease(name='local', runner=MagicMock(), is_local=True)
 
-        await worker._teardown_verify_task(lease, verify_task, 'df3204-awaited')
+        await worker._teardown_verify_task(lease, verify_task, 'df3204-awaited', cancel=None)
 
         assert verify_task.done()
         assert verify_task.cancelled()
@@ -4799,7 +4747,7 @@ class TestVerifyTeardownHelper:
         worker._abort_remote_verify = AsyncMock()  # type: ignore[method-assign]
         verify_task = _never_finishes()
 
-        await worker._teardown_verify_task(None, verify_task, 'df3204-nolease')
+        await worker._teardown_verify_task(None, verify_task, 'df3204-nolease', cancel=None)
 
         worker._abort_remote_verify.assert_not_awaited()
         assert verify_task.cancelled()
@@ -4813,7 +4761,7 @@ class TestVerifyTeardownHelper:
         runner.cancel_verify = AsyncMock(return_value=0)
         lease = HostLease(name='remote', runner=runner, is_local=False)
 
-        await worker._teardown_verify_task(lease, None, 'df3204-notask')
+        await worker._teardown_verify_task(lease, None, 'df3204-notask', cancel=None)
 
         runner.cancel_verify.assert_awaited_once()
 
@@ -4821,7 +4769,7 @@ class TestVerifyTeardownHelper:
         worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
         worker._abort_remote_verify = AsyncMock()  # type: ignore[method-assign]
 
-        await worker._teardown_verify_task(None, None, 'df3204-both-none')
+        await worker._teardown_verify_task(None, None, 'df3204-both-none', cancel=None)
 
         worker._abort_remote_verify.assert_not_awaited()
 
@@ -4840,7 +4788,7 @@ class TestVerifyTeardownHelper:
         verify_task = asyncio.get_running_loop().create_task(_boom())
         lease = HostLease(name='local', runner=MagicMock(), is_local=True)
 
-        await worker._teardown_verify_task(lease, verify_task, 'df3204-raiser')
+        await worker._teardown_verify_task(lease, verify_task, 'df3204-raiser', cancel=None)
 
         assert verify_task.done()
 
@@ -4862,7 +4810,7 @@ class TestVerifyTeardownHelper:
         lease = HostLease(name='local', runner=MagicMock(), is_local=True)
 
         await worker._teardown_verify_task(
-            lease, verify_task, 'df3204-defensive', shutdown_defensive=True,
+            lease, verify_task, 'df3204-defensive', cancel=None, shutdown_defensive=True,
         )
 
         worker._abort_remote_verify.assert_awaited_once()
@@ -4884,19 +4832,71 @@ class TestVerifyTeardownHelper:
         lease = HostLease(name='local', runner=MagicMock(), is_local=True)
 
         with pytest.raises(asyncio.CancelledError):
-            await worker._teardown_verify_task(lease, verify_task, 'df3204-propagates')
+            await worker._teardown_verify_task(
+                lease, verify_task, 'df3204-propagates', cancel=None,
+            )
 
         # Clean up the task this deliberately-aborted teardown left behind.
         verify_task.cancel()
         with contextlib.suppress(BaseException):
             await verify_task
 
+    async def test_records_the_cancel_of_a_running_task_only(self, git_ops: GitOps) -> None:
+        """A deliberate cancel of a RUNNING verify writes one
+        ``merge_verify_cancelled`` row; a finished task, or a reap
+        (``cancel=None``), writes none.
+        """
+        from test_merge_speculation import _LateArrivalFakeEventStore
+
+        store = _LateArrivalFakeEventStore()
+        clock = FakeClock(time=1000.0)
+        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue(), store, clock=clock)
+        cancel = VerifyCancel(VerifyCancelCause.SHUTDOWN, started_at=clock.time - 2.0, host='local')
+        finished = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+        await finished
+
+        await worker._teardown_verify_task(None, _never_finishes(), 'tid', cancel=cancel)
+        await worker._teardown_verify_task(None, finished, 'tid-finished', cancel=cancel)
+        await worker._teardown_verify_task(None, _never_finishes(), 'tid-reap', cancel=None)
+
+        assert [
+            (row['task_id'], row['data'])
+            for row in store.speculative_events(EventType.merge_verify_cancelled)
+        ] == [('tid', {'elapsed_ms': 2000, 'fraction': None, 'cause': 'shutdown', 'host': 'local', 'batch_size': None})]
+
+    async def test_a_second_canceller_of_one_dispatch_records_nothing(
+        self, git_ops: GitOps,
+    ) -> None:
+        """An abort trigger cancels the inner verify, then stop() drains the
+        entry's outer task while the trigger still cleans up: one dispatch,
+        one row.
+        """
+        from test_merge_speculation import _LateArrivalFakeEventStore
+
+        store = _LateArrivalFakeEventStore()
+        clock = FakeClock(time=1000.0)
+        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue(), store, clock=clock)
+
+        def _cancel(cause: VerifyCancelCause) -> VerifyCancel:
+            return VerifyCancel(cause, started_at=clock.time - 1.0, host='local')
+
+        await worker._teardown_verify_task(
+            None, _never_finishes(), 'tid', cancel=_cancel(VerifyCancelCause.OPERATOR_HALT),
+        )
+        await worker._teardown_verify_task(
+            None, _never_finishes(), 'tid', cancel=_cancel(VerifyCancelCause.SHUTDOWN),
+        )
+
+        assert [
+            row['data']['cause']
+            for row in store.speculative_events(EventType.merge_verify_cancelled)
+        ] == ['operator_halt']
 
 # ---------------------------------------------------------------------------
-# task 4164: stop()'s shutdown-drain teardowns must pass shutdown_defensive=True
+# task 4164: the shutdown drain's teardowns must pass shutdown_defensive=True
 # ---------------------------------------------------------------------------
 
-_MQ_SHUTDOWN_DRAIN_METHODS: tuple[str, ...] = ('stop',)
+_MQ_SHUTDOWN_DRAIN_METHODS: tuple[str, ...] = ('stop', '_end_entry_for_shutdown')
 _MQ_SHUTDOWN_DEFENSIVE_KWARG = 'shutdown_defensive'
 _MQ_SHUTDOWN_DRAIN_SITE_FLOOR = 2
 
@@ -4956,7 +4956,9 @@ def _undefended_shutdown_teardown_offenders(source: str) -> list[str]:
 
 class TestShutdownDrainTeardownIsDefensive:
     """Every ``_teardown_verify_task`` call inside ``SpeculativeMergeWorker.stop``
-    passes ``shutdown_defensive=True`` (task 4164). Without it a SIGTERM-driven
+    and ``SpeculativeMergeWorker._end_entry_for_shutdown`` (the per-entry
+    ``_inflight`` drain body, task 7664) passes ``shutdown_defensive=True``
+    (task 4164). Without it a SIGTERM-driven
     CancelledError escaping ``_abort_remote_verify`` aborts the drain loop and
     leaves the remaining ``_inflight`` entries un-drained — the task-1757
     orphaned-remote-verify class. The helper's two arms are pinned separately
@@ -5053,7 +5055,7 @@ class TestShutdownDrainTeardownIsDefensive:
     # ── the ratchet ────────────────────────────────────────────────────────
 
     def test_stop_drain_teardowns_all_pass_shutdown_defensive(self) -> None:
-        """STRUCTURAL: deleting the flag at either stop() drain site must fail
+        """STRUCTURAL: deleting the flag at either shutdown drain site must fail
         here, not pass silently.
         """
         source_file = inspect.getsourcefile(SpeculativeMergeWorker)
@@ -5146,12 +5148,12 @@ class TestStopDrainSurvivesARaisingRemoteAbort:
             await q.put(req_b)
             await wait_responsive(
                 entered_a.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='drain-a: remote verify entered',
             )
             await wait_responsive(
                 entered_b.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='drain-b: remote verify entered',
             )
         finally:
@@ -5190,7 +5192,7 @@ class _FakeEscalationQueue:
         self._seq = 0
         self.submitted: list[Any] = []
 
-    def has_open_l1(self, task_id: str) -> bool:  # noqa: ARG002
+    def has_open_l1(self, task_id: str) -> bool:
         return self._open_l1
 
     def make_id(self, task_id: str) -> str:
@@ -5228,7 +5230,7 @@ class TestRedispatchSpeculativeConservation:
     test_merge_queue_resource_audit.py.
 
     MECHANISM — the production route to a speculative item on
-    the redispatch park: ``_dispatch_item`` passes its ``free_host_count()``
+    the redispatch park: ``VerifyDispatcher.dispatch`` passes its ``free_host_count()``
     guard, then a concurrent non-loop acquirer takes the free slot before its
     ``acquire()``.  That acquirer is
     ``orchestrator/src/orchestrator/merge_drift.py::_run_drift_check``, which
@@ -5264,13 +5266,10 @@ class TestRedispatchSpeculativeConservation:
         caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
-        verifier = _GatedVerifier(
-            entered={None: gate_a_entered},
-            first=dataclasses.replace(
-                fails(category='test_failure', summary='test_failure'),
-                release=gate_a_release,
-            ),
-        )
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         wt_a = await _make_branch_with_file(git_ops, 'task/rc-a', 'rc_a.py', 'a = 1\n')
         wt_b = await _make_branch_with_file(git_ops, 'task/rc-b', 'rc_b.py', 'b = 2\n')
@@ -5311,7 +5310,7 @@ class TestRedispatchSpeculativeConservation:
 
             await wait_responsive(
                 gate_a_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                timeout=GATE_ENTRY_TIMEOUT,
                 label='rc-a: local verify entered',
             )
 
@@ -5698,12 +5697,12 @@ class TestLoudWaitMigrationRatchet:
     """Enforced invariant, task 4219, ratcheted to zero by task 4846: THIS
     module's own source carries no suppressed result wait -- neither the
     `with contextlib.suppress(TimeoutError):` spelling nor the swallowing
-    `try/except TimeoutError:` spelling -- and every method that waits
-    through `wait_responsive` stops its worker from a `finally:`.
+    `try/except TimeoutError:` spelling. The worker-teardown half (every
+    method that waits through `wait_responsive` stops its worker from a
+    `finally:`) is enforced tree-wide by test_worker_teardown_leak_guard.py.
 
-    No `@pytest.mark.timeout` mark needed: neither of these two methods
-    performs a real await, so `_wait_budget_audit.py::item_wait_budgets`
-    bills each of them 0.0.
+    No `@pytest.mark.timeout` mark needed: this method performs no real
+    await, so `_wait_budget_audit.py::item_wait_budgets` bills it 0.0.
     """
 
     def test_no_suppressed_result_waits(self) -> None:
@@ -5727,23 +5726,4 @@ class TestLoudWaitMigrationRatchet:
             'by-label timeout. Migrate the wait to '
             '`_orch_helpers.wait_responsive` (or, for a bare result future '
             'with no starvation accounting needed, `_await_outcome`).'
-        )
-
-    def test_migrated_methods_stop_worker_in_finally(self) -> None:
-        """No method that calls `wait_responsive` may leave `worker.stop()`
-        outside a `finally:` block (esc-3980-4): `wait_responsive` gives up
-        by raising `_pytest.outcomes.Failed`, so a straight-line body that
-        skips `worker.stop()` on give-up leaks a live merge worker plus its
-        run task into pytest-asyncio teardown -- how one red test used to
-        cascade into unrelated failures elsewhere in the session.
-        """
-        source = Path(__file__).read_text()
-        offenders = unguarded_worker_teardown_items(source)
-
-        assert not offenders, (
-            'The following methods call wait_responsive but do not call '
-            'worker.stop() from inside a finally: block (esc-3980-4 leak '
-            'invariant -- see '
-            '_merge_worker_drive.py::stop_merge_worker):\n'
-            + '\n'.join(f'  - {offender}' for offender in offenders)
         )

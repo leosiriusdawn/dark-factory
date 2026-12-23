@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import DebuggerAttempt, ImplementerIteration, TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.lane_lifecycle import LaneState
+from orchestrator.queued_work_view import QueuedWorkView
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,9 @@ class TaskRuntimeState:
     structured-facts-at-failure). ``lane``/``lane_state``/``has_worktree``
     are sourced independently (from the lane record / worktree dir, not the
     artifact read) and stay populated even when ``error`` is set.
+    ``queued_work`` (task 12593) is what a start on queued work is built on
+    and waits on, from the harness's live scheduler state, ``None`` when
+    there is nothing to show; it too is sourced independently.
     """
 
     task_id: int
@@ -51,16 +56,37 @@ class TaskRuntimeState:
     phase: str | None
     lane_state: str | None
     error: str | None = None
+    queued_work: QueuedWorkView | None = None
+
+
+QueuedWorkLookup = Callable[[str], QueuedWorkView | None]
+"""A task's ``queued_work`` facet by its id as a string."""
+
+
+def _read_queued_work(queued_work: QueuedWorkLookup | None, task_id: int) -> QueuedWorkView | None:
+    """*task_id*'s facet, or None without a lookup or when the lookup failed for it.
+
+    The facet is advisory: one task's failed read leaves its facet None
+    rather than failing the whole snapshot.
+    """
+    if queued_work is None:
+        return None
+    try:
+        return queued_work(str(task_id))
+    except Exception:
+        logger.warning('task_runtime: queued_work facet unreadable for task %s', task_id, exc_info=True)
+        return None
 
 
 def _derive_phase(plan: dict) -> str:
-    """Coarse PLAN/EXECUTE/DONE derivation from a ``plan.json`` dict's
-    ``steps`` — reproduces the dashboard's exact rule
-    (``dashboard/src/dashboard/data/orchestrator.py``'s
-    ``read_task_artifacts``, lines 279-296) for parity with today (Open-Q1:
-    ship coarse, not event_store phase).
+    """Coarse phase from a ``plan.json`` dict's ``steps`` (Open-Q1: ship
+    coarse, not event_store phase): no steps is PLAN, every step a dict with
+    status ``'done'`` is DONE, anything else is EXECUTE. A non-list ``steps``
+    is a malformed plan and raises.
     """
     steps = plan.get('steps', [])
+    if not isinstance(steps, list):
+        raise ValueError(f"plan.json 'steps' must be a list, got {type(steps).__name__}")
     total = len(steps)
     done = sum(1 for s in steps if isinstance(s, dict) and s.get('status') == 'done')
     if total == 0:
@@ -147,23 +173,44 @@ class _StartedFallbackCache:
         return self._map.get(task_id)
 
 
+def _count_iterations(artifacts: TaskArtifacts) -> int:
+    """Number of agent rounds in ``iterations.jsonl``: its implementer and
+    debugger entries (``ImplementerIteration``, ``DebuggerAttempt``).
+
+    The orchestrator's own bookkeeping lines (rebases, re-derives, judge
+    early exits, execute skips, amendments) and lines an agent appended by
+    hand are not loops. A corrupted line is a read failure, not an entry to
+    skip, so the count can never undercount silently.
+    """
+    entries, corrupted = artifacts.read_iteration_entries()
+    if corrupted:
+        raise ValueError(
+            f'iterations.jsonl: {len(corrupted)} of {len(entries) + len(corrupted)} lines '
+            f'are not valid JSON (first: {corrupted[0][:60]!r})'
+        )
+    return sum(isinstance(e, ImplementerIteration | DebuggerAttempt) for e in entries)
+
+
 def _read_task_entry(
     *,
     task_id: int,
     worktree: Path,
-    meta_root: Path,
     has_worktree: bool,
     lane: str | None,
     lane_state: str | None,
     started_fallback: _StartedFallbackCache,
+    queued_work: QueuedWorkLookup | None = None,
 ) -> TaskRuntimeState:
     """Read one task's artifacts into a :class:`TaskRuntimeState`.
 
     Shared by both the pooled and non-pooled enumeration branches so B4
-    honest-zero and phase parity hold identically for both layouts.
+    honest-zero and phase parity hold identically for both layouts. The
+    read writes nothing: the plan comes from ``peek_plan``, not
+    ``read_plan``, so a live agent's malformed plan is never repaired here.
 
     INV-2 (structured-facts-at-failure): a per-task artifact READ FAILURE
-    (e.g. corrupt ``plan.json``/review JSON raising) is marked — ``error``
+    (e.g. corrupt ``plan.json``/review JSON raising, or a corrupted
+    ``iterations.jsonl`` line) is marked — ``error``
     carries a diagnostic string and ``loops``/``attempts``/``phase``/
     ``started`` are all ``None``, never a fabricated ``0``/``'PLAN'``.
     Honest-empty artifacts (``[]``/``{}``) are not a failure and continue to
@@ -179,12 +226,11 @@ def _read_task_entry(
     fallback. A read failure already ``None``s ``started`` below, so the
     fallback only ever applies on the success path.
     """
-    artifacts = TaskArtifacts(worktree, meta_root)
+    artifacts = TaskArtifacts.for_task(worktree, str(task_id))
     try:
-        entries, _corrupted = artifacts.read_iteration_log()
-        loops = len(entries)
+        loops = _count_iterations(artifacts)
         attempts = len(artifacts.read_reviews())
-        phase = _derive_phase(artifacts.read_plan())
+        phase = _derive_phase(artifacts.peek_plan())
         started = artifacts.read_created_at() or started_fallback.get(str(task_id))
         error = None
     except Exception as exc:
@@ -193,6 +239,7 @@ def _read_task_entry(
         )
         loops = attempts = phase = started = None
         error = f'{type(exc).__name__}: {exc}'[:200]
+    facet = _read_queued_work(queued_work, task_id)
     return TaskRuntimeState(
         task_id=task_id,
         has_worktree=has_worktree,
@@ -203,10 +250,13 @@ def _read_task_entry(
         phase=phase,
         lane_state=lane_state,
         error=error,
+        queued_work=facet,
     )
 
 
-def _build_non_pooled_snapshot(*, git_ops, started_fallback: _StartedFallbackCache) -> list[TaskRuntimeState]:
+def _build_non_pooled_snapshot(
+    *, git_ops, started_fallback: _StartedFallbackCache, queued_work: QueuedWorkLookup | None,
+) -> list[TaskRuntimeState]:
     """Enumerate <worktree_base>/<task-id-dir> — per-task worktrees, no
     lane concept (dark_factory-style non-pooled layout).
     """
@@ -220,21 +270,22 @@ def _build_non_pooled_snapshot(*, git_ops, started_fallback: _StartedFallbackCac
         task_id = _extract_task_id(entry.name)
         if task_id is None:
             continue
-        meta_root = TaskArtifacts.meta_root_for(worktree_base, entry.name)
         results.append(_read_task_entry(
             task_id=task_id,
             worktree=entry,
-            meta_root=meta_root,
             has_worktree=True,
             lane=None,
             lane_state=None,
             started_fallback=started_fallback,
+            queued_work=queued_work,
         ))
     results.sort(key=lambda r: r.task_id)
     return results
 
 
-def _build_pooled_snapshot(*, git_ops, started_fallback: _StartedFallbackCache) -> list[TaskRuntimeState]:
+def _build_pooled_snapshot(
+    *, git_ops, started_fallback: _StartedFallbackCache, queued_work: QueuedWorkLookup | None,
+) -> list[TaskRuntimeState]:
     """Enumerate durable ``<worktree_base>/.lane-state/*.json`` records —
     pooled (reify, autopilot-video, …) layout where a lane, not a per-task
     worktree dir, is the durable task<->host binding.
@@ -252,21 +303,22 @@ def _build_pooled_snapshot(*, git_ops, started_fallback: _StartedFallbackCache) 
         lane_state = _map_lane_state(record.state)
         if lane_state is None:
             continue
-        meta_root = TaskArtifacts.meta_root_for(worktree_base, lane)
         results.append(_read_task_entry(
             task_id=int(record.task_id),
             worktree=worktree_base / lane,
-            meta_root=meta_root,
             has_worktree=(worktree_base / lane).is_dir(),
             lane=lane,
             lane_state=lane_state,
             started_fallback=started_fallback,
+            queued_work=queued_work,
         ))
     results.sort(key=lambda r: r.task_id)
     return results
 
 
-def build_task_runtime_snapshot(*, git_ops, event_store=None) -> list[TaskRuntimeState]:
+def build_task_runtime_snapshot(
+    *, git_ops, event_store=None, queued_work: QueuedWorkLookup | None = None,
+) -> list[TaskRuntimeState]:
     """Per-task runtime snapshot for every active task on this host.
 
     Branches on ``git_ops.pool_in_use()`` (the existing pooled-vs-per-task
@@ -281,8 +333,13 @@ def build_task_runtime_snapshot(*, git_ops, event_store=None) -> list[TaskRuntim
     the underlying event set is fetched at most once per call (see that
     class for the efficiency rationale and its run_id-scoping caveat)
     rather than once per task.
+
+    ``queued_work`` (optional) answers each task's facet by its id as a
+    string; without it every entry's ``queued_work`` is ``None``.
     """
     started_fallback = _StartedFallbackCache(event_store)
     if not git_ops.pool_in_use():
-        return _build_non_pooled_snapshot(git_ops=git_ops, started_fallback=started_fallback)
-    return _build_pooled_snapshot(git_ops=git_ops, started_fallback=started_fallback)
+        return _build_non_pooled_snapshot(
+            git_ops=git_ops, started_fallback=started_fallback, queued_work=queued_work,
+        )
+    return _build_pooled_snapshot(git_ops=git_ops, started_fallback=started_fallback, queued_work=queued_work)

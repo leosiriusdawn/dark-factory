@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 _SCRIPTS_DIR = Path(__file__).parent.parent / 'scripts'
 
 

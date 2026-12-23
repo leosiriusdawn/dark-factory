@@ -1,9 +1,11 @@
 /* Escalations tab — read-only queue view.
  *
- * Its render decisions are exercised in a jsdom window by
- * dashboard/tests/js/jsx_render.test.mjs; the pure decisions lifted OUT of
- * this file are covered by `node --test` under dashboard/tests/js/, and the
- * remaining wiring contracts by dashboard/tests/test_tab_escalations.py.
+ * Its render decisions are exercised in a jsdom window: the table, the stat
+ * strip, the queue pills and the focus notices by
+ * dashboard/tests/js/render_escalation_tabs.test.mjs, the sidebar and the
+ * cross-tab focus handoff by dashboard/tests/js/jsx_render_escalations.test.mjs,
+ * its pinning tile by dashboard/tests/js/jsx_render.test.mjs; the pure decisions
+ * lifted OUT of this file are covered by `node --test` under dashboard/tests/js/.
  *
  * Load order: tabs.jsx → tab_escalations.jsx → app.jsx
  * Export:     window.DF_TABS.EscalationsTab  (additive mutation of the object
@@ -12,6 +14,9 @@
 const { useState: uS, useEffect: uE } = React;
 const { ProjectGroup, Pip, DatumReading, taskId } = window.DF_SHELL;
 const DF = window.DF_DATA;
+const DF_LOADER_ESC = window.DF_DATA_LOADER;
+const { useOnDemand } = DF_LOADER_ESC.createOnDemandHook(React);
+const { escalationAddress } = DF_LOADER_ESC;
 const C = window.DF_CHARTS;
 const { pinningSummary } = window.DF_PINS_RECOVERY;
 // The Datum wrappers. Module scope, no fallback — see the CANONICAL note in
@@ -170,12 +175,17 @@ function SkippedNotice({ skipped }) {
 //    clock — never Date.now(), so the window stays consistent with the
 //    server's clock and immune to browser-clock skew; same discipline as
 //    tab_escalation_analytics.jsx) ──
+//
+// Named for the strip, not windowCutoffDate / sliceRowsByWindow: Babel turns
+// every top-level function of a text/babel tag into a global, so a same-named
+// function in tab_escalation_analytics.jsx (loaded later) replaced these and
+// left the strip unwindowed.
 
 // Returns the inclusive cutoff date (YYYY-MM-DD) `days` before `generatedAt`,
 // or null when generatedAt is missing/unparseable (callers fall back to all
 // rows via the slice helpers below — no crash before the first poll
 // resolves).
-function windowCutoffDate(generatedAt, days = 7) {
+function stripCutoffDate(generatedAt, days = 7) {
   if (!generatedAt) return null;
   const end = new Date(generatedAt);
   if (isNaN(end.getTime())) return null;
@@ -185,14 +195,14 @@ function windowCutoffDate(generatedAt, days = 7) {
 // Filters an array of `{date, ...}` rows (flow_daily / esc_per_done_daily)
 // down to rows on/after the window cutoff. A null cutoff (unresolvable
 // generatedAt) returns rows unchanged.
-function sliceRowsByWindow(rows, cutoff) {
+function stripRowsInWindow(rows, cutoff) {
   if (!cutoff || !rows) return rows || [];
   return rows.filter(row => row.date >= cutoff);
 }
 
 // Filters a `{date: value}` object (churn_daily) down to keys on/after the
 // window cutoff. A null cutoff returns the object unchanged.
-function sliceDailyByWindow(dailyObj, cutoff) {
+function stripDailyInWindow(dailyObj, cutoff) {
   if (!cutoff || !dailyObj) return dailyObj || {};
   const out = {};
   for (const date of Object.keys(dailyObj)) {
@@ -216,13 +226,13 @@ function EscalationStatStrip({ analytics, projectFilter }) {
   // Trailing-7d window anchored to the payload's own generated_at clock. A
   // null cutoff (generated_at missing/unparseable, e.g. pre-first-poll)
   // falls back to all rows via the slice helpers' pass-through.
-  const cutoff = windowCutoffDate(a.generated_at, 7);
+  const cutoff = stripCutoffDate(a.generated_at, 7);
 
   // (a) benign rate — every filtered project's WINDOWED workflow.flow_daily
   // rows, split by class over ALL of them (escalation_views.js). The daily
   // series has a point only for dates the payload reported.
   const classSplit = windowedClassSplit(
-    projects.flatMap(p => sliceRowsByWindow((p.workflow || {}).flow_daily || [], cutoff)),
+    projects.flatMap(p => stripRowsInWindow((p.workflow || {}).flow_daily || [], cutoff)),
   );
 
   // Stamped-share hint — NO per-day provenance series exists in the payload,
@@ -261,7 +271,7 @@ function EscalationStatStrip({ analytics, projectFilter }) {
   const escPerDone = windowedEscPerDone(projects.map(p => ({
     project: p.project,
     doneCountsRead: (p.workflow || {}).done_counts_read,
-    rows: sliceRowsByWindow((p.workflow || {}).esc_per_done_daily || [], cutoff),
+    rows: stripRowsInWindow((p.workflow || {}).esc_per_done_daily || [], cutoff),
   })));
 
   // (d) churn-24h rate — sum(WINDOWED churn_daily)/sum(WINDOWED
@@ -271,7 +281,7 @@ function EscalationStatStrip({ analytics, projectFilter }) {
   let churnSum = 0;
   const churnByDate = {};
   for (const p of projects) {
-    const churnDaily = sliceDailyByWindow((p.workflow || {}).churn_daily || {}, cutoff);
+    const churnDaily = stripDailyInWindow((p.workflow || {}).churn_daily || {}, cutoff);
     for (const [d, n] of Object.entries(churnDaily)) {
       churnSum += n;
       churnByDate[d] = (churnByDate[d] || 0) + n;
@@ -423,7 +433,7 @@ function EscalationsTab({ projectFilter, focus, onFocusConsumed }) {
     if (!focus) return;
     if (!escalationsLoaded()) return;
     const found = findEscalationRow(escalations, focus);
-    if (found.row) { setSelected(found.row); setFocusMiss(null); setFocusAmbiguous(null); }
+    if (found.row) { setSelected({ queue: focus.queue, row: found.row }); setFocusMiss(null); setFocusAmbiguous(null); }
     else if (found.candidates.length > 1) {
       setFocusAmbiguous({ id: focus.id, count: found.candidates.length });
       setFocusMiss(null);
@@ -603,7 +613,7 @@ function EscalationsTab({ projectFilter, focus, onFocusConsumed }) {
                   <tbody>
                     {filteredRows.map(row => (
                       <tr key={row.id} style={{ cursor: 'pointer' }}
-                        onClick={() => setSelected(row)}>
+                        onClick={() => setSelected({ queue: sec.id, row })}>
                         <td className="mono">{row.task_id ? `T-${taskId(String(row.task_id))}` : '—'}</td>
                         <td>
                           <span className={`badge ${levelClass(row.level)}`}
@@ -642,7 +652,7 @@ function EscalationsTab({ projectFilter, focus, onFocusConsumed }) {
 
       {/* Detail sidebar */}
       {selected && (
-        <EscalationSidebar row={selected} onClose={() => setSelected(null)} />
+        <EscalationSidebar queue={selected.queue} row={selected.row} onClose={() => setSelected(null)} />
       )}
     </div>
   );
@@ -684,9 +694,63 @@ function CheckOwnerSection({ panel }) {
   );
 }
 
+// ── LinkedTaskProse — the linked task's description, read on demand ──
+// Task rows carry no prose; this is the Task Detail pane's taskProse read
+// (tab_tasks.jsx::TaskProse), addressed by the same task uid.
+
+function LinkedTaskProse({ uid }) {
+  const { view, value: prose } = useOnDemand('taskProse', uid);
+  switch (view) {
+    case DF_LOADER_ESC.ON_DEMAND_VIEWS.ready:
+      return prose.description ? (
+        <div style={{ fontSize: 11, color: 'var(--fg-2)', whiteSpace: 'pre-wrap', maxHeight: 120, overflow: 'auto' }}>
+          {prose.description}
+        </div>
+      ) : null;
+    case DF_LOADER_ESC.ON_DEMAND_VIEWS.loading:
+      return <div style={{ fontSize: 11, color: 'var(--fg-3)' }}>loading…</div>;
+    default:
+      return <div style={{ fontSize: 11, color: 'var(--warn)' }}>The description of this task could not be fetched.</div>;
+  }
+}
+
+// ── EscalationDetail — the escalation's own detail, read on demand ──
+// /escalations rows carry no detail; the sidebar reads the escalation's full
+// record (data.js::ON_DEMAND_KEYS.escalationRecord), addressed by its queue
+// and id.
+
+function DetailSection({ children }) {
+  return (
+    <div className="sched-drawer-section" data-testid="esc-detail">
+      <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Detail</div>
+      {children}
+    </div>
+  );
+}
+
+function EscalationDetail({ address }) {
+  const { view, value: record } = useOnDemand('escalationRecord', address);
+  switch (view) {
+    case DF_LOADER_ESC.ON_DEMAND_VIEWS.ready:
+      return record.detail ? (
+        <DetailSection>
+          <div style={{ fontSize: 12, color: 'var(--fg-1)', whiteSpace: 'pre-wrap' }}>{record.detail}</div>
+        </DetailSection>
+      ) : null;
+    case DF_LOADER_ESC.ON_DEMAND_VIEWS.loading:
+      return <DetailSection><div style={{ fontSize: 11, color: 'var(--fg-3)' }}>loading…</div></DetailSection>;
+    default:
+      return (
+        <DetailSection>
+          <div style={{ fontSize: 11, color: 'var(--warn)' }}>The detail of this escalation could not be fetched.</div>
+        </DetailSection>
+      );
+  }
+}
+
 // ── EscalationSidebar — read-only detail panel ──
 
-function EscalationSidebar({ row, onClose }) {
+function EscalationSidebar({ queue, row, onClose }) {
   if (!row) return null;
   const card = taskCard(row, DF.__receipt, Date.now());
   const task = card.task;
@@ -711,6 +775,9 @@ function EscalationSidebar({ row, onClose }) {
             {row.category && <span>category: <span className="mono">{row.category}</span></span>}
             {row.agent_role && <span>agent: <span className="mono">{row.agent_role}</span></span>}
             {row.worktree && <span>worktree: <span className="mono">{row.worktree}</span></span>}
+            {row.dedupe_count > 0 && (
+              <span data-testid="esc-dedupe-count">folded duplicates: <span className="mono">{row.dedupe_count}</span></span>
+            )}
           </div>
         </div>
         <button className="sched-drawer-close" onClick={onClose} title="Close" aria-label="Close drawer">×</button>
@@ -720,13 +787,7 @@ function EscalationSidebar({ row, onClose }) {
       <div className="sched-drawer-body">
         {checkOwner && <CheckOwnerSection panel={checkOwner} />}
 
-        {/* Detail */}
-        {row.detail && (
-          <div className="sched-drawer-section">
-            <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Detail</div>
-            <div style={{ fontSize: 12, color: 'var(--fg-1)', whiteSpace: 'pre-wrap' }}>{row.detail}</div>
-          </div>
-        )}
+        <EscalationDetail address={escalationAddress({ queue, id: row.id })} />
 
         {/* Suggested action */}
         {row.suggested_action && (
@@ -763,7 +824,7 @@ function EscalationSidebar({ row, onClose }) {
         )}
 
         {/* Linked task */}
-        <div className="sched-drawer-section">
+        <div className="sched-drawer-section" data-testid="esc-linked-task">
           <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Linked Task</div>
           {card.isHole ? (
             <div style={{ fontSize: 12, color: 'var(--fg-3)' }}>
@@ -778,11 +839,7 @@ function EscalationSidebar({ row, onClose }) {
                 {card.age && <span style={{ fontSize: 10, color: 'var(--fg-3)' }}>{card.age}</span>}
               </div>
               <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--fg-0)', marginBottom: 4 }}>{task.title || '—'}</div>
-              {task.description && (
-                <div style={{ fontSize: 11, color: 'var(--fg-2)', whiteSpace: 'pre-wrap', maxHeight: 120, overflow: 'auto' }}>
-                  {task.description}
-                </div>
-              )}
+              <LinkedTaskProse uid={DF_LOADER_ESC.taskUid(row.project, task.id)} />
             </div>
           )}
         </div>

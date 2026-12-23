@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 from shared.task_metadata_wire import coerce_task_metadata
 
 if TYPE_CHECKING:
-    from fused_memory.services.write_journal import WriteJournal
+    from fused_memory.recon_state.journal import CausationOpsSource
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +120,7 @@ def _row_key(row: dict[Any, Any], default_project_id: str | None) -> TaskKey | N
 
 
 async def read_run_creation_outcomes(
-    write_journal: WriteJournal | None,
+    write_journal: CausationOpsSource | None,
     run_id: str,
     *,
     default_project_id: str | None,

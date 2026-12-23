@@ -51,6 +51,8 @@ from pathlib import Path
 import pytest
 from orchestrator.verify import _RUFF_SETTINGS_PATH_PREFIX
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _MEMBER_SELECT = '["E", "F", "UP", "B", "SIM", "I"]'
 
 # Unsorted imports (I001, in the members' set, NOT in ruff's built-in defaults)

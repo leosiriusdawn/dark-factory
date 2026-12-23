@@ -1,0 +1,18 @@
+{
+  "task_id": "10216",
+  "reason": "Startup step 1c0a now reads merge_rejoin stamps through the Scheduler, so the interactive-reaper run() stub installs a HermeticMcpSession on the scheduler to keep that new read off the live fused-memory server; one added isolation write, no refactor",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_interactive_reaper.py",
+      "baseline": 20,
+      "current": 21
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6077,
+      "current": 6078
+    }
+  ]
+}

@@ -13,11 +13,9 @@ import ast
 import gzip
 import json
 import re
-import sqlite3
 import xml.etree.ElementTree as ET
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +23,8 @@ from types import MappingProxyType
 
 import _checkout as _checkout
 from shared.project_layout import runs_db
+from shared.runs_read.flake import flake_ledger_span, flake_test_occurrences
+from shared.runs_read.query import Absent, Read, read_runs_db
 from source_measures import tracked_files
 from suite_census_outcomes import (
     Evidence,
@@ -39,7 +39,8 @@ from suite_census_outcomes import (
 ARCHIVED_JUNIT = 'data/verify-logs/*/attempt-*.junit-*.xml.gz'
 LIVE_JUNIT = '.worktrees/*/.df-verify-junit/report*.xml'
 VERIFY_LOGS = 'data/verify-logs/*/attempt-*.test-*.log'
-FLAKE_QUERY = 'SELECT rowid, observed_at, test_id FROM flake_occurrence ORDER BY rowid'
+# The flake_occurrence call-site rule: shared/src/shared/runs_read/flake.py::flake_test_occurrences,
+# pinned here by scripts/tests/test_suite_census_evidence.py::TestFlakeOccurrenceCallSites.
 
 # The producer is orchestrator/src/orchestrator/verify.py::_archive_junit_report.
 _ARCHIVE_NAME = re.compile(
@@ -123,8 +124,30 @@ def _artefact_window(source: str, pattern: str, artefacts: Sequence[_Artefact]) 
     )
 
 
-def _test_id(path: str, classes: Sequence[str], function: str) -> TestId:
-    return TestId(package=path.split('/', 1)[0], name='::'.join((path, *classes, function)))
+@dataclass(frozen=True)
+class PytestFunction:
+    """One pytest test function: its repo-relative file, its enclosing classes outermost
+    first, and its name. ``test_id`` is the census id's only join, ``of`` its only split."""
+
+    path: str
+    classes: tuple[str, ...]
+    function: str
+
+    @property
+    def test_id(self) -> TestId:
+        return TestId(
+            package=self.path.split('/', 1)[0],
+            name='::'.join((self.path, *self.classes, self.function)),
+        )
+
+    @classmethod
+    def of(cls, test: TestId) -> PytestFunction:
+        path, *names = test.name.split('::')
+        if not (path.endswith('.py') and names and all(name.isidentifier() for name in names)):
+            raise ValueError(
+                f'{test.name!r} names no pytest function: expected <path>.py[::<Class>...]::<function>',
+            )
+        return cls(path, tuple(names[:-1]), names[-1])
 
 
 def _join(base: str, relative: str) -> str:
@@ -198,6 +221,12 @@ class _Definitions:
         return self._cache[path]
 
 
+def verify_modules(tree_root: Path) -> tuple[str, ...]:
+    """The verify modules of *tree_root*: the sorted directories holding a tracked orchestrator.yaml."""
+    configs = tracked_files(tree_root, 'orchestrator.yaml', '*/orchestrator.yaml')
+    return tuple(sorted(config.rpartition('/')[0] for config in configs))
+
+
 @dataclass(frozen=True)
 class _PytestTree:
     """The measured tree's tracked .py files, its verify modules by infix, and what each file defines."""
@@ -208,13 +237,11 @@ class _PytestTree:
 
     @classmethod
     def of(cls, tree_root: Path) -> _PytestTree:
-        configs = tracked_files(tree_root, 'orchestrator.yaml', '*/orchestrator.yaml')
-        dirs = (config.rpartition('/')[0] for config in configs)
         # Forward only: orchestrator/src/orchestrator/verify.py::_make_infix is the producer.
         return cls(
             tracked=frozenset(tracked_files(tree_root, '*.py')),
             module_by_infix=MappingProxyType(
-                {d.replace('/', '_').replace(' ', '_'): d for d in dirs}
+                {d.replace('/', '_').replace(' ', '_'): d for d in verify_modules(tree_root)}
             ),
             definitions=_Definitions(tree_root),
         )
@@ -241,7 +268,7 @@ class _PytestTree:
             for cut in range(len(parts), 0, -1):
                 path, classes = _join(base, '/'.join(parts[:cut]) + '.py'), parts[cut:]
                 if self._defines(path, classes, function):
-                    return _test_id(path, classes, function)
+                    return PytestFunction(path, tuple(classes), function).test_id
         return None
 
     def resolve_nodeid(self, nodeid: str, bases: Sequence[str], *, every: bool) -> list[TestId]:
@@ -258,7 +285,7 @@ class _PytestTree:
         ]
         if not every:
             paths = paths[:1]
-        return [_test_id(path, classes, function) for path in paths]
+        return [PytestFunction(path, tuple(classes), function).test_id for path in paths]
 
 
 def _junit_outcome(case: ET.Element) -> Outcome:
@@ -362,51 +389,64 @@ def _pytest_log_records(artefact: _Artefact, tree: _PytestTree) -> Iterator[Reco
 # ---------------------------------------------------------------------------
 # runs.db flake_occurrence, shared by both ecosystems.
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f'file:{path.resolve()}?mode=ro', uri=True)
-
-
 def _flake_store(project_root: Path) -> tuple[Path, str]:
     db = runs_db(project_root)
     return db, db.relative_to(project_root).as_posix()
 
 
+def _optional_utc(moment: datetime | None) -> str | None:
+    return None if moment is None else _utc(moment)
+
+
 def _flake_window(project_root: Path) -> SourceWindow:
     db, label = _flake_store(project_root)
-    pattern = f'{label}: {FLAKE_QUERY}'
-    absent = SourceWindow('flake_occurrence', pattern, False, 0, None, None)
-    if not db.is_file():
-        return absent
-    try:
-        with closing(_connect_ro(db)) as conn:
-            count, first, last = conn.execute(
-                'SELECT COUNT(*), MIN(observed_at), MAX(observed_at) FROM flake_occurrence'
-            ).fetchone()
-    except sqlite3.Error:
-        return absent
-    return SourceWindow('flake_occurrence', pattern, True, count, _iso_utc(first), _iso_utc(last))
+    pattern = f'{label}: {flake_test_occurrences().sql}'
+    result = read_runs_db(db, flake_ledger_span())
+    if not isinstance(result, Read):
+        return SourceWindow('flake_occurrence', pattern, False, 0, None, None)
+    span = result.value
+    return SourceWindow(
+        'flake_occurrence', pattern, True, span.count,
+        _optional_utc(span.first_at), _optional_utc(span.last_at),
+    )
 
 
 def _flake_records(
     project_root: Path, resolve: Callable[[str], Sequence[TestId]],
 ) -> Iterator[Record]:
     db, label = _flake_store(project_root)
-    if not db.is_file():
+    result = read_runs_db(db, flake_test_occurrences())
+    if isinstance(result, Absent):
         return
-    try:
-        with closing(_connect_ro(db)) as conn:
-            rows = conn.execute(FLAKE_QUERY).fetchall()
-    except sqlite3.Error as exc:
-        yield Unresolved(source='flake_occurrence', raw_id=f'{label}: {exc}')
+    if not isinstance(result, Read):
+        yield Unresolved(source='flake_occurrence', raw_id=f'{label}: {result.reason}')
         return
-    for rowid, _observed_at, test_id in rows:
+    for row in result.value:
         yield from _failure_records(
-            'flake_occurrence', f'flake_occurrence#{rowid}', test_id, resolve(test_id),
+            'flake_occurrence', f'flake_occurrence#{row.id}', row.test_id, resolve(row.test_id),
         )
 
 
 # ---------------------------------------------------------------------------
 # The pytest ecosystem.
+
+def archived_junit_evidence(project_root: Path, tree_root: Path) -> Evidence:
+    """Archived verify junit alone under *project_root*, resolved against the tracked
+    tests of *tree_root*: the timings, without the logs and ledgers that only name failures."""
+    tree = _PytestTree.of(tree_root)
+    archived = _archived(project_root, ARCHIVED_JUNIT)
+
+    def records() -> Iterator[Record]:
+        junit = _JunitReader(tree)
+        for artefact in archived:
+            yield from junit.read(artefact, 'archived-junit')
+
+    return Evidence(
+        windows=(_artefact_window('archived-junit', ARCHIVED_JUNIT, archived),),
+        records=records,
+        uncosted_universe=frozenset(),
+    )
+
 
 def pytest_evidence(project_root: Path, tree_root: Path) -> Evidence:
     """Junit (archived, then live), pytest logs and flake_occurrence under *project_root*,

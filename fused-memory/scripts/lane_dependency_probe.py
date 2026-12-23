@@ -5,6 +5,18 @@ exit ``OUTAGE_EXIT_STATUS`` after printing ONE stdout line ``<dependency>: <step
 dependency that is not usable; the line is built from a fixed vocabulary so that it is identical on every
 run of the same outage. Diagnostics go to stderr, never a traceback.
 
+FalkorDB is checked on the scratch server the integration tests use (FALKOR_HOST/FALKOR_PORT), never on
+production: the check writes a graph. A FALKOR_* aimed at production is a broken probe, not an outage.
+
+The Claude CLI proxy is the endpoint the live-CLI tests reach Claude through (``shared.cli_proxy``). A host
+with no proxy client file passes it: those tests skip there, so they cannot be failing for want of it.
+
+The write-triage judge is checked with one judge-shaped call on the route the config gives it, whichever
+provider arm that is: the ChatGPT-plan proxy when OPENAI_PLAN_PROXY_URL/KEY are set.
+
+An HTTP-probed dependency that refuses the probe's own request as malformed (a 4xx other than auth, timeout
+or rate limit) is a broken probe, not an outage.
+
 Usage: ``python scripts/lane_dependency_probe.py [dependency ...]`` from ``fused-memory/``; naming
 dependencies checks only those, always in canonical order.
 """
@@ -25,29 +37,42 @@ from dataclasses import dataclass
 from enum import StrEnum
 from urllib.parse import urlparse
 
+import anthropic
+import httpx
+import openai
 from cleanup_test_collections import PREFIX, hold_lease
 from falkordb.asyncio import FalkorDB
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.models import Distance, PointStruct, VectorParams
 from shared.cli_boundary import LoudArgumentParser, run_cli
+from shared.cli_proxy import proxy_endpoint
 from shared.lane_probe import OUTAGE_EXIT_STATUS
 
 from fused_memory.arm_harness.checks import SMOKE_MESSAGES, SmokeEntities
 from fused_memory.backends.graphiti_client import build_embedder, build_llm_client
+from fused_memory.config.falkordb_endpoints import (
+    FalkorEndpoint,
+    scratch_falkordb_from_env,
+    with_falkordb,
+)
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.server.write_triage_judge import probe_judge_route
 from fused_memory.utils.store_mutation_preflight import (
     StoreMutationUnavailable,
     assert_store_mutation_allowed,
 )
 
-DEPENDENCIES = ('qdrant', 'falkordb', 'embedder', 'chat-model')
+DEPENDENCIES = ('qdrant', 'falkordb', 'embedder', 'chat-model', 'claude-proxy', 'write-triage-judge')
 CHECK_TIMEOUT_SECS = 30
 CLEANUP_TIMEOUT_SECS = 5
 LEASE_OWNER = 'lane-dependency-probe'
 PROBE_VALUE = 'lane dependency probe'
 SCRATCH_PAYLOAD = {'probe': 'lane-dependency'}
 BROKEN_CONFIG_EXIT_STATUS = 1
+PROXY_PROBE_MODEL = 'claude-sonnet-5-5'
+UNAVAILABLE_4XX = frozenset({401, 403, 408, 429})
+PROVIDER_STATUS_ERRORS = (openai.APIStatusError, anthropic.APIStatusError)
 
 
 class NotConfiguredReason(StrEnum):
@@ -60,6 +85,10 @@ class NotConfigured(Exception):
     def __init__(self, reason: NotConfiguredReason) -> None:
         super().__init__()
         self.reason = reason
+
+
+class BrokenProbe(Exception):
+    """The probe's own request is wrong, so its answer says nothing about the dependency."""
 
 
 class WrongAnswer(Exception):
@@ -84,11 +113,18 @@ class Failure:
 Check = Callable[[FusedMemoryConfig, Progress], Awaitable[None]]
 
 
+def refuses_the_probe(status: int) -> bool:
+    """Whether an HTTP *status* says the probe's own request is wrong, rather than the dependency down."""
+    return 400 <= status < 500 and status not in UNAVAILABLE_4XX
+
+
 def cause_of(error: BaseException) -> str:
     if isinstance(error, TimeoutError):
         return f'no answer within {CHECK_TIMEOUT_SECS} s'
     if isinstance(error, UnexpectedResponse):
         return f'HTTP {error.status_code}'
+    if isinstance(error, httpx.HTTPStatusError):
+        return f'HTTP {error.response.status_code}'
     if isinstance(error, WrongAnswer):
         return error.cause
     if isinstance(error, ResponseHandlingException):
@@ -185,11 +221,41 @@ async def check_chat_model(cfg: FusedMemoryConfig, progress: Progress) -> None:
     await client.generate_response(list(SMOKE_MESSAGES), response_model=SmokeEntities)
 
 
+async def check_claude_proxy(_cfg: FusedMemoryConfig, progress: Progress) -> None:
+    progress.step = 'read client file'
+    endpoint = proxy_endpoint()
+    if endpoint is None:
+        return
+    progress.step = 'complete'
+    async with httpx.AsyncClient(timeout=CHECK_TIMEOUT_SECS) as client:
+        response = await client.post(
+            f'{endpoint.base_url}/v1/messages',
+            headers={'Authorization': f'Bearer {endpoint.auth_token}', 'anthropic-version': '2023-06-01'},
+            json={'model': PROXY_PROBE_MODEL, 'max_tokens': 1, 'messages': [{'role': 'user', 'content': 'ok'}]},
+        )
+    status = response.status_code
+    if refuses_the_probe(status):
+        raise BrokenProbe(f'claude-proxy refused the probe request: HTTP {status}')
+    response.raise_for_status()
+
+
+async def check_write_triage_judge(cfg: FusedMemoryConfig, progress: Progress) -> None:
+    progress.step = 'complete'
+    try:
+        await probe_judge_route(cfg, timeout=CHECK_TIMEOUT_SECS)
+    except PROVIDER_STATUS_ERRORS as error:
+        if refuses_the_probe(error.status_code):
+            raise BrokenProbe(f'write-triage-judge refused the probe request: HTTP {error.status_code}') from error
+        raise
+
+
 CHECKS: dict[str, Check] = {
     'qdrant': check_qdrant,
     'falkordb': check_falkordb,
     'embedder': check_embedder,
     'chat-model': check_chat_model,
+    'claude-proxy': check_claude_proxy,
+    'write-triage-judge': check_write_triage_judge,
 }
 
 
@@ -197,6 +263,8 @@ async def run_check(dependency: str, cfg: FusedMemoryConfig) -> Failure | None:
     progress = Progress()
     try:
         await asyncio.wait_for(CHECKS[dependency](cfg, progress), CHECK_TIMEOUT_SECS)
+    except BrokenProbe:
+        raise
     except Exception as error:
         return failure_of(dependency, progress, error)
     return None
@@ -208,6 +276,11 @@ async def first_failure(dependencies: Sequence[str], cfg: FusedMemoryConfig) -> 
         if failure is not None:
             return failure
     return None
+
+
+def probe_config(cfg: FusedMemoryConfig, scratch: FalkorEndpoint) -> FusedMemoryConfig:
+    """*cfg* with its FalkorDB replaced by the scratch server, which has no password."""
+    return with_falkordb(cfg, scratch)
 
 
 def build_parser() -> LoudArgumentParser:
@@ -234,7 +307,16 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         print(f'error: config did not load: {type(error).__name__}', file=sys.stderr)
         return BROKEN_CONFIG_EXIT_STATUS
-    failure = asyncio.run(first_failure(selected, cfg))
+    try:
+        scratch = scratch_falkordb_from_env()
+    except RuntimeError as error:
+        print(f'error: {error}', file=sys.stderr)
+        return BROKEN_CONFIG_EXIT_STATUS
+    try:
+        failure = asyncio.run(first_failure(selected, probe_config(cfg, scratch)))
+    except BrokenProbe as error:
+        print(f'error: {error}', file=sys.stderr)
+        return BROKEN_CONFIG_EXIT_STATUS
     if failure is None:
         return 0
     print(failure.line)

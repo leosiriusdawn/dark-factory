@@ -78,11 +78,6 @@ ROLE_CALLS: dict[str, tuple[str, dict[str, Any], str]] = {
         {'complete': True, 'reasoning': 'r', 'uncovered_plan_steps': []},
         'substantive_work',
     ),
-    'triage': (
-        'submit_triage',
-        {'accepted': [], 'skipped': []},
-        'proposed_task_groups',
-    ),
     'merger': (
         'submit_merge_disposition',
         {'blocked': False},

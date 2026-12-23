@@ -58,7 +58,7 @@ class TestRecoverPendingMergesReturnsReport:
         report = {
             'recovered': 1,
             'dropped': 0,
-            'requests': [MagicMock(branch='b1')],
+            'requests': [MagicMock(branch=QueuedBranch.parse('b1', 'task/'))],
             'journal_corrupt': False,
         }
         with patch('orchestrator.harness.recover_pending_merges',

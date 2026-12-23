@@ -6,10 +6,11 @@ cap string tables, ``detect_cap_hit``) and ``shared.cli_invoke``
 (``NON_CAP_CLI_ERROR_MARKERS``, ``is_zero_output_timeout``) into one total,
 pure classifier: :func:`classify_invocation`.
 
-This module is additive only — it does not modify ``usage_gate.py`` or
-``cli_invoke.py``. Rewiring those consumers to call ``classify_invocation``
-is a follow-up task; until then the string tables are intentionally
-duplicated between the old and new homes.
+This module is the single home of those string tables and of the
+classifier: ``usage_gate.py`` and ``cli_invoke.py`` consume them from here
+and keep no copies, which
+``shared/tests/test_invocation_outcome.py::TestSingleSourceOwnership``
+asserts.
 
 Provenance note: consolidating the auth-failure path here originally LOST the
 401/403 response-body snippet — b68eea415b (task 2134 step-4) replaced
@@ -22,24 +23,18 @@ reason string by :func:`auth_failure_reason`.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, tzinfo
-from typing import TYPE_CHECKING
 
-# Real (non-TYPE_CHECKING) imports: BOTH predicates are CALLED by tiers below,
-# not just referenced as type annotations, and both stay single-sourced in
-# cli_invoke.py so this module's tiers cannot drift from the definitions their
-# other consumers use — is_zero_output_timeout keeps the
-# transcript-authoritative + legacy-fallback wedge definition, and
-# is_server_error_status keeps the 5xx band (task 3314 / INV-5: the ServerError
-# tier, classify_agent_failure's 5xx rule and the orchestrator consumers all
-# call the same function). Safe: shared.cli_invoke does not import
-# shared.invocation_outcome at module top (only lazily inside functions), so
-# this introduces no import cycle.
-from shared.cli_invoke import is_server_error_status, is_zero_output_timeout
-
-if TYPE_CHECKING:
-    from shared.cli_invoke import AgentResult
+from shared.account_state import ACCOUNT_POOL_BACKENDS
+from shared.cli_result import (
+    CLI_INPUT_REQUIRED_MARKERS,
+    RESUME_REJECTED_MARKERS,
+    AgentResult,
+    is_aware,
+    is_server_error_status,
+    is_zero_output_timeout,
+)
 
 __all__ = [
     'InvocationOutcome',
@@ -54,6 +49,7 @@ __all__ = [
     'Failure',
     'auth_failure_reason',
     'classify_invocation',
+    'scrub_credentials',
 ]
 
 
@@ -124,6 +120,13 @@ _CREDENTIAL_SCRUBS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+def scrub_credentials(text: str) -> str:
+    """Mask every ``_CREDENTIAL_SCRUBS`` shape in ``text``, in order."""
+    for pattern, replacement in _CREDENTIAL_SCRUBS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _sanitise_auth_body(text: str, *, limit: int = 120) -> str:
     """Collapse ``text`` to one scrubbed line of at most ``limit`` characters.
 
@@ -139,10 +142,7 @@ def _sanitise_auth_body(text: str, *, limit: int = 120) -> str:
     ``{12,}`` match floor (``sk-ant-api03-abc`` cut to ``sk-ant-a``), which
     would silently leak the surviving prefix past a scrub applied afterwards.
     """
-    snippet = ' '.join(text.split())
-    for pattern, replacement in _CREDENTIAL_SCRUBS:
-        snippet = pattern.sub(replacement, snippet)
-    return snippet[:limit]
+    return scrub_credentials(' '.join(text.split()))[:limit]
 
 
 def auth_failure_reason(outcome: AuthFailed) -> str:
@@ -257,7 +257,7 @@ _CODEX_RESET_ROLLOVER_GRACE = timedelta(minutes=10)
 # ETA.
 #
 # Single ownership is now mechanically enforced, by
-# shared/tests/test_auth_failed.py::TestSingleResetsParserOwnership — a
+# tests/repo_guards/test_auth_failed_parser_ownership.py::TestSingleResetsParserOwnership — a
 # re-fork here or a re-export elsewhere fails it. So this pair is no longer
 # the un-guarded exception to the string tables' TestSingleSourceOwnership
 # coverage (CAP_HIT_PREFIXES / CAP_CONFIRM_KEYWORDS / NEAR_CAP_PREFIXES /
@@ -421,22 +421,6 @@ def _parse_resets_at(text: str, *, now: datetime | None = None) -> datetime | No
     return None
 
 
-# The CLI rejected the invocation because no prompt ever reached it
-# (esc-3118-1, 2026-07-28 ~16:31Z).  The claude backend is 100%
-# stdin-dependent — ``build_claude_argv`` emits no positional prompt and no
-# ``-`` stdin marker — so when the prompt never lands on the child's stdin the
-# CLI exits on ARGUMENT VALIDATION, *before contacting the API*.  A cap message
-# therefore can never coexist with this text.  Matched case-insensitively.
-# Shared with
-# ``shared.cli_invoke.is_cli_invocation_rejected``, which imports this table
-# lazily (this module imports cli_invoke at module top, so the reverse must
-# stay function-local).
-#
-# Defined ABOVE NON_CAP_CLI_ERROR_MARKERS because it is spliced into it.
-CLI_INPUT_REQUIRED_MARKERS = [
-    'input must be provided either through stdin or as a prompt argument',
-]
-
 # Concrete CLI/usage errors that exit instantly with no output but are NOT
 # usage caps. Matched case-insensitively against stderr/output so the
 # zero-cost cap heuristic doesn't misfire (and loop forever) on a local CLI
@@ -445,9 +429,10 @@ CLI_INPUT_REQUIRED_MARKERS = [
 # shared/tests/test_invocation_outcome.py::TestSingleSourceOwnership asserts
 # they stay gone).
 #
-# CLI_INPUT_REQUIRED_MARKERS is spliced in (task 3143 / esc-3118-1) rather
-# than listed inline so the "prompt never reached stdin" strings have exactly
-# ONE definition, shared with cli_invoke's subtype minting and predicate.
+# CLI_INPUT_REQUIRED_MARKERS and RESUME_REJECTED_MARKERS are spliced in
+# (tasks 3143 / esc-3118-1 and 3578) rather than listed inline so each has
+# exactly ONE definition, in shared.cli_result, shared with its subtype
+# minting and its pre-turn rejection predicates.
 # They belong here for the same reason as every other entry: the CLI exits on
 # argument validation BEFORE contacting the API, so a usage cap cannot be the
 # cause — and without a positive non-cap attribution, invoke_with_cap_retry's
@@ -461,26 +446,7 @@ NON_CAP_CLI_ERROR_MARKERS = [
     'invalid value',
     'no such file or directory',
     'permission denied',
-    # An unresolvable `--resume` (task 3578). Like the --session-id collision
-    # above, the CLI resolves the session id against the on-disk transcript
-    # store and exits BEFORE contacting the API, so a usage cap can never be the
-    # cause. Without this positive non-cap attribution the zero-cost/instant
-    # heuristic in invoke_with_cap_retry reports a SYNTHETIC cap hit and churns
-    # a HEALTHY account through compounding cooldowns for a local error the API
-    # never saw.
-    #
-    # LATENT-FRAGILITY hardening, zero live occurrences: real resume failures
-    # currently exceed the net's 5000 ms floor, so nothing is being fixed here —
-    # the fragility is that the floor is the only thing standing in the way.
-    # Third instance of this class, after reify-3604 (--session-id collision)
-    # and the 2026-07-29 ServerError escape.
-    #
-    # Text and its STDERR placement MEASURED against Claude Code CLI 2.1.236 on
-    # 2026-08-19, not guessed: the CLI prints
-    # `No conversation found with session ID: <uuid>` on stderr and exits 1.
-    # classify scans `combined = f'{stderr}\n{output}'`, so stderr is seen.
-    'no conversation found with session id',
-] + CLI_INPUT_REQUIRED_MARKERS
+] + RESUME_REJECTED_MARKERS + CLI_INPUT_REQUIRED_MARKERS
 
 # Substrings (case-insensitive) indicating the requested model does not
 # exist / is not available (task beta, plans/adaptive-model-routing-prd.md).
@@ -492,13 +458,17 @@ MODEL_NOT_FOUND_MARKERS = [
 ]
 
 # Patterns that indicate a usage cap has been hit (from Claude Code CLI
-# output). Copied from usage_gate.py:48 (CAP_HIT_PREFIXES).
+# output).
 CAP_HIT_PREFIXES = [
     "You've hit your",
     "You've used",
     "You're out of extra",
     "You're now using extra",
 ]
+# The claude CLI result JSON's ``api_error`` on an account usage cap (task 9890,
+# plans/review-all-s20-cli-invocation-and-usage-gate-prd.md row B20). It names
+# the cap but no reset time or scope, which still come from the banner text.
+USAGE_LIMIT_API_ERROR = 'usage_limit_reached'
 # Secondary confirmation — at least one of these keywords must also appear in
 # the same text for a CAP_HIT or NEAR_CAP prefix match to be accepted
 # (defense-in-depth against ambiguous prefix false positives).
@@ -508,11 +478,9 @@ CAP_HIT_PREFIXES = [
 # cases.  'upgrade your plan' and 'upgrade your subscription' are natural SaaS
 # cap-message phrases unlikely to appear in non-cap contexts.  The primary
 # defense remains the CAP_HIT_PREFIXES / NEAR_CAP_PREFIXES prefix match.
-# Copied from usage_gate.py:78 (CAP_CONFIRM_KEYWORDS).
 CAP_CONFIRM_KEYWORDS = ['resets', 'usage limit', 'upgrade your plan', 'upgrade your subscription']
 
-# Patterns for near-cap warnings (pause proactively). Copied from
-# usage_gate.py:81 (NEAR_CAP_PREFIXES).
+# Patterns for near-cap warnings (pause proactively).
 NEAR_CAP_PREFIXES = [
     "You're close to",
 ]
@@ -547,7 +515,7 @@ def _extract_cap_message(text: str, prefix: str) -> str:
     TestSingleSourceOwnership, which only asserts the plain string-table
     constants are single-sourced here with no mirrored copies elsewhere;
     single ownership of this function is covered by
-    ``shared/tests/test_auth_failed.py::TestSingleResetsParserOwnership``.
+    ``tests/repo_guards/test_auth_failed_parser_ownership.py::TestSingleResetsParserOwnership``.
     """
     lower = text.lower()
     idx = lower.find(prefix.lower())
@@ -567,7 +535,7 @@ def _backend_cap_match(
 
     A standalone pattern wins outright; a GENERIC_CAP_PHRASES hit counts
     only under the same regime rule as the claude guard in
-    ``classify_invocation``.
+    ``_claude_cap_outcome``.
     """
     for pattern in standalone_patterns:
         if pattern.lower() in combined_lower:
@@ -578,6 +546,114 @@ def _backend_cap_match(
     if not confirmed:
         return None
     return next((p for p in GENERIC_CAP_PHRASES if p in combined_lower), None)
+
+
+def _claude_cap_outcome(
+    combined: str,
+    combined_lower: str,
+    *,
+    strict_confirm: bool,
+    has_usage_limit_field: bool,
+) -> CapHit | NearCap | None:
+    """The claude CapHit or NearCap that *combined* reports, or None.
+
+    In order: a CAP_HIT_PREFIXES banner is a CapHit whose reason is the
+    banner sentence; else the structured usage-limit field is a CapHit
+    naming the field; else a NEAR_CAP_PREFIXES banner is a NearCap. None of
+    them counts unless the confirm guard below passes.
+    """
+    # Require both a prefix match AND a secondary confirmation keyword
+    # (defence against false positives on generic prefixes like "You've
+    # used" or "You're close to") — UNLESS strict_confirm=False, which skips
+    # the confirm-keyword guard entirely.
+    #
+    # The CLI's structured usage-limit field (task 9890) is stronger evidence
+    # than a confirm keyword, so it satisfies the guard in both regimes and
+    # names a cap even when no banner prefix matches.
+    #
+    # NOTE — intentional asymmetry, DO NOT 'fix' by unifying the two regimes:
+    # strict_confirm=True is the detect_cap_hit regime (retry-loop / gate
+    # mutation path): a false-positive cap detection here would wrongly pause
+    # a healthy account, so it demands the extra confirm-keyword evidence.
+    # strict_confirm=False is the DD-2 _run_probe regime: the probe only runs
+    # while an account is ALREADY blocked (capped or auth_failed), so any
+    # whiff of a cap-like prefix means "still capped, do not resume" — a
+    # false positive there just means one extra probe cycle, whereas a false
+    # negative (wrongly resuming a still-capped account) burns quota on a
+    # limited account. The two regimes optimise for different failure costs,
+    # so the guard is intentionally asymmetric. See
+    # test_probe_prefix_only_without_confirm_keyword_still_returns_false in
+    # test_usage_gate_exhaustive.py for the historical rationale.
+    has_confirm_keyword = any(kw in combined_lower for kw in CAP_CONFIRM_KEYWORDS)
+    if not (has_usage_limit_field or not strict_confirm or has_confirm_keyword):
+        return None
+
+    for prefix in CAP_HIT_PREFIXES:
+        if prefix.lower() in combined_lower:
+            resets_at = _parse_resets_at(combined)
+            reason = _extract_cap_message(combined, prefix) or f'Cap detected: {prefix}'
+            return CapHit(resets_at=resets_at, reason=reason)
+
+    # Before the near-cap prefixes: the API said the limit was reached, so a
+    # near-cap banner beside the field is still a cap.
+    if has_usage_limit_field:
+        return CapHit(
+            resets_at=_parse_resets_at(combined),
+            reason=f'Cap detected: api_error {USAGE_LIMIT_API_ERROR}',
+        )
+
+    for prefix in NEAR_CAP_PREFIXES:
+        if prefix.lower() in combined_lower:
+            reason = _extract_cap_message(combined, prefix) or f'Near-cap warning: {prefix}'
+            return NearCap(reason=reason)
+    return None
+
+
+def _cap_tier_outcome(
+    result: AgentResult,
+    combined: str,
+    combined_lower: str,
+    *,
+    backend: str,
+    strict_confirm: bool,
+) -> CapHit | NearCap | None:
+    """The cap tier's CapHit or NearCap for a failed *result*, or None.
+
+    Its arms are tried in order: the codex/gemini text patterns, the claude
+    banner tier (``_claude_cap_outcome``), then a non-pool backend's
+    structured HTTP 429 (task 14767). A pool backend (``ACCOUNT_POOL_BACKENDS``)
+    gets no structured-429 arm: its CapHit fails the leased account over, and
+    a bare 429 is no evidence that account is capped.
+    """
+    # Backend-specific cap patterns checked first, ahead of the claude prefix
+    # logic below. codex's ChatGPT usage
+    # window names its reset ("try again at 1:07 PM"), read by _parse_resets_at.
+    if backend == 'codex':
+        pattern = _backend_cap_match(combined_lower, CODEX_CAP_PATTERNS, strict_confirm)
+        if pattern is not None:
+            return CapHit(resets_at=_parse_resets_at(combined), reason=f'Codex cap hit: {pattern}')
+    elif backend == 'gemini':
+        # No measured gemini cap text names a reset time, so none is parsed.
+        pattern = _backend_cap_match(combined_lower, GEMINI_CAP_PATTERNS, strict_confirm)
+        if pattern is not None:
+            return CapHit(resets_at=None, reason=f'Gemini cap hit: {pattern}')
+
+    # Claude cap/near-cap detection (banner prefixes behind a confirm guard,
+    # or the CLI's structured usage-limit field); see _claude_cap_outcome.
+    cap_outcome = _claude_cap_outcome(
+        combined,
+        combined_lower,
+        strict_confirm=strict_confirm,
+        has_usage_limit_field=result.api_error == USAGE_LIMIT_API_ERROR,
+    )
+    if cap_outcome is not None:
+        return cap_outcome
+
+    # A non-pool backend's own window refused the request: the retry loop
+    # waits that window out and touches no account (cli_invoke.decide).
+    if result.api_error_status == 429 and backend not in ACCOUNT_POOL_BACKENDS:
+        return CapHit(resets_at=None, reason=f'{backend} cap hit: HTTP 429')
+    return None
 
 
 def classify_invocation(
@@ -592,14 +668,23 @@ def classify_invocation(
     precedence order AuthFailed > ModelNotFound (404) > OK > ModelNotFound
     (marker) > CliLocalError > CapHit/NearCap > ServerError > ZeroOutputWedge
     > Failure.
+    A result whose ``api_error`` is ``USAGE_LIMIT_API_ERROR`` is a CapHit in
+    the cap tier whatever its banner text or ``strict_confirm``; the
+    precedence order is otherwise unchanged.
+    A non-pool backend's structured HTTP 429 is a CapHit at the end of the
+    cap tier, while a claude/pi 429 still needs banner text, because a pool
+    CapHit fails an account over. Any CapHit takes a tz-aware
+    ``result.provider_retry_at`` as its ``resets_at``, outranking a reset
+    parsed from text.
     Reads only ``result`` (and ``backend`` / ``strict_confirm``) — no I/O,
     no gate mutation.
     """
-    # AuthFailed — narrow to {401, 403}. 429 is deliberately EXCLUDED: it
-    # carries a real cap-message body ("You're out of extra usage · resets
-    # ...") that the cap-hit tier recognises, so routing 429 here would skip
+    # AuthFailed — narrow to {401, 403}. 429 is deliberately EXCLUDED: it is
+    # a cap, which the cap tier recognises — for a pool backend by its real
+    # cap-message body ("You're out of extra usage · resets ..."), for any
+    # other backend by the status itself — so routing 429 here would skip
     # cap detection entirely and never trip AllAccountsCappedException
-    # (mirrors cli_invoke.py:799-805).
+    # (the retry loop's cap rows: shared/src/shared/cli_invoke.py::decide).
     if result.api_error_status in (401, 403):
         # Capture the response-body snippet: the numeric status alone cannot
         # distinguish OAuth revocation from expiry from an org-policy block.
@@ -668,49 +753,17 @@ def classify_invocation(
         if marker in combined_lower:
             return CliLocalError(marker=marker)
 
-    # Backend-specific cap patterns checked first, ahead of the claude prefix
-    # logic below (mirrors usage_gate.py:386-397). codex's ChatGPT usage
-    # window names its reset ("try again at 1:07 PM"), read by _parse_resets_at.
-    if backend == 'codex':
-        pattern = _backend_cap_match(combined_lower, CODEX_CAP_PATTERNS, strict_confirm)
-        if pattern is not None:
-            return CapHit(resets_at=_parse_resets_at(combined), reason=f'Codex cap hit: {pattern}')
-    elif backend == 'gemini':
-        # No measured gemini cap text names a reset time, so none is parsed.
-        pattern = _backend_cap_match(combined_lower, GEMINI_CAP_PATTERNS, strict_confirm)
-        if pattern is not None:
-            return CapHit(resets_at=None, reason=f'Gemini cap hit: {pattern}')
-
-    # Claude cap/near-cap detection: require both a prefix match AND a
-    # secondary confirmation keyword (defence against false positives on
-    # generic prefixes like "You've used" or "You're close to") — UNLESS
-    # strict_confirm=False, which skips the confirm-keyword guard entirely.
-    #
-    # NOTE — intentional asymmetry, DO NOT 'fix' by unifying the two regimes:
-    # strict_confirm=True is the detect_cap_hit regime (retry-loop / gate
-    # mutation path): a false-positive cap detection here would wrongly pause
-    # a healthy account, so it demands the extra confirm-keyword evidence.
-    # strict_confirm=False is the DD-2 _run_probe regime: the probe only runs
-    # while an account is ALREADY blocked (capped or auth_failed), so any
-    # whiff of a cap-like prefix means "still capped, do not resume" — a
-    # false positive there just means one extra probe cycle, whereas a false
-    # negative (wrongly resuming a still-capped account) burns quota on a
-    # limited account. The two regimes optimise for different failure costs,
-    # so the guard is intentionally asymmetric. See
-    # test_probe_prefix_only_without_confirm_keyword_still_returns_false in
-    # test_usage_gate_exhaustive.py for the historical rationale.
-    has_confirm_keyword = any(kw in combined_lower for kw in CAP_CONFIRM_KEYWORDS)
-    if not strict_confirm or has_confirm_keyword:
-        for prefix in CAP_HIT_PREFIXES:
-            if prefix.lower() in combined_lower:
-                resets_at = _parse_resets_at(combined)
-                reason = _extract_cap_message(combined, prefix) or f'Cap detected: {prefix}'
-                return CapHit(resets_at=resets_at, reason=reason)
-
-        for prefix in NEAR_CAP_PREFIXES:
-            if prefix.lower() in combined_lower:
-                reason = _extract_cap_message(combined, prefix) or f'Near-cap warning: {prefix}'
-                return NearCap(reason=reason)
+    # The cap tier: codex/gemini text, the claude banner tier, then a
+    # non-pool backend's structured 429; see _cap_tier_outcome.
+    cap_outcome = _cap_tier_outcome(
+        result, combined, combined_lower, backend=backend, strict_confirm=strict_confirm,
+    )
+    if isinstance(cap_outcome, CapHit) and is_aware(result.provider_retry_at):
+        # The provider's own structured time is stronger evidence than a
+        # phrase scraped from prose.
+        return replace(cap_outcome, resets_at=result.provider_retry_at)
+    if cap_outcome is not None:
+        return cap_outcome
 
     # ServerError — a server-side (HTTP 5xx, incl. 529 Overloaded) API failure.
     # Both sides of this placement are load-bearing (task 3314):
@@ -732,7 +785,7 @@ def classify_invocation(
         return ServerError(status=result.api_error_status)
 
     # ZeroOutputWedge — a full-timeout invocation that produced no transcript
-    # progress. Delegates to is_zero_output_timeout (cli_invoke.py:357) so the
+    # progress. Delegates to shared/src/shared/cli_result.py::is_zero_output_timeout so the
     # transcript-authoritative (transcript_turns == 0) + legacy fallback
     # (transcript_turns is None and turns == 0 and cost_usd == 0.0) wedge
     # definition stays single-sourced. Placed below cap detection so a cap

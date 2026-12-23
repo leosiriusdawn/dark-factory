@@ -17,15 +17,17 @@ skills reference it:
 
 ```
 ticket = submit_task(title=..., description=..., metadata=...)
-resolve = resolve_ticket(ticket=ticket, project_root=..., timeout_seconds=60)
+resolve = resolve_ticket(ticket=ticket, project_root=...)
 ```
 
-`timeout_seconds=60` is set below the server default (115 s) so that an expired
-wait answers before MCP's ~120 s transport window closes — producing an explicit
-open answer instead of a silently dropped result.  60 s leaves ~55 s headroom
-below the 120 s MCP transport window to absorb network jitter and
-response-serialization overhead; intermediate values like 90 s or 110 s would
-leave too little margin.  See [Open statuses](#open-statuses-pending-awaiting_curation).
+Omit `timeout_seconds`.  The server's default wait ends before a Claude Code
+client's own deadline, so an undecided ticket comes back as an explicit open
+answer.  An explicit value at or above that client deadline gets a bare "The
+operation timed out." with no answer.  That is not a verdict on the ticket:
+resolve the **SAME** ticket again without a larger wait; never switch ticket ids
+and never re-submit.  To read the state of many tickets without waiting, pass
+`timeout_seconds=0`.  For any other fused-memory timeout or connection failure,
+follow the fused-memory server instructions.  See [Open statuses](#open-statuses-pending-awaiting_curation).
 
 `resolve["status"]` is one of seven values.  OPEN (not decided yet):
 `"pending"` and `"awaiting_curation"`.  TERMINAL: `"created"`, `"combined"`,
@@ -52,8 +54,9 @@ ticket is still being curated and nothing on it changed.  It carries `ticket`
 |----------|---------|
 | `wait_timeout` | The wait expired; the row was re-read and is still open |
 | `wait_interrupted` | The waiter was woken while the row was still open (e.g. a server shutdown) |
-| `store_unavailable` | The ticket store was closing; after a restart the row reads `failed` / `server_restart` |
+| `store_unavailable` | The ticket store was closing; after the restart the row reads `awaiting_curation` and is replayed, not failed.  Its reason is `curation-replay: server_restart`, or its deferral reason (`curation-deferred: …`) if it was deferred before; past the replay bound it reads `failed` / `server_restart_retries_exhausted` |
 | the parked row's own reason | `awaiting_curation`: the curator could not judge it yet (e.g. `curation-deferred: all-accounts-capped`); the ticket janitor retries it until it is created, combined or refused |
+| `curation-replay: server_restart` or `curation-replay: worker_dead` | `awaiting_curation`: its curator worker was gone (a server restart, or a dead worker) before a verdict, so the ticket janitor replays it from its stored submission.  Call `resolve_ticket` again; never re-submit |
 
 **Rule:** call `resolve_ticket` again with the **SAME ticket** and never
 re-submit (a second `submit_task` files a duplicate ticket), inside the cap
@@ -66,11 +69,29 @@ policies below.
 
 ## Retryable reasons
 
-### `server_restart`
+### `server_restart` (legacy)
 
-The task server restarted while the ticket was still `pending` and never
-deferred, so the restart failed it.  Tickets are persisted, but this one is
-**dead**: no curator will decide it.
+A ticket orphaned by a restart is no longer failed: it is re-parked and
+replayed (see [Open statuses](#open-statuses-pending-awaiting_curation)), and
+only one orphaned past its replay bound fails, as
+`server_restart_retries_exhausted` (see [Terminal reasons](#terminal-reasons)).
+A `failed` / `server_restart` ticket is therefore a row failed before that
+change, and this section applies to those rows only.
+
+Its worker was gone, through a restart, while the ticket was still `pending`
+and never deferred, so the restart failed it.  The ticket ROW is durable SQLite
+and its full submitted payload survived the restart sweep, which changed only
+`status`, `reason` and `resolved_at`.  No curator will decide THIS ticket, but
+`get_ticket(ticket_id)` returns its `candidate_json`.  Its metadata is the
+post-stamp value: drop `declared_scope` and `_causation_id` before
+resubmitting, as the `escalation-watcher-auto` `ticket_failure` rule does.
+
+When recovering a failed ticket after the fact, from a `ticket_failure`
+escalation, a `failed` record does not prove its finding was lost: the same
+work may have landed through another filing since.  Probe for an owner before
+refiling, per the
+[`escalation-watcher-auto` `ticket_failure` rule](../escalation-watcher-auto/SKILL.md#ticket_failure).
+A caller retrying its own just-failed submission follows the Policy below.
 
 **Policy:** retry the full `submit_task + resolve_ticket` pair exactly **once**
 with the **same metadata**.  The "once" budget applies to the `submit_task`
@@ -108,12 +129,18 @@ handling (skip / surface / record) and move on.
 |--------|---------|
 | `unknown_ticket` | Ticket id not found — never existed, or mistyped |
 | `ticket_store not configured` | The server has no ticket store; nothing can be filed |
-| `worker_dead` | The project's curator worker died with the ticket still pending |
+| `server_restart_retries_exhausted` | The ticket was still `pending` at `ORPHAN_REPLAY_LIMIT` + 1 orphanings, the last by a restart.  An orphaning counts even a ticket only queued behind the batch in flight, so either its candidate is killing the worker or the server, or the server was restart-looping for an unrelated cause: check for a restart storm before treating it as poisonous.  Do not resubmit it yourself; recovery is the [`escalation-watcher-auto` `ticket_failure` rule](../escalation-watcher-auto/SKILL.md#ticket_failure) (probe for an owner, then refile at most once per finding) |
+| `worker_dead_retries_exhausted` | As above, the last orphaning by a dead curator worker |
+| `worker_dead` (legacy) | The project's curator worker died with the ticket still pending, before dead-worker tickets were replayed |
 | `curator_failed` | The curator worker crashed while handling the ticket's batch |
 | `bad_candidate_json` | The persisted submission could not be parsed |
 
 A `cancelled` ticket (reason `user_cancelled`) is also terminal: it was
 withdrawn by `cancel_ticket`, created nothing and carries no `task_id`.
+
+The replay rule and its bound are
+`fused-memory/src/fused_memory/middleware/ticket_store.py::_recover_orphaned_pending`;
+the bound is `ORPHAN_REPLAY_LIMIT` in the same module.
 
 Each caller file documents what "caller-specific handling" means in its context
 (skip the finding, surface to user, record in report, etc.).

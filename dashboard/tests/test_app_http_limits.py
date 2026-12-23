@@ -45,8 +45,11 @@ import asyncio
 from pathlib import Path
 
 import httpx
+import pytest
 
 from dashboard.config import DashboardConfig
+
+pytestmark = pytest.mark.medium
 
 # merge_halt.py's module docstring names a "3s polling loop". keepalive_expiry
 # must sit strictly ABOVE this or a connection never survives one poll cycle
@@ -408,7 +411,7 @@ class TestEndpointBudgetsReachTheMcpLegs:
         from unittest.mock import AsyncMock, patch
 
         budget = 0.05
-        monkeypatch.setattr('dashboard.app._CURATOR_ENDPOINT_TIMEOUT_SECONDS', budget)
+        monkeypatch.setattr('dashboard.api.curator._CURATOR_ENDPOINT_TIMEOUT_SECONDS', budget)
 
         # 30s, not 5s: the wall clock below is only a backstop now (see the
         # assertions), and a hang that dwarfs every other cost in the handler
@@ -432,7 +435,7 @@ class TestEndpointBudgetsReachTheMcpLegs:
         with (
             patch('dashboard.data.memory.get_curator_state', new=state),
             patch(
-                'dashboard.app.fan_out_list_tickets',
+                'dashboard.api.curator.fan_out_list_tickets',
                 new=AsyncMock(return_value=([], 0)),
             ),
         ):

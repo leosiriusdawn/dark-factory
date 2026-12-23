@@ -8,44 +8,71 @@ accompanies a PRD's ``.capability-manifest.md`` (see
 field and of a producer task's ``metadata.delivered_checks``; the scheduler
 (orchestrator, task δ) is the canonical reader of ``metadata.delivered_checks``
 at the dispatch gate. :func:`sidecar_path` is the one home of the rule that
-derives a PRD's sidecar path from its PRD key.
-
-This module also registers the ``metadata.delivered_checks`` sub-model with
-``shared.task_metadata``'s W10 extension point
-(:func:`shared.task_metadata.register_metadata_submodel`) — see
-:data:`DeliveredCheckMeta`'s registration call at the bottom of this module.
-Registration is a side-effect of importing *this* module, mirroring
-``shared/src/shared/deploy_state.py`` (not done at ``shared.task_metadata``
-import time, because this module imports ``shared.task_metadata`` and moving
-the call there would be a circular import — see the registration call's own
-comment at the bottom of this module).
+derives a PRD's sidecar path from its PRD key (with its inverse
+:func:`prd_key_for_sidecar` and the ``.md`` twin's :func:`md_twin_path`),
+:func:`sidecar_for` the one home of where that sidecar sits under a project
+root, and :func:`tracked_sidecar_paths` the one home of which sidecars git
+tracks there.
 """
 
 from __future__ import annotations
 
-import re
+import hashlib
+import json
+import os
+import subprocess
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Any, Final, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    model_validator,
+)
 
-from shared.task_metadata import ExternalDep, register_metadata_submodel
+from shared.delivered_check import (
+    MECHANICAL_CHECK_KINDS,
+    CheckFieldsBase,
+    DeliveredCheckMeta,
+    check_kind_conditional_fields,
+)
+from shared.external_dep import ExternalDep
 
 __all__ = [
     'CHECK_SUBJECT_FIELD',
-    'MECHANICAL_CHECK_KINDS',
+    'MD_TWIN_SUFFIX',
+    'SIDECAR_SUFFIX',
     'CapabilityManifestDoc',
     'DeliveredCheck',
-    'DeliveredCheckMeta',
     'ManifestCapability',
+    'ManifestDiscoveryUnavailable',
     'ManifestTask',
+    'canonical_check_entries',
+    'checks_digest',
     'load_capability_manifest',
+    'md_twin_path',
+    'mechanical_check_entries',
+    'metadata_check_entry',
     'parse_capability_manifest',
+    'prd_key_for_sidecar',
+    'read_blob_text',
+    'resolve_ref_commit',
+    'sidecar_for',
     'sidecar_path',
+    'tracked_sidecar_blobs',
+    'tracked_sidecar_paths',
 ]
 
-_SIDECAR_SUFFIX = '.capability-manifest.yaml'
+SIDECAR_SUFFIX: Final = '.capability-manifest.yaml'
+MD_TWIN_SUFFIX: Final = '.capability-manifest.md'
+_PRD_SUFFIX: Final = '.md'
+
+
+def _prd_family_stem(prd_key: str) -> str:
+    return prd_key.removesuffix(_PRD_SUFFIX)
 
 
 def sidecar_path(prd_key: str) -> str:
@@ -53,139 +80,159 @@ def sidecar_path(prd_key: str) -> str:
 
     ``plans/x-prd.md`` → ``plans/x-prd.capability-manifest.yaml``.
     """
-    return re.sub(r'\.md$', '', prd_key) + _SIDECAR_SUFFIX
+    return _prd_family_stem(prd_key) + SIDECAR_SUFFIX
 
 
-def _check_kind_conditional_fields(
-    *,
-    model_name: str,
-    kind: str,
-    pattern: str | None,
-    expect: str | None,
-    paths: list[str],
-    script: str | None,
-    args: list[str],
-    timeout_secs: int | None,
-    reason: str | None = None,
-) -> None:
-    """Shared grep/script/path/manual cross-field validation (PRD §Contract).
+def md_twin_path(prd_key: str) -> str:
+    """The PRD key → ``.md`` twin path rule, by the stem rule :func:`sidecar_path` uses.
 
-    Raises ``ValueError`` naming ``model_name`` (the calling model class),
-    ``kind``, and the offending field, so the structured ``ValidationError``
-    a caller sees names the entry and the model it failed on. Shared
-    between :class:`DeliveredCheck` (sidecar; allows ``kind='manual'`` and
-    an optional manual-only ``reason``) and :class:`DeliveredCheckMeta`
-    (``metadata.delivered_checks`` entries; its own ``kind`` type excludes
-    ``'manual'`` and it has no ``reason`` field at all, so those branches
-    are unreachable there but kept here so both models enforce identical
-    mechanical rules). Callers without a ``reason`` field simply omit it
-    (default ``None``), which never trips the ``reason``-forbidden checks
-    below.
-
-    The ``'path'`` arm is an explicit ``elif`` ahead of the trailing
-    ``else:  # manual`` fallback, and that placement is load-bearing: a
-    path check reaching the manual arm would be rejected for carrying
-    ``paths`` — with a message naming ``'manual'``, a kind the author
-    never wrote.
+    ``plans/x-prd.md`` → ``plans/x-prd.capability-manifest.md``.
     """
-    if kind == 'grep':
-        if not pattern:
-            raise ValueError(f'{model_name}: pattern is required when kind={kind!r}.')
-        if expect is None:
-            raise ValueError(f'{model_name}: expect is required when kind={kind!r}.')
-        if script is not None:
-            raise ValueError(f'{model_name}: script must not be set when kind={kind!r}.')
-        if args:
-            raise ValueError(f'{model_name}: args must not be set when kind={kind!r}.')
-        if timeout_secs is not None:
-            raise ValueError(f'{model_name}: timeout_secs must not be set when kind={kind!r}.')
-        if reason is not None:
-            raise ValueError(f'{model_name}: reason must not be set when kind={kind!r}.')
-    elif kind == 'script':
-        if not script:
-            raise ValueError(f'{model_name}: script is required when kind={kind!r}.')
-        if timeout_secs is None or timeout_secs <= 0:
-            raise ValueError(
-                f'{model_name}: timeout_secs is required and must be > 0 when kind={kind!r}.'
-            )
-        if pattern is not None:
-            raise ValueError(f'{model_name}: pattern must not be set when kind={kind!r}.')
-        if expect is not None:
-            raise ValueError(f'{model_name}: expect must not be set when kind={kind!r}.')
-        if paths:
-            raise ValueError(f'{model_name}: paths must not be set when kind={kind!r}.')
-        if reason is not None:
-            raise ValueError(f'{model_name}: reason must not be set when kind={kind!r}.')
-    elif kind == 'path':
-        if expect is None:
-            raise ValueError(f'{model_name}: expect is required when kind={kind!r}.')
-        if not paths:
-            raise ValueError(
-                f'{model_name}: paths is required and must be non-empty when kind={kind!r}.'
-            )
-        for entry in paths:
-            if not entry.strip() or Path(entry).is_absolute() or '..' in Path(entry).parts:
-                raise ValueError(
-                    f'{model_name}: paths entry {entry!r} is invalid when kind={kind!r} — '
-                    'every entry must be a non-empty repo-relative path with no '
-                    "'..' segment. Stricter than kind='grep' on the same field because "
-                    'here the entry IS the assertion: a pathspec git cannot resolve '
-                    'inside the repository exits 128, which the gate maps to ERRORED, '
-                    'and ERRORED is a fail-safe wait with no streak bump and no '
-                    'escalation — a silent indefinite hold on every dependent.'
-                )
-        if pattern is not None:
-            raise ValueError(f'{model_name}: pattern must not be set when kind={kind!r}.')
-        if script is not None:
-            raise ValueError(f'{model_name}: script must not be set when kind={kind!r}.')
-        if args:
-            raise ValueError(f'{model_name}: args must not be set when kind={kind!r}.')
-        if timeout_secs is not None:
-            raise ValueError(f'{model_name}: timeout_secs must not be set when kind={kind!r}.')
-        if reason is not None:
-            raise ValueError(f'{model_name}: reason must not be set when kind={kind!r}.')
-    else:  # manual
-        if pattern is not None:
-            raise ValueError(f'{model_name}: pattern must not be set when kind={kind!r}.')
-        if expect is not None:
-            raise ValueError(f'{model_name}: expect must not be set when kind={kind!r}.')
-        if paths:
-            raise ValueError(f'{model_name}: paths must not be set when kind={kind!r}.')
-        if script is not None:
-            raise ValueError(f'{model_name}: script must not be set when kind={kind!r}.')
-        if args:
-            raise ValueError(f'{model_name}: args must not be set when kind={kind!r}.')
-        if timeout_secs is not None:
-            raise ValueError(f'{model_name}: timeout_secs must not be set when kind={kind!r}.')
+    return _prd_family_stem(prd_key) + MD_TWIN_SUFFIX
 
 
-class _CheckFieldsBase(BaseModel):
-    """Shared check-descriptor fields (PRD §Contract).
+def prd_key_for_sidecar(sidecar: str) -> str | None:
+    """The ``.md`` PRD key whose :func:`sidecar_path` is *sidecar*, or ``None`` when *sidecar* lacks :data:`SIDECAR_SUFFIX`.
 
-    Private base for :class:`DeliveredCheck` and :class:`DeliveredCheckMeta`,
-    factoring out the six descriptor fields common to both so a future field
-    addition only needs to change in one place — the per-kind
-    cross-field *rules* were already centralized in
-    :func:`_check_kind_conditional_fields`, but the field *declarations*
-    were duplicated verbatim between the two models. ``kind`` (the two
-    models use different ``Literal`` vocabularies) and ``DeliveredCheck``-only
-    ``reason``/``DeliveredCheckMeta``-only ``name`` are left to the
-    subclasses, as is the ``model_validator`` itself (it needs a
-    subclass-specific ``model_name`` for error messages, and only
-    ``DeliveredCheck`` has a ``reason`` to pass through).
+    ``plans/x-prd.capability-manifest.yaml`` → ``plans/x-prd.md``.
+    """
+    if not sidecar.endswith(SIDECAR_SUFFIX):
+        return None
+    return sidecar.removesuffix(SIDECAR_SUFFIX) + _PRD_SUFFIX
+
+
+def sidecar_for(prd_path: object, project_root: str | os.PathLike[str]) -> str | None:
+    """The root-relative POSIX path of the sidecar commit_planning would open for *prd_path* under *project_root*.
+
+    ``None`` when *prd_path* is not a non-empty str, cannot be resolved (an
+    embedded NUL), or resolves outside the root; contract C3 of
+    ``plans/review-all-s20-cli-invocation-and-usage-gate-prd.md``.
+    """
+    if not isinstance(prd_path, str) or not prd_path:
+        return None
+    root = Path(project_root).resolve()
+    try:
+        resolved = (root / sidecar_path(prd_path)).resolve()
+    except ValueError:
+        return None
+    if not resolved.is_relative_to(root):
+        return None
+    return resolved.relative_to(root).as_posix()
+
+
+class ManifestDiscoveryUnavailable(RuntimeError):
+    """git could not list the tracked sidecars.
+
+    Raised rather than returning ``[]`` because an empty corpus and an
+    unlistable one must not look alike (``docs/legibility/design-invariants.md``,
+    no-silent-fail-soft).
     """
 
-    model_config = ConfigDict(extra='forbid')
 
-    pattern: str | None = None
-    expect: Literal['present', 'absent'] | None = None
-    paths: list[str] = Field(default_factory=list)
-    script: str | None = None
-    args: list[str] = Field(default_factory=list)
-    timeout_secs: int | None = None
+def tracked_sidecar_paths(project_root: str | os.PathLike[str], *, timeout: float = 30) -> list[str]:
+    """Sorted root-relative paths of every git-TRACKED sidecar under *project_root*.
+
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, exits non-zero, or lists a path that is not UTF-8.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['ls-files', '-z', '--', f'*{SIDECAR_SUFFIX}'], timeout=timeout, what='the tracked sidecars',
+    )
+    try:
+        listing = stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ManifestDiscoveryUnavailable(f'git ls-files in {root} listed a non-UTF-8 path: {exc}') from exc
+    return sorted({p for p in listing.split('\0') if p})
 
 
-class DeliveredCheck(_CheckFieldsBase):
+def _git_stdout(root: str, args: list[str], *, timeout: float, what: str) -> bytes:
+    """stdout of ``git -C root <args>``; :class:`ManifestDiscoveryUnavailable` on any failure.
+
+    *what* names the read in the message, beside the root and the rc.
+    """
+    try:
+        completed = subprocess.run(
+            ['git', '-C', root, *args], capture_output=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ManifestDiscoveryUnavailable(f'could not run git for {what} in {root}: {exc}') from exc
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode('utf-8', errors='replace').strip()
+        raise ManifestDiscoveryUnavailable(
+            f'git failed reading {what} in {root} (rc={completed.returncode}): {stderr or "no stderr"}'
+        )
+    return completed.stdout
+
+
+def resolve_ref_commit(project_root: str | os.PathLike[str], ref: str, *, timeout: float = 30) -> str:
+    """The full commit sha *ref* names in *project_root*'s repository.
+
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, or *ref* names no commit. The raising twin of
+    ``shared/src/shared/delivered_check_scope.py::resolve_commit``, which
+    answers ``None`` for all three: the manifest re-sync's pass must fail
+    naming WHICH, since that message is what the tool's ``errors`` and the
+    sweep's per-root failure line carry to the operator.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root,
+        ['rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}'],
+        timeout=timeout,
+        what=f'ref {ref!r}',
+    )
+    return stdout.decode('ascii').strip()
+
+
+def tracked_sidecar_blobs(
+    project_root: str | os.PathLike[str], ref: str, *, timeout: float = 30,
+) -> dict[str, str]:
+    """``{root-relative path: blob sha}`` of every sidecar committed AT *ref*.
+
+    *ref* is a ref name or a commit sha. Only the committed tree is read:
+    a sidecar that is staged or only in the working tree is not listed.
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, *ref* names no tree, or a listed path is not UTF-8 — never ``{}``.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['ls-tree', '-r', '-z', '--end-of-options', ref], timeout=timeout, what=f'the tree at {ref!r}',
+    )
+    try:
+        listing = stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ManifestDiscoveryUnavailable(
+            f'git ls-tree {ref!r} in {root} listed a non-UTF-8 path: {exc}'
+        ) from exc
+    blobs: dict[str, str] = {}
+    for record in listing.split('\0'):
+        if not record:
+            continue
+        header, _, path = record.partition('\t')
+        _mode, object_type, sha = header.split(' ')
+        if object_type == 'blob' and path.endswith(SIDECAR_SUFFIX):
+            blobs[path] = sha
+    return dict(sorted(blobs.items()))
+
+
+def read_blob_text(project_root: str | os.PathLike[str], blob_sha: str, *, timeout: float = 30) -> str:
+    """The UTF-8 text of blob *blob_sha*, every byte kept (no newline translation).
+
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, has no such blob, or the blob is not UTF-8.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['cat-file', '--end-of-options', 'blob', blob_sha], timeout=timeout, what=f'blob {blob_sha}',
+    )
+    try:
+        return stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ManifestDiscoveryUnavailable(f'blob {blob_sha} in {root} is not UTF-8: {exc}') from exc
+
+
+class DeliveredCheck(CheckFieldsBase):
     """A single sidecar ``delivered_check`` — the gate δ evaluates (PRD §Contract).
 
     ``kind`` discriminates four mutually exclusive shapes: ``'grep'``
@@ -238,7 +285,7 @@ class DeliveredCheck(_CheckFieldsBase):
 
     @model_validator(mode='after')
     def _check_fields(self) -> DeliveredCheck:
-        _check_kind_conditional_fields(
+        check_kind_conditional_fields(
             model_name='DeliveredCheck',
             kind=self.kind,
             pattern=self.pattern,
@@ -368,7 +415,7 @@ class ManifestTask(BaseModel):
                 f'{self.external_task_id!r} — a block names exactly one producer.'
             )
         # ExternalDep.parse is the single authority for this wire form
-        # (shared/src/shared/task_metadata.py::ExternalDep) — the same one
+        # (shared/src/shared/external_dep.py::ExternalDep) — the same one
         # backing metadata.external_deps. Do not re-implement the
         # split/strip check here. Re-raised so the message names the
         # offending label, which ExternalDep cannot know.
@@ -477,74 +524,55 @@ def load_capability_manifest(path: str | Path) -> CapabilityManifestDoc:
     return parse_capability_manifest(data)
 
 
-MechanicalCheckKind = Literal['grep', 'script', 'path']
+def metadata_check_entry(capability_name: str, check: DeliveredCheck) -> dict[str, Any]:
+    """The ``metadata.delivered_checks`` entry for sidecar *check* of capability *capability_name*.
 
-
-class DeliveredCheckMeta(_CheckFieldsBase):
-    """A single ``metadata.delivered_checks`` entry (PRD §Contract).
-
-    The registered shape for the W10 ``metadata.delivered_checks`` slice
-    (see this module's docstring): ``commit_planning``'s per-capability copy
-    of a sidecar :class:`DeliveredCheck`, minus the ``'manual'`` kind (a
-    manual check is never copied to metadata — it stays sidecar-only and
-    excluded from the automated gate) plus a required ``name`` (the
-    capability name, so a gate-failure escalation can name which capability
-    failed). Shares :class:`DeliveredCheck`'s descriptor fields (via
-    :class:`_CheckFieldsBase`) and per-kind cross-field validation (via
-    :func:`_check_kind_conditional_fields`).
-
-    This ``kind`` Literal is the definition of "mechanical" — see
-    :data:`MECHANICAL_CHECK_KINDS`, which derives from it.
-
-    Shares :class:`DeliveredCheck`'s limits too: passing this model says the
-    entry is well-SHAPED, not that it can ever change verdict. The
-    authoring-time polarity rules that catch the un-satisfiable shapes live in
-    :mod:`shared.delivered_check_polarity` and run against these entries in
-    ``commit_planning`` and ``stamp_capability_manifests`` (task 3500).
+    The one sidecar → metadata copy rule, so every shared descriptor field
+    propagates. Raises ``ValidationError`` for a ``'manual'`` check, which is
+    never copied.
     """
-
-    name: str = Field(min_length=1)
-    kind: MechanicalCheckKind
-
-    @model_validator(mode='after')
-    def _check_fields(self) -> DeliveredCheckMeta:
-        _check_kind_conditional_fields(
-            model_name='DeliveredCheckMeta',
-            kind=self.kind,
-            pattern=self.pattern,
-            expect=self.expect,
-            paths=self.paths,
-            script=self.script,
-            args=self.args,
-            timeout_secs=self.timeout_secs,
-        )
-        return self
+    return DeliveredCheckMeta.model_validate(
+        {**check.model_dump(exclude={'reason'}), 'name': capability_name}
+    ).model_dump()
 
 
-MECHANICAL_CHECK_KINDS: tuple[MechanicalCheckKind, ...] = get_args(
-    DeliveredCheckMeta.model_fields['kind'].annotation
-)
-"""The check kinds the automated gate evaluates — everything but ``'manual'``.
+def canonical_check_entries(
+    entries: Iterable[Mapping[str, Any]] | None,
+) -> tuple[dict[str, Any], ...]:
+    """*entries* as validated ``metadata.delivered_checks`` dumps, sorted by (name, canonical JSON).
 
-DERIVED from :class:`DeliveredCheckMeta`'s ``kind`` Literal rather than
-restated, because "mechanical" is not an independent concept that happens
-to coincide with that vocabulary — it IS that vocabulary, definitionally:
-mechanical means "copied into ``metadata.delivered_checks``", and
-:class:`DeliveredCheckMeta` is precisely the model of a metadata entry. So
-the two can never drift, and adding a kind is a one-place edit.
+    The one equality the manifest re-sync compares with: an entry omitting
+    optional keys equals its full dump, and order does not matter. A
+    malformed entry raises ``ValidationError``; it is never dropped.
+    """
+    dumped = [DeliveredCheckMeta.model_validate(entry).model_dump() for entry in entries or ()]
+    return tuple(sorted(dumped, key=lambda entry: (entry['name'], _canonical_json(entry))))
 
-Deriving from :class:`DeliveredCheckMeta` and not :class:`DeliveredCheck`
-is load-bearing: the latter also carries ``'manual'``, the one kind that
-must never be copied into metadata.
 
-The element type is :data:`MechanicalCheckKind`, not ``str``, so a
-``kind in MECHANICAL_CHECK_KINDS`` test narrows a :class:`DeliveredCheck`
-``kind`` to one :class:`DeliveredCheckMeta` accepts.
+def checks_digest(entries: Iterable[Mapping[str, Any]] | None) -> str:
+    """sha256 hex digest of :func:`canonical_check_entries` of *entries*; ``None`` digests as ``[]``."""
+    return hashlib.sha256(_canonical_json(canonical_check_entries(entries)).encode('utf-8')).hexdigest()
 
-Consumers: ``fused-memory``'s ``manifest_stamping`` copy filter and
-``scripts/audit_combine_gate_marker_loss.py``'s sweep, both of which
-previously hand-kept their own copy of the tuple.
-"""
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+
+def mechanical_check_entries(block: ManifestTask) -> list[dict[str, Any]]:
+    """The label's ``metadata.delivered_checks`` as its sidecar *block* asks for it.
+
+    Every mechanical check through :func:`metadata_check_entry`, in capability
+    order; manual and checkless capabilities are dropped. The one per-label
+    copy rule: the commit_planning stamper writes it and the manifest re-sync
+    compares against it, so a stamp's ``sidecar_digest`` means the same list on
+    both sides. Raises ``ValidationError`` only if a mechanical check fails
+    :class:`DeliveredCheckMeta` re-validation.
+    """
+    return [
+        metadata_check_entry(cap.name, cap.delivered_check)
+        for cap in block.capabilities
+        if cap.delivered_check is not None and cap.delivered_check.kind in MECHANICAL_CHECK_KINDS
+    ]
 
 
 CHECK_SUBJECT_FIELD: dict[str, str] = {
@@ -568,26 +596,3 @@ field. Keyed by every mechanical kind — :data:`MECHANICAL_CHECK_KINDS` is
 the authority on that vocabulary, and the paired test asserts the two
 agree so a kind can never be added here and missed there (or vice versa).
 """
-
-
-# The one sanctioned shared/ registration call (deploy_state.py precedent):
-# importing this module registers DeliveredCheckMeta into
-# shared.task_metadata's per-process _SUBMODEL_REGISTRY, so parse_metadata
-# validates and types a `delivered_checks` slice and never emits an
-# `unknown_key` SchemaWarning for it.
-#
-# Deliberately NOT done at shared.task_metadata import time: this module
-# imports shared.task_metadata, so moving this call into task_metadata.py
-# would create a CIRCULAR IMPORT. Registration is also per-process and driven
-# by each consumer's own import chain (see deploy_state.py's docstring).
-#
-# (The former rationale — avoiding a collision with
-# shared/tests/test_task_metadata.py's TestSubmodelRegistry stub registrations
-# — no longer applies: task 3352 moved those tests onto test-owned `_stub`
-# keys. The circular-import reason above is the one that is load-bearing.)
-# cardinality='list' (task 4142): delivered_checks is the ONE genuinely
-# list-valued metadata slice — orchestrator/delivered_checks.py reads it and
-# verify_delivered_checks_on_main ITERATES it. 'dict' is parse_metadata's
-# fail-closed default, so this declaration is what keeps the enforced shape
-# gate from rejecting a well-formed list here.
-register_metadata_submodel('delivered_checks', DeliveredCheckMeta, cardinality='list')

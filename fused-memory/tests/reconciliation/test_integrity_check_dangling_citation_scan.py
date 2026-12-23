@@ -28,14 +28,16 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.citation_verifier import STAGE_STAT_PREFIX
 from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.dangling_citation import (
     DanglingCitation,
     dangling_citation_from_finding,
 )
-from fused_memory.reconciliation.journal import ReconciliationJournal
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+from fused_memory.reconciliation.run_context import PayloadResult
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from reconciliation.stage_builders import build_stage, run_stage
 
 PROJECT = 'test_project'
 PRIOR_RUN = '06a4466d-cdc0-49ac-8e99-e6723be39392'
@@ -57,7 +59,6 @@ LLM_FINDING: dict[str, Any] = {
 }
 
 _STAGE3_FINDING_FILTERS = (
-    'filter_blocked_snapshot_findings',
     'filter_contamination_ceiling_findings',
 )
 
@@ -113,28 +114,23 @@ async def _seed_run(
     status: str,
     findings: list[dict[str, Any]],
 ) -> None:
-    await journal.start_run(
-        ReconciliationRun(
-            id=run_id,
-            project_id=PROJECT,
-            run_type=RunType.full,
-            trigger_reason='test',
-            started_at=started_at,
-            completed_at=None,
-            status=RunStatus.running,
-        )
+    run = ReconciliationRun(
+        id=run_id,
+        project_id=PROJECT,
+        run_type=RunType.full,
+        trigger_reason='test',
+        started_at=started_at,
+        completed_at=None,
+        status=RunStatus.running,
     )
-    await journal.update_run_stage_reports(
-        run_id,
-        {
-            'memory_consolidator': StageReport(
-                stage=StageId.memory_consolidator,
-                started_at=started_at,
-                completed_at=started_at,
-                items_flagged=findings,
-            )
-        },
+    await journal.start_run(run)
+    run.stage_reports[StageId.memory_consolidator] = StageReport(
+        stage=StageId.memory_consolidator,
+        started_at=started_at,
+        completed_at=started_at,
+        items_flagged=findings,
     )
+    await journal.update_run_stage_reports(run)
     if status != 'running':
         await journal.complete_run(run_id, status)
 
@@ -157,22 +153,22 @@ async def journal(tmp_path: Any):
 
 
 async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]) -> StageReport:
-    stage = IntegrityCheck(StageId.integrity_check, **deps, recon_report_state=None)
+    stage = build_stage(IntegrityCheck, deps, recon_report_state=None)
     stack = [
         patch(
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=_stage_result(flagged)),
         ),
-        patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+        patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
         patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync'
+            'fused_memory.reconciliation.stages.integrity_check'
             '.filter_false_phantom_task_creation_flags',
             new=AsyncMock(side_effect=lambda *, taskmaster, known_projects, flags: flags),
         ),
     ]
     stack += [
         patch(
-            f'fused_memory.reconciliation.stages.task_knowledge_sync.{name}',
+            f'fused_memory.reconciliation.stages.integrity_check.{name}',
             side_effect=lambda items, **_kw: items,
         )
         for name in _STAGE3_FINDING_FILTERS
@@ -180,7 +176,7 @@ async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]) -> StageReport:
     with ExitStack() as patches:
         for manager in stack:
             patches.enter_context(manager)
-        return await stage.run([], Watermark(project_id=PROJECT), [], run_id=CURRENT_RUN)
+        return await run_stage(stage, [], Watermark(project_id=PROJECT), [], run_id=CURRENT_RUN)
 
 
 def _dangling_records(report: StageReport) -> list[DanglingCitation]:

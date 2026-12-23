@@ -1,4 +1,6 @@
-"""Pins on the Live-Workflow reading rules as DELIVERED to the recon stage LLMs.
+"""Pins on the Live-Workflow reading rules as DELIVERED to the recon stage LLMs,
+and on every stage prompt's citation of the Active Task Tree header those rules
+are scoped to.
 
 The rules are rendered by the module that owns the section's vocabulary
 (``reconciliation/live_workflow_section.py::render_live_workflow_authority_rules``),
@@ -15,6 +17,7 @@ from fused_memory.reconciliation.live_workflow_section import (
     CLAIMANT_FIELD,
     LIVE_WORKFLOW_SECTION_HEADER,
     PROJECT_LOCK_HELD,
+    STALE_WORKTREE_TOKEN,
     LiveSignal,
     LiveWorkflowRow,
     LiveWorkflowSnapshot,
@@ -74,6 +77,28 @@ def _snapshot(*, probed: int, total_active: int) -> LiveWorkflowSnapshot:
     )
 
 
+class TestStaleWorktreeToken:
+    def test_the_rules_quote_the_stale_token_the_section_renders(self) -> None:
+        assert STALE_WORKTREE_TOKEN in render_live_workflow_authority_rules()
+
+    def test_a_stale_flag_without_the_worktree_signal_is_refused(self) -> None:
+        with pytest.raises(ValueError, match=r'worktree_stale.*True|True.*worktree_stale') as refused:
+            LiveWorkflowRow(
+                task_id='1',
+                branch='task/1',
+                is_live=True,
+                signals=(LiveSignal.RECENT_COMMIT,),
+                claimant=ClaimantLabel.NONE,
+                landing=LandingVerdict.unknown(),
+                worktree_stale=True,
+            )
+
+        assert LiveSignal.RECENT_COMMIT in str(refused.value)
+
+    def test_a_row_built_without_the_flag_is_not_stale(self) -> None:
+        assert _snapshot(probed=1, total_active=1).rows[0].worktree_stale is False
+
+
 class TestProbedScopeRule:
     def test_a_clipped_render_opens_with_the_clipped_header(self) -> None:
         clipped_first_line = _snapshot(probed=2, total_active=5).render().splitlines()[0]
@@ -129,3 +154,11 @@ class TestStageAbsenceRulesAreScopedToTheTree:
             f'`{ACTIVE_TASK_TREE_HEADER}` lists; either one left unqualified lets the '
             "model read 'never probed' as 'not live'"
         )
+
+
+@pytest.mark.parametrize(
+    'prompt', [STAGE1_SYSTEM_PROMPT, STAGE2_SYSTEM_PROMPT], ids=['stage1', 'stage2'],
+)
+class TestPromptNamesTheTreeHeaderThePayloadRenders:
+    def test_names_the_tree_at_no_heading_level_but_the_rendered_one(self, prompt: str) -> None:
+        assert f'## {ACTIVE_TASK_TREE_TITLE}' not in prompt.replace(ACTIVE_TASK_TREE_HEADER, '')

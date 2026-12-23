@@ -13,9 +13,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _injected_backends import injected_backends
 
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import ClassificationResult
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation import flag_dedup
 from fused_memory.reconciliation.flag_record_contract import (
     STAGE1_FLAG_KIND,
@@ -24,8 +26,6 @@ from fused_memory.reconciliation.flag_record_contract import (
     FlagRecordSchemaError,
     ReconStageFlagRecordWriteRefused,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
-from fused_memory.services.memory_service import MemoryService
 
 MEM0_ONLY_CATEGORY = 'observations_and_summaries'
 SUPPRESSION_METADATA = {
@@ -36,13 +36,12 @@ SUPPRESSION_METADATA = {
 
 
 @pytest.fixture
-def service(mock_config):
-    svc = MemoryService(mock_config)
-    svc.mem0 = MagicMock()
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
-    svc.mem0.count_by_metadata = AsyncMock(return_value=0)
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+def service(mock_config, build_memory_service):
+    svc = build_memory_service(mock_config, mem0=MagicMock())
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=0)
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=[])
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc.classifier.classify = AsyncMock(return_value=ClassificationResult(
@@ -52,13 +51,13 @@ def service(mock_config):
 
 
 def _persisted_add_metadata(svc: Any) -> dict:
-    svc.mem0.add.assert_awaited_once()
-    return svc.mem0.add.await_args.kwargs['metadata']
+    injected_backends(svc).mem0.add.assert_awaited_once()
+    return injected_backends(svc).mem0.add.await_args.kwargs['metadata']
 
 
 def _persisted_system_record_metadata(svc: Any) -> dict:
-    svc.mem0.add_system_record.assert_awaited_once()
-    return svc.mem0.add_system_record.await_args.kwargs['metadata']
+    injected_backends(svc).mem0.add_system_record.assert_awaited_once()
+    return injected_backends(svc).mem0.add_system_record.await_args.kwargs['metadata']
 
 
 class TestRecordKindKeysAtSeam:
@@ -130,7 +129,7 @@ class TestFlagTypeFieldAtSeam:
                 },
             )
 
-        service.mem0.add.assert_not_awaited()
+        injected_backends(service).mem0.add.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_system_record_gets_the_same_normalization(self, service):
@@ -159,7 +158,7 @@ class TestReconStageRefusalBackstop:
                 metadata=dict(SUPPRESSION_METADATA),
             )
 
-        service.mem0.add.assert_not_awaited()
+        injected_backends(service).mem0.add.assert_not_awaited()
         if category is None:
             service.classifier.classify.assert_not_awaited()
 
@@ -174,7 +173,7 @@ class TestReconStageRefusalBackstop:
                 metadata=dict(SUPPRESSION_METADATA),
             )
 
-        service.mem0.add_system_record.assert_not_awaited()
+        injected_backends(service).mem0.add_system_record.assert_not_awaited()
 
 
 @pytest_asyncio.fixture
@@ -201,7 +200,13 @@ class TestOperatorSuppressionPath:
             flag_types=['task_memory_mismatch'],
         )
 
-        assert await ledger.is_suppressed('dark_factory', '6107', 'task_memory_mismatch') is True
+        gated = await flag_dedup.filter_suppressed(
+            service,
+            'dark_factory',
+            [{'task_id': 6107, 'flag_type': 'task_memory_mismatch'}],
+            run_id='run-1',
+        )
+        assert gated.kept_flags == []
         persisted = _persisted_add_metadata(service)
         assert persisted['kind'] == STAGE1_FLAG_SUPPRESSION_KIND
         assert persisted['task_id'] == '6107'

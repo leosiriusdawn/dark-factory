@@ -1,0 +1,24 @@
+{
+  "task_id": "13115",
+  "reason": "WarmLanePool.try_acquire gains an exclude set so acquire_spec_lane can try another FREE _spec- lane after a seed lane-lock timeout without re-drawing the contended one (Leo's ruling 2026-12-07, option B); net-additive",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/warm_lane_pool.py",
+      "baseline": 76,
+      "current": 77
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::try_acquire",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5820,
+      "current": 5821
+    }
+  ]
+}

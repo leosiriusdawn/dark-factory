@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 from _escalation_server_capture import create_server_kwargs
+from _markup_sink_rig import LossRecorder
 from _orch_helpers import _init_harness_state_for_test
 from _sandbox_soak_fixtures import (
     build_events_db,
@@ -27,13 +28,15 @@ from click.testing import CliRunner
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared import project_layout
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
+from shared.mcp_markup_middleware import MARKUP_STORM_ERROR_TYPE
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
     CheckoutRootError,
     default_project_root,
     escalation_queue_dir,
+    offline_lane_dir,
     orchestrator_data_dir,
     park_eviction_requests_db,
     runs_db,
@@ -44,13 +47,22 @@ from shared.project_layout import (
 from orchestrator import b3_gate, sandbox_soak
 from orchestrator import resume_age_bound as rab
 from orchestrator.cli import main as orchestrator_cli
-from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.config import (
+    FusedMemoryConfig,
+    OrchestratorConfig,
+    census_config_keys,
+    load_config,
+)
 from orchestrator.config_census_ignore import read_task_statuses
 from orchestrator.evals.prompt_opt.__main__ import cli as prompt_opt_cli
 from orchestrator.evals.reviewer_trial.__main__ import cli as reviewer_trial_cli
 from orchestrator.flake_ledger import ledger_db_path
 from orchestrator.harness import Harness, _acquire_project_lock
 from orchestrator.mcp import markup_sink
+from orchestrator.offline_lane_records import records_root
+from orchestrator.verify_host_roster_file import ROSTER_FILE_ENV
+
+pytestmark = pytest.mark.medium
 
 
 @pytest.fixture
@@ -75,7 +87,7 @@ def unreachable_main_checkout(monkeypatch, tmp_path) -> None:
 
 
 def _load(monkeypatch, root: Path, body: dict) -> OrchestratorConfig:
-    for key in [k for k in os.environ if k.startswith('ORCH_')]:
+    for key in [k for k in os.environ if k.startswith('ORCH_') and k != ROSTER_FILE_ENV]:
         monkeypatch.delenv(key)
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / 'dark-factory-orchestrator.yaml'
@@ -106,17 +118,69 @@ class TestEscalationQueueDirIsTheLayoutValue:
         assert config.escalation.queue_dir == ESCALATION_QUEUE_RELPATH
 
 
-class TestFusedMemoryProjectIdDerivesFromRoot:
+class TestTheProjectIdIsTheRootRule:
     def test_an_omitted_project_id_derives_from_the_root_basename(self, monkeypatch, tmp_path):
         root = tmp_path / 'x' / 'Know-Live'
         config = _load(monkeypatch, root, {})
         assert config.fused_memory.project_id == 'know_live'
         assert config.fused_memory.project_id == project_id_for_root(root)
 
-    def test_a_declared_project_id_wins(self, monkeypatch, tmp_path):
-        root = tmp_path / 'reify-fix-3'
-        config = _load(monkeypatch, root, {'fused_memory': {'project_id': 'reify'}})
-        assert config.fused_memory.project_id == 'reify'
+    def test_a_disagreeing_fused_memory_project_id_is_refused_naming_both_ids(
+        self, monkeypatch, tmp_path,
+    ):
+        with pytest.raises(ValidationError) as excinfo:
+            _load(monkeypatch, tmp_path / 'some-dir', {'fused_memory': {'project_id': 'declared_x'}})
+        message = str(excinfo.value)
+        assert 'declared_x' in message
+        assert 'some_dir' in message
+
+    def test_a_disagreeing_top_level_project_id_is_refused_naming_both_ids(
+        self, monkeypatch, tmp_path,
+    ):
+        with pytest.raises(ValidationError) as excinfo:
+            _load(monkeypatch, tmp_path / 'some-dir', {'project_id': 'declared_x'})
+        message = str(excinfo.value)
+        assert 'declared_x' in message
+        assert 'some_dir' in message
+
+    def test_an_agreeing_declaration_loads(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'some-dir', {
+            'project_id': 'some_dir', 'fused_memory': {'project_id': 'some_dir'},
+        })
+        assert config.fused_memory.project_id == 'some_dir'
+
+    def test_the_census_does_not_call_a_checked_top_level_project_id_dropped(
+        self, monkeypatch, tmp_path,
+    ):
+        root = tmp_path / 'some-dir'
+        _load(monkeypatch, root, {'project_id': 'some_dir'})
+        census = census_config_keys(root / 'dark-factory-orchestrator.yaml')
+        assert census.unknown == []
+
+    def test_the_derived_id_follows_a_reassigned_project_root(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'x' / 'Know-Live', {})
+        other = tmp_path / 'other-dir'
+        other.mkdir()
+
+        config.project_root = other
+
+        assert config.fused_memory.project_id == project_id_for_root(other) == 'other_dir'
+
+    def test_assigning_a_disagreeing_fused_memory_is_refused(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'some-dir', {})
+        with pytest.raises(ValidationError) as excinfo:
+            config.fused_memory = FusedMemoryConfig(project_id='declared_x')
+        message = str(excinfo.value)
+        assert 'declared_x' in message
+        assert 'some_dir' in message
+
+    def test_a_refused_assignment_is_not_rolled_back(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'some-dir', {})
+        with pytest.raises(ValidationError):
+            config.fused_memory = FusedMemoryConfig(project_id='declared_x')
+        assert config.fused_memory.project_id == 'declared_x'
+        with pytest.raises(ValidationError, match='declared_x'):
+            config.max_concurrent_tasks = 3
 
     def test_the_derived_id_survives_the_reload_round_trip(self, monkeypatch, tmp_path):
         config = _load(monkeypatch, tmp_path / 'x' / 'Know-Live', {})
@@ -238,6 +302,11 @@ def test_the_flake_ledger_lives_in_the_layout_runs_db(tmp_path):
 
 
 @pytest.mark.usefixtures('relocated_layout')
+def test_the_offline_lane_records_live_in_the_layout_dir(tmp_path):
+    assert records_root(tmp_path) == offline_lane_dir(tmp_path)
+
+
+@pytest.mark.usefixtures('relocated_layout')
 class TestOperatorToolsFollowTheLayout:
     def test_the_b3_state_file_lands_in_the_layout_queue(self, tmp_path):
         assert b3_gate.main(['charge', '--task-id', '42', '--project-root', str(tmp_path)]) == 0
@@ -267,15 +336,17 @@ class TestOperatorToolsFollowTheLayout:
             storm_consequence='every later leaked call is written through.',
             attribution_source='read the test journal',
         )
+        losses = LossRecorder()
         sink = markup_sink.make_escalation_sink(
             worktree=tmp_path / 'proj' / '.worktrees' / '6714',
             spec=spec,
             subject_task_id=lambda: '6714',
             resolve_root=lambda _wt: tmp_path,
+            loss_sink=losses,
         )
 
         filed = await sink({
-            'error_type': markup_sink.MARKUP_STORM_ERROR_TYPE,
+            'error_type': MARKUP_STORM_ERROR_TYPE,
             'count': 7,
             'threshold': 5,
             'window_seconds': 3600,
@@ -287,6 +358,7 @@ class TestOperatorToolsFollowTheLayout:
         assert [e.id for e in EscalationQueue(escalation_queue_dir(tmp_path)).get_pending()] == [
             filed,
         ]
+        assert losses.records == []
 
 
 def test_the_census_ignore_audit_reads_the_layout_task_store(tmp_path):
@@ -314,9 +386,7 @@ class TestHomePathDefaultsDeriveFromTheMainCheckout:
         monkeypatch.delenv(rab.RUNS_DB_ENV_VAR, raising=False)
         assert rab.default_runs_db_path() == runs_db(default_project_root())
 
-    def test_the_prompt_opt_canary_reads_the_layout_runs_db(self, monkeypatch):
-        monkeypatch.delenv('PROMPT_OPT_RUNS_DB', raising=False)
-
+    def test_the_prompt_opt_canary_reads_the_layout_runs_db(self):
         result = CliRunner().invoke(prompt_opt_cli, [
             'canary', '--deploy-at', '2026-06-15T00:00:00+00:00', '--project-id', 'dark_factory',
         ])
@@ -324,9 +394,7 @@ class TestHomePathDefaultsDeriveFromTheMainCheckout:
         assert result.exit_code == 2, result.output
         assert f'runs.db not found at {runs_db(default_project_root())}' in result.output
 
-    def test_the_reviewer_trial_miner_reads_the_layout_runs_db(self, monkeypatch):
-        monkeypatch.delenv('REVIEWER_TRIAL_RUNS_DB', raising=False)
-
+    def test_the_reviewer_trial_miner_reads_the_layout_runs_db(self):
         result = CliRunner().invoke(reviewer_trial_cli, ['mine'])
 
         assert result.exit_code == 1, result.output
@@ -344,38 +412,30 @@ class TestMainCheckoutDefaultsNameTheirOverrides:
         monkeypatch.setenv(rab.RUNS_DB_ENV_VAR, str(tmp_path / 'elsewhere.db'))
         assert rab.default_runs_db_path() == tmp_path / 'elsewhere.db'
 
-    @pytest.mark.parametrize(('cli', 'args', 'flag', 'env_var'), [
+    @pytest.mark.parametrize(('cli', 'args', 'flag'), [
         pytest.param(
             prompt_opt_cli,
             ['canary', '--deploy-at', '2026-06-15T00:00:00+00:00', '--project-id', 'dark_factory'],
-            '--runs-db', 'PROMPT_OPT_RUNS_DB', id='prompt-opt-canary',
+            '--runs-db', id='prompt-opt-canary',
         ),
         pytest.param(
-            prompt_opt_cli, ['build-curator-corpus'], '--db-path', 'CURATOR_TICKETS_DB',
+            prompt_opt_cli, ['build-curator-corpus'], '--db-path',
             id='prompt-opt-build-curator-corpus',
         ),
         pytest.param(
-            reviewer_trial_cli, ['mine'], '--runs-db', 'REVIEWER_TRIAL_RUNS_DB',
-            id='reviewer-trial-mine',
+            reviewer_trial_cli, ['mine'], '--runs-db', id='reviewer-trial-mine',
         ),
         pytest.param(
-            reviewer_trial_cli, ['campaign', '--results-dir', 'results'], '--config', None,
+            reviewer_trial_cli, ['campaign', '--results-dir', 'results'], '--config',
             id='reviewer-trial-campaign',
         ),
         pytest.param(
-            orchestrator_cli, ['eval-sample', '--dry-run'], '--df-root', None, id='eval-sample',
+            orchestrator_cli, ['eval-sample', '--dry-run'], '--df-root', id='eval-sample',
         ),
     ])
-    def test_an_operator_command_answers_with_a_usage_error(
-        self, monkeypatch, cli, args, flag, env_var,
-    ):
-        if env_var is not None:
-            monkeypatch.delenv(env_var, raising=False)
-
+    def test_an_operator_command_answers_with_a_usage_error(self, cli, args, flag):
         result = CliRunner().invoke(cli, args)
 
         assert result.exit_code == 2, result.output
         assert isinstance(result.exception, SystemExit), result.exception
         assert f'pass {flag}' in result.output
-        if env_var is not None:
-            assert f'set ${env_var}' in result.output

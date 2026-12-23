@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = Path(__file__).parent.parent / "deploy" / "flip-reify-gate-exclude-heavy.sh"
 CONFIG_FILE = "orchestrator.yaml"
 KNOB = "REIFY_GATE_EXCLUDE_HEAVY"

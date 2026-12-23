@@ -1,0 +1,18 @@
+{
+  "task_id": "10470",
+  "reason": "net-additive: dependency-landing attribution arm in landing_evidence._attribute_reported_commit for flake-ledger debt tasks (own-declaration rules extracted to _attribute_by_declarations)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 195,
+      "current": 210
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5814,
+      "current": 5829
+    }
+  ]
+}

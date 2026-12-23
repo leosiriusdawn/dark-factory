@@ -1,0 +1,36 @@
+{
+  "task_id": "11049",
+  "reason": "\u03b12 (plans/merge-pool-batches-prd.md \u00a76.2): verdict facts reach the lane \u2014 new merge_lane/observation.py, the shared infra predicate in verify_failure_outcome.py, the verdict sink in post_merge_verify.py, the entry's facts in types.py and the merge_observation row in inflight_verify.py",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 75,
+      "current": 79
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 54,
+      "current": 58
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 117,
+      "current": 119
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py",
+      "baseline": 44,
+      "current": 49
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5750,
+      "current": 5808
+    }
+  ]
+}

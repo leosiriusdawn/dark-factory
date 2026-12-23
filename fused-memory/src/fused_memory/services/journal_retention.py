@@ -10,6 +10,11 @@ from fused_memory.services.write_ops_retention import prune_write_ops_pass
 #: rollup (task 5405) has no horizon decided yet.
 TABLES_WITHOUT_RETENTION: frozenset[str] = frozenset({
     'read_op_counts',  # debt: task 7968
+    'rejected_writes',  # the gates' false-positive baseline: kept whole, like a dead intent
+    # Erased by the related-note orphan sweep when either end vanishes, never by age:
+    # a live reference must keep showing (server/related_notes.py::RelatedNotes.sweep_orphans).
+    'related_note_refs',
+    'related_note_incidents',  # a vanished required warning: kept whole, like a dead intent
 })
 
 
@@ -33,8 +38,12 @@ async def prune_every_table_at_startup(
 
     Every prune is fire-and-forget, so this never raises.
     """
-    mem0_intents = await journal.prune_mem0_intents()
-    idempotent_ops = await journal.prune_idempotent_ops()
+    mem0_intents = await journal.prune_mem0_intents(
+        older_than_days=config.mem0_intents_retention_days,
+    )
+    idempotent_ops = await journal.prune_idempotent_ops(
+        older_than_days=config.idempotent_ops_retention_days,
+    )
     deadline = prune_deadline(config.prune_max_seconds)
     write_ops = await prune_write_ops_pass(journal, config)
     backend_ops = await journal.prune_backend_ops(

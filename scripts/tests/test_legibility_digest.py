@@ -15,9 +15,9 @@ real Claude Code JSONL schema (observed in
 
 Every helper below returns a plain dict (or writes one) — no behavior, pure
 scaffolding reused by every test class in this file. Import the target
-module as `import digest as mod`, resolved via scripts/tests/conftest.py's
-sys.path insertion (both scripts/ and scripts/legibility/ are on sys.path;
-no package __init__ needed).
+module as `from legibility import digest as mod`, the one spelling every
+legibility module is reached by (scripts/ is on sys.path via
+scripts/tests/conftest.py; no package __init__ needed).
 """
 from __future__ import annotations
 
@@ -26,28 +26,38 @@ import logging
 import re
 from pathlib import Path
 
-import digest as mod
 import pytest
 import yaml
 from legibility import detectors, reingestion
+from legibility import digest as mod
 from legibility import inventory as inventory_mod
 from legibility_carrier_fixtures import (
     CENSUS_MEMORY_CONTEXT_TURN,
     CENSUS_QUOTE_OF_THE_ESCALATION_PAYLOAD,
+    CLIENT_RENDERED_IDS,
+    CLIENT_RENDERED_TURNS,
+    GUARD_TRIP_PATTERN,
+    GUARD_TRIP_TEXT,
     HUMAN_TURNS_NAMING_AN_INJECTED_PROMPT,
     NON_HUMAN_ORIGIN_IDS,
     NON_HUMAN_ORIGIN_TURNS,
+    SLASH_COMMAND_ARGLESS_TURN,
+    SLASH_COMMAND_WITH_ARGS_TURN,
     TASK_NOTIFICATION_TEXT,
     TRICKLE_CODER_PREAMBLE,
     UNKNOWN_PROVENANCE_TEXT,
+    UNMARKED_HEADLESS_SDK_PROMPT_TEXTS,
     WATCHER_ROTATION_PROMPT,
     briefing_text,
+    census_synthesis_prompt,
+    census_verifier_prompt,
     coder_judgment,
     json_fenced,
     merger_prompt,
     pre_5356_replan_prompt,
     prior_round_adjudicator_prompt,
     recon_run_review_text,
+    sdk_prompt,
     steward_continuation_prompt,
     with_origin,
 )
@@ -59,6 +69,8 @@ from orchestrator.agents.memory_recall import (
     MEMORY_SECTION_FAILURE_NOTICE,
 )
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT, CRASH_RECOVERY_RESUME_PROMPT
+
+USER_TURNS_HEADING = f"## {mod.SECTION_HEADINGS['user_turns']}"
 
 
 def _assistant(*blocks):
@@ -357,7 +369,7 @@ class TestAsUnreadableFileError:
 
 # ---------------------------------------------------------------------------
 # iter_user_turns — genuine non-sidechain, non-meta human turns only.
-# User corrections are gold (PRD Sec 5): this is the highest-priority section.
+# User turns are gold (PRD Sec 5): this is the highest-priority section.
 # ---------------------------------------------------------------------------
 
 class TestIterUserTurns:
@@ -892,9 +904,9 @@ def _trickle_coder_session_records():
     block. Every signal literal in it is re-ingested."""
     prompt = (
         f'{TRICKLE_CODER_PREAMBLE}\n\n=== SESSION DIGEST ===\n'
-        '## Guard Trips\n- (turn 21) blocked:\n'
+        f'## Guard Trips\n- (turn 21) {GUARD_TRIP_TEXT}\n'
     )
-    answer = coder_judgment(note="that's wrong: its turn 21 reads blocked: twice")
+    answer = coder_judgment(note=f"that's wrong: its turn 21 reads {GUARD_TRIP_TEXT} twice")
     return [
         _with_session_meta(_user_text(prompt)),
         _with_session_meta(_assistant(_text(answer))),
@@ -903,22 +915,22 @@ def _trickle_coder_session_records():
 
 class TestReingestedContentIsBucketAgnostic:
     def test_df_guard_ignores_the_digest_a_coder_prompt_embeds(self):
-        records = [_user_text(f'{TRICKLE_CODER_PREAMBLE}\n\n- (turn 21) blocked:')]
+        records = [_user_text(f'{TRICKLE_CODER_PREAMBLE}\n\n- (turn 21) {GUARD_TRIP_TEXT}')]
 
         assert mod.iter_df_guards(records) == []
 
     def test_df_guard_ignores_a_coder_judgment_quoting_a_trip(self):
-        records = [_assistant(_text(coder_judgment(note='its turn 21 reads blocked:')))]
+        records = [_assistant(_text(coder_judgment(note=f'its turn 21 reads {GUARD_TRIP_TEXT}')))]
 
         assert mod.iter_df_guards(records) == []
 
     @pytest.mark.parametrize(
         'record',
-        [_user_text('the merge got BLOCKED: again, why?'), _tool_result('tu-1', 'BLOCKED: real block')],
+        [_user_text(f'the merge got this again, why?\n{GUARD_TRIP_TEXT}'), _tool_result('tu-1', GUARD_TRIP_TEXT)],
         ids=['user_turn', 'tool_result'],
     )
     def test_df_guard_still_hits_the_same_literal_in_dialogue(self, record):
-        assert [h['pattern'] for h in mod.iter_df_guards([record])] == ['blocked:']
+        assert [h['pattern'] for h in mod.iter_df_guards([record])] == [GUARD_TRIP_PATTERN]
 
     def test_not_found_ignores_foreign_material_carrying_a_harness_prompt(self):
         # The measured Read-of-source / transcript-dump shape: a tool_result
@@ -1009,7 +1021,7 @@ class TestTrickleCoderSessionDigest:
         meta = yaml.safe_load(frontmatter_yaml)
         lines = digest.splitlines()
 
-        for key in ('self_corrections', 'user_corrections', 'df_guard'):
+        for key in ('self_corrections', 'user_turns', 'df_guard'):
             assert f'## {mod.SECTION_HEADINGS[key]}' not in lines
         assert meta['signal_counts'] == dict.fromkeys(mod.SIGNAL_COUNT_KEYS, 0)
         assert meta['n_user_turns'] == 0
@@ -1071,6 +1083,34 @@ class TestTrickleCoderSessionDigest:
         frontmatter_yaml, _ = _split_frontmatter(digest)
 
         assert yaml.safe_load(frontmatter_yaml)['instrument_version'] >= 7
+
+    def test_frontmatter_instrument_version_is_at_or_past_the_headless_sdk_prompt_generation(
+        self,
+    ):
+        """A version floor only. Generation 8 is the first whose gold section
+        and dialogue carriers exclude headless SDK-delivered prompts. The
+        exclusion itself is pinned by TestHeadlessSdkPromptFilter."""
+        digest = mod.render_digest(
+            [_with_session_meta(_user_text('please fix the bug'))], agent_class='interactive',
+        )
+
+        frontmatter_yaml, _ = _split_frontmatter(digest)
+
+        assert yaml.safe_load(frontmatter_yaml)['instrument_version'] >= 8
+
+    def test_frontmatter_instrument_version_is_at_or_past_the_census_prompt_generation(self):
+        """A version floor only. Generation 9 is the first whose gold section
+        and dialogue carriers exclude the periodic-census verifier and
+        synthesis prompts. The exclusion itself is pinned by the census params
+        of
+        TestHarnessInjectedTurnFilter.test_render_digest_injected_prose_prompt_session_has_no_gold_section."""
+        digest = mod.render_digest(
+            [_with_session_meta(_user_text('please fix the bug'))], agent_class='interactive',
+        )
+
+        frontmatter_yaml, _ = _split_frontmatter(digest)
+
+        assert yaml.safe_load(frontmatter_yaml)['instrument_version'] >= 9
 
 
 # ---------------------------------------------------------------------------
@@ -1387,6 +1427,122 @@ class TestRetryLoopDesignedOutcomeJoin:
         assert loop['indices'] == [0, 1, 2]
 
 
+_TOPIC_READ = {
+    'project_id': 'reify',
+    'filters': {'topic': 'harness-kloc-cap-split-remedy'},
+}
+_TOPIC_READ_TOOL = 'mcp__fused-memory__get_memories_by_metadata'
+
+
+def _verify_after_write_records(read_input=_TOPIC_READ):
+    """The task-5968 sighting shape: three identical topic reads, each a
+    read-back after a write to the same cluster, whose results GROW. The
+    interleaved update_memory calls carry distinct inputs, so they never
+    form a group of their own."""
+    members = ['43166cc3', 'a1b2c3d4', 'e5f6a7b8']
+    records = []
+    for i in range(3):
+        records.append(_assistant(_tool_use(_TOPIC_READ_TOOL, read_input, id=f'tu-v{i}')))
+        records.append(_tool_result(f'tu-v{i}', json.dumps({'members': members[:i + 1]})))
+        if i < 2:
+            records.append(_assistant(_tool_use(
+                'mcp__fused-memory__update_memory',
+                {'memory_id': members[i], 'content': f'edit {i}'},
+                id=f'tu-w{i}',
+            )))
+            records.append(_tool_result(f'tu-w{i}', 'ok'))
+    return records
+
+
+def _results_records(contents):
+    """Identical Bash calls, the i-th answered by ``contents[i]``."""
+    records = []
+    for i, content in enumerate(contents):
+        records.append(_assistant(_tool_use('Bash', {'command': 'pytest'}, id=f'tu-s{i}')))
+        records.append(_tool_result(f'tu-s{i}', content))
+    return records
+
+
+def _unchanged_retry_records():
+    """A genuine unchanged retry storm: every call got the SAME answer."""
+    return _results_records(['1 failed, 2 passed'] * 3)
+
+
+def _partial_change_records():
+    return _results_records(['A', 'A', 'B'])
+
+
+def _idless_orphan_result_records():
+    """_idless_rotation_records with a NON-designed orphan result, so only
+    the distinct-result join could possibly pick it up."""
+    records = _idless_rotation_records()
+    records[-1] = _tool_result('unused', 'some ordinary output')
+    del records[-1]['message']['content'][0]['tool_use_id']
+    return records
+
+
+class TestRetryLoopResultChangeJoin:
+    def test_sighting_group_reports_three_distinct_results(self):
+        loops = mod.find_retry_loops(_verify_after_write_records())
+
+        assert len(loops) == 1
+        assert loops[0]['tool'] == _TOPIC_READ_TOOL
+        assert loops[0]['count'] == 3
+        assert loops[0]['distinct_result_count'] == 3
+
+    def test_unchanged_storm_reports_one_distinct_result(self):
+        loops = mod.find_retry_loops(_unchanged_retry_records())
+
+        assert loops[0]['count'] == 3
+        assert loops[0]['distinct_result_count'] == 1
+
+    def test_partial_change_counts_distinct_contents(self):
+        loops = mod.find_retry_loops(_partial_change_records())
+
+        assert loops[0]['distinct_result_count'] == 2
+
+    def test_identical_block_lists_count_as_one_result(self):
+        # Each result is a FRESH list object; the comparison is on
+        # canonical content, not identity.
+        records = _results_records(
+            [[{'type': 'text', 'text': 'same'}] for _ in range(3)]
+        )
+
+        loops = mod.find_retry_loops(records)
+
+        assert loops[0]['distinct_result_count'] == 1
+
+    def test_group_without_results_reports_zero(self):
+        records = [
+            _assistant(_tool_use('Bash', {'command': 'pytest'}, id=f'tu-{i}'))
+            for i in range(3)
+        ]
+
+        loops = mod.find_retry_loops(records)
+
+        assert loops[0]['distinct_result_count'] == 0
+
+    def test_idless_blocks_never_join_an_idless_result(self):
+        loops = mod.find_retry_loops(_idless_orphan_result_records())
+
+        assert len(loops) == 1
+        assert loops[0]['distinct_result_count'] == 0
+
+    def test_distinct_count_reads_records_not_the_error_scan(self):
+        # A fixture whose results ARE errors, handed an EMPTY scan: the
+        # designed join loses everything, the distinct-result join must not.
+        records = _two_rule_rotation_records()
+
+        blind = mod.find_retry_loops(records, neighborhoods=[])[0]
+
+        assert blind['designed_outcome_count'] == 0
+        assert blind['distinct_result_count'] == 2
+        assert (
+            blind['distinct_result_count']
+            == mod.find_retry_loops(records)[0]['distinct_result_count']
+        )
+
+
 # ---------------------------------------------------------------------------
 # Decoy-FAIL suppression contract (PRD Sec 13.2, owned by alpha) -- a
 # dedicated test locking the tactical decision explicitly, distinct from the
@@ -1453,7 +1609,7 @@ class TestDecoyFailSuppressionContract:
     def test_decoy_marker_suppresses_same_line_df_guard_match(self):
         records = [_tool_result(
             'tu-1',
-            'BLOCKED: fixture-only value, ignore me  # decoy-fail\n'
+            f'{GUARD_TRIP_TEXT}  # decoy-fail\n'
             'error: done_gate_missing_files -- cannot mark done',
             is_error=True,
         )]
@@ -1517,7 +1673,7 @@ class TestSignalCountsAndScore:
             _tool_result('tu-1', 'Exit code 1', is_error=True),
             _assistant(_text('My mistake, let me redo this.')),
             _tool_result('tu-2', 'command not found', is_error=False),
-            _tool_result('tu-3', 'BLOCKED: real block', is_error=False),
+            _tool_result('tu-3', GUARD_TRIP_TEXT, is_error=False),
             _user_text('[Request interrupted by user for tool use]'),
         ]
 
@@ -1627,7 +1783,7 @@ def _one_record_per_text_class():
     return [
         _assistant(_text('My mistake, let me redo this.')),
         _tool_result('tu-2', 'command not found', is_error=False),
-        _tool_result('tu-3', 'BLOCKED: real block', is_error=False),
+        _tool_result('tu-3', GUARD_TRIP_TEXT, is_error=False),
         _user_text('[Request interrupted by user for tool use]'),
         _assistant(_tool_use('Bash', {'command': 'false'}, id='tu-1')),
         _tool_result('tu-1', 'Exit code 1', is_error=True),
@@ -1727,6 +1883,7 @@ def _frontmatter_meta():
         'score': 12.5,
         'n_user_turns': 3,
         'truncated_items': 0,
+        'parent_session': '',
         'signal_counts': {
             'tool_error': 1,
             'self_correct': 2,
@@ -1759,7 +1916,7 @@ class TestRenderFrontmatter:
         assert top_level_keys == [
             'session', 'cwd', 'encoded_dir', 'agent_class', 'date',
             'size_bytes', 'score', 'n_user_turns', 'truncated_items',
-            'instrument_version', 'signal_counts',
+            'parent_session', 'instrument_version', 'signal_counts',
         ]
 
     def test_signal_counts_nested_in_contract_order(self):
@@ -1827,6 +1984,7 @@ class TestRenderFrontmatter:
         assert mod.FRONTMATTER_KEYS[:-1] == (
             'session', 'cwd', 'encoded_dir', 'agent_class', 'date',
             'size_bytes', 'score', 'n_user_turns', 'truncated_items',
+            'parent_session',
         )
 
     def test_instrument_version_emits_as_a_bare_numeric_scalar(self):
@@ -1936,7 +2094,7 @@ def _split_frontmatter(digest):
 # typed into the transcript as ordinary user-role text (isMeta=False -- it
 # really is the first "user" turn Claude Code sees), so it was previously
 # indistinguishable from a genuine human correction: it inflated both the
-# gold user_corrections section and score's n_user_turns component. Three
+# gold user_turns section and score's n_user_turns component. Three
 # shapes are covered, not two: the briefing preamble is excluded by CONTENT
 # co-occurrence (all three headings must co-occur, line-anchored, mirroring
 # ORCHESTRATED_TASK_MARKERS' all() guard) so an ordinary human turn that
@@ -2041,29 +2199,22 @@ def _resume_and_context_block_records():
     ]
 
 
-def _sdk_prompt(text):
-    """A prompt delivered over the SDK, shaped like the steward continuation
-    records sighted in reify session 77fb6617: promptSource and turnOrigin
-    'sdk', no 'origin', and the 'isMeta' key ABSENT rather than False."""
-    rec = _user_text(text)
-    rec.pop('isMeta')
-    rec['promptSource'] = 'sdk'
-    rec['turnOrigin'] = 'sdk'
-    return rec
-
-
-_BLOCKED_LITERAL = 'BLOCKED: merge gate refused the branch'
-
 INJECTED_PROSE_PROMPTS = (
     pytest.param(
-        prior_round_adjudicator_prompt(description=_BLOCKED_LITERAL),
+        prior_round_adjudicator_prompt(description=GUARD_TRIP_TEXT),
         id='prior_round_adjudicator',
     ),
-    pytest.param(pre_5356_replan_prompt(_BLOCKED_LITERAL), id='pre_5356_replan'),
+    pytest.param(pre_5356_replan_prompt(GUARD_TRIP_TEXT), id='pre_5356_replan'),
     pytest.param(WATCHER_ROTATION_PROMPT, id='watcher_rotation'),
+    pytest.param(
+        census_verifier_prompt(GUARD_TRIP_TEXT, 'cat: x: No such file or directory'),
+        id='census_verifier',
+    ),
+    pytest.param(census_synthesis_prompt(GUARD_TRIP_TEXT), id='census_synthesis'),
 )
-"""The generation-7 harness prose prompts. Two carry a df_guard literal in
-their review free text, which must not count as this session's signal."""
+"""Harness prose prompts that open a session. All but the watcher rotation
+embed free text quoting signal literals, review text or another session's
+cluster, which must not count as this session's signal."""
 
 
 class TestHarnessInjectedTurnFilter:
@@ -2132,7 +2283,7 @@ class TestHarnessInjectedTurnFilter:
         # '## Context' + '## Conventions' is a common human-authored
         # markdown shape in this repo's own plans/ and docs/ prose. Treating
         # it as an anchor silently drops a genuine human correction from the
-        # gold user_corrections section -- the exact pathology the
+        # gold user_turns section -- the exact pathology the
         # instrument exists to prevent.
         text = (
             '## Context\n\nWe are debugging the merge worker.\n\n'
@@ -2277,9 +2428,9 @@ class TestHarnessInjectedTurnFilter:
         # The 77fb6617 shape: two continuation prompts around real dialogue.
         continuation = steward_continuation_prompt(tmp_path)
         records = [
-            _sdk_prompt(continuation),
+            sdk_prompt(continuation, entrypoint=None),
             _user_text('please fix the bug'),
-            _sdk_prompt(continuation),
+            sdk_prompt(continuation, entrypoint=None),
         ]
 
         turns = mod.iter_user_turns(records)
@@ -2292,20 +2443,20 @@ class TestHarnessInjectedTurnFilter:
         assert [t['text'] for t in turns] == [CENSUS_QUOTE_OF_THE_ESCALATION_PAYLOAD]
 
     def test_render_digest_steward_continuation_session_has_no_gold_section(self, tmp_path):
-        # The escalation summary's 'BLOCKED:' is a df_guard literal inside a
+        # The escalation summary's guard trip is a df_guard literal inside a
         # harness prompt, so it must not count: a continuation prompt in reify
         # session 8312381d (record 281) fired df_guard this way.
         prompt = steward_continuation_prompt(
-            tmp_path, summary='BLOCKED: merge gate refused the branch',
+            tmp_path, summary=GUARD_TRIP_TEXT,
         )
-        records = [_with_session_meta(_sdk_prompt(prompt)) for _ in range(2)]
+        records = [_with_session_meta(sdk_prompt(prompt, entrypoint=None)) for _ in range(2)]
 
         digest = mod.render_digest(records, agent_class='orchestrated-task')
 
         frontmatter_yaml, _ = _split_frontmatter(digest)
         meta = yaml.safe_load(frontmatter_yaml)
 
-        assert '## User Corrections' not in digest
+        assert USER_TURNS_HEADING not in digest
         assert meta['n_user_turns'] == 0
         assert meta['signal_counts'] == dict.fromkeys(mod.SIGNAL_COUNT_KEYS, 0)
 
@@ -2313,7 +2464,7 @@ class TestHarnessInjectedTurnFilter:
     def test_injected_prose_prompt_is_excluded_from_iter_user_turns(self, prompt):
         # The 16e1a37b / 2880c011 / 4aaf48b0 shape: the injected prompt is
         # the session's first user record.
-        records = [_sdk_prompt(prompt), _user_text('please fix the bug')]
+        records = [sdk_prompt(prompt, entrypoint=None), _user_text('please fix the bug')]
 
         turns = mod.iter_user_turns(records)
 
@@ -2322,13 +2473,13 @@ class TestHarnessInjectedTurnFilter:
     @pytest.mark.parametrize('prompt', INJECTED_PROSE_PROMPTS)
     def test_render_digest_injected_prose_prompt_session_has_no_gold_section(self, prompt):
         digest = mod.render_digest(
-            [_with_session_meta(_sdk_prompt(prompt))], agent_class='orchestrated-task',
+            [_with_session_meta(sdk_prompt(prompt, entrypoint=None))], agent_class='orchestrated-task',
         )
 
         frontmatter_yaml, _ = _split_frontmatter(digest)
         meta = yaml.safe_load(frontmatter_yaml)
 
-        assert '## User Corrections' not in digest
+        assert USER_TURNS_HEADING not in digest
         assert meta['n_user_turns'] == 0
         assert meta['signal_counts'] == dict.fromkeys(mod.SIGNAL_COUNT_KEYS, 0)
 
@@ -2429,7 +2580,7 @@ class TestHarnessInjectedTurnFilter:
             'tool_error', 'self_correct', 'not_found', 'df_guard', 'interrupt',
         }
         assert all(count == 0 for count in meta['signal_counts'].values())
-        assert '## User Corrections' not in digest
+        assert USER_TURNS_HEADING not in digest
         # n_user_turns inflation is gone: score_signals(all-zero counts, 0).
         assert meta['score'] == 0.0
         assert 'previous run was interrupted' not in body
@@ -2449,9 +2600,9 @@ class TestHarnessInjectedTurnFilter:
         frontmatter_yaml, body = _split_frontmatter(digest)
         meta = yaml.safe_load(frontmatter_yaml)
 
-        assert '## User Corrections' in digest
-        correction_lines = [line for line in body.splitlines() if line.startswith('- (turn')]
-        assert correction_lines == ['- (turn 3) This is wrong, please redo it.']
+        assert USER_TURNS_HEADING in digest
+        correction_lines = [line for line in body.splitlines() if line.startswith('- (record')]
+        assert correction_lines == ['- (record 3) This is wrong, please redo it.']
         assert 'previous run was interrupted' not in body
         assert '# Context' not in body
         assert meta['score'] == mod.score_signals(meta['signal_counts'], 1)
@@ -2505,7 +2656,7 @@ _TASK_NOTIFICATION_WITH_SIGNAL_LITERALS = (
     '<task-id>b2bc921b279ccc464</task-id>\n'
     '<status>completed</status>\n'
     '<summary>Background command "merge the branch" completed (exit code 1)</summary>\n'
-    '<result>BLOCKED: merge gate refused the branch\n'
+    f'<result>{GUARD_TRIP_TEXT}\n'
     '[Request interrupted by user for tool use]</result>\n'
     '</task-notification>'
 )
@@ -2576,7 +2727,7 @@ class TestNonHumanOriginFilter:
         frontmatter_yaml, body = _split_frontmatter(digest)
         meta = yaml.safe_load(frontmatter_yaml)
 
-        assert '## User Corrections' not in digest
+        assert USER_TURNS_HEADING not in digest
         assert meta['n_user_turns'] == 0
         assert meta['score'] == mod.score_signals(meta['signal_counts'], 0)
         assert '<task-notification>' not in body
@@ -2593,8 +2744,8 @@ class TestNonHumanOriginFilter:
         frontmatter_yaml, body = _split_frontmatter(digest)
         meta = yaml.safe_load(frontmatter_yaml)
 
-        correction_lines = [line for line in body.splitlines() if line.startswith('- (turn')]
-        assert correction_lines == [f'- (turn 1) {_GENUINE_CORRECTION}']
+        correction_lines = [line for line in body.splitlines() if line.startswith('- (record')]
+        assert correction_lines == [f'- (record 1) {_GENUINE_CORRECTION}']
         assert meta['n_user_turns'] == 1
 
     def test_df_guard_and_interrupt_ignore_a_task_notification_carrier(self):
@@ -2613,7 +2764,7 @@ class TestNonHumanOriginFilter:
     def test_non_human_origin_drops_the_records_tool_result_carrier_too(self):
         # Provenance is a property of the RECORD, so it filters every carrier
         # the record holds -- not only its user text.
-        content = 'BLOCKED: gate refused\nls: cannot access x: No such file or directory'
+        content = f'{GUARD_TRIP_TEXT}\nls: cannot access x: No such file or directory'
         stamped = [with_origin(_tool_result('tool-1', content), 'task-notification')]
         unstamped = [_tool_result('tool-1', content)]
 
@@ -2638,6 +2789,40 @@ class TestNonHumanOriginFilter:
 
         assert mod.iter_user_turns(records) == []
         assert detectors.classify_agent_class(_MAIN_DIR_PATH, records) == 'orchestrated-task'
+
+
+# ---------------------------------------------------------------------------
+# Headless-SDK prompt exclusion (task 6953): a prompt delivered to headless
+# `claude --print` (promptSource 'sdk', entrypoint 'sdk-cli') is excluded by
+# provenance alone, while a human turn typed into an SDK GUI client stays gold.
+# ---------------------------------------------------------------------------
+
+class TestHeadlessSdkPromptFilter:
+    def test_headless_prompts_are_excluded_and_dialogue_keeps_its_index(self):
+        gui_client_turn = sdk_prompt("what's the status of the PR?", entrypoint='sdk-ts')
+        typed_turn = {**_user_text('please fix the bug'), 'promptSource': 'typed', 'entrypoint': 'cli'}
+        records = [sdk_prompt(text) for text in UNMARKED_HEADLESS_SDK_PROMPT_TEXTS.values()]
+        records += [gui_client_turn, typed_turn]
+
+        turns = mod.iter_user_turns(records)
+
+        assert [(t['index'], t['text']) for t in turns] == [
+            (4, "what's the status of the PR?"),
+            (5, 'please fix the bug'),
+        ]
+
+    def test_render_digest_headless_prompt_session_has_no_gold_section(self):
+        records = [
+            _with_session_meta(sdk_prompt(f'{text}\n{GUARD_TRIP_TEXT}'))
+            for text in UNMARKED_HEADLESS_SDK_PROMPT_TEXTS.values()
+        ]
+
+        digest = mod.render_digest(records, agent_class='orchestrated-task')
+
+        meta = yaml.safe_load(_split_frontmatter(digest)[0])
+        assert USER_TURNS_HEADING not in digest
+        assert meta['n_user_turns'] == 0
+        assert meta['signal_counts'] == dict.fromkeys(mod.SIGNAL_COUNT_KEYS, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -2738,12 +2923,86 @@ class TestRunReviewPromptTurnFilter:
         assert mod.signal_counts(with_report) == mod.signal_counts(base)
 
 
+# ---------------------------------------------------------------------------
+# Client-rendered turn exclusion (task 7442): a turn the client composed from
+# a UI action -- an arg-less slash command, a local command's output echo, the
+# bare interrupt marker -- holds no prose a human typed, so it is not gold.
+# The interrupt marker stays an INTERRUPT signal and leaves the Interrupts
+# section only.
+# ---------------------------------------------------------------------------
+
+class TestClientRenderedTurnFilter:
+    @pytest.mark.parametrize('text', CLIENT_RENDERED_TURNS, ids=CLIENT_RENDERED_IDS)
+    def test_client_rendered_turn_is_excluded(self, text):
+        assert mod.iter_user_turns([_user_text(text)]) == []
+
+    def test_slash_command_with_typed_args_is_kept_verbatim(self):
+        turns = mod.iter_user_turns([_user_text(SLASH_COMMAND_WITH_ARGS_TURN)])
+
+        assert [t['text'] for t in turns] == [SLASH_COMMAND_WITH_ARGS_TURN]
+
+    def test_render_digest_heads_kept_turns_user_turns_not_user_corrections(self):
+        question = 'why did the lint run fail?'
+        records = [
+            _with_session_meta(_user_text(SLASH_COMMAND_WITH_ARGS_TURN)),
+            _with_session_meta(_user_text(question)),
+        ]
+
+        digest = mod.render_digest(records, agent_class='interactive')
+
+        frontmatter_yaml, body = _split_frontmatter(digest)
+        meta = yaml.safe_load(frontmatter_yaml)
+
+        assert '## User Turns' in body.splitlines()
+        assert 'User Corrections' not in digest
+        section_start = body.index('## User Turns')
+        assert body.index(SLASH_COMMAND_WITH_ARGS_TURN) > section_start
+        assert body.index(question) > section_start
+        assert meta['n_user_turns'] == 2
+
+    def test_genuine_correction_between_client_rendered_turns_keeps_its_index(self):
+        records = [
+            _user_text(SLASH_COMMAND_ARGLESS_TURN),
+            _user_text(_GENUINE_CORRECTION),
+            _user_text('[Request interrupted by user]'),
+        ]
+
+        turns = mod.iter_user_turns(records)
+
+        assert [(t['index'], t['text']) for t in turns] == [(1, _GENUINE_CORRECTION)]
+
+    def test_interrupt_beside_a_tool_result_is_no_gold_turn_but_one_interrupt(self):
+        record = _tool_result('tu-1', 'partial output')
+        record['message']['content'].append(_text('[Request interrupted by user for tool use]'))
+
+        assert mod.iter_user_turns([record]) == []
+        assert len(mod.iter_interrupts([record])) == 1
+
+    def test_render_digest_reflect_then_interrupt_session_has_no_gold_section(self):
+        records = [
+            _with_session_meta(_user_text(SLASH_COMMAND_ARGLESS_TURN)),
+            _with_session_meta(_user_text('[Request interrupted by user]')),
+        ]
+
+        digest = mod.render_digest(records, agent_class='interactive')
+
+        frontmatter_yaml, body = _split_frontmatter(digest)
+        meta = yaml.safe_load(frontmatter_yaml)
+
+        assert USER_TURNS_HEADING not in digest
+        assert '<command-name>' not in body
+        assert meta['n_user_turns'] == 0
+        assert meta['signal_counts']['interrupt'] == 1
+        assert '## Interrupts' in body
+        assert meta['score'] == mod.score_signals(meta['signal_counts'], 0)
+
+
 class TestRenderDigest:
     def test_includes_heading_for_each_present_signal_class(self):
         digest = mod.render_digest(_all_signals_records(), agent_class='interactive')
 
         for heading in (
-            'User Corrections', 'Error Neighborhoods', 'Self-Corrections',
+            mod.SECTION_HEADINGS['user_turns'], 'Error Neighborhoods', 'Self-Corrections',
             'Retry Loops', 'Not Found', 'Guard Trips', 'Interrupts',
         ):
             assert f'## {heading}' in digest, f'missing heading: {heading}'
@@ -2753,7 +3012,7 @@ class TestRenderDigest:
 
         digest = mod.render_digest(records, agent_class='interactive')
 
-        assert '## User Corrections' in digest
+        assert USER_TURNS_HEADING in digest
         for heading in (
             'Error Neighborhoods', 'Self-Corrections', 'Retry Loops',
             'Not Found', 'Guard Trips', 'Interrupts',
@@ -2770,9 +3029,26 @@ class TestRenderDigest:
         assert meta['cwd'] == _DIGEST_CWD
         assert meta['date'] == '2026-07-11'
         assert meta['agent_class'] == 'interactive'
-        # No transcript path given -> encoded_dir falls back to the mirror of
-        # session_registry.encode_cwd (every '/', '.' and '_' maps to '-').
+        # No transcript path given -> encoded_dir falls back to
+        # shared.session.records.encode_cwd (every '/', '.' and '_' maps to '-').
         assert meta['encoded_dir'] == '-home-leo-src-dark-factory'
+
+    # Observed on-disk ~/.claude/projects dir names, hard-coded as literals:
+    # an expected value computed by an encoder cannot catch that encoder's bug.
+    @pytest.mark.parametrize(('cwd', 'expected_dir'), [
+        ('/home/leo/src/dark-factory/.worktrees/2573', '-home-leo-src-dark-factory--worktrees-2573'),
+        ('/home/leo/src/warm-lanes/worktrees/_lane-39', '-home-leo-src-warm-lanes-worktrees--lane-39'),
+        ('/media/leo/data_lv_1/leo/reify-build', '-media-leo-data-lv-1-leo-reify-build'),
+    ])
+    def test_encoded_dir_fallback_matches_real_on_disk_dir_names(self, cwd, expected_dir):
+        records = [_with_session_meta(_user_text('hi'), cwd=cwd)]
+
+        digest = mod.render_digest(records, agent_class='interactive')
+
+        frontmatter_yaml, _ = _split_frontmatter(digest)
+        meta = yaml.safe_load(frontmatter_yaml)
+
+        assert meta['encoded_dir'] == expected_dir
 
     def test_encoded_dir_prefers_transcript_path_parent_dir_name(self, tmp_path):
         # An arbitrary dir name unrelated to cwd's mirror encoding, so a
@@ -2815,16 +3091,138 @@ class TestRenderDigest:
         assert meta['size_bytes'] == len(digest.encode('utf-8'))
 
 
+class TestItemRecordLabels:
+    """An item's (record N) is its record position in the transcript, not a user-turn ordinal (task 7439)."""
+
+    def test_not_found_in_a_session_with_no_user_turns_is_labelled_by_record(self):
+        records = [
+            _with_session_meta(_assistant(_tool_use('Read', {'file_path': '/x/missing.md'}, id='tu-r'))),
+            _with_session_meta(_tool_result('tu-r', 'File does not exist.', is_error=True)),
+        ]
+
+        digest = mod.render_digest(records, agent_class='interactive')
+
+        frontmatter_yaml, body = _split_frontmatter(digest)
+        meta = yaml.safe_load(frontmatter_yaml)
+        body_lines = body.splitlines()
+
+        assert meta['n_user_turns'] == 0
+        assert '- (record 1) [does not exist] File does not exist.' in body_lines
+        error_lines = body_lines[body_lines.index('## Error Neighborhoods') + 1:]
+        assert error_lines[0].startswith('- (record 1) Read(')
+
+    def test_every_indexed_section_labels_items_by_record_position(self):
+        digest = mod.render_digest(_all_signals_records(), agent_class='interactive')
+
+        _, body = _split_frontmatter(digest)
+        body_lines = body.splitlines()
+
+        for expected in (
+            '- (record 0) Please redo this, it is wrong.',
+            '- (record 3) [my mistake] My mistake, let me redo this.',
+            '- (record 9) [request interrupted by user] [Request interrupted by user for tool use]',
+            '- (record 8) [done_gate_missing_files] error: done_gate_missing_files -- cannot mark done',
+            '- (record 2) Bash({"command": "false"}) -> [exit 1] Exit code 1',
+            '- (record 7) [command not found] bash: foo: command not found',
+        ):
+            assert expected in body_lines, expected
+        assert '(turn ' not in digest
+
+    def test_designed_outcome_items_are_labelled_by_record_position(self):
+        digest = mod.render_digest(_designed_outcomes_only_records(), agent_class='interactive')
+
+        _, body = _split_frontmatter(digest)
+        body_lines = body.splitlines()
+        section = body_lines[body_lines.index('## Designed Outcomes') + 1:]
+        section_end = section.index('') if '' in section else len(section)
+        item_lines = [line for line in section[:section_end] if line.startswith('- ')]
+
+        assert len(item_lines) == 3
+        for line, prefix in zip(
+            item_lines, ('- (record 1) ', '- (record 3) ', '- (record 5) '), strict=True,
+        ):
+            assert line.startswith(prefix), line
+
+
+class TestScalarSignalExcerpts:
+    """A not-found, guard-trip or interrupt item shows the text around its match, not only the pattern (task 12665)."""
+
+    def test_guard_trip_line_states_the_refusal_reason(self):
+        records = [_with_session_meta(_tool_result('tu-g', GUARD_TRIP_TEXT))]
+
+        _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        excerpt = GUARD_TRIP_TEXT[:len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] {excerpt}...' in body.splitlines()
+
+    def test_trip_deep_in_a_long_line_is_excerpted_around_the_match(self):
+        content = 'x' * 5000 + ' <tool_use_error>Blocked: the stated reason ' + 'y' * 5000
+        col = content.lower().find(GUARD_TRIP_PATTERN)
+        records = [_with_session_meta(_tool_result('tu-g', content))]
+
+        frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        end = col + len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS
+        excerpt = content[col - mod.SIGNAL_EXCERPT_LEAD_CHARS:end]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] ...{excerpt}...' in body.splitlines()
+        assert yaml.safe_load(frontmatter_yaml)['truncated_items'] == 0
+
+    def test_trip_opening_a_long_line_is_clipped_only_at_the_end(self):
+        content = '<tool_use_error>Blocked: the stated reason ' + 'y' * 5000
+        records = [_with_session_meta(_tool_result('tu-g', content))]
+
+        _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        excerpt = content[:len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] {excerpt}...' in body.splitlines()
+
+    def test_trip_ending_a_window_wide_tail_is_clipped_only_at_the_start(self):
+        content = (
+            'x' * (mod.SIGNAL_EXCERPT_LEAD_CHARS + 1) + '<tool_use_error>Blocked:'
+            + 'y' * mod.SIGNAL_EXCERPT_TAIL_CHARS
+        )
+        records = [_with_session_meta(_tool_result('tu-g', content))]
+
+        _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] ...{content[1:]}' in body.splitlines()
+
+    def test_not_found_line_names_what_was_missing(self):
+        content = 'cat: /x/missing.md: No such file or directory'
+        records = [_with_session_meta(_tool_result('tu-nf', content))]
+
+        _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert f'- (record 0) [no such file or directory] {content}' in body.splitlines()
+
+
+class TestSourceTextIsNoGuardTrip:
+    """The census sighting at render level (task 13520): a diff line naming
+    'mark_blocked: AsyncMock' rendered as a Guard Trip."""
+
+    def test_a_session_whose_only_blocked_text_is_a_diff_renders_no_guard_trip(self):
+        diff = (
+            'diff --git a/orchestrator/tests/test_x.py b/orchestrator/tests/test_x.py\n'
+            '+def _reasons(mark_blocked: AsyncMock) -> list[str]:'
+        )
+        records = [_with_session_meta(_tool_result('tu-d', diff))]
+
+        frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert yaml.safe_load(frontmatter_yaml)['signal_counts']['df_guard'] == 0
+        assert f"## {mod.SECTION_HEADINGS['df_guard']}" not in body.splitlines()
+
+
 # ---------------------------------------------------------------------------
 # render_digest — 15KB soft-cap priority truncation. Over max_bytes, the
 # LOWEST-priority non-empty section is trimmed/dropped first (ascending
-# SECTION_PRIORITY), with gold (user_corrections) surviving longest — PRD
+# SECTION_PRIORITY), with gold (user_turns) surviving longest — PRD
 # Sec 7.2 "truncate lowest-signal sections last".
 # ---------------------------------------------------------------------------
 
 def _oversized_not_found_records(n=600):
     """One gold user-correction plus *n* not-found hits -- enough bytes to
-    exceed the default 15360-byte soft cap on its own."""
+    exceed the DEFAULT_MAX_BYTES soft cap on its own."""
     records = [_with_session_meta(_user_text('This approach is wrong, please redo it properly.'))]
     for i in range(n):
         records.append(_with_session_meta(
@@ -2853,10 +3251,10 @@ class TestRenderDigestTruncation:
     def test_default_cap_is_respected_and_gold_survives(self):
         digest = mod.render_digest(_oversized_not_found_records(), agent_class='interactive')
 
-        assert len(digest.encode('utf-8')) <= 15360
-        assert '## User Corrections' in digest
+        assert len(digest.encode('utf-8')) <= mod.DEFAULT_MAX_BYTES
+        assert USER_TURNS_HEADING in digest
         # truncation genuinely trimmed the low-signal section, not a no-op
-        assert digest.count('command not found') < 600
+        assert digest.count('[command not found]') < 600
 
     def test_max_bytes_override_is_honored(self):
         digest = mod.render_digest(
@@ -2864,7 +3262,7 @@ class TestRenderDigestTruncation:
         )
 
         assert len(digest.encode('utf-8')) <= 2048
-        assert '## User Corrections' in digest
+        assert USER_TURNS_HEADING in digest
 
     def test_lowest_priority_section_dropped_before_higher_priority(self):
         digest = mod.render_digest(
@@ -2872,14 +3270,45 @@ class TestRenderDigestTruncation:
         )
 
         assert len(digest.encode('utf-8')) <= 2048
-        assert '## User Corrections' in digest
+        assert USER_TURNS_HEADING in digest
         # Higher-priority not_found (only 3 hits, ~120 bytes) survives
         # completely untouched -- the trimmer never reaches it as long as
         # the lower-priority retry_loops section still has items to give.
-        assert digest.count('command not found') == 3
+        assert digest.count('[command not found]') == 3
         # Lowest-priority retry_loops (60 groups) is what absorbed the
         # truncation: fewer than all 60 groups survive.
         assert digest.count('Bash x3:') < 60
+
+
+class TestDefaultMaxBytes:
+    def test_default_max_bytes_is_the_prd_7_2_cap(self):
+        assert mod.DEFAULT_MAX_BYTES == 15360
+
+    def test_render_digest_defaults_to_the_module_cap(self):
+        records = _oversized_not_found_records()
+
+        default = mod.render_digest(records, agent_class='interactive')
+
+        assert default == mod.render_digest(
+            records, agent_class='interactive', max_bytes=mod.DEFAULT_MAX_BYTES,
+        )
+        assert default != mod.render_digest(
+            records, agent_class='interactive', max_bytes=mod.DEFAULT_MAX_BYTES - 1024,
+        )
+
+    def test_build_digest_defaults_to_the_module_cap(self, tmp_path):
+        path = _write_jsonl(tmp_path, _oversized_not_found_records())
+
+        assert mod.build_digest(path) == mod.build_digest(path, max_bytes=mod.DEFAULT_MAX_BYTES)
+
+    def test_cli_max_bytes_defaults_to_the_module_cap(self, tmp_path, capsys):
+        path = _write_jsonl(tmp_path, _oversized_not_found_records())
+
+        mod.main([str(path)])
+
+        assert capsys.readouterr().out == (
+            mod.build_digest(path, max_bytes=mod.DEFAULT_MAX_BYTES) + '\n'
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2888,15 +3317,15 @@ class TestRenderDigestTruncation:
 # point, so ONE oversized item (an enormous pasted user turn, a huge
 # tool_result echo, ...) can never evict every sibling section before
 # being popped itself. Capping is byte-wise and UTF-8-safe: the whole
-# digest budget is measured in UTF-8 bytes (_resolve_size_bytes, the 15360
-# soft cap), so a naive character-wise slice would not actually bound it
+# digest budget is measured in UTF-8 bytes (_resolve_size_bytes, the
+# DEFAULT_MAX_BYTES soft cap), so a naive character-wise slice would not actually bound it
 # for non-ASCII content, and a naive byte slice can split a multi-byte
 # codepoint mid-sequence.
 # ---------------------------------------------------------------------------
 
 def _oversized_user_correction_records():
     """One ORDINARY (non-briefing-shaped) human user turn whose text alone
-    exceeds the default 15360-byte soft cap, plus a genuine is_error
+    exceeds the DEFAULT_MAX_BYTES soft cap, plus a genuine is_error
     tool_result error neighborhood and a 'command not found' not-found
     hit. Deliberately NOT briefing-shaped: R2 (whole-item truncation
     eviction) is a distinct pathology from R1 (harness-turn exclusion), so
@@ -2917,7 +3346,7 @@ def _oversized_user_correction_records():
 
 class TestPerItemByteCap:
     def test_cap_item_returns_short_line_byte_identical(self):
-        line = '- (turn 0) short line, well under any cap'
+        line = '- (record 0) short line, well under any cap'
 
         capped = mod._cap_item(line, cap=2048)
 
@@ -2925,7 +3354,7 @@ class TestPerItemByteCap:
         assert mod.ITEM_TRUNCATION_MARKER not in capped
 
     def test_cap_item_truncates_oversized_line_with_marker(self):
-        line = '- (turn 0) ' + ('x' * 5000)
+        line = '- (record 0) ' + ('x' * 5000)
         cap = 2048
 
         capped = mod._cap_item(line, cap)
@@ -2947,7 +3376,7 @@ class TestPerItemByteCap:
         # much, so a 20KB pasted turn capped to 2KB looks identical to one
         # capped by 40 bytes. The two numbers must be internally
         # consistent, not decorative.
-        line = '- (turn 0) ' + ('x' * 5000)
+        line = '- (record 0) ' + ('x' * 5000)
         cap = 2048
 
         capped = mod._cap_item(line, cap)
@@ -2970,8 +3399,8 @@ class TestPerItemByteCap:
         # leaves room for -- the cap must hold anyway, for ASCII and
         # multi-byte alike, with no mojibake.
         for line in (
-            '- (turn 0) ' + ('x' * 5000),
-            '- (turn 0) ' + ('é→' * 2000),
+            '- (record 0) ' + ('x' * 5000),
+            '- (record 0) ' + ('é→' * 2000),
         ):
             for cap in (256, 500, 1024, 2048):
                 capped = mod._cap_item(line, cap)
@@ -2992,7 +3421,7 @@ class TestPerItemByteCap:
     def test_cap_item_truncates_multibyte_text_without_mojibake(self):
         # The cap is a BYTE cap -- naive slicing on a multi-byte-character
         # string must not split a codepoint into a replacement character.
-        line = '- (turn 0) ' + ('é→' * 2000)
+        line = '- (record 0) ' + ('é→' * 2000)
         cap = 500
 
         capped = mod._cap_item(line, cap)  # must not raise
@@ -3020,18 +3449,18 @@ class TestPerItemByteCap:
         # unambiguously RED before the per-item cap exists.
         assert body.strip() != ''
 
-        assert '## User Corrections' in digest
+        assert USER_TURNS_HEADING in digest
         assert '## Error Neighborhoods' in digest
         assert '## Not Found' in digest
-        assert len(digest.encode('utf-8')) <= 15360
+        assert len(digest.encode('utf-8')) <= mod.DEFAULT_MAX_BYTES
         assert mod.ITEM_TRUNCATION_MARKER in digest
 
     def test_gold_section_still_precedes_error_neighborhoods_under_cap(self):
         digest = mod.render_digest(_oversized_user_correction_records(), agent_class='interactive')
 
-        assert '## User Corrections' in digest
+        assert USER_TURNS_HEADING in digest
         assert '## Error Neighborhoods' in digest
-        assert digest.index('## User Corrections') < digest.index('## Error Neighborhoods')
+        assert digest.index(USER_TURNS_HEADING) < digest.index('## Error Neighborhoods')
 
 
 # ---------------------------------------------------------------------------
@@ -3072,7 +3501,7 @@ def _multiple_oversized_items_records():
 
 class TestTruncatedItemsFrontmatter:
     def test_truncated_items_is_zero_when_nothing_was_truncated(self):
-        # _all_signals_records() is well under the 15360 default cap, so
+        # _all_signals_records() is well under the DEFAULT_MAX_BYTES cap, so
         # nothing is truncated and the key must say so rather than be absent.
         digest = mod.render_digest(_all_signals_records(), agent_class='interactive')
 
@@ -3280,11 +3709,15 @@ class TestDesignedOutcomesSection:
 # Retry Loops designed-outcome annotation, RENDERED -- census 2026-08-26 R1
 # (task 4751). The annotation must report the designed count against the
 # group's TOTAL (never replacing it), and a group with zero designed results
-# must render byte-identically to the pre-4751 format so a genuine retry
-# storm's rendering is provably untouched.
+# and fewer than two distinct results (task 5968) must render byte-identically
+# to the pre-4751 format so a genuine unchanged retry storm's rendering is
+# provably untouched.
 # ---------------------------------------------------------------------------
 
-def _retry_item(count, designed_outcome_count=0, designed_outcomes=(), tool='Bash'):
+def _retry_item(
+    count, designed_outcome_count=0, designed_outcomes=(), tool='Bash',
+    distinct_result_count=1,
+):
     """One find_retry_loops group, shaped for _render_retry_loops."""
     return {
         'tool': tool,
@@ -3293,6 +3726,7 @@ def _retry_item(count, designed_outcome_count=0, designed_outcomes=(), tool='Bas
         'indices': list(range(count)),
         'designed_outcome_count': designed_outcome_count,
         'designed_outcomes': list(designed_outcomes),
+        'distinct_result_count': distinct_result_count,
     }
 
 
@@ -3388,19 +3822,78 @@ class TestRetryLoopAnnotationRendering:
         assert '[exit 124]' in line
 
 
-class TestRetryLoopAnnotationEndToEnd:
-    def _retry_block(self, records):
-        digest = mod.render_digest(records, agent_class='interactive')
-        frontmatter_yaml, body = _split_frontmatter(digest)
-        assert '## Retry Loops' in body
-        block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
-        return yaml.safe_load(frontmatter_yaml), block
+def _retry_loops_block(records):
+    """Render *records* through the public seam; return (frontmatter, the
+    '## Retry Loops' section body)."""
+    digest = mod.render_digest(records, agent_class='interactive')
+    frontmatter_yaml, body = _split_frontmatter(digest)
+    assert '## Retry Loops' in body
+    block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
+    return yaml.safe_load(frontmatter_yaml), block
 
+
+class TestRetryLoopResultChangeRendering:
+    _CLAUSE = '(3 distinct results)'
+
+    def test_sighting_line_carries_the_clause_left_of_the_signature(self):
+        loops = mod.find_retry_loops(_verify_after_write_records())
+
+        line = mod._render_retry_loops(loops)[0]
+
+        assert 'x3' in line
+        assert self._CLAUSE in line
+        assert line.index(self._CLAUSE) < line.index(f': {loops[0]["signature"]}')
+
+    def test_unchanged_storm_renders_the_preexisting_format_exactly(self):
+        # REGRESSION GUARD against the literal pre-4751 f-string: a genuine
+        # unchanged retry storm's line is untouched byte for byte.
+        item = mod.find_retry_loops(_unchanged_retry_records())[0]
+
+        line = mod._render_retry_loops([item])[0]
+
+        assert line == f"- {item['tool']} x{item['count']}: {item['signature']}"
+
+    def test_designed_and_distinct_annotations_render_together(self):
+        loops = mod.find_retry_loops(_two_rule_rotation_records())
+
+        line = mod._render_retry_loops(loops)[0]
+
+        assert (
+            '(3 designed-outcome results: '
+            '[exit 124] [watcher-rearm-declared], '
+            '[exit 124] [bounded-wait-ceiling])'
+        ) in line
+        assert '(2 distinct results)' in line
+
+    def test_clause_survives_the_per_item_byte_cap(self):
+        # The cap truncates from the RIGHT, so an input longer than any
+        # item may be has its signature eaten while the clause remains.
+        long_read = {**_TOPIC_READ, 'note': 'x' * (2 * mod.MAX_ITEM_BYTES)}
+        records = _verify_after_write_records(read_input=long_read)
+
+        _, block = _retry_loops_block(records)
+        line = next(ln for ln in block.splitlines() if _TOPIC_READ_TOOL in ln)
+
+        assert mod.ITEM_TRUNCATION_MARKER in line
+        assert 'x3' in line
+        assert self._CLAUSE in line
+
+    def test_rendered_digest_carries_the_clause(self):
+        records = _verify_after_write_records()
+        meta, block = _retry_loops_block(records)
+        line = next(ln for ln in block.splitlines() if 'get_memories_by_metadata' in ln)
+
+        assert self._CLAUSE in line
+        assert meta['signal_counts'] == mod.signal_counts(records)
+        assert meta['instrument_version'] == mod.DIGEST_INSTRUMENT_VERSION
+
+
+class TestRetryLoopAnnotationEndToEnd:
     def test_rearm_line_is_annotated_and_the_date_line_is_not(self):
         # The whole point of the census finding: one healthy rotation, two
         # groups, and only the one whose results were classified designed
         # says so. The date-check group's calls never errored at all.
-        _, block = self._retry_block(_watcher_rotation_records())
+        _, block = _retry_loops_block(_watcher_rotation_records())
 
         rearm_line = next(ln for ln in block.splitlines() if 'watcher-rearm' in ln)
         date_line = next(ln for ln in block.splitlines() if 'date -u' in ln)
@@ -3427,13 +3920,13 @@ class TestRetryLoopAnnotationEndToEnd:
         # wrong decision record. What this test does pin is that a bump would
         # PROPAGATE: the rendered frontmatter reports the live constant, not
         # a literal that could go stale behind it.
-        meta, _ = self._retry_block(_watcher_rotation_records())
+        meta, _ = _retry_loops_block(_watcher_rotation_records())
 
         assert meta['instrument_version'] == mod.DIGEST_INSTRUMENT_VERSION
 
     def test_signal_counts_are_unchanged_by_the_annotation(self):
         records = _watcher_rotation_records()
-        meta, _ = self._retry_block(records)
+        meta, _ = _retry_loops_block(records)
 
         assert meta['signal_counts'] == mod.signal_counts(records)
         assert meta['signal_counts']['tool_error'] == 0
@@ -3510,7 +4003,7 @@ class TestEmitConsistencyGuard:
             },
         }
         sections = {key: [] for key in mod.SECTION_PRIORITY}
-        sections['not_found'] = ['- (turn 0) command not found']
+        sections['not_found'] = ['- (record 0) command not found']
 
         mod._warn_if_body_evicted(meta, sections, max_bytes=15360)
 
@@ -3567,7 +4060,7 @@ class TestEmitConsistencyGuard:
 
         _, body = _split_frontmatter(digest)
         assert body.strip() != ''
-        assert '## User Corrections' in digest
+        assert USER_TURNS_HEADING in digest
         assert 'This is wrong, please redo it.' in digest
         assert '## Error Neighborhoods' in digest
         assert '## Not Found' in digest
@@ -3626,10 +4119,12 @@ class TestBuildDigestBoundary:
 
         digest = mod.build_digest(path)
 
-        for heading in ('User Corrections', 'Error Neighborhoods', 'Self-Corrections', 'Retry Loops'):
+        for heading in (
+            mod.SECTION_HEADINGS['user_turns'], 'Error Neighborhoods', 'Self-Corrections', 'Retry Loops',
+        ):
             assert f'## {heading}' in digest, f'missing heading: {heading}'
 
-        assert len(digest.encode('utf-8')) <= 15360
+        assert len(digest.encode('utf-8')) <= mod.DEFAULT_MAX_BYTES
 
         frontmatter_yaml, _ = _split_frontmatter(digest)
         meta = yaml.safe_load(frontmatter_yaml)
@@ -3662,10 +4157,10 @@ class TestMainCLI:
         captured = capsys.readouterr()
         assert ret == 0
         assert captured.out.startswith('---\n')
-        assert '## User Corrections' in captured.out
+        assert USER_TURNS_HEADING in captured.out
         # print() appends exactly one trailing newline beyond the digest
         # itself -- strip it before checking the digest's own soft cap.
-        assert len(captured.out.rstrip('\n').encode('utf-8')) <= 15360
+        assert len(captured.out.rstrip('\n').encode('utf-8')) <= mod.DEFAULT_MAX_BYTES
 
     def test_agent_class_flag_overrides_frontmatter_class(self, tmp_path, capsys):
         path = _write_jsonl(tmp_path, _boundary_records())

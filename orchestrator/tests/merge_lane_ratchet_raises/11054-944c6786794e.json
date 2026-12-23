@@ -1,0 +1,30 @@
+{
+  "task_id": "11054",
+  "reason": "\u03c33 amendments: observation.py::_blocker gains the GLOBAL_LEG blocker for a red whose only checks are global lint or type legs, and culprit_scan.py takes a tree's failure evidence from a check that failed both runs (_FailedRun, _confirmed); plans/merge-pool-batches-prd.md task \u03c33 review",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/culprit_scan.py",
+      "baseline": 160,
+      "current": 161
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py",
+      "baseline": 44,
+      "current": 45
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py::_blocker",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6440,
+      "current": 6442
+    }
+  ]
+}

@@ -55,12 +55,16 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from _git_fixtures import seed_repo
 from _merge_lane_census import census_for
+from _merge_lane_fakes import lane_scene_config
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — copied from
@@ -68,23 +72,10 @@ from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a bare git repository with a single commit on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """Create a temporary git repository with an initial commit."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -105,7 +96,7 @@ def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
 
 @pytest.fixture
 def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=git_repo, git=git_config)
+    return lane_scene_config(git_repo, git_config)
 
 
 class _FakeEscalationQueue:
@@ -119,7 +110,7 @@ class _FakeEscalationQueue:
         self._seq = 0
         self.submitted: list = []
 
-    def has_open_l1(self, task_id: str) -> bool:  # noqa: ARG002
+    def has_open_l1(self, task_id: str) -> bool:
         return self._open_l1
 
     def make_id(self, task_id: str) -> str:
@@ -497,7 +488,7 @@ class _FakeEventStore:
     def __init__(self) -> None:
         self.emitted: list = []
 
-    def emit(self, event_type, *, task_id=None, phase=None, data=None, **kw):  # noqa: ARG002
+    def emit(self, event_type, *, task_id=None, phase=None, data=None, **kw):
         self.emitted.append({'event_type': event_type, 'task_id': task_id, 'data': data or {}})
 
 
@@ -555,8 +546,8 @@ class TestBufferOwnedRequestFreshAndRequeueRegression:
 class TestCoalescedTwinFutureAndObservability:
     """The coalesced twin's Future is defensively resolved to a benign
     ``already_merged`` MergeOutcome (so no hypothetical waiter hangs) and a
-    ``merge_coalesced`` observability event is emitted (task 2852
-    step-6/step-7).
+    ``merge_deduplicated`` observability event (``merge_coalesced`` before
+    task 9152) is emitted (task 2852 step-6/step-7).
 
     RED until step-7 GREEN extends ``the intake's re-entrant coalesce`` — the
     step-5 drop-only version resolves no future and emits no event.
@@ -581,7 +572,7 @@ class TestCoalescedTwinFutureAndObservability:
         assert twin.result.done(), 'no (hypothetical) waiter on the twin future may hang'
         assert twin.result.result().status == 'already_merged'
 
-    async def test_twin_drain_emits_exactly_one_merge_coalesced_event(
+    async def test_twin_drain_emits_exactly_one_merge_deduplicated_event(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
         from orchestrator.event_store import EventType
@@ -599,9 +590,9 @@ class TestCoalescedTwinFutureAndObservability:
 
         worker._intake.buffer_owned_request(twin)
 
-        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_coalesced]
+        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_deduplicated]
         assert len(coalesced) == 1, (
-            f'expected exactly one merge_coalesced event, got: {fake_es.emitted!r}'
+            f'expected exactly one merge_deduplicated event, got: {fake_es.emitted!r}'
         )
         assert coalesced[0]['data']['source'] == 'duplicate_submission'
         assert coalesced[0]['task_id'] == twin.task_id
@@ -742,7 +733,7 @@ class TestCoalesceNeverResolvesALiveRequestsFuture:
             f'benign twin: {blob!r}'
         )
 
-    async def test_live_original_redrain_still_emits_merge_coalesced(
+    async def test_live_original_redrain_still_emits_merge_deduplicated(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
         """Observability must not regress just because the future resolution is
@@ -760,9 +751,9 @@ class TestCoalesceNeverResolvesALiveRequestsFuture:
 
         self._drive_live_original(worker, req)
 
-        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_coalesced]
+        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_deduplicated]
         assert len(coalesced) == 1, (
-            f'expected exactly one merge_coalesced event, got: {fake_es.emitted!r}'
+            f'expected exactly one merge_deduplicated event, got: {fake_es.emitted!r}'
         )
         assert coalesced[0]['data']['source'] == 'live_original_redrain', (
             f'a wedge must not be countable as a benign duplicate_submission '
@@ -817,9 +808,9 @@ class TestCoalesceNeverResolvesALiveRequestsFuture:
             f'the live-original branch must escalate for a wrapping {shape} too: '
             f'{fake_eq.submitted!r}'
         )
-        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_coalesced]
+        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_deduplicated]
         assert [e['data']['source'] for e in coalesced] == ['live_original_redrain'], (
-            f'unexpected merge_coalesced events: {coalesced!r}'
+            f'unexpected merge_deduplicated events: {coalesced!r}'
         )
 
     async def test_coalesced_live_request_still_trips_merge_request_stuck(

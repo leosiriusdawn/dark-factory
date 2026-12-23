@@ -30,10 +30,12 @@ Design contracts (see plan.json design_decisions for rationale):
   orchestration wrapper.  This keeps the matcher pure/testable and avoids
   action-at-a-distance.
 - submit_or_dedupe() is exactly resolve_dedupe_parent() (the two gates and
-  the scan; writes nothing) followed by attach_or_submit() (the TOCTOU guard
-  and the write).  submit_or_dedupe_off_loop() composes the same two halves
-  with the scan on a worker thread; only the read may hop, and the rationale
-  block above it is the one home for why.
+  the scan; writes nothing), then attach_to_parent() (the fold; False when
+  the parent is gone, the TOCTOU guard), otherwise queue.submit() read back
+  through observed_submit_response().  submit_or_dedupe_off_loop() composes
+  the same halves with the scan on a worker thread; the rationale block above
+  it is the one home for why.  escalation/filing.py::EscalationFiler calls
+  the same two halves inside its own worker-thread critical section.
 - Cross-task: get_pending() scans all tasks, so infra fan-out (same
   summary from 30 task_ids simultaneously) collapses into a single parent.
 - Cross-LEVEL folding never happens (task 3236): find_dedupe_parent
@@ -41,8 +43,8 @@ Design contracts (see plan.json design_decisions for rationale):
   different consumers by contract (L0 → steward, L1 →
   escalation-watcher-auto, L2 → human), so folding across them would
   hand the record to the wrong consumer.  Note this is orthogonal to the
-  born-at-L2 dedupe bypass in server._submit_or_dedupe, which is keyed on
-  SEVERITY: a level-1 filing carries severity='blocking' and therefore
+  born-at-L2 dedupe bypass in escalation/filing.py::EscalationFiler, which is
+  keyed on SEVERITY: a level-1 filing carries severity='blocking' and therefore
   does route through this matcher.
 """
 
@@ -50,11 +52,12 @@ from __future__ import annotations
 
 __all__ = [
     'DedupeConfig',
-    'attach_or_submit',
+    'attach_to_parent',
     'compute_content_fingerprint',
     'content_fingerprint_key',
     'file_or_fold_l1',
     'find_dedupe_parent',
+    'folded_response',
     'gate_backlog_fingerprint_key',
     'resolve_dedupe_parent',
     'submit_or_dedupe',
@@ -293,14 +296,21 @@ def gate_backlog_fingerprint_key(esc: Escalation) -> str | None:
     )
 
 
-def _default_summary_key(esc: Escalation) -> tuple[str, ...]:
-    """Default key fn: wraps summary_dedupe_key for the key_fn=None path.
+def _default_fold_key(esc: Escalation) -> str | tuple[str, ...]:
+    """Default key fn for the key_fn=None path: a declared failure_signature, else the summary prefix.
 
-    This wrapper is resolved at the find_dedupe_parent use-site (not stored as
+    A record declaring a (non-empty) ``failure_signature`` keys on that str;
+    any other record keys on ``summary_dedupe_key(esc.summary)``, a tuple.  A
+    str never equals a tuple, so a signed record folds only with another record
+    declaring the same signature, and unsigned records fold exactly as they did
+    before signatures existed (S2 PRD C4).
+
+    This function is resolved at the find_dedupe_parent use-site (not stored as
     a dataclass default) to avoid the descriptor-binding gotcha with bare
-    function defaults on dataclass fields.  The result is identical to calling
-    summary_dedupe_key(esc.summary) directly.
+    function defaults on dataclass fields.
     """
+    if esc.failure_signature:
+        return esc.failure_signature
     return summary_dedupe_key(esc.summary)
 
 
@@ -312,7 +322,8 @@ class DedupeConfig:
     - enabled         : True  — dedupe is on by default.
     - window_secs     : 600.0 — 10-minute look-back window.
     - categories      : ('infra_issue',) — only fold infra noise.
-    - key_fn          : None  — use summary_dedupe_key (default, infra path).
+    - key_fn          : None  — use _default_fold_key (default, infra path):
+                        a declared failure_signature, else summary_dedupe_key.
 
     The ``infra_dedupe_*`` field names are historical; the config is
     general-purpose.  Use ``DedupeConfig.for_recon()`` for the recon
@@ -321,16 +332,17 @@ class DedupeConfig:
     (see ``for_gate_backlog``'s docstring for why).
 
     ``key_fn`` is resolved at the ``find_dedupe_parent`` use-site: None maps
-    to ``_default_summary_key`` (wrapping ``summary_dedupe_key``).  Storing
-    None rather than the function directly avoids the dataclass
-    descriptor-binding gotcha and keeps the default path byte-identical to
-    the pre-A7a implementation.
+    to ``_default_fold_key`` (a declared failure_signature, else
+    ``summary_dedupe_key``).  Storing None rather than the function directly
+    avoids the dataclass descriptor-binding gotcha, and the default path for a
+    record without a failure_signature stays byte-identical to the pre-A7a
+    implementation.
     """
 
     infra_dedupe_enabled: bool = True
     infra_dedupe_window_secs: float = 600.0
     infra_dedupe_categories: tuple[str, ...] = ('infra_issue',)
-    key_fn: KeyFn | None = None  # None => _default_summary_key (summary prefix key)
+    key_fn: KeyFn | None = None  # None => _default_fold_key (failure_signature, else summary prefix key)
 
     @classmethod
     def for_content_fingerprint(cls, category: str) -> DedupeConfig:
@@ -473,8 +485,8 @@ def find_dedupe_parent(
       steward, L1 → escalation-watcher-auto, L2 → human), so folding an L1
       into an L0 parent would hand the record to the wrong consumer.
     - ``key_fn(parent) == key_fn(candidate)`` where key_fn is resolved from
-      ``config.key_fn`` (None → ``_default_summary_key`` wrapping
-      ``summary_dedupe_key``).
+      ``config.key_fn`` (None → ``_default_fold_key``: a declared
+      ``failure_signature``, else ``summary_dedupe_key``).
     - Age filter: ``(now - parsed(parent.timestamp)) <= window_secs``, UNLESS
       ``config.infra_dedupe_window_secs`` is ``float('inf')`` (unbounded) in
       which case the age filter is skipped entirely.  Parent timestamps are
@@ -501,8 +513,8 @@ def find_dedupe_parent(
     # raises OverflowError.
     window = None if unbounded else timedelta(seconds=config.infra_dedupe_window_secs)
 
-    # Resolve the key function: None sentinel -> default summary-prefix key.
-    _key_fn: KeyFn = config.key_fn if config.key_fn is not None else _default_summary_key
+    # Resolve the key function: None sentinel -> default fold key.
+    _key_fn: KeyFn = config.key_fn if config.key_fn is not None else _default_fold_key
 
     candidate_key = _key_fn(candidate)
     # Falsy key (None fingerprint, empty tuple, empty string) — never match to
@@ -592,67 +604,42 @@ def resolve_dedupe_parent(
     return find_dedupe_parent(queue, esc, config, now=now)
 
 
-def attach_or_submit(
-    queue: EscalationQueue,
-    esc: Escalation,
-    parent_id: str | None,
-) -> dict[str, Any]:
-    """Fold *esc* into *parent_id*, or submit it as a record of its own.
+def attach_to_parent(queue: EscalationQueue, parent_id: str, esc: Escalation) -> bool:
+    """Fold *esc* into the pending record *parent_id*; False when that parent is no longer pending.
 
-    The WRITE half of ``submit_or_dedupe``.  It is HANDED the parent id rather
-    than finding one, which is what makes the find schedulable independently
-    of the write.
-
-    TOCTOU guard: ``attach_dedupe_child`` returns ``None`` when the parent was
-    resolved/archived between the find and this call; in that case fall
-    through to ``queue.submit()`` so the escalation is never dropped.  A
-    ``parent_id`` that has gone stale since it was resolved is therefore
-    SAFE input, not a caller error — which is precisely what lets the find run
-    on another thread, or in another process.
-
-    Response shapes (identical to server._submit_or_dedupe).  ``level`` is on
-    EVERY branch, so the documented "echo confirms the level landed" contract
-    holds no matter which one a caller lands on:
-    - Queued:        ``{'id': esc_id, 'status': 'queued', 'level': <persisted>}``
-    - Auto-resolved/dismissed (the record was NOT pending after the write —
-      e.g. a concurrent sweep won the race): ``{'id', 'status', 'resolution',
-      'resolved_by', 'level'}``.  See ``queue.observed_submit_response``: the
-      response reports observed post-write state, never write intent.
-    - Unpersisted: ``{'id', 'status': 'accepted_unpersisted', 'persist_check',
-      'level'}`` when the post-write re-read could not confirm the write, so the
-      filer keeps driving its blocked task rather than standing down.  What that
-      status does and does not claim, and the ``persist_check`` verdicts, are
-      stated once in
-      ``escalation/src/escalation/queue.py::observed_submit_response`` (task
-      5368).  The part local to THIS gate: the filer's re-file is bounded by
-      ``escalate_blocker``'s docstring and the role prompt, NOT here — a repeat
-      folds only when ``resolve_dedupe_parent`` hands this function a parent,
-      so on any category the config does not fold each repeat mints a fresh
-      record.
-    - Dedup-skipped: ``{'id': parent_id, 'status': 'dedup_skipped',
-                        'parent_id': parent_id, 'child_id': esc.id,
-                        'level': esc.level}``
-      (the id/parent/child keys are deliberately unchanged — they are already
-      explicit that the filing folded into another record; ``level`` is
-      additive.  It is the CHILD's level, which since task 3236 equals the
-      parent's: ``find_dedupe_parent`` requires ``parent.level ==
-      candidate.level``, so no extra read is needed to report it.)
+    The WRITE half of the fold.  It is HANDED the parent id rather than
+    finding one, which is what makes the find schedulable independently of
+    the write.  ``attach_dedupe_child`` answers ``None`` when the parent was
+    resolved/archived between the find and this call (or never existed), so
+    a stale *parent_id* is SAFE input: the caller falls through to a submit
+    of its own and the escalation is never dropped.
     """
-    # NOTE: the post-write response is shaped by observed_submit_response, not
-    # by a hardcoded 'queued' — see that function's docstring.
-    if parent_id is not None and queue.attach_dedupe_child(parent_id, esc.id, child_severity=esc.severity) is not None:
-        return {
-            'id': parent_id,
-            'status': 'dedup_skipped',
-            'parent_id': parent_id,
-            'child_id': esc.id,
-            # Level-scoped folding (task 3236) means the parent's level is
-            # the child's, so echoing esc.level costs no extra read and
-            # keeps the 'level' key present on every response branch.
-            'level': esc.level,
-        }
-    esc_id = queue.submit(esc)
-    return observed_submit_response(queue, esc_id, fallback_level=esc.level)
+    return queue.attach_dedupe_child(parent_id, esc.id, child_severity=esc.severity) is not None
+
+
+def folded_response(parent_id: str, child_id: str, level: int) -> dict[str, Any]:
+    """The ``dedup_skipped`` response; ``escalation/filing.py::Folded`` returns it too.
+
+    The id/parent/child keys are deliberately unchanged — they already say the
+    filing folded into another record.  ``level`` is the CHILD's, which since
+    task 3236 equals the parent's (``find_dedupe_parent`` requires
+    ``parent.level == candidate.level``), so no extra read is needed and the
+    ``level`` key is on every response branch.
+    """
+    return {
+        'id': parent_id,
+        'status': 'dedup_skipped',
+        'parent_id': parent_id,
+        'child_id': child_id,
+        'level': level,
+    }
+
+
+def _fold_or_submit(queue: EscalationQueue, esc: Escalation, parent_id: str | None) -> dict[str, Any]:
+    """Fold *esc* into *parent_id* when it is still pending, else submit it; see :func:`submit_or_dedupe`."""
+    if parent_id is not None and attach_to_parent(queue, parent_id, esc):
+        return folded_response(parent_id, esc.id, esc.level)
+    return observed_submit_response(queue, queue.submit(esc), fallback_level=esc.level)
 
 
 def submit_or_dedupe(
@@ -664,11 +651,29 @@ def submit_or_dedupe(
     """Submit *esc* to *queue* or fold it into an existing pending parent.
 
     The central gated orchestration wrapper, and exactly the composition of
-    its two halves: ``resolve_dedupe_parent`` (the gates and the scan — a pure
-    READ) then ``attach_or_submit`` (the TOCTOU guard and the write).  Each
-    half carries its own contract; this function adds no policy of its own, so
-    for the gate ordering read the first and for the four response shapes read
-    the second rather than a copy here.
+    its halves: ``resolve_dedupe_parent`` (the gates and the scan — a pure
+    READ), then ``attach_to_parent`` (the fold), otherwise ``queue.submit``
+    read back through ``queue.observed_submit_response``.  A parent gone
+    stale between the read and the fold makes ``attach_to_parent`` answer
+    False, so the filing falls through to its own submit and is never dropped.
+
+    Response shapes.  ``level`` is on EVERY branch, so the documented "echo
+    confirms the level landed" contract holds whichever one a caller lands on:
+    - Queued:        ``{'id': esc_id, 'status': 'queued', 'level': <persisted>}``
+    - Auto-resolved/dismissed (the record was NOT pending after the write —
+      e.g. a concurrent sweep won the race): ``{'id', 'status', 'resolution',
+      'resolved_by', 'level'}``.  The response reports observed post-write
+      state, never write intent.
+    - Unpersisted: ``{'id', 'status': 'accepted_unpersisted', 'persist_check',
+      'level'}`` when the post-write re-read could not confirm the write, so the
+      filer keeps driving its blocked task rather than standing down.  What that
+      status does and does not claim is stated once in
+      ``escalation/src/escalation/queue.py::observed_submit_response`` (task
+      5368).  A repeat folds only when ``resolve_dedupe_parent`` finds a parent,
+      so on any category the config does not fold each repeat mints a fresh
+      record.
+    - Dedup-skipped: ``{'id': parent_id, 'status': 'dedup_skipped',
+      'parent_id': parent_id, 'child_id': esc.id, 'level': esc.level}``.
 
     Recon (A7b) calls THIS function directly with ``DedupeConfig.for_recon()``
     instead of ``queue.submit()``, routing through the same gate + TOCTOU logic
@@ -676,7 +681,7 @@ def submit_or_dedupe(
 
     *now* is forwarded to ``find_dedupe_parent`` for deterministic testing.
     """
-    return attach_or_submit(queue, esc, resolve_dedupe_parent(queue, esc, config, now=now))
+    return _fold_or_submit(queue, esc, resolve_dedupe_parent(queue, esc, config, now=now))
 
 
 def file_or_fold_l1(
@@ -760,9 +765,21 @@ def file_or_fold_l1(
 
 
 # WHY THE READ HOPS, AND WHY THE WRITE BESIDE IT DOES NOT.  This is the single
-# home for both halves of that boundary; `server.py::get_pending_escalations`
-# and `tests/test_write_path_scans_off_loop.py` point here rather than
-# restating it.
+# home for both halves of that boundary for THIS function;
+# `server.py::get_pending_escalations` and
+# `tests/test_write_path_scans_off_loop.py` point here rather than restating it.
+#
+# THE MCP DOOR NO LONGER COMES THROUGH HERE.  `escalate_info` and
+# `escalate_blocker` file through `escalation/filing.py::EscalationFiler`, which
+# runs the dedup read, the fold and the write together in ONE worker thread
+# under the subject lock, so neither half touches the loop and no same-subject
+# sibling can slip into a yield point between them.  The lock is per subject
+# while the Fingerprint fold is cross-task (``get_pending`` scans every task),
+# so a same-key filing about a DIFFERENT task can still race it; that costs at
+# most the one missed fold described below.  Since S1 beta no production
+# caller remains: the server's own filers (the storm reports and the
+# workflowless-cancel L1) file through the same door.  S1 omega deletes this
+# function.
 #
 # THE READ.  This server has no process of its own:
 # `orchestrator/src/orchestrator/harness.py::Harness._start_escalation_server`
@@ -772,32 +789,22 @@ def file_or_fold_l1(
 # read path applies unchanged here (the scan is the same one), and it grows
 # with LIFETIME escalation count rather than with the pending set.
 #
-# THE WRITE, which deliberately stays on the caller's thread.  `queue.submit`
-# fires `_notify_callback` (queue.py, inside `submit`), wired in production to
-# `harness.py::Harness._on_escalation`, whose body is
-# `self._escalation_events.get(task_id).set()` over a
-# `dict[str, asyncio.Event]` built in `Harness.__init__`.  `asyncio.Event.set()`
-# is NOT thread-safe: called from a worker thread it reaches `loop.call_soon`
-# with no self-pipe write, so the waiting workflow/steward's wake-up is delayed
-# indefinitely, and under `loop.set_debug(True)` it raises `RuntimeError` —
-# which `submit`'s own `except Exception` around the callback swallows to a
-# WARNING.  That is a SILENTLY dropped workflow wake-up, i.e. a stranded
-# blocked task, on the hottest path in the system.  The same argument covers
-# `submit_resolved`, `attach_dedupe_child` and `add_members_to_l2`.
-#
-# Moving the write therefore needs that wake made thread-safe FIRST.  The
-# pattern already exists one method away — `harness.py::_schedule_coro_threadsafe`
-# solves exactly this problem for the coroutine half, `_on_escalation_resolved`
-# — but has never been applied to the `event.set()` half, and doing so is a
-# change to the orchestrator harness's hot callback with its own tests.  Its
-# own task.
+# THE WRITE, which stays on the caller's thread here.  `queue.submit`
+# fires the queue's notify callback, wired in production to
+# `harness.py::Harness._on_escalation`, which sets an `asyncio.Event` and is
+# safe only on the loop's thread.  The harness registers it with `deliver_on`
+# its loop (`escalation/src/escalation/callback_delivery.py`), so a submit
+# from a worker thread posts the wake to the loop rather than running it on
+# that thread.  That premise for keeping the write here is gone; whether THIS
+# function's write should hop too is task 14097's open question.
 #
 # What the yield point between the two halves costs here is ONE missed fold: a
 # same-key sibling submitted in the window mints its own pending record instead
 # of folding.  `find_dedupe_parent`'s contract already tolerates that (a miss
 # costs a duplicate, never corruption), and it is already reachable from the
 # other writer PROCESSES against the same queue root.  A parent that
-# disappears in the window is covered by `attach_or_submit`'s TOCTOU guard.
+# disappears in the window makes `attach_to_parent` answer False, and the
+# filing falls through to its own submit.
 async def submit_or_dedupe_off_loop(
     queue: EscalationQueue,
     esc: Escalation,
@@ -814,4 +821,4 @@ async def submit_or_dedupe_off_loop(
     to use: recon (A7b) and the fused-memory middlewares call it directly.
     """
     parent_id = await asyncio.to_thread(resolve_dedupe_parent, queue, esc, config, now)
-    return attach_or_submit(queue, esc, parent_id)
+    return _fold_or_submit(queue, esc, parent_id)

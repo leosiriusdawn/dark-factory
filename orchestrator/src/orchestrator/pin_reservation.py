@@ -1,11 +1,15 @@
-"""Pin reservations: the head lock-blocked pin's claim on its modules (task 6040).
+"""Pin reservations: the head lock-blocked pinned-tier candidates' claim on their modules (task 6040).
 
 An operator pin decides WHICH task runs next, but before this module a pinned
 task blocked by a module lock earned nothing while it waited: every module
 that freed up could be taken by whoever scored next, so the pin could starve
-indefinitely on a hot file.  The head lock-blocked pin(s) now hold a PIN
-RESERVATION — an ordinary entry on the lock table's park stacks, at a rank
-band that sits strictly above every priority tier and is ordered by
+indefinitely on a hot file.  The first lock-blocked pinned-tier candidates
+now hold a PIN RESERVATION, still capped by ``pin_reservation_max_active``.
+A pinned-tier candidate is a pinned task or an unfinished prerequisite of one
+(task 9939, plans/priority-at-later-gates-prd.md D7).  Inherited
+prerequisites compete for the reservation in pin order; they do not each get
+one.  A pin reservation is an ordinary entry on the lock table's park stacks,
+at a rank band that sits strictly above every priority tier and is ordered by
 pin_order.  Everything else falls out of the existing park machinery:
 
 - a pin reservation SHADOWS any fairness park, critical included, and the
@@ -30,13 +34,11 @@ it borrows through a fairness park.
 
 A pin reservation lives only while its owner may hold parks: pending, with no
 dependency known to be unsatisfied (esc-6040-7 D1/D2).  Park GC expires it on
-the tick the owner leaves that state, with an owner-state reason.  When the pin
-phase releases one, the owner completes the fairness parks its skips earned
-only if it is still a dispatch candidate.
+the tick the owner leaves that state, with an owner-state reason.
 
 This module holds the vocabulary and policy only — rank, source, blocker
-naming, release reasons, the ``pin_blocked`` cadence — and imports nothing
-from the scheduler.
+naming, release reasons, the ``pin_blocked`` cadence, the head count
+(:class:`PinHeads`) — and imports nothing from the scheduler.
 """
 
 from __future__ import annotations
@@ -45,7 +47,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from orchestrator.config import PRIORITY_RANK, PRIORITY_TIERS, coerce_tier
+from shared.task_priorities import PRIORITY_RANK, PRIORITY_TIERS
+
+from orchestrator.config import coerce_tier
 
 #: Width of the pin rank band.  Pin ranks occupy ``[-_PIN_RANK_SPAN, -1]``,
 #: strictly below the best tier rank (0).
@@ -62,7 +66,8 @@ class PinOrder:
     every tier rank, and a lower pin_order is a better rank.  A negative
     pin_order clamps to 0, and pin orders at or past ``_PIN_RANK_SPAN - 1``
     all tie at rank -1 — a tie only matters if two such pins reserve one key
-    at once, where the earlier install then blocks the later one (INV-3).
+    at once, and tied pin ranks resolve by the park key's id tie-break
+    (``orchestrator/src/orchestrator/lock_table.py::_ParkKey``, INV-3).
     ``from_rank`` is the inverse: it answers the in-band pin order of a rank.
     """
 
@@ -116,7 +121,7 @@ def priority_payload(
 
 
 class ReservationSource(StrEnum):
-    """Why a park exists: an operator pin, or the automatic fairness machinery.
+    """Why a park exists: an operator pin, or a tier-ranked park (reserve_now and the like).
 
     Carried as ``data.source`` on every ``reservation_*`` event.  It is DERIVED
     from the park's rank, never stored beside it, so it cannot disagree with
@@ -151,10 +156,20 @@ def rank_payload(rank: int) -> dict[str, str | int]:
 
 
 class BlockerKind(StrEnum):
-    """How a module refuses a requester: a live holder, or an active park."""
+    """How a module refuses a requester: a writer holding it, a sealed holder, or an active park.
+
+    HELD is a key held by a writer.  SEALED is a key held by a sealed attempt
+    the requester is not built on (plans/start-on-queued-work-prd.md section 5.1).
+    """
 
     HELD = 'held'
+    SEALED = 'sealed'
     PARKED = 'parked'
+
+    @property
+    def holds(self) -> bool:
+        """Whether the blocker's owner holds the key, rather than reserving it by a park."""
+        return self is not BlockerKind.PARKED
 
 
 @dataclass(frozen=True, order=True)
@@ -185,6 +200,31 @@ class PinReleaseReason(StrEnum):
     DETERMINISTIC = 'deterministic'
     DISPLACED = 'pin_displaced'
     DISABLED = 'pin_reservations_disabled'
+
+
+class PinHeads:
+    """The heads of one pin phase: the first lock-blocked reservable pinned-tier candidates, up to the cap.
+
+    *reservable* lists the non-deterministic pinned-tier candidates in rank
+    order.  A candidate keeping the reservation the bound left it (deferred by
+    the host-load hold, or refused by its own plan) also counts as a head.
+    """
+
+    def __init__(self, reservable: Iterable[str], *, cap: int) -> None:
+        self.reservable: tuple[str, ...] = tuple(reservable)
+        self._cap = cap
+        self._count = 0
+
+    def admit(self, task_id: str) -> bool:
+        """Whether lock-blocked *task_id* is a head, counting it when it is."""
+        if task_id not in self.reservable or self._count >= self._cap:
+            return False
+        self._count += 1
+        return True
+
+    def keep(self) -> None:
+        """Count a candidate that keeps the pin reservation it already holds."""
+        self._count += 1
 
 
 def pin_release_reason(

@@ -949,3 +949,84 @@ the `test_recon_amend_tool_advertisement.py` premise tests: the skill that perfo
 deployment, and `config.yaml`'s `mem0_update:` block returns to fully-commented. §4's code block
 above shows the original single-entry defaults; read it as the design as first shipped, not the
 current values.
+
+### Addendum 2026-12 — metadata-only writes advance `updated_at` (task 4898)
+
+Superseded, for `updated_at` only: §5(b)'s list of what a metadata-only write avoids, which named
+the `updated_at` rewrite, and §5(d)'s bullet "the metadata-only arm … leaves `updated_at`
+untouched". `Mem0Backend.set_payload`, `delete_payload` and `overwrite_payload` now stamp
+`updated_at` in mem0's own format (`datetime.now(UTC).isoformat()`).
+
+Why: `updated_at` is read as a freshness signal by "what changed since T" checks, and an untouched
+value hid metadata-only edits from them. Evidence: reify Mem0 record `12cb03b2`, whose recon
+annotation `x_recon_recurrence_2026_08_23_run_7555069f` left `updated_at` stale.
+
+Still holds: no re-embed, no mem0 history row, and one backend write per route. The delete-keys
+route stays a single Qdrant request (a batch of the key delete and the stamp).
+
+Consequence for readers: `updated_at == created_at` used to mean "content never amended"; it now
+means "never amended in any way". A reader that treats a differing `updated_at` as an amendment
+(e.g. the task-7117 census) now counts metadata-only patches too. mem0's history table still
+records content changes alone, so it remains the record of content amendments.
+
+The new reading holds only for writes made after task 4898 deployed. The stamp is not backfilled,
+so a metadata-only patch made before then (`12cb03b2`'s included) is still invisible in
+`updated_at`.
+
+### Addendum 2026-12 — a parent's text is frozen (task 7163)
+
+**Ruling.** Leo, 2026-10-19, ruling 5d: a Mem0 record that has live children (records whose
+`metadata.parent_id` names it) never has its TEXT rewritten in place. Its sightings and amendments
+were judged against that text, so rewriting it silently changes what they attest to. Evidence: the
+write-triage soak's correctness analysis, at the gitignored main-checkout path
+`data/write-triage-soak-2026-10-19/correctness-analysis-2026-10-19.md` §2, found 34 parents
+edited after a child attached; `05ba0405` was rewritten to "tool verified working".
+
+**The gate.** `services/memory_mutations.py::MemoryMutations.update_memory` refuses a content amend
+of a record with children. It runs after the existence read and before metadata validation and
+journaling, on the content arm only, through `list_child_ids` (one count, plus a scroll only when
+the count is non-zero). A truncated scan refuses too. The refusal is RETURNED as
+`ParentContentAmendRefused` with `child_ids`, `truncated` and `remedy`, like `MemoryNotFound`, so
+it leaves no journal row, backend write or event. It is unconditional, as delete's child gate is.
+Metadata-only updates are unaffected.
+
+**The remedy.** Write the correction as a new record: `add_memory` with
+`metadata.supersedes=[<id>]`. Task 7156's `services/supersession_mark.py` then stamps the
+superseded record with `x_superseded_by` through a metadata-only patch, which the gate admits.
+
+**The redaction escape.** `redaction=True` lets a secret or a leaked fragment be cut out of a
+parent. `content_amend_contract.is_removal_only` checks it mechanically on every record: the new
+text is the stored text with spans removed, an interior cut is replaced by `[REDACTED]` or
+`[REDACTED: <label>]`, and nothing is added (`RedactionAddsText` otherwise). A redaction of a
+parent is logged at WARNING with its children, agent, reason and the number of characters cut. Its
+journal row carries `redaction=True` and `redaction_removed_chars` and no `content_before`, because
+that pre-image is the secret being removed. The count shows the scale of the cut, head and tail cuts
+included, without carrying any removed text.
+
+**Callers audited.** Every in-repo caller of `update_memory` is metadata-only except two that pass
+content. `scripts/sweep_uuid_prefixes.py` already reports a returned refusal per record.
+`fused-memory/scripts/amend_stale_resume_cwd_records.py` is verify-only: both of its targets are
+demoted to `skip:verify_only` before any write, so no write is reachable. One more script writes
+content without calling `update_memory`: `fused-memory/scripts/tag_cgl_eta_rehome_scope.py` writes
+the raw backend over a one-shot population that is already tagged, so it is inert. None of the
+three changes.
+
+**History erase (task 13874).** mem0 keeps every text of a record in its history database
+(`persist_history` defaults on): the ADD row's new text, and both texts of each UPDATE, the
+redaction's own UPDATE included. So the secret is in `history.db` before any redaction, and
+skipping mem0's update would not remove it. A redaction therefore writes through
+`fused-memory/src/fused_memory/backends/mem0_client.py::Mem0Backend.redact`. After mem0's update,
+it sets to NULL every text of that record's history rows except the redacted text. It does this on
+its own connection with `secure_delete` on, so the freed bytes are zeroed rather than left in the
+file's free space (`fused-memory/src/fused_memory/backends/mem0_history.py::erase_history_text`).
+The rows themselves stay, with their events and timestamps, but the record's earlier texts are no
+longer recoverable from history. An in-memory history (`persist_history` off) never reaches disk
+and is left alone. A failed or timed-out erase (`HistoryEraseFailed`, or a `TimeoutError` naming
+`erase_history_text`, after which the worker thread may still complete it) leaves the live record
+already redacted; the erase is idempotent, so repeating the same redaction finishes it. Out of
+scope, so the removed text may still be on disk in: Qdrant's own storage residue; history rows of
+other records that may copy the same secret; the write journal
+(`data/reconciliation/write_journal.db`), whose `add_memory` row keeps the first 200 characters of
+the original `content` and whose earlier non-redaction `update_memory` rows keep `content` and
+`content_before`; and the unlinked blocks of `history.db`'s rollback journal (it runs in DELETE
+journal mode), which held the erased pages' pre-images.

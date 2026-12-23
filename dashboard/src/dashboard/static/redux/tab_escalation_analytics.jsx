@@ -1,10 +1,16 @@
 /* Escalation Analytics tab — Origin / Lifespan / Workflow lifecycle panels.
  *
- * No JS test runner for .jsx in this project (see scheduler_drawer.jsx
- * comment) — but the pure decisions lifted OUT of this file are covered
- * by `node --test` under dashboard/tests/js/. Wiring contracts are
- * verified via Python tests in
- * dashboard/tests/test_tab_escalation_analytics.py.
+ * Its render decisions are exercised in a jsdom window by
+ * dashboard/tests/js/render_escalation_analytics.test.mjs (the panels, the window
+ * toggle, the flow slot), dashboard/tests/js/jsx_render.test.mjs (the
+ * open-item pinning chip) and dashboard/tests/js/jsx_render_quality.test.mjs
+ * (regime markers on the time charts); the pure decisions lifted OUT of this
+ * file are covered by `node --test` under dashboard/tests/js/.
+ *
+ * Each panel body is a module-scope render function memoised on the content of
+ * its arguments; value_memo.js's header states the contract those bodies
+ * obey. The StatTiles and the corpus-age caption read the clock, so they stay
+ * outside every body.
  *
  * Load order: tabs.jsx → tab_escalation_analytics.jsx → app.jsx
  * Export:     window.DF_TABS.EscalationAnalyticsTab  (additive mutation of
@@ -22,9 +28,13 @@ const { plainDatum } = window.DF_DATUM;
 const {
   resolutionSegments, corpusAgeCaption, openInHistoryOver, windowedEscPerDone,
 } = window.DF_ESCALATION_VIEWS;
+// Regime markers placed on a date-label axis, drawn by charts.jsx::MarkedChart.
+const { dateLabelMarks } = window.DF_CHART_MARKS;
 // The persisted UI-preference hooks — persisted_state.js.
 const { createPersistedHooks } = window.DF_PERSISTED_STATE;
 const { usePersistedState, useOpenSet } = createPersistedHooks(React);
+// Content-keyed memo of a panel body — value_memo.js.
+const { useValueMemo } = window.DF_VALUE_MEMO.createValueMemo(React);
 
 // Every number this tab renders arrives on one endpoint, and the path is the
 // lookup key into DF_DATA.__receipt (data.js keys one receipt per polled
@@ -40,7 +50,11 @@ const { LifecycleFlowDiagram } = window.DF_ESC_FLOW || {};
 // the payload's own `generated_at` clock, NEVER Date.now() — that keeps the
 // frontend window consistent with the server's clock (which threads a
 // single resolve_now() through the whole aggregation) and immune to
-// browser-clock skew. 'all' means no cutoff at all.
+// browser-clock skew. 'all' means no cutoff at all. EscalationAnalyticsTab
+// computes the cutoff date once per render and hands the panels that date, not
+// generated_at: the corpus walk moves generated_at every minute while the
+// cutoff changes once a day, so the panels' memo keys follow what the slicing
+// actually reads.
 
 const _WINDOW_DAYS = { '7d': 7, '28d': 28 };
 
@@ -56,10 +70,9 @@ function windowCutoffDate(generatedAt, win) {
 }
 
 // Filters a `{date: value}` object (e.g. daily_by_source, churn_daily) down
-// to keys on/after the window cutoff. 'all' (or an unresolvable cutoff)
-// returns the object unchanged.
-function sliceDailyByWindow(dailyObj, generatedAt, win) {
-  const cutoff = windowCutoffDate(generatedAt, win);
+// to keys on/after `cutoff` (windowCutoffDate's result). A null cutoff ('all',
+// or an unresolvable one) returns the object unchanged.
+function sliceDailyByWindow(dailyObj, cutoff) {
   if (!cutoff || !dailyObj) return dailyObj || {};
   const out = {};
   for (const date of Object.keys(dailyObj)) {
@@ -70,9 +83,8 @@ function sliceDailyByWindow(dailyObj, generatedAt, win) {
 
 // Filters an array of date-bearing rows (samples/flow_daily/esc_per_done_daily
 // — shapes vary, so the caller supplies `dateOf` to extract the date string)
-// down to rows on/after the window cutoff.
-function sliceRowsByWindow(rows, generatedAt, win, dateOf) {
-  const cutoff = windowCutoffDate(generatedAt, win);
+// down to rows on/after `cutoff`.
+function sliceRowsByWindow(rows, cutoff, dateOf) {
   if (!cutoff || !rows) return rows || [];
   return rows.filter(row => dateOf(row) >= cutoff);
 }
@@ -95,67 +107,16 @@ function dateToIsoWeekKey(dateStr) {
   return `${isoYear}-W${String(week).padStart(2, '0')}`;
 }
 
-// Filters a `{week: value}` object (tier_weekly) down to weeks on/after the
-// window cutoff's own week. 'all' (or an unresolvable cutoff) returns the
-// object unchanged.
-function sliceWeeklyByWindow(weeklyObj, generatedAt, win) {
-  const cutoffDate = windowCutoffDate(generatedAt, win);
-  const cutoffWeek = cutoffDate && dateToIsoWeekKey(cutoffDate);
+// Filters a `{week: value}` object (tier_weekly) down to weeks on/after
+// `cutoff`'s own week. A null cutoff returns the object unchanged.
+function sliceWeeklyByWindow(weeklyObj, cutoff) {
+  const cutoffWeek = cutoff && dateToIsoWeekKey(cutoff);
   if (!cutoffWeek || !weeklyObj) return weeklyObj || {};
   const out = {};
   for (const week of Object.keys(weeklyObj)) {
     if (week >= cutoffWeek) out[week] = weeklyObj[week];
   }
   return out;
-}
-
-// ── Regime-marker overlay ──
-//
-// charts.jsx's primitives (LineChart/StackedAreaChart) plot points at evenly
-// spaced x (index-based) with fixed padding padL=38/padR=12, and have no
-// vertical-marker support — charts.jsx is not modified (see design
-// decisions). RegimeMarkers renders vertical lines + labels as an
-// absolutely-positioned overlay keyed off the same `labels` array the chart
-// itself renders, so the two line up regardless of the chart's
-// ResizeObserver-driven width.
-const _CHART_PAD_L = 38, _CHART_PAD_R = 12;
-
-function RegimeMarkers({ labels, markers }) {
-  if (!markers || markers.length === 0 || !labels || labels.length < 2) return null;
-  const n = labels.length;
-  return (
-    <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
-      {markers.map((m, i) => {
-        const idx = labels.indexOf(m.date);
-        if (idx === -1) return null;
-        const frac = idx / (n - 1);
-        const left = `calc(${_CHART_PAD_L}px + ${frac} * (100% - ${_CHART_PAD_L + _CHART_PAD_R}px))`;
-        return (
-          <div key={i} style={{ position: 'absolute', left, top: 0, bottom: 20 }}>
-            <div style={{ height: '100%', borderLeft: '1px dashed var(--fg-3)' }} />
-            <span style={{
-              position: 'absolute', top: 0, left: 3, fontSize: 9, color: 'var(--fg-3)',
-              whiteSpace: 'nowrap', transform: 'translateY(-2px)',
-            }}>{m.label}</span>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-// TimeChart wraps a chart primitive with the RegimeMarkers overlay. Every
-// time-axis chart in the panels below (Origin's filings StackedAreaChart,
-// the Lifespan ECDF, Workflow's churn/esc-per-done LineCharts) renders
-// through this wrapper so regime markers appear consistently everywhere
-// without charts.jsx itself needing marker support.
-function TimeChart({ labels, markers, children }) {
-  return (
-    <div style={{ position: 'relative' }}>
-      {children}
-      <RegimeMarkers labels={labels} markers={markers} />
-    </div>
-  );
 }
 
 // ── Origin panel ──
@@ -180,8 +141,12 @@ const _RESOLUTION_CLASS_COLORS = {
   'stale-strand': C.PALETTE.warn,
 };
 
-function OriginPanel({ origin, win, generatedAt, regimeMarkers }) {
-  const daily = sliceDailyByWindow(origin.daily_by_source, generatedAt, win);
+function OriginPanel({ origin, cutoff, regimeMarkers }) {
+  return useValueMemo(escOriginBody, origin, cutoff, regimeMarkers);
+}
+
+function escOriginBody(origin, cutoff, regimeMarkers) {
+  const daily = sliceDailyByWindow(origin.daily_by_source, cutoff);
   const dates = Object.keys(daily).sort();
 
   // Rank sources by total windowed filings; top-N get their own stack, the
@@ -222,9 +187,9 @@ function OriginPanel({ origin, win, generatedAt, regimeMarkers }) {
         Origin — filings by source
       </div>
       {stacks.length > 0 && (
-        <TimeChart labels={dates} markers={regimeMarkers}>
+        <C.MarkedChart marks={dateLabelMarks(dates, regimeMarkers)}>
           <C.StackedAreaChart stacks={stacks} labels={dates} countAxis formatX={fmtDateTime} />
-        </TimeChart>
+        </C.MarkedChart>
       )}
       <table className="tbl" style={{ marginTop: 10 }}>
         <thead>
@@ -272,9 +237,15 @@ function OriginPanel({ origin, win, generatedAt, regimeMarkers }) {
 // vertical 6h freshness marker, an open-items list ranked by pending age,
 // and a render-when-present filed→triaged→resolved segment block (2555
 // forward-compat).
-const _RESOLVER_TIERS = ['human', 'cascade', 'auto-watcher', 'steward', 'reaper-sweep', 'unknown', 'other-auto'];
+// Mirrors escalation/src/escalation/classify.py::RESOLVER_TIERS, in its order
+// (dashboard/tests/test_resolver_tier_vocabulary_mirror.py checks it).
+const _RESOLVER_TIERS = ['human-ruled', 'attended-seat', 'cascade', 'auto-watcher', 'steward', 'reaper-sweep', 'unknown', 'other-auto'];
+// Outside C.PALETTE: no PALETTE hue clears the adjacent-pair CVD and
+// normal-vision checks against both neighbours, human-ruled and cascade.
+const _ATTENDED_SEAT_COLOR = 'oklch(0.62 0.14 60)';
 const _TIER_COLORS = {
-  human: C.PALETTE.ok,
+  'human-ruled': C.PALETTE.ok,
+  'attended-seat': _ATTENDED_SEAT_COLOR,
   cascade: C.PALETTE.accent,
   'auto-watcher': C.PALETTE.info,
   steward: C.PALETTE.accent2,
@@ -284,7 +255,7 @@ const _TIER_COLORS = {
 };
 
 // Any resolver tier the backend emits that isn't in the whitelist above
-// (e.g. a future addition to escalation.classify.classify_resolver_tier, or
+// (e.g. a future addition to escalation.classify.resolver_tier, or
 // a parse anomaly) folds into 'other-auto' rather than being dropped.
 // LifespanPanel's ECDF and WorkflowPanel's 100%-normalized stack both
 // iterate _RESOLVER_TIERS only — an un-folded unknown tier would silently
@@ -294,48 +265,10 @@ function resolverTierKey(tier) {
   return _RESOLVER_TIERS.includes(tier) ? tier : 'other-auto';
 }
 
-function LifespanPanel({ lifespan, win, generatedAt }) {
+// The tiles stay outside the memo: StatTile reads the clock.
+function LifespanPanel({ lifespan, cutoff }) {
+  const body = useValueMemo(escLifespanBody, lifespan, cutoff);
   const levels = Object.keys(lifespan.percentiles_by_level || {}).sort();
-  // lifespan.samples rows are [date, tier, level, secs] — date is date(resolved_at).
-  const samples = sliceRowsByWindow(lifespan.samples || [], generatedAt, win, row => row[0]);
-
-  // Log-spaced ECDF threshold grid: ~60s .. ~30d (2,592,000s). Even spacing in
-  // log-space lets the (index-spaced) LineChart primitive read as a log-x
-  // axis without charts.jsx needing log-scale support.
-  const GRID_STEPS = 24;
-  const logLo = Math.log(60), logHi = Math.log(2592000);
-  const grid = Array.from({ length: GRID_STEPS }, (_, i) => Math.exp(logLo + ((logHi - logLo) * i) / (GRID_STEPS - 1)));
-  const gridLabels = grid.map(fmtUptime);
-
-  // Vertical 6h (21600s) freshness marker — the grid index whose threshold
-  // lands nearest 21600, rendered via the same overlay technique as
-  // RegimeMarkers/TimeChart (a synthetic single-marker array).
-  const BREACH_SECS = 21600;
-  let breachIdx = 0;
-  for (let i = 1; i < grid.length; i++) {
-    if (Math.abs(grid[i] - BREACH_SECS) < Math.abs(grid[breachIdx] - BREACH_SECS)) breachIdx = i;
-  }
-  const breachMarker = [{ date: gridLabels[breachIdx], label: '6h' }];
-
-  const secsByTier = {};
-  for (const row of samples) {
-    const tier = resolverTierKey(row[1]), secs = row[3];
-    (secsByTier[tier] = secsByTier[tier] || []).push(secs);
-  }
-  const series = _RESOLVER_TIERS
-    .filter(t => (secsByTier[t] || []).length > 0)
-    .map(t => {
-      const sorted = [...secsByTier[t]].sort((a, b) => a - b);
-      const n = sorted.length;
-      return {
-        key: t,
-        color: _TIER_COLORS[t] || C.PALETTE.fg3,
-        values: grid.map(threshold => sorted.filter(s => s <= threshold).length / n),
-      };
-    });
-
-  const openItems = [...(lifespan.open_items || [])].sort((a, b) => b.age_secs - a.age_secs);
-
   return (
     <div style={{ marginBottom: 18 }}>
       <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
@@ -363,14 +296,64 @@ function LifespanPanel({ lifespan, win, generatedAt }) {
           />
         )}
       </div>
+      {body}
+    </div>
+  );
+}
+
+// The ECDF chart, the downsample caption, the open-items table and the triage
+// line.
+function escLifespanBody(lifespan, cutoff) {
+  // lifespan.samples rows are [date, tier, level, secs] — date is date(resolved_at).
+  const samples = sliceRowsByWindow(lifespan.samples || [], cutoff, row => row[0]);
+
+  // Log-spaced ECDF threshold grid: ~60s .. ~30d (2,592,000s). Even spacing in
+  // log-space lets the (index-spaced) LineChart primitive read as a log-x
+  // axis without charts.jsx needing log-scale support.
+  const GRID_STEPS = 24;
+  const logLo = Math.log(60), logHi = Math.log(2592000);
+  const grid = Array.from({ length: GRID_STEPS }, (_, i) => Math.exp(logLo + ((logHi - logLo) * i) / (GRID_STEPS - 1)));
+  const gridLabels = grid.map(fmtUptime);
+
+  // Vertical 6h (21600s) freshness marker — the grid index whose threshold
+  // lands nearest 21600, drawn by the same overlay as the regime markers (a
+  // synthetic single-marker array).
+  const BREACH_SECS = 21600;
+  let breachIdx = 0;
+  for (let i = 1; i < grid.length; i++) {
+    if (Math.abs(grid[i] - BREACH_SECS) < Math.abs(grid[breachIdx] - BREACH_SECS)) breachIdx = i;
+  }
+  const breachMarker = [{ date: gridLabels[breachIdx], label: '6h' }];
+
+  const secsByTier = {};
+  for (const row of samples) {
+    const tier = resolverTierKey(row[1]), secs = row[3];
+    (secsByTier[tier] = secsByTier[tier] || []).push(secs);
+  }
+  const series = _RESOLVER_TIERS
+    .filter(t => (secsByTier[t] || []).length > 0)
+    .map(t => {
+      const sorted = [...secsByTier[t]].sort((a, b) => a - b);
+      const n = sorted.length;
+      return {
+        key: t,
+        color: _TIER_COLORS[t] || C.PALETTE.fg3,
+        values: grid.map(threshold => sorted.filter(s => s <= threshold).length / n),
+      };
+    });
+
+  const openItems = [...(lifespan.open_items || [])].sort((a, b) => b.age_secs - a.age_secs);
+
+  return (
+    <>
       {series.length > 0 && (
         <>
           <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>
             Resolution-time ECDF by resolver tier (log-x; dashed line = 6h freshness)
           </div>
-          <TimeChart labels={gridLabels} markers={breachMarker}>
+          <C.MarkedChart marks={dateLabelMarks(gridLabels, breachMarker)}>
             <C.LineChart series={series} labels={gridLabels} formatY={v => `${Math.round(v * 100)}%`} formatX={v => v} />
-          </TimeChart>
+          </C.MarkedChart>
         </>
       )}
       {lifespan.samples_downsampled && (
@@ -427,7 +410,7 @@ function LifespanPanel({ lifespan, win, generatedAt }) {
           {' '}(n={lifespan.triage_segments.count})
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -437,8 +420,12 @@ function LifespanPanel({ lifespan, win, generatedAt }) {
 // an action-mix donut, churn/throughput time charts, and a reserved mount
 // seam for ζ's lifecycle-flow diagram (depends on δ).
 
-function WorkflowPanel({ project, workflow, terminal, win, generatedAt, regimeMarkers }) {
-  const tierWeekly = sliceWeeklyByWindow(workflow.tier_weekly, generatedAt, win);
+function WorkflowPanel({ project, workflow, terminal, cutoff, regimeMarkers }) {
+  return useValueMemo(escWorkflowBody, project, workflow, terminal, cutoff, regimeMarkers);
+}
+
+function escWorkflowBody(project, workflow, terminal, cutoff, regimeMarkers) {
+  const tierWeekly = sliceWeeklyByWindow(workflow.tier_weekly, cutoff);
   const weeks = Object.keys(tierWeekly).sort();
   const weekTotals = weeks.map(w => Object.values(tierWeekly[w] || {}).reduce((s, n) => s + n, 0));
 
@@ -474,10 +461,10 @@ function WorkflowPanel({ project, workflow, terminal, win, generatedAt, regimeMa
   }));
   const totalActions = actionEntries.reduce((s, [, count]) => s + count, 0);
 
-  const churnDaily = sliceDailyByWindow(workflow.churn_daily, generatedAt, win);
+  const churnDaily = sliceDailyByWindow(workflow.churn_daily, cutoff);
   const churnDates = Object.keys(churnDaily).sort();
 
-  const escPerDoneDaily = sliceRowsByWindow(workflow.esc_per_done_daily || [], generatedAt, win, row => row.date);
+  const escPerDoneDaily = sliceRowsByWindow(workflow.esc_per_done_daily || [], cutoff, row => row.date);
   // A null ratio means done == 0 that day (no task completed), or that the
   // project's runs.db could not be read (workflow.done_counts_read false), so
   // escalations per done is undefined rather than zero. It is passed straight
@@ -491,7 +478,7 @@ function WorkflowPanel({ project, workflow, terminal, win, generatedAt, regimeMa
     { project, doneCountsRead: workflow.done_counts_read, rows: escPerDoneDaily },
   ]);
 
-  const flowDaily = sliceRowsByWindow(workflow.flow_daily || [], generatedAt, win, row => row.date);
+  const flowDaily = sliceRowsByWindow(workflow.flow_daily || [], cutoff, row => row.date);
 
   return (
     <div style={{ marginBottom: 18 }}>
@@ -515,14 +502,14 @@ function WorkflowPanel({ project, workflow, terminal, win, generatedAt, regimeMa
       {churnDates.length > 0 && (
         <>
           <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Churn — same-task re-filings within 24h</div>
-          <TimeChart labels={churnDates} markers={regimeMarkers}>
+          <C.MarkedChart marks={dateLabelMarks(churnDates, regimeMarkers)}>
             <C.LineChart
               series={[{ key: 'churn', color: C.PALETTE.bad, values: churnDates.map(d => churnDaily[d] || 0) }]}
               labels={churnDates}
               countAxis
               formatX={fmtDateTime}
             />
-          </TimeChart>
+          </C.MarkedChart>
         </>
       )}
       {epdDates.length > 0 && (
@@ -530,13 +517,13 @@ function WorkflowPanel({ project, workflow, terminal, win, generatedAt, regimeMa
           <div style={{ fontSize: 10, color: 'var(--fg-3)', margin: '10px 0 4px' }}>
             Escalations filed per task done{escPerDone.ratio === null && ` — ${escPerDone.absentReason}`}
           </div>
-          <TimeChart labels={epdDates} markers={regimeMarkers}>
+          <C.MarkedChart marks={dateLabelMarks(epdDates, regimeMarkers)}>
             <C.LineChart
               series={[{ key: 'ratio', color: C.PALETTE.accent, values: escPerDoneDaily.map(row => row.ratio) }]}
               labels={epdDates}
               formatX={fmtDateTime}
             />
-          </TimeChart>
+          </C.MarkedChart>
         </>
       )}
       {/* ζ lifecycle flow diagram / mini-Sankey — origin → level → tier →
@@ -561,11 +548,12 @@ function EscalationAnalyticsTab({ projectFilter }) {
 
   const [openMap, toggle] = useOpenSet(projectIds, true, 'df.open.escanalytics');
   const [win, setWin] = usePersistedState('df.escanalytics.window', '28d');
-  // Shared across every project's date-axis charts via TimeChart (Origin's
+  // Shared across every project's date-axis charts via MarkedChart (Origin's
   // filings chart, Workflow's churn/esc-per-done charts) — regime markers
   // are a single cross-project timeline, not per-project data. Lifespan's
   // only chart is the threshold-axis ECDF, so it doesn't consume these.
   const regimeMarkers = analytics.regime_markers || [];
+  const cutoff = windowCutoffDate(analytics.generated_at, win);
 
   return (
     <div style={{ position: 'relative' }}>
@@ -592,23 +580,13 @@ function EscalationAnalyticsTab({ projectFilter }) {
             open={!!openMap[p.project]}
             onToggle={() => toggle(p.project)}
           >
-            <OriginPanel
-              origin={p.origin}
-              win={win}
-              generatedAt={analytics.generated_at}
-              regimeMarkers={regimeMarkers}
-            />
-            <LifespanPanel
-              lifespan={p.lifespan}
-              win={win}
-              generatedAt={analytics.generated_at}
-            />
+            <OriginPanel origin={p.origin} cutoff={cutoff} regimeMarkers={regimeMarkers} />
+            <LifespanPanel lifespan={p.lifespan} cutoff={cutoff} />
             <WorkflowPanel
               project={p.project}
               workflow={p.workflow}
               terminal={p.terminal}
-              win={win}
-              generatedAt={analytics.generated_at}
+              cutoff={cutoff}
               regimeMarkers={regimeMarkers}
             />
           </ProjectGroup>

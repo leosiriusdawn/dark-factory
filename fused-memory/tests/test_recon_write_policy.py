@@ -18,6 +18,7 @@ fixtures from ``test_task_write_agent_id.py`` and live further down this file.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -27,13 +28,21 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from _census_helpers import census_lines
 from _fm_helpers import LoopFreedomProbe, as_async_run_git
 from shared.task_metadata import _BLESSED_METADATA_KEYS, parse_metadata
+from shared.task_transitions import ActorClass
 
 import fused_memory.services.live_workflow_detector as detector_module
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import recon_write_policy
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
+
+pytestmark = pytest.mark.medium
 
 # Recon-stage agent_id used by the interceptor boundary tests (P1/P2/P3) —
 # matches test_task_write_agent_id.py's AGENT_ID so the recon-stage
@@ -144,23 +153,20 @@ def _async_detector(result: bool):
     return _fake
 
 
-def _capturing_async_detector(captured: dict, result: bool = False):
-    """Kwarg-capturing async ``is_workflow_live_for_task`` spy returning *result*."""
+def _install_capturing_detector(monkeypatch, result: bool = False) -> dict:
+    """Replace Gate 2's async ``is_workflow_live_for_task`` with a spy returning *result*.
+
+    Returns the dict the spy fills with the ``args`` and ``kwargs`` of its last call.
+    """
+    captured: dict = {}
+
     async def _spy(*args, **kwargs):
         captured['args'] = args
         captured['kwargs'] = kwargs
         return result
 
-    return _spy
-
-
-_SCHEMA_WARNING = 'task_metadata.schema_warning'
-
-
-def _discard_lines(caplog, source: str) -> list[str]:
-    """The census lines that name *source* as the reader that discarded metadata."""
-    messages = (r.getMessage() for r in caplog.records)
-    return [m for m in messages if _SCHEMA_WARNING in m and f'source={source}' in m]
+    monkeypatch.setattr(recon_write_policy, 'is_workflow_live_for_task', _spy)
+    return captured
 
 
 # ---------------------------------------------------------------------------
@@ -377,12 +383,7 @@ class TestCheckGate2LiveWorkflow:
         live_workflow_detector.ORCH_LIVE_INELIGIBLE_STATUSES) — otherwise a
         live orchestrator elsewhere in the project would falsely flag a
         terminal/deferred task's set_task_status write as gate-2-live."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
+        captured = _install_capturing_detector(monkeypatch)
         await _check('set_task_status', task_id='7', live_status='deferred')
 
         assert captured['kwargs'].get('status') == 'deferred'
@@ -392,20 +393,9 @@ class TestCheckGate2LiveWorkflow:
     # Gate 2 forwarded ONLY `status`, never `task_kind`, so no task_kind-scoped
     # detector rule was ever reachable here — including task 2067's rule 2. The
     # new `task_metadata` kwarg lets check() derive both `task_kind` and
-    # `pure_gate` (via is_pure_gate_metadata) and forward them, which is what
+    # `pure_gate` (via GateDeclaration.is_pure_human_gate) and forward them, which is what
     # makes rule 5 — and hence the fix for task 3845's 3-cycle stall — reachable
     # at the one gate where the bare orchestrator lock actually blocks a write.
-
-    @staticmethod
-    def _capture_detector_kwargs(monkeypatch) -> dict:
-        """Install a kwarg-capturing is_workflow_live_for_task spy returning False."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
-        return captured
 
     async def test_gate_2_forwards_pure_gate_shape_from_task_metadata(self, monkeypatch):
         """THE FIX — a pending deterministic PURE GATE's metadata yields
@@ -414,9 +404,9 @@ class TestCheckGate2LiveWorkflow:
         This is dark_factory task 3845's real metadata (verified first-hand):
         `always_escalates=True` with NO `before_done`. The incidental
         `operational_mode`/`execution_class` labels are deliberately NOT what the
-        classification keys on — see is_pure_gate_metadata.
+        classification keys on — see GateDeclaration.is_pure_human_gate.
         """
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='3845',
@@ -437,7 +427,7 @@ class TestCheckGate2LiveWorkflow:
         """NARROWING — a deterministic task WITH `before_done` forwards
         pure_gate=False, so rule 5 stays inert and the orchestrator lock keeps
         protecting it from a recon race while it may be mid-deploy."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='7',
@@ -452,9 +442,33 @@ class TestCheckGate2LiveWorkflow:
         assert captured['kwargs'].get('task_kind') == 'deterministic'
         assert captured['kwargs'].get('pure_gate') is False
 
+    @pytest.mark.parametrize(
+        'task_metadata',
+        [
+            {'task_kind': 'deterministic', 'always_escalates': 'true'},
+            {
+                'task_kind': 'deterministic',
+                'always_escalates': True,
+                'before_done': {'kind': 'deploy', 'script': 'scripts/deploy.sh'},
+            },
+        ],
+        ids=['always-escalates-string-true', 'act-then-ask-before-done'],
+    )
+    async def test_gate_2_forwards_pure_gate_false_unless_the_rule_holds_exactly(
+        self, monkeypatch, task_metadata,
+    ):
+        """GateDeclaration.is_pure_human_gate is value-sensitive and excludes before_done."""
+        captured = _install_capturing_detector(monkeypatch)
+        await _check(
+            'set_task_status', task_id='7', live_status='pending', task_metadata=task_metadata,
+        )
+
+        assert captured['kwargs'].get('task_kind') == 'deterministic'
+        assert captured['kwargs'].get('pure_gate') is False
+
     async def test_gate_2_forwards_normal_task_kind(self, monkeypatch):
         """An ordinary task forwards its task_kind with pure_gate=False."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='7',
@@ -469,7 +483,7 @@ class TestCheckGate2LiveWorkflow:
         """BACKWARD COMPATIBILITY — omitting task_metadata reproduces today's
         behavior exactly: task_kind=None, pure_gate=False. Every caller that
         does not pass the new kwarg is unaffected."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check('set_task_status', task_id='7', live_status='pending')
 
         assert captured['kwargs'].get('task_kind') is None
@@ -478,7 +492,7 @@ class TestCheckGate2LiveWorkflow:
     async def test_gate_2_coerces_json_string_task_metadata(self, monkeypatch):
         """A JSON-object-string metadata blob is resolved through
         metadata_dict.raw_metadata_dict, the shared wire rule."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='3845',
@@ -500,7 +514,7 @@ class TestCheckGate2LiveWorkflow:
         """FAIL-SAFE — anything that is not a dict / JSON-object string degrades
         to task_kind=None, pure_gate=False without raising, so an unparseable
         metadata blob leaves the task live rather than suppressing its signal."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         verdict = await _check(
             'set_task_status',
             task_id='7',
@@ -513,17 +527,17 @@ class TestCheckGate2LiveWorkflow:
         assert verdict.is_rejection is False
 
     @pytest.mark.parametrize(
-        ('task_metadata', 'census_lines'),
+        ('task_metadata', 'expected_census_count'),
         [('not json', 1), (42, 1), ('[]', 1), (['a'], 1), (None, 0), ('', 0)],
         ids=['invalid-json', 'int', 'json-list', 'list', 'none', 'empty-str'],
     )
     async def test_gate_2_logs_unreadable_task_metadata_once_and_absent_never(
-        self, monkeypatch, caplog, task_metadata, census_lines
+        self, monkeypatch, caplog, task_metadata, expected_census_count
     ):
         """Unreadable task_metadata still fails safe toward live, and is
         logged once under source=recon_write_policy.check; absent metadata
         is not logged."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         with caplog.at_level(logging.WARNING):
             await _check(
                 'set_task_status',
@@ -534,7 +548,7 @@ class TestCheckGate2LiveWorkflow:
 
         assert captured['kwargs'].get('task_kind') is None
         assert captured['kwargs'].get('pure_gate') is False
-        assert len(_discard_lines(caplog, 'recon_write_policy.check')) == census_lines
+        assert len(census_lines(caplog, 'recon_write_policy.check')) == expected_census_count
 
 
 # ---------------------------------------------------------------------------
@@ -588,17 +602,6 @@ class TestGate2CorroborationForwarding:
 
 
     @staticmethod
-    def _capture_detector_kwargs(monkeypatch) -> dict:
-        """Install a kwarg-capturing is_workflow_live_for_task spy returning False."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
-        return captured
-
-    @staticmethod
     def _snapshot(heartbeat: timedelta | None, **overrides) -> dict:
         """A task 599-shaped in-progress snapshot with a durable claimant.
 
@@ -628,7 +631,7 @@ class TestGate2CorroborationForwarding:
         forms and no corroborating signal can fire: no fresh claimant, no
         scheduler holder/park, no post-restart routing decision.
         """
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='599',
@@ -644,7 +647,7 @@ class TestGate2CorroborationForwarding:
     ):
         """DIFFERENTIAL — a live claimant corroborates, so the gate stays inert
         and a genuinely running pipeline is still protected from a recon race."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='599',
@@ -666,7 +669,7 @@ class TestGate2CorroborationForwarding:
         `render_live_workflow_section`'s `task.get('status') == 'in-progress'`
         guard. Every other status forwards None, so the detector gate cannot
         fire and this task changes nothing for them."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='599',
@@ -682,7 +685,7 @@ class TestGate2CorroborationForwarding:
     ):
         """BACKWARD COMPATIBILITY — the kwarg is optional. Every existing caller
         that does not pass it gets byte-for-byte today's detector inputs."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='599',
@@ -702,7 +705,7 @@ class TestGate2CorroborationForwarding:
     ):
         """FAIL-SAFE — a non-Mapping snapshot degrades to None without raising,
         so the write keeps being rejected rather than slipping through."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         verdict = await _check(
             'set_task_status',
             task_id='599',
@@ -717,12 +720,12 @@ class TestGate2CorroborationForwarding:
     async def test_raising_assembler_fails_safe_toward_live(self, monkeypatch, tmp_path):
         """FAIL-SAFE — an exception anywhere in the corroboration assembly is
         swallowed to None; check() never propagates it to the write path."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
 
         def _boom(*args, **kwargs):
             raise RuntimeError('corroboration exploded')
 
-        monkeypatch.setattr(recon_write_policy, 'corroboration_for_task', _boom)
+        monkeypatch.setattr(detector_module, 'corroboration_for_task', _boom)
 
         verdict = await _check(
             'set_task_status',
@@ -735,13 +738,70 @@ class TestGate2CorroborationForwarding:
         assert captured['kwargs'].get('corroborated') is None
         assert verdict.is_rejection is False
 
+    async def test_unreadable_corroboration_input_fails_safe_toward_live(
+        self, monkeypatch, tmp_path,
+    ):
+        """FAIL-SAFE — a raising scheduler-state read leaves the negative
+        verdict unknown, which forwards None: the stale heartbeat alone must
+        not let a recon write race a workflow the unread state might name."""
+        captured = _install_capturing_detector(monkeypatch)
+
+        def _unreadable(*args, **kwargs):
+            raise OSError('scheduler_state.json unreadable')
+
+        monkeypatch.setattr(detector_module, 'read_scheduler_state_strict', _unreadable)
+
+        await _check(
+            'set_task_status',
+            task_id='599',
+            project_root=str(tmp_path),
+            live_status='in-progress',
+            task_snapshot=self._snapshot(_STALE_HEARTBEAT),
+        )
+
+        assert captured['kwargs'].get('corroborated') is None
+
+    @pytest.mark.parametrize('live_status', ['pending', 'blocked', 'review'])
+    async def test_non_in_progress_status_performs_no_disk_read(
+        self, monkeypatch, tmp_path, live_status,
+    ):
+        """LAZINESS — the in-progress guard runs before either on-disk read,
+        so a write the gate cannot apply to pays for neither."""
+        _install_capturing_detector(monkeypatch)
+        reads: list[str] = []
+
+        def _recording_read(name):
+            def _read(*args, **kwargs):
+                reads.append(name)
+                return None
+            return _read
+
+        monkeypatch.setattr(
+            detector_module, 'read_scheduler_state_strict',
+            _recording_read('read_scheduler_state_strict'),
+        )
+        monkeypatch.setattr(
+            detector_module, 'orchestrator_started_at',
+            _recording_read('orchestrator_started_at'),
+        )
+
+        await _check(
+            'set_task_status',
+            task_id='599',
+            project_root=str(tmp_path),
+            live_status=live_status,
+            task_snapshot=self._snapshot(_STALE_HEARTBEAT, status=live_status),
+        )
+
+        assert reads == []
+
     async def test_task_metadata_forwarding_is_unchanged_alongside_task_snapshot(
         self, monkeypatch, tmp_path,
     ):
         """NON-REGRESSION — `task_snapshot` is purely additive. Task 3751's
         `status`/`task_kind`/`pure_gate` derivation from `task_metadata` is
         untouched when both kwargs are supplied."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         metadata = {'task_kind': 'deterministic', 'always_escalates': True}
         await _check(
             'set_task_status',
@@ -762,7 +822,7 @@ class TestGate2CorroborationForwarding:
     ):
         """SCOPE — Gate 2 is `set_task_status`-only, so `update_task` never
         reaches the detector at all and pays nothing for the new kwarg."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'update_task',
             task_id='599',
@@ -772,6 +832,30 @@ class TestGate2CorroborationForwarding:
         )
 
         assert 'kwargs' not in captured
+
+
+class TestGate2ForwardsTheWorktreeAgeThreshold:
+    """check() forwards the stale-worktree threshold to the detector (task 4341)."""
+
+    pytestmark = pytest.mark.asyncio
+
+    @pytest.mark.parametrize('threshold', [12.0, None], ids=['tuned', 'disabled'])
+    async def test_an_explicit_threshold_is_forwarded(self, monkeypatch, threshold):
+        captured = _install_capturing_detector(monkeypatch)
+
+        await _check('set_task_status', max_worktree_age_hours=threshold)
+
+        assert captured['kwargs']['max_worktree_age_hours'] == threshold
+
+    async def test_an_omitted_threshold_forwards_the_default(self, monkeypatch):
+        captured = _install_capturing_detector(monkeypatch)
+
+        await _check('set_task_status')
+
+        assert (
+            captured['kwargs']['max_worktree_age_hours']
+            == DEFAULT_MAX_WORKTREE_AGE_HOURS
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -902,7 +986,7 @@ class TestExtractSnapshotToken:
         with caplog.at_level(logging.WARNING):
             assert recon_write_policy.extract_snapshot_token(metadata) is None
         source = 'recon_write_policy.extract_snapshot_token'
-        assert len(_discard_lines(caplog, source)) == 1
+        assert len(census_lines(caplog, source)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -916,14 +1000,14 @@ class TestIsTerminalAnnotationClear:
 
     # -- positive: exemption applies ---------------------------------------
 
-    def test_clear_to_none_default_mode_is_true(self):
+    def test_clear_to_none_merge_mode_is_true(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_clear_via_json_string_metadata_is_true(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': '{"possible_scope_mismatch": {"matched_paths": ["a"]}}'},
+            {'metadata': '{"possible_scope_mismatch": {"matched_paths": ["a"]}}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_explicit_merge_mode_is_true(self):
@@ -943,7 +1027,7 @@ class TestIsTerminalAnnotationClear:
                         'suggested_project': 'other_project',
                         'source': 'prose',
                     },
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -958,7 +1042,7 @@ class TestIsTerminalAnnotationClear:
                 'metadata': {
                     'possible_scope_mismatch': None,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -966,39 +1050,39 @@ class TestIsTerminalAnnotationClear:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: task-content fields disqualify ---------------------------
 
     def test_title_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'title': 'x'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     def test_description_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'description': 'd'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'description': 'd'},
         ) is False
 
     def test_details_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'details': 'd'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'details': 'd'},
         ) is False
 
     def test_prompt_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'prompt': 'p'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'prompt': 'p'},
         ) is False
 
     def test_priority_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'priority': 'high'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'priority': 'high'},
         ) is False
 
     def test_dependencies_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'dependencies': [1, 2]},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'dependencies': [1, 2]},
         ) is False
 
     # -- negative: unrecognized kwargs fail closed (robustness amendment) ---
@@ -1010,7 +1094,7 @@ class TestIsTerminalAnnotationClear:
         kwarg it doesn't recognize, unlike a denylist which would silently
         let an unenumerated field through."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'owner': 'alice'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'owner': 'alice'},
         ) is False
 
     def test_unrecognized_kwarg_alone_is_false(self):
@@ -1024,7 +1108,7 @@ class TestIsTerminalAnnotationClear:
         """`tag` selects the tag-scoped row (addressing); it is never itself
         written, so it is not a content mutation."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'tag': 'master'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'tag': 'master'},
         ) is True
 
     def test_status_present_is_still_true(self):
@@ -1033,29 +1117,29 @@ class TestIsTerminalAnnotationClear:
         unconditionally rejects a non-None status for every caller before
         any DB write, regardless of this predicate's verdict."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'status': 'done'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'status': 'done'},
         ) is True
 
     # -- negative: non-allowlisted metadata keys -----------------------------
 
     def test_non_allowlisted_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_files_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'files': ['a/b.py']}},
+            {'metadata': {'files': ['a/b.py']}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_done_provenance_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'done_provenance': {'kind': 'merged'}}},
+            {'metadata': {'done_provenance': {'kind': 'merged'}}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_allowlisted_and_non_allowlisted_keys_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None, 'arbitrary': 1}},
+            {'metadata': {'possible_scope_mismatch': None, 'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: non-merge modes -------------------------------------------
@@ -1068,15 +1152,21 @@ class TestIsTerminalAnnotationClear:
             },
         ) is False
 
-    def test_append_true_additive_is_false(self):
+    def test_metadata_mode_additive_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'append': True},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'additive'},
         ) is False
 
-    def test_append_false_replace_is_false(self):
+    def test_a_missing_metadata_mode_is_false(self):
+        """Fails closed: only an explicit metadata_mode='merge' counts as merge."""
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {'possible_scope_mismatch': None}}) is False
+
+    def test_merge_with_text_mode_replace_present_is_true(self):
+        """The tool forwards text_mode on every call; its default does not disqualify."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'append': False},
-        ) is False
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'text_mode': 'replace'},
+        ) is True
+
 
     # -- negative: absent / empty / unparseable metadata ---------------------
 
@@ -1084,19 +1174,19 @@ class TestIsTerminalAnnotationClear:
         assert recon_write_policy.is_terminal_annotation_clear({}) is False
 
     def test_metadata_none_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': None}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': None, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_empty_dict_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {}}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {}, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_non_dict_int_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 42}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 42, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_json_list_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': '[1,2]'}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': '[1,2]', 'metadata_mode': 'merge'}) is False
 
     def test_metadata_unparseable_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 'not json'}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 'not json', 'metadata_mode': 'merge'}) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1107,9 +1197,9 @@ class TestIsTerminalAnnotationClear:
 class TestIsTerminalAnnotationAdd:
     # -- positive: exemption applies ---------------------------------------
 
-    def test_single_x_key_default_mode_is_true(self):
+    def test_single_x_key_merge_mode_is_true(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_incident_two_key_payload_is_true(self):
@@ -1120,13 +1210,13 @@ class TestIsTerminalAnnotationAdd:
                 'metadata': {
                     'x_refile_superseded_by': 'task-2431',
                     'x_reopen_abandoned_reason': 'superseded',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
     def test_x_key_via_json_string_metadata_is_true(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': '{"x_foo": {"a": 1}}'},
+            {'metadata': '{"x_foo": {"a": 1}}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_explicit_merge_mode_is_true(self):
@@ -1141,7 +1231,7 @@ class TestIsTerminalAnnotationAdd:
         """`tag` selects the tag-scoped row (addressing); it is never itself
         written, so it is not a content mutation."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'tag': 'master'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'tag': 'master'},
         ) is True
 
     # -- causation-id tracing co-key tolerance (task 2697) -------------------
@@ -1157,7 +1247,7 @@ class TestIsTerminalAnnotationAdd:
                     'x_refile_superseded_by': '2673',
                     'x_reopen_abandoned_reason': 'superseded',
                     '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1165,7 +1255,7 @@ class TestIsTerminalAnnotationAdd:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_x_keys_plus_causation_id_plus_files_is_false(self):
@@ -1177,7 +1267,7 @@ class TestIsTerminalAnnotationAdd:
                     'x_foo': 1,
                     '_causation_id': 'run-1',
                     'files': ['a/b.py'],
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is False
 
@@ -1185,38 +1275,38 @@ class TestIsTerminalAnnotationAdd:
 
     def test_title_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'title': 'x'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     # -- negative: unrecognized kwargs fail closed (robustness amendment) ---
 
     def test_unrecognized_future_kwarg_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'owner': 'alice'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'owner': 'alice'},
         ) is False
 
     # -- negative: non-x_ metadata keys --------------------------------------
 
     def test_mixed_with_load_bearing_files_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1, 'files': ['a/b.py']}},
+            {'metadata': {'x_foo': 1, 'files': ['a/b.py']}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_with_done_provenance_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1, 'done_provenance': {'kind': 'merged'}}},
+            {'metadata': {'x_foo': 1, 'done_provenance': {'kind': 'merged'}}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_possible_scope_mismatch_alone_is_false(self):
         """Clearable but non-x_ — the add predicate is x_-only. Clearing
         possible_scope_mismatch is is_terminal_annotation_clear's job."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_arbitrary_non_x_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: non-merge modes -------------------------------------------
@@ -1229,15 +1319,21 @@ class TestIsTerminalAnnotationAdd:
             },
         ) is False
 
-    def test_append_true_additive_is_false(self):
+    def test_metadata_mode_additive_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'append': True},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'additive'},
         ) is False
 
-    def test_append_false_replace_is_false(self):
+    def test_a_missing_metadata_mode_is_false(self):
+        """Fails closed: only an explicit metadata_mode='merge' counts as merge."""
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': {'x_foo': 1}}) is False
+
+    def test_merge_with_text_mode_replace_present_is_true(self):
+        """The tool forwards text_mode on every call; its default does not disqualify."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'append': False},
-        ) is False
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'text_mode': 'replace'},
+        ) is True
+
 
     # -- negative: absent / empty / unparseable metadata ---------------------
 
@@ -1245,19 +1341,19 @@ class TestIsTerminalAnnotationAdd:
         assert recon_write_policy.is_terminal_annotation_add({}) is False
 
     def test_metadata_none_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': None}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': None, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_empty_dict_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': {}}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': {}, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_non_dict_int_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': 42}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': 42, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_json_list_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': '[1,2]'}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': '[1,2]', 'metadata_mode': 'merge'}) is False
 
     def test_metadata_unparseable_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': 'not json'}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': 'not json', 'metadata_mode': 'merge'}) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1276,12 +1372,12 @@ class TestIsTerminalAnnotationExempt:
 
     def test_clear_only_payload_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_add_only_payload_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1}},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_mixed_clearable_and_x_keys_is_false(self):
@@ -1291,17 +1387,17 @@ class TestIsTerminalAnnotationExempt:
         this is the one case a naive "each key is clearable-or-x_" helper
         would get wrong (see review discussion, task 2695 amendment)."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'possible_scope_mismatch': None, 'x_foo': 1}},
+            {'metadata': {'possible_scope_mismatch': None, 'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_neither_clearable_nor_x_is_false(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_disqualifying_kwarg_is_false(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1}, 'title': 'x'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     def test_metadata_absent_is_false(self):
@@ -1311,7 +1407,7 @@ class TestIsTerminalAnnotationExempt:
 
     def test_add_plus_causation_id_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1, '_causation_id': 'run-1'}},
+            {'metadata': {'x_foo': 1, '_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_clear_plus_causation_id_is_true(self):
@@ -1320,7 +1416,7 @@ class TestIsTerminalAnnotationExempt:
                 'metadata': {
                     'possible_scope_mismatch': None,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1328,7 +1424,7 @@ class TestIsTerminalAnnotationExempt:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_clearable_and_x_and_causation_id_is_false(self):
@@ -1341,7 +1437,7 @@ class TestIsTerminalAnnotationExempt:
                     'possible_scope_mismatch': None,
                     'x_foo': 1,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is False
 
@@ -1353,16 +1449,16 @@ class TestIsTerminalAnnotationExempt:
         coercion, so the stripping applies identically regardless of
         whether metadata arrived as a dict or a JSON string."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': '{"x_foo": 1, "_causation_id": "run-1"}'},
+            {'metadata': '{"x_foo": 1, "_causation_id": "run-1"}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_unreadable_metadata_is_false_and_logs_one_census_line(self, caplog):
         with caplog.at_level(logging.WARNING):
             assert recon_write_policy.is_terminal_annotation_exempt(
-                {'metadata': '{not json'},
+                {'metadata': '{not json', 'metadata_mode': 'merge'},
             ) is False
         source = 'recon_write_policy.terminal_annotation_merge'
-        assert len(_discard_lines(caplog, source)) == 1
+        assert len(census_lines(caplog, source)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1439,6 +1535,12 @@ def taskmaster():
     tm.remove_tasks = AsyncMock(return_value={'success': True})
     tm.add_dependency = AsyncMock(return_value={'success': True})
     tm.remove_dependency = AsyncMock(return_value={'success': True})
+    # Every cancel enumerates the task's children through these three reads.
+    tm.find_tasks_by_metadata = AsyncMock(return_value={
+        'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': [],
+    })
+    tm.get_dependency_edges = AsyncMock(return_value={})
+    tm.get_statuses_raw = AsyncMock(return_value={})
     return tm
 
 
@@ -1504,7 +1606,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1529,7 +1631,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
             metadata={
                 'possible_scope_mismatch': None,
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1544,7 +1646,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             title='x',
             agent_id=AGENT_ID,
         )
@@ -1558,7 +1660,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'arbitrary_key': 1},
+            metadata={'arbitrary_key': 1}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1587,7 +1689,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             agent_id=None,
         )
 
@@ -1613,7 +1715,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
             metadata={
                 'x_refile_superseded_by': 'task-2431',
                 'x_reopen_abandoned_reason': 'superseded',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1636,7 +1738,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
                 'x_refile_superseded_by': '2673',
                 'x_reopen_abandoned_reason': 'superseded',
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1658,7 +1760,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
                 'x_reopen_abandoned_reason': 'superseded',
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
                 'files': ['a/b.py'],
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1673,7 +1775,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1},
+            metadata={'x_foo': 1}, metadata_mode='merge',
             title='x',
             agent_id=AGENT_ID,
         )
@@ -1689,7 +1791,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1, 'files': ['a/b.py']},
+            metadata={'x_foo': 1, 'files': ['a/b.py']}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1704,7 +1806,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1},
+            metadata={'x_foo': 1}, metadata_mode='merge',
             agent_id=None,
         )
 
@@ -1744,6 +1846,36 @@ class TestInterceptorSetTaskStatusLiveWorkflowBoundary:
         await interceptor.set_task_status('1', 'in-progress', '/project', agent_id=None)
 
         taskmaster.set_task_status.assert_awaited_once()
+
+
+class TestInterceptorForwardsTheConfiguredWorktreeAge:
+    """A recon-stage set_task_status reads the threshold off the interceptor's live config."""
+
+    @pytest.mark.asyncio
+    async def test_a_threshold_set_after_construction_reaches_the_detector(
+        self, taskmaster, reconciler, event_buffer, monkeypatch,
+    ):
+        config = FusedMemoryConfig()
+        interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer, config=config)
+        config.reconciliation.live_workflow_max_worktree_age_hours = None
+        captured = _install_capturing_detector(monkeypatch)
+
+        await interceptor.set_task_status('1', 'in-progress', '/project', agent_id=AGENT_ID)
+
+        assert captured['kwargs']['max_worktree_age_hours'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_config_less_interceptor_forwards_the_default(
+        self, interceptor, monkeypatch,
+    ):
+        captured = _install_capturing_detector(monkeypatch)
+
+        await interceptor.set_task_status('1', 'in-progress', '/project', agent_id=AGENT_ID)
+
+        assert (
+            captured['kwargs']['max_worktree_age_hours']
+            == DEFAULT_MAX_WORKTREE_AGE_HOURS
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1792,17 +1924,6 @@ class TestInterceptorSetTaskStatusForwardsTaskMetadata:
         monkeypatch.setattr(recon_write_policy, 'check', _spy)
         return captured
 
-    @staticmethod
-    def _spy_detector(monkeypatch) -> dict:
-        """Install a kwarg-capturing is_workflow_live_for_task spy returning False."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
-        return captured
-
     @pytest.mark.asyncio
     async def test_pure_gate_metadata_reaches_the_detector(
         self, interceptor, taskmaster, monkeypatch,
@@ -1816,7 +1937,7 @@ class TestInterceptorSetTaskStatusForwardsTaskMetadata:
         """
         taskmaster.get_task = AsyncMock(return_value=_GATE_TASK_3845)
         check_kwargs = self._spy_check(monkeypatch)
-        detector_kwargs = self._spy_detector(monkeypatch)
+        detector_kwargs = _install_capturing_detector(monkeypatch)
 
         await interceptor.set_task_status(
             '3845', 'cancelled', '/project', agent_id=AGENT_ID,
@@ -1895,7 +2016,7 @@ class TestInterceptorSetTaskStatusForwardsTaskMetadata:
             return_value={'id': '1', 'status': 'pending', 'title': 'T'},
         )
         check_kwargs = self._spy_check(monkeypatch)
-        detector_kwargs = self._spy_detector(monkeypatch)
+        detector_kwargs = _install_capturing_detector(monkeypatch)
 
         await interceptor.set_task_status(
             '1', 'in-progress', '/project', agent_id=AGENT_ID,
@@ -2020,17 +2141,6 @@ class TestGate2CorroborationInterceptorPlumbing:
         return captured
 
     @staticmethod
-    def _spy_detector(monkeypatch) -> dict:
-        """Install a kwarg-capturing is_workflow_live_for_task spy returning False."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
-        return captured
-
-    @staticmethod
     def _force_orchestrator_live(monkeypatch) -> None:
         from fused_memory.services import live_workflow_detector
 
@@ -2047,7 +2157,7 @@ class TestGate2CorroborationInterceptorPlumbing:
         task = self._task(timedelta(minutes=30))
         taskmaster.get_task = AsyncMock(return_value=task)
         check_kwargs = self._spy_check(monkeypatch)
-        detector_kwargs = self._spy_detector(monkeypatch)
+        detector_kwargs = _install_capturing_detector(monkeypatch)
 
         await interceptor.set_task_status(
             self._TASK_ID, 'pending', str(tmp_path), agent_id=AGENT_ID,
@@ -2349,6 +2459,562 @@ class TestGate2TaskKindForwardingIsBehaviorPreserving:
 
 
 # ---------------------------------------------------------------------------
+# Gate 2: a pending task awaiting an unmet dependency (detector rule 6, task 8330)
+# ---------------------------------------------------------------------------
+
+
+def _task_8162(**overrides) -> dict:
+    """reify task 8162's shape: pending, normal, unclaimed, awaiting local dep 9739."""
+    task = {
+        'id': '8162',
+        'status': 'pending',
+        'title': 'T',
+        'claimant_run_id': None,
+        'heartbeat_at': None,
+        'dependencies': [9739],
+        'metadata': {'task_kind': 'normal'},
+    }
+    task.update(overrides)
+    return task
+
+
+class TestGate2PendingAwaitingDependency:
+    """The bare project lock no longer rejects a recon-stage status write for an
+    unclaimed pending normal task whose local or external dependency is
+    positively unmet, but only for a terminal recon write: a dispatch that raced
+    it is refused at the interceptor's terminal-exit gate.
+
+    Real detector, lock forced live, git against the non-existent '/project'
+    (fails safe to no worktree and no commit) unless patched.
+    """
+
+    @staticmethod
+    def _force_orchestrator_live(monkeypatch) -> None:
+        from fused_memory.services import live_workflow_detector
+
+        monkeypatch.setattr(
+            live_workflow_detector, 'is_orchestrator_live_for', lambda *a, **k: True,
+        )
+
+    @staticmethod
+    def _arrange(taskmaster, monkeypatch, task: dict, dependency_statuses) -> None:
+        taskmaster.get_task = AsyncMock(return_value=task)
+
+        async def statuses(project_root, tag=None, ids=None):
+            if ids is None:
+                return {}  # the cancel-children gate's project-wide read
+            if isinstance(dependency_statuses, Exception):
+                raise dependency_statuses
+            return dependency_statuses
+
+        taskmaster.get_statuses_raw = AsyncMock(side_effect=statuses)
+        TestGate2PendingAwaitingDependency._force_orchestrator_live(monkeypatch)
+
+    @staticmethod
+    def _dependency_status_reads(taskmaster) -> list:
+        return [
+            call for call in taskmaster.get_statuses_raw.await_args_list
+            if call.kwargs.get('ids') is not None
+        ]
+
+    @staticmethod
+    async def _cancel(interceptor) -> dict:
+        return await interceptor.set_task_status('8162', 'cancelled', '/project', agent_id=AGENT_ID)
+
+    @pytest.mark.asyncio
+    async def test_unclaimed_pending_task_awaiting_dependency_is_writable(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        self._arrange(taskmaster, monkeypatch, _task_8162(), {'9739': 'pending'})
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_awaited_once()
+        assert [call.kwargs for call in self._dependency_status_reads(taskmaster)] == [
+            {'tag': None, 'ids': ['9739']},
+        ]
+
+    @pytest.mark.parametrize(
+        ('dependencies', 'statuses'),
+        [
+            ([9739], {'9739': 'done'}),
+            ([9739, 9740], {'9739': 'done', '9740': 'cancelled'}),
+        ],
+        ids=['one_done', 'done_and_cancelled'],
+    )
+    @pytest.mark.asyncio
+    async def test_satisfied_dependencies_keep_the_lock(
+        self, interceptor, taskmaster, monkeypatch, dependencies, statuses,
+    ):
+        self._arrange(taskmaster, monkeypatch, _task_8162(dependencies=dependencies), statuses)
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_registered_worktree_keeps_the_task_live(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        self._arrange(taskmaster, monkeypatch, _task_8162(), {'9739': 'pending'})
+
+        def _git(args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=args, returncode=0,
+                stdout=_worktree_porcelain_registering('task/8162'), stderr='',
+            )
+
+        with patch.object(detector_module, 'run_git', side_effect=as_async_run_git(_git)):
+            result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_claimant_with_fresh_heartbeat_keeps_the_lock(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        task = _task_8162(claimant_run_id='run-8162', heartbeat_at=_heartbeat(_FRESH_HEARTBEAT))
+        self._arrange(taskmaster, monkeypatch, task, {'9739': 'pending'})
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        'dependency_statuses',
+        [RuntimeError('status read failed'), {'9739': 'merge-deferred'}],
+        ids=['read_raises', 'merge_deferred'],
+    )
+    @pytest.mark.asyncio
+    async def test_no_positive_evidence_keeps_the_lock(
+        self, interceptor, taskmaster, monkeypatch, dependency_statuses,
+    ):
+        self._arrange(taskmaster, monkeypatch, _task_8162(), dependency_statuses)
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_eligible_task_keeps_the_lock_without_a_read(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        self._arrange(taskmaster, monkeypatch, _task_8162(dependencies=[]), {'9739': 'pending'})
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+        assert self._dependency_status_reads(taskmaster) == []
+
+    @pytest.mark.asyncio
+    async def test_deterministic_task_outside_rule_5_keeps_the_lock(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        task = _task_8162(metadata={'task_kind': 'deterministic'})
+        self._arrange(taskmaster, monkeypatch, task, {'9739': 'pending'})
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ('statuses_kwargs', 'rejected'),
+        [({'dependency_statuses': {'9739': 'pending'}}, False), ({}, True)],
+        ids=['statuses_given', 'statuses_omitted'],
+    )
+    @pytest.mark.asyncio
+    async def test_check_drops_the_lock_only_with_dependency_statuses(
+        self, monkeypatch, statuses_kwargs, rejected,
+    ):
+        self._force_orchestrator_live(monkeypatch)
+
+        verdict = await _check(
+            'set_task_status',
+            task_id='8162',
+            project_root='/project',
+            target_status='cancelled',
+            live_status='pending',
+            task_metadata={'task_kind': 'normal'},
+            task_snapshot=_task_8162(),
+            **statuses_kwargs,
+        )
+
+        assert verdict.is_rejection is rejected
+        assert (verdict.error_type == 'ReconLiveWorkflowWriteRejected') is rejected
+
+    @pytest.mark.parametrize(
+        ('target_status', 'rejected'),
+        [('cancelled', False), ('done', False), ('blocked', True), ('deferred', True)],
+    )
+    @pytest.mark.asyncio
+    async def test_check_drops_the_lock_only_for_a_terminal_target(
+        self, monkeypatch, target_status, rejected,
+    ):
+        self._force_orchestrator_live(monkeypatch)
+
+        verdict = await _check(
+            'set_task_status',
+            task_id='8162',
+            project_root='/project',
+            target_status=target_status,
+            live_status='pending',
+            task_metadata={'task_kind': 'normal'},
+            task_snapshot=_task_8162(),
+            dependency_statuses={'9739': 'in-progress'},
+        )
+
+        assert verdict.is_rejection is rejected
+        assert (verdict.error_type == 'ReconLiveWorkflowWriteRejected') is rejected
+
+    @pytest.mark.asyncio
+    async def test_non_terminal_recon_write_keeps_the_lock(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        self._arrange(taskmaster, monkeypatch, _task_8162(), {'9739': 'pending'})
+
+        result = await interceptor.set_task_status(
+            '8162', 'blocked', '/project', agent_id=AGENT_ID,
+        )
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate(
+        self, reconciler, event_buffer, tmp_path, monkeypatch,
+    ):
+        """The dispatch write rides set_task_status under _write_lock, so a dispatch
+        that raced a rule-6 recon cancel is refused by the backend's transition
+        verdict (task 9248) rather than overwriting it. Real backend; only the
+        blocking dependency read is wrapped."""
+        root = str(tmp_path)
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+        await backend.start()
+        try:
+            dependency = (await backend.add_task(project_root=root, title='dependency'))['id']
+            await backend.set_task_status(dependency, 'in-progress', root, actor=ActorClass.HUMAN)
+            target = (await backend.add_task(
+                project_root=root, title='target', dependencies=str(dependency),
+                metadata=json.dumps({'task_kind': 'normal'}),
+            ))['id']
+            entered = asyncio.Event()
+            released = asyncio.Event()
+            read_statuses = backend.get_statuses_raw
+
+            async def statuses(project_root, tag=None, ids=None):
+                if ids is not None:
+                    entered.set()
+                    await released.wait()
+                return await read_statuses(project_root, tag=tag, ids=ids)
+
+            monkeypatch.setattr(backend, 'get_statuses_raw', statuses)
+            self._force_orchestrator_live(monkeypatch)
+            interceptor = TaskInterceptor(backend, reconciler, event_buffer)
+
+            recon = asyncio.create_task(
+                interceptor.set_task_status(target, 'cancelled', root, agent_id=AGENT_ID),
+            )
+            await entered.wait()
+            claim = asyncio.create_task(interceptor.set_task_status(
+                target, 'in-progress', root,
+                claimant_run_id=f'run-{target}',
+                heartbeat_at=_heartbeat(_FRESH_HEARTBEAT),
+                agent_id='orchestrator',  # ORCHESTRATOR_MCP_IDENTITY
+            ))
+            for _ in range(50):
+                await asyncio.sleep(0)
+            released.set()
+            recon_result, claim_result = await asyncio.gather(recon, claim)
+
+            assert recon_result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
+            assert 'error' not in recon_result, recon_result
+            assert claim_result.get('error') == 'terminal_exit_rejected', claim_result
+            assert (await backend.get_statuses(root))[target] == 'cancelled'
+        finally:
+            await backend.close()
+
+    # --- cross-project external_deps at the interceptor seam (task 8599) ---
+
+    @staticmethod
+    def _arrange_external(taskmaster, monkeypatch, external_status: str) -> None:
+        task = _task_8162(
+            dependencies=[], metadata={'task_kind': 'normal', 'external_deps': ['reify:5613']},
+        )
+        taskmaster.get_task = AsyncMock(return_value=task)
+
+        async def statuses(project_root, tag=None, ids=None):
+            if ids is None:
+                return {}  # the cancel-children gate's project-wide read
+            if project_root == '/reify':
+                return {'5613': external_status}
+            return {}
+
+        taskmaster.get_statuses_raw = AsyncMock(side_effect=statuses)
+        TestGate2PendingAwaitingDependency._force_orchestrator_live(monkeypatch)
+
+    @staticmethod
+    def _reify_interceptor(taskmaster, reconciler, event_buffer) -> TaskInterceptor:
+        return TaskInterceptor(
+            taskmaster, reconciler, event_buffer,
+            prefix_registry=ProjectPrefixRegistry(project_to_root={'reify': '/reify'}),
+        )
+
+    @staticmethod
+    def _foreign_reads(taskmaster) -> list:
+        return [
+            (call.args[0] if call.args else call.kwargs.get('project_root'), call.kwargs.get('ids'))
+            for call in taskmaster.get_statuses_raw.await_args_list
+            if (call.args[0] if call.args else call.kwargs.get('project_root')) == '/reify'
+        ]
+
+    @pytest.mark.asyncio
+    async def test_unmet_external_dependency_drops_the_lock(
+        self, taskmaster, reconciler, event_buffer, monkeypatch,
+    ):
+        self._arrange_external(taskmaster, monkeypatch, 'pending')
+        interceptor = self._reify_interceptor(taskmaster, reconciler, event_buffer)
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_awaited_once()
+        assert self._foreign_reads(taskmaster) == [('/reify', ['5613'])]
+
+    @pytest.mark.asyncio
+    async def test_satisfied_external_dependency_keeps_the_lock(
+        self, taskmaster, reconciler, event_buffer, monkeypatch,
+    ):
+        self._arrange_external(taskmaster, monkeypatch, 'done')
+        interceptor = self._reify_interceptor(taskmaster, reconciler, event_buffer)
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_external_dependency_of_an_unregistered_project_keeps_the_lock(
+        self, interceptor, taskmaster, monkeypatch,
+    ):
+        """The default registry knows only dark_factory: 'reify:5613' resolves to
+        'unknown_project', which is no evidence, so the lock holds (fail-safe)."""
+        self._arrange_external(taskmaster, monkeypatch, 'pending')
+
+        result = await self._cancel(interceptor)
+
+        assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
+        taskmaster.set_task_status.assert_not_awaited()
+
+
+class _FakeStatusReader:
+    """A DependencyStatusReader recording each read and answering with *result*."""
+
+    def __init__(self, result: dict[str, str] | Exception):
+        self.result = result
+        self.calls: list[tuple[str, str | None, list[str] | None]] = []
+
+    async def get_statuses_raw(
+        self, project_root: str, tag: str | None = None, ids: list[str] | None = None,
+    ) -> dict[str, str]:
+        self.calls.append((project_root, tag, ids))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+class _PerRootStatusReader:
+    """A DependencyStatusReader answering per project_root and recording each read.
+
+    A root mapped to an Exception raises it.
+    """
+
+    def __init__(self, answers: dict[str, dict[str, str] | Exception]):
+        self.answers = answers
+        self.calls: list[tuple[str, str | None, list[str] | None]] = []
+
+    async def get_statuses_raw(
+        self, project_root: str, tag: str | None = None, ids: list[str] | None = None,
+    ) -> dict[str, str]:
+        self.calls.append((project_root, tag, ids))
+        answer = self.answers.get(project_root, {})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class TestReadDependencyStatuses:
+    """read_dependency_statuses: one batch read of a task's dependency statuses,
+    returning None (rule 6 inert) whenever there is nothing to read or the read fails."""
+
+    @pytest.mark.parametrize(
+        'snapshot',
+        [_task_8162(dependencies=[]), None, 'x'],
+        ids=['no_dependencies', 'none', 'str'],
+    )
+    @pytest.mark.asyncio
+    async def test_nothing_to_read_returns_none_without_reading(self, snapshot):
+        reader = _FakeStatusReader({'9739': 'pending'})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, snapshot, project_root='/p', tag=None,
+            target_status='cancelled',
+            root_for_project={}.get,
+        )
+
+        assert result is None
+        assert reader.calls == []
+
+    @pytest.mark.asyncio
+    async def test_read_result_is_returned_unchanged(self):
+        reader = _FakeStatusReader({'9739': 'pending'})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, _task_8162(), project_root='/p', tag='master',
+            target_status='cancelled',
+            root_for_project={}.get,
+        )
+
+        assert result == {'9739': 'pending'}
+        assert reader.calls == [('/p', 'master', ['9739'])]
+
+    @pytest.mark.parametrize(
+        ('target_status', 'snapshot_status'),
+        [('blocked', 'pending'), ('deferred', 'pending'), (None, 'pending'),
+         ('cancelled', 'in-progress'), ('done', 'blocked')],
+        ids=['blocked_target', 'deferred_target', 'no_target',
+             'in_progress_task', 'blocked_task'],
+    )
+    @pytest.mark.asyncio
+    async def test_no_read_where_rule_6_cannot_fire(self, target_status, snapshot_status):
+        """Rule 6 needs a terminal target and a pending task; any other write
+        reads nothing under the project write lock."""
+        reader = _PerRootStatusReader({'/p': {'9739': 'pending'}, '/reify': {'5613': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(status=snapshot_status), project_root='/p',
+            tag=None, target_status=target_status,
+            root_for_project={'reify': '/reify'}.get,
+        )
+
+        assert result is None
+        assert reader.calls == []
+
+    @pytest.mark.asyncio
+    async def test_malformed_external_dep_does_not_shadow_a_local_status(self):
+        """A colon-less external dep resolves to 'malformed' under its verbatim
+        string, which can equal a local id; the local status wins."""
+        reader = _PerRootStatusReader({'/p': {'9739': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(metadata={'external_deps': ['9739']}),
+            project_root='/p', tag=None, target_status='cancelled',
+            root_for_project={}.get,
+        )
+
+        assert result == {'9739': 'pending'}
+
+    @pytest.mark.asyncio
+    async def test_raising_read_returns_none_and_warns(self, caplog):
+        reader = _FakeStatusReader(RuntimeError('db locked'))
+
+        with caplog.at_level(logging.WARNING, logger=recon_write_policy.__name__):
+            result = await recon_write_policy.read_dependency_statuses(
+                reader, _task_8162(), project_root='/p', tag=None,
+                target_status='cancelled',
+                root_for_project={}.get,
+            )
+
+        assert result is None
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any('8162' in r.getMessage() for r in warnings)
+
+    # --- cross-project external_deps (task 8599) ---
+
+    @staticmethod
+    def _externally_gated(**overrides) -> dict:
+        fields: dict = {
+            'dependencies': [9739],
+            'metadata': {'task_kind': 'normal', 'external_deps': ['reify:5613']},
+        }
+        fields.update(overrides)
+        return _task_8162(**fields)
+
+    @pytest.mark.asyncio
+    async def test_local_and_external_dependencies_are_both_read(self):
+        reader = _PerRootStatusReader({'/p': {'9739': 'done'}, '/reify': {'5613': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(), project_root='/p', tag='master',
+            target_status='cancelled',
+            root_for_project={'reify': '/reify'}.get,
+        )
+
+        assert result == {'9739': 'done', 'reify:5613': 'pending'}
+        assert reader.calls == [('/p', 'master', ['9739']), ('/reify', None, ['5613'])]
+
+    @pytest.mark.asyncio
+    async def test_external_only_snapshot_reads_only_the_foreign_root(self):
+        reader = _PerRootStatusReader({'/reify': {'5613': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(dependencies=[]), project_root='/p', tag=None,
+            target_status='cancelled',
+            root_for_project={'reify': '/reify'}.get,
+        )
+
+        assert result == {'reify:5613': 'pending'}
+        assert reader.calls == [('/reify', None, ['5613'])]
+
+    @pytest.mark.asyncio
+    async def test_external_dep_of_an_unknown_project_is_not_read(self):
+        reader = _PerRootStatusReader({})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, self._externally_gated(dependencies=[]), project_root='/p', tag=None,
+            target_status='cancelled',
+            root_for_project={}.get,
+        )
+
+        assert result == {'reify:5613': 'unknown_project'}
+        assert reader.calls == []
+
+    @pytest.mark.asyncio
+    async def test_raising_foreign_read_returns_none_and_warns(self, caplog):
+        reader = _PerRootStatusReader({'/p': {'9739': 'done'}, '/reify': RuntimeError('db locked')})
+
+        with caplog.at_level(logging.WARNING, logger=recon_write_policy.__name__):
+            result = await recon_write_policy.read_dependency_statuses(
+                reader, self._externally_gated(), project_root='/p', tag=None,
+                target_status='cancelled',
+                root_for_project={'reify': '/reify'}.get,
+            )
+
+        assert result is None
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any('8162' in r.getMessage() for r in warnings)
+
+    @pytest.mark.asyncio
+    async def test_neither_local_nor_external_dependencies_reads_nothing(self):
+        reader = _PerRootStatusReader({'/reify': {'5613': 'pending'}})
+
+        result = await recon_write_policy.read_dependency_statuses(
+            reader, _task_8162(dependencies=[]), project_root='/p', tag=None,
+            target_status='cancelled',
+            root_for_project={'reify': '/reify'}.get,
+        )
+
+        assert result is None
+        assert reader.calls == []
+
+
+# ---------------------------------------------------------------------------
 # set_task_status recon check: offloaded to a thread, snapshot gate unreachable
 # ---------------------------------------------------------------------------
 
@@ -2418,10 +3084,12 @@ class TestInterceptorSetTaskStatusReconCheckOffload:
             return _read
 
         monkeypatch.setattr(
-            recon_write_policy, 'read_scheduler_state', _blocking_read('read_scheduler_state'),
+            detector_module,
+            'read_scheduler_state_strict',
+            _blocking_read('read_scheduler_state_strict'),
         )
         monkeypatch.setattr(
-            recon_write_policy,
+            detector_module,
             'orchestrator_started_at',
             _blocking_read('orchestrator_started_at'),
         )
@@ -2440,7 +3108,7 @@ class TestInterceptorSetTaskStatusReconCheckOffload:
             '599', 'pending', str(tmp_path), agent_id=AGENT_ID,
         )
 
-        assert sorted(reads) == ['orchestrator_started_at', 'read_scheduler_state']
+        assert sorted(reads) == ['orchestrator_started_at', 'read_scheduler_state_strict']
         probe.assert_loop_stayed_free()
 
     @pytest.mark.asyncio
@@ -2578,12 +3246,7 @@ class TestBothInterceptorCallSitesAwaitCheck:
         self, interceptor, taskmaster, monkeypatch,
     ):
         """SCOPE — Gate 2 remains `set_task_status`-only after the conversion."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured, result=True),
-        )
+        captured = _install_capturing_detector(monkeypatch, result=True)
         taskmaster.get_task = AsyncMock(
             return_value={'id': '1', 'status': 'in-progress', 'title': 'T'},
         )
@@ -2635,7 +3298,7 @@ class TestInterceptorUpdateTaskStaleSnapshotBoundary:
         )
 
         result = await interceptor.update_task(
-            '1', '/project', metadata={'snapshot_status': 'pending'}, agent_id=AGENT_ID,
+            '1', '/project', metadata={'snapshot_status': 'pending'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
         assert result.get('error_type') == 'ReconStaleSnapshotRejected'
@@ -2648,7 +3311,7 @@ class TestInterceptorUpdateTaskStaleSnapshotBoundary:
         )
 
         await interceptor.update_task(
-            '1', '/project', metadata={'snapshot_status': 'in-progress'}, agent_id=AGENT_ID,
+            '1', '/project', metadata={'snapshot_status': 'in-progress'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
         taskmaster.update_task.assert_awaited_once()

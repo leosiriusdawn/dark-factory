@@ -7,20 +7,38 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Any, get_args
+from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 import pytest_asyncio
-from _curator_helpers import agent_result, submit_as_one_batch, zot_agent_result
-from _fm_helpers import _init_git_repo, make_8df8_scenario, poll_until
+from _curator_helpers import (
+    agent_result,
+    curator_always,
+    curator_double,
+    curator_judging,
+    prepared,
+    submit_as_one_batch,
+    zot_agent_result,
+)
+from _fm_git_repos import ScriptedGitRunner, _init_git_repo
+from _fm_helpers import make_8df8_scenario
 from _fm_helpers import submit_and_resolve as _submit_and_resolve
+from _fm_polling import poll_until
+from _provenance_stamp_clock import FIXED_STAMP, fixed_stamp_clock
 from shared.async_sqlite_base import CheckpointResult
-from shared.task_metadata_wire import coerce_task_metadata
+from shared.git_async import GitResult, run_git
+from shared.task_metadata import DoneProvenance
+from shared.task_metadata_wire import write_modes
 from shared.task_statuses import TaskStatus
+from shared.task_transitions import ActorClass, TransitionVerdict
 
-from fused_memory.backends.sqlite_task_backend import _merge_metadata, _resolve_metadata_mode
-from fused_memory.backends.task_backend_errors import TaskmasterError
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend, _merge_metadata
+from fused_memory.backends.task_backend_errors import (
+    DependencyCycle,
+    IllegalTransitionError,
+    TaskmasterError,
+)
 from fused_memory.config.schema import (
     CuratorConfig,
     FusedMemoryConfig,
@@ -31,43 +49,53 @@ from fused_memory.middleware.curator_escalator import CuratorEscalator
 from fused_memory.middleware.curator_types import (
     CandidateTask,
     CuratorDecision,
-    CuratorFailureError,
     PreparedCandidate,
     RewrittenTask,
     is_combine_eligible_status,
 )
 from fused_memory.middleware.curator_zot_duplicate_sweep import DuplicateFinding
 from fused_memory.middleware.done_provenance_authz import DETERMINISTIC_PROVENANCE_KINDS
+from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import (
     TaskInterceptor,
     TicketStoreNotConfiguredError,
 )
 from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.consolidation_gate import (
     GATE_METADATA_KEY,
     build_consolidation_gate_task,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
+_DONE_PROVENANCE_LOGGER = 'fused_memory.middleware.done_provenance'
 
 
 @pytest.fixture
 def taskmaster():
-    tm = AsyncMock()
-    tm.get_task = AsyncMock(return_value={'id': '1', 'status': 'pending', 'title': 'Test Task'})
-    tm.set_task_status = AsyncMock(return_value={'success': True})
+    tm = create_autospec(SqliteTaskBackend, instance=True)
+    tm.get_task.return_value = {'id': '1', 'status': 'pending', 'title': 'Test Task'}
+    tm.set_task_status.return_value = {'success': True}
     # Task 2649: default for the atomic status+audit writer, mirroring
     # set_task_status's default above — an audit-carrying transition
     # (reopen_*/done_provenance) routes through this instead of plain
     # set_task_status. Individual tests override this when they need to
     # assert on the SetTaskStatusResult-shaped payload.
-    tm.set_status_and_stamp_audit = AsyncMock(return_value={'success': True})
-    tm.get_tasks = AsyncMock(return_value={'tasks': []})
-    tm.add_task = AsyncMock(return_value={'id': '2', 'title': 'New Task'})
-    tm.update_task = AsyncMock(return_value={'success': True})
-    tm.remove_tasks = AsyncMock(return_value={'success': True})
-    tm.add_dependency = AsyncMock(return_value={'success': True})
-    tm.remove_dependency = AsyncMock(return_value={'success': True})
+    tm.set_status_and_stamp_audit.return_value = {'success': True}
+    tm.get_tasks.return_value = {'tasks': []}
+    tm.add_task.return_value = {'id': '2', 'title': 'New Task'}
+    tm.update_task.return_value = {'success': True}
+    tm.remove_tasks.return_value = {'success': True}
+    tm.add_dependency.return_value = {'success': True}
+    tm.remove_dependency.return_value = {'success': True}
+    # Every cancel enumerates the task's children through these three reads.
+    tm.find_tasks_by_metadata.return_value = {
+        'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': [],
+    }
+    tm.get_dependency_edges.return_value = {}
+    tm.get_statuses_raw.return_value = {}
     return tm
 
 
@@ -89,6 +117,15 @@ async def event_buffer(tmp_path):
 @pytest.fixture
 def interceptor(taskmaster, reconciler, event_buffer):
     return TaskInterceptor(taskmaster, reconciler, event_buffer)
+
+
+@pytest.fixture
+def make_interceptor(taskmaster, reconciler, event_buffer):
+    """Build the ``interceptor`` fixture's interceptor around the given curator."""
+    def make(curator) -> TaskInterceptor:
+        return TaskInterceptor(taskmaster, reconciler, event_buffer, curator=curator)
+
+    return make
 
 
 @pytest_asyncio.fixture
@@ -120,7 +157,7 @@ def test_task_interceptor_has_no_add_task_method():
 
 @pytest.mark.asyncio
 async def test_submit_and_resolve_helper_returns_legacy_shape(
-    interceptor_facade,
+    make_curator_interceptor,
     taskmaster,
 ):
     """_submit_and_resolve returns the same dict shape the old add_task facade returned.
@@ -130,9 +167,11 @@ async def test_submit_and_resolve_helper_returns_legacy_shape(
     """
     from fused_memory.middleware.curator_types import CuratorDecision
 
-    # _mock_curator is defined later in the module; Python resolves at call-time.
-    interceptor_facade._curator = _mock_curator(CuratorDecision(action='create'))
-    result = await _submit_and_resolve(interceptor_facade, '/project', title='Test')
+    result = await _submit_and_resolve(
+        make_curator_interceptor(curator_always(CuratorDecision(action='create'))),
+        '/project',
+        title='Test',
+    )
     # taskmaster.add_task fixture returns {'id': '2', 'title': 'New Task'}
     assert 'id' in result, f'result missing id key: {result}'
     assert 'title' in result, f'result missing title key: {result}'
@@ -240,7 +279,6 @@ async def test_set_task_status_done_triggers_async_reconciliation(
         project_id='project',
         project_root='/project',
         task_before={'id': '1', 'status': 'pending', 'title': 'Test Task'},
-        reopen_reason=None,
     )
 
 
@@ -382,14 +420,14 @@ async def test_add_task_persists_metadata_atomically(interceptor_facade, taskmas
     taskmaster.add_task.assert_called_once()
     kwargs = taskmaster.add_task.call_args.kwargs
     # Metadata forwarded as a JSON string (the MCP wire format).
-    assert kwargs.get('metadata') == json.dumps(metadata)
+    assert json.loads(kwargs['metadata']) == {**metadata, 'declared_scope': ANY}
     # No follow-up update_task for metadata — the atomic path wrote it.
     taskmaster.update_task.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_add_task_metadata_string_passed_through(interceptor_facade, taskmaster):
-    """Pre-serialised metadata JSON is forwarded unchanged."""
+    """Pre-serialised metadata JSON reaches the backend as the same object, not double-encoded."""
     metadata_json = '{"escalation_id":"esc-1","suggestion_hash":"x"}'
     await _submit_and_resolve(
         interceptor_facade,
@@ -398,7 +436,7 @@ async def test_add_task_metadata_string_passed_through(interceptor_facade, taskm
         metadata=metadata_json,
     )
     kwargs = taskmaster.add_task.call_args.kwargs
-    assert kwargs.get('metadata') == metadata_json
+    assert json.loads(kwargs['metadata']) == {**json.loads(metadata_json), 'declared_scope': ANY}
 
 
 @pytest.mark.asyncio
@@ -406,9 +444,9 @@ async def test_add_task_without_metadata_skips_update(interceptor_facade, taskma
     """add_task without metadata does not call update_task."""
     await _submit_and_resolve(interceptor_facade, '/project', prompt='Test')
     taskmaster.update_task.assert_not_called()
-    # Backend still receives metadata=None kwarg but the value is falsy.
+    # The only metadata the backend receives is the submit-time declared_scope stamp.
     kwargs = taskmaster.add_task.call_args.kwargs
-    assert kwargs.get('metadata') in (None, '')
+    assert json.loads(kwargs['metadata']) == {'declared_scope': ANY}
 
 
 @pytest.mark.asyncio
@@ -455,7 +493,7 @@ async def test_add_task_falls_back_to_two_step_on_typeerror(event_buffer, tmp_pa
         tm.update_task.assert_called_once()
         kwargs = tm.update_task.call_args.kwargs
         assert kwargs['task_id'] == '7'
-        assert kwargs['metadata'] == json.dumps(metadata)
+        assert json.loads(kwargs['metadata']) == {**metadata, 'declared_scope': ANY}
     finally:
         await store.close()
         if interceptor is not None:
@@ -479,7 +517,7 @@ async def test_add_task_with_queue_persists_to_real_sqlite(taskmaster, tmp_path)
     unit tests with AsyncMock(EventBuffer) would miss.
     """
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     buf = EventBuffer(db_path=tmp_path / 'wpb_smoke.db', buffer_size_threshold=100)
     await buf.initialize()
@@ -536,7 +574,7 @@ async def test_add_task_hot_path_immunity_with_queue(taskmaster, tmp_path):
     import aiosqlite
 
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     # Buffer whose push always raises — simulates the 2026-04-17 lock state.
     buf = AsyncMock()
@@ -613,7 +651,7 @@ async def make_curator_interceptor(
     await store.initialize()
     built: list[TaskInterceptor] = []
 
-    def make(curator=None) -> TaskInterceptor:
+    def make(curator) -> TaskInterceptor:
         interceptor = TaskInterceptor(
             taskmaster,
             reconciler,
@@ -635,71 +673,9 @@ async def make_curator_interceptor(
                     await _wt
 
 
-@pytest.fixture
-def curator_interceptor(make_curator_interceptor):
-    return make_curator_interceptor()
-
-
-def _mock_curator(decision: CuratorDecision) -> MagicMock:
-    """Mock TaskCurator returning a fixed decision."""
-    curator = MagicMock()
-    curator.curate = AsyncMock(return_value=decision)
-
-    # curate_batch delegates to curate() per candidate so that assertions on
-    # curator.curate (e.g. assert_called_once) continue to pass for tests that
-    # use the batch worker path.  The inner curate call uses the same AsyncMock,
-    # so call counts accumulate correctly.
-    async def _curate_batch(candidates, *a, **kw):
-        return [await curator.curate(c, *a, **kw) for c in candidates]
-
-    curator.curate_batch = AsyncMock(side_effect=_curate_batch)
-    curator.record_task = AsyncMock()
-    curator.reembed_task = AsyncMock()
-    # note_created is a plain sync method on the real TaskCurator.
-    curator.note_created = MagicMock()
-    return curator
-
-
-def _seed_existing_r4_task(
-    taskmaster,
-    *,
-    task_id: str,
-    escalation_id: str,
-    suggestion_hash: str,
-    title: str = 'Existing R4 task',
-    status: str = 'pending',
-) -> None:
-    """Seed taskmaster.get_tasks with a single pending task carrying R4 idempotency keys."""
-    taskmaster.get_tasks = AsyncMock(
-        return_value={
-            'tasks': [
-                {
-                    'id': task_id,
-                    'title': title,
-                    'status': status,
-                    'metadata': {
-                        'escalation_id': escalation_id,
-                        'suggestion_hash': suggestion_hash,
-                    },
-                },
-            ],
-        }
-    )
-
-
-def _assert_r4_common(curator_mock, taskmaster) -> None:
-    """Shared tail assertions for R4 idempotency-hit tests.
-
-    Both the add_task and submit_task entry-path tests must verify that
-    the curator was bypassed and no new task was created.
-    """
-    curator_mock.curate.assert_not_called()
-    taskmaster.add_task.assert_not_called()
-
-
 @pytest.mark.asyncio
 async def test_curator_drop_short_circuits_add_task(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
 ):
     """A drop decision returns the target_id without calling tm.add_task."""
@@ -708,7 +684,7 @@ async def test_curator_drop_short_circuits_add_task(
         target_id='99',
         justification='already covered by task 99',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(
         curator_interceptor,
@@ -725,7 +701,7 @@ async def test_curator_drop_short_circuits_add_task(
 
 @pytest.mark.asyncio
 async def test_curator_combine_updates_target_and_returns_id(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
 ):
     """A combine decision updates the target via update_task and returns its id."""
@@ -733,7 +709,7 @@ async def test_curator_combine_updates_target_and_returns_id(
         title='Harden parser',
         description='Combined parser hardening',
         details='Fix line 42; add test for empty input at tests/test_parser.py:88',
-        files_to_modify=['src/parser.py', 'tests/test_parser.py'],
+        files=['src/parser.py', 'tests/test_parser.py'],
         priority='high',
     )
     decision = CuratorDecision(
@@ -743,7 +719,7 @@ async def test_curator_combine_updates_target_and_returns_id(
         rewritten_task=rewritten,
         justification='same root cause as task 50',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(
         curator_interceptor,
@@ -772,27 +748,21 @@ async def test_curator_combine_updates_target_and_returns_id(
     # Do NOT "restore" 'replace': it was never chosen, it was inherited from a
     # legacy bare append=False by commit bc4344db10 (task 2751 step-6),
     # annotated "Behaviour-preserving".
-    #
-    # The bare append=False assertion below is separate and still load-bearing:
-    # the task-2180 metadata-wipe guard rejects that signal outright, so
-    # combine must state its intent through metadata_mode only.
     assert call.kwargs.get('metadata_mode') == 'merge', (
         f"combine must pass metadata_mode='merge'; got {call.kwargs.get('metadata_mode')!r}"
     )
-    assert call.kwargs.get('append') is not False, (
-        f'combine must not pass a bare append=False; got {call.kwargs.get("append")!r}'
-    )
+    assert 'append' not in call.kwargs, 'append is retired; combine states metadata_mode only'
     taskmaster.add_task.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_curator_create_proceeds_with_add_task(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
 ):
     """A create decision forwards to tm.add_task normally."""
     decision = CuratorDecision(action='create', justification='genuinely new')
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(
         curator_interceptor,
@@ -806,7 +776,7 @@ async def test_curator_create_proceeds_with_add_task(
 
 @pytest.mark.asyncio
 async def test_curator_combine_failure_falls_through_to_create(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
 ):
     """If tm.update_task raises during combine, fall back to creating the task."""
@@ -814,7 +784,7 @@ async def test_curator_combine_failure_falls_through_to_create(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -824,7 +794,7 @@ async def test_curator_combine_failure_falls_through_to_create(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
     taskmaster.update_task.side_effect = RuntimeError('taskmaster failed')
 
     result = await _submit_and_resolve(
@@ -876,7 +846,7 @@ def audit_dir(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_curator_combine_fingerprint_match_proceeds(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -886,7 +856,7 @@ async def test_curator_combine_fingerprint_match_proceeds(
         title='Unified parser work',
         description='Combined',
         details='Do the thing at src/parser.py:42',
-        files_to_modify=['src/parser.py'],
+        files=['src/parser.py'],
         priority='high',
     )
     decision = CuratorDecision(
@@ -896,7 +866,7 @@ async def test_curator_combine_fingerprint_match_proceeds(
         rewritten_task=rewritten,
         justification='same concern',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
 
@@ -916,7 +886,7 @@ async def test_curator_combine_fingerprint_match_proceeds(
 
 @pytest.mark.asyncio
 async def test_curator_combine_fingerprint_mismatch_aborts(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -925,7 +895,7 @@ async def test_curator_combine_fingerprint_mismatch_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -935,7 +905,7 @@ async def test_curator_combine_fingerprint_mismatch_aborts(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -948,7 +918,7 @@ async def test_curator_combine_fingerprint_mismatch_aborts(
 
 @pytest.mark.asyncio
 async def test_curator_combine_missing_fingerprint_aborts(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -957,7 +927,7 @@ async def test_curator_combine_missing_fingerprint_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -967,7 +937,7 @@ async def test_curator_combine_missing_fingerprint_aborts(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -978,7 +948,7 @@ async def test_curator_combine_missing_fingerprint_aborts(
 
 @pytest.mark.asyncio
 async def test_curator_combine_target_done_aborts(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -999,7 +969,7 @@ async def test_curator_combine_target_done_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1009,7 +979,7 @@ async def test_curator_combine_target_done_aborts(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -1023,7 +993,7 @@ async def test_curator_combine_target_done_aborts(
 
 @pytest.mark.asyncio
 async def test_curator_combine_target_cancelled_aborts(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1043,7 +1013,7 @@ async def test_curator_combine_target_cancelled_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1053,7 +1023,7 @@ async def test_curator_combine_target_cancelled_aborts(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -1067,7 +1037,7 @@ async def test_curator_combine_target_cancelled_aborts(
 
 @pytest.mark.asyncio
 async def test_curator_combine_target_in_progress_aborts(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1095,7 +1065,7 @@ async def test_curator_combine_target_in_progress_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1105,7 +1075,7 @@ async def test_curator_combine_target_in_progress_aborts(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -1118,7 +1088,7 @@ async def test_curator_combine_target_in_progress_aborts(
 
 @pytest.mark.asyncio
 async def test_curator_combine_target_blocked_aborts(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1141,7 +1111,7 @@ async def test_curator_combine_target_blocked_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1151,7 +1121,7 @@ async def test_curator_combine_target_blocked_aborts(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -1167,7 +1137,7 @@ async def test_curator_combine_target_blocked_aborts(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status', list(TaskStatus))
 async def test_curator_combine_execution_matches_shared_predicate(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
     status: TaskStatus,
@@ -1197,7 +1167,7 @@ async def test_curator_combine_execution_matches_shared_predicate(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1207,7 +1177,7 @@ async def test_curator_combine_execution_matches_shared_predicate(
         rewritten_task=rewritten,
         justification='same concern',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
 
@@ -1223,7 +1193,7 @@ async def test_curator_combine_execution_matches_shared_predicate(
 
 @pytest.mark.asyncio
 async def test_curator_combine_not_pending_wins_over_claimed(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1248,7 +1218,7 @@ async def test_curator_combine_not_pending_wins_over_claimed(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1258,7 +1228,7 @@ async def test_curator_combine_not_pending_wins_over_claimed(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -1272,7 +1242,7 @@ async def test_curator_combine_not_pending_wins_over_claimed(
 
 @pytest.mark.asyncio
 async def test_curator_combine_target_pending_unclaimed_proceeds(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1293,7 +1263,7 @@ async def test_curator_combine_target_pending_unclaimed_proceeds(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1303,7 +1273,7 @@ async def test_curator_combine_target_pending_unclaimed_proceeds(
         rewritten_task=rewritten,
         justification='same concern',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
 
@@ -1314,7 +1284,7 @@ async def test_curator_combine_target_pending_unclaimed_proceeds(
 
 @pytest.mark.asyncio
 async def test_curator_combine_claimed_pending_target_aborts(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1338,7 +1308,7 @@ async def test_curator_combine_claimed_pending_target_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1348,7 +1318,7 @@ async def test_curator_combine_claimed_pending_target_aborts(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -1358,7 +1328,7 @@ async def test_curator_combine_claimed_pending_target_aborts(
 
 @pytest.mark.asyncio
 async def test_curator_combine_blank_claimant_is_unclaimed(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1381,7 +1351,7 @@ async def test_curator_combine_blank_claimant_is_unclaimed(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1391,7 +1361,7 @@ async def test_curator_combine_blank_claimant_is_unclaimed(
         rewritten_task=rewritten,
         justification='same concern',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
 
@@ -1401,7 +1371,7 @@ async def test_curator_combine_blank_claimant_is_unclaimed(
 
 @pytest.mark.asyncio
 async def test_curator_combine_absent_claimant_key_proceeds(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1422,7 +1392,7 @@ async def test_curator_combine_absent_claimant_key_proceeds(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1432,7 +1402,7 @@ async def test_curator_combine_absent_claimant_key_proceeds(
         rewritten_task=rewritten,
         justification='same concern',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
 
@@ -1442,7 +1412,7 @@ async def test_curator_combine_absent_claimant_key_proceeds(
 
 @pytest.mark.asyncio
 async def test_curator_combine_refusal_records_not_pending_reason(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1464,7 +1434,7 @@ async def test_curator_combine_refusal_records_not_pending_reason(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1474,7 +1444,7 @@ async def test_curator_combine_refusal_records_not_pending_reason(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -1488,7 +1458,7 @@ async def test_curator_combine_refusal_records_not_pending_reason(
 
 @pytest.mark.asyncio
 async def test_curator_combine_refusal_records_claimed_reason(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1509,7 +1479,7 @@ async def test_curator_combine_refusal_records_claimed_reason(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1519,7 +1489,7 @@ async def test_curator_combine_refusal_records_claimed_reason(
         rewritten_task=rewritten,
         justification='...',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     await _submit_and_resolve(curator_interceptor, '/project', title='Fix x')
 
@@ -1540,7 +1510,7 @@ def _combine_into_target_50() -> CuratorDecision:
             title='Unified parser work',
             description='Combined',
             details='d',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         ),
         justification='same concern',
@@ -1557,7 +1527,7 @@ def _combine_into_target_50() -> CuratorDecision:
     ids=['dict', 'json-string'],
 )
 async def test_curator_combine_target_with_branch_base_sha_refuses(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
     caplog,
@@ -1577,7 +1547,7 @@ async def test_curator_combine_target_with_branch_base_sha_refuses(
             'metadata': target_metadata,
         }
     )
-    curator_interceptor._curator = _mock_curator(_combine_into_target_50())
+    curator_interceptor = make_curator_interceptor(curator_always(_combine_into_target_50()))
 
     with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
         result = await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
@@ -1628,7 +1598,7 @@ async def test_curator_combine_target_with_branch_base_sha_refuses(
     ],
 )
 async def test_curator_combine_blank_or_unreadable_branch_base_sha_still_combines(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
     target_extra,
@@ -1637,7 +1607,7 @@ async def test_curator_combine_blank_or_unreadable_branch_base_sha_still_combine
     taskmaster.get_task = AsyncMock(
         return_value={'id': '50', 'status': 'pending', 'title': 'Test Task', **target_extra}
     )
-    curator_interceptor._curator = _mock_curator(_combine_into_target_50())
+    curator_interceptor = make_curator_interceptor(curator_always(_combine_into_target_50()))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
 
@@ -1659,7 +1629,7 @@ async def test_curator_combine_blank_or_unreadable_branch_base_sha_still_combine
     ids=['not-pending-wins', 'claimed-wins'],
 )
 async def test_curator_combine_branch_refusal_does_not_reclassify_existing_refusals(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
     status,
@@ -1676,7 +1646,7 @@ async def test_curator_combine_branch_refusal_does_not_reclassify_existing_refus
             'metadata': {'branch_base_sha': 'a' * 40},
         }
     )
-    curator_interceptor._curator = _mock_curator(_combine_into_target_50())
+    curator_interceptor = make_curator_interceptor(curator_always(_combine_into_target_50()))
 
     await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
 
@@ -1688,7 +1658,7 @@ async def test_curator_combine_branch_refusal_does_not_reclassify_existing_refus
 
 @pytest.mark.asyncio
 async def test_curator_combine_success_record_carries_no_refused_reason(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1702,7 +1672,7 @@ async def test_curator_combine_success_record_carries_no_refused_reason(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='high',
     )
     decision = CuratorDecision(
@@ -1712,7 +1682,7 @@ async def test_curator_combine_success_record_carries_no_refused_reason(
         rewritten_task=rewritten,
         justification='same concern',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='candidate')
 
@@ -1724,7 +1694,7 @@ async def test_curator_combine_success_record_carries_no_refused_reason(
 
 @pytest.mark.asyncio
 async def test_curator_combine_fingerprint_normalization(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1740,7 +1710,7 @@ async def test_curator_combine_fingerprint_normalization(
         title='Harden parser',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1751,7 +1721,7 @@ async def test_curator_combine_fingerprint_normalization(
         rewritten_task=rewritten,
         justification='normalize',
     )
-    curator_interceptor._curator = _mock_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='c')
 
@@ -1765,7 +1735,7 @@ async def test_curator_combine_fingerprint_normalization(
 
 # The escalation-gate stamp as written at the submit boundary by
 # operational_routing_guard.inject_operational_routing /
-# TaskInterceptor._inject_deterministic_pure_gate, plus two ordinary
+# shared/src/shared/pure_gate_provenance.py::pure_gate_stamped, plus two ordinary
 # submit-time keys that the 'replace' write destroyed just as thoroughly.
 _GATE_TARGET_METADATA = {
     'execution_class': 'operational',
@@ -1792,16 +1762,17 @@ def _record_merged_metadata(taskmaster, existing_raw: str | None) -> dict:
 
     async def _update(**kwargs):
         incoming = kwargs.get('metadata')
-        recorded['mode'] = _resolve_metadata_mode(
-            kwargs.get('metadata_mode'),
-            kwargs.get('append'),
+        recorded['mode'], _ = write_modes(
             metadata_present=incoming is not None,
+            metadata_mode=kwargs.get('metadata_mode'),
+            text_present=kwargs.get('details') is not None or kwargs.get('prompt') is not None,
+            text_mode=kwargs.get('text_mode', 'replace'),
         )
-        # Narrow for _merge_metadata's `incoming: str`. The None case is
-        # already meaningful ABOVE — it is what metadata_present resolves the
-        # mode from — but combine always passes a blob, so reaching here with
-        # None is a regression in the caller, not a shape this helper models.
+        # Narrow for _merge_metadata's `incoming: str` and `mode: str`:
+        # combine always passes a blob, so reaching here with None is a
+        # regression in the caller, not a shape this helper models.
         assert incoming is not None, 'combine called update_task without metadata'
+        assert recorded['mode'] is not None
         recorded['stored'] = json.loads(
             _merge_metadata(existing_raw, incoming, mode=recorded['mode'])
         )
@@ -1821,7 +1792,7 @@ def _combine_decision(justification: str, *, fingerprint: str = 'Test Task') -> 
             title='Test Task',
             description='Combined',
             details='d',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         ),
         justification=justification,
@@ -1830,7 +1801,7 @@ def _combine_decision(justification: str, *, fingerprint: str = 'Test Task') -> 
 
 @pytest.mark.asyncio
 async def test_curator_combine_preserves_target_gate_markers(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1854,7 +1825,9 @@ async def test_curator_combine_preserves_target_gate_markers(
         }
     )
     recorded = _record_merged_metadata(taskmaster, existing_raw)
-    curator_interceptor._curator = _mock_curator(_combine_decision('same human gate'))
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('same human gate')),
+    )
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='dup gate')
 
@@ -1873,7 +1846,7 @@ async def test_curator_combine_preserves_target_gate_markers(
 
 @pytest.mark.asyncio
 async def test_curator_combine_uses_merge_not_replace(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -1883,7 +1856,7 @@ async def test_curator_combine_uses_merge_not_replace(
     exact call site if the mode is ever reverted, without needing a gated
     target to reproduce the loss.
     """
-    curator_interceptor._curator = _mock_curator(_combine_decision('mode pin'))
+    curator_interceptor = make_curator_interceptor(curator_always(_combine_decision('mode pin')))
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='dup')
 
@@ -1892,16 +1865,12 @@ async def test_curator_combine_uses_merge_not_replace(
     assert call.kwargs.get('metadata_mode') == 'merge', (
         f"combine must pass metadata_mode='merge'; got {call.kwargs.get('metadata_mode')!r}"
     )
-    # Still not a bare append=False — the task-2180 metadata-wipe guard
-    # rejects that signal outright.
-    assert call.kwargs.get('append') is not False, (
-        f'combine must not pass a bare append=False; got {call.kwargs.get("append")!r}'
-    )
+    assert 'append' not in call.kwargs, 'append is retired; combine states metadata_mode only'
 
 
 @pytest.mark.asyncio
 async def test_curator_combine_corrupt_target_metadata_aborts(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
     caplog,
@@ -1924,10 +1893,11 @@ async def test_curator_combine_corrupt_target_metadata_aborts(
     )
 
     async def _update(**kwargs):
-        mode = _resolve_metadata_mode(
-            kwargs.get('metadata_mode'),
-            kwargs.get('append'),
+        mode, _ = write_modes(
             metadata_present=kwargs.get('metadata') is not None,
+            metadata_mode=kwargs.get('metadata_mode'),
+            text_present=kwargs.get('details') is not None or kwargs.get('prompt') is not None,
+            text_mode=kwargs.get('text_mode', 'replace'),
         )
         if mode != 'replace':
             # Mirrors _merge_metadata's refusal for merge/additive.
@@ -1939,7 +1909,9 @@ async def test_curator_combine_corrupt_target_metadata_aborts(
         return {'success': True}
 
     taskmaster.update_task = AsyncMock(side_effect=_update)
-    curator_interceptor._curator = _mock_curator(_combine_decision('corrupt target'))
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('corrupt target')),
+    )
 
     with caplog.at_level(logging.WARNING):
         result = await _submit_and_resolve(curator_interceptor, '/project', title='dup')
@@ -1986,7 +1958,7 @@ def _set_target(taskmaster, metadata=None, *, status: str = 'pending') -> str | 
 
 @pytest.mark.asyncio
 async def test_curator_combine_refuses_gated_candidate_into_ungated_target(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
     caplog,
@@ -2001,7 +1973,9 @@ async def test_curator_combine_refuses_gated_candidate_into_ungated_target(
     the correct conservative outcome for a duplicate human gate.
     """
     _set_target(taskmaster, None)
-    curator_interceptor._curator = _mock_curator(_combine_decision('looks like a dup'))
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('looks like a dup')),
+    )
 
     with caplog.at_level(logging.WARNING):
         result = await _submit_and_resolve(
@@ -2033,14 +2007,105 @@ async def test_curator_combine_refuses_gated_candidate_into_ungated_target(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'target_metadata',
+    [
+        {'execution_class': 'operational'},
+        {'task_kind': 'normal', 'operational_mode': 'gate'},
+    ],
+    ids=['reify-5376-operational-normal-task', 'dark-factory-2963-stray-gate-mode'],
+)
+async def test_curator_combine_refuses_gated_candidate_into_a_target_dispatch_hands_an_agent(
+    make_curator_interceptor,
+    taskmaster,
+    audit_dir,
+    caplog,
+    target_metadata,
+):
+    """A stored target is a gate only by the C6 rule, so these two are ungated targets.
+
+    Neither declares ``task_kind='deterministic'`` with ``always_escalates is True``
+    (``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``), so
+    dispatch hands both to an agent: absorbing a human gate into either would
+    lose it the same way absorbing it into plain agent work does.
+    """
+    _set_target(taskmaster, target_metadata)
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('looks like a dup')),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await _submit_and_resolve(
+            curator_interceptor,
+            '/project',
+            title='Human gate: consolidate the duplicate cluster',
+            metadata=dict(_GATE_CANDIDATE_METADATA),
+        )
+
+    assert result == {'id': '2', 'title': 'New Task'}
+    taskmaster.update_task.assert_not_called()
+    taskmaster.add_task.assert_called_once()
+    assert _combine_audit_lines(audit_dir) == []
+    messages = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any(
+        'combine-guard' in msg and '50' in msg and 'does not declare a gate' in msg
+        for msg in messages
+    ), f'expected a WARNING naming target 50 as ungated; got {messages}'
+
+
+@pytest.mark.asyncio
+async def test_curator_combine_refuses_act_then_ask_candidate_into_ungated_target(
+    make_curator_interceptor,
+    taskmaster,
+    audit_dir,
+    caplog,
+):
+    """An act-then-ask candidate is a human gate, though not a pure one: still refused.
+
+    Pins the guard to ``is_human_gate`` against a narrowing to
+    ``is_pure_human_gate``, which would let a gate carrying ``before_done`` be
+    folded into agent work.
+    """
+    _set_target(taskmaster, None)
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('looks like a dup')),
+    )
+    candidate = {
+        'task_kind': 'deterministic',
+        'always_escalates': True,
+        'before_done': {'kind': 'deploy', 'script': 'scripts/deploy.sh', 'timeout_secs': 60},
+    }
+
+    with caplog.at_level(logging.WARNING):
+        result = await _submit_and_resolve(
+            curator_interceptor,
+            '/project',
+            title='Human gate: deploy then rule on the rollout',
+            metadata=candidate,
+        )
+
+    assert result == {'id': '2', 'title': 'New Task'}
+    taskmaster.update_task.assert_not_called()
+    taskmaster.add_task.assert_called_once()
+    assert _combine_audit_lines(audit_dir) == []
+    messages = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any(
+        'combine-guard' in msg and '50' in msg and 'does not declare a gate' in msg
+        for msg in messages
+    ), f'expected a WARNING naming target 50 as ungated; got {messages}'
+
+
+@pytest.mark.asyncio
 async def test_curator_combine_allows_gated_candidate_into_gated_target(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
     """Gate-into-gate is legitimate dedup — the guard must not refuse it."""
     _set_target(taskmaster, {'task_kind': 'deterministic', 'always_escalates': True})
-    curator_interceptor._curator = _mock_curator(_combine_decision('same gate, dedup'))
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('same gate, dedup')),
+    )
 
     result = await _submit_and_resolve(
         curator_interceptor,
@@ -2056,7 +2121,7 @@ async def test_curator_combine_allows_gated_candidate_into_gated_target(
 
 @pytest.mark.asyncio
 async def test_curator_combine_allows_ungated_candidate_into_gated_target(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
@@ -2069,7 +2134,9 @@ async def test_curator_combine_allows_ungated_candidate_into_gated_target(
     # the gate semantics under test here are independent of status.
     existing_raw = _set_target(taskmaster, _GATE_TARGET_METADATA)
     recorded = _record_merged_metadata(taskmaster, existing_raw)
-    curator_interceptor._curator = _mock_curator(_combine_decision('folds into the gate'))
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('folds into the gate')),
+    )
 
     result = await _submit_and_resolve(curator_interceptor, '/project', title='ordinary dup')
 
@@ -2080,18 +2147,20 @@ async def test_curator_combine_allows_ungated_candidate_into_gated_target(
 
 @pytest.mark.asyncio
 async def test_curator_combine_gate_predicate_ignores_malformed_metadata(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
 ):
     """Unparseable candidate metadata is treated as ungated, never raised on.
 
-    Matches _extract_metadata_dict's degrade contract: the shape warning is
+    Matches extract_metadata_dict's degrade contract: the shape warning is
     emitted there, and the guard falls back to the permissive answer rather
     than turning a malformed blob into a hard failure of the combine path.
     """
     _set_target(taskmaster, None)
-    curator_interceptor._curator = _mock_curator(_combine_decision('malformed candidate'))
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('malformed candidate')),
+    )
 
     result = await _submit_and_resolve(
         curator_interceptor,
@@ -2111,7 +2180,7 @@ async def test_curator_combine_gate_predicate_ignores_malformed_metadata(
     ids=['corrupt-json', 'falsy-list', 'falsy-int', 'falsy-bool'],
 )
 async def test_curator_combine_refusal_names_an_unreadable_target_blob(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     audit_dir,
     caplog,
@@ -2119,9 +2188,8 @@ async def test_curator_combine_refusal_names_an_unreadable_target_blob(
 ):
     """A gated candidate against a CORRUPT target blob says so in the refusal.
 
-    ``_is_gate_metadata`` is permissive-on-parse-failure, so an unreadable
-    target and a genuinely ungated one both answer False and both refuse
-    identically. Only the WARNING's wording separates them, so only a test on
+    The C6 rule reads an unreadable target as not a gate, so an unreadable
+    target and a genuinely ungated one both refuse identically. Only the WARNING's wording separates them, so only a test on
     that wording can hold the two apart: blaming "does not declare a gate"
     sends an operator hunting a missing gate on a task whose metadata simply
     could not be read. Paired with
@@ -2134,7 +2202,9 @@ async def test_curator_combine_refusal_names_an_unreadable_target_blob(
     # _set_target json.dumps() whatever it is given; overwrite with a raw
     # value coerce_task_metadata classifies as present-but-unreadable.
     taskmaster.get_task.return_value['metadata'] = raw_target_metadata
-    curator_interceptor._curator = _mock_curator(_combine_decision('unreadable target'))
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('unreadable target')),
+    )
 
     with caplog.at_level(logging.WARNING):
         result = await _submit_and_resolve(
@@ -2202,8 +2272,8 @@ async def test_concurrent_add_task_produces_single_task(
         event_buffer,
         config=curator_enabled_config,
         ticket_store=store,
+        curator=real_curator,
     )
-    interceptor._curator = real_curator
 
     # Give each add_task its own unique task_id. First call creates '100',
     # second (if it ever reaches tm.add_task) would create '101'.
@@ -2244,12 +2314,12 @@ async def test_concurrent_add_task_produces_single_task(
 
 
 @pytest.mark.asyncio
-async def test_note_created_is_called_inside_lock(curator_interceptor, taskmaster):
+async def test_note_created_is_called_inside_lock(make_curator_interceptor, taskmaster):
     """Sanity check: note_created fires on a real create so the next
     waiter's pre-LLM check can see it."""
     decision = CuratorDecision(action='create', justification='novel')
-    curator_mock = _mock_curator(decision)
-    curator_interceptor._curator = curator_mock
+    curator_mock = curator_always(decision)
+    curator_interceptor = make_curator_interceptor(curator_mock)
 
     await _submit_and_resolve(curator_interceptor, '/project', title='Fresh work')
 
@@ -2271,7 +2341,7 @@ async def test_pre_llm_exact_match_via_note_created(curator_enabled_config, task
 
     candidate = CandidateTask(
         title='Add Type::Error arm',
-        files_to_modify=['crates/reify-compiler/src/parser.rs'],
+        files=['crates/reify-compiler/src/parser.rs'],
     )
     curator.note_created('proj', candidate, '1922')
 
@@ -2300,364 +2370,6 @@ async def test_pre_llm_exact_match_via_note_created(curator_enabled_config, task
         project_root='/x',
     )
     assert decision2 is None
-
-
-# ─────────────────────────────────────────────────────────────────────
-# R4: escalation-level idempotency on (escalation_id, suggestion_hash)
-# ─────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_r4_idempotency_hit_add_task(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    curator_enabled_config,
-    tmp_path,
-):
-    """R4: idempotency hit short-circuits the add_task entry path.
-
-    A stamped (escalation_id, suggestion_hash) pair must return the existing
-    task without consulting the curator or creating a new task.
-    """
-    from fused_memory.middleware.ticket_store import TicketStore
-
-    _seed_existing_r4_task(
-        taskmaster,
-        task_id='555',
-        escalation_id='esc-r4-986',
-        suggestion_hash='h986h986h986h986',
-    )
-    curator_mock = _mock_curator(CuratorDecision(action='create', justification='novel'))
-
-    store = TicketStore(tmp_path / 'idemp_hit_add_task.db')
-    await store.initialize()
-    interceptor = TaskInterceptor(
-        taskmaster,
-        reconciler,
-        event_buffer,
-        config=curator_enabled_config,
-        ticket_store=store,
-    )
-    interceptor._curator = curator_mock
-
-    metadata = {
-        'escalation_id': 'esc-r4-986',
-        'suggestion_hash': 'h986h986h986h986',
-        'files': ['fused-memory/src'],
-    }
-    try:
-        result = await _submit_and_resolve(
-            interceptor,
-            # Use /dark-factory so the path-scope guard (which rejects fused-memory/
-            # paths filed under non-dark-factory projects) does not block the ticket.
-            '/dark-factory',
-            title='T',
-            description='D',
-            metadata=metadata,
-        )
-    finally:
-        await store.close()
-        for _wt in list(interceptor._worker_tasks.values()):
-            if not _wt.done():
-                _wt.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await _wt
-
-    assert result['id'] == '555'
-    assert result['deduplicated'] is True
-    assert result['action'] == 'idempotency_hit'
-    _assert_r4_common(curator_mock, taskmaster)
-
-
-@pytest.mark.asyncio
-async def test_r4_idempotency_hit_submit_task(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    curator_enabled_config,
-    tmp_path,
-):
-    """R4: idempotency hit short-circuits the submit_task/resolve_ticket entry path.
-
-    A stamped (escalation_id, suggestion_hash) pair must surface an
-    idempotency_hit reason through the async ticket queue without consulting
-    the curator or creating a new task.
-    """
-    from fused_memory.middleware.ticket_store import TicketStore
-
-    _seed_existing_r4_task(
-        taskmaster,
-        task_id='555',
-        escalation_id='esc-r4-986',
-        suggestion_hash='h986h986h986h986',
-    )
-    curator_mock = _mock_curator(CuratorDecision(action='create', justification='novel'))
-
-    store = TicketStore(tmp_path / 'idemp_hit_submit_task.db')
-    await store.initialize()
-    interceptor = TaskInterceptor(
-        taskmaster,
-        reconciler,
-        event_buffer,
-        config=curator_enabled_config,
-        ticket_store=store,
-    )
-    interceptor._curator = curator_mock
-
-    metadata = {
-        'escalation_id': 'esc-r4-986',
-        'suggestion_hash': 'h986h986h986h986',
-        'files': ['fused-memory/src'],
-    }
-    try:
-        submit_result = await interceptor.submit_task(
-            # Use /dark-factory so the path-scope guard (which rejects fused-memory/
-            # paths filed under non-dark-factory projects) does not block the ticket.
-            '/dark-factory',
-            title='T',
-            description='D',
-            metadata=metadata,
-        )
-        # Phase 2: resolve_ticket waits for the worker and returns the R4 decision.
-        ticket = submit_result['ticket']
-        result = await interceptor.resolve_ticket(ticket, '/dark-factory', timeout_seconds=5.0)
-    finally:
-        await store.close()
-        for _wt in list(interceptor._worker_tasks.values()):
-            if not _wt.done():
-                _wt.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await _wt
-
-    assert result.get('reason') != 'timeout', (
-        f'Worker timed out before returning R4 decision — possible regression '
-        f'where R4 gate is bypassed or worker stalled: {result!r}'
-    )
-    assert result.get('status') == 'combined', (
-        f"resolve_ticket should return status='combined' on R4 hit, got {result!r}"
-    )
-    assert result.get('task_id') == '555', (
-        f'resolve_ticket should return task_id of existing task, got {result!r}'
-    )
-    assert result.get('reason') == 'idempotency_hit', (
-        f"resolve_ticket should return reason='idempotency_hit', got {result!r}"
-    )
-    _assert_r4_common(curator_mock, taskmaster)
-
-
-@pytest.mark.asyncio
-async def test_idempotency_accepts_metadata_as_json_string(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    curator_enabled_config,
-    tmp_path,
-):
-    """Metadata that arrives as a pre-serialised JSON string also dedupes."""
-    import json
-
-    from fused_memory.middleware.ticket_store import TicketStore
-
-    taskmaster.get_tasks = AsyncMock(
-        return_value={
-            'tasks': [
-                {
-                    'id': '555',
-                    'status': 'pending',
-                    'title': 'T',
-                    'metadata': {
-                        'escalation_id': 'esc-x',
-                        'suggestion_hash': 'hash1',
-                    },
-                },
-            ],
-        }
-    )
-
-    store = TicketStore(tmp_path / 'idemp_str_tickets.db')
-    await store.initialize()
-    interceptor = TaskInterceptor(
-        taskmaster,
-        reconciler,
-        event_buffer,
-        config=curator_enabled_config,
-        ticket_store=store,
-    )
-    interceptor._curator = _mock_curator(CuratorDecision(action='create'))
-
-    try:
-        meta_str = json.dumps({'escalation_id': 'esc-x', 'suggestion_hash': 'hash1'})
-        result = await _submit_and_resolve(interceptor, '/project', title='T', metadata=meta_str)
-    finally:
-        await store.close()
-        for _wt in list(interceptor._worker_tasks.values()):
-            if not _wt.done():
-                _wt.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await _wt
-    assert result['id'] == '555'
-    assert result['action'] == 'idempotency_hit'
-
-
-@pytest.mark.asyncio
-async def test_idempotency_miss_falls_through_to_curator(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    curator_enabled_config,
-    tmp_path,
-):
-    """No matching (escalation_id, suggestion_hash) → curator runs normally."""
-    from fused_memory.middleware.ticket_store import TicketStore
-
-    taskmaster.get_tasks = AsyncMock(
-        return_value={
-            'tasks': [
-                {
-                    'id': '500',
-                    'status': 'pending',
-                    'title': 'Unrelated',
-                    'metadata': {
-                        'escalation_id': 'esc-zzz',
-                        'suggestion_hash': 'different',
-                    },
-                },
-            ],
-        }
-    )
-
-    curator_mock = _mock_curator(CuratorDecision(action='create', justification='novel'))
-    store = TicketStore(tmp_path / 'idemp_miss_tickets.db')
-    await store.initialize()
-    interceptor = TaskInterceptor(
-        taskmaster,
-        reconciler,
-        event_buffer,
-        config=curator_enabled_config,
-        ticket_store=store,
-    )
-    interceptor._curator = curator_mock
-
-    try:
-        await _submit_and_resolve(
-            interceptor,
-            '/project',
-            title='New',
-            metadata={'escalation_id': 'esc-new', 'suggestion_hash': 'fresh'},
-        )
-    finally:
-        await store.close()
-        for _wt in list(interceptor._worker_tasks.values()):
-            if not _wt.done():
-                _wt.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await _wt
-    curator_mock.curate.assert_called_once()
-    taskmaster.add_task.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_idempotency_skips_cancelled_match(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    curator_enabled_config,
-    tmp_path,
-):
-    """A cancelled task with matching metadata must not win the dedupe."""
-    from fused_memory.middleware.ticket_store import TicketStore
-
-    taskmaster.get_tasks = AsyncMock(
-        return_value={
-            'tasks': [
-                {
-                    'id': '500',
-                    'status': 'cancelled',
-                    'title': 'Was the dupe',
-                    'metadata': {
-                        'escalation_id': 'esc-y',
-                        'suggestion_hash': 'hash-y',
-                    },
-                },
-            ],
-        }
-    )
-
-    curator_mock = _mock_curator(CuratorDecision(action='create', justification='novel'))
-    store = TicketStore(tmp_path / 'idemp_cancel_tickets.db')
-    await store.initialize()
-    interceptor = TaskInterceptor(
-        taskmaster,
-        reconciler,
-        event_buffer,
-        config=curator_enabled_config,
-        ticket_store=store,
-    )
-    interceptor._curator = curator_mock
-
-    try:
-        await _submit_and_resolve(
-            interceptor,
-            '/project',
-            title='Retry',
-            metadata={'escalation_id': 'esc-y', 'suggestion_hash': 'hash-y'},
-        )
-    finally:
-        await store.close()
-        for _wt in list(interceptor._worker_tasks.values()):
-            if not _wt.done():
-                _wt.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await _wt
-    curator_mock.curate.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_idempotency_requires_both_keys(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    curator_enabled_config,
-    tmp_path,
-):
-    """Metadata without escalation_id+suggestion_hash skips the R4 check."""
-    from fused_memory.middleware.ticket_store import TicketStore
-
-    curator_mock = _mock_curator(CuratorDecision(action='create', justification='novel'))
-    store = TicketStore(tmp_path / 'idemp_both_tickets.db')
-    await store.initialize()
-    interceptor = TaskInterceptor(
-        taskmaster,
-        reconciler,
-        event_buffer,
-        config=curator_enabled_config,
-        ticket_store=store,
-    )
-    interceptor._curator = curator_mock
-
-    try:
-        # Only escalation_id, no suggestion_hash → not eligible.
-        await _submit_and_resolve(
-            interceptor,
-            '/project',
-            title='T',
-            metadata={'escalation_id': 'esc-x'},
-        )
-    finally:
-        await store.close()
-        for _wt in list(interceptor._worker_tasks.values()):
-            if not _wt.done():
-                _wt.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await _wt
-    curator_mock.curate.assert_called_once()
-    # get_tasks for the idempotency check should not have been invoked
-    # because we bail before the walk when a key is missing.
-    # (get_tasks may still be called by curator _build_corpus under some
-    # paths — our curator_mock stubs that; so the AsyncMock
-    # ``taskmaster.get_tasks`` call count must be zero.)
-    assert taskmaster.get_tasks.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -2697,13 +2409,13 @@ _REEMBED_STORED_FILES = {'files': ['src/parser.py', 'tests/test_parser.py']}
     ids=['dict', 'json-string'],
 )
 async def test_update_task_reembed_preserves_metadata_files(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
     stored_metadata,
 ):
     """The update re-embed carries the stored task's metadata.files and priority."""
-    curator_mock = _mock_curator(CuratorDecision(action='create'))
-    curator_interceptor._curator = curator_mock
+    curator_mock = curator_always(CuratorDecision(action='create'))
+    curator_interceptor = make_curator_interceptor(curator_mock)
     taskmaster.get_task.return_value = {
         'id': '7',
         'status': 'pending',
@@ -2725,7 +2437,7 @@ async def test_update_task_reembed_preserves_metadata_files(
     curator_mock.reembed_task.assert_called_once()
     task_id, candidate, _project_id = curator_mock.reembed_task.call_args.args
     assert task_id == '7'
-    assert candidate.files_to_modify == ['src/parser.py', 'tests/test_parser.py']
+    assert candidate.files == ['src/parser.py', 'tests/test_parser.py']
     assert candidate.title == 'Updated title'
     assert candidate.description == 'desc'
     assert candidate.priority == 'high'
@@ -2733,12 +2445,12 @@ async def test_update_task_reembed_preserves_metadata_files(
 
 @pytest.mark.asyncio
 async def test_update_task_reembed_skips_blank_stored_title(
-    curator_interceptor,
+    make_curator_interceptor,
     taskmaster,
 ):
     """A stored task whose title is only whitespace is not re-embedded."""
-    curator_mock = _mock_curator(CuratorDecision(action='create'))
-    curator_interceptor._curator = curator_mock
+    curator_mock = curator_always(CuratorDecision(action='create'))
+    curator_interceptor = make_curator_interceptor(curator_mock)
     taskmaster.get_task.return_value = {
         'id': '7',
         'status': 'pending',
@@ -2786,7 +2498,7 @@ async def test_remove_tasks_multi_id_emits_one_event_per_id(
 
 
 @pytest.mark.asyncio
-async def test_remove_tasks_evicts_curator_vectors(interceptor, taskmaster):
+async def test_remove_tasks_evicts_curator_vectors(taskmaster, make_interceptor):
     """remove_tasks() evicts each removed task's vector from the curator
     corpus (Layer A witness-eviction — curator corpus RC1, task 2520)."""
     taskmaster.remove_tasks = AsyncMock(
@@ -2797,15 +2509,14 @@ async def test_remove_tasks_evicts_curator_vectors(interceptor, taskmaster):
             'message': 'ok',
         }
     )
-    mock_curator = AsyncMock()
-    mock_curator.evict_task = AsyncMock()
-    interceptor._get_curator = AsyncMock(return_value=mock_curator)
+    curator = curator_double()
+    interceptor = make_interceptor(curator)
 
     result = await interceptor.remove_tasks(['5', '6'], '/project')
 
-    assert mock_curator.evict_task.await_count == 2
-    mock_curator.evict_task.assert_any_await('project', '5')
-    mock_curator.evict_task.assert_any_await('project', '6')
+    assert curator.evict_task.await_count == 2
+    curator.evict_task.assert_any_await('project', '5')
+    curator.evict_task.assert_any_await('project', '6')
     assert result == {
         'successful': 2,
         'failed': 0,
@@ -2815,7 +2526,9 @@ async def test_remove_tasks_evicts_curator_vectors(interceptor, taskmaster):
 
 
 @pytest.mark.asyncio
-async def test_remove_tasks_succeeds_when_eviction_raises(interceptor, taskmaster):
+async def test_remove_tasks_succeeds_when_eviction_raises(
+    taskmaster, make_interceptor,
+):
     """A curator eviction error must not fail the removal itself."""
     taskmaster.remove_tasks = AsyncMock(
         return_value={
@@ -2825,12 +2538,13 @@ async def test_remove_tasks_succeeds_when_eviction_raises(interceptor, taskmaste
             'message': 'ok',
         }
     )
-    mock_curator = AsyncMock()
-    mock_curator.evict_task = AsyncMock(side_effect=RuntimeError('boom'))
-    interceptor._get_curator = AsyncMock(return_value=mock_curator)
+    curator = curator_double()
+    curator.evict_task = AsyncMock(side_effect=RuntimeError('boom'))
+    interceptor = make_interceptor(curator)
 
     result = await interceptor.remove_tasks(['9'], '/project')
 
+    curator.evict_task.assert_awaited_once_with('project', '9')
     assert result == {
         'successful': 1,
         'failed': 0,
@@ -2841,30 +2555,29 @@ async def test_remove_tasks_succeeds_when_eviction_raises(interceptor, taskmaste
 
 @pytest.mark.asyncio
 async def test_remove_tasks_evicts_using_ids_when_removed_ids_missing(
-    interceptor, taskmaster,
+    taskmaster, make_interceptor,
 ):
     """When the backend result omits 'removed_ids', eviction falls back to
     the originally requested ids (`result.get('removed_ids') or ids`)."""
     taskmaster.remove_tasks = AsyncMock(
         return_value={'successful': 2, 'failed': 0, 'message': 'ok'}
     )
-    mock_curator = AsyncMock()
-    mock_curator.evict_task = AsyncMock()
-    interceptor._get_curator = AsyncMock(return_value=mock_curator)
+    curator = curator_double()
+    interceptor = make_interceptor(curator)
 
     result = await interceptor.remove_tasks(['3', '4'], '/project')
 
-    assert mock_curator.evict_task.await_count == 2
-    mock_curator.evict_task.assert_any_await('project', '3')
-    mock_curator.evict_task.assert_any_await('project', '4')
+    assert curator.evict_task.await_count == 2
+    curator.evict_task.assert_any_await('project', '3')
+    curator.evict_task.assert_any_await('project', '4')
     assert result == {'successful': 2, 'failed': 0, 'message': 'ok'}
 
 
 @pytest.mark.asyncio
 async def test_remove_tasks_succeeds_without_curator(interceptor, taskmaster):
-    """When no curator is configured (_get_curator() returns None — the
-    default `interceptor` fixture has no curator config, so this is exercised
-    without patching), removal still succeeds and no eviction is attempted."""
+    """When the interceptor holds no curator (the default `interceptor`
+    fixture injects none and has no curator config), removal still succeeds
+    and no eviction is attempted."""
     taskmaster.remove_tasks = AsyncMock(
         return_value={
             'successful': 1,
@@ -2890,6 +2603,33 @@ async def test_dependency_operations_emit_events(interceptor, event_buffer):
     await interceptor.remove_dependency('2', '1', '/project')
     stats = await event_buffer.get_buffer_stats('project')
     assert stats['size'] == 2
+
+
+@pytest.mark.asyncio
+async def test_add_dependency_returns_the_dependency_cycle_refusal(
+    interceptor, taskmaster, event_buffer,
+):
+    refusal = DependencyCycle('add_dependency', (3, 1, 2, 3))
+    taskmaster.add_dependency = AsyncMock(side_effect=refusal)
+
+    result = await interceptor.add_dependency('3', '1', '/project')
+
+    assert result == refusal.to_error_dict()
+    assert (result['error_type'], result['cycle']) == ('DependencyCycle', [3, 1, 2, 3])
+    assert (await event_buffer.get_buffer_stats('project'))['size'] == 0
+
+
+@pytest.mark.asyncio
+async def test_update_task_returns_the_dependency_cycle_refusal(
+    interceptor, taskmaster, event_buffer,
+):
+    refusal = DependencyCycle('update_task', (1, 3, 1))
+    taskmaster.update_task = AsyncMock(side_effect=refusal)
+
+    result = await interceptor.update_task('1', '/project', dependencies=['3'])
+
+    assert result == refusal.to_error_dict()
+    assert (await event_buffer.get_buffer_stats('project'))['size'] == 0
 
 
 @pytest.mark.asyncio
@@ -2923,7 +2663,7 @@ async def test_event_project_id_is_resolved(interceptor, event_buffer):
 async def test_event_payload_contains_project_root(interceptor, event_buffer):
     """Event payload should include _project_root with original filesystem path."""
     await interceptor.set_task_status('1', 'in-progress', '/home/leo/src/dark-factory')
-    events = await event_buffer.drain('dark_factory')
+    events = await event_buffer.drain('dark_factory', run_id='R1')
     assert len(events) == 1
     assert events[0].payload['_project_root'] == '/home/leo/src/dark-factory'
 
@@ -2939,7 +2679,6 @@ async def test_reconciler_receives_both_ids(interceptor, reconciler):
         project_id='dark_factory',
         project_root='/home/leo/src/dark-factory',
         task_before={'id': '1', 'status': 'pending', 'title': 'Test Task'},
-        reopen_reason=None,
     )
 
 
@@ -2964,7 +2703,7 @@ async def test_event_roundtrip_preserves_both_ids(taskmaster, event_buffer, tmp_
         assert stats['size'] == 3
 
         # Drain by resolved id
-        events = await event_buffer.drain('dark_factory')
+        events = await event_buffer.drain('dark_factory', run_id='R1')
         assert len(events) == 3
 
         for ev in events:
@@ -3317,6 +3056,29 @@ async def test_done_gate_rejects_when_declared_files_missing(
 
 
 @pytest.mark.asyncio
+async def test_done_gate_rejects_when_a_str_declared_file_is_missing(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """A bare-str metadata.files is one declared path (declared_files), and the gate checks it."""
+    taskmaster.get_task = AsyncMock(
+        return_value={
+            'id': '1747',
+            'status': 'in-progress',
+            'title': 'One file',
+            'metadata': {'files': 'missing.py'},
+        }
+    )
+    interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer)
+
+    result = await interceptor.set_task_status('1747', 'done', str(tmp_path))
+
+    assert result['success'] is False
+    assert result['error'] == 'done_gate_missing_files'
+    assert result['missing_files'] == ['missing.py']
+    taskmaster.set_task_status.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_done_gate_passes_when_files_exist(taskmaster, reconciler, event_buffer, tmp_path):
     """status=done succeeds when every declared file exists under project_root."""
     (tmp_path / 'src').mkdir()
@@ -3435,6 +3197,65 @@ async def test_done_gate_still_fires_without_provenance(
     taskmaster.set_task_status.assert_not_called()
 
 
+def _deterministic_task_with_stray_files() -> dict:
+    return {
+        'id': '11685',
+        'status': 'in-progress',
+        'title': 'Operator gate',
+        'metadata': {'task_kind': 'deterministic', 'files': ['ops/stray_audit.md']},
+    }
+
+
+@pytest.mark.asyncio
+async def test_done_gate_skipped_for_a_resolved_deterministic_gate(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """A pure gate's close vouches for a resolved gate escalation, not for
+    landed files, so files its operator work deleted do not refuse it."""
+    taskmaster.get_task = AsyncMock(return_value=_deterministic_task_with_stray_files())
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, config=FusedMemoryConfig(),
+    )
+
+    result = await interceptor.set_task_status(
+        '11685',
+        'done',
+        str(tmp_path),
+        done_provenance={
+            'kind': 'deterministic-gate',
+            'note': 'pure gate resolved',
+            'escalation_id': 'esc-11685-1',
+        },
+        agent_id='orchestrator',
+    )
+
+    assert result.get('error') != 'done_gate_missing_files', result
+    taskmaster.set_status_and_stamp_audit.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_done_gate_still_fires_for_a_commitless_non_gate_kind(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """The exemption belongs to the gate kind, not to commitless kinds."""
+    taskmaster.get_task = AsyncMock(return_value=_deterministic_task_with_stray_files())
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, config=FusedMemoryConfig(),
+    )
+
+    result = await interceptor.set_task_status(
+        '11685',
+        'done',
+        str(tmp_path),
+        done_provenance={'kind': 'deterministic-milestone'},
+        agent_id='orchestrator',
+    )
+
+    assert result['error'] == 'done_gate_missing_files', result
+    assert result['missing_files'] == ['ops/stray_audit.md']
+    taskmaster.set_status_and_stamp_audit.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_done_gate_does_not_fire_for_non_done_transitions(
     taskmaster, reconciler, event_buffer
@@ -3509,6 +3330,82 @@ async def test_done_provenance_rejects_missing_when_required(
     assert result['success'] is False
     assert result['error'] == 'done_provenance_required'
     taskmaster.set_task_status.assert_not_called()
+
+
+def _offered_examples(text: str) -> list[dict]:
+    """Every JSON object ``text`` offers for copy-paste, decoded."""
+    decoder = json.JSONDecoder()
+    examples = []
+    start = text.find('{')
+    while start != -1:
+        example, end = decoder.raw_decode(text, start)
+        examples.append(example)
+        start = text.find('{', end)
+    return examples
+
+
+def _assert_offers_every_caller_selectable_kind(text: str) -> None:
+    """``text`` offers exactly one copy-pasteable example per kind a caller
+    may supply by hand, each a valid done write, and points at the canonical
+    per-kind table. The kind set and the per-kind rules both come from
+    shared's public DoneProvenance interface, so a new caller-selectable
+    kind, or a new required field on one, fails here until the guidance
+    follows."""
+    declared = set(get_args(DoneProvenance.model_fields['kind'].annotation))
+    caller_selectable = sorted(declared - DETERMINISTIC_PROVENANCE_KINDS)
+    examples = _offered_examples(text)
+    assert sorted(example['kind'] for example in examples) == caller_selectable, text
+    for example in examples:
+        DoneProvenance.parse_for_write(example)
+    assert 'docs/task-authoring.md' in text, text
+
+
+@pytest.mark.asyncio
+async def test_done_provenance_required_hint_offers_every_caller_selectable_kind(
+    taskmaster, reconciler, event_buffer, config_with_strict_provenance
+):
+    """The require=True refusal's hint is the first thing a blocked caller reads."""
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, config=config_with_strict_provenance,
+    )
+
+    result = await interceptor.set_task_status('1', 'done', '/project')
+
+    assert result['error'] == 'done_provenance_required'
+    _assert_offers_every_caller_selectable_kind(result['hint'])
+
+
+@pytest.mark.asyncio
+async def test_done_provenance_missing_warning_offers_every_caller_selectable_kind(
+    taskmaster, reconciler, event_buffer, caplog
+):
+    """The require=False warning names the same kinds as the strict refusal."""
+    interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer)
+
+    with caplog.at_level(logging.WARNING, logger=_DONE_PROVENANCE_LOGGER):
+        await interceptor.set_task_status('1', 'done', '/project')
+
+    [warning] = [
+        record.getMessage()
+        for record in caplog.records
+        if 'without done_provenance' in record.getMessage()
+    ]
+    _assert_offers_every_caller_selectable_kind(warning)
+
+
+@pytest.mark.asyncio
+async def test_done_provenance_kind_required_reason_offers_every_caller_selectable_kind(
+    taskmaster, reconciler, event_buffer
+):
+    """A payload with no kind is refused at parse with the same guidance."""
+    interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer)
+
+    result = await interceptor.set_task_status(
+        '1', 'done', '/project', done_provenance={'note': 'x'},
+    )
+
+    assert result['error'] == 'done_provenance_invalid'
+    _assert_offers_every_caller_selectable_kind(result['reason'])
 
 
 @pytest.mark.asyncio
@@ -4135,7 +4032,7 @@ async def test_reopen_freshness_warn_mode_emits_census_line(
         reopened_task = await backend.get_task('1', project_root=project_root)
         reopen_at = reopened_task['metadata']['reopen_at']
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
+        with caplog.at_level(logging.WARNING, logger=_DONE_PROVENANCE_LOGGER):
             result = await interceptor.set_task_status(
                 '1',
                 'done',
@@ -4335,7 +4232,7 @@ async def test_reopen_freshness_fail_closed_on_unparseable_reopen_at(
     use) so ``before`` can carry a deliberately malformed ``reopen_at``
     string that a real reopen write would never produce -- the atomic
     reopen writer (task 2649) always stamps a valid ISO-8601 string. A
-    real git repo is still required so ``_validate_done_provenance`` can
+    real git repo is still required so ``validate_done_provenance`` can
     resolve + ancestor-check the cited commit before the freshness gate
     even runs.
     """
@@ -4399,7 +4296,7 @@ async def test_reopen_freshness_accepts_fresh_evidence(
 
         fresh_sha = _commit_on_main(tmp_path, 'fresh_evidence.txt', '2099-01-01T00:00:00+00:00')
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
+        with caplog.at_level(logging.WARNING, logger=_DONE_PROVENANCE_LOGGER):
             result = await interceptor.set_task_status(
                 '1',
                 'done',
@@ -4573,7 +4470,7 @@ async def test_reopen_freshness_invalid_override_rejected_in_warn_mode(
 ):
     """Coverage gap fix (reviewer follow-up on task 2674): the
     override-invalid rejection is mode-independent BY DESIGN (see
-    ``_check_reopen_freshness``'s "Rollout-safety note" and
+    ``check_reopen_freshness``'s "Rollout-safety note" and
     ``reject_stale_done_evidence``'s schema docstring) but was previously
     only exercised under enforce config. Confirms EXPLICIT warn mode (the
     alpha rollout default; the shipped default is 'enforce' as of task 2680
@@ -4617,7 +4514,7 @@ async def test_reopen_freshness_invalid_override_rejected_in_warn_mode(
 
         malformed_override = {'escalation_id': 'esc-2'}  # missing 'reason'
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
+        with caplog.at_level(logging.WARNING, logger=_DONE_PROVENANCE_LOGGER):
             result = await interceptor.set_task_status(
                 '1',
                 'done',
@@ -4656,7 +4553,7 @@ async def test_reopen_freshness_invalid_override_rejected_in_warn_mode(
 
 @pytest.mark.asyncio
 async def test_reopen_freshness_fails_closed_when_evidence_date_unresolvable(
-    tmp_path, event_buffer, monkeypatch, caplog,
+    tmp_path, event_buffer, caplog,
 ):
     """Coverage gap fix (reviewer follow-up on task 2674): distinguishes the
     transient-git-failure fail-closed path (``evidence_dt`` is None because
@@ -4664,12 +4561,12 @@ async def test_reopen_freshness_fails_closed_when_evidence_date_unresolvable(
     fail-closed path already covered by
     ``test_reopen_freshness_fail_closed_on_unparseable_reopen_at``.
 
-    By the time ``_check_reopen_freshness`` runs, ``_validate_done_provenance``
+    By the time ``check_reopen_freshness`` runs, ``validate_done_provenance``
     has already resolved + ancestor-checked the cited commit, so a genuine
-    "commit does not exist" scenario can never reach the gate --
-    ``_resolve_commit_committed_at`` is monkeypatched to simulate a ``git
-    show`` failure (binary hiccup, timeout) on an otherwise perfectly
-    valid, on-main commit, isolating the gate's OWN resolution step.
+    "commit does not exist" scenario can never reach the gate -- the
+    interceptor's runner scripts a timed-out ``git show`` on an otherwise
+    perfectly valid, on-main commit, isolating the gate's OWN resolution
+    step.
     """
     from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
     from fused_memory.config.schema import TaskmasterConfig
@@ -4684,7 +4581,12 @@ async def test_reopen_freshness_fails_closed_when_evidence_date_unresolvable(
     await backend.start()
     try:
         await backend.add_task(project_root=project_root, title='T')
-        interceptor = TaskInterceptor(backend, None, event_buffer, config=cfg)
+        # rev-parse and merge-base still run for real; the first done write
+        # never reaches `git show`, because there is no reopen_at yet.
+        runner = ScriptedGitRunner(
+            {'show': GitResult(124, '', 'timed out after 5.0s', timed_out=True)},
+        )
+        interceptor = TaskInterceptor(backend, None, event_buffer, config=cfg, git_runner=runner)
 
         first_done = await interceptor.set_task_status(
             '1', 'done', project_root,
@@ -4700,24 +4602,15 @@ async def test_reopen_freshness_fails_closed_when_evidence_date_unresolvable(
         reopen_at = reopened_task['metadata']['reopen_at']
 
         # A perfectly valid, resolvable, on-main commit -- NOT actually
-        # unresolvable. The monkeypatch below is what makes the gate's own
-        # `git show` step fail, isolated from commit resolution/ancestor
-        # checking in _validate_done_provenance (which runs first and would
-        # otherwise reject a genuinely bad commit before the gate even
-        # sees it).
+        # unresolvable. The scripted `git show` is what makes the gate's own
+        # date step fail, isolated from commit resolution/ancestor checking
+        # in validate_done_provenance (which runs first and would otherwise
+        # reject a genuinely bad commit before the gate even sees it).
         evidence_sha = _commit_on_main(
             tmp_path, 'transient_failure_evidence.txt', '2099-01-01T00:00:00+00:00',
         )
 
-        async def _simulate_git_failure(project_root, sha):
-            return None
-
-        monkeypatch.setattr(
-            'fused_memory.middleware.task_interceptor._resolve_commit_committed_at',
-            _simulate_git_failure,
-        )
-
-        with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
+        with caplog.at_level(logging.WARNING, logger=_DONE_PROVENANCE_LOGGER):
             result = await interceptor.set_task_status(
                 '1',
                 'done',
@@ -4728,6 +4621,7 @@ async def test_reopen_freshness_fails_closed_when_evidence_date_unresolvable(
                 agent_id='claude-interactive',
             )
 
+        assert any(call.subcommand == 'show' for call in runner.calls), runner.calls
         assert result['success'] is False
         assert result['error'] == 'done_evidence_stale'
         assert result['task_id'] == '1'
@@ -5150,7 +5044,7 @@ async def test_done_provenance_deterministic_gate_persists_escalation_id(
     DeterministicRunner cites the resolving gate escalation via
     escalation_id on this kind (deterministic_runner.py, `_build_done_provenance(
     'deterministic-gate', ..., escalation_id=_gate_esc_id)`), and the
-    _validate_done_provenance docstring promises the same. The field is
+    validate_done_provenance docstring promises the same. The field is
     optional (unlike 'operational-verified', where it is required), but when
     supplied it must not be silently dropped at the persistence chokepoint —
     Stage-2 audit and any operator reading the stored blob rely on it to
@@ -5256,164 +5150,6 @@ async def test_done_provenance_accepts_deterministic_deploy_scheduled_resume_sha
     assert persisted['unit'] == 'orchestrator-dark-factory.service'
 
 
-# ── Tests for the 'operational-verified' done_provenance kind (task 2679) ──
-#
-# Commitless kind for no-code operational tasks (2648/2650 task_kind-thrash
-# class): requires escalation_id (the resolving escalation, recorded
-# verbatim) + note, and is accepted only from non-recon-stage callers (reuse
-# of recon_write_policy's caller classification) -- a recon stage must not
-# self-authorize an operational close.
-
-
-@pytest.mark.asyncio
-async def test_validate_done_provenance_accepts_operational_verified(tmp_path):
-    """Direct-call: non-recon caller with escalation_id+note is accepted commitless."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'operational-verified', 'escalation_id': 'esc-123', 'note': 'restarted fused-memory'},
-        str(tmp_path),
-        require=False,
-        is_recon_stage=False,
-    )
-
-    assert err is None
-    assert resolved is not None
-    assert resolved == {
-        'kind': 'operational-verified',
-        'escalation_id': 'esc-123',
-        'note': 'restarted fused-memory',
-    }
-    assert 'commit' not in resolved
-
-
-@pytest.mark.asyncio
-async def test_validate_done_provenance_operational_verified_requires_escalation_id(tmp_path):
-    """Direct-call: missing escalation_id is a structured rejection."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'operational-verified', 'note': 'restarted fused-memory'},
-        str(tmp_path),
-        require=False,
-        is_recon_stage=False,
-    )
-
-    assert resolved is None
-    assert err is not None
-    assert err['error'] == 'done_provenance_invalid'
-    assert 'escalation_id' in err['reason']
-
-
-@pytest.mark.asyncio
-async def test_validate_done_provenance_operational_verified_requires_note(tmp_path):
-    """Direct-call: missing note is a structured rejection."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'operational-verified', 'escalation_id': 'esc-123'},
-        str(tmp_path),
-        require=False,
-        is_recon_stage=False,
-    )
-
-    assert resolved is None
-    assert err is not None
-    assert err['error'] == 'done_provenance_invalid'
-    assert 'note' in err['reason']
-
-
-@pytest.mark.asyncio
-async def test_validate_done_provenance_operational_verified_rejects_recon_stage(tmp_path):
-    """Direct-call: a recon-stage caller cannot record operational-verified,
-    even with both required fields present."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'operational-verified', 'escalation_id': 'esc-123', 'note': 'restarted fused-memory'},
-        str(tmp_path),
-        require=False,
-        is_recon_stage=True,
-    )
-
-    assert resolved is None
-    assert err is not None
-    assert err['error'] == 'done_provenance_invalid'
-    assert 'recon' in err['reason'].lower()
-
-
-@pytest.mark.asyncio
-async def test_validate_done_provenance_accepts_every_declared_kind(tmp_path):
-    """Every kind declared by DoneProvenance.kind is ACCEPTED given its
-    minimal valid payload (behavioral acceptance, not message wording).
-
-    The rejection paths are covered elsewhere
-    (test_done_provenance_rejects_missing_kind, the invalid-kind repair
-    test), and 'merged'/'found_on_main'/'operational-verified' each have
-    dedicated tests, but nothing previously asserted that
-    'deterministic-gate' and 'deterministic-milestone' — commitless,
-    runner-stamped kinds with no dedicated acceptance test at this boundary
-    — are actually accepted. The lockstep assertion below means an 8th kind
-    added to the Literal without a matching entry here fails loudly (a
-    KeyError-free, explicit mismatch) instead of being silently skipped;
-    a conditional-requirement branch that accidentally rejects an
-    already-covered kind fails just as loudly via the per-kind assertion.
-    """
-    from typing import get_args
-
-    from shared.task_metadata import DoneProvenance
-
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    sha = _init_git_repo(tmp_path)  # backs the 'merged'/'found_on_main' commit field
-
-    minimal_payloads = {
-        'merged': {'kind': 'merged', 'commit': sha},
-        'found_on_main': {
-            'kind': 'found_on_main',
-            'commit': sha,
-            'note': 'covered by a sibling task',
-        },
-        'deterministic-deploy': {'kind': 'deterministic-deploy'},
-        'deterministic-deploy-scheduled': {'kind': 'deterministic-deploy-scheduled'},
-        # escalation_id is REQUIRED for this kind (task 5241) — it cites the
-        # resolving gate escalation. This table's lockstep assertion is the
-        # repo's own guard that it tracks the contract, so it is corrected
-        # here rather than the requirement being relaxed.
-        'deterministic-gate': {'kind': 'deterministic-gate', 'escalation_id': 'esc-123'},
-        'deterministic-milestone': {'kind': 'deterministic-milestone'},
-        'operational-verified': {
-            'kind': 'operational-verified',
-            'escalation_id': 'esc-123',
-            'note': 'restarted fused-memory',
-        },
-    }
-
-    declared_kinds = get_args(DoneProvenance.model_fields['kind'].annotation)
-    assert set(minimal_payloads) == set(declared_kinds), (
-        'minimal_payloads must stay in lockstep with the DoneProvenance.kind '
-        f'Literal; declared={sorted(declared_kinds)} vs covered='
-        f'{sorted(minimal_payloads)}'
-    )
-
-    for kind in declared_kinds:
-        err, resolved = await _validate_done_provenance(
-            '1', minimal_payloads[kind], str(tmp_path), require=True,
-            # An AUTHORIZED caller (task 5241): the deterministic-* kinds are
-            # accepted only from an allowlisted, non-recon-stage identity, so
-            # this table tests the SHAPE contract rather than the caller bar,
-            # which TestDeterministicProvenanceCallerBar owns.
-            agent_id='orchestrator', config=FusedMemoryConfig(),
-        )
-        assert err is None, f'kind={kind!r} minimal payload rejected: {err}'
-        assert resolved is not None, f'kind={kind!r} resolved to None with no error'
-        assert resolved['kind'] == kind
-
-
 # ── Task 5241: the `deterministic-*` caller bar (PRD C5 / D11) ──────────
 #
 # Two factors, evaluated in this order at BOTH validator seams (the fresh
@@ -5426,7 +5162,8 @@ async def test_validate_done_provenance_accepts_every_declared_kind(tmp_path):
 #
 # Driven end-to-end through `interceptor.set_task_status(...)`, which is
 # where the contract is phrased: the sibling `operational-verified` recon
-# refusal is covered only by direct `_validate_done_provenance` calls, so
+# refusal is covered only by direct `validate_done_provenance` calls
+# (test_done_provenance.py), so
 # nothing previously proved the bar actually holds at the MCP-facing seam.
 #
 # The identity is SELF-REPORTED (whatever `agent_id` the caller sends), so
@@ -5811,325 +5548,329 @@ class TestDeterministicProvenanceCallerBar:
 
 # ── Task 3455: honest git-probe rejection wording ───────────────────────
 #
-# These tests pin the message prefix `_validate_done_provenance` emits for
-# each failure branch of its two git probes. The authoritative contract
-# lives in the probes' docstrings (`_resolve_commit_sha`,
-# `_verify_commit_on_main`): git-issued verdicts get the assertive wording
-# ("not found in" / "is not on main"), everything else gets the honest
-# NOT-YET-CONFIRMED wording. Each test fakes ONLY the probe under test, so
-# the other git call still runs for real.
+# These tests pin the refusal reason a done write gets for each failure
+# branch of the two git probes behind `validate_done_provenance`. The
+# authoritative contract lives in the probes' docstrings
+# (`_resolve_commit_sha`, `_verify_commit_on_main`): git-issued verdicts get
+# the assertive wording ("not found in" / "is not on main"), everything else
+# gets the honest NOT-YET-CONFIRMED wording. Each test hands the interceptor
+# a ScriptedGitRunner that fakes ONLY the probe under test, so the other git
+# call still runs for real.
 
 
-class _FakeGitProc:
-    """Stand-in for a git subprocess with a fixed rc/stdout/stderr."""
-
-    def __init__(self, returncode, stdout=b'', stderr=b''):
-        self.returncode = returncode
-        self._stdout = stdout
-        self._stderr = stderr
-
-    async def communicate(self):
-        return self._stdout, self._stderr
-
-    def kill(self):
-        pass
+_TIMED_OUT = GitResult(124, '', 'timed out after 5.0s', timed_out=True)
 
 
-class _TimeoutGitProc:
-    """Stand-in whose ``communicate()`` raises as if `wait_for` timed out."""
-
-    returncode = None
-
-    async def communicate(self):
-        raise TimeoutError
-
-    def kill(self):
-        pass
-
-
-# Back-compat alias: the merge-base tests below only ever need rc + stderr.
-_FakeMergeBaseProc = _FakeGitProc
-_TimeoutMergeBaseProc = _TimeoutGitProc
+def _probe_warnings(caplog, subcommand):
+    """WARNING records the done-provenance module logged for an unexpected
+    exception from the git *subcommand* probe."""
+    return [
+        r for r in caplog.records
+        if r.name == _DONE_PROVENANCE_LOGGER
+        and r.levelno == logging.WARNING
+        and f'git {subcommand} probe' in r.getMessage()
+    ]
 
 
-def _patch_git_subcommand(monkeypatch, subcommand, fake_proc=None, raise_exc=None):
-    """Patch ``asyncio.create_subprocess_exec`` so only ``subcommand`` is
-    faked; any other git invocation goes to the real subprocess. Keeps the
-    untouched probe honest -- e.g. when faking `merge-base`, the earlier
-    `git rev-parse` in `_resolve_commit_sha` still resolves the SHA for
-    real, so execution genuinely reaches the ancestor check."""
-    real_create_subprocess_exec = asyncio.create_subprocess_exec
-
-    async def fake_exec(*args, **kwargs):
-        if subcommand in args:
-            if raise_exc is not None:
-                raise raise_exc
-            return fake_proc
-        return await real_create_subprocess_exec(*args, **kwargs)
-
-    monkeypatch.setattr(asyncio, 'create_subprocess_exec', fake_exec)
-
-
-def _patch_merge_base(monkeypatch, fake_proc=None, raise_exc=None):
-    """Fake only the `git merge-base --is-ancestor` call."""
-    _patch_git_subcommand(monkeypatch, 'merge-base', fake_proc=fake_proc, raise_exc=raise_exc)
-
-
-def _patch_rev_parse(monkeypatch, fake_proc=None, raise_exc=None):
-    """Fake only the `git rev-parse --verify` call."""
-    _patch_git_subcommand(monkeypatch, 'rev-parse', fake_proc=fake_proc, raise_exc=raise_exc)
+async def _refused_merged_done_reason(
+    taskmaster, reconciler, event_buffer, project_root, commit, git_runner=None,
+):
+    """Drive a kind='merged' done write through set_task_status; return the
+    refusal's reason. ``git_runner=None`` keeps the production default."""
+    runner_kwargs = {} if git_runner is None else {'git_runner': git_runner}
+    interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer, **runner_kwargs)
+    result = await interceptor.set_task_status(
+        '1', 'done', project_root, done_provenance={'kind': 'merged', 'commit': commit},
+    )
+    assert result.get('error') == 'done_provenance_invalid', result
+    return result['reason']
 
 
 @pytest.mark.asyncio
-async def test_validate_done_provenance_merge_base_rc1_reports_not_on_main(tmp_path, monkeypatch):
+async def test_merge_base_rc1_reports_not_on_main(taskmaster, reconciler, event_buffer, tmp_path):
     """rc=1 is the ONLY branch that genuinely means off-main; keep the
     "is not on main" prefix for it."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
     sha = _init_git_repo(tmp_path)
-    _patch_merge_base(monkeypatch, fake_proc=_FakeMergeBaseProc(1))
 
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'merged', 'commit': sha},
-        str(tmp_path),
-        require=True,
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(tmp_path), sha,
+        ScriptedGitRunner({'merge-base': GitResult(1, '', '')}),
     )
 
-    assert resolved is None
-    assert err is not None
-    assert 'is not on main:' in err['reason']
-    assert 'commit is not an ancestor of main' in err['reason']
-    assert 'could not be confirmed' not in err['reason']
+    assert 'is not on main:' in reason
+    assert 'commit is not an ancestor of main' in reason
+    assert 'could not be confirmed' not in reason
 
 
 @pytest.mark.asyncio
-async def test_validate_done_provenance_merge_base_git_error_reports_unconfirmed(tmp_path, monkeypatch):
+async def test_merge_base_git_error_reports_unconfirmed(taskmaster, reconciler, event_buffer, tmp_path):
     """A non-1 git exit (e.g. rc=128, unresolvable `main` ref) is NOT a
     not-on-main verdict -- the check never actually completed."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
     sha = _init_git_repo(tmp_path)
-    _patch_merge_base(
-        monkeypatch,
-        fake_proc=_FakeMergeBaseProc(128, stderr=b'fatal: Not a valid object name main\n'),
+
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(tmp_path), sha,
+        ScriptedGitRunner(
+            {'merge-base': GitResult(128, '', 'fatal: Not a valid object name main')},
+        ),
     )
 
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'merged', 'commit': sha},
-        str(tmp_path),
-        require=True,
-    )
-
-    assert resolved is None
-    assert err is not None
-    assert 'could not be confirmed on main:' in err['reason']
-    assert 'fatal: Not a valid object name main' in err['reason']
-    assert 'is not on main:' not in err['reason']
+    assert 'could not be confirmed on main:' in reason
+    assert 'fatal: Not a valid object name main' in reason
+    assert 'is not on main:' not in reason
 
 
 @pytest.mark.asyncio
-async def test_validate_done_provenance_merge_base_timeout_reports_unconfirmed(tmp_path, monkeypatch):
-    """A merge-base timeout is NOT-YET-CONFIRMED, not off-main."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
+async def test_merge_base_timeout_reports_unconfirmed(taskmaster, reconciler, event_buffer, tmp_path):
+    """A merge-base timeout is NOT-YET-CONFIRMED, not off-main, and the probe
+    asks its runner for a bounded wait, so a hanging git child is bounded."""
     sha = _init_git_repo(tmp_path)
-    _patch_merge_base(monkeypatch, fake_proc=_TimeoutMergeBaseProc())
+    runner = ScriptedGitRunner({'merge-base': _TIMED_OUT})
 
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'merged', 'commit': sha},
-        str(tmp_path),
-        require=True,
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(tmp_path), sha, runner,
     )
 
-    assert resolved is None
-    assert err is not None
-    assert 'could not be confirmed on main:' in err['reason']
-    assert 'git merge-base timed out' in err['reason']
-    assert 'is not on main:' not in err['reason']
+    assert 'could not be confirmed on main: git merge-base timed out' in reason
+    assert 'is not on main:' not in reason
+    merge_base_timeouts = [call.timeout for call in runner.calls if call.subcommand == 'merge-base']
+    assert merge_base_timeouts == [5.0]
 
 
 @pytest.mark.asyncio
-async def test_validate_done_provenance_merge_base_missing_binary_reports_unconfirmed(
-    tmp_path, monkeypatch
+async def test_merge_base_missing_binary_reports_unconfirmed(
+    taskmaster, reconciler, event_buffer, tmp_path,
 ):
     """A missing git binary is NOT-YET-CONFIRMED, not off-main."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
     sha = _init_git_repo(tmp_path)
-    _patch_merge_base(monkeypatch, raise_exc=FileNotFoundError('git'))
 
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'merged', 'commit': sha},
-        str(tmp_path),
-        require=True,
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(tmp_path), sha,
+        ScriptedGitRunner({'merge-base': FileNotFoundError('git')}),
     )
 
-    assert resolved is None
-    assert err is not None
-    assert 'could not be confirmed on main:' in err['reason']
-    assert 'git binary not found' in err['reason']
-    assert 'is not on main:' not in err['reason']
+    assert 'could not be confirmed on main:' in reason
+    assert 'git binary not found' in reason
+    assert 'is not on main:' not in reason
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('fake_proc', 'raise_exc', 'expected_detail'),
+    ('outcome', 'expected_detail', 'expected_warnings'),
     [
-        (_FakeGitProc(128, stderr=b''), None, 'merge-base failed'),
-        (None, PermissionError('denied'), 'PermissionError: denied'),
+        (GitResult(128, '', ''), 'merge-base failed', 0),
+        (PermissionError('denied'), 'PermissionError: denied', 1),
     ],
     ids=['git-error-empty-stderr', 'unexpected-exception'],
 )
-async def test_validate_done_provenance_merge_base_residual_failures_report_unconfirmed(
-    tmp_path, monkeypatch, fake_proc, raise_exc, expected_detail
+async def test_merge_base_residual_failures_report_unconfirmed(
+    taskmaster, reconciler, event_buffer, tmp_path, caplog,
+    outcome, expected_detail, expected_warnings,
 ):
     """The two fallback branches -- a non-1 exit with EMPTY stderr (detail
-    falls back to 'merge-base failed') and the catch-all `except Exception`
-    -- are NOT-YET-CONFIRMED too, not off-main verdicts."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
+    falls back to 'merge-base failed') and an unexpected exception -- are
+    NOT-YET-CONFIRMED too, not off-main verdicts. Only the exception is
+    logged: git's own answer is not a fault of the probe."""
     sha = _init_git_repo(tmp_path)
-    _patch_merge_base(monkeypatch, fake_proc=fake_proc, raise_exc=raise_exc)
 
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'merged', 'commit': sha},
-        str(tmp_path),
-        require=True,
-    )
+    with caplog.at_level(logging.WARNING, logger=_DONE_PROVENANCE_LOGGER):
+        reason = await _refused_merged_done_reason(
+            taskmaster, reconciler, event_buffer, str(tmp_path), sha,
+            ScriptedGitRunner({'merge-base': outcome}),
+        )
 
-    assert resolved is None
-    assert err is not None
-    assert f'could not be confirmed on main: {expected_detail}' in err['reason']
-    assert 'is not on main:' not in err['reason']
+    assert f'could not be confirmed on main: {expected_detail}' in reason
+    assert 'is not on main:' not in reason
+    assert len(_probe_warnings(caplog, 'merge-base')) == expected_warnings
 
 
 @pytest.mark.asyncio
-async def test_validate_done_provenance_rev_parse_rejection_reports_not_found(tmp_path):
-    """CONTROL for step 1: a ref git actually evaluated and rejected keeps
-    the assertive "not found in" wording."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
+async def test_rev_parse_rejection_reports_not_found(taskmaster, reconciler, event_buffer, tmp_path):
+    """CONTROL: a ref git actually evaluated and rejected keeps the assertive
+    "not found in" wording."""
     _init_git_repo(tmp_path)
 
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'merged', 'commit': 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'},
-        str(tmp_path),
-        require=True,
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(tmp_path),
+        'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', run_git,
     )
 
-    assert resolved is None
-    assert err is not None
-    assert 'not found in' in err['reason']
-    assert 'could not be resolved in' not in err['reason']
+    assert 'not found in' in reason
+    assert 'could not be resolved in' not in reason
+
+
+@pytest.mark.asyncio
+async def test_rev_parse_rc1_reports_not_found(taskmaster, reconciler, event_buffer, tmp_path):
+    """Under `--verify --quiet`, rc=1 is git's verdict on the ref, so it
+    keeps the assertive wording. git is equally silent for an unknown name
+    and for an ambiguous short prefix, so the fallback detail must be true
+    of both rather than claim the commit does not exist."""
+    sha = _init_git_repo(tmp_path)
+
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(tmp_path), sha,
+        ScriptedGitRunner({'rev-parse': GitResult(1, '', '')}),
+    )
+
+    assert 'not found in' in reason
+    assert 'does not name exactly one commit' in reason
+    assert 'ambiguous short prefix' in reason
+    assert 'could not be resolved in' not in reason
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('fake_proc', 'raise_exc', 'expected_detail'),
+    ('checkout', 'make_dir', 'expected_detail'),
     [
-        (_TimeoutGitProc(), None, 'git rev-parse timed out'),
-        (None, FileNotFoundError('git'), 'git binary not found'),
-        (None, PermissionError('denied'), 'PermissionError: denied'),
-        (_FakeGitProc(0, stdout=b'\n'), None, 'empty rev-parse output'),
+        ('not-a-repo', True, 'not a git repository'),
+        ('absent', False, 'cannot change to'),
     ],
-    ids=['timeout', 'missing-binary', 'unexpected-exception', 'empty-output'],
+    ids=['not-a-repository', 'missing-directory'],
 )
-async def test_validate_done_provenance_rev_parse_failure_reports_unresolved(
-    tmp_path, monkeypatch, fake_proc, raise_exc, expected_detail
+async def test_unreadable_checkout_reports_unresolved(
+    taskmaster, reconciler, event_buffer, tmp_path, monkeypatch,
+    checkout, make_dir, expected_detail,
+):
+    """A project_root git cannot read as a repository never let rev-parse
+    evaluate the ref, so it must not be reported as "not found in"."""
+    project_root = tmp_path / checkout
+    if make_dir:
+        project_root.mkdir()
+    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path))
+    monkeypatch.delenv('GIT_DIR', raising=False)
+    monkeypatch.delenv('GIT_WORK_TREE', raising=False)
+
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(project_root), 'deadbeef' * 5, run_git,
+    )
+
+    assert 'could not be resolved in' in reason
+    assert 'not found in' not in reason
+    assert expected_detail in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('outcome', 'expected_detail', 'expected_warnings'),
+    [
+        (_TIMED_OUT, 'git rev-parse timed out', 0),
+        (FileNotFoundError('git'), 'git binary not found', 0),
+        (PermissionError('denied'), 'PermissionError: denied', 1),
+        (GitResult(0, '', ''), 'empty rev-parse output', 0),
+        (
+            GitResult(128, '', 'fatal: not a git repository (or any of the parent directories): .git'),
+            'fatal: not a git repository',
+            0,
+        ),
+        (GitResult(128, '', ''), 'rev-parse failed', 0),
+    ],
+    ids=[
+        'timeout',
+        'missing-binary',
+        'unexpected-exception',
+        'empty-output',
+        'rc128-not-a-repo',
+        'rc128-empty-stderr',
+    ],
+)
+async def test_rev_parse_failure_reports_unresolved(
+    taskmaster, reconciler, event_buffer, tmp_path, caplog,
+    outcome, expected_detail, expected_warnings,
 ):
     """A rev-parse that never rendered a verdict on the ref (timeout,
-    missing binary, unexpected error, empty output) must NOT be reported as
-    "not found in <project_root>" -- same honesty contract as the ancestor
-    check one step later."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
+    missing binary, unexpected error, empty output, a git-level rc=128)
+    must NOT be reported as "not found in <project_root>" -- same honesty
+    contract as the ancestor check one step later. Only the unexpected
+    exception is logged."""
     sha = _init_git_repo(tmp_path)
-    _patch_rev_parse(monkeypatch, fake_proc=fake_proc, raise_exc=raise_exc)
 
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'merged', 'commit': sha},
-        str(tmp_path),
-        require=True,
+    with caplog.at_level(logging.WARNING, logger=_DONE_PROVENANCE_LOGGER):
+        reason = await _refused_merged_done_reason(
+            taskmaster, reconciler, event_buffer, str(tmp_path), sha,
+            ScriptedGitRunner({'rev-parse': outcome}),
+        )
+
+    assert 'could not be resolved in' in reason
+    assert expected_detail in reason
+    assert 'not found in' not in reason
+    assert len(_probe_warnings(caplog, 'rev-parse')) == expected_warnings
+
+
+@pytest.mark.asyncio
+async def test_repair_seam_probes_through_the_constructor_runner(
+    taskmaster, reconciler, event_buffer, tmp_path,
+):
+    """The done->done repair seam (_repair_done_provenance_same_status) runs
+    its probes through the constructor's runner too: the commit IS on main,
+    so only the scripted rc=1 merge-base can refuse the repair."""
+    sha = _init_git_repo(tmp_path)
+    taskmaster.get_task = AsyncMock(return_value={'id': '1', 'status': 'done', 'title': 'T'})
+
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(tmp_path), sha,
+        ScriptedGitRunner({'merge-base': GitResult(1, '', '')}),
     )
 
-    assert resolved is None
-    assert err is not None
-    assert 'could not be resolved in' in err['reason']
-    assert expected_detail in err['reason']
-    assert 'not found in' not in err['reason']
+    assert 'is not on main:' in reason
+    taskmaster.stamp_audit_metadata.assert_not_called()
 
 
-# ── Tests for the server-written `stamped_at` field (task 3576) ──
+@pytest.mark.asyncio
+async def test_nul_commit_is_refused_as_unresolved_not_raised(
+    taskmaster, reconciler, event_buffer, tmp_path,
+):
+    """``commit`` is caller-supplied free text, and an embedded NUL makes the
+    spawn itself raise ValueError. The production runner's write is still
+    refused with the honest "could not be resolved" wording rather than
+    crashing the MCP call."""
+    _init_git_repo(tmp_path)
+
+    reason = await _refused_merged_done_reason(
+        taskmaster, reconciler, event_buffer, str(tmp_path), 'abc\x00def',
+    )
+
+    assert 'could not be resolved in' in reason
+    assert 'ValueError' in reason
+    assert 'not found in' not in reason
+
+
+# ── The `stamped_at` field at the interceptor seam (task 3576) ──
 #
-# `_validate_done_provenance` is the SINGLE write site: every found_on_main
-# producer funnels through it (the fresh-done path, the same-status repair
-# seam, agent-authored set_task_status calls, and the orchestrator's
-# Scheduler.mark_done). The field is scoped to kind='found_on_main' only —
-# it is the attribution-by-inference kind the soak gate watches; `merged`
-# already carries independent landing evidence.
-
-
-_FIXED_STAMP = '2026-08-06T01:23:45.678901+00:00'
-
-
-@pytest.fixture
-def frozen_provenance_stamp(monkeypatch):
-    """Pin the stamp clock so assertions are exact, not range checks."""
-    import fused_memory.middleware.task_interceptor as ti_mod
-
-    monkeypatch.setattr(ti_mod, '_provenance_stamp_now', lambda: _FIXED_STAMP)
-    return _FIXED_STAMP
+# The stamp itself is judged in middleware/done_provenance.py and tested in
+# test_done_provenance.py; these pin the TaskInterceptor wiring: the default
+# clock, the stamp reaching storage, and the repair seam refreshing it.
 
 
 @pytest.mark.asyncio
-async def test_validate_done_provenance_stamps_found_on_main(tmp_path, frozen_provenance_stamp):
-    """Direct-call: a valid found_on_main blob comes back carrying stamped_at."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
+async def test_default_provenance_stamp_clock_is_tz_aware_utc_iso8601(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """TaskInterceptor's default stamp clock emits a tz-aware UTC ISO-8601 string.
 
-    sha = _init_git_repo(tmp_path)
-
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'found_on_main', 'commit': sha, 'note': 'sibling task 99 landed this'},
-        str(tmp_path),
-        require=False,
-    )
-
-    assert err is None
-    assert resolved is not None
-    assert resolved['stamped_at'] == frozen_provenance_stamp
-
-
-@pytest.mark.asyncio
-async def test_validate_done_provenance_stamp_is_tz_aware_utc_iso8601(tmp_path):
-    """The real (un-patched) clock emits a tz-aware UTC ISO-8601 string.
-
-    Guards the format itself — a naive or local-time stamp would compare
-    wrongly against the predicate's `--since` cutoff.
+    Built with no clock argument, so this pins the production wiring as
+    well as the format — a naive or local-time stamp would compare wrongly
+    against the predicate's `--since` cutoff.
     """
     from datetime import UTC, datetime
 
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
     sha = _init_git_repo(tmp_path)
+    interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer)
 
-    err, resolved = await _validate_done_provenance(
+    result = await interceptor.set_task_status(
         '1',
-        {'kind': 'found_on_main', 'commit': sha, 'note': 'sibling task 99 landed this'},
+        'done',
         str(tmp_path),
-        require=False,
+        done_provenance={
+            'kind': 'found_on_main',
+            'commit': sha,
+            'note': 'sibling task 99 landed this',
+        },
     )
 
-    assert err is None
-    assert resolved is not None
-    stamp = resolved['stamped_at']
+    assert 'error' not in result
+    taskmaster.set_status_and_stamp_audit.assert_called_once()
+    dp = taskmaster.set_status_and_stamp_audit.call_args.kwargs['audit_fields']['done_provenance']
+    stamp = dp['stamped_at']
     assert isinstance(stamp, str)
     parsed = datetime.fromisoformat(stamp)
     assert parsed.tzinfo is not None, 'stamp must be tz-aware'
@@ -6137,136 +5878,8 @@ async def test_validate_done_provenance_stamp_is_tz_aware_utc_iso8601(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_validate_done_provenance_does_not_stamp_merged(tmp_path, frozen_provenance_stamp):
-    """kind='merged' is deliberately NOT stamped — the field is found_on_main-scoped.
-
-    A leak here would perturb the exact-equality merged-kind assertions
-    elsewhere in this suite, which is precisely why the scoping exists.
-    """
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    sha = _init_git_repo(tmp_path)
-
-    err, resolved = await _validate_done_provenance(
-        '1',
-        {'kind': 'merged', 'commit': sha},
-        str(tmp_path),
-        require=False,
-    )
-
-    assert err is None
-    assert resolved is not None
-    assert 'stamped_at' not in resolved
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    'raw',
-    [
-        {'kind': 'deterministic-deploy', 'pid': 4242, 'unit': 'fused-memory.service'},
-        {'kind': 'deterministic-deploy-scheduled', 'unit': 'fused-memory.service'},
-        # escalation_id is required for the gate kind (task 5241).
-        {
-            'kind': 'deterministic-gate',
-            'note': 'pure gate resolved',
-            'escalation_id': 'esc-123',
-        },
-        {'kind': 'deterministic-milestone'},
-        {'kind': 'operational-verified', 'escalation_id': 'esc-123', 'note': 'restarted'},
-    ],
-    ids=['deploy', 'deploy-scheduled', 'gate', 'milestone', 'operational-verified'],
-)
-async def test_validate_done_provenance_does_not_stamp_other_kinds(
-    tmp_path, frozen_provenance_stamp, raw
-):
-    """Every non-found_on_main kind omits stamped_at."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    err, resolved = await _validate_done_provenance(
-        '1',
-        raw,
-        str(tmp_path),
-        require=False,
-        is_recon_stage=False,
-        agent_id='orchestrator',
-        config=FusedMemoryConfig(),
-    )
-
-    assert err is None, f'expected acceptance but got: {err}'
-    assert resolved is not None
-    assert 'stamped_at' not in resolved
-
-
-@pytest.mark.asyncio
-async def test_validate_done_provenance_discards_caller_supplied_stamp(
-    tmp_path, frozen_provenance_stamp, caplog
-):
-    """A caller-supplied stamped_at is overwritten by the server value — loudly.
-
-    Warn-and-overwrite rather than reject: the same-status repair seam
-    re-submits a previously-STORED blob, which post-3576 carries its own
-    stamped_at, so a hard rejection would break every repair of a stamped
-    blob. The warning keeps the override visible instead of silent.
-    """
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    sha = _init_git_repo(tmp_path)
-    forged = '1999-01-01T00:00:00+00:00'
-
-    with caplog.at_level(logging.WARNING):
-        err, resolved = await _validate_done_provenance(
-            '4242',
-            {
-                'kind': 'found_on_main',
-                'commit': sha,
-                'note': 'sibling task 99 landed this',
-                'stamped_at': forged,
-            },
-            str(tmp_path),
-            require=False,
-        )
-
-    assert err is None
-    assert resolved is not None
-    assert resolved['stamped_at'] == frozen_provenance_stamp
-    assert resolved['stamped_at'] != forged
-
-    warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-    matching = [m for m in warnings if 'stamped_at' in m]
-    assert matching, f'expected a stamped_at override warning, got: {warnings}'
-    assert '4242' in matching[0], 'warning must name the task id'
-    assert forged in matching[0], 'warning must name the discarded value'
-
-
-@pytest.mark.asyncio
-async def test_validate_done_provenance_no_stamp_warning_when_absent(
-    tmp_path, frozen_provenance_stamp, caplog
-):
-    """The ordinary path (no caller-supplied stamp) stays quiet."""
-    from fused_memory.middleware.task_interceptor import _validate_done_provenance
-
-    sha = _init_git_repo(tmp_path)
-
-    with caplog.at_level(logging.WARNING):
-        err, resolved = await _validate_done_provenance(
-            '1',
-            {'kind': 'found_on_main', 'commit': sha, 'note': 'sibling task 99 landed this'},
-            str(tmp_path),
-            require=False,
-        )
-
-    assert err is None
-    assert resolved is not None
-    assert not [
-        r.message
-        for r in caplog.records
-        if r.levelno >= logging.WARNING and 'stamped_at' in r.message
-    ]
-
-
-@pytest.mark.asyncio
 async def test_done_provenance_found_on_main_stamp_reaches_storage(
-    taskmaster, reconciler, event_buffer, tmp_path, frozen_provenance_stamp
+    taskmaster, reconciler, event_buffer, tmp_path
 ):
     """End-to-end: stamped_at survives into the persisted done_provenance blob.
 
@@ -6274,7 +5887,9 @@ async def test_done_provenance_found_on_main_stamp_reaches_storage(
     the predicate reads it back off stored task metadata.
     """
     sha = _init_git_repo(tmp_path)
-    interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer)
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, provenance_stamp_clock=fixed_stamp_clock,
+    )
 
     result = await interceptor.set_task_status(
         '1',
@@ -6290,7 +5905,7 @@ async def test_done_provenance_found_on_main_stamp_reaches_storage(
     assert 'error' not in result
     taskmaster.set_status_and_stamp_audit.assert_called_once()
     dp = taskmaster.set_status_and_stamp_audit.call_args.kwargs['audit_fields']['done_provenance']
-    assert dp['stamped_at'] == frozen_provenance_stamp
+    assert dp['stamped_at'] == FIXED_STAMP
     # The stamp is additive — it must not displace the existing evidence.
     assert dp['kind'] == 'found_on_main'
     assert dp['commit'] == sha
@@ -6299,7 +5914,7 @@ async def test_done_provenance_found_on_main_stamp_reaches_storage(
 
 @pytest.mark.asyncio
 async def test_done_to_done_repair_of_an_already_stamped_blob_refreshes_the_stamp(
-    taskmaster, reconciler, event_buffer, tmp_path, frozen_provenance_stamp
+    taskmaster, reconciler, event_buffer, tmp_path
 ):
     """The same-status repair seam accepts a POST-3576 (already-stamped) blob.
 
@@ -6334,7 +5949,9 @@ async def test_done_to_done_repair_of_an_already_stamped_blob_refreshes_the_stam
             }),
         }
     )
-    interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer)
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, provenance_stamp_clock=fixed_stamp_clock,
+    )
 
     # Exactly what the repair seam does: re-submit the stored blob verbatim,
     # stale stamped_at and all.
@@ -6357,7 +5974,7 @@ async def test_done_to_done_repair_of_an_already_stamped_blob_refreshes_the_stam
     taskmaster.update_task.assert_not_called()
     taskmaster.stamp_audit_metadata.assert_called_once()
     persisted = taskmaster.stamp_audit_metadata.call_args.kwargs['fields']['done_provenance']
-    assert persisted['stamped_at'] == frozen_provenance_stamp, (
+    assert persisted['stamped_at'] == FIXED_STAMP, (
         'the repair must REFRESH the stamp, not carry the stored one through'
     )
     assert persisted['stamped_at'] != stale_stamp
@@ -6369,7 +5986,7 @@ async def test_done_to_done_repair_of_an_already_stamped_blob_refreshes_the_stam
 
 @pytest.mark.asyncio
 async def test_done_to_done_repair_refreshed_stamp_persists_against_real_backend(
-    tmp_path, event_buffer, frozen_provenance_stamp
+    tmp_path, event_buffer
 ):
     """End-to-end: the refreshed stamp survives the real SqliteTaskBackend.
 
@@ -6405,9 +6022,11 @@ async def test_done_to_done_repair_refreshed_stamp_persists_against_real_backend
                 },
             },
         )
-        await backend.set_task_status('1', 'done', str(tmp_path))
+        await backend.set_task_status('1', 'done', str(tmp_path), actor=ActorClass.HUMAN)
 
-        interceptor = TaskInterceptor(backend, None, event_buffer)
+        interceptor = TaskInterceptor(
+            backend, None, event_buffer, provenance_stamp_clock=fixed_stamp_clock,
+        )
         result = await interceptor.set_task_status(
             '1',
             'done',
@@ -6424,7 +6043,7 @@ async def test_done_to_done_repair_refreshed_stamp_persists_against_real_backend
         assert result.get('done_provenance_repaired') is True
 
         md = (await backend.get_task('1', project_root=str(tmp_path)))['metadata']
-        assert md['done_provenance']['stamped_at'] == frozen_provenance_stamp
+        assert md['done_provenance']['stamped_at'] == FIXED_STAMP
         assert md['files'] == ['x.py'], 'sibling keys survive the seam merge'
     finally:
         await backend.close()
@@ -6511,6 +6130,45 @@ async def test_reopen_freshness_exempts_operational_verified(
             await fresh.close()
         assert task['status'] == 'done', task
         assert task['metadata']['done_provenance']['kind'] == 'operational-verified'
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_deterministic_gate_escalation_id_persists_against_real_backend(
+    tmp_path, event_buffer,
+):
+    """Task 5274's VERIFY scenario at the persistence floor: a
+    deterministic-gate close keeps its escalation_id through a real
+    SqliteTaskBackend, read back by a fresh instance. The AsyncMock-taskmaster
+    tests above cannot see a backend-floor drop."""
+    from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+    from fused_memory.config.schema import TaskmasterConfig
+
+    project_root = str(tmp_path)
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=project_root))
+    await backend.start()
+    try:
+        await backend.add_task(project_root=project_root, title='T')
+        interceptor = TaskInterceptor(backend, None, event_buffer, config=FusedMemoryConfig())
+
+        result = await interceptor.set_task_status(
+            '1', 'done', project_root,
+            done_provenance=_gate_provenance(escalation_id='esc-5274-1'),
+            agent_id='orchestrator',
+        )
+
+        assert 'error' not in result, result
+
+        fresh = SqliteTaskBackend(TaskmasterConfig(project_root=project_root))
+        await fresh.start()
+        try:
+            task = await fresh.get_task('1', project_root=project_root)
+        finally:
+            await fresh.close()
+        assert task['status'] == 'done', task
+        assert task['metadata']['done_provenance']['kind'] == 'deterministic-gate'
+        assert task['metadata']['done_provenance']['escalation_id'] == 'esc-5274-1'
     finally:
         await backend.close()
 
@@ -6638,7 +6296,7 @@ async def test_set_task_status_done_to_done_repair_persists_against_real_backend
         await backend.stamp_audit_metadata(
             '1', str(tmp_path), {'done_provenance': {'commit': sha}},
         )
-        await backend.set_task_status('1', 'done', str(tmp_path))
+        await backend.set_task_status('1', 'done', str(tmp_path), actor=ActorClass.HUMAN)
 
         interceptor = TaskInterceptor(backend, None, event_buffer)
         result = await interceptor.set_task_status(
@@ -6686,7 +6344,7 @@ async def test_update_task_rejects_metadata_done_provenance(event_buffer, tmp_pa
             str(tmp_path),
             metadata=json.dumps(
                 {'done_provenance': {'kind': 'merged', 'commit': 'abc123'}},
-            ),
+            ), metadata_mode='merge',
         )
 
         assert result == done_provenance_via_update_task_error('1')
@@ -6702,9 +6360,10 @@ async def test_update_task_replace_retires_a_key_on_a_done_task(event_buffer, tm
     refused with the canonical rejection dict rather than raising.
 
     Drives a live backend because a bare AsyncMock cannot enforce the floor.
-    The wait-anchor keys are machine-authored and stripped from any
-    caller-supplied payload (sqlite_task_backend.py::strip_machine_authored_metadata),
-    so under replace they do not survive the round trip either.
+    The wait-anchor keys are machine-authored: a caller's copy is stripped and
+    the stored one carried
+    (sqlite_task_backend.py::carry_machine_authored_metadata), so the
+    passthrough blob round-trips whole.
     """
     from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
     from fused_memory.backends.task_backend_errors import done_provenance_via_update_task_error
@@ -6750,11 +6409,7 @@ async def test_update_task_replace_retires_a_key_on_a_done_task(event_buffer, tm
 
         task = await backend.get_task('1', project_root=project_root)
         assert task['status'] == 'done'
-        wait_anchor_keys = {'pending_since', 'pending_since_backfilled'}
-        assert task['metadata'] == {
-            key: value for key, value in passthrough.items()
-            if key not in wait_anchor_keys
-        }
+        assert task['metadata'] == passthrough
         assert 'stale_key' not in task['metadata']
         assert task['metadata']['done_provenance'] == stamped['done_provenance']
     finally:
@@ -6770,7 +6425,7 @@ async def test_update_task_allows_other_metadata(taskmaster, reconciler, event_b
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}),
+        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}), metadata_mode='merge',
     )
 
     assert 'error' not in result
@@ -6792,7 +6447,7 @@ async def test_update_task_rejects_directory_in_files(taskmaster, reconciler, ev
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/']}),
+        metadata=json.dumps({'files': ['orchestrator/']}), metadata_mode='merge',
     )
 
     assert result.get('error_type') == 'LockCharterViolation', (
@@ -6813,7 +6468,7 @@ async def test_update_task_accepts_file_level_files(taskmaster, reconciler, even
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}),
+        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}), metadata_mode='merge',
     )
 
     assert 'error' not in result, f'Expected success; got {result}'
@@ -6848,7 +6503,7 @@ async def test_update_task_accepts_manifest_file(taskmaster, reconciler, event_b
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['tests/infra/run-all-classification.manifest']}),
+        metadata=json.dumps({'files': ['tests/infra/run-all-classification.manifest']}), metadata_mode='merge',
     )
 
     assert 'error' not in result, (
@@ -6870,6 +6525,9 @@ async def test_get_curator_schedules_startup_self_check(
     Scheduled as a background task, alongside the backfill check, so a curator
     construction is never delayed by a PATH lookup — and so a self-check that
     somehow misbehaves cannot take add_task down with it.
+
+    Calls the private ``_get_curator`` directly because its lazy build is the
+    subject; an injected curator would bypass it.
     """
     cfg = FusedMemoryConfig()
     cfg.taskmaster = TaskmasterConfig(project_root=str(tmp_path))
@@ -6905,6 +6563,11 @@ def _config_without_curator_startup_tasks() -> FusedMemoryConfig:
 async def test_get_curator_forwards_the_borrowed_cost_store(
     taskmaster, reconciler, event_buffer,
 ):
+    """The lazily built curator borrows the interceptor's usage gate and cost store.
+
+    Calls the private ``_get_curator`` directly because its lazy build is the
+    subject; an injected curator would bypass it.
+    """
     gate = MagicMock()
     store = MagicMock()
     interceptor = TaskInterceptor(
@@ -6924,6 +6587,11 @@ async def test_get_curator_forwards_the_borrowed_cost_store(
 async def test_get_curator_forwards_no_cost_store_by_default(
     taskmaster, reconciler, event_buffer,
 ):
+    """With no cost store given, the lazily built curator gets none.
+
+    Calls the private ``_get_curator`` directly because its lazy build is the
+    subject; an injected curator would bypass it.
+    """
     interceptor = TaskInterceptor(
         taskmaster, reconciler, event_buffer, config=_config_without_curator_startup_tasks(),
     )
@@ -7383,132 +7051,101 @@ async def test_single_call_latency_smoke(
 
 
 @pytest.mark.asyncio
-@pytest.mark.xdist_group('task_interceptor_perf_timing')
 async def test_set_task_status_does_not_block_during_add_task_curator(
     taskmaster,
     reconciler,
-    event_buffer,
     curator_enabled_config,
     tmp_path,
 ):
-    """Split-lock regression (2026-04-20): a long-running curator.curate()
-    inside add_task MUST NOT block a concurrent set_task_status on the
-    same project.
+    """A set_task_status issued while add_task's curator holds ``_curator_lock``
+    completes before the curator returns, because it takes only ``_write_lock``.
 
-    Before the split, both ops took the single ``_project_lock``; a 25-35 s
-    curator LLM call under add_task stalled every set_task_status on the
-    same project for the full duration, blowing past the orchestrator's
-    15 s client timeout and logging 50+ empty-str "Failed to set task X
-    status to Y:" errors per run (reify log
-    /tmp/orch-reify-20260420-082733.log). After the split, add_task holds
-    ``_curator_lock`` for the LLM call and only briefly acquires
-    ``_write_lock`` for the tm.add_task write; set_task_status takes just
-    ``_write_lock`` and so completes promptly.
+    Guards the 2026-04-20 split of the single ``_project_lock``, under which a
+    long curator LLM call stalled every status write on the same project. The
+    curator is gated on an Event, so the ordering is checked, not a duration.
+    The event buffer is in-memory, as on server/main.py's reconciliation-off
+    branch, so no disk commit sits on the status path.
     """
     from fused_memory.middleware.ticket_store import TicketStore
 
+    event_buffer = EventBuffer(db_path=None)
+    await event_buffer.initialize()
     store = TicketStore(tmp_path / 'split_lock_tickets.db')
     await store.initialize()
-    interceptor = TaskInterceptor(
-        taskmaster,
-        reconciler,
-        event_buffer,
-        config=curator_enabled_config,
-        ticket_store=store,
-    )
 
-    # Bumped from 2.0s to widen the absolute discrimination gap between the
-    # status_elapsed budget below and CURATOR_LATENCY_S*0.9, giving more
-    # headroom against scheduling jitter under host CPU oversubscription.
-    CURATOR_LATENCY_S = 4.0
+    curator_entered = asyncio.Event()
+    release_curator = asyncio.Event()
 
-    async def slow_curate(candidate, project_id, project_root):
-        await asyncio.sleep(CURATOR_LATENCY_S)
+    async def gated_curate(candidate, *_args):
+        curator_entered.set()
+        await release_curator.wait()
         # action='create' so the flow falls through to tm.add_task
         return CuratorDecision(
             action='create',
             justification='ok',
         )
 
-    curator = MagicMock()
-    curator.curate = AsyncMock(side_effect=slow_curate)
+    curator = curator_judging(gated_curate)
+    interceptor = TaskInterceptor(
+        taskmaster,
+        reconciler,
+        event_buffer,
+        config=curator_enabled_config,
+        ticket_store=store,
+        curator=curator,
+    )
 
-    # curate_batch delegates to curate() so slow_curate is still invoked
-    # and the latency-based assertion holds.
-    async def _slow_curate_batch(candidates, pid, project_root):
-        return [await curator.curate(c, pid, project_root) for c in candidates]
-
-    curator.curate_batch = AsyncMock(side_effect=_slow_curate_batch)
-    curator.record_task = AsyncMock()
-    curator.reembed_task = AsyncMock()
-    curator.note_created = MagicMock()
-    interceptor._curator = curator
-
-    start = asyncio.get_event_loop().time()
-
-    async def timed_set_status():
-        # Fire slightly after add_task so add_task is the one holding
-        # _curator_lock first.
-        await asyncio.sleep(0.05)
-        t0 = asyncio.get_event_loop().time()
-        result = await interceptor.set_task_status(
-            '1',
-            'in-progress',
-            '/project',
-        )
-        return result, asyncio.get_event_loop().time() - t0
-
+    add: asyncio.Task | None = None
+    status: asyncio.Task | None = None
     try:
-        add_result, (status_result, status_elapsed) = await asyncio.gather(
+        add = asyncio.create_task(
             _submit_and_resolve(interceptor, '/project', title='concurrent add'),
-            timed_set_status(),
         )
+        await poll_until(
+            lambda: curator_entered.is_set() or add.done(),
+            message='add_task never reached the curator',
+        )
+        assert not add.done(), (
+            f'add resolved before reaching the curator: {add.result()!r}'
+        )
+
+        status = asyncio.create_task(
+            interceptor.set_task_status('1', 'in-progress', '/project'),
+        )
+        await poll_until(
+            status.done,
+            message=(
+                'set_task_status blocked behind add_task curator: it did not '
+                'complete while the curator held _curator_lock'
+            ),
+        )
+
+        assert not add.done(), (
+            f'add resolved while the curator gate was closed: {add.result()!r}'
+        )
+        taskmaster.add_task.assert_not_called()
+        status_result = status.result()
+        assert status_result.get('success') or status_result.get('no_op')
+        taskmaster.set_task_status.assert_called_once()
+
+        release_curator.set()
+        add_result = await add
+        assert add_result.get('id') == '2'  # taskmaster fixture default
+        taskmaster.add_task.assert_called_once()
     finally:
+        release_curator.set()
+        for pending in (add, status):
+            if pending is not None and not pending.done():
+                pending.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending
         await store.close()
         for _wt in list(interceptor._worker_tasks.values()):
             if not _wt.done():
                 _wt.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await _wt
-    total_elapsed = asyncio.get_event_loop().time() - start
-
-    # add_task ran the full curator → ~CURATOR_LATENCY_S
-    assert total_elapsed >= CURATOR_LATENCY_S * 0.9, (
-        f'add_task did not wait for curator: total={total_elapsed:.3f}s'
-    )
-    # set_task_status must NOT wait for curator.
-    # Budget rebased as a fraction of CURATOR_LATENCY_S (rather than a bare
-    # absolute like the previous 0.5s) so it still discriminates "status did
-    # NOT wait for curator" (near-instant) from "status blocked behind the
-    # curator" (~CURATOR_LATENCY_S, which would also fail the paired
-    # total_elapsed>=CURATOR_LATENCY_S*0.9 assertion above if it didn't),
-    # while tolerating scheduling jitter under host CPU oversubscription.
-    status_budget = CURATOR_LATENCY_S * 0.4
-    assert status_elapsed < status_budget, (
-        f'set_task_status blocked behind add_task curator: '
-        f'status_elapsed={status_elapsed:.3f}s (budget {status_budget:.3f}s), '
-        f'curator_latency={CURATOR_LATENCY_S}s'
-    )
-    # Both writes landed.
-    assert add_result.get('id') == '2'  # taskmaster fixture default
-    assert status_result.get('success') or status_result.get('no_op')
-    taskmaster.add_task.assert_called_once()
-    taskmaster.set_task_status.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# step-15: _is_ticket_id helper
-# ---------------------------------------------------------------------------
-def test_is_ticket_id_recognises_tkt_prefix():
-    """_is_ticket_id() returns True for tkt_-prefixed strings, False otherwise."""
-    from fused_memory.middleware.task_interceptor import _is_ticket_id
-
-    assert _is_ticket_id('tkt_0000000000000000000000000000') is True
-    assert _is_ticket_id('tkt_abc') is True
-    assert _is_ticket_id('') is False
-    assert _is_ticket_id('123') is False
-    assert _is_ticket_id('1.2') is False
-    assert _is_ticket_id(None) is False
+        await event_buffer.close()
 
 
 # ---------------------------------------------------------------------------
@@ -7565,23 +7202,24 @@ async def test_submit_task_persists_ticket_and_returns_id(
 
 
 # ---------------------------------------------------------------------------
-# step-57: start() flushes prior pending tickets
+# step-57: start() re-parks prior pending tickets for replay (task 3264)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_start_flushes_prior_pending_tickets(
+async def test_start_reparks_prior_pending_tickets_for_replay(
     taskmaster,
     reconciler,
     event_buffer,
     tmp_path,
 ):
-    """interceptor.start() flushes tickets left pending by a previous run.
+    """interceptor.start() re-parks tickets left pending by a previous run.
 
     Scenario: a previous server run submitted a ticket but crashed before
     resolving it.  On restart, a fresh TaskInterceptor with the same
-    tickets.db calls start(), which marks the orphaned pending ticket as
-    failed with reason='server_restart'.
+    tickets.db calls start(), which re-parks the orphaned pending ticket
+    ``awaiting_curation``, due now, with reason 'curation-replay: server_restart',
+    for the ticket janitor's drain to replay.
     """
     from fused_memory.middleware.ticket_store import TicketStore
 
@@ -7605,15 +7243,12 @@ async def test_start_flushes_prior_pending_tickets(
     try:
         await ti.start()
 
-        # The orphaned ticket must now be failed with reason='server_restart'.
         row_after = await fresh_store.get(orphan_id)
         assert row_after is not None, 'Ticket row should still exist after start()'
-        assert row_after['status'] == 'failed', (
-            f'Expected status=failed after start(), got {row_after["status"]!r}'
-        )
-        assert row_after.get('reason') == 'server_restart', (
-            f'Expected reason=server_restart, got {row_after.get("reason")!r}'
-        )
+        assert (
+            row_after['status'], row_after['reason'], row_after['next_attempt_at'],
+            row_after['resolved_at'], row_after['orphan_replays'],
+        ) == ('awaiting_curation', 'curation-replay: server_restart', None, None, 1), row_after
     finally:
         await ti.close()
 
@@ -7638,7 +7273,7 @@ async def test_main_wires_ticket_store_into_interceptor(
     2. The returned store is open — initialize() was called.
     3. A TaskInterceptor built with ticket_store=store exposes it as _ticket_store.
     """
-    from fused_memory.server.main import _build_ticket_store  # noqa: PLC0415
+    from fused_memory.server.main import _build_ticket_store
 
     store = await _build_ticket_store(tmp_path)
 
@@ -7936,33 +7571,27 @@ async def test_cancel_ticket_race_returns_noop_with_actual_status(
 
 
 @pytest.mark.asyncio
-async def test_terminal_exit_rejects_done_to_pending_without_reason(
+@pytest.mark.parametrize(
+    ('reason', 'forwarded'), [('  un-defer script  ', 'un-defer script'), (None, None)],
+)
+async def test_terminal_exit_forwards_the_stripped_reopen_reason_to_the_backend(
     interceptor,
     taskmaster,
+    reason,
+    forwarded,
 ):
-    """done -> pending with no reopen_reason returns terminal_exit_rejected."""
+    """The backend's transition verdict judges the terminal exit (task 9248):
+    the interceptor passes it the stripped reopen_reason, or None when none
+    was given, and holds no gate of its own."""
     taskmaster.get_task = AsyncMock(
         return_value={'id': '1', 'status': 'done', 'title': 'T'},
     )
-    result = await interceptor.set_task_status('1', 'pending', '/project')
-    assert result.get('error') == 'terminal_exit_rejected', result
-    assert result.get('from_status') == 'done'
-    assert result.get('to_status') == 'pending'
-    # The backing Taskmaster must NOT be mutated when the gate trips.
-    taskmaster.set_task_status.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_terminal_exit_rejects_cancelled_to_pending_without_reason(
-    interceptor,
-    taskmaster,
-):
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'cancelled', 'title': 'T'},
+    await interceptor.set_task_status('1', 'pending', '/project', reopen_reason=reason)
+    writer = (
+        taskmaster.set_status_and_stamp_audit if reason else taskmaster.set_task_status
     )
-    result = await interceptor.set_task_status('1', 'pending', '/project')
-    assert result.get('error') == 'terminal_exit_rejected'
-    taskmaster.set_task_status.assert_not_called()
+    writer.assert_awaited_once()
+    assert writer.await_args.kwargs['reopen_reason'] == forwarded
 
 
 @pytest.mark.asyncio
@@ -7996,18 +7625,14 @@ async def test_terminal_exit_accepts_with_reopen_reason(
 
 
 @pytest.mark.asyncio
-async def test_terminal_exit_rejects_empty_string_reason(interceptor, taskmaster):
-    """A whitespace-only reopen_reason is treated as missing."""
+async def test_a_blank_reopen_reason_is_forwarded_as_none(interceptor, taskmaster):
+    """A whitespace-only reopen_reason is treated as missing: the backend sees None."""
     taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'done', 'title': 'T'},
+        return_value={'id': '1', 'status': 'pending', 'title': 'T'},
     )
-    result = await interceptor.set_task_status(
-        '1',
-        'pending',
-        '/project',
-        reopen_reason='   ',
-    )
-    assert result.get('error') == 'terminal_exit_rejected'
+    await interceptor.set_task_status('1', 'in-progress', '/project', reopen_reason='   ')
+    taskmaster.set_task_status.assert_awaited_once()
+    assert taskmaster.set_task_status.await_args.kwargs['reopen_reason'] is None
 
 
 @pytest.mark.asyncio
@@ -8050,51 +7675,33 @@ async def test_terminal_exit_event_payload_includes_reopen_reason(
 
 
 @pytest.mark.asyncio
-async def test_csv_set_task_status_runs_per_id_gates(interceptor, taskmaster):
-    """CSV task_id input applies the terminal-exit gate to each id independently."""
-    statuses = {'1': 'done', '2': 'pending', '3': 'pending'}
-
-    async def get_task(task_id, project_root, tag=None):
-        return {'id': task_id, 'status': statuses[task_id], 'title': 'T'}
-
-    taskmaster.get_task.side_effect = get_task
-
-    result = await interceptor.set_task_status(
-        '1,2,3',
-        'pending',
-        '/project',
+async def test_csv_set_task_status_renders_one_ids_backend_refusal(interceptor, taskmaster):
+    """CSV input writes per id: one id's backend IllegalTransitionError is
+    rendered as that id's dict, the others still write, and the batch reports
+    success False."""
+    statuses = {'1': 'done', '2': 'in-progress', '3': 'pending'}
+    refusal = IllegalTransitionError(
+        '1', 'done', 'pending', ActorClass.HUMAN, TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN,
     )
-    assert 'results' in result
-    per_id = {r['task_id']: r['result'] for r in result['results']}
-    # Task 1 was 'done' — rejected by the gate.
-    assert per_id['1'].get('error') == 'terminal_exit_rejected'
-    # Task 2 is already 'pending' — no-op.
-    assert per_id['2'].get('no_op') is True
-    # Task 3 is also 'pending' — no-op.
-    assert per_id['3'].get('no_op') is True
-    # all_ok is False because one id hit the gate.
-    assert result['success'] is False
-
-
-@pytest.mark.asyncio
-async def test_csv_set_task_status_mixed_statuses_partial_success(
-    interceptor,
-    taskmaster,
-):
-    """CSV input where some ids succeed and others hit the gate."""
-    statuses = {'1': 'done', '2': 'in-progress'}
 
     async def get_task(task_id, project_root, tag=None):
         return {'id': task_id, 'status': statuses[task_id], 'title': 'T'}
 
-    taskmaster.get_task.side_effect = get_task
+    async def write(task_id, status, *args, **kwargs):
+        if task_id == '1':
+            raise refusal
+        return {'success': True}
 
-    result = await interceptor.set_task_status('1,2', 'pending', '/project')
+    taskmaster.get_task.side_effect = get_task
+    taskmaster.set_task_status.side_effect = write
+
+    result = await interceptor.set_task_status('1,2,3', 'pending', '/project')
+
     per_id = {r['task_id']: r['result'] for r in result['results']}
-    assert per_id['1'].get('error') == 'terminal_exit_rejected'
-    # Task 2: in-progress -> pending, standard allowed transition.
-    assert per_id['2'].get('success') is True or 'error' not in per_id['2']
-    assert result['success'] is False  # overall false because 1 failed
+    assert per_id['1'] == refusal.to_error_dict()
+    assert 'error' not in per_id['2'], per_id['2']
+    assert per_id['3'].get('no_op') is True
+    assert result['success'] is False
 
 
 # ---------------------------------------------------------------------------
@@ -8110,7 +7717,7 @@ def bulk_reset_guard():
     integration tests (done→pending and in-progress→pending) both trip the
     guard with a 4-task CSV, matching the original single-threshold=3 behaviour.
     """
-    from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
+    from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
 
     return BulkResetGuard(
         done_threshold=3,
@@ -8393,7 +8000,8 @@ class TestSubmitTaskGuardrail:
     ):
         """Persistence contract: submit_task for /dark-factory stores a row whose
         project_id is 'dark_factory' and whose candidate_json blob contains the
-        un-mutated kwargs (title, description) and metadata=None.
+        un-mutated kwargs (title, description) and metadata holding only the
+        submit-time declared_scope stamp.
 
         This is the single owning test for the candidate_json serialisation format;
         update here when the blob schema intentionally changes.
@@ -8437,8 +8045,8 @@ class TestSubmitTaskGuardrail:
         assert blob['kwargs']['description'] == 'harness deadlock', (
             f'Expected description in blob kwargs un-mutated, got: {blob["kwargs"].get("description")!r}'
         )
-        assert blob['metadata'] is None, (
-            f'Expected metadata=None in blob (no metadata was passed), got: {blob["metadata"]!r}'
+        assert blob['metadata'] == {'declared_scope': ANY}, (
+            f'Expected only the declared_scope stamp in blob metadata, got: {blob["metadata"]!r}'
         )
 
     @pytest.mark.asyncio
@@ -9027,7 +8635,8 @@ class TestSubmitTaskGuardrailMultiProject:
         dark_factory file), which is NOT all-foreign and stays a hard reject.
         The offending foreign path is still the only entry in matched_paths.
         """
-        interceptor_with_store._prefix_registry = _two_project_registry(tmp_path)
+        registry = _two_project_registry(tmp_path)
+        interceptor_with_store._prefix_registry = registry
 
         try:
             result = await interceptor_with_store.submit_task(
@@ -9047,6 +8656,10 @@ class TestSubmitTaskGuardrailMultiProject:
             f'Expected the offending file in matched_paths: {result}'
         )
         assert result.get('suggested_project') == 'dark_factory'
+        owner_root = registry.root_for_project('dark_factory')
+        assert owner_root is not None
+        remedies = {r['remedy']: r for r in result.get('remedies', [])}
+        assert remedies['resubmit_to_suggested_project']['project_root'] == owner_root
 
         db = ticket_store._require_access().connection
         cursor = await db.execute('SELECT COUNT(*) FROM tickets')
@@ -9658,22 +9271,6 @@ class TestProseAdvisoryDeliverableAttribution:
         await _assert_prose_advisory_fired(ticket_store, result, calls)
 
     @pytest.mark.asyncio
-    async def test_owned_files_to_modify_entry_suppresses(
-        self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
-    ):
-        """The files_to_modify leg (legacy curator-internal key) attests too."""
-        result, calls = await self._submit(
-            interceptor_with_store, tmp_path,
-            metadata={'files_to_modify': ['fused-memory/src/x.py']},
-        )
-
-        meta = await _persisted_candidate_metadata(ticket_store, result)
-        assert 'possible_scope_mismatch' not in meta, f'got: {meta!r}'
-        assert calls == [], f'got: {calls!r}'
-
-    # -- RETAINED PROTECTION: no positive attribution → advisory unchanged --
-
-    @pytest.mark.asyncio
     async def test_only_unowned_declared_files_still_advises(
         self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
     ):
@@ -9692,43 +9289,6 @@ class TestProseAdvisoryDeliverableAttribution:
             interceptor_with_store, tmp_path, metadata={'files': ['README.md']},
         )
 
-        await _assert_prose_advisory_fired(ticket_store, result, calls)
-
-    @pytest.mark.asyncio
-    async def test_mixed_union_with_foreign_in_unchecked_key_still_advises(
-        self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
-    ):
-        """A foreign entry the HARD REJECT never saw must not be suppressed.
-
-        check_files_for_scope classifies only _extract_meta_files' output:
-        ``files``, or (when absent) ``files_to_modify`` — never a
-        ``files_to_modify`` entry shadowed by a present ``files`` key.
-        Attribution reads the wider UNION. Without the foreign-veto in
-        local_attesting_signals this shape would fall through BOTH: the
-        reject only classifies the local ``files`` entry and returns ok, then
-        the local entry suppresses the advisory — so a submission declaring
-        foreign work would get neither the reject nor the advisory it used to
-        get.
-        """
-        registry = _two_project_registry(tmp_path)
-        # Anti-vacuity: the foreign entry IS classified to the other project,
-        # and the hard reject demonstrably does NOT see it (files shadows it).
-        assert registry.project_for_path('crates/widget.rs') == 'reify'
-        metadata = {
-            'files': ['fused-memory/src/x.py'],
-            'files_to_modify': ['crates/widget.rs'],
-        }
-        assert TaskInterceptor._extract_meta_files({'metadata': metadata}) == [
-            'fused-memory/src/x.py',
-        ], 'The hard reject must not see the foreign entry, or this proves nothing'
-
-        result, calls = await self._submit(
-            interceptor_with_store, tmp_path, metadata=metadata,
-        )
-
-        # Still CREATED — the veto only declines to suppress; it never
-        # promotes the advisory into a rejection (task 2206 blast radius
-        # unchanged).
         await _assert_prose_advisory_fired(ticket_store, result, calls)
 
     @pytest.mark.asyncio
@@ -9953,36 +9513,16 @@ class TestProseAdvisoryConsolidationGateAttribution:
 
         await _assert_prose_advisory_fired(ticket_store, result, calls)
 
-    @pytest.mark.asyncio
-    async def test_gate_with_foreign_shadowed_files_to_modify_entry_still_advises(
-        self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
-    ):
-        """A declared deliverable hands attribution to the task-3106 rule,
-        whose foreign veto keeps the advisory; the hard reject never reads a
-        ``files_to_modify`` entry shadowed by ``files``."""
-        metadata = self._gate_metadata(
-            files=['fused-memory/src/x.py'], files_to_modify=['crates/widget.rs'],
-        )
-        assert TaskInterceptor._extract_meta_files({'metadata': metadata}) == [
-            'fused-memory/src/x.py',
-        ], 'The hard reject must not see the foreign entry, or this proves nothing'
-
-        result, calls = await self._submit_gate(
-            interceptor_with_store, tmp_path, metadata=metadata,
-        )
-
-        await _assert_prose_advisory_fired(ticket_store, result, calls)
-
     @pytest.mark.parametrize('malformed', [5, {'fused-memory/src/x.py': 1}])
     @pytest.mark.asyncio
     async def test_gate_with_malformed_deliverable_declaration_still_advises(
         self, malformed, interceptor_with_store, ticket_store, taskmaster, tmp_path,
     ):
-        """An unusable ``files_to_modify`` value yields no attesting signal,
+        """An unusable ``files`` value yields no attesting signal,
         but the filer still declared a deliverable, so the gate is not pure."""
         result, calls = await self._submit_gate(
             interceptor_with_store, tmp_path,
-            metadata=self._gate_metadata(files_to_modify=malformed),
+            metadata=self._gate_metadata(files=malformed),
         )
 
         await _assert_prose_advisory_fired(ticket_store, result, calls)
@@ -9992,8 +9532,8 @@ class TestProseAdvisoryConsolidationGateAttribution:
         self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
     ):
         """A retired key declares nothing, so the gate stays pure
-        (plans/metadata-modules-retirement-prd.md decision 6).  The key
-        tuple is shared, so the purity check and the attribution union
+        (plans/metadata-modules-retirement-prd.md decision 6).  The purity
+        check and attribution both read only ``metadata.files``, so they
         cannot disagree about it."""
         result, calls = await self._submit_gate(
             interceptor_with_store, tmp_path,
@@ -10033,42 +9573,19 @@ class TestProseAdvisoryConsolidationGateAttribution:
 
 
 class TestExtractMetaFiles:
-    """Unit tests for the TaskInterceptor._extract_meta_files static helper."""
+    """The interceptor's kwargs seam over shared.declared_files.
 
-    def test_dict_metadata_files_to_modify(self):
-        """dict metadata with files_to_modify → returns the list verbatim."""
-        kwargs = {'metadata': {'files_to_modify': ['orchestrator/harness.py', 'src/foo.py']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['orchestrator/harness.py', 'src/foo.py']
-
-    def test_dict_metadata_files_only(self):
-        """dict metadata with only files (canonical key) → returns files."""
-        kwargs = {'metadata': {'files': ['fused-memory/src', 'orchestrator/']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['fused-memory/src', 'orchestrator/']
-
-    def test_dict_metadata_both_keys_prefers_files(self):
-        """dict metadata with BOTH keys → returns files (precedence over files_to_modify)."""
-        kwargs = {
-            'metadata': {
-                'files': ['a.py'],
-                'files_to_modify': ['legacy.py'],
-            }
-        }
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['a.py']
-
-    def test_dict_metadata_scalar_string_coerced_to_list(self):
-        """dict metadata with files_to_modify as a string → coerced to single-element list."""
-        kwargs = {'metadata': {'files_to_modify': 'orchestrator/harness.py'}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['orchestrator/harness.py']
+    The declared-files policy itself (str is one path, non-str and blank
+    entries dropped, the retired key unread) is pinned publicly in
+    shared/tests/test_declared_files.py; these pin only the parse of the
+    kwargs' metadata value in front of it.
+    """
 
     def test_json_string_metadata_parsed(self):
-        """JSON string metadata → parsed and files_to_modify extracted."""
+        """JSON string metadata → parsed and files extracted."""
         import json as _json
 
-        meta_str = _json.dumps({'files_to_modify': ['orchestrator/harness.py']})
+        meta_str = _json.dumps({'files': ['orchestrator/harness.py']})
         kwargs = {'metadata': meta_str}
         result = TaskInterceptor._extract_meta_files(kwargs)
         assert result == ['orchestrator/harness.py']
@@ -10079,114 +9596,21 @@ class TestExtractMetaFiles:
         result = TaskInterceptor._extract_meta_files(kwargs)
         assert result == []
 
-    def test_none_metadata_returns_empty(self):
-        """metadata=None → returns []."""
-        kwargs = {'metadata': None}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == []
-
-    def test_missing_metadata_key_returns_empty(self):
-        """Missing metadata key → returns []."""
-        kwargs = {}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == []
-
-    def test_non_dict_metadata_list_returns_empty(self):
-        """Non-dict metadata (e.g. list) → returns []."""
-        kwargs = {'metadata': ['some', 'list']}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == []
-
-    def test_falsy_entries_filtered_out(self):
-        """Falsy entries ('', None) inside the list → filtered out."""
-        kwargs = {'metadata': {'files_to_modify': ['', None, 'src/bar.py', '']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['src/bar.py']
-
-    def test_non_string_entries_str_coerced(self):
-        """Non-string truthy entries → str-coerced."""
-        kwargs = {'metadata': {'files_to_modify': [42, 'src/foo.py']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['42', 'src/foo.py']
-
-    def test_scalar_non_string_value_is_discarded_not_raised(self):
-        """A non-iterable ``files`` value degrades to no signal — it never raises.
-
-        Task 3407 (found while applying task 3106's review amendments):
-        ``metadata`` is unvalidated caller kwargs at this seam and
-        ``_parse_metadata`` warns-and-continues rather than raising, so this
-        helper must too — a malformed submission is a graceful degrade (the
-        FILES-certain hard reject and the cross-repo tagger both see ``[]``),
-        not a ``TypeError`` escaping ``submit_task`` as an unstructured crash.
-        Mirrors task 3106's guard in the sibling
-        ``_extract_deliverable_signals_from_meta``.
-        """
-        assert TaskInterceptor._extract_meta_files({'metadata': {'files': 5}}) == []
-
-    def test_dict_value_is_discarded_rather_than_iterated_as_keys(self):
-        """The quiet variant: a dict must not silently drive the hard reject off its KEYS.
-
-        Plain iteration would yield ``'a/b.py'`` here and could silently
-        trigger the FILES-certain hard reject / cross-repo tagging off
-        metadata the author never meant as a path list.
-        """
-        result = TaskInterceptor._extract_meta_files({'metadata': {'files': {'a/b.py': 1}}})
-        assert result == []
-
-    def test_malformed_files_falls_through_to_files_to_modify(self):
-        """A malformed ``files`` value is discarded like an absent one — the
-        precedence cascade still falls through to ``files_to_modify``."""
-        kwargs = {'metadata': {'files': 5, 'files_to_modify': ['legacy.py']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['legacy.py']
-
-    def test_malformed_files_to_modify_alone_returns_empty(self):
-        """A malformed ``files_to_modify`` with no ``files`` key → []."""
-        kwargs = {'metadata': {'files_to_modify': {'a/b.py': 1}}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == []
-
-    def test_tuple_and_set_values_are_accepted(self):
-        """Sequence shapes other than list still carry signal (matches the
-        sibling ``_extract_deliverable_signals_from_meta`` helper)."""
-        assert TaskInterceptor._extract_meta_files(
-            {'metadata': {'files': ('a/x.py', 'b/y.py')}},
-        ) == ['a/x.py', 'b/y.py']
-        assert TaskInterceptor._extract_meta_files(
-            {'metadata': {'files_to_modify': {'c/z'}}},
-        ) == ['c/z']
-
-    def test_build_candidate_parses_metadata_once(self, monkeypatch):
-        """_build_candidate must call _parse_metadata at most once per invocation.
+    def test_build_candidate_parses_metadata_once(self, caplog):
+        """_build_candidate resolves its metadata once: an unreadable value logs one census line.
 
         Regression guard for the hot-path dedupe: before the fix, _build_candidate
-        called _parse_metadata directly (line 909) AND indirectly via
-        _extract_meta_files (line 910) — two parses per title-bearing submission.
-        After the fix (_build_candidate delegates to _extract_meta_files_from_meta
-        using the meta already in scope), the count drops to ≤1.
-
-        The guard uses <=1 rather than ==1 so a future short-circuit that skips
-        _parse_metadata entirely (count==0) is not penalised; only the regression
-        of calling it more than once (count>=2) fails.
+        parsed the metadata directly AND again via _extract_meta_files, two parses
+        per title-bearing submission. Each parse of an unreadable value logs its own
+        task_metadata.schema_warning line, so the line count is the parse count.
         """
-        original_parse = TaskInterceptor._parse_metadata
-        call_count: list[int] = [0]
-
-        def counting_parse(kwargs):
-            call_count[0] += 1
-            return original_parse(kwargs)
-
-        monkeypatch.setattr(TaskInterceptor, '_parse_metadata', staticmethod(counting_parse))
-
-        kwargs = {'title': 'Foo', 'metadata': {'files_to_modify': ['a.py']}}
-        candidate = TaskInterceptor._build_candidate(kwargs)
+        with caplog.at_level(logging.WARNING):
+            candidate = TaskInterceptor._build_candidate({'title': 'Foo', 'metadata': 'not json'})
 
         assert candidate is not None
-        assert candidate.files_to_modify == ['a.py']
-        assert call_count[0] <= 1, (
-            f'_parse_metadata should be called at most once by _build_candidate, '
-            f'but was called {call_count[0]} time(s)'
-        )
+        assert candidate.files == []
+        census = [r.getMessage() for r in caplog.records if 'task_metadata.schema_warning' in r.getMessage()]
+        assert len(census) == 1, census
 
     def test_build_candidate_threads_execution_class_from_dict_metadata(self):
         """(task 2687) _build_candidate extracts metadata.execution_class onto
@@ -10216,141 +9640,6 @@ class TestExtractMetaFiles:
 
 
 # ---------------------------------------------------------------------------
-# Unit tests for TaskInterceptor._extract_deliverable_signals_from_meta (task 3106)
-# ---------------------------------------------------------------------------
-
-
-class TestExtractDeliverableSignals:
-    """Unit tests for the _extract_deliverable_signals_from_meta static helper.
-
-    Deliberately DIVERGES from _extract_meta_files: it takes the UNION of
-    ``files`` ∪ ``files_to_modify`` rather than the files-over-files_to_modify
-    PRECEDENCE, and is a separate helper rather than a widening of it — the
-    helper's own docstring carries why, and local_attesting_signals carries
-    how the extra key is then treated.  ``modules`` is retired
-    (plans/metadata-modules-retirement-prd.md decision 6) and is not read.
-    These tests pin the union shape, the coercion rules, and the
-    warn-and-discard degrade on malformed values.
-    """
-
-    @staticmethod
-    def _signals(kwargs):
-        """Parse then extract, as _path_guard_or_skip composes the two."""
-        meta = TaskInterceptor._parse_metadata(kwargs)
-        return TaskInterceptor._extract_deliverable_signals_from_meta(meta)
-
-    def test_files_key_only(self):
-        kwargs = {'metadata': {'files': ['a/x.py']}}
-        assert self._signals(kwargs) == ['a/x.py']
-
-    def test_files_to_modify_key_only(self):
-        kwargs = {'metadata': {'files_to_modify': ['b/y.py']}}
-        assert self._signals(kwargs) == ['b/y.py']
-
-    def test_retired_modules_key_contributes_no_signal(self):
-        """A historical ``modules`` carrier declares nothing to attribution."""
-        kwargs = {'metadata': {'modules': ['c/z']}}
-        assert self._signals(kwargs) == []
-
-    def test_files_and_files_to_modify_union_in_declared_order(self):
-        """UNION, not precedence — contrasted inline with _extract_meta_files.
-
-        The contrast assertion pins the divergence as INTENTIONAL: for the
-        SAME kwargs the hard-reject extractor still returns only ``files``.
-        The retired ``modules`` key rides along in the input and is ignored.
-        """
-        kwargs = {
-            'metadata': {
-                'files': ['a/x.py'],
-                'files_to_modify': ['b/y.py'],
-                'modules': ['c/z'],
-            }
-        }
-        assert self._signals(kwargs) == ['a/x.py', 'b/y.py']
-        # Divergence pinned: the FILES-certain extractor keeps its precedence.
-        assert TaskInterceptor._extract_meta_files(kwargs) == ['a/x.py']
-
-    def test_duplicates_deduped_first_occurrence_wins(self):
-        kwargs = {
-            'metadata': {
-                'files': ['a/x.py', 'dup.py'],
-                'files_to_modify': ['dup.py', 'b/y.py', 'a/x.py', 'c/z'],
-            }
-        }
-        assert self._signals(kwargs) == [
-            'a/x.py', 'dup.py', 'b/y.py', 'c/z',
-        ]
-
-    def test_scalar_string_value_coerced_to_list(self):
-        """Matches _extract_meta_files_from_meta's scalar-str coercion."""
-        kwargs = {'metadata': {'files_to_modify': 'b/y.py'}}
-        assert self._signals(kwargs) == ['b/y.py']
-
-    def test_falsy_entries_dropped_and_non_strings_coerced(self):
-        kwargs = {
-            'metadata': {'files': ['', None, 'src/bar.py'], 'files_to_modify': [42]},
-        }
-        assert self._signals(kwargs) == [
-            'src/bar.py', '42',
-        ]
-
-    def test_scalar_non_string_value_is_discarded_not_raised(self):
-        """A non-iterable value degrades to no signal — it never raises.
-
-        ``metadata`` is unvalidated caller kwargs at this seam and
-        ``_parse_metadata`` warns-and-continues rather than raising, so this
-        helper must too: a malformed submission is a graceful degrade (the
-        prose advisory then fires unchanged), not a ``TypeError`` escaping
-        ``submit_task`` as an unstructured crash.
-        """
-        assert self._signals(
-            {'metadata': {'files_to_modify': 5}},
-        ) == []
-        assert self._signals(
-            {'metadata': {'files': 5}},
-        ) == []
-        # A malformed key discards only ITSELF; well-formed siblings survive.
-        assert self._signals(
-            {'metadata': {'files': ['a/x.py'], 'files_to_modify': 5}},
-        ) == ['a/x.py']
-
-    def test_dict_value_is_discarded_rather_than_iterated_as_keys(self):
-        """The quiet variant: a dict must not attest off its KEYS.
-
-        Plain iteration would yield ``'fused-memory/src'`` here and could
-        silently suppress a prose advisory on metadata the author never
-        meant as a path list.
-        """
-        assert self._signals(
-            {'metadata': {'files_to_modify': {'fused-memory/src': 1}}},
-        ) == []
-
-    def test_tuple_and_set_values_are_accepted(self):
-        """Sequence shapes other than list still carry signal."""
-        assert self._signals(
-            {'metadata': {'files': ('a/x.py', 'b/y.py')}},
-        ) == ['a/x.py', 'b/y.py']
-        assert self._signals(
-            {'metadata': {'files_to_modify': {'c/z'}}},
-        ) == ['c/z']
-
-    def test_json_string_metadata_parsed_via_same_path(self):
-        """JSON-string metadata goes through _parse_metadata, as _extract_meta_files does."""
-        kwargs = {'metadata': '{"files": ["a/x.py"], "files_to_modify": ["b/y.py"]}'}
-        assert self._signals(kwargs) == ['a/x.py', 'b/y.py']
-
-    def test_missing_non_dict_or_keyless_metadata_returns_empty(self):
-        assert self._signals({}) == []
-        assert self._signals({'metadata': None}) == []
-        assert self._signals(
-            {'metadata': ['some', 'list']},
-        ) == []
-        assert self._signals(
-            {'metadata': {'priority': 'low'}},
-        ) == []
-
-
-# ---------------------------------------------------------------------------
 # Regression tests — prompt-only fallback must also scan metadata files
 # ---------------------------------------------------------------------------
 
@@ -10358,21 +9647,19 @@ class TestExtractDeliverableSignals:
 class TestPathGuardFallbackMetadataFiles:
     """Regression tests: prompt-only path-guard also scans metadata files.
 
-    4 parametrised cases (2 meta_key × 2 endpoint) verify that hiding a
-    dark-factory path inside metadata['files'] or metadata['files_to_modify']
-    cannot bypass the path-scope guard when the free-text fields are clean.
+    Hiding a dark-factory path inside metadata['files'] cannot bypass the
+    path-scope guard when the free-text fields are clean. (The retired
+    metadata['files_to_modify'] is refused outright, before the guard.)
     """
 
-    @pytest.mark.parametrize('meta_key', ['files', 'files_to_modify'])
     @pytest.mark.asyncio
     async def test_submit_task_fallback_rejects_dark_factory_path_in_metadata(
         self,
-        meta_key,
         interceptor_with_store,
         ticket_store,
         taskmaster,
     ):
-        """prompt-only submit_task with dark-factory path ONLY in metadata[meta_key]
+        """prompt-only submit_task with dark-factory path ONLY in metadata['files']
         must be rejected even though all free-text fields are clean.
 
         This is the FILES-CERTAIN check (task 2206/2208): matched_paths carries
@@ -10385,17 +9672,17 @@ class TestPathGuardFallbackMetadataFiles:
                 project_root='/some-other-project',
                 prompt='Generic refactor',  # no dark-factory path here
                 # Deliberately NO title — forces _build_candidate → None → fallback
-                metadata={meta_key: ['orchestrator/harness.py']},
+                metadata={'files': ['orchestrator/harness.py']},
             )
         finally:
             await _cancel_interceptor_workers(interceptor_with_store)
 
         assert isinstance(result, dict)
         assert result.get('error_type') == 'DarkFactoryPathScopeViolation', (
-            f'meta_key={meta_key!r}: expected DarkFactoryPathScopeViolation, got: {result}'
+            f'expected DarkFactoryPathScopeViolation, got: {result}'
         )
         assert 'orchestrator/harness.py' in result.get('matched_paths', []), (
-            f'meta_key={meta_key!r}: expected orchestrator/harness.py in matched_paths: {result}'
+            f'expected orchestrator/harness.py in matched_paths: {result}'
         )
         assert result.get('suggested_project') == 'dark_factory'
 
@@ -10403,7 +9690,7 @@ class TestPathGuardFallbackMetadataFiles:
         db = ticket_store._require_access().connection
         cursor = await db.execute('SELECT COUNT(*) FROM tickets')
         row = await cursor.fetchone()
-        assert row[0] == 0, f'meta_key={meta_key!r}: expected 0 tickets in store, found {row[0]}'
+        assert row[0] == 0, f'expected 0 tickets in store, found {row[0]}'
 
         # Taskmaster backend must never have been called
         taskmaster.add_task.assert_not_called()
@@ -10436,7 +9723,7 @@ class TestPathGuardFallbackMetadataFilesNegativeControl:
                 project_root='/some-other-project',
                 prompt='Refactor foo/bar.py routing',
                 # No title — prompt-only path
-                metadata={'files_to_modify': ['foo/bar.py', 'src/baz.py']},
+                metadata={'files': ['foo/bar.py', 'src/baz.py']},
             )
         finally:
             await _cancel_interceptor_workers(interceptor_with_store)
@@ -10518,7 +9805,7 @@ class TestPathGuardOrSkip:
             title='Generic refactor',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         )
         build_calls: list = []
@@ -10568,7 +9855,7 @@ class TestPathGuardOrSkip:
             title='Sentinel',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         )
         build_calls: list = []
@@ -10800,11 +10087,11 @@ class TestPathGuardCheckProseOnly:
 
     Concrete metadata.files entries are the FILES-certain check's job
     (_files_scope_check / check_files_for_scope) — the prose helper must
-    never re-scan files_to_modify, or a file would be double-classified by
+    never re-scan candidate.files, or a file would be double-classified by
     both the exact lookup and the regex-over-prose heuristic.
     """
 
-    def test_files_to_modify_not_scanned_by_prose_check(self, interceptor, tmp_path):
+    def test_files_not_scanned_by_prose_check(self, interceptor, tmp_path):
         from fused_memory.middleware.curator_types import CandidateTask
         from fused_memory.middleware.project_prefix_registry import (
             ProjectPrefixRegistry,
@@ -10823,7 +10110,7 @@ class TestPathGuardCheckProseOnly:
             title='Generic refactor',
             description='',
             details='',
-            files_to_modify=['fused-memory/src/x.py'],
+            files=['fused-memory/src/x.py'],
             priority='medium',
         )
         verdict = interceptor._path_guard_check(candidate, {}, 'reify')
@@ -10851,7 +10138,7 @@ class TestPathGuardCheckProseOnly:
             title='Edit fused-memory/src/x.py',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         )
         verdict = interceptor._path_guard_check(candidate, {}, 'reify')
@@ -12205,7 +11492,7 @@ async def test_planning_mode_persists_human_decomposed_metadata(
     assert metadata_arg is not None
     decoded = json.loads(metadata_arg)
     assert decoded.pop('deferral')['kind'] == 'planning'
-    assert decoded == {'human_decomposed': True}
+    assert decoded == {'human_decomposed': True, 'declared_scope': ANY}
 
 
 @pytest.mark.asyncio
@@ -12226,6 +11513,7 @@ async def test_planning_mode_merges_caller_metadata(
         'source': 'planning-session',
         'files': ['m1', 'm2'],
         'human_decomposed': True,
+        'declared_scope': ANY,
     }
 
 
@@ -12243,7 +11531,7 @@ async def test_planning_mode_accepts_metadata_json_string(
     )
     decoded = json.loads(taskmaster.add_task.call_args.kwargs['metadata'])
     assert decoded.pop('deferral')['kind'] == 'planning'
-    assert decoded == {'escalation_id': 'esc-1', 'human_decomposed': True}
+    assert decoded == {'escalation_id': 'esc-1', 'human_decomposed': True, 'declared_scope': ANY}
 
 
 @pytest.mark.asyncio
@@ -12258,7 +11546,7 @@ async def test_planning_mode_rejects_invalid_metadata_string(
         metadata='{not json',
     )
     assert result.get('error_type') == 'ValidationError'
-    assert 'JSON-decode' in result['error']
+    assert 'must be a JSON object' in result['error']
 
 
 @pytest.mark.asyncio
@@ -12432,10 +11720,10 @@ async def test_submit_task_returns_the_fixture_payload(
 
 
 @pytest.mark.asyncio
-async def test_index_committed_tasks_records_each_task(curator_interceptor):
+async def test_index_committed_tasks_records_each_task(make_curator_interceptor):
     """Each get_task-shaped dict is turned into a CandidateTask and recorded once."""
-    curator_mock = _mock_curator(CuratorDecision(action='create'))
-    curator_interceptor._curator = curator_mock
+    curator_mock = curator_always(CuratorDecision(action='create'))
+    curator_interceptor = make_curator_interceptor(curator_mock)
 
     t1 = {
         'id': 1,
@@ -12471,14 +11759,14 @@ async def test_index_committed_tasks_records_each_task(curator_interceptor):
 
 
 @pytest.mark.asyncio
-async def test_index_committed_tasks_skips_title_less_task(curator_interceptor):
+async def test_index_committed_tasks_skips_title_less_task(make_curator_interceptor):
     """A task dict without a title is skipped — no record_task call for it.
 
     The curator cannot judge/embed a candidate it cannot read a title from
     (mirrors _build_candidate's None-return contract for title-less kwargs).
     """
-    curator_mock = _mock_curator(CuratorDecision(action='create'))
-    curator_interceptor._curator = curator_mock
+    curator_mock = curator_always(CuratorDecision(action='create'))
+    curator_interceptor = make_curator_interceptor(curator_mock)
 
     good = {'id': 1, 'title': 'Has a title', 'metadata': {}}
     bad = {'id': 2, 'title': '', 'metadata': {}}
@@ -12507,12 +11795,12 @@ async def test_index_committed_tasks_noop_when_curator_disabled(interceptor):
 
 @pytest.mark.asyncio
 async def test_index_committed_tasks_per_task_failure_does_not_abort_batch(
-    curator_interceptor,
+    make_curator_interceptor,
 ):
     """A record_task failure for one task must not prevent the others in the
     same batch from being recorded, and the method itself never raises."""
-    curator_mock = _mock_curator(CuratorDecision(action='create'))
-    curator_interceptor._curator = curator_mock
+    curator_mock = curator_always(CuratorDecision(action='create'))
+    curator_interceptor = make_curator_interceptor(curator_mock)
 
     attempted: list[str] = []
 
@@ -12532,12 +11820,50 @@ async def test_index_committed_tasks_per_task_failure_does_not_abort_batch(
     assert attempted == ['1', '2']
 
 
+@pytest.mark.asyncio
+async def test_index_committed_tasks_has_every_record_task_in_flight_together(
+    make_curator_interceptor,
+):
+    """commit_planning blocks on this call, so a batch's corpus round-trips
+    must overlap rather than queue (task 4141).
+
+    Each record_task waits, for a bounded number of event-loop turns, until
+    every sibling has arrived; the bound lets a serial loop finish with a
+    peak of one instead of hanging.
+    """
+    curator_mock = curator_double()
+    curator_interceptor = make_curator_interceptor(curator_mock)
+    tasks = [{'id': i, 'title': f'Task {i}', 'metadata': {}} for i in range(1, 4)]
+
+    arrived = 0
+    in_flight = 0
+    peak = 0
+
+    async def rendezvous_record_task(task_id, candidate, project_id):
+        nonlocal arrived, in_flight, peak
+        arrived += 1
+        in_flight += 1
+        peak = max(peak, in_flight)
+        for _ in range(50):
+            if arrived == len(tasks):
+                break
+            await asyncio.sleep(0)
+        in_flight -= 1
+
+    curator_mock.record_task = AsyncMock(side_effect=rendezvous_record_task)
+
+    await curator_interceptor.index_committed_tasks(tasks, '/project')
+
+    assert peak == len(tasks)
+    assert curator_mock.record_task.await_count == len(tasks)
+
+
 # ─────────────────────────────────────────────────────────────────────
 # commit_planning -> search_tasks acceptance (task 2562 item 1, step-3)
 #
 # Drives the REAL commit_planning + search_tasks MCP tools (not the bare
-# interceptor method exercised above) over the real curator_interceptor
-# with an injected fake in-memory curator, proving the write-time
+# interceptor method exercised above) over a real curator-enabled
+# interceptor built around a fake in-memory curator, proving the write-time
 # indexing seam end-to-end through the actual tool wiring commit_planning
 # uses in production.
 # ─────────────────────────────────────────────────────────────────────
@@ -12576,7 +11902,7 @@ class _FakeCorpusCurator:
                         'task_id': task_id,
                         'title': candidate.title,
                         'description': candidate.description,
-                        'files_to_modify': candidate.files_to_modify,
+                        'files': candidate.files,
                         'priority': candidate.priority,
                         'updated_at': None,
                         'score': 1.0,
@@ -12613,7 +11939,7 @@ def _committed_task_get_task_side_effect(titles: dict[str, str]):
 
 @pytest.mark.asyncio
 async def test_commit_planning_pending_indexes_batch_findable_via_search_tasks(
-    curator_interceptor, taskmaster, monkeypatch,
+    make_curator_interceptor, taskmaster, monkeypatch,
 ):
     """Acceptance: committing a planning_mode batch to 'pending' makes it
     immediately findable via search_tasks — the regression this task fixes
@@ -12628,7 +11954,7 @@ async def test_commit_planning_pending_indexes_batch_findable_via_search_tasks(
     )
 
     fake_curator = _FakeCorpusCurator()
-    curator_interceptor._curator = fake_curator
+    curator_interceptor = make_curator_interceptor(fake_curator)
 
     taskmaster.get_task = AsyncMock(
         side_effect=_committed_task_get_task_side_effect(
@@ -12659,7 +11985,7 @@ async def test_commit_planning_pending_indexes_batch_findable_via_search_tasks(
 
 @pytest.mark.asyncio
 async def test_commit_planning_cancelled_does_not_index(
-    curator_interceptor, taskmaster, monkeypatch,
+    make_curator_interceptor, taskmaster, monkeypatch,
 ):
     """Negative: a batch committed with target_status='cancelled' is never
     indexed — abandoned/discarded planning batches must not pollute the
@@ -12673,7 +11999,7 @@ async def test_commit_planning_cancelled_does_not_index(
     )
 
     fake_curator = _FakeCorpusCurator()
-    curator_interceptor._curator = fake_curator
+    curator_interceptor = make_curator_interceptor(fake_curator)
 
     taskmaster.get_task = AsyncMock(
         side_effect=_committed_task_get_task_side_effect(
@@ -12687,7 +12013,10 @@ async def test_commit_planning_cancelled_does_not_index(
 
     commit_result = await server._tool_manager.call_tool(
         'commit_planning',
-        {'project_root': '/project', 'task_ids': '201', 'target_status': 'cancelled'},
+        {
+            'project_root': '/project', 'task_ids': '201', 'target_status': 'cancelled',
+            'cancel_reason': {'kind': 'moot'},
+        },
     )
     assert 'error' not in commit_result
     assert commit_result['success'] is True
@@ -12698,46 +12027,6 @@ async def test_commit_planning_cancelled_does_not_index(
     )
     assert 'error' not in search_result
     assert search_result['results'] == []
-
-
-# ─────────────────────────────────────────────────────────────────────
-# _looks_like_task_id helper
-# ─────────────────────────────────────────────────────────────────────
-
-
-def test_looks_like_task_id_accepts_numeric_strings():
-    from fused_memory.middleware.task_interceptor import _looks_like_task_id
-
-    assert _looks_like_task_id('42')
-    assert _looks_like_task_id('  42  ')
-    assert _looks_like_task_id('0')
-
-
-def test_looks_like_task_id_accepts_int():
-    from fused_memory.middleware.task_interceptor import _looks_like_task_id
-
-    assert _looks_like_task_id(42)
-    assert _looks_like_task_id(0)
-
-
-def test_looks_like_task_id_rejects_bool():
-    from fused_memory.middleware.task_interceptor import _looks_like_task_id
-
-    assert not _looks_like_task_id(True)
-    assert not _looks_like_task_id(False)
-
-
-def test_looks_like_task_id_rejects_negative_and_non_numeric():
-    from fused_memory.middleware.task_interceptor import _looks_like_task_id
-
-    assert not _looks_like_task_id(-1)
-    assert not _looks_like_task_id('-1')
-    assert not _looks_like_task_id('abc')
-    assert not _looks_like_task_id('')
-    assert not _looks_like_task_id('   ')
-    assert not _looks_like_task_id(None)
-    assert not _looks_like_task_id('tkt_abc')
-    assert not _looks_like_task_id('1.5')
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -12767,7 +12056,7 @@ async def test_planning_mode_end_to_end_batch_with_dependencies(tmp_path):
         return {'id': tid, 'title': kwargs.get('title') or 'untitled'}
 
     async def fake_set_status(
-        task_id, status, project_root, tag=None, *, pending_since_now=None,
+        task_id, status, project_root, tag=None, *, actor, reopen_reason=None, pending_since_now=None,
     ):
         statuses[task_id] = status
         return {'success': True, 'task_id': task_id, 'status': status}
@@ -12923,8 +12212,8 @@ async def test_journaled_write_logs_failure_row(
         interceptor = TaskInterceptor(failing_tm, reconciler, event_buffer)
         interceptor.set_write_journal(journal)
 
-        with pytest.raises(TaskmasterError):
-            await interceptor.update_task('1', '/project', prompt='x')
+        refused = await interceptor.update_task('1', '/project', prompt='x')
+        assert refused['error_type'] == 'TaskmasterError', refused
 
         async with journal._require_access().connection.execute(
             "SELECT COUNT(*) FROM write_ops WHERE operation = 'update_task'",
@@ -13341,6 +12630,7 @@ class TestDoneWriteJournalNamesTheCaller:
             assert row['agent_id'] == 'task-interceptor'
             assert 'done_provenance_kind' not in json.loads(row['params'])
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_an_update_task_row_is_byte_unchanged(
         self, taskmaster, reconciler, event_buffer, tmp_path,
@@ -13880,178 +13170,53 @@ async def test_predone_hook_per_project_isolation(
 
 
 # ---------------------------------------------------------------------------
-# Task 2175 (rho1b): transition-legality gate — log-mode (Table A, C3/D5/D6)
+# Task 9248: the interceptor holds no transition gate; it names the actor the
+# backend's verdict judges (sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify).
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_transition_gate_logs_actor_specific_illegal_and_proceeds(
+@pytest.mark.parametrize(
+    ('agent_id', 'actor'),
+    [
+        ('recon-stage-7', ActorClass.RECONCILIATION),
+        (None, ActorClass.HUMAN),
+        ('claude-task-9', ActorClass.HUMAN),
+    ],
+)
+async def test_the_status_write_names_the_parsed_actor(
     interceptor,
     taskmaster,
-    caplog,
-):
-    """RECONCILIATION may never leave in-progress (Table A's one actor restriction).
-
-    Default `interceptor` fixture carries no config, so enforce_transitions is
-    off (log-mode default False): the gate emits a grep-stable WARNING but the
-    write still proceeds.
-    """
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'in-progress', 'title': 'T'}
-    )
-
-    with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
-        result = await interceptor.set_task_status(
-            '1', 'pending', '/project', agent_id='recon-stage-7'
-        )
-
-    assert 'error' not in result, result
-    taskmaster.set_task_status.assert_called_once()
-    assert any(
-        'illegal_transition would-reject in-progress->pending actor=reconciliation' in r.message
-        for r in caplog.records
-    ), f'got records: {[(r.levelno, r.message) for r in caplog.records]}'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('agent_id', [None, 'claude-task-9'])
-async def test_transition_gate_safe_open_human_actor_no_warning(
-    interceptor,
-    taskmaster,
-    caplog,
     agent_id,
+    actor,
 ):
-    """HUMAN actor (header-less write, or an interactive claude-task-* session) gets
-    the safe-open union: in-progress->pending IS legal for HUMAN, so no
-    would-reject warning fires and the write proceeds.
-    """
     taskmaster.get_task = AsyncMock(
         return_value={'id': '1', 'status': 'in-progress', 'title': 'T'}
     )
 
-    with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
-        result = await interceptor.set_task_status(
-            '1', 'pending', '/project', agent_id=agent_id
-        )
+    result = await interceptor.set_task_status('1', 'pending', '/project', agent_id=agent_id)
 
     assert 'error' not in result, result
-    taskmaster.set_task_status.assert_called_once()
-    assert not any(
-        'illegal_transition would-reject' in r.message for r in caplog.records
-    ), f'unexpected would-reject warning: {[r.message for r in caplog.records]}'
+    taskmaster.set_task_status.assert_awaited_once()
+    assert taskmaster.set_task_status.await_args.kwargs['actor'] is actor
 
 
 @pytest.mark.asyncio
-async def test_transition_gate_no_false_positive_on_legal_transition(
-    interceptor,
-    taskmaster,
-    caplog,
-):
-    """pending->in-progress (ordinary dispatch) never warns, regardless of actor."""
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'pending', 'title': 'T'}
-    )
-
-    with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
-        result = await interceptor.set_task_status(
-            '1', 'in-progress', '/project', agent_id='orchestrator-x'
-        )
-
-    assert 'error' not in result, result
-    taskmaster.set_task_status.assert_called_once()
-    assert not any(
-        'illegal_transition would-reject' in r.message for r in caplog.records
-    ), f'unexpected would-reject warning: {[r.message for r in caplog.records]}'
-
-
-@pytest.mark.asyncio
-async def test_transition_gate_authorized_reopen_no_false_warning(
-    interceptor,
-    taskmaster,
-    caplog,
-):
-    """A terminal exit already authorized by the terminal-exit gate (a non-empty
-    reopen_reason) must not ALSO trip a false 'would-reject done->pending'
-    warning from the transition-legality gate — reopen must be threaded into
-    is_legal_transition, not left to default False.
-    """
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'done', 'title': 'T'}
-    )
-
-    with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
-        result = await interceptor.set_task_status(
-            '1', 'pending', '/project', reopen_reason='un-defer script', agent_id='orchestrator-x'
-        )
-
-    assert 'error' not in result, result
-    # reopen_reason makes this an audit-carrying write (task 2649).
-    taskmaster.set_status_and_stamp_audit.assert_called_once()
-    assert not any(
-        'illegal_transition would-reject' in r.message for r in caplog.records
-    ), f'unexpected would-reject warning on an authorized reopen: {[r.message for r in caplog.records]}'
-
-
-@pytest.fixture
-def config_with_transitions_enforced():
-    """FusedMemoryConfig with task_status.enforce_transitions=True."""
-    cfg = FusedMemoryConfig()
-    cfg.task_status.enforce_transitions = True
-    return cfg
-
-
-@pytest.mark.asyncio
-async def test_transition_gate_enforce_mode_rejects_illegal_transition(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    config_with_transitions_enforced,
-):
-    """With enforce_transitions=True, an actor-specific illegal transition is
-    rejected with a typed error and the backing Taskmaster is never mutated.
-    """
+async def test_the_interceptor_renders_a_backend_edge_refusal(interceptor, taskmaster):
+    """An enforced edge refusal raised by the backend is answered as its dict."""
     taskmaster.get_task = AsyncMock(
         return_value={'id': '1', 'status': 'in-progress', 'title': 'T'}
     )
-    interceptor = TaskInterceptor(
-        taskmaster, reconciler, event_buffer, config=config_with_transitions_enforced,
+    refusal = IllegalTransitionError(
+        '1', 'in-progress', 'pending', ActorClass.RECONCILIATION, TransitionVerdict.ILLEGAL_EDGE,
     )
+    taskmaster.set_task_status.side_effect = refusal
 
     result = await interceptor.set_task_status(
         '1', 'pending', '/project', agent_id='recon-stage-7'
     )
 
-    assert result.get('error') == 'illegal_transition', result
-    assert result.get('from_status') == 'in-progress'
-    assert result.get('to_status') == 'pending'
-    assert 'actor' in result
-    taskmaster.set_task_status.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_transition_gate_enforce_mode_safe_open_human_actor(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    config_with_transitions_enforced,
-):
-    """Enforce-mode still safe-opens for the HUMAN actor (D5/A4): an unattributed
-    write is never rejected by the actor dimension, only by a truly-illegal
-    (from,to) pair or an unknown status.
-    """
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'in-progress', 'title': 'T'}
-    )
-    interceptor = TaskInterceptor(
-        taskmaster, reconciler, event_buffer, config=config_with_transitions_enforced,
-    )
-
-    result = await interceptor.set_task_status(
-        '1', 'pending', '/project', agent_id=None
-    )
-
-    assert 'error' not in result, result
-    taskmaster.set_task_status.assert_called_once()
+    assert result == refusal.to_error_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -14471,161 +13636,29 @@ async def test_get_tasks_threads_statuses(interceptor, taskmaster):
     )
 
 
-# ── task-1810 step-11/12: _extract_metadata_files WARNING on present-but-malformed ──
-
-_TI_LOGGER = 'fused_memory.middleware.task_interceptor'
+_MD_LOGGER = 'fused_memory.middleware.metadata_dict'
 
 
-class TestExtractMetadataFilesWarns:
-    """Module-level _extract_metadata_files emits WARNING when metadata.files is
-    present-but-malformed.
-
-    Step-11 (RED): all malformed paths return silently.
-    Step-12 (GREEN): WARNING when files present-but-not-a-list, and when non-str/empty entries
-    are dropped from a non-empty list.
-    """
-
-    def _fn(self):
-        from fused_memory.middleware.task_interceptor import _extract_metadata_files
-        return _extract_metadata_files
-
-    def test_files_not_a_list_returns_empty_and_warns(self, caplog):
-        """{'metadata':{'files':'a.py'}} => [] AND a WARNING.
-
-        Currently RED: isinstance-guard returns [] silently.
-        """
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {'files': 'a.py'}})
-        assert result == [], f"expected [], got {result!r}"
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, (
-            "expected a WARNING when metadata.files is present but not a list; "
-            f"got warns={[r.message for r in warns]!r}"
-        )
-
-    def test_list_with_dropped_entries_warns(self, caplog):
-        """{'metadata':{'files':['ok.py', 123, '']}} => ['ok.py'] AND a WARNING noting drops.
-
-        Currently RED: filter runs silently, no WARNING emitted.
-        """
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {'files': ['ok.py', 123, '']}})
-        assert result == ['ok.py'], f"expected ['ok.py'], got {result!r}"
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, (
-            "expected a WARNING noting dropped non-str/empty entries; "
-            f"got warns={[r.message for r in warns]!r}"
-        )
-
-    def test_absent_files_key_no_warning(self, caplog):
-        """REGRESSION: metadata dict with no 'files' key => [] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {}})
-        assert result == []
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"absent files must not emit WARNINGs; got {warns!r}"
-
-    def test_absent_metadata_no_warning(self, caplog):
-        """REGRESSION: task dict with no 'metadata' key => [] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'id': '1', 'title': 'task'})
-        assert result == []
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"absent metadata must not emit WARNINGs; got {warns!r}"
-
-    def test_non_dict_task_data_no_warning(self, caplog):
-        """REGRESSION: non-dict task_data => [] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn('not-a-dict')
-        assert result == []
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"non-dict task_data must not emit WARNINGs; got {warns!r}"
-
-    def test_empty_files_list_no_warning(self, caplog):
-        """REGRESSION: metadata.files=[] => [] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {'files': []}})
-        assert result == []
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"empty files list must not emit WARNINGs; got {warns!r}"
-
-    def test_valid_files_list_no_warning(self, caplog):
-        """REGRESSION: metadata.files=['a.py','b.py'] => ['a.py','b.py'] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {'files': ['a.py', 'b.py']}})
-        assert result == ['a.py', 'b.py']
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"valid files list must not emit WARNINGs; got {warns!r}"
-
-
-# ── task 2166 step-5: _parse_metadata / _extract_metadata_dict discard WARN ──
+# ── task 2166 step-5: metadata discard WARN ──
 #
-# Both helpers delegate their malformed-input policy to
-# shared.task_metadata.parse_metadata(direction='read') and must emit a
-# task_metadata.schema_warning WARNING on a genuine whole-metadata discard
-# (unparseable JSON / non-object) while staying silent for legitimate
-# curator-internal extras (spawned_from, spawn_context, files_to_modify) and
-# valid JSON-string metadata — those aren't discards, so no census line.
+# The interceptor's readers resolve through metadata_dict.py::raw_metadata_dict
+# (task 9195 removed the _parse_metadata wrapper), so the
+# task_metadata.schema_warning census line is emitted on the metadata_dict
+# logger. It must fire on a genuine whole-metadata discard (unparseable JSON /
+# non-object) and stay silent for legitimate curator-internal extras
+# (spawned_from, spawn_context, files_to_modify) and valid JSON-string
+# metadata — those aren't discards, so no census line.
 
 
 class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
     def test_parse_metadata_unparseable_string_warns_and_returns_empty_dict(self, caplog):
-        """RED: _parse_metadata currently coerces 'garbage{{{' to {} silently."""
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': 'garbage{{{'})
+        """Unparseable metadata collapses to {} with a census line, never silently."""
+        with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
+            result = raw_metadata_dict('garbage{{{', source='test')
         assert result == {}
         warns = [
             r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert any('task_metadata.schema_warning' in r.message for r in warns), (
-            f'expected a task_metadata.schema_warning WARNING; got '
-            f'{[r.message for r in warns]!r}'
-        )
-
-    def test_extract_metadata_dict_unparseable_string_warns_and_returns_none(self, caplog):
-        """RED: _extract_metadata_dict currently coerces 'garbage{{{' to None silently."""
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._extract_metadata_dict('garbage{{{')
-        assert result is None
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
+            if r.name == _MD_LOGGER and r.levelno >= logging.WARNING
         ]
         assert any('task_metadata.schema_warning' in r.message for r in warns), (
             f'expected a task_metadata.schema_warning WARNING; got '
@@ -14638,29 +13671,12 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
             'files': ['a.py'], 'files_to_modify': ['b.py'],
             'spawned_from': '42', 'spawn_context': 'auto',
         }
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': meta})
+        with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
+            result = raw_metadata_dict(meta, source='test')
         assert result == meta
         warns = [
             r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, (
-            f'curator extras must not emit a WARNING; got {[r.message for r in warns]!r}'
-        )
-
-    def test_extract_metadata_dict_curator_extras_no_warning(self, caplog):
-        """Curator-internal extras are legitimate, not a discard — zero warnings."""
-        meta = {
-            'files': ['a.py'], 'files_to_modify': ['b.py'],
-            'spawned_from': '42', 'spawn_context': 'auto',
-        }
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._extract_metadata_dict(meta)
-        assert result == meta
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
+            if r.name == _MD_LOGGER and r.levelno >= logging.WARNING
         ]
         assert not warns, (
             f'curator extras must not emit a WARNING; got {[r.message for r in warns]!r}'
@@ -14669,27 +13685,12 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
     def test_parse_metadata_valid_json_string_no_warning(self, caplog):
         """A well-formed JSON-string metadata parses to the equal raw dict, no warning."""
         meta = {'files': ['a.py'], 'spawned_from': '42'}
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': json.dumps(meta)})
+        with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
+            result = raw_metadata_dict(json.dumps(meta), source='test')
         assert result == meta
         warns = [
             r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, (
-            f'valid JSON-string metadata must not emit a WARNING; got '
-            f'{[r.message for r in warns]!r}'
-        )
-
-    def test_extract_metadata_dict_valid_json_string_no_warning(self, caplog):
-        """A well-formed JSON-string metadata parses to the equal raw dict, no warning."""
-        meta = {'files': ['a.py'], 'spawned_from': '42'}
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._extract_metadata_dict(json.dumps(meta))
-        assert result == meta
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
+            if r.name == _MD_LOGGER and r.levelno >= logging.WARNING
         ]
         assert not warns, (
             f'valid JSON-string metadata must not emit a WARNING; got '
@@ -14702,66 +13703,25 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
         Mirrors the pre-collapse ``isinstance(raw, str) and raw`` guard —
         '' must not emit a task_metadata.schema_warning census line.
         """
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': ''})
+        with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
+            result = raw_metadata_dict('', source='test')
         assert result == {}
         warns = [
             r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
+            if r.name == _MD_LOGGER and r.levelno >= logging.WARNING
         ]
         assert not warns, (
             f'empty-string metadata must not emit a WARNING; got {[r.message for r in warns]!r}'
-        )
-
-    def test_extract_metadata_dict_empty_string_no_warning(self, caplog):
-        """Amendment: an empty-string metadata is benign-absent, not a discard."""
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._extract_metadata_dict('')
-        assert result == {}
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, (
-            f'empty-string metadata must not emit a WARNING; got {[r.message for r in warns]!r}'
-        )
-
-    def test_extract_metadata_dict_none_is_empty_dict_no_warning(self, caplog):
-        """Absent metadata resolves to {} under the shared wire rule, silently."""
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._extract_metadata_dict(None)
-        assert result == {}
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, (
-            f'absent metadata must not emit a WARNING; got {[r.message for r in warns]!r}'
-        )
-
-    @pytest.mark.parametrize('raw', [['a'], 42, True, 3.5])
-    def test_extract_metadata_dict_non_str_non_dict_warns(self, raw, caplog):
-        """A present non-str non-dict value is a discard — it must reach the census."""
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._extract_metadata_dict(raw)
-        assert result is None
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert any('task_metadata.schema_warning' in r.message for r in warns), (
-            f'metadata={raw!r} must emit a task_metadata.schema_warning WARNING; got '
-            f'{[r.message for r in warns]!r}'
         )
 
     def test_parse_metadata_non_dict_value_warns(self, caplog):
         """A list-valued metadata collapses to {} loudly, not silently."""
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': ['some', 'list']})
+        with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
+            result = raw_metadata_dict(['some', 'list'], source='test')
         assert result == {}
         warns = [
             r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
+            if r.name == _MD_LOGGER and r.levelno >= logging.WARNING
         ]
         assert any('task_metadata.schema_warning' in r.message for r in warns), (
             f'expected a task_metadata.schema_warning WARNING; got '
@@ -14770,17 +13730,15 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
 
     def test_inject_helpers_do_not_warn_on_empty_string_metadata(self, caplog):
         """'' is absent, so the inject/attach helpers have nothing to discard."""
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
+        with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
             routed = TaskInterceptor._inject_routing_override('', 'why')
-            gated = TaskInterceptor._inject_deterministic_pure_gate('')
             kwargs: dict[str, Any] = {'metadata': ''}
             TaskInterceptor._attach_cross_repo_marker(kwargs, 'other')
         assert routed == {'routing_override_reason': 'why'}
-        assert gated == {'task_kind': 'deterministic', 'always_escalates': True}
         assert kwargs['metadata'] == {'cross_repo': True, 'cross_repo_project': 'other'}
         warns = [
             r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
+            if r.name == _MD_LOGGER and r.levelno >= logging.WARNING
         ]
         assert not warns, (
             f"metadata='' must not emit a discard WARNING; got {[r.message for r in warns]!r}"
@@ -14794,24 +13752,21 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
         verdict = PathGuardVerdict(
             outcome='rejection', matched_paths=('x/',), suggested_project='other'
         )
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
+        with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
             routed = TaskInterceptor._inject_routing_override(raw, 'why')
-            gated = TaskInterceptor._inject_deterministic_pure_gate(raw)
             scoped: dict[str, Any] = {'metadata': raw}
             TaskInterceptor._attach_possible_scope_mismatch(scoped, verdict)
             marked: dict[str, Any] = {'metadata': raw}
             TaskInterceptor._attach_cross_repo_marker(marked, 'other')
         assert routed == {'routing_override_reason': 'why'}
-        assert gated == {'task_kind': 'deterministic', 'always_escalates': True}
         assert list(scoped['metadata']) == ['possible_scope_mismatch']
         assert marked['metadata'] == {'cross_repo': True, 'cross_repo_project': 'other'}
         messages = [
             r.getMessage() for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
+            if r.name == _MD_LOGGER and r.levelno >= logging.WARNING
         ]
         for site in (
             'routing-override',
-            'deterministic-pure-gate',
             'scope-mismatch-advisory',
             'cross-repo-marker',
         ):
@@ -14819,160 +13774,14 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
                 f'{site} must name itself in the discard WARNING; got {messages!r}'
             )
         census = [m for m in messages if 'task_metadata.schema_warning' in m]
-        assert len(census) == 4, f'one census line per helper call; got {messages!r}'
+        assert len(census) == 3, f'one census line per helper call; got {messages!r}'
 
     def test_inject_helpers_copy_rather_than_mutate_a_dict_input(self):
         """A readable dict input is shallow-copied, never stamped in place."""
         original = {'keep': 1}
         routed = TaskInterceptor._inject_routing_override(original, 'why')
-        gated = TaskInterceptor._inject_deterministic_pure_gate(original)
         assert routed == {'keep': 1, 'routing_override_reason': 'why'}
-        assert gated == {'keep': 1, 'task_kind': 'deterministic', 'always_escalates': True}
         assert original == {'keep': 1}
-
-    @pytest.mark.parametrize(
-        'raw',
-        [None, '', '{"a": 1}', '{not json', '[1,2]', '"x"', '   ', [1], 42, False, {'a': 1}],
-    )
-    def test_extract_metadata_dict_matches_shared_wire_rule(self, raw, caplog):
-        """The interceptor reads metadata by the shared rule, warning exactly on unreadable."""
-        expected = coerce_task_metadata(raw)
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = TaskInterceptor._extract_metadata_dict(raw)
-        assert result == expected
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-            and 'task_metadata.schema_warning' in r.message
-        ]
-        assert bool(warns) == (expected is None), (
-            f'metadata={raw!r}: census WARNING must fire exactly when the shared rule '
-            f'says unreadable; got {[r.message for r in warns]!r}'
-        )
-
-
-# ── task-1810 step-15/16: _check_escalation_idempotency tuple sentinel ──
-
-
-class TestCheckEscalationIdempotencyTuple:
-    """_check_escalation_idempotency returns (hit, check_failed) tuple.
-
-    Step-15 (RED): function returns dict|None (no tuple) and logs DEBUG on get_tasks raise.
-    Step-16 (GREEN): return type changed to tuple[dict|None, bool]; get_tasks raise =>
-      WARNING + (None, True); happy paths => (result, False).
-    """
-
-    def _make_interceptor(self, taskmaster_mock, reconciler_mock=None, event_buffer_mock=None):
-        """Build a minimal TaskInterceptor for direct method testing."""
-        from fused_memory.reconciliation.event_buffer import EventBuffer
-        if reconciler_mock is None:
-            reconciler_mock = AsyncMock()
-        if event_buffer_mock is None:
-            event_buffer_mock = AsyncMock(spec=EventBuffer)
-        return TaskInterceptor(taskmaster_mock, reconciler_mock, event_buffer_mock)
-
-    @pytest.mark.asyncio
-    async def test_get_tasks_raise_returns_tuple_none_true_and_warns(self, caplog):
-        """taskmaster.get_tasks raises => (None, True) AND a WARNING.
-
-        Currently RED: returns bare None (not tuple) and logs DEBUG.
-        """
-        import logging
-        tm = AsyncMock()
-        tm.get_tasks = AsyncMock(side_effect=RuntimeError('db unavailable'))
-        interceptor = self._make_interceptor(tm)
-
-        metadata = {
-            'escalation_id': 'esc-r4-test',
-            'suggestion_hash': 'abc123abc123',
-        }
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = await interceptor._check_escalation_idempotency(
-                project_root='/project',
-                metadata=metadata,
-            )
-
-        # Must return a 2-tuple
-        assert isinstance(result, tuple) and len(result) == 2, (
-            f"expected (None, True) tuple; got {result!r}"
-        )
-        hit, check_failed = result
-        assert hit is None, f"expected hit=None; got {hit!r}"
-        assert check_failed is True, f"expected check_failed=True; got {check_failed!r}"
-
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, (
-            "expected a WARNING on get_tasks raise; "
-            f"got records={[(r.levelno, r.message) for r in caplog.records]!r}"
-        )
-
-    @pytest.mark.asyncio
-    async def test_happy_no_match_returns_none_false(self):
-        """No match in task list => (None, False).
-
-        Currently RED: returns bare None (not tuple).
-        """
-        tm = AsyncMock()
-        tm.get_tasks = AsyncMock(return_value={'tasks': []})
-        interceptor = self._make_interceptor(tm)
-
-        metadata = {
-            'escalation_id': 'esc-nomatch',
-            'suggestion_hash': 'nomatch_hash',
-        }
-        result = await interceptor._check_escalation_idempotency(
-            project_root='/project',
-            metadata=metadata,
-        )
-
-        assert isinstance(result, tuple) and len(result) == 2, (
-            f"expected (None, False) tuple; got {result!r}"
-        )
-        hit, check_failed = result
-        assert hit is None, f"expected hit=None; got {hit!r}"
-        assert check_failed is False, f"expected check_failed=False; got {check_failed!r}"
-
-    @pytest.mark.asyncio
-    async def test_happy_match_returns_dict_false(self):
-        """Match on non-cancelled task => (dict_with_id, False).
-
-        Currently RED: returns bare dict (not tuple).
-        """
-        tm = AsyncMock()
-        tm.get_tasks = AsyncMock(return_value={
-            'tasks': [{
-                'id': '42',
-                'title': 'Existing escalation task',
-                'status': 'in-progress',
-                'metadata': {
-                    'escalation_id': 'esc-r4-match',
-                    'suggestion_hash': 'match_hash_xyz',
-                },
-            }],
-        })
-        interceptor = self._make_interceptor(tm)
-
-        metadata = {
-            'escalation_id': 'esc-r4-match',
-            'suggestion_hash': 'match_hash_xyz',
-        }
-        result = await interceptor._check_escalation_idempotency(
-            project_root='/project',
-            metadata=metadata,
-        )
-
-        assert isinstance(result, tuple) and len(result) == 2, (
-            f"expected (dict, False) tuple; got {result!r}"
-        )
-        hit, check_failed = result
-        assert hit is not None and isinstance(hit, dict), (
-            f"expected hit dict; got {hit!r}"
-        )
-        assert hit.get('id') == '42', f"expected hit id='42'; got {hit!r}"
-        assert check_failed is False, f"expected check_failed=False; got {check_failed!r}"
 
 
 # ── task 2189 step-9/10: candidate_key collision → combined (create-dispatch) ──
@@ -14993,7 +13802,7 @@ async def test_dispatch_ticket_decision_candidate_key_collision_resolves_combine
         side_effect=DuplicateCandidateKeyError(existing_id=5, existing_status='pending'),
     )
 
-    status, task_id, reason, result_dict, degrade = await interceptor._dispatch_ticket_decision(
+    status, task_id, reason, result_dict = await interceptor._dispatch_ticket_decision(
         ticket_id='t1',
         project_root='/project',
         project_id=resolve_project_id('/project'),
@@ -15012,7 +13821,6 @@ async def test_dispatch_ticket_decision_candidate_key_collision_resolves_combine
     assert result_dict is not None, 'expected a result_dict, got None'
     assert result_dict.get('deduplicated') is True, result_dict
     assert result_dict.get('action') == 'candidate_key_collision', result_dict
-    assert degrade is None, f'expected no curator_degrade_reason; got {degrade!r}'
 
 
 # ── task 2085 step-13 RED: route_deterministic -> deterministic PURE-GATE stamping ──
@@ -15026,7 +13834,7 @@ async def test_dispatch_route_deterministic_creates_task_not_drop_or_combine(
     called exactly once and status=='created'. It never drops or combines,
     even though a route decision carries no target_id (mirrors a fresh
     'create' dispatch, not a dedup)."""
-    status, task_id, reason, result_dict, degrade = await interceptor._dispatch_ticket_decision(
+    status, task_id, reason, result_dict = await interceptor._dispatch_ticket_decision(
         ticket_id='t1',
         project_root='/project',
         project_id=resolve_project_id('/project'),
@@ -15124,6 +13932,48 @@ async def test_dispatch_route_deterministic_overrides_incoming_metadata_variants
 
 
 @pytest.mark.asyncio
+async def test_dispatch_route_deterministic_discards_unreadable_metadata_naming_its_site(
+    interceptor, taskmaster, caplog,
+):
+    """Unreadable curator metadata becomes the bare pure gate, discarded loudly under its site."""
+    from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
+
+    with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
+        await interceptor._dispatch_ticket_decision(
+            ticket_id='t1',
+            project_root='/project',
+            project_id=resolve_project_id('/project'),
+            candidate=None,
+            decision=CuratorDecision(
+                action='route_deterministic',
+                justification='operational-ask-registry: x: y',
+            ),
+            kwargs={'title': 'Run prune_recon_cycle_summaries --apply'},
+            metadata='{not json',
+            curator=None,
+        )
+
+    taskmaster.add_task.assert_awaited_once()
+    _, call_kwargs = taskmaster.add_task.call_args
+    assert json.loads(call_kwargs['metadata']) == pure_gate_stamped(
+        {}, PureGateTrigger.OPERATIONAL_ASK_REGISTRY,
+    )
+    messages = [
+        r.getMessage() for r in caplog.records
+        if r.name == _MD_LOGGER and r.levelno >= logging.WARNING
+    ]
+    site_lines = [
+        m for m in messages if m.startswith('deterministic-pure-gate: non-dict metadata discarded')
+    ]
+    census = [
+        m for m in messages
+        if m.startswith('task_metadata.schema_warning source=deterministic-pure-gate ')
+    ]
+    assert len(site_lines) == 1, f'expected one site-named discard WARNING; got {messages!r}'
+    assert len(census) == 1, f'expected one census line naming the site; got {messages!r}'
+
+
+@pytest.mark.asyncio
 async def test_dispatch_create_decision_unaffected_by_pure_gate_stamping(
     interceptor, taskmaster,
 ):
@@ -15146,7 +13996,7 @@ async def test_dispatch_create_decision_unaffected_by_pure_gate_stamping(
 
     assert 'task_kind' not in stamped_metadata
     assert 'always_escalates' not in stamped_metadata
-    assert stamped_metadata == {'foo': 'bar'}
+    assert stamped_metadata == {'foo': 'bar', 'x_curator_complexity_hint': None}
 
 
 @pytest.mark.asyncio
@@ -15157,7 +14007,7 @@ async def test_dispatch_drop_decision_unaffected_by_pure_gate_stamping(
     create block at all, so no add_task call and no metadata stamping."""
     from fused_memory.middleware.curator_types import CandidateTask
 
-    status, task_id, reason, result_dict, degrade = await interceptor._dispatch_ticket_decision(
+    status, task_id, reason, result_dict = await interceptor._dispatch_ticket_decision(
         ticket_id='t1',
         project_root='/project',
         project_id=resolve_project_id('/project'),
@@ -15183,7 +14033,7 @@ async def test_dispatch_refuse_creates_nothing(interceptor, taskmaster):
     action='drop', target_id=None, which matched neither guarded drop branch and
     fell through to the create path — creating the very candidate the guard's own
     justification said to refuse."""
-    status, task_id, reason, result_dict, degrade = await interceptor._dispatch_ticket_decision(
+    status, task_id, reason, result_dict = await interceptor._dispatch_ticket_decision(
         ticket_id='t1',
         project_root='/project',
         project_id=resolve_project_id('/project'),
@@ -15212,7 +14062,6 @@ async def test_dispatch_refuse_creates_nothing(interceptor, taskmaster):
     assert result_dict.get('created') is False, result_dict
     assert result_dict.get('id') is None, result_dict
     assert result_dict.get('action') == 'refuse', result_dict
-    assert degrade is None, f'expected no curator_degrade_reason; got {degrade!r}'
 
 
 @pytest.mark.asyncio
@@ -15224,7 +14073,7 @@ async def test_dispatch_targetless_llm_drop_still_fails_open_to_create(
     A targetless 'drop' is an LLM dedupe that LOST its target, not a refusal —
     silently discarding it would trade the bug being fixed for task loss in the
     opposite direction. It must still create."""
-    status, task_id, reason, result_dict, degrade = await interceptor._dispatch_ticket_decision(
+    status, task_id, reason, result_dict = await interceptor._dispatch_ticket_decision(
         ticket_id='t1',
         project_root='/project',
         project_id=resolve_project_id('/project'),
@@ -15251,7 +14100,7 @@ async def test_dispatch_refuse_precedes_drop_even_with_stray_target(
     """(c) BRANCH ORDER. A refusal carrying a stray target_id must still refuse.
     The refuse branch precedes the drop branch, so a refusal can never be
     shadowed into the dedupe path and silently reported as 'combined'."""
-    status, task_id, reason, result_dict, degrade = await interceptor._dispatch_ticket_decision(
+    status, task_id, reason, result_dict = await interceptor._dispatch_ticket_decision(
         ticket_id='t1',
         project_root='/project',
         project_id=resolve_project_id('/project'),
@@ -15273,30 +14122,6 @@ async def test_dispatch_refuse_precedes_drop_even_with_stray_target(
 
 
 # ── task 3126 step-5 RED: the user-observable signal — a refusal creates no task ──
-
-
-def _refusal_curator(decision: CuratorDecision) -> MagicMock:
-    """A curator mock whose prepared batch answers *decision* for every candidate.
-
-    Extends :func:`_mock_curator` with the entry points the worker's batch path
-    uses (``prepare_candidate`` / ``curate_batch_prepared``).
-    """
-    from fused_memory.middleware.curator_types import PreparedCandidate
-
-    curator = _mock_curator(decision)
-
-    async def _prepare(candidate, project_id, project_root):
-        return PreparedCandidate(
-            candidate=candidate, pool=[], pool_sizes={}, prompt_tokens=0,
-        )
-
-    curator.prepare_candidate = AsyncMock(side_effect=_prepare)
-
-    async def _batch_prepared(prepared, project_id, project_root):
-        return [await curator.curate(p.candidate, project_id, project_root) for p in prepared]
-
-    curator.curate_batch_prepared = AsyncMock(side_effect=_batch_prepared)
-    return curator
 
 
 def _blocklisted_refusal() -> CuratorDecision:
@@ -15327,7 +14152,7 @@ def _premise_refuted_refusal() -> CuratorDecision:
     ids=['blocklist', 'premise-refuted'],
 )
 async def test_refused_ticket_creates_no_task_end_to_end(
-    curator_interceptor, taskmaster, decision_factory, expected_marker,
+    make_curator_interceptor, taskmaster, decision_factory, expected_marker,
 ):
     """THE USER-OBSERVABLE SIGNAL. A candidate refused by a deterministic guard
     must resolve as refused with NO task created and NO task_id — through the
@@ -15337,7 +14162,7 @@ async def test_refused_ticket_creates_no_task_end_to_end(
     guard's refusal was INERT, so the candidate it named was filed anyway.
     """
     decision = decision_factory()
-    curator_interceptor._curator = _refusal_curator(decision)
+    curator_interceptor = make_curator_interceptor(curator_always(decision))
 
     submit_result = await curator_interceptor.submit_task(
         '/project',
@@ -15370,8 +14195,8 @@ async def test_batch_sibling_pointing_at_refused_candidate_degrades_to_create(
     at a refused candidate sees task_id=None and must fail OPEN to create —
     refusing one candidate cannot silently discard an unrelated one."""
     refusal = _blocklisted_refusal()
-    mock_curator = _refusal_curator(refusal)
-    mock_curator.curate_batch_prepared = AsyncMock(return_value=[
+    mock_curator = curator_always(refusal)
+    mock_curator.curate_prepared = AsyncMock(return_value=[
         refusal,
         CuratorDecision(
             action='drop',
@@ -15399,6 +14224,111 @@ async def test_batch_sibling_pointing_at_refused_candidate_degrades_to_create(
     assert taskmaster.add_task.await_count == 1
 
 
+@pytest.mark.asyncio
+async def test_batch_combine_pointing_at_refused_candidate_degrades_to_create_and_is_audited(
+    make_curator_interceptor, taskmaster, audit_dir,
+):
+    """A combine into a refused sibling has no task to rewrite: the candidate is
+    created on its own, and the combine it could not make is audited."""
+    refusal = _blocklisted_refusal()
+    mock_curator = curator_always(refusal)
+    mock_curator.curate_prepared = AsyncMock(return_value=[
+        refusal,
+        CuratorDecision(
+            action='combine',
+            target_id=None,
+            batch_target_index=0,  # points at the REFUSED sibling
+            target_fingerprint='Convert FIX C relay-flag deletion',
+            rewritten_task=RewrittenTask(
+                title='Unified', description='both', details='every detail',
+                files=[], priority='medium',
+            ),
+            justification='fold into batch 0',
+        ),
+    ])
+    interceptor = make_curator_interceptor(mock_curator)
+    taskmaster.add_task = AsyncMock(return_value={'id': '77', 'title': 'Unrelated sibling'})
+
+    ticket_ids = await submit_as_one_batch(interceptor, mock_curator, [
+        {'title': 'Convert FIX C relay-flag deletion', 'description': 'x'},
+        {'title': 'Unrelated sibling that names t1 as its target', 'description': 'x'},
+    ])
+    refused, sibling = [
+        await interceptor.resolve_ticket(t, '/project', timeout_seconds=10.0)
+        for t in ticket_ids
+    ]
+
+    assert refused['status'] == 'refused', refused
+    assert 'task_id' not in refused, refused
+    assert (sibling['status'], sibling.get('task_id')) == ('created', '77'), sibling
+    assert 'batch-target-not-create' in sibling['reason'], sibling
+    [audit] = _combine_audit_lines(audit_dir)
+    assert {
+        key: audit.get(key)
+        for key in (
+            'action', 'refused_reason', 'batch_internal', 'candidate_ticket_id', 'target_id',
+            'sibling_ticket_id', 'sibling_ticket_status',
+        )
+    } == {
+        'action': 'combine',
+        'refused_reason': 'batch-target-not-create',
+        'batch_internal': True,
+        'candidate_ticket_id': ticket_ids[1],
+        'target_id': None,
+        'sibling_ticket_id': ticket_ids[0],
+        'sibling_ticket_status': 'refused',
+    }
+    assert audit['old'] == {
+        'title': 'Convert FIX C relay-flag deletion', 'description_truncated': 'x', 'status': '',
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_drop_onto_a_sibling_with_a_malformed_bundle_is_still_audited(
+    make_curator_interceptor, taskmaster, audit_dir,
+):
+    """A malformed stored bundle on the sibling's task leaves the drop's audit row without items,
+    as it leaves a combine's, rather than unwritten."""
+    create = CuratorDecision(action='create', justification='new')
+    mock_curator = curator_always(create)
+    mock_curator.curate_prepared = AsyncMock(return_value=[
+        create,
+        CuratorDecision(
+            action='drop', target_id=None, batch_target_index=0, justification='dup of batch 0',
+        ),
+    ])
+    interceptor = make_curator_interceptor(mock_curator)
+    taskmaster.add_task = AsyncMock(return_value={'id': '88', 'title': 'Task One'})
+    taskmaster.get_task = AsyncMock(return_value={
+        'id': '88', 'title': 'Task One', 'status': 'pending',
+        'metadata': {'followup_items': 'not a list'},
+    })
+
+    ticket_ids = await submit_as_one_batch(interceptor, mock_curator, [
+        {'title': 'Task One', 'description': 'x'},
+        {'title': 'Task One, filed again', 'description': 'x'},
+    ])
+    created, dropped = [
+        await interceptor.resolve_ticket(t, '/project', timeout_seconds=10.0)
+        for t in ticket_ids
+    ]
+
+    assert [(answer['status'], answer.get('task_id')) for answer in (created, dropped)] == [
+        ('created', '88'), ('combined', '88'),
+    ]
+    [audit] = _combine_audit_lines(audit_dir)
+    assert {
+        key: audit.get(key)
+        for key in ('action', 'target_id', 'candidate_ticket_id', 'items_before', 'items_after')
+    } == {
+        'action': 'drop',
+        'target_id': '88',
+        'candidate_ticket_id': ticket_ids[1],
+        'items_before': [],
+        'items_after': [],
+    }
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # task-3126 step-10 RED: a refusal must not be bypassable by submitting the
 # SAME candidate twice in one batch.
@@ -15408,7 +14338,7 @@ async def test_batch_sibling_pointing_at_refused_candidate_degrades_to_create(
 def _real_blocklist_curator(tmp_path):
     """A REAL TaskCurator wired to a tmp_path blocklist YAML.
 
-    A mock curator would bypass ``curate_batch_prepared``'s pre-batch
+    A mock curator would bypass ``curate_prepared``'s pre-batch
     payload_hash dedup — the very code under test — so this test needs the real
     thing. Only ``prepare_candidate`` (corpus assembly, not under test) is
     stubbed, to keep the test hermetic and off the network.
@@ -15540,13 +14470,12 @@ async def test_get_ticket_row_without_a_store_raises_not_configured(interceptor)
 # --------------------------------------------------------------------------- #
 # Gate ORDER in _apply_status_transition (task 3112, step-15b)
 #
-# The consolidation-closure gate was inserted between two existing gates. These
-# pin that insertion point mechanically: the pre-done hook gate must still run
-# BEFORE it, and the transition-legality gate must still run AFTER it. Without
-# this, a later edit could hoist the new gate above the hook (spending a store
-# read on a transition the hook was going to refuse anyway) or drop it below
-# the legality check (letting a log-mode illegal_transition WARNING be emitted
-# for a transition that is then refused) and nothing would notice.
+# The consolidation-closure gate sits between the pre-done hook and the status
+# write, where the backend's transition verdict now runs (task 9248). These pin
+# that order mechanically: the hook must still run BEFORE the closure gate, and
+# the status write AFTER it. Without this, a later edit could hoist the closure
+# gate above the hook (spending a store read on a transition the hook was going
+# to refuse anyway) and nothing would notice.
 # --------------------------------------------------------------------------- #
 
 
@@ -15576,7 +14505,7 @@ def _order_member(n, *, canonical=None):
     }
 
 
-def _wire_order_spies(interceptor, monkeypatch, *, members, hook_result=None):
+def _wire_order_spies(interceptor, taskmaster, monkeypatch, *, members, hook_result=None):
     """Install three ordered spies and return the shared call-order list.
 
     One list, three appenders — an ORDER assertion, not three independent
@@ -15597,14 +14526,11 @@ def _wire_order_spies(interceptor, monkeypatch, *, members, hook_result=None):
         order.append('consolidation_scroll')
         return list(members)
 
-    def _spy_is_legal_transition(old_status, status, actor, **kwargs):
-        order.append('transition_legality')
-        return True
+    async def _spy_status_write(*args, **kwargs):
+        order.append('status_write')
+        return {'success': True}
 
-    monkeypatch.setattr(
-        'fused_memory.middleware.task_interceptor.is_legal_transition',
-        _spy_is_legal_transition,
-    )
+    taskmaster.set_task_status.side_effect = _spy_status_write
     # No count collaborator: the count call would be a second 'consolidation'
     # entry and would blur the single ordering signal this asserts.
     interceptor.set_consolidation_scroll(_scroll)
@@ -15625,12 +14551,13 @@ def order_interceptor(taskmaster, reconciler, event_buffer):
 
 
 @pytest.mark.asyncio
-async def test_gate_chain_order_is_hook_then_consolidation_then_legality(
+async def test_gate_chain_order_is_hook_then_consolidation_then_status_write(
     order_interceptor, taskmaster, monkeypatch
 ):
     """The documented chain, end to end, on a transition every gate passes."""
     order = _wire_order_spies(
         order_interceptor,
+        taskmaster,
         monkeypatch,
         members=[_order_member(1, canonical=True), _order_member(2)],
     )
@@ -15638,7 +14565,7 @@ async def test_gate_chain_order_is_hook_then_consolidation_then_legality(
     result = await order_interceptor.set_task_status('1', 'done', '/project')
 
     assert 'error' not in result, result
-    assert order == ['pre_done_hook', 'consolidation_scroll', 'transition_legality']
+    assert order == ['pre_done_hook', 'consolidation_scroll', 'status_write']
     taskmaster.set_task_status.assert_called_once()
 
 
@@ -15654,6 +14581,7 @@ async def test_pre_done_hook_still_runs_before_the_consolidation_gate(
     """
     order = _wire_order_spies(
         order_interceptor,
+        taskmaster,
         monkeypatch,
         members=[_order_member(1), _order_member(2)],
         hook_result={
@@ -15671,18 +14599,15 @@ async def test_pre_done_hook_still_runs_before_the_consolidation_gate(
 
 
 @pytest.mark.asyncio
-async def test_transition_legality_gate_still_runs_after_the_consolidation_gate(
+async def test_the_status_write_runs_after_the_consolidation_gate(
     order_interceptor, taskmaster, monkeypatch
 ):
-    """A closure refusal short-circuits before the legality gate.
-
-    Log-mode legality (the default) emits a would-reject WARNING rather than
-    returning, so running it on a transition that is about to be refused would
-    put a phantom illegal_transition line in the log for a write that never
-    happened.
+    """A closure refusal short-circuits before the status write, so the
+    backend's transition verdict never judges a write the closure gate refused.
     """
     order = _wire_order_spies(
         order_interceptor,
+        taskmaster,
         monkeypatch,
         members=[_order_member(1), _order_member(2)],  # no canonical
     )
@@ -16417,7 +15342,7 @@ class _ScoredCorpusCurator(_FakeCorpusCurator):
                 'task_id': task_id,
                 'title': candidate.title,
                 'description': candidate.description,
-                'files_to_modify': candidate.files_to_modify,
+                'files': candidate.files,
                 'priority': candidate.priority,
                 'updated_at': None,
                 'score': self._scores[task_id],
@@ -16487,9 +15412,8 @@ class TestZotDuplicateSweepWiring:
             pool_sizes={'anchor': 0, 'module': 0, 'embedding': 0, 'dependency': 0},
             prompt_tokens=0,
         )
-        return await curator.curate(
-            candidate, project_id, _ZOT_PROJECT_ROOT, prepared=prepared,
-        )
+        [decision] = await curator.curate_prepared([prepared], project_id, _ZOT_PROJECT_ROOT)
+        return decision
 
     async def _dispatch(self, interceptor, curator, candidate, decision, project_id):
         return await interceptor._dispatch_ticket_decision(
@@ -16532,7 +15456,7 @@ class TestZotDuplicateSweepWiring:
             stub_escalator=stub_escalator, monkeypatch=monkeypatch,
             scores={_DUP_TASK_ID: 0.80, _NEW_TASK_ID: 1.0},
         )
-        status, task_id, _reason, _result, _degrade = outcome
+        status, task_id, _reason, _result = outcome
 
         assert decision.degraded_by_zot is True
         assert status == 'created'
@@ -16646,9 +15570,17 @@ class TestZotDuplicateSweepWiring:
             scores={_DUP_TASK_ID: 0.80, _NEW_TASK_ID: 1.0},
             search_error=RuntimeError('qdrant down'),
         )
-        assert outcome[0] == 'created'
+        status, _task_id, _reason, result_dict = outcome
+        assert status == 'created'
         assert _stamp_calls(zot_taskmaster) == []
         stub_escalator.report_zot_duplicate.assert_not_awaited()
+        assert result_dict is not None
+        sweep_warnings = [
+            w for w in result_dict.get('post_create_warnings', [])
+            if w['stage'] == 'zot_duplicate_sweep'
+        ]
+        assert sweep_warnings
+        assert 'qdrant down' in sweep_warnings[0]['error']
 
     @pytest.mark.asyncio
     async def test_stamp_failure_is_a_post_create_warning(
@@ -16665,7 +15597,7 @@ class TestZotDuplicateSweepWiring:
             stub_escalator=stub_escalator, monkeypatch=monkeypatch,
             scores={_DUP_TASK_ID: 0.80, _NEW_TASK_ID: 1.0},
         )
-        status, _task_id, _reason, result_dict, _degrade = outcome
+        status, _task_id, _reason, result_dict = outcome
         assert status == 'created'
         assert result_dict is not None
         stages = [w['stage'] for w in result_dict.get('post_create_warnings', [])]
@@ -16683,7 +15615,7 @@ class TestZotDuplicateSweepWiring:
             stub_escalator=stub_escalator, monkeypatch=monkeypatch,
             scores={_DUP_TASK_ID: 0.80, _NEW_TASK_ID: 1.0},
         )
-        status, _task_id, _reason, result_dict, _degrade = outcome
+        status, _task_id, _reason, result_dict = outcome
         assert status == 'created'
         assert result_dict is not None
         stages = [w['stage'] for w in result_dict.get('post_create_warnings', [])]
@@ -16727,39 +15659,8 @@ class TestZotDuplicateSweepWiring:
         assert held == {'search': False, 'stamp': True, 'escalation': False}
 
 
-class _ZotRaisingCurator(_ScoredCorpusCurator):
-    """Corpus fake whose curate re-raises a ZOT, as it does with no orchestrator."""
-
-    def __init__(self, scores: dict[str, float], *, prepares: bool) -> None:
-        super().__init__(scores)
-        self._prepares = prepares
-
-    def note_created(self, project_id: str, candidate: CandidateTask, task_id: str) -> None:
-        pass
-
-    async def prepare_candidate(
-        self, candidate: CandidateTask, project_id: str, project_root: str,
-    ) -> PreparedCandidate:
-        if not self._prepares:
-            raise RuntimeError('prepare unavailable')
-        return PreparedCandidate(
-            candidate=candidate, pool=[],
-            pool_sizes={'anchor': 0, 'module': 0, 'embedding': 0, 'dependency': 0},
-            prompt_tokens=0,
-        )
-
-    async def curate_batch_prepared(self, prepared, project_id: str, project_root: str):
-        raise CuratorFailureError('batch call escaped its bisect')
-
-    async def curate(self, candidate, project_id: str, project_root: str, *, prepared=None):
-        raise CuratorFailureError('no orchestrator is running', zero_output_timeout=True)
-
-    async def close(self) -> None:
-        return None
-
-
 class TestZotDuplicateSweepWithoutOrchestrator:
-    """With no orchestrator the ZOT re-raises, yet the create is still swept and stamped."""
+    """With no orchestrator the curator decides the ZOT as a marked create, still swept and stamped."""
 
     @pytest_asyncio.fixture
     async def setup(self, taskmaster, reconciler, event_buffer, ticket_store, tmp_path):
@@ -16767,18 +15668,35 @@ class TestZotDuplicateSweepWithoutOrchestrator:
         project_id = resolve_project_id(project_root)
         taskmaster.add_task = AsyncMock(return_value={'id': _NEW_TASK_ID, 'title': 'Re-filed'})
         taskmaster.get_statuses = AsyncMock(return_value={_DUP_TASK_ID: 'pending'})
+        curator = await self._build_curator(project_id)
         interceptor = TaskInterceptor(
             taskmaster, reconciler, event_buffer,
             config=_curator_cfg(), ticket_store=ticket_store, escalator=CuratorEscalator(),
+            curator=curator,
         )
-        yield interceptor, project_root, project_id
+        yield interceptor, project_root
         await interceptor.close()
 
     @staticmethod
-    async def _install_curator(interceptor, project_id: str, *, prepares: bool):
-        curator = _ZotRaisingCurator({_DUP_TASK_ID: 0.80}, prepares=prepares)
-        await curator.record_task(_DUP_TASK_ID, CandidateTask(title='Existing gate fix'), project_id)
-        interceptor._curator = curator
+    async def _build_curator(project_id: str) -> TaskCurator:
+        """A real curator whose LLM hangs and whose escalator finds no orchestrator.
+
+        The corpus is the scored fake, so the sweep finds the existing task.
+        """
+        corpus = _ScoredCorpusCurator({_DUP_TASK_ID: 0.80})
+        await corpus.record_task(_DUP_TASK_ID, CandidateTask(title='Existing gate fix'), project_id)
+        curator = TaskCurator(
+            config=_curator_cfg(), taskmaster=None, escalator=CuratorEscalator(),
+            invoke=AsyncMock(return_value=zot_agent_result()),
+        )
+
+        async def bundle_for(candidate: CandidateTask, *_args: Any) -> PreparedCandidate:
+            return prepared(candidate.title, candidate=candidate)
+
+        curator.prepare_candidate = AsyncMock(side_effect=bundle_for)
+        curator.record_task = corpus.record_task
+        curator.search_corpus = corpus.search_corpus
+        return curator
 
     @staticmethod
     async def _assert_stamped_but_not_escalated(taskmaster, ticket_store, ticket_id, project_root):
@@ -16791,10 +15709,8 @@ class TestZotDuplicateSweepWithoutOrchestrator:
         assert not list((Path(project_root) / 'data' / 'escalations').glob('esc-*.json'))
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('prepares', [False, True], ids=['backfill', 'batch-fallback'])
-    async def test_batch_paths(self, setup, taskmaster, ticket_store, prepares):
-        interceptor, project_root, project_id = setup
-        await self._install_curator(interceptor, project_id, prepares=prepares)
+    async def test_the_worker_path(self, setup, taskmaster, ticket_store):
+        interceptor, project_root = setup
 
         submitted = await interceptor.submit_task(
             project_root, title='Re-filed gate fix', description='same fix again',

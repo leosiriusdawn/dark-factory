@@ -56,7 +56,10 @@ audit trail survives and a false selection is reversible via
 
 Usage
 -----
-  # Dry run (default): print the JSON audit report, touch nothing.
+  # Dry run (default): print the JSON audit report and invalidate no edge.
+  # The live-row read goes through shared.scheduler_overrides.OverrideStore,
+  # which opens the DB read-write: it creates nothing when the file is absent,
+  # but it re-runs the idempotent schema DDL and migrates a pre-ownership DB.
   python scripts/cleanup_pin_queue_edges.py
 
   # Commit the invalidations.
@@ -67,15 +70,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import re
-import sqlite3
 import sys
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
+
+from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
+    asserts_override_absence,
+)
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 logger = logging.getLogger('cleanup_pin_queue_edges')
@@ -103,20 +111,6 @@ _REORDER_NOISE_RE = re.compile(
     r'(?:reordered with|pinned (?:before|after)).*pin queue', re.I | re.S
 )
 
-# Terminal-event assertions: an edge saying an override was CLEARED, or that a
-# task is ABSENT from the queue, states something that is true and STAYS true.
-# The subject's absence from the live overrides table is the very fact such an
-# edge asserts, so the "task absent => stale" rule inverts on it and would
-# retire a correct record. This is the over-match defect already filed as task
-# 4074; reify carries a live specimen (edge 0d3eb1e7, 'All priority overrides
-# for task 4880 have been cleared.', from episode 'Cleared all priority
-# override(s) for task 4880'). Checked BEFORE any staleness classification.
-_TERMINAL_ASSERTION_RE = re.compile(
-    r'\b(?:cleared|clearing|absence|absent|removed|unpinned|no longer|'
-    r'not (?:in|present|pinned))\b',
-    re.I,
-)
-
 # A pin_order value asserted in the edge's own fact text.
 _ASSERTED_PIN_ORDER_RE = re.compile(
     r'pin[-\s]order (?:of |is set to |set to |= ?)(\d+)', re.I
@@ -140,27 +134,22 @@ def read_live_overrides(project_root: str) -> dict[str, dict]:
     Reads the FULL table, not ``get_pin_queue``'s ``pinned=1`` projection —
     a non-pinned boost_tier override must not read as "absent" (the
     over-invalidation trap ``stale_priority_override_edge_sweep`` documents).
+
+    Not a read-only open: an existing DB is opened through the shared store,
+    which applies its schema DDL (a no-op on a current DB) and, on a
+    pre-ownership DB, adds the ``source`` column.  An absent DB is not created.
     """
-    db_path = Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-    if not db_path.exists():
+    store = OverrideStore.if_exists(scheduler_overrides_db(project_root))
+    if store is None:
         return {}
-    con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
-    try:
-        rows = con.execute(
-            'SELECT task_id, boost_tier, pinned, pin_order, ttl_until '
-            'FROM overrides WHERE project_root=?',
-            (project_root,),
-        ).fetchall()
-    finally:
-        con.close()
     return {
-        str(tid): {
-            'boost_tier': bt,
-            'pinned': bool(pin),
-            'pin_order': po,
-            'ttl_until': ttl,
+        tid: {
+            'boost_tier': row.boost_tier,
+            'pinned': row.pinned,
+            'pin_order': row.pin_order,
+            'ttl_until': row.ttl_until.isoformat() if row.ttl_until is not None else None,
         }
-        for tid, bt, pin, po, ttl in rows
+        for tid, row in store.get_overrides(project_root).items()
     }
 
 
@@ -228,8 +217,8 @@ def scan(graph: Any, live: dict[str, dict]) -> list[dict[str, Any]]:
     for c in candidates.values():
         fact = c['fact']
 
-        # Never retire a terminal-event assertion — see _TERMINAL_ASSERTION_RE.
-        if _TERMINAL_ASSERTION_RE.search(fact):
+        # Never retire a terminal-event assertion — see asserts_override_absence.
+        if asserts_override_absence(fact):
             continue
 
         ids = set(_TASK_REF_RE.findall(fact))
@@ -365,7 +354,7 @@ async def apply_cleanup(
 
 def connect_graph(args: argparse.Namespace) -> Any:
     """Open the falkordb graph handle for ``args.project_id``."""
-    from falkordb import FalkorDB  # noqa: PLC0415
+    from falkordb import FalkorDB
 
     return FalkorDB(host=args.falkor_host, port=args.falkor_port).select_graph(args.project_id)
 
@@ -430,18 +419,16 @@ def main() -> int:
     args = parser.parse_args()
 
     async def _run_live() -> int:
-        memory = None
-        if args.apply:
-            from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-            from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+        async with contextlib.AsyncExitStack() as stack:
+            memory = None
+            if args.apply:
+                from fused_memory.config.schema import FusedMemoryConfig
+                from fused_memory.maintenance._utils import maintenance_service
 
-            memory = MemoryService(FusedMemoryConfig())
-            await memory.initialize()
-        try:
+                _, memory = await stack.enter_async_context(
+                    maintenance_service(config=FusedMemoryConfig()),
+                )
             report = await run(args, memory=memory)
-        finally:
-            if memory is not None and hasattr(memory, 'close'):
-                await memory.close()
         print(json.dumps(report, indent=2, default=str))
         print(
             f'\n{"[DRY RUN] " if report["dry_run"] else ""}'

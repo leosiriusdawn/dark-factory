@@ -34,6 +34,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator import scheduler as scheduler_module
 from orchestrator.config import OrchestratorConfig, apply_reload
@@ -65,7 +67,7 @@ class _Clock:
         return self.now
 
 
-def _make_scheduler(
+def _make_scheduler(schedulers: Schedulers, 
     *,
     clock: _Clock | None = None,
     event_store=None,
@@ -81,12 +83,12 @@ def _make_scheduler(
     all, and overriding it must not raise a duplicate-kwarg TypeError.
     """
     config = OrchestratorConfig(**{'max_per_module': 1, **config_overrides})
-    return Scheduler(
+    return schedulers.own(Scheduler(
         config,
         wall_time_source=clock or (lambda: FIXED_DT),
         event_store=event_store,
         override_store=override_store,
-    )
+    ))
 
 
 def _task(task_id: str, files: list[str]) -> dict:
@@ -154,9 +156,9 @@ def _hold(
 # else, and it is the prediction that gates admission.
 
 
-def test_configured_floor_above_the_module_default_is_honoured():
+def test_configured_floor_above_the_module_default_is_honoured(schedulers: Schedulers):
     """backfill_min_samples=5: four spans still refuse, the fifth predicts."""
-    scheduler = _make_scheduler(backfill_min_samples=5)
+    scheduler = _make_scheduler(schedulers, backfill_min_samples=5)
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
     modules = scheduler._get_modules(task)
 
@@ -172,9 +174,9 @@ def test_configured_floor_above_the_module_default_is_honoured():
     assert scheduler.predicted_hold(task) == pytest.approx(30.0)
 
 
-def test_default_floor_is_three():
+def test_default_floor_is_three(schedulers: Schedulers):
     """With no override the floor is 3: two spans refuse, three predict."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
     modules = scheduler._get_modules(task)
 
@@ -183,19 +185,19 @@ def test_default_floor_is_three():
         'two samples is below the default floor of three'
     )
 
-    scheduler2 = _make_scheduler()
+    scheduler2 = _make_scheduler(schedulers)
     _feed_spans(scheduler2, modules, [100.0, 200.0, 300.0])
     assert scheduler2.predicted_hold(task) == pytest.approx(200.0)
 
 
-def test_configured_floor_below_the_module_default_is_honoured():
+def test_configured_floor_below_the_module_default_is_honoured(schedulers: Schedulers):
     """backfill_min_samples=1: a single span predicts.
 
     The mirror image of the raise-the-floor case, and the one that catches a
     hard-coded ``HoldHistory()`` — with the ctor default of 3 still winning,
     one span would answer None and the config value would be silently inert.
     """
-    scheduler = _make_scheduler(backfill_min_samples=1)
+    scheduler = _make_scheduler(schedulers, backfill_min_samples=1)
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
     modules = scheduler._get_modules(task)
 
@@ -235,9 +237,9 @@ def _reload_floor(scheduler: Scheduler, floor: int) -> dict:
     return result
 
 
-def test_hot_reloading_the_floor_down_makes_the_predictor_answer():
+def test_hot_reloading_the_floor_down_makes_the_predictor_answer(schedulers: Schedulers):
     """10 -> 3, same Scheduler object, no reconstruction."""
-    scheduler = _make_scheduler(backfill_min_samples=10)
+    scheduler = _make_scheduler(schedulers, backfill_min_samples=10)
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
     modules = scheduler._get_modules(task)
 
@@ -254,14 +256,14 @@ def test_hot_reloading_the_floor_down_makes_the_predictor_answer():
     )
 
 
-def test_hot_reloading_the_floor_up_makes_the_predictor_refuse_again():
+def test_hot_reloading_the_floor_up_makes_the_predictor_refuse_again(schedulers: Schedulers):
     """3 -> 10, the tighten direction: the one that matters for safety.
 
     An operator raising the floor is withdrawing certification authority from
     thin histories.  If that edit is inert, backfills keep being admitted on
     evidence the operator has just declared insufficient.
     """
-    scheduler = _make_scheduler(backfill_min_samples=3)
+    scheduler = _make_scheduler(schedulers, backfill_min_samples=3)
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
     modules = scheduler._get_modules(task)
 
@@ -299,24 +301,24 @@ def test_hot_reloading_the_floor_up_makes_the_predictor_refuse_again():
 # windows and the elapsed times are literals, so predicted_remaining is an
 # integer-valued literal, never a tolerance.
 
-def test_park_on_free_modules_lends_no_gap():
+def test_park_on_free_modules_lends_no_gap(schedulers: Schedulers):
     """All of p's parked modules are free → 0.0 (p can assemble NOW)."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     scheduler.lock_table.install_parks('p', ['mod-a', 'mod-b'], 'medium')
 
     assert scheduler._provable_assembly_delay('p') == 0.0
 
 
-def test_owner_with_no_parks_lends_no_gap():
+def test_owner_with_no_parks_lends_no_gap(schedulers: Schedulers):
     """An owner that never parked has no wait to lend → 0.0."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
 
     assert scheduler._provable_assembly_delay('never-parked') == 0.0
 
 
-def test_single_blocked_module_lends_that_holders_remaining():
+def test_single_blocked_module_lends_that_holders_remaining(schedulers: Schedulers):
     """One blocked module, one holder with 900s left → 900.0."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     # median of [900, 1000, 1100] is exactly 1000.0
     _feed_spans(scheduler, ['mod-a'], [900.0, 1000.0, 1100.0])
     _hold(scheduler, 'h', ['mod-a'], elapsed=100.0)
@@ -326,7 +328,7 @@ def test_single_blocked_module_lends_that_holders_remaining():
     assert scheduler._provable_assembly_delay('p') == pytest.approx(900.0)
 
 
-def test_two_blocked_modules_lend_the_minimum_not_the_maximum():
+def test_two_blocked_modules_lend_the_minimum_not_the_maximum(schedulers: Schedulers):
     """Remainders 900 and 300 → 300.0.
 
     p's TRUE wait is 900 (it needs both), so returning the max would be
@@ -334,7 +336,7 @@ def test_two_blocked_modules_lend_the_minimum_not_the_maximum():
     bound, and this test is the one that catches a max/min flip — with equal
     remainders the two are indistinguishable.
     """
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     _feed_spans(scheduler, ['mod-a'], [900.0, 1000.0, 1100.0])   # median 1000
     _feed_spans(scheduler, ['mod-b'], [300.0, 400.0, 500.0])     # median 400
     _hold(scheduler, 'h-a', ['mod-a'], elapsed=100.0)            # 1000-100 = 900
@@ -346,14 +348,14 @@ def test_two_blocked_modules_lend_the_minimum_not_the_maximum():
     assert scheduler._provable_assembly_delay('p') == pytest.approx(300.0)
 
 
-def test_unpredictable_holder_drives_the_whole_gap_to_zero():
+def test_unpredictable_holder_drives_the_whole_gap_to_zero(schedulers: Schedulers):
     """A holder below the sample floor contributes 0.0, so the min is 0.0.
 
     Not "skip the module we cannot predict" — skipping would let the ONE
     well-evidenced module certify the whole park, which is precisely the
     empty-history-certifies-structure failure PRD :459-461 forbids.
     """
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     _feed_spans(scheduler, ['mod-a'], [900.0, 1000.0, 1100.0])   # median 1000
     _feed_spans(scheduler, ['mod-b'], [50.0])                    # 1 < floor of 3
     _hold(scheduler, 'h-a', ['mod-a'], elapsed=100.0)
@@ -368,14 +370,14 @@ def test_unpredictable_holder_drives_the_whole_gap_to_zero():
     assert scheduler._provable_assembly_delay('p') == 0.0
 
 
-def test_overdue_holder_lends_zero_via_the_zero_path_not_the_none_path():
+def test_overdue_holder_lends_zero_via_the_zero_path_not_the_none_path(schedulers: Schedulers):
     """An overdue holder yields 0.0, and it arrives as 0.0, not as None.
 
     ζ keeps ``0.0`` ("predicted to have finished already, and hasn't") apart
     from ``None`` ("no prediction at all").  Both refuse admission here, but
     they are different live facts and η must not collapse them.
     """
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     _feed_spans(scheduler, ['mod-a'], [900.0, 1000.0, 1100.0])   # median 1000
     _hold(scheduler, 'h', ['mod-a'], elapsed=5000.0)             # 5x its median
     scheduler.lock_table.install_parks('p', ['mod-a'], 'medium')
@@ -386,7 +388,7 @@ def test_overdue_holder_lends_zero_via_the_zero_path_not_the_none_path():
     assert scheduler._provable_assembly_delay('p') == 0.0
 
 
-def test_module_held_by_two_takes_the_soonest_holders_remaining():
+def test_module_held_by_two_takes_the_soonest_holders_remaining(schedulers: Schedulers):
     """Two holders on one module → the MIN of their remainders.
 
     The module regains headroom the moment the SOONEST holder releases, so
@@ -394,7 +396,7 @@ def test_module_held_by_two_takes_the_soonest_holders_remaining():
     ``max_per_module=2`` to have two holders at all — at 2 holders the module
     is still at its limit, so it is genuinely blocked.
     """
-    scheduler = _make_scheduler(max_per_module=2)
+    scheduler = _make_scheduler(schedulers, max_per_module=2)
     _feed_spans(scheduler, ['mod-a'], [900.0, 1000.0, 1100.0])   # median 1000
     _hold(scheduler, 'h-slow', ['mod-a'], elapsed=100.0)         # 900 left
     _hold(scheduler, 'h-soon', ['mod-a'], elapsed=700.0)         # 300 left
@@ -480,7 +482,7 @@ def _park_blocked_candidate(
 # --- Admits ---------------------------------------------------------------
 
 
-def test_ordinary_admit_returns_a_grant_carrying_every_admission_fact():
+def test_ordinary_admit_returns_a_grant_carrying_every_admission_fact(schedulers: Schedulers):
     """The happy path, and the full grant payload (INV-2).
 
     predicted AND the bound it was compared against are both on the record,
@@ -488,7 +490,7 @@ def test_ordinary_admit_returns_a_grant_carrying_every_admission_fact():
     anyone reconstructing the arithmetic from log lines.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task, modules = _park_blocked_candidate(scheduler, clock)
     parks_before = scheduler.lock_table.snapshot_parks()
 
@@ -515,7 +517,7 @@ def test_ordinary_admit_returns_a_grant_carrying_every_admission_fact():
     )
 
 
-def test_bound_exactly_equal_to_the_gap_admits():
+def test_bound_exactly_equal_to_the_gap_admits(schedulers: Schedulers):
     """C7's operator is ``<=``: meeting the gap exactly is an admit.
 
     An off-by-one to ``<`` here would be invisible in production — it would
@@ -523,7 +525,7 @@ def test_bound_exactly_equal_to_the_gap_admits():
     own test rather than riding along with the ordinary admit.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     # 1000 - 750 = 250 left, and the bound is 100 * 2.5 = 250.
     task, modules = _park_blocked_candidate(scheduler, clock, gap_elapsed=750.0)
 
@@ -533,16 +535,16 @@ def test_bound_exactly_equal_to_the_gap_admits():
     assert grant.admission_bound == pytest.approx(grant.provable_assembly_delay)
 
 
-def test_park_exactly_at_the_age_cutoff_admits():
+def test_park_exactly_at_the_age_cutoff_admits(schedulers: Schedulers):
     """``age > cutoff`` refuses, so age == cutoff still admits."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task, modules = _park_blocked_candidate(scheduler, clock, park_age=3600.0)
 
     assert scheduler._backfill_admission('c', task, modules) is not None
 
 
-def test_the_configured_safety_factor_is_read_not_inlined():
+def test_the_configured_safety_factor_is_read_not_inlined(schedulers: Schedulers):
     """The same scenario admits at 2.5 and refuses at 4.0.
 
     PRD Open Q3 ships 2.5 and lets production overstay data settle it, which
@@ -552,14 +554,14 @@ def test_the_configured_safety_factor_is_read_not_inlined():
     gap_elapsed = 700.0  # 1000 - 700 = 300 left
 
     clock_lenient = _Clock()
-    lenient = _make_scheduler(clock=clock_lenient, backfill_safety_factor=2.5)
+    lenient = _make_scheduler(schedulers, clock=clock_lenient, backfill_safety_factor=2.5)
     task, modules = _park_blocked_candidate(lenient, clock_lenient, gap_elapsed=gap_elapsed)
     grant = lenient._backfill_admission('c', task, modules)
     assert grant is not None, '100 * 2.5 = 250 fits in a 300s gap'
     assert grant.admission_bound == pytest.approx(250.0)
 
     clock_strict = _Clock()
-    strict = _make_scheduler(clock=clock_strict, backfill_safety_factor=4.0)
+    strict = _make_scheduler(schedulers, clock=clock_strict, backfill_safety_factor=4.0)
     task, modules = _park_blocked_candidate(strict, clock_strict, gap_elapsed=gap_elapsed)
     assert strict._backfill_admission('c', task, modules) is None, (
         '100 * 4.0 = 400 does NOT fit in the same 300s gap'
@@ -569,10 +571,10 @@ def test_the_configured_safety_factor_is_read_not_inlined():
 # --- Refusals: one named test per clause ----------------------------------
 
 
-def test_refuses_a_candidate_that_is_not_park_blocked_at_all():
+def test_refuses_a_candidate_that_is_not_park_blocked_at_all(schedulers: Schedulers):
     """Nothing to backfill through → None; the ordinary outcome stands."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task = _task('c', CANDIDATE_FILES)
     modules = scheduler._get_modules(task)
     _feed_spans(scheduler, modules, list(CANDIDATE_SPANS))
@@ -580,7 +582,7 @@ def test_refuses_a_candidate_that_is_not_park_blocked_at_all():
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_refuses_a_candidate_blocked_by_a_real_holder_rather_than_a_park():
+def test_refuses_a_candidate_blocked_by_a_real_holder_rather_than_a_park(schedulers: Schedulers):
     """A HOLDER is not a park.
 
     Backfill borrows an idle gap in front of a waiting task; it has no answer
@@ -588,7 +590,7 @@ def test_refuses_a_candidate_blocked_by_a_real_holder_rather_than_a_park():
     preempting a held lock outright.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task = _task('c', CANDIDATE_FILES)
     modules = scheduler._get_modules(task)
     _feed_spans(scheduler, modules, list(CANDIDATE_SPANS))
@@ -600,16 +602,16 @@ def test_refuses_a_candidate_blocked_by_a_real_holder_rather_than_a_park():
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_the_kill_switch_refuses_an_otherwise_perfect_admit():
+def test_the_kill_switch_refuses_an_otherwise_perfect_admit(schedulers: Schedulers):
     """backfill_enabled=False → None even when every other clause passes."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock, backfill_enabled=False)
+    scheduler = _make_scheduler(schedulers, clock=clock, backfill_enabled=False)
     task, modules = _park_blocked_candidate(scheduler, clock)
 
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_an_empty_hold_history_refuses():
+def test_an_empty_hold_history_refuses(schedulers: Schedulers):
     """PRD: "An empty history must refuse, not admit."
 
     A predicate that accepts the empty case certifies STRUCTURE (c is blocked
@@ -617,7 +619,7 @@ def test_an_empty_hold_history_refuses():
     fit) — the whole point of the safety factor is lost.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task, modules = _park_blocked_candidate(scheduler, clock, candidate_spans=())
 
     assert scheduler.predicted_hold(task) is None, (
@@ -626,10 +628,10 @@ def test_an_empty_hold_history_refuses():
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_below_the_sample_floor_refuses():
+def test_below_the_sample_floor_refuses(schedulers: Schedulers):
     """Two samples under the default floor of three → None."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task, modules = _park_blocked_candidate(
         scheduler, clock, candidate_spans=(50.0, 150.0)
     )
@@ -638,7 +640,7 @@ def test_below_the_sample_floor_refuses():
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_a_park_older_than_the_cutoff_refuses():
+def test_a_park_older_than_the_cutoff_refuses(schedulers: Schedulers):
     """The clause the model demanded by name.
 
     Without an age cutoff, reify starver 4956 flips from
@@ -647,13 +649,13 @@ def test_a_park_older_than_the_cutoff_refuses():
     is a park that never assembles.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task, modules = _park_blocked_candidate(scheduler, clock, park_age=3601.0)
 
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_an_unparseable_park_install_stamp_refuses():
+def test_an_unparseable_park_install_stamp_refuses(schedulers: Schedulers):
     """Unknown age must refuse, never read as "brand new".
 
     park_age_secs answers None here (deliberately unlike the dashboard's
@@ -661,7 +663,7 @@ def test_an_unparseable_park_install_stamp_refuses():
     zero would make a corrupt stamp the most permissive state in the system.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task, modules = _park_blocked_candidate(scheduler, clock)
     scheduler.lock_table._park_install_at['p'] = 'not-a-timestamp'
 
@@ -669,10 +671,10 @@ def test_an_unparseable_park_install_stamp_refuses():
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_a_missing_park_install_stamp_refuses():
+def test_a_missing_park_install_stamp_refuses(schedulers: Schedulers):
     """Same answer when the stamp is absent rather than corrupt."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task, modules = _park_blocked_candidate(scheduler, clock)
     del scheduler.lock_table._park_install_at['p']
 
@@ -680,10 +682,10 @@ def test_a_missing_park_install_stamp_refuses():
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_a_predicted_hold_larger_than_the_gap_refuses():
+def test_a_predicted_hold_larger_than_the_gap_refuses(schedulers: Schedulers):
     """bound 250 against a 200s gap → None."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     # 1000 - 800 = 200 left, under the bound of 100 * 2.5 = 250.
     task, modules = _park_blocked_candidate(scheduler, clock, gap_elapsed=800.0)
 
@@ -691,14 +693,14 @@ def test_a_predicted_hold_larger_than_the_gap_refuses():
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_a_park_waiting_on_nothing_refuses_even_a_tiny_candidate():
+def test_a_park_waiting_on_nothing_refuses_even_a_tiny_candidate(schedulers: Schedulers):
     """No gap to lend → None, however short the candidate's hold.
 
     p is parked but nothing blocks it, so it assembles on the next tick.  Any
     borrowed time here comes straight out of p's own dispatch.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     task, modules = _park_blocked_candidate(
         scheduler, clock, candidate_spans=(1.0, 1.0, 1.0), gap_elapsed=None
     )
@@ -708,7 +710,7 @@ def test_a_park_waiting_on_nothing_refuses_even_a_tiny_candidate():
     assert scheduler._backfill_admission('c', task, modules) is None
 
 
-def test_two_blocking_parks_refuse_when_only_one_of_them_qualifies():
+def test_two_blocking_parks_refuse_when_only_one_of_them_qualifies(schedulers: Schedulers):
     """Admission is a CONJUNCTION over every blocking park.
 
     Acquisition has to bypass ALL of them to dispatch, so "find one willing
@@ -718,7 +720,7 @@ def test_two_blocking_parks_refuse_when_only_one_of_them_qualifies():
 
     def _build(*, with_second_park: bool) -> tuple[Scheduler, dict, list[str]]:
         clock = _Clock()
-        scheduler = _make_scheduler(clock=clock)
+        scheduler = _make_scheduler(schedulers, clock=clock)
         task = _task('c', ['pkg_c/src/pkg_c/one.py', 'pkg_c/src/pkg_c/two.py'])
         modules = scheduler._get_modules(task)
         assert len(modules) == 2, 'setup: the candidate needs two distinct modules'
@@ -831,11 +833,11 @@ def _events(store, name: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_backfill_dispatches_the_candidate_and_emits_one_grant():
+async def test_backfill_dispatches_the_candidate_and_emits_one_grant(schedulers: Schedulers):
     """The grant path end to end, through the real scored scan."""
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     scheduler.finish_startup()
     tasks = _scored_world(scheduler, clock)
     scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -858,7 +860,7 @@ async def test_backfill_dispatches_the_candidate_and_emits_one_grant():
 
 
 @pytest.mark.asyncio
-async def test_a_backfilled_dispatch_still_routes_through_the_lock_chokepoint():
+async def test_a_backfilled_dispatch_still_routes_through_the_lock_chokepoint(schedulers: Schedulers):
     """lock_acquired fires and the predictor sees the acquire.
 
     The backfill changes the try_acquire CALL, never the emit, so the
@@ -867,7 +869,7 @@ async def test_a_backfilled_dispatch_still_routes_through_the_lock_chokepoint():
     """
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     scheduler.finish_startup()
     tasks = _scored_world(scheduler, clock)
     scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -883,11 +885,11 @@ async def test_a_backfilled_dispatch_still_routes_through_the_lock_chokepoint():
 
 
 @pytest.mark.asyncio
-async def test_a_candidate_with_no_history_does_not_backfill():
+async def test_a_candidate_with_no_history_does_not_backfill(schedulers: Schedulers):
     """No samples → no dispatch, no grant.  An empty history refuses."""
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     scheduler.finish_startup()
     tasks = _scored_world(scheduler, clock, candidate_spans=())
     scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -899,11 +901,11 @@ async def test_a_candidate_with_no_history_does_not_backfill():
 
 
 @pytest.mark.asyncio
-async def test_a_park_older_than_the_cutoff_does_not_admit_a_backfiller():
+async def test_a_park_older_than_the_cutoff_does_not_admit_a_backfiller(schedulers: Schedulers):
     """The age clause holds through the real scan, not just in the predicate."""
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     scheduler.finish_startup()
     tasks = _scored_world(scheduler, clock, park_age=3601.0)
     scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -915,7 +917,7 @@ async def test_a_park_older_than_the_cutoff_does_not_admit_a_backfiller():
 
 
 @pytest.mark.asyncio
-async def test_try_acquire_not_admission_is_the_acting_basis():
+async def test_try_acquire_not_admission_is_the_acting_basis(schedulers: Schedulers):
     """INV-3: admission passes, a real HOLDER occupies the module, no dispatch.
 
     The scoring-time read is advisory — the lock layer decides.  Admission
@@ -927,7 +929,7 @@ async def test_try_acquire_not_admission_is_the_acting_basis():
     """
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     scheduler.finish_startup()
     tasks = _scored_world(scheduler, clock, occupier=True)
     scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -943,7 +945,7 @@ async def test_try_acquire_not_admission_is_the_acting_basis():
 
 
 @pytest.mark.asyncio
-async def test_the_backfiller_borrows_the_park_it_does_not_consume_it():
+async def test_the_backfiller_borrows_the_park_it_does_not_consume_it(schedulers: Schedulers):
     """Backfill leaves p's park exactly as it found it.
 
     Not a preemption and not a reservation use: p keeps its park, its
@@ -953,7 +955,7 @@ async def test_the_backfiller_borrows_the_park_it_does_not_consume_it():
     """
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     scheduler.finish_startup()
     tasks = _scored_world(scheduler, clock)
     scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -993,7 +995,7 @@ async def test_the_backfiller_borrows_the_park_it_does_not_consume_it():
 
 
 @pytest.mark.asyncio
-async def test_a_backfilled_dispatch_installs_no_park_and_expires_none():
+async def test_a_backfilled_dispatch_installs_no_park_and_expires_none(schedulers: Schedulers):
     """A backfilled dispatch creates no park and kills none.
 
     Both PRD section 7 rejections stated as one observation of the running
@@ -1011,7 +1013,7 @@ async def test_a_backfilled_dispatch_installs_no_park_and_expires_none():
     """
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     scheduler.finish_startup()
     tasks = _scored_world(scheduler, clock)
     scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -1035,22 +1037,16 @@ async def test_a_backfilled_dispatch_installs_no_park_and_expires_none():
 
 
 @pytest.mark.asyncio
-async def test_a_pin_blocked_by_a_foreign_park_does_not_dispatch(tmp_path):
-    """The pin loop gets no backfill, even when admission would certify it.
+async def test_a_park_blocked_pin_borrows_in_pin_order(schedulers: Schedulers, tmp_path):
+    """A pinned-tier candidate gets the park-borrowing retry in pin order (task 9939).
 
-    C7 anchors on the scored loop.  The pin loop never passes
-    ``admitted_parks``: a lock-blocked head pin RESERVES its modules (task
-    6040), it does not backfill — and the safety factor exists precisely to
-    bound what the scored loop borrows.
-
-    A park-blocked pin simply falling through is not assertable on its own:
-    the SCORED loop would then pick the same task up and back-fill it there,
-    which is correct and would look identical.  So a second, free pin is
-    dispatched instead — B coming back means the pin loop fell through and
-    returned before the scored phase ever ran, which is the only way to see
-    the pin loop's own decision in isolation.
+    plans/priority-at-later-gates-prd.md D6 replaced the rule that the pin
+    loop gets no backfill: the one ranked scan claims every entry through
+    the C7 retry, so a park-blocked pin that admission certifies borrows the
+    foreign park's gap.  A second, free pin B ranks after A, so A coming back
+    (with its grant) means A borrowed in pin order, ahead of B.
     """
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
 
     clock = _Clock()
     store = _RecordingEventStore()
@@ -1058,7 +1054,7 @@ async def test_a_pin_blocked_by_a_foreign_park_does_not_dispatch(tmp_path):
     overrides.set_override('/proj', 'A', pinned=True)   # pin_order 1
     overrides.set_override('/proj', 'B', pinned=True)   # pin_order 2
 
-    scheduler = _make_scheduler(clock=clock, event_store=store, override_store=overrides)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store, override_store=overrides)
     scheduler.finish_startup()
     scheduler._project_root = '/proj'
 
@@ -1095,15 +1091,14 @@ async def test_a_pin_blocked_by_a_foreign_park_does_not_dispatch(tmp_path):
     result = await scheduler.acquire_next()
 
     assert result is not None
-    assert result.task_id == 'B', (
-        'the park-blocked pin dispatched anyway — the pin loop must keep '
-        'calling try_acquire with no admitted_parks'
-    )
-    assert _events(store, 'park_backfill_granted') == []
+    assert result.task_id == 'A', 'the park-blocked pin borrows ahead of the later pin B'
+    grants = _events(store, 'park_backfill_granted')
+    assert [g['task_id'] for g in grants] == ['A']
+    assert grants[0]['data']['park_owners'] == ['P']
 
 
 @pytest.mark.asyncio
-async def test_backfill_borrows_through_a_pin_reservation(tmp_path):
+async def test_backfill_borrows_through_a_pin_reservation(schedulers: Schedulers, tmp_path):
     """D6 (task 6040): a pin reservation lends its gap like a fairness park.
 
     C7's world with the starver p PINNED and no park installed by hand: the
@@ -1111,12 +1106,13 @@ async def test_backfill_borrows_through_a_pin_reservation(tmp_path):
     narrow c is admitted through that reservation, and the reservation is
     left exactly as it was — backfill borrows, it never consumes.
     """
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
 
     clock = _Clock()
     store = _RecordingEventStore()
     overrides = OverrideStore(tmp_path / 'o.db')
     scheduler = _make_scheduler(
+        schedulers,
         clock=clock, event_store=store, override_store=overrides, project_root=tmp_path
     )
     overrides.set_override(str(scheduler.config.project_root), 'p', pinned=True)
@@ -1190,11 +1186,11 @@ def _settled(scheduler: Scheduler) -> int:
     return len(scheduler._backfill_outcomes)
 
 
-def _settled_after(seconds: float, **grant_kwargs):
+def _settled_after(schedulers: Schedulers, seconds: float, **grant_kwargs):
     """Grant at T, release at T + *seconds*; return ``(scheduler, store)``."""
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     assert scheduler.lock_table.try_acquire('c', ['mod-c'])
     _record_grant(scheduler, **grant_kwargs)
     clock.now = FIXED_DT + timedelta(seconds=seconds)
@@ -1202,16 +1198,16 @@ def _settled_after(seconds: float, **grant_kwargs):
     return scheduler, store
 
 
-def test_a_hold_inside_the_bound_is_not_an_overstay():
+def test_a_hold_inside_the_bound_is_not_an_overstay(schedulers: Schedulers):
     """400s realized against a 500s bound → nothing fired."""
-    scheduler, store = _settled_after(400.0)
+    scheduler, store = _settled_after(schedulers, 400.0)
 
     assert _events(store, 'park_backfill_overstay') == []
     assert _breaches(scheduler) == 0
     assert _settled(scheduler) == 1, 'a clean hold is still SAMPLED — it is the denominator'
 
 
-def test_a_hold_exactly_at_the_bound_is_not_an_overstay():
+def test_a_hold_exactly_at_the_bound_is_not_an_overstay(schedulers: Schedulers):
     """Meeting the bound is not breaching it.
 
     The bound is what admission PROMISED, so ``realized > bound`` is the
@@ -1219,16 +1215,16 @@ def test_a_hold_exactly_at_the_bound_is_not_an_overstay():
     prediction, and counting it as a breach would inflate the measured rate
     the safety factor is meant to be tuned from.
     """
-    scheduler, store = _settled_after(500.0)
+    scheduler, store = _settled_after(schedulers, 500.0)
 
     assert _events(store, 'park_backfill_overstay') == []
     assert _breaches(scheduler) == 0
     assert _settled(scheduler) == 1
 
 
-def test_a_hold_past_the_bound_emits_one_overstay_with_predicted_and_realized():
+def test_a_hold_past_the_bound_emits_one_overstay_with_predicted_and_realized(schedulers: Schedulers):
     """900s realized against a 500s bound → one event, 400s over."""
-    scheduler, store = _settled_after(900.0)
+    scheduler, store = _settled_after(schedulers, 900.0)
 
     overstays = _events(store, 'park_backfill_overstay')
     assert len(overstays) == 1
@@ -1243,11 +1239,11 @@ def test_a_hold_past_the_bound_emits_one_overstay_with_predicted_and_realized():
     assert _breaches(scheduler) == 1
 
 
-def test_releasing_a_task_that_never_backfilled_settles_nothing():
+def test_releasing_a_task_that_never_backfilled_settles_nothing(schedulers: Schedulers):
     """No grant, no event, no counter movement."""
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     assert scheduler.lock_table.try_acquire('ordinary', ['mod-x'])
 
     clock.now = FIXED_DT + timedelta(seconds=99999.0)
@@ -1259,14 +1255,14 @@ def test_releasing_a_task_that_never_backfilled_settles_nothing():
     )
 
 
-def test_the_grant_is_popped_so_a_second_release_double_counts_nothing():
+def test_the_grant_is_popped_so_a_second_release_double_counts_nothing(schedulers: Schedulers):
     """Settlement consumes the grant.
 
     Release is called from more than one path (and defensively re-called on
     cleanup), so a grant left in place would let one breach be counted twice
     and quietly inflate the rate that drives the escalation.
     """
-    scheduler, store = _settled_after(900.0)
+    scheduler, store = _settled_after(schedulers, 900.0)
     assert list(scheduler._backfill_outcomes) == [True]
 
     scheduler.release('c')
@@ -1278,7 +1274,7 @@ def test_the_grant_is_popped_so_a_second_release_double_counts_nothing():
     assert 'c' not in scheduler._backfill_grants
 
 
-def test_the_rate_denominator_is_settlements_and_a_live_grant_is_not_sampled():
+def test_the_rate_denominator_is_settlements_and_a_live_grant_is_not_sampled(schedulers: Schedulers):
     """Three settlements, one breach → window ``[False, True, False]``.
 
     Only a SETTLED grant has a realized hold to judge, so a live one is not
@@ -1289,7 +1285,7 @@ def test_the_rate_denominator_is_settlements_and_a_live_grant_is_not_sampled():
     """
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     for index, realized in enumerate((100.0, 900.0, 200.0)):
         task_id = f'c{index}'
         assert scheduler.lock_table.try_acquire(task_id, [f'mod-{index}'])
@@ -1311,7 +1307,7 @@ def test_the_rate_denominator_is_settlements_and_a_live_grant_is_not_sampled():
     )
 
 
-def test_the_live_grant_map_is_bounded():
+def test_the_live_grant_map_is_bounded(schedulers: Schedulers):
     """One more grant than the cap evicts the OLDEST, never grows past it.
 
     A grant whose owner never releases in this process era (crash, lost
@@ -1321,7 +1317,7 @@ def test_the_live_grant_map_is_bounded():
     magnitude below the cap.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     cap = scheduler_module._BACKFILL_GRANTS_MAX
     for index in range(cap):
         _record_grant(scheduler, f'c{index}')
@@ -1335,7 +1331,7 @@ def test_the_live_grant_map_is_bounded():
     assert 'one-too-many' in scheduler._backfill_grants
 
 
-def test_an_unreleased_grant_is_silently_lost_with_the_process_era():
+def test_an_unreleased_grant_is_silently_lost_with_the_process_era(schedulers: Schedulers):
     """No release, no settlement — and no exception either.
 
     In-memory grants share the fate of in-memory hold spans: a process era
@@ -1344,7 +1340,7 @@ def test_an_unreleased_grant_is_silently_lost_with_the_process_era():
     """
     clock = _Clock()
     store = _RecordingEventStore()
-    scheduler = _make_scheduler(clock=clock, event_store=store)
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=store)
     _record_grant(scheduler, 'never-released')
 
     clock.now = FIXED_DT + timedelta(seconds=99999.0)
@@ -1404,9 +1400,9 @@ def _drive_grants(scheduler: Scheduler, clock: _Clock, *, grants: int, overstays
         scheduler.release(f'c{index}')
 
 
-def _escalating_scheduler(**queue_kwargs):
+def _escalating_scheduler(schedulers: Schedulers, **queue_kwargs):
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock, event_store=_RecordingEventStore())
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=_RecordingEventStore())
     queue = _FakeEscalationQueue(**queue_kwargs)
     # The fake implements exactly the three members the filer touches
     # (has_open_l1 / make_id / submit); the cast is the stand-in, not a claim
@@ -1436,14 +1432,14 @@ def test_the_escalation_policy_constants_are_what_the_model_supports():
     ), 'a window at or below the floor could never reach the floor after a wrap'
 
 
-def test_a_perfect_overstay_rate_below_the_grant_floor_files_nothing():
+def test_a_perfect_overstay_rate_below_the_grant_floor_files_nothing(schedulers: Schedulers):
     """4 grants, 4 breaches — 100%, and still silent.
 
     A 1-of-1 breach is noise, not a rate.  Without a denominator floor the
     very first back-filled dispatch that ran long would file an L1 claiming
     a 100% overstay rate.
     """
-    scheduler, clock, queue = _escalating_scheduler()
+    scheduler, clock, queue = _escalating_scheduler(schedulers)
 
     _drive_grants(scheduler, clock, grants=4, overstays=4)
 
@@ -1451,9 +1447,9 @@ def test_a_perfect_overstay_rate_below_the_grant_floor_files_nothing():
     assert queue.submitted == []
 
 
-def test_a_sustained_overstay_rate_files_exactly_one_l1():
+def test_a_sustained_overstay_rate_files_exactly_one_l1(schedulers: Schedulers):
     """8 grants, 2 breaches = 25% → one L1 naming rate, counts, factor, remedy."""
-    scheduler, clock, queue = _escalating_scheduler()
+    scheduler, clock, queue = _escalating_scheduler(schedulers)
 
     _drive_grants(scheduler, clock, grants=8, overstays=2)
 
@@ -1476,9 +1472,9 @@ def test_a_sustained_overstay_rate_files_exactly_one_l1():
     )
 
 
-def test_an_already_open_l1_suppresses_further_filings():
+def test_an_already_open_l1_suppresses_further_filings(schedulers: Schedulers):
     """One open escalation per episode, not one per release."""
-    scheduler, clock, queue = _escalating_scheduler(open_l1=True)
+    scheduler, clock, queue = _escalating_scheduler(schedulers, open_l1=True)
 
     _drive_grants(scheduler, clock, grants=8, overstays=4)
 
@@ -1486,13 +1482,13 @@ def test_an_already_open_l1_suppresses_further_filings():
     assert queue.checked, 'dedup must actually consult has_open_l1'
 
 
-def test_the_normal_measured_regime_stays_silent():
+def test_the_normal_measured_regime_stays_silent(schedulers: Schedulers):
     """1 breach in 20 grants (5%, near the modelled 7-9%) files nothing.
 
     If the ordinary regime escalates, the escalation carries no information
     and operators learn to close it unread.
     """
-    scheduler, clock, queue = _escalating_scheduler()
+    scheduler, clock, queue = _escalating_scheduler(schedulers)
 
     _drive_grants(scheduler, clock, grants=20, overstays=1)
 
@@ -1500,10 +1496,10 @@ def test_the_normal_measured_regime_stays_silent():
     assert queue.submitted == []
 
 
-def test_no_escalation_queue_warns_and_does_not_raise(caplog):
+def test_no_escalation_queue_warns_and_does_not_raise(schedulers: Schedulers, caplog):
     """Bare-Scheduler unit tests stay green, and the gap is stated out loud."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock, event_store=_RecordingEventStore())
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=_RecordingEventStore())
     assert scheduler.escalation_queue is None
 
     with caplog.at_level(logging.WARNING):
@@ -1513,7 +1509,7 @@ def test_no_escalation_queue_warns_and_does_not_raise(caplog):
     assert any(r.levelno >= logging.WARNING for r in caplog.records)
 
 
-def test_a_retune_discards_the_sample_so_the_stale_rate_stops_refiling():
+def test_a_retune_discards_the_sample_so_the_stale_rate_stops_refiling(schedulers: Schedulers):
     """The operator acts on the L1 — and the signal actually clears.
 
     A lifetime ratio never decays.  After an operator raises
@@ -1526,7 +1522,7 @@ def test_a_retune_discards_the_sample_so_the_stale_rate_stops_refiling():
     Every outcome in the window was measured against bounds computed from the
     OLD factor, so a retune is a new policy era and the old sample is dropped.
     """
-    scheduler, clock, queue = _escalating_scheduler()
+    scheduler, clock, queue = _escalating_scheduler(schedulers)
 
     _drive_grants(scheduler, clock, grants=8, overstays=4)
     assert len(queue.submitted) == 1, 'setup: the mis-tune must actually escalate'
@@ -1561,7 +1557,7 @@ def test_a_retune_discards_the_sample_so_the_stale_rate_stops_refiling():
     assert queue.submitted == []
 
 
-def test_the_outcome_window_is_bounded_so_an_old_era_ages_out():
+def test_the_outcome_window_is_bounded_so_an_old_era_ages_out(schedulers: Schedulers):
     """Breaches older than the window stop counting, even without a retune.
 
     The window is the general staleness bound: a burst of breaches followed by
@@ -1569,7 +1565,7 @@ def test_the_outcome_window_is_bounded_so_an_old_era_ages_out():
     escalation means "currently mis-tuned" rather than "was mis-tuned at some
     point in this process era".
     """
-    scheduler, clock, queue = _escalating_scheduler(open_l1=True)  # suppress filing
+    scheduler, clock, queue = _escalating_scheduler(schedulers, open_l1=True)  # suppress filing
     window = scheduler_module._BACKFILL_OUTCOME_WINDOW
 
     _drive_grants(scheduler, clock, grants=8, overstays=8)
@@ -1581,13 +1577,13 @@ def test_the_outcome_window_is_bounded_so_an_old_era_ages_out():
     assert _breaches(scheduler) == 0, 'the old era has aged out entirely'
 
 
-def test_a_failing_submit_never_breaks_the_release():
+def test_a_failing_submit_never_breaks_the_release(schedulers: Schedulers):
     """Filing is best-effort; settlement and release complete regardless.
 
     A release that raised because escalation filing failed would strand the
     task's locks — turning a reporting problem into a dispatch outage.
     """
-    scheduler, clock, queue = _escalating_scheduler(submit_raises=True)
+    scheduler, clock, queue = _escalating_scheduler(schedulers, submit_raises=True)
 
     _drive_grants(scheduler, clock, grants=8, overstays=4)
 
@@ -1604,8 +1600,8 @@ def test_a_failing_submit_never_breaks_the_release():
 # `try_acquire` fails, on every tick, and `_provable_assembly_delay` rebuilds
 # the whole park map and re-medians every blocking holder's remaining time
 # each time it is called.  Nothing it reads is mutated inside the candidate
-# loop — `clear_parks_for` and `_bump_skip_and_maybe_park` are on the dispatch
-# path, which returns immediately, or run after the loop — so without a memo
+# loop — `clear_parks_for` is on the dispatch path, which returns immediately,
+# and `_bump_skip` runs after the loop and parks nothing — so without a memo
 # every candidate in a tick re-derives an identical answer.
 #
 # The memo is scoped to ONE scan rather than kept on the Scheduler, because
@@ -1613,10 +1609,10 @@ def test_a_failing_submit_never_breaks_the_release():
 # asserted: that it is used inside a scan, and that it does not survive one.
 
 
-def test_the_assembly_delay_is_computed_once_per_scan():
+def test_the_assembly_delay_is_computed_once_per_scan(schedulers: Schedulers):
     """Repeated asks inside one scan hit the memo; outside a scan they do not."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     _park_blocked_candidate(scheduler, clock)
 
     calls: list[str] = []
@@ -1646,10 +1642,10 @@ def test_the_assembly_delay_is_computed_once_per_scan():
     assert calls == ['p'], 'every repeat ask within one scan must hit the memo'
 
 
-def test_the_park_map_is_snapshotted_once_per_scan():
+def test_the_park_map_is_snapshotted_once_per_scan(schedulers: Schedulers):
     """``snapshot_parks()`` rebuilds from every stack — once per scan is enough."""
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock)
+    scheduler = _make_scheduler(schedulers, clock=clock)
     _park_blocked_candidate(scheduler, clock)
 
     calls: list[int] = []
@@ -1672,7 +1668,7 @@ def test_the_park_map_is_snapshotted_once_per_scan():
 
 
 @pytest.mark.asyncio
-async def test_the_scan_memo_never_outlives_its_scan():
+async def test_the_scan_memo_never_outlives_its_scan(schedulers: Schedulers):
     """A dispatch returns from INSIDE the loop — the memo must still be dropped.
 
     Park and hold state genuinely moves between ticks, so a memo that survived
@@ -1681,7 +1677,7 @@ async def test_the_scan_memo_never_outlives_its_scan():
     loop by ``return``, which only a ``finally`` catches.
     """
     clock = _Clock()
-    scheduler = _make_scheduler(clock=clock, event_store=_RecordingEventStore())
+    scheduler = _make_scheduler(schedulers, clock=clock, event_store=_RecordingEventStore())
     scheduler.finish_startup()
     tasks = _scored_world(scheduler, clock)
     scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -1700,7 +1696,7 @@ async def test_the_scan_memo_never_outlives_its_scan():
     assert scheduler._provable_assembly_delay('p') == pytest.approx(100.0)
 
 
-def test_predicted_hold_accepts_the_callers_module_list():
+def test_predicted_hold_accepts_the_callers_module_list(schedulers: Schedulers):
     """The override is a pure caching parameter: same answer, no re-derivation.
 
     ``_backfill_admission`` already holds the scored loop's
@@ -1709,7 +1705,7 @@ def test_predicted_hold_accepts_the_callers_module_list():
     change nothing else — the task-taking signature is what guarantees the
     history is keyed on the strings the lock layer actually uses.
     """
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
     modules = scheduler._get_modules(task)
     _feed_spans(scheduler, modules, [100.0, 200.0, 300.0])

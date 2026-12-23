@@ -17,7 +17,8 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from _merge_lane_fakes import FakeClock
+from _git_fixtures import RepoSeed, seed_repo
+from _merge_lane_fakes import FakeClock, lane_scene_config
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
@@ -26,26 +27,24 @@ from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.suffix_graph import EMPTY_SUFFIX_CONFLICT_GRAPH, SuffixConflictGraph
 
+pytestmark = pytest.mark.medium
+
 # ── fixtures (mirrors test_merge_queue_finalize_head_visibility.py) ────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    (repo / 'shared.txt').write_text('line1\nline2\nline3\n')
-    (repo / 'disjoint.txt').write_text('aaa\nbbb\nccc\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+_REPO_SEED = RepoSeed(
+    files=(
+        ('README.md', '# Test\n'),
+        ('shared.txt', 'line1\nline2\nline3\n'),
+        ('disjoint.txt', 'aaa\nbbb\nccc\n'),
+    ),
+    message='Initial commit',
+)
 
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo', _REPO_SEED)
 
 
 @pytest.fixture
@@ -66,7 +65,7 @@ def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
 
 @pytest.fixture
 def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=git_repo, git=git_config)
+    return lane_scene_config(git_repo, git_config)
 
 
 def _make_req(
@@ -615,7 +614,7 @@ class TestConflictsWithMain:
 
 @pytest.mark.asyncio
 class TestRecomputeDebounce:
-    """Recompute is a no-op when signature (suffix request_ids, main_sha) unchanged.
+    """Recompute is a no-op when signature (waiting ids, main_sha, order) unchanged.
 
     RED until step-12 GREEN adds the signature short-circuit.
     """

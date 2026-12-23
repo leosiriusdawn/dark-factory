@@ -16,6 +16,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, NodeNotFoundError
 
@@ -111,12 +112,10 @@ class TestMemoryServiceSetEntitySummary:
     """
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with mocked backends (no real DB needed)."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.graphiti.set_entity_summary = AsyncMock(
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
+        injected_backends(svc).graphiti.set_entity_summary = AsyncMock(
             return_value={
                 'uuid': 'node-1',
                 'name': 'Alice',
@@ -124,7 +123,6 @@ class TestMemoryServiceSetEntitySummary:
                 'new_summary': 'Corrected summary.',
             }
         )
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
@@ -138,7 +136,7 @@ class TestMemoryServiceSetEntitySummary:
             summary='Corrected summary.',
             project_id='dark_factory',
         )
-        service.graphiti.set_entity_summary.assert_awaited_once_with(
+        injected_backends(service).graphiti.set_entity_summary.assert_awaited_once_with(
             'node-1', 'Corrected summary.', group_id='dark_factory'
         )
         assert result == {
@@ -152,14 +150,14 @@ class TestMemoryServiceSetEntitySummary:
     async def test_resolves_entity_name_to_uuid(self, service):
         """(b) entity_name resolves via resolve_entity_by_name, then delegates with the
         resolved uuid."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
         result = await service.set_entity_summary(
             entity_name='Alice',
             summary='Corrected summary.',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_awaited_once_with('Alice', group_id='dark_factory')
-        service.graphiti.set_entity_summary.assert_awaited_once_with(
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_awaited_once_with('Alice', group_id='dark_factory')
+        injected_backends(service).graphiti.set_entity_summary.assert_awaited_once_with(
             'node-1', 'Corrected summary.', group_id='dark_factory'
         )
         assert result['uuid'] == 'node-1'
@@ -167,15 +165,15 @@ class TestMemoryServiceSetEntitySummary:
     @pytest.mark.asyncio
     async def test_prefers_uuid_when_both_provided(self, service):
         """(c) entity_uuid takes precedence when both are supplied — resolve is never awaited."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
         await service.set_entity_summary(
             entity_uuid='node-1',
             entity_name='Alice',
             summary='Corrected summary.',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_not_awaited()
-        service.graphiti.set_entity_summary.assert_awaited_once_with(
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_not_awaited()
+        injected_backends(service).graphiti.set_entity_summary.assert_awaited_once_with(
             'node-1', 'Corrected summary.', group_id='dark_factory'
         )
 
@@ -194,23 +192,21 @@ class TestMemoryServiceSetEntitySummary:
     @pytest.mark.asyncio
     async def test_empty_string_summary_is_allowed(self, service):
         """(f) An empty-string summary is a valid input — delegates without raising."""
-        service.graphiti.set_entity_summary = AsyncMock(
+        injected_backends(service).graphiti.set_entity_summary = AsyncMock(
             return_value={'uuid': 'node-1', 'name': 'Alice', 'old_summary': 'stale', 'new_summary': ''}
         )
         result = await service.set_entity_summary(
             entity_uuid='node-1', summary='', project_id='dark_factory'
         )
-        service.graphiti.set_entity_summary.assert_awaited_once_with('node-1', '', group_id='dark_factory')
+        injected_backends(service).graphiti.set_entity_summary.assert_awaited_once_with('node-1', '', group_id='dark_factory')
         assert result['new_summary'] == ''
 
     @pytest.mark.asyncio
     async def test_journal_logs_operation_and_entity_name_param(self, service):
         """(g) log_write_op is awaited with operation='set_entity_summary', project_id set,
         and params include entity_name when the name-resolution path is used."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        mock_journal = service.write_journal
         await service.set_entity_summary(
             entity_name='Alice',
             summary='Corrected summary.',
@@ -224,32 +220,11 @@ class TestMemoryServiceSetEntitySummary:
         assert call_kwargs['params'].get('entity_name') == 'Alice'
 
     @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_successful_result(self, service):
-        """(h) A journal.log_write_op failure must not mask an otherwise-successful result."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock(side_effect=RuntimeError('journal db is full'))
-        service.set_write_journal(mock_journal)
-        expected = {
-            'uuid': 'node-1',
-            'name': 'Alice',
-            'old_summary': 'old',
-            'new_summary': 'Corrected summary.',
-        }
-        service.graphiti.set_entity_summary = AsyncMock(return_value=expected)
-
-        result = await service.set_entity_summary(
-            entity_uuid='node-1', summary='Corrected summary.', project_id='dark_factory'
-        )
-        assert result == expected
-
-    @pytest.mark.asyncio
     async def test_backend_failure_still_journals_success_false(self, service):
         """(h) A backend exception still journals success=False with the error text, and
         the exception still propagates to the caller."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
-        service.graphiti.set_entity_summary = AsyncMock(side_effect=ValueError('FalkorDB timeout'))
+        mock_journal = service.write_journal
+        injected_backends(service).graphiti.set_entity_summary = AsyncMock(side_effect=ValueError('FalkorDB timeout'))
 
         with pytest.raises(ValueError, match='FalkorDB timeout'):
             await service.set_entity_summary(

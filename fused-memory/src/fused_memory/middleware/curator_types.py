@@ -7,29 +7,63 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 
+from shared.declared_files import declared_files, declared_paths
+from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
+from shared.defects import (
+    DEFECTS_METADATA_KEY,
+    DefectDeclaration,
+    require_unique_refs,
+)
+from shared.followup_items import (
+    FOLLOWUP_ITEMS_METADATA_KEY,
+    FollowupBundleInvalid,
+    FollowupItem,
+    read_items,
+)
+from shared.task_complexity import SIMPLE_COMPLEXITY
+from shared.task_priorities import DEFAULT_TIER
 from shared.task_statuses import TaskStatus
 
-from fused_memory.middleware.curation_deferral import DeferReason, deferral_justification
+from fused_memory.middleware.curation_deferral import (
+    DeferReason,
+    deferral_justification,
+    masked_prefix,
+    scrub_defer_error,
+)
+from fused_memory.middleware.followup_hold import is_holder
 from fused_memory.utils.clip_disclosure import elide_text
+
+logger = logging.getLogger(__name__)
+
+CURATOR_FILES_FIELD: Final = 'files'
+"""The curator's own wire name for a candidate's declared files: its LLM schema, vector payloads and ``search_tasks``/``similar_tasks`` hits.
+
+The values come from task metadata (``metadata.files``, read through
+:func:`shared.declared_files.declared_files`), but this name is the curator's
+own contract and is kept apart from
+:data:`shared.declared_files.DECLARED_FILES_KEY`. Corpus payloads written
+before the rename (task 9307) carry the old key and read as no files until
+re-indexed by
+``fused_memory/maintenance/backfill_curator_corpus.py::main``.
+"""
 
 
 class CuratorFailureError(RuntimeError):
     """Raised when the curator's LLM call fails and cannot be salvaged.
 
-    The curator no longer degrades silently to ``action='create'`` on LLM
-    errors; instead the interceptor translates this into an L1 escalation or
-    a hard failure at the MCP boundary so operators notice breakage.
+    The curator does not degrade silently to ``action='create'`` on LLM
+    errors; ``TaskCurator._failure_decision`` reports this to the escalator,
+    which files an L1 escalation, and decides the candidate.
 
     Attaches ``timed_out``, ``duration_ms``, ``subtype``, ``schema_tool_denied``,
-    and ``cost_usd`` from the underlying ``AgentResult`` so
-    :class:`CuratorEscalator` can surface them in the L1 escalation detail and
-    so the bisecting fallback in
-    :meth:`TaskCurator._call_llm_batch_with_fallback` can branch on the
-    failure subtype without leaking the underlying ``AgentResult`` outside
+    ``cost_usd`` and ``output`` from the underlying ``AgentResult`` so
+    :class:`CuratorEscalator` can surface them in the L1 escalation detail
+    without the ``AgentResult`` leaking outside
     :meth:`TaskCurator._invoke_curator`, whose failures
     ``task_curator.py::_failure_error`` maps to this one error.
     Defaults make the attributes safe to read even when the failure
@@ -59,6 +93,7 @@ class CuratorFailureError(RuntimeError):
         cost_usd: float | None = None,
         transcript_turns: int | None = None,
         tools_used: tuple[str, ...] | None = None,
+        output: str = '',
     ) -> None:
         super().__init__(message)
         self.timed_out = timed_out
@@ -71,6 +106,7 @@ class CuratorFailureError(RuntimeError):
         self.cost_usd = cost_usd
         self.transcript_turns = transcript_turns
         self.tools_used = tools_used
+        self.output = output
 
 
 _EXCEPTION_SUMMARY_MAX_CHARS = 120
@@ -81,10 +117,11 @@ def exception_summary(exc: BaseException) -> str:
 
     ``<ExcType>: <first line of the message>``, the line cut to
     ``_EXCEPTION_SUMMARY_MAX_CHARS``: diagnostic enough to name a missing
-    binary, yet bounded, so identical failures group under one reason.
+    binary, yet bounded, so identical failures group under one reason. The
+    cut is :func:`masked_prefix`'s, so no key it slices leaks a prefix.
     """
     lines = str(exc).strip().splitlines()
-    first_line = lines[0][:_EXCEPTION_SUMMARY_MAX_CHARS] if lines else ''
+    first_line = masked_prefix(lines[0], _EXCEPTION_SUMMARY_MAX_CHARS) if lines else ''
     name = type(exc).__name__
     return f'{name}: {first_line}' if first_line else name
 
@@ -100,8 +137,26 @@ def exception_summary(exc: BaseException) -> str:
 # judge this, judge it again later" — is built only by CuratorDecision.deferred.
 Action = Literal['drop', 'combine', 'create', 'route_deterministic', 'refuse', 'defer']
 
+_MODEL_VERDICT_ACTIONS: tuple[Action, ...] = ('create', 'drop', 'combine')
 
-DEFAULT_PRIORITY = 'medium'  # canonical fallback used by both record_task and backfill_corpus
+
+# Every status but cancelled: what a dedupe lookup treats as existing work.
+NON_CANCELLED_STATUSES: Final[tuple[str, ...]] = tuple(
+    sorted(status.value for status in TaskStatus if status is not TaskStatus.CANCELLED),
+)
+
+
+def spawned_from_id(value: object) -> str | None:
+    """The parent id a ``spawned_from`` value names, or ``None`` when it names none.
+
+    The live store holds str, int and dict values; only the first two name a task.
+    This is the canonical form :attr:`CandidateTask.spawned_from` carries.
+    """
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return None
 
 
 @dataclass
@@ -111,9 +166,9 @@ class CandidateTask:
     title: str
     description: str = ''
     details: str = ''
-    files_to_modify: list[str] = field(default_factory=list)
-    priority: str = DEFAULT_PRIORITY
-    spawned_from: str | None = None  # task id of the review-chain anchor
+    files: list[str] = field(default_factory=list)
+    priority: str = DEFAULT_TIER
+    spawned_from: str | None = None  # the review-chain anchor's id, canonical per spawned_from_id
     spawn_context: str = 'manual'  # review | steward-triage | planning | agent_followup | manual
     # metadata.execution_class ('code_tdd' | 'operational' | 'decision' | None) —
     # consulted by operational_ask_registry.match_candidate. Its routing axis
@@ -123,12 +178,29 @@ class CandidateTask:
     # untagged asks still use the substring fallback. Also part of payload_hash
     # (see below).
     execution_class: str | None = None
+    # metadata.followup_items (plans/follow-up-filing-shape-prd.md §4.1); part of payload_hash.
+    items: tuple[FollowupItem, ...] = ()
+    # metadata.defects (plans/defect-tests-prd.md θ1); part of payload_hash.
+    defects: tuple[DefectDeclaration, ...] = ()
+    # The submit stamp (§4.2). Not hashed: it is derived from fields already hashed.
+    declared_scope: DeclaredScope | None = None
+
+    def __post_init__(self) -> None:
+        if self.spawned_from != spawned_from_id(self.spawned_from):
+            raise ValueError(
+                'CandidateTask.spawned_from must be a canonical task id (a stripped, '
+                'non-empty str, as spawned_from_id returns) or None, got '
+                f'{self.spawned_from!r} (type={type(self.spawned_from).__name__})'
+            )
 
     def payload_hash(self) -> str:
-        """Stable hash over fields the curator actually reads.
+        """Stable hash over the fields a curator decision depends on.
 
         Two candidates with the same hash get the same cached decision — this
-        prevents combine-on-combine drift when a creation is retried.
+        prevents combine-on-combine drift when a creation is retried. ``items``
+        is hashed ahead of the curator reading it (plans/follow-up-filing-shape-prd.md
+        §4.1), so a cached decision never outlives a change to a bundle; the
+        ``defects`` refs likewise.
         """
         h = hashlib.sha256()
         h.update(self.title.encode())
@@ -137,7 +209,7 @@ class CandidateTask:
         h.update(b'\x00')
         h.update(self.details.encode())
         h.update(b'\x00')
-        h.update('\n'.join(sorted(self.files_to_modify)).encode())
+        h.update('\n'.join(sorted(self.files)).encode())
         h.update(b'\x00')
         h.update((self.spawned_from or '').encode())
         h.update(b'\x00')
@@ -153,7 +225,12 @@ class CandidateTask:
         # would let one's cached decision be wrongly returned for the other, so
         # it must remain part of the key.
         h.update((self.execution_class or '').encode())
-        # 16-char sha256-hex shape — canonical owner: orchestrator.agents.triage.sha256_16.
+        h.update(b'\x00')
+        h.update('\n'.join(sorted(item.key for item in self.items)).encode())
+        h.update(b'\x00')
+        h.update('\n'.join(sorted(defect.ref for defect in self.defects)).encode())
+        # 16-char sha256-hex shape — canonical owner:
+        # orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16.
         # Any change to length or algorithm must be mirrored there and at the
         # other mirror site, candidate_key.py::compute_candidate_key.
         return h.hexdigest()[:16]
@@ -171,7 +248,7 @@ class CandidateTask:
             title=rt.title,
             description=rt.description,
             details=rt.details,
-            files_to_modify=rt.files_to_modify,
+            files=rt.files,
             priority=rt.priority,
         )
 
@@ -183,7 +260,7 @@ class RewrittenTask:
     title: str
     description: str
     details: str
-    files_to_modify: list[str]
+    files: list[str]
     priority: str
 
 
@@ -199,9 +276,10 @@ class CuratorDecision:
     pool_sizes: dict[str, int] = field(default_factory=dict)
     latency_ms: int = 0
     cost_usd: float = 0.0
-    # Set only by curate_batch when a candidate is a duplicate of another
-    # candidate in the same batch (neither yet materialised as a task).
-    # The worker substitutes the sibling's resulting task_id at dispatch time.
+    # Set only by TaskCurator.curate_prepared on a batch edge: a drop or combine
+    # of a candidate onto another candidate in the same batch (neither yet
+    # materialised as a task). The worker substitutes the sibling's resulting
+    # task_id at dispatch time.
     batch_target_index: int | None = None
     # True for a fail-open create that no dedupe judgement stands behind: the
     # response itself was unusable, or the curator never got one. False for a
@@ -214,6 +292,22 @@ class CuratorDecision:
     degraded_by_zot: bool = False
     zot_escalation_id: str | None = None
     defer_reason: DeferReason | None = None
+    # The error that deferred this candidate, as scrub_defer_error leaves it.
+    defer_error: str | None = None
+    # The corpus streams whose read failed for this candidate: see
+    # PoolWithheld.unavailable_streams.
+    unavailable_streams: tuple[str, ...] = ()
+    # See PoolWithheld.every_stream_refused.
+    every_stream_refused: bool = False
+    # The curator's fast-path hint for a create (judging the candidate) or a
+    # combine (judging the rewrite). Applied to a created task's metadata by
+    # fused_memory/middleware/curator_complexity_hint.py.
+    complexity_hint: Literal['simple'] | None = None
+    # The drop or combine the LLM chose when POOL STATE vetoed it into this
+    # create, so the curator never judged the candidate as a create.
+    vetoed_action: Literal['drop', 'combine'] | None = None
+    # True only for a usable create, drop or combine the LLM returned on this call.
+    model_judged: bool = False
 
     def __post_init__(self) -> None:
         if (self.action == 'defer') != (self.defer_reason is not None):
@@ -221,18 +315,64 @@ class CuratorDecision:
                 "CuratorDecision.defer_reason must be set iff action == 'defer', got "
                 f'action={self.action!r} defer_reason={self.defer_reason!r}'
             )
+        if self.defer_error is not None and self.action != 'defer':
+            raise ValueError(
+                "CuratorDecision.defer_error must be None unless action == 'defer', got "
+                f'action={self.action!r} defer_error={self.defer_error!r}'
+            )
+        _require_pool_streams(self.unavailable_streams, 'CuratorDecision')
+        _require_refusal_census(
+            self.every_stream_refused, self.unavailable_streams, 'CuratorDecision',
+        )
+        if self.complexity_hint not in (None, SIMPLE_COMPLEXITY):
+            raise ValueError(
+                f'CuratorDecision.complexity_hint must be None or {SIMPLE_COMPLEXITY!r}, '
+                f'got complexity_hint={self.complexity_hint!r}'
+            )
+        if self.vetoed_action is not None and (
+            self.vetoed_action not in ('drop', 'combine') or self.action != 'create' or self.degraded
+        ):
+            raise ValueError(
+                "CuratorDecision.vetoed_action must be None, or 'drop' or 'combine' on a "
+                f'non-degraded create, got vetoed_action={self.vetoed_action!r} '
+                f'action={self.action!r} degraded={self.degraded!r}'
+            )
+        if self.model_judged and not self._may_carry_model_verdict():
+            raise ValueError(
+                'CuratorDecision.model_judged may be set only on a non-degraded create, '
+                f'drop or combine, got model_judged={self.model_judged!r} '
+                f'action={self.action!r} degraded={self.degraded!r}'
+            )
+
+    def _may_carry_model_verdict(self) -> bool:
+        return self.action in _MODEL_VERDICT_ACTIONS and not self.degraded
+
+    def judged_by_model(self) -> CuratorDecision:
+        """This decision marked as the model's verdict when a model can give it, else itself."""
+        return replace(self, model_judged=True) if self._may_carry_model_verdict() else self
+
+    def is_usable_create_verdict(self) -> bool:
+        """True iff a usable verdict, not a fail-open path or a fall-through, decided the candidate be created.
+
+        A create pool state vetoed from a drop or combine counts, as does
+        ``route_deterministic``. A degraded create does not, nor does a drop or
+        combine that fell through to create at dispatch.
+        """
+        return not self.degraded and self.action in ('create', 'route_deterministic')
 
     @classmethod
     def deferred(
         cls,
         reason: DeferReason,
         *,
+        error: str | None = None,
         pool_sizes: dict[str, int] | None = None,
         latency_ms: int = 0,
     ) -> CuratorDecision:
         return cls(
             action='defer',
             defer_reason=reason,
+            defer_error=scrub_defer_error(error),
             justification=deferral_justification(reason),
             pool_sizes=dict(pool_sizes or {}),
             latency_ms=latency_ms,
@@ -248,6 +388,12 @@ class CuratorDecision:
             'latency_ms': self.latency_ms,
             'cost_usd': self.cost_usd,
             'defer_reason': self.defer_reason,
+            'unavailable_streams': list(self.unavailable_streams),
+            'every_stream_refused': self.every_stream_refused,
+            'complexity_hint': self.complexity_hint,
+            'vetoed_action': self.vetoed_action,
+            'defer_error': self.defer_error,
+            'model_judged': self.model_judged,
         }
 
 
@@ -276,6 +422,30 @@ class PreparedCandidate:
     withheld: PoolWithheld | None = None
     corpus_error: str | None = None
 
+    @classmethod
+    def corpus_failed(
+        cls,
+        candidate: CandidateTask,
+        error: str,
+        unavailable_streams: tuple[str, ...] = (),
+    ) -> PreparedCandidate:
+        """The bundle of a candidate whose corpus could not be assembled.
+
+        *unavailable_streams* names the streams whose failure made the corpus
+        unusable, when assembly got far enough to know them.
+
+        It costs no prompt tokens: the pipeline defers it ``corpus-failed``
+        without ever rendering it into a prompt.
+        """
+        return cls(
+            candidate=candidate,
+            pool=[],
+            pool_sizes=empty_pool_sizes(),
+            prompt_tokens=0,
+            withheld=PoolWithheld(unavailable_streams=unavailable_streams),
+            corpus_error=error,
+        )
+
 
 @dataclass(frozen=True)
 class PoolWithheld:
@@ -295,9 +465,12 @@ class PoolWithheld:
     carries the configured limits that produced those counts, so a reader can
     tell a pool one entry over its cap from one that lost forty.
 
-    The ``module``, ``sibling`` and ``dependency`` counts are
-    corpus-exhaustive — module and dependency scan every task, and sibling
-    counts come from an exact store lookup. The ``embedding`` count is NOT: it is taken over
+    The ``module`` and ``dependency`` counts cover the OPEN BACKLOG
+    (``shared.task_statuses.ACTIVE``): module over every open task,
+    dependency over the anchor's open neighbours. A done task reaches the
+    pool only through the similarity-ordered embedding stream. The
+    ``sibling`` count comes from an exact store lookup over every
+    non-cancelled status. The ``embedding`` count is NOT exhaustive: it is taken over
     a fixed qdrant retrieval window (``pool_embedding_cap + 20`` points), so
     at most 20 neighbours can ever be reported however many near-duplicates
     the corpus holds. A stream whose count is ceilinged that way is named in
@@ -306,11 +479,23 @@ class PoolWithheld:
     actual similarity — the stream whose withheld entries are the likeliest
     duplicates of all.
 
-    Every count is deliberately per-STREAM and not only at ``total_cap``:
-    under stock config the stream caps are the binding constraints and
-    ``total_cap`` never fires at all (see the pool-cap block in
-    ``config/schema.py::CuratorConfig``), so a census keyed on the final trim
-    alone would be permanently silent.
+    Every count is deliberately per-STREAM and not only at ``total_cap``: a
+    stream cap discards entries before the final trim ever sees them, and
+    under stock config the embedding cap binds on every candidate measured
+    (see the pool-cap block in ``config/schema.py::CuratorConfig``), so a
+    census keyed on the final trim alone would miss most of what the pool
+    loses.
+
+    ``unavailable_streams`` names the streams whose read FAILED, so their
+    empty contribution to the pool is not evidence that nothing overlaps
+    (INV-11). Each renders as its own line, even when no cap withheld
+    anything: an outage is a fact about the pool whether or not it was also
+    truncated.
+
+    ``every_stream_refused`` is True when every stream the assembly attempted
+    refused this candidate's input (``task_curator.py::EmbedderRefusal``), so
+    no stream read the corpus and ``unavailable_streams`` lists exactly the
+    refused streams.
 
     An empty census renders nothing: a pool that fit says nothing about
     fitting, exactly as a complete result surface carries no delta.
@@ -319,6 +504,13 @@ class PoolWithheld:
     by_source: Mapping[str, int] = field(default_factory=dict)
     caps: Mapping[str, int] = field(default_factory=dict)
     lower_bounds: tuple[str, ...] = ()
+    unavailable_streams: tuple[str, ...] = ()
+
+    every_stream_refused: bool = False
+
+    def __post_init__(self) -> None:
+        _require_pool_streams(self.unavailable_streams, 'PoolWithheld')
+        _require_refusal_census(self.every_stream_refused, self.unavailable_streams, 'PoolWithheld')
 
     @property
     def total(self) -> int:
@@ -326,7 +518,23 @@ class PoolWithheld:
         return sum(self.by_source.values())
 
     def render(self) -> str | None:
-        """Render the prompt block, or ``None`` when nothing was withheld."""
+        """Render the prompt block, or ``None`` when nothing was withheld or failed."""
+        blocks = [
+            block
+            for block in (self._render_truncation(), self._render_unavailable())
+            if block is not None
+        ]
+        return '\n'.join(blocks) if blocks else None
+
+    def _render_unavailable(self) -> str | None:
+        if not self.unavailable_streams:
+            return None
+        return '\n'.join(
+            f'stream {name} unavailable: absence is not proof of no overlap'
+            for name in self.unavailable_streams
+        )
+
+    def _render_truncation(self) -> str | None:
         if self.total == 0:
             return None
         payload: dict[str, object] = {
@@ -355,6 +563,27 @@ class PoolWithheld:
 POOL_SOURCES: Final = ('anchor', 'sibling', 'module', 'embedding', 'dependency')
 
 
+def _require_pool_streams(names: tuple[str, ...], owner: str) -> None:
+    """Refuse any corpus-stream name outside :data:`POOL_SOURCES`."""
+    unknown = [name for name in names if name not in POOL_SOURCES]
+    if unknown:
+        raise ValueError(
+            f'{owner}.unavailable_streams names unknown streams {unknown!r}; '
+            f'valid streams are {list(POOL_SOURCES)!r}'
+        )
+
+
+def _require_refusal_census(
+    every_stream_refused: bool, unavailable_streams: tuple[str, ...], owner: str,
+) -> None:
+    """Refuse an ``every_stream_refused`` census that names no refused stream."""
+    if every_stream_refused and not unavailable_streams:
+        raise ValueError(
+            f'{owner}.every_stream_refused requires the refused streams in unavailable_streams, '
+            f'got unavailable_streams={unavailable_streams!r}'
+        )
+
+
 def empty_pool_sizes() -> dict[str, int]:
     """Per-source pool sizes of a decision reached without a corpus."""
     return dict.fromkeys(POOL_SOURCES, 0)
@@ -368,12 +597,14 @@ class PoolEntry:
     title: str
     description: str
     details: str
-    files_to_modify: list[str]
+    files: list[str]
     module_keys: list[str]
     status: str
     priority: str
     source: str  # one of POOL_SOURCES
     combine_eligible: bool
+    item_count: int = 0
+    declared_scope: DeclaredScope | None = None
 
     def render(self, desc_cap: int, details_cap: int) -> str:
         """Render this entry as a human-readable block for the LLM prompt.
@@ -383,29 +614,190 @@ class PoolEntry:
         """
         desc = clip_for_prompt(self.description, desc_cap)
         det = clip_for_prompt(self.details, details_cap)
-        files = ', '.join(self.files_to_modify) if self.files_to_modify else '(none)'
+        files = ', '.join(self.files) if self.files else '(none)'
         return (
             f'[Task {self.task_id}] status={self.status} priority={self.priority} '
-            f'source={self.source} combine_eligible={self.combine_eligible}\n'
+            f'source={self.source} combine_eligible={self.combine_eligible} '
+            f'followup_items={self.item_count}\n'
             f'  title: {self.title}\n'
             f'  description: {desc}\n'
             f'  details: {det}\n'
-            f'  files_to_modify: {files}'
+            f'  files: {files}\n'
+            f'  declared_scope: {render_declared_scope(self.declared_scope)}'
         )
 
 
-def embedding_text(title: str, description: str, files_to_modify: list[str]) -> str:
-    """Compose the text every curator corpus embedding is computed over.
+# How an absent stamp reads to the LLM: no information, never 'undeclared' (PRD §4.2). The pack
+# judge renders the same word, since both prompts share task_curator.py::_CURATOR_HEURISTICS.
+UNSTAMPED_BAND: Final = 'unstamped'
+
+
+def render_declared_scope(scope: DeclaredScope | None) -> str:
+    """The one rendering of a declared-scope stamp, for pool entries and candidates alike."""
+    if scope is None:
+        return UNSTAMPED_BAND
+    return f'{scope.band} (files={scope.files}, text_chars={scope.text_chars}, basis={scope.basis})'
+
+
+def _warn_discarded(key: str, error: object) -> None:
+    """The ``task_metadata.schema_warning`` census line for one unreadable stored key."""
+    logger.warning(
+        'task_metadata.schema_warning source=curator_types key=%s error=%s; value discarded',
+        key,
+        error,
+    )
+
+
+def declared_scope_of(metadata: Mapping[str, Any]) -> DeclaredScope | None:
+    """The stored stamp as its record; None when it is absent, and with a census line when invalid."""
+    stored = metadata.get(DECLARED_SCOPE_METADATA_KEY)
+    if stored is None:
+        return None
+    if not isinstance(stored, Mapping):
+        _warn_discarded(DECLARED_SCOPE_METADATA_KEY, f'not an object (type={type(stored).__name__})')
+        return None
+    try:
+        return DeclaredScope.model_validate(stored)
+    except ValueError as exc:
+        _warn_discarded(DECLARED_SCOPE_METADATA_KEY, exc)
+        return None
+
+
+def followup_items_of(metadata: Mapping[str, Any]) -> tuple[FollowupItem, ...]:
+    """``metadata.followup_items`` as items; () when absent, and with a census line when malformed.
+
+    The curator's one reading of a stored list: ``CandidateTask.items`` and ``PoolEntry.item_count``
+    both come from here, so the candidate and pool sides read a list alike.
+    """
+    try:
+        return read_items(metadata)
+    except FollowupBundleInvalid as exc:
+        _warn_discarded(FOLLOWUP_ITEMS_METADATA_KEY, exc)
+        return ()
+
+
+def defects_of(metadata: Mapping[str, Any]) -> tuple[DefectDeclaration, ...]:
+    """``metadata.defects`` as declarations; () when absent, and with a census line when malformed."""
+    if DEFECTS_METADATA_KEY not in metadata:
+        return ()
+    stored = metadata[DEFECTS_METADATA_KEY]
+    if not isinstance(stored, list):
+        _warn_discarded(DEFECTS_METADATA_KEY, f'not a list (type={type(stored).__name__})')
+        return ()
+    try:
+        declarations = tuple(DefectDeclaration.model_validate(entry) for entry in stored)
+        require_unique_refs(declarations)
+    except ValueError as exc:
+        _warn_discarded(DEFECTS_METADATA_KEY, exc)
+        return ()
+    return declarations
+
+
+_SPAWNED_FROM_METADATA_KEY: Final = 'spawned_from'
+
+
+def spawned_from_of(metadata: Mapping[str, Any]) -> str | None:
+    """``metadata.spawned_from`` as :func:`spawned_from_id` reads it, with a census line when a stored value names no task."""
+    stored = metadata.get(_SPAWNED_FROM_METADATA_KEY)
+    parent_id = spawned_from_id(stored)
+    if stored is not None and parent_id is None:
+        _warn_discarded(_SPAWNED_FROM_METADATA_KEY, f'names no task (type={type(stored).__name__})')
+    return parent_id
+
+
+def item_count_of(metadata: Mapping[str, Any]) -> int:
+    """How many items :func:`followup_items_of` reads from *metadata*."""
+    return len(followup_items_of(metadata))
+
+
+# text-embedding-3-* accept 8,192 tokens, and a byte-level BPE token covers at
+# least one UTF-8 byte, so text of at most this many bytes is at most this many
+# tokens whatever it contains.
+EMBEDDING_INPUT_MAX_BYTES: Final = 8_000
+
+# The event a cut embedding input logs: see clip_for_embedding.
+EMBEDDING_INPUT_CLIPPED_EVENT: Final = 'curator_types.embedding_input_clipped'
+
+
+def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
+    """Cut *text* to at most ``EMBEDDING_INPUT_MAX_BYTES`` UTF-8 bytes, never splitting a character.
+
+    The one bound every curator embedding input goes through: stored and query
+    vectors are comparable only if both sides are cut alike. Never raises, and
+    always drops a lone surrogate, which UTF-8 cannot encode and the OpenAI
+    client refuses before sending, however short the text.
+
+    A cut emits one ``EMBEDDING_INPUT_CLIPPED_EVENT`` census fact naming
+    *subject*, so the cut population is measurable. It counts bytes, never
+    characters: ``utils/clip_disclosure.py::clip_text`` cuts characters and
+    would lose the guarantee that the bytes bound the tokens.
+    """
+    encoded = text.encode('utf-8', 'ignore')
+    if len(encoded) <= EMBEDDING_INPUT_MAX_BYTES:
+        return encoded.decode('utf-8')
+    clipped = encoded[:EMBEDDING_INPUT_MAX_BYTES].decode('utf-8', 'ignore')
+    before = len(encoded)
+    kept = len(clipped.encode('utf-8'))
+    logger.info(
+        '%s subject=%s bytes_before=%d bytes_kept=%d',
+        EMBEDDING_INPUT_CLIPPED_EVENT,
+        subject,
+        before,
+        kept,
+        extra={'subject': subject, 'bytes_before': before, 'bytes_kept': kept},
+    )
+    return clipped
+
+
+def embedding_text(
+    title: str, description: str, files: list[str], *, subject: str | None = None,
+) -> str:
+    """Compose the text every curator corpus embedding is computed over, bounded by :func:`clip_for_embedding`.
 
     Single owner: a caller comparing cosine scores against stored tasks must
-    compose its query with this, or the scores are not comparable.
+    compose its query with this, or the scores are not comparable. *subject*
+    names the input in the cut census fact.
     """
     parts = [title]
     if description:
         parts.append(description)
-    if files_to_modify:
-        parts.append('\n'.join(files_to_modify))
-    return '\n\n'.join(parts)
+    if files:
+        parts.append('\n'.join(files))
+    return clip_for_embedding('\n\n'.join(parts), subject=subject)
+
+
+def stored_task_title(task: Mapping[str, Any]) -> str:
+    """The stripped title of a stored task dict; '' when it has none."""
+    return str(task.get('title', '') or '').strip()
+
+
+def stored_task_files(task: Mapping[str, Any]) -> list[str]:
+    """The files a stored task dict declares.
+
+    Two arms, one path-list rule (:func:`shared.declared_files.declared_paths`:
+    a str is one path, a list or tuple its non-blank str entries, any other
+    value none). A task in the curator's wire shape carries
+    :data:`CURATOR_FILES_FIELD` at top level, and that value is read. Otherwise
+    the task's metadata is read through
+    :func:`shared.declared_files.declared_files`.
+    """
+    files = task.get(CURATOR_FILES_FIELD)
+    if files is None:
+        return list(declared_files(task.get('metadata')))
+    return list(declared_paths(files))
+
+
+def stored_task_embedding_text(task: Mapping[str, Any]) -> str | None:
+    """The corpus embedding text of a stored task dict; None for an untitled task."""
+    title = stored_task_title(task)
+    if not title:
+        return None
+    return embedding_text(
+        title,
+        str(task.get('description', '') or ''),
+        stored_task_files(task),
+        subject=str(task.get('id', '') or ''),
+    )
 
 
 def clip_for_prompt(text: str, cap: int) -> str:
@@ -429,13 +821,25 @@ def clip_for_prompt(text: str, cap: int) -> str:
     return elide_text(text, cap, field='curator_prompt').text
 
 
+def is_combine_eligible(task: Mapping[str, Any]) -> bool:
+    """The single combine-eligibility predicate over a stored task row.
+
+    Called from BOTH the curator's selection snapshot
+    (``task_curator.py::_to_pool_entry``) and the interceptor's execution-time
+    combine guard (``task_interceptor.py::TaskInterceptor._execute_combine``).
+    A follow-up holder is never a combine target (PRD §4.3, decision 10), and it
+    stays pending forever, so the status axis alone never refuses it.
+    """
+    return is_combine_eligible_status(str(task.get('status') or '')) and not is_holder(task)
+
+
 def is_combine_eligible_status(status: str) -> bool:
     """Single source of truth for combine STATUS eligibility (task 4035).
 
-    Called from BOTH the curator's selection snapshot
-    (``_to_pool_entry.combine_eligible``) and the interceptor's
-    execution-time combine guard (``_execute_combine``). Keeping one
-    definition is the point: the two sites previously hand-copied
+    Reached through :func:`is_combine_eligible` from BOTH the curator's
+    selection snapshot (``_to_pool_entry.combine_eligible``) and the
+    interceptor's execution-time combine guard (``_execute_combine``).
+    Keeping one definition is the point: the two sites previously hand-copied
     ``status == 'pending'`` and silently diverged, letting 20.2% of combines
     land on non-pending targets mid-planning.
 

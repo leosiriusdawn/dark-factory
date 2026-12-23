@@ -10,7 +10,9 @@ in a second hand-written copy for exactly the reason the five command-parsing
 copies below did, and the same rule applies to both. Everything in the WHY IT
 EXISTS and IMPORT ME sections is written about the command helpers, but is meant
 about this module. Since task 5769 it also holds :func:`marked_body`, the
-slug-keyed form of that extraction.
+slug-keyed form of that extraction, since task 6883
+:func:`marked_bullet_command`, its labelled-bullet command form, and since task
+9244 :func:`marked_table_rows`, its markdown-table form.
 
 WHY IT EXISTS. A trio of command-parsing helpers — pick the ``&&`` segment that
 invokes the checker, extract that checker's positional targets, decide whether a
@@ -619,6 +621,10 @@ def marked_span(
 _AFTER_THE_OPENING_COMMENT = re.compile(r"\A.*?-->(.*)\Z", re.DOTALL)
 
 
+def _slug_markers(slug: str) -> tuple[str, str]:
+    return f"<!-- {slug}:begin", f"<!-- {slug}:end -->"
+
+
 def marked_body(text: str, *, slug: str, source: str, label: str, task: str) -> str:
     """The body of the ``<!-- {slug}:begin ... -->`` / ``<!-- {slug}:end -->`` span.
 
@@ -629,13 +635,90 @@ def marked_body(text: str, *, slug: str, source: str, label: str, task: str) -> 
     non-blank assertion. The body is returned verbatim: comment and whitespace
     policy belong to the caller.
     """
+    begin, end = _slug_markers(slug)
     return marked_span(
         text,
-        begin=f"<!-- {slug}:begin",
-        end=f"<!-- {slug}:end -->",
+        begin=begin,
+        end=end,
         pattern=_AFTER_THE_OPENING_COMMENT,
         what="body after the closed opening-marker comment",
         source=source,
         label=label,
         task=task,
     )
+
+
+def marked_bullet_command(
+    text: str, *, slug: str, bullet_label: str, source: str, task: str
+) -> str:
+    """The inline-code command on the ``- **{bullet_label}**:`` bullet in *slug*'s span.
+
+    Keyed on the label, not on backticks, so inline code in the opener comment
+    is never extracted. Every malformed span raises through :func:`marked_span`.
+    Unlike it, the command is returned stripped: every caller executes or
+    tokenises it.
+    """
+    begin, end = _slug_markers(slug)
+    return marked_span(
+        text,
+        begin=begin,
+        end=end,
+        pattern=re.compile(r"- \*\*" + re.escape(bullet_label) + r"\*\*: `([^`]+)`"),
+        what=f"`- **{bullet_label}**: <command>` bullet",
+        source=source,
+        label=f"the {bullet_label!r} command",
+        task=task,
+    ).strip()
+
+
+_TABLE_SEPARATOR = re.compile(r"^\|[\s:|-]+\|$")
+
+
+def marked_table_rows(
+    text: str, *, slug: str, source: str, label: str, task: str
+) -> list[tuple[str, ...]]:
+    """The body rows of the markdown table in *slug*'s span, as stripped cells.
+
+    The header is found by position, the one pipe row before the separator line,
+    so it and the separator are dropped and every other row reaches the caller,
+    in document order, outer pipes removed and each cell stripped. A body row
+    with no inline code is still a row. Every malformed span raises through
+    :func:`marked_body`. Here, the span must hold exactly one separator line
+    with exactly one header row above it: a second table's header and separator
+    would otherwise reach the caller as body rows, and a row above the header
+    would vanish with it. A span with no body row raises too. Which cell is the
+    key column, and what it may hold, belong to the caller.
+    """
+    body = marked_body(text, slug=slug, source=source, label=label, task=task)
+    begin, _ = _slug_markers(slug)
+    pipe_lines = [
+        line.strip() for line in body.splitlines() if line.strip().startswith("|")
+    ]
+    separators = [
+        index for index, line in enumerate(pipe_lines) if _TABLE_SEPARATOR.match(line)
+    ]
+    assert len(separators) == 1, (
+        f"expected exactly one markdown table separator line inside the "
+        f"{begin!r} span in {source}, found {len(separators)} (task {task}). "
+        f"The span must hold one markdown table: {label}. With none there is "
+        f"no table; with two, the second table's header and separator would "
+        f"be read as body rows of the first."
+    )
+    header_rows = separators[0]
+    assert header_rows == 1, (
+        f"expected exactly one header row above the table separator inside the "
+        f"{begin!r} span in {source}, found {header_rows} (task {task}). The "
+        f"span must hold one markdown table, {label}, whose first pipe row is "
+        f"its header. A pipe row above the header is not a table row, so it "
+        f"would be dropped with the header; move it below the separator."
+    )
+    rows = [
+        tuple(cell.strip() for cell in line.strip("|").split("|"))
+        for line in pipe_lines[header_rows + 1 :]
+    ]
+    assert rows, (
+        f"the table inside the {begin!r} span in {source} has no body row "
+        f"(task {task}). The span must hold one markdown table, {label}, and "
+        f"an empty one pins nothing."
+    )
+    return rows

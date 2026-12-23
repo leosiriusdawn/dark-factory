@@ -44,6 +44,7 @@ from orchestrator.offline_lane_episode_state import (
     unconfirmable_node,
 )
 from orchestrator.offline_lane_records import FailureRecord, PassRecord, RunRecord
+from orchestrator.offline_lane_starvation import explained_by_starvation
 
 LANE_RUNNER = 'local'
 NUMERIC_UNNAMED_CLEAR = 'numeric_leg_cleared_unnamed'
@@ -119,16 +120,23 @@ def _by_reason(nodes: Sequence[str], observation: PassObservation) -> dict[str, 
 
 
 def _confirmed(outcome: Confirmed, stamp: _PassStamp) -> Iterator[FlakeSuppression]:
+    """One suppression per verdict *outcome* names, and the numeric leg's unnamed clear.
+
+    The numeric leg names its clears only through reify's outcome record
+    (``offline_lane_confirm.py::_confirm_numeric``).  An older reify writes none, so its
+    confirm names no test and is still recorded as the unnamed clear, as before.
+    """
     observation = stamp.observation
     reproduced = _named(outcome.reproduced, observation)
     cleared = _named(outcome.cleared, observation)
+    inconclusive = _named(outcome.inconclusive, observation)
     if reproduced:
         yield stamp.suppression(FlakeVerdict.fails_in_isolation, reproduced)
     if cleared:
         yield stamp.suppression(FlakeVerdict.passes_in_isolation, cleared)
-    for reason, nodes in _by_reason(_named(outcome.inconclusive, observation), observation).items():
+    for reason, nodes in _by_reason(inconclusive, observation).items():
         yield stamp.suppression(FlakeVerdict.unconfirmable, nodes, reason)
-    if outcome.mode is ConfirmMode.LEG_NATIVE and not reproduced:
+    if outcome.mode is ConfirmMode.LEG_NATIVE and not (reproduced or cleared or inconclusive):
         yield stamp.suppression(FlakeVerdict.unconfirmable, (), NUMERIC_UNNAMED_CLEAR)
 
 
@@ -191,14 +199,25 @@ class DebtDecision(StrEnum):
     COVERED = 'covered'
     UNDECIDED = 'undecided'
     NEVER = 'never'
+    STARVED = 'starved'
 
 
 def debt_decision(
-    node: str, command: str, episode: Episode | None, covering: CoveringStatuses,
+    node: str,
+    command: str,
+    episode: Episode | None,
+    covering: CoveringStatuses,
+    *,
+    evidence: Sequence[RunRecord | None],
 ) -> DebtDecision:
-    """ELIGIBLE unless a live fix task covers *node*: COVERED when its read status is open or deferred, UNDECIDED when unreadable."""
+    """ELIGIBLE unless a live fix task covers *node*: COVERED when its read status is open or deferred, UNDECIDED when unreadable.
+
+    STARVED, before any covering read, when starvation of the lane explains every run of *evidence* that failed *node*.
+    """
     if node in (unconfirmable_node(command), UNKNOWN_TEST_ID):
         return DebtDecision.NEVER
+    if explained_by_starvation(node, evidence):
+        return DebtDecision.STARVED
     task_id = None if episode is None else episode.covering_task_id
     if episode is None or task_id is None or episode.binding_swallowed:
         return DebtDecision.ELIGIBLE

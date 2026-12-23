@@ -25,6 +25,8 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'memory_eval_transcript_corpus.py'
 FIXTURE_ARCHIVE = Path(__file__).parent / 'fixtures' / 'transcript_corpus'
 

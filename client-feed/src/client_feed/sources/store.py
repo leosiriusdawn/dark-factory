@@ -8,6 +8,8 @@ from contextlib import contextmanager, suppress
 from enum import StrEnum
 from pathlib import Path
 
+from shared.tasks_db_readonly import SqliteStore, TaskDbProblem, TaskDbUnreadable, connect_ro
+
 from client_feed.contract import Source
 
 
@@ -28,16 +30,26 @@ class StoreReadError(Exception):
 
 
 @contextmanager
-def read_only(root: Path, db_path: Path, *, source: Source) -> Iterator[sqlite3.Connection]:
-    """A query-only connection to `db_path` under `root`, every query in the block reading one snapshot."""
+def read_only(
+    root: Path, db_path: Path, *, source: Source, store: SqliteStore
+) -> Iterator[sqlite3.Connection]:
+    """A query-only connection to `db_path` under `root`, every query in the block reading one snapshot.
+
+    It opens through shared/src/shared/tasks_db_readonly.py::connect_ro as *store*; a refusal's detail
+    is its structured reason, never its message, which names the absolute path.
+    """
     relpath = db_path.relative_to(root)
-    if not db_path.is_file():
-        raise StoreReadError(
-            source=source, relpath=relpath, problem=StoreProblem.MISSING, detail='no such file'
-        )
     try:
-        conn = sqlite3.connect(f'{db_path.absolute().as_uri()}?mode=ro', uri=True, timeout=5)
-    except sqlite3.Error as exc:
+        conn = connect_ro(db_path, store=store)
+    except TaskDbUnreadable as exc:
+        if exc.reason is TaskDbProblem.ABSENT:
+            raise StoreReadError(
+                source=source, relpath=relpath, problem=StoreProblem.MISSING, detail='no such file'
+            ) from exc
+        raise StoreReadError(
+            source=source, relpath=relpath, problem=StoreProblem.UNREADABLE, detail=exc.reason.value
+        ) from exc
+    except (sqlite3.Error, OSError) as exc:
         raise StoreReadError(
             source=source, relpath=relpath, problem=StoreProblem.UNREADABLE, detail=str(exc)
         ) from exc

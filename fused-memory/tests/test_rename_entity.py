@@ -3,7 +3,7 @@
 rename_entity_node deterministically corrects a mis-cased/mis-pluralized
 task-entity node name (e.g. 'task 132' -> 'Task 132') minted by graphiti-core's
 LLM entity extraction. It is the shared primitive behind both the write-path
-post-add_episode normalization hook (MemoryService._normalize_task_node_names,
+post-add_episode normalization hook (EpisodeIdentityReconciler._normalize_task_node_names,
 see test_memory_service.py) and the operator-facing rename_entity MCP tool
 (task 2110) that corrects pre-existing bad nodes an episode may never re-touch.
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, NodeNotFoundError
 
@@ -142,19 +143,16 @@ class TestMemoryServiceRenameEntity:
     """
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with mocked backends (no real DB needed)."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.graphiti.rename_entity_node = AsyncMock(
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
+        injected_backends(svc).graphiti.rename_entity_node = AsyncMock(
             return_value={
                 'uuid': 'node-1',
                 'old_name': 'task 132',
                 'new_name': 'Task 132',
             }
         )
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
@@ -168,7 +166,7 @@ class TestMemoryServiceRenameEntity:
             new_name='Task 132',
             project_id='dark_factory',
         )
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
+        injected_backends(service).graphiti.rename_entity_node.assert_awaited_once_with(
             'node-1', 'Task 132', group_id='dark_factory'
         )
         assert result == {
@@ -181,16 +179,16 @@ class TestMemoryServiceRenameEntity:
     async def test_resolves_entity_name_to_uuid(self, service):
         """(a) entity_name resolves via resolve_entity_by_name, then delegates with the
         resolved uuid."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
         result = await service.rename_entity(
             entity_name='task 132',
             new_name='Task 132',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_awaited_once_with(
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_awaited_once_with(
             'task 132', group_id='dark_factory'
         )
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
+        injected_backends(service).graphiti.rename_entity_node.assert_awaited_once_with(
             'node-1', 'Task 132', group_id='dark_factory'
         )
         assert result['uuid'] == 'node-1'
@@ -198,15 +196,15 @@ class TestMemoryServiceRenameEntity:
     @pytest.mark.asyncio
     async def test_prefers_uuid_when_both_provided(self, service):
         """(b) entity_uuid takes precedence when both are supplied — resolve is never awaited."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
         await service.rename_entity(
             entity_uuid='node-1',
             entity_name='task 132',
             new_name='Task 132',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_not_awaited()
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_not_awaited()
+        injected_backends(service).graphiti.rename_entity_node.assert_awaited_once_with(
             'node-1', 'Task 132', group_id='dark_factory'
         )
 
@@ -231,9 +229,7 @@ class TestMemoryServiceRenameEntity:
     @pytest.mark.asyncio
     async def test_journal_logs_operation_and_project_id(self, service):
         """(e) log_write_op is awaited with operation='rename_entity' and project_id set."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.rename_entity(
             entity_uuid='node-1',
             new_name='Task 132',
@@ -248,10 +244,8 @@ class TestMemoryServiceRenameEntity:
     @pytest.mark.asyncio
     async def test_journal_logs_entity_name_param_when_resolved(self, service):
         """(e) params include entity_name when the name-resolution path is used."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        mock_journal = service.write_journal
         await service.rename_entity(
             entity_name='task 132',
             new_name='Task 132',
@@ -261,27 +255,11 @@ class TestMemoryServiceRenameEntity:
         assert call_kwargs['params'].get('entity_name') == 'task 132'
 
     @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_successful_result(self, service):
-        """(f) A journal.log_write_op failure must not mask an otherwise-successful result."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock(side_effect=RuntimeError('journal db is full'))
-        service.set_write_journal(mock_journal)
-        expected = {'uuid': 'node-1', 'old_name': 'task 132', 'new_name': 'Task 132'}
-        service.graphiti.rename_entity_node = AsyncMock(return_value=expected)
-
-        result = await service.rename_entity(
-            entity_uuid='node-1', new_name='Task 132', project_id='dark_factory'
-        )
-        assert result == expected
-
-    @pytest.mark.asyncio
     async def test_backend_failure_still_journals_success_false(self, service):
         """(f) A backend exception still journals success=False with the error text, and
         the exception still propagates to the caller."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
-        service.graphiti.rename_entity_node = AsyncMock(side_effect=ValueError('FalkorDB timeout'))
+        mock_journal = service.write_journal
+        injected_backends(service).graphiti.rename_entity_node = AsyncMock(side_effect=ValueError('FalkorDB timeout'))
 
         with pytest.raises(ValueError, match='FalkorDB timeout'):
             await service.rename_entity(

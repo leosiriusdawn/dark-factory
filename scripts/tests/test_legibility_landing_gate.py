@@ -18,6 +18,8 @@ from legibility import config, landing_gate
 
 from df_pytest_isolation import read_leaked_pid, wait_pid_gone
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 GateStatus = landing_gate.GateStatus
 
 
@@ -230,3 +232,12 @@ def test_a_head_that_cannot_be_read_did_not_run_and_launches_nothing(tmp_path: P
     assert runner.calls == 0
     assert verdict.status is GateStatus.DID_NOT_RUN
     assert "could not read HEAD" in verdict.describe()
+
+
+def test_a_merge_queue_verdict_passes_and_says_the_target_merge_gate_verifies_it() -> None:
+    verdict = landing_gate.GateVerdict(GateStatus.MERGE_QUEUE)
+
+    assert verdict.passed is True
+    described = verdict.describe()
+    assert "merge gate" in described
+    assert "not run here" in described

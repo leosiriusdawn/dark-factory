@@ -1,13 +1,17 @@
 """Facts read from the orchestrator's runs.db: a batched cursor over events.id, and stateless whole-store readers.
 
-Each payload is built inside SQLite from its model's field names, so the `data` blob is never selected whole.
+Rows come from the shared runs.db read model (shared/src/shared/runs_read/), run on one snapshot per reader.
+Each payload model sees only its own field names, read from the decoded row's data, so no other key reaches it.
+A row the read model cannot decode refuses the read: its MalformedEventRow becomes an unreadable StoreReadError
+naming the row, so the events source degrades for the pass while the other sources still publish.
 """
 
 from __future__ import annotations
 
 import math
-import re
-from collections.abc import Callable, Iterable, Mapping
+import sqlite3
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -18,12 +22,16 @@ from typing import Any, Final, Self, TypeVar
 from pydantic import (
     BaseModel,
     ConfigDict,
-    JsonValue,
     StrictBool,
     ValidationError,
     model_validator,
 )
 from shared.project_layout import runs_db
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow, MalformedEventRow, events_of_any_type, events_of_types
+from shared.runs_read.query import run_query
+from shared.runs_read.task_results import review_cycle_totals
+from shared.tasks_db_readonly import SqliteStore
 
 from client_feed.contract import (
     NOT_RECORDED,
@@ -35,24 +43,8 @@ from client_feed.contract import (
     Source,
     VerifyKind,
 )
-from client_feed.sources.store import read_only
-
-
-class StoreEventType(StrEnum):
-    """The producer's spellings this module reads: orchestrator/src/orchestrator/event_store.py::EventType."""
-
-    MERGE_FINALIZED = 'merge_finalized'
-    TRAIN_MERGED = 'train_merged'
-    MERGE_VERIFY = 'merge_verify'
-    WORKFLOW_VERIFY = 'workflow_verify'
-    PHASE_ENTER = 'phase_enter'
-    PHASE_EXIT = 'phase_exit'
-    SCHEDULER_PAUSED = 'scheduler_paused'
-    SCHEDULER_RESUMED = 'scheduler_resumed'
-    SCHEDULER_PAUSE_RESTORED = 'scheduler_pause_restored'
-    ESCALATION_CREATED = 'escalation_created'
-    ESCALATION_RESOLVED = 'escalation_resolved'
-    REVIEW_COMPLETED = 'review_completed'
+from client_feed.sources.store import StoreProblem, StoreReadError, read_only
+from client_feed.sources.task_id import task_id_of
 
 
 class SkipReason(StrEnum):
@@ -96,7 +88,7 @@ class SkippedRow:
     """A row of a mapped type that could not be projected; reported so it neither vanishes nor stalls the cursor."""
 
     event_id: int
-    event_type: StoreEventType
+    event_type: EventType
     reason: SkipReason
 
 
@@ -146,29 +138,8 @@ class _WorkflowVerify(_Payload):
     tip_sha: CommitSha | None
 
 
-def _payload_sql(model: type[_Payload]) -> str:
-    """The SQL building `model`'s keys from `data`, or NULL when `data` is not JSON; field names are identifiers."""
-    pairs = ', '.join(f"'{name}', json(data -> '$.{name}')" for name in model.model_fields)
-    return f'CASE WHEN json_valid(data) THEN json_object({pairs}) END'
-
-
-_TASK_ID: Final = re.compile(r'[0-9]+')
-
-
-def _task_id(text: str | None) -> int | None:
-    """The positive integer a TEXT task_id spells in decimal digits, else None."""
-    if text is None or not _TASK_ID.fullmatch(text):
-        return None
-    value = int(text)
-    return value if value >= 1 else None
-
-
-def _instant(text: str) -> datetime | None:
-    """The UTC instant an ISO timestamp names, or None when it is unparseable or carries no offset."""
-    try:
-        value = datetime.fromisoformat(text)
-    except (TypeError, ValueError):
-        return None
+def _instant(value: datetime) -> datetime | None:
+    """The UTC instant `value` names, or None when it carries no offset."""
     return None if value.utcoffset() is None else value.astimezone(UTC)
 
 
@@ -188,7 +159,7 @@ def _merge_finalized(row: _Row, payload: _MergeFinalized) -> LandedCommit | None
 
 
 def _train_merged(row: _Row, payload: _TrainMerged) -> LandedCommit:
-    members = (_task_id(member) for member in payload.member_task_ids)
+    members = (task_id_of(member) for member in payload.member_task_ids)
     return LandedCommit(
         event_id=row.event_id,
         at=row.at,
@@ -238,95 +209,73 @@ class _StreamType:
     read: Callable[[_Row, Any], StreamEvent | None]
 
 
-_STREAM: Final[Mapping[StoreEventType, _StreamType]] = MappingProxyType({
-    StoreEventType.MERGE_FINALIZED: _StreamType(_MergeFinalized, _merge_finalized),
-    StoreEventType.TRAIN_MERGED: _StreamType(_TrainMerged, _train_merged),
-    StoreEventType.MERGE_VERIFY: _StreamType(_MergeVerify, _merge_verify),
-    StoreEventType.WORKFLOW_VERIFY: _StreamType(_WorkflowVerify, _workflow_verify),
-    StoreEventType.PHASE_ENTER: _StreamType(None, _phase_change(entered=True)),
-    StoreEventType.PHASE_EXIT: _StreamType(None, _phase_change(entered=False)),
+_STREAM: Final[Mapping[EventType, _StreamType]] = MappingProxyType({
+    EventType.merge_finalized: _StreamType(_MergeFinalized, _merge_finalized),
+    EventType.train_merged: _StreamType(_TrainMerged, _train_merged),
+    EventType.merge_verify: _StreamType(_MergeVerify, _merge_verify),
+    EventType.workflow_verify: _StreamType(_WorkflowVerify, _workflow_verify),
+    EventType.phase_enter: _StreamType(None, _phase_change(entered=True)),
+    EventType.phase_exit: _StreamType(None, _phase_change(entered=False)),
 })
-
-
-def _placeholders(count: int) -> str:
-    return ', '.join('?' * count)
-
-
-@dataclass(frozen=True)
-class _Query:
-    sql: str
-    params: tuple[Any, ...]
-
-
-_Payloads = Mapping[StoreEventType, type[_Payload] | None]
-
-
-def _rows_of_types(columns: str, payloads: _Payloads, *, after_id: int = 0, limit: int = -1) -> _Query:
-    """`columns` plus each row's payload (NULL for a type without a model), in id order; -1 is no limit."""
-    with_payload = [(kind, model) for kind, model in payloads.items() if model is not None]
-    cases = ' '.join(f'WHEN ? THEN {_payload_sql(model)}' for _, model in with_payload)
-    payload = f'CASE event_type {cases} END' if with_payload else 'NULL'
-    return _Query(
-        f'SELECT {columns}, {payload} FROM events'
-        f' WHERE id > ? AND event_type IN ({_placeholders(len(payloads))}) ORDER BY id LIMIT ?',
-        (*(kind.value for kind, _ in with_payload), after_id, *(kind.value for kind in payloads), limit),
-    )
 
 
 _ModelT = TypeVar('_ModelT', bound=_Payload)
 
 
-def _validated(model: type[_ModelT], payload: str | None) -> _ModelT | None:
-    if payload is None:
-        return None
+def _validated(model: type[_ModelT], data: Mapping[str, object]) -> _ModelT | None:
+    """`model` validated from `data` restricted to its fields, an absent key read as null; None when invalid."""
     try:
-        return model.model_validate_json(payload)
+        return model.model_validate({name: data.get(name) for name in model.model_fields})
     except ValidationError:
         return None
 
 
-def _read(root: Path, *queries: _Query) -> tuple[list[tuple[Any, ...]], ...]:
-    """Every query's rows, all read from one snapshot of runs.db."""
-    with read_only(root, runs_db(root), source=Source.EVENTS) as conn:
-        return tuple(conn.execute(query.sql, query.params).fetchall() for query in queries)
+@contextmanager
+def _runs_snapshot(root: Path) -> Iterator[sqlite3.Connection]:
+    """One snapshot of runs.db: every query a reader runs in the block reads the same store state.
+
+    A row the read model refuses to decode reads as an unreadable store whose detail names the row
+    (shared/src/shared/runs_read/events.py::MalformedEventRow), so the publisher degrades the events
+    source loudly rather than the whole pass crashing on it.
+    """
+    db_path = runs_db(root)
+    with read_only(root, db_path, source=Source.EVENTS, store=SqliteStore.RUNS) as conn:
+        try:
+            yield conn
+        except MalformedEventRow as exc:
+            raise StoreReadError(
+                source=Source.EVENTS,
+                relpath=db_path.relative_to(root),
+                problem=StoreProblem.UNREADABLE,
+                detail=str(exc),
+            ) from exc
 
 
-def _projected(raw: tuple[Any, ...]) -> StreamEvent | SkippedRow | None:
-    event_id, timestamp, event_type, task_id, phase, payload = raw
-    kind = StoreEventType(event_type)
-    at = _instant(timestamp)
+def _projected(row: EventRow) -> StreamEvent | SkippedRow | None:
+    kind = EventType(row.event_type)
+    at = _instant(row.timestamp)
     if at is None:
-        return SkippedRow(event_id=event_id, event_type=kind, reason=SkipReason.BAD_TIMESTAMP)
+        return SkippedRow(event_id=row.id, event_type=kind, reason=SkipReason.BAD_TIMESTAMP)
     spec = _STREAM[kind]
     parsed = None
     if spec.payload is not None:
-        parsed = _validated(spec.payload, payload)
+        parsed = _validated(spec.payload, row.data)
         if parsed is None:
-            return SkippedRow(event_id=event_id, event_type=kind, reason=SkipReason.MALFORMED_PAYLOAD)
-    return spec.read(_Row(event_id=event_id, at=at, task_id=_task_id(task_id), phase=phase), parsed)
-
-
-_STREAM_PAYLOADS: Final[_Payloads] = MappingProxyType(
-    {kind: spec.payload for kind, spec in _STREAM.items()}
-)
+            return SkippedRow(event_id=row.id, event_type=kind, reason=SkipReason.MALFORMED_PAYLOAD)
+    return spec.read(_Row(event_id=row.id, at=at, task_id=task_id_of(row.task_id), phase=row.phase), parsed)
 
 
 def read_events(root: Path, *, after_id: int, limit: int) -> EventBatch:
     """Up to `limit` rows of the mapped types after `after_id`, projected in id order."""
     if limit < 1:
         raise ValueError(f'limit must be at least 1, got {limit}')
-    (rows,) = _read(
-        root,
-        _rows_of_types(
-            'id, timestamp, event_type, task_id, phase', _STREAM_PAYLOADS,
-            after_id=after_id, limit=limit,
-        ),
-    )
+    with _runs_snapshot(root) as conn:
+        rows = run_query(conn, events_of_types(_STREAM, after_id=after_id, limit=limit))
     projected = [_projected(row) for row in rows]
     return EventBatch(
         events=tuple(item for item in projected if isinstance(item, StreamEvent)),
         skipped=tuple(item for item in projected if isinstance(item, SkippedRow)),
-        cursor=rows[-1][0] if rows else after_id,
+        cursor=rows[-1].id if rows else after_id,
         has_more=len(rows) == limit,
     )
 
@@ -345,32 +294,30 @@ class _PauseRestored(_Payload):
     reasserted: StrictBool | None
 
 
-_SCHEDULER_PAYLOADS: Final[_Payloads] = MappingProxyType({
-    StoreEventType.SCHEDULER_PAUSED: None,
-    StoreEventType.SCHEDULER_RESUMED: None,
-    StoreEventType.SCHEDULER_PAUSE_RESTORED: _PauseRestored,
-})
-
-_NEWEST_TIMESTAMP: Final = _Query('SELECT timestamp FROM events ORDER BY id DESC LIMIT 1', ())
+_SCHEDULER_TYPES: Final = (
+    EventType.scheduler_paused,
+    EventType.scheduler_resumed,
+    EventType.scheduler_pause_restored,
+)
 
 
-def _scheduler_after(kind: StoreEventType, payload: str | None) -> SchedulerState:
+def _scheduler_after(kind: EventType, data: Mapping[str, object]) -> SchedulerState:
     """A restored pause ends only when the restart recorded that it declined to reassert it."""
-    if kind is StoreEventType.SCHEDULER_RESUMED:
+    if kind is EventType.scheduler_resumed:
         return SchedulerState.RUNNING
-    if kind is StoreEventType.SCHEDULER_PAUSE_RESTORED:
-        restored = _validated(_PauseRestored, payload)
+    if kind is EventType.scheduler_pause_restored:
+        restored = _validated(_PauseRestored, data)
         if restored is not None and restored.reasserted is False:
             return SchedulerState.RUNNING
     return SchedulerState.PAUSED
 
 
-def _scheduler_since(rows: list[tuple[Any, ...]]) -> tuple[SchedulerState, datetime | None]:
+def _scheduler_since(rows: list[EventRow]) -> tuple[SchedulerState, datetime | None]:
     scheduler, since = SchedulerState.RUNNING, None
-    for event_type, timestamp, payload in rows:
-        after = _scheduler_after(StoreEventType(event_type), payload)
+    for row in rows:
+        after = _scheduler_after(EventType(row.event_type), row.data)
         if after is not scheduler:
-            scheduler, since = after, _instant(timestamp)
+            scheduler, since = after, _instant(row.timestamp)
     return scheduler, since
 
 
@@ -378,11 +325,11 @@ def read_factory_status(root: Path, *, now: datetime) -> FactoryStatus:
     """The scheduler state folded from every pause and resume, and the quiet time since the newest row."""
     if now.utcoffset() is None:
         raise ValueError(f'now must be timezone-aware, got {now.isoformat()}')
-    changes, newest = _read(
-        root, _rows_of_types('event_type, timestamp', _SCHEDULER_PAYLOADS), _NEWEST_TIMESTAMP
-    )
+    with _runs_snapshot(root) as conn:
+        changes = run_query(conn, events_of_types(_SCHEDULER_TYPES))
+        newest = run_query(conn, events_of_any_type(newest_first=True, limit=1))
     scheduler, since = _scheduler_since(changes)
-    last_event_at = _instant(newest[0][0]) if newest else None
+    last_event_at = _instant(newest[0].timestamp) if newest else None
     idle_seconds = (
         None
         if last_event_at is None
@@ -393,100 +340,11 @@ def read_factory_status(root: Path, *, now: datetime) -> FactoryStatus:
     )
 
 
-@dataclass(frozen=True)
-class OpenEscalation:
-    escalation_id: str
-    level: int | None
-
-
-@dataclass(frozen=True)
-class OpenEscalations:
-    """Every escalation runs.db records as created and not yet resolved, by task."""
-
-    by_task: Mapping[int, tuple[OpenEscalation, ...]]
-
-    def levels(self, task_id: int) -> tuple[int | None, ...]:
-        """The recorded level of each of the task's open escalations, None where none is recorded."""
-        return tuple(escalation.level for escalation in self.by_task.get(task_id, ()))
-
-
-class _EscalationCreated(_Payload):
-    escalation_id: str | None
-    level: JsonValue
-
-
-class _EscalationResolved(_Payload):
-    escalation_id: str | None
-    escalation_ids: tuple[str, ...] | None
-
-
-_ESCALATION_PAYLOADS: Final[_Payloads] = MappingProxyType({
-    StoreEventType.ESCALATION_CREATED: _EscalationCreated,
-    StoreEventType.ESCALATION_RESOLVED: _EscalationResolved,
-})
-
-
-def _recorded_level(value: JsonValue) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-_Opened = dict[str, tuple[int, OpenEscalation]]
-
-
-def _closed_ids(resolved: _EscalationResolved, task_id: int | None, opened: _Opened) -> tuple[str, ...]:
-    """By id, else by the listed ids, else every open escalation of the resolving task."""
-    if resolved.escalation_id is not None:
-        return (resolved.escalation_id,)
-    if resolved.escalation_ids is not None:
-        return resolved.escalation_ids
-    return tuple(key for key, (owner, _) in opened.items() if task_id is not None and owner == task_id)
-
-
-def _apply_escalation(opened: _Opened, event_type: str, task_id: int | None, payload: str | None) -> None:
-    if event_type == StoreEventType.ESCALATION_CREATED:
-        created = _validated(_EscalationCreated, payload)
-        if created is not None and created.escalation_id is not None and task_id is not None:
-            level = _recorded_level(created.level)
-            opened[created.escalation_id] = (task_id, OpenEscalation(created.escalation_id, level))
-        return
-    resolved = _validated(_EscalationResolved, payload)
-    if resolved is not None:
-        for escalation_id in _closed_ids(resolved, task_id, opened):
-            opened.pop(escalation_id, None)
-
-
-def read_open_escalations(root: Path) -> OpenEscalations:
-    """The open escalations left by replaying every created and resolved row in id order."""
-    (rows,) = _read(root, _rows_of_types('event_type, task_id', _ESCALATION_PAYLOADS))
-    opened: _Opened = {}
-    for event_type, task_id, payload in rows:
-        _apply_escalation(opened, event_type, _task_id(task_id), payload)
-    by_task: dict[int, tuple[OpenEscalation, ...]] = {}
-    for owner, escalation in opened.values():
-        by_task[owner] = (*by_task.get(owner, ()), escalation)
-    return OpenEscalations(by_task=MappingProxyType(by_task))
-
-
 class _ReviewCompleted(_Payload):
     cycle: NonNegativeInt
     blocking_count: NonNegativeInt
     suggestion_count: NonNegativeInt
     by_category: dict[str, NonNegativeInt]
-
-
-def _review_queries(task_ids: tuple[str, ...]) -> tuple[_Query, _Query]:
-    marks = _placeholders(len(task_ids))
-    reviews = _Query(
-        f'SELECT task_id, {_payload_sql(_ReviewCompleted)} FROM events'
-        f' WHERE event_type = ? AND task_id IN ({marks}) ORDER BY id',
-        (StoreEventType.REVIEW_COMPLETED.value, *task_ids),
-    )
-    cycles = _Query(
-        f'SELECT task_id, SUM(review_cycles) FROM task_results'
-        f' WHERE task_id IN ({marks}) GROUP BY task_id',
-        task_ids,
-    )
-    return reviews, cycles
 
 
 def _review_counts(newest: _ReviewCompleted | None, cycles_total: int) -> ReviewCounts | NotRecorded:
@@ -508,13 +366,16 @@ def read_review_counts(
     requested = sorted(set(task_ids))
     if not requested:
         return {}
-    reviews, cycles = _read(root, *_review_queries(tuple(str(task_id) for task_id in requested)))
+    by_text = {str(task_id): task_id for task_id in requested}
+    with _runs_snapshot(root) as conn:
+        reviews = run_query(conn, events_of_types([EventType.review_completed], task_ids=list(by_text)))
+        cycles = run_query(conn, review_cycle_totals(list(by_text)))
     newest: dict[int, _ReviewCompleted] = {}
-    for task_id, payload in reviews:
-        parsed = _validated(_ReviewCompleted, payload)
+    for row in reviews:
+        parsed = _validated(_ReviewCompleted, row.data)
         if parsed is not None:
-            newest[int(task_id)] = parsed
-    totals = {int(task_id): total or 0 for task_id, total in cycles}
+            newest[by_text[row.task_id or '']] = parsed
+    totals = {by_text[text]: total or 0 for text, total in cycles.items()}
     return {
         task_id: _review_counts(newest.get(task_id), totals.get(task_id, 0)) for task_id in requested
     }

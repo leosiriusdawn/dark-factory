@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import redis.exceptions
@@ -51,19 +51,17 @@ from _falkor_index_doubles import (
     statements_read,
     statements_written,
 )
+from _graph_access_fake import FakeGraphAccess, wait_forever, with_backend_budgets
 
 from fused_memory.backends.falkor_indices import (
     IndexHeaderShapeError,
     IndexRecordShapeError,
+    StopwordGraphNameError,
     expected_index_set,
     plan_index_statements,
+    reject_stopword_graph_name,
 )
 from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
-
-
-def _wire(backend, graph) -> None:
-    """Point the backend's driver at *graph* — the seam ``_graph_for`` resolves through."""
-    backend._driver._get_graph = MagicMock(return_value=graph)
 
 
 class TestEnsureIndicesDiff:
@@ -81,8 +79,7 @@ class TestEnsureIndicesDiff:
         """
         expected = expected_index_set()
         graph = make_graph_mock(rows_for(expected), header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         result = await backend.ensure_indices(group_id='test')
 
@@ -101,8 +98,7 @@ class TestEnsureIndicesDiff:
         expected = expected_index_set()
         missing = expected - TRAP_PRESENT
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         result = await backend.ensure_indices(group_id='test')
 
@@ -122,8 +118,7 @@ class TestEnsureIndicesDiff:
         """Boundary test 2, mocked: created is spec-granular, so this is an equality."""
         expected = expected_index_set()
         graph = make_graph_mock([], header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         result = await backend.ensure_indices(group_id='test')
 
@@ -167,8 +162,7 @@ class TestPerStatementFailureIsolation:
         doomed_statement, doomed_specs = planned[len(planned) // 2]
 
         graph = self._failing_graph(make_graph_mock, rows_for(TRAP_PRESENT), doomed_statement)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         result = await backend.ensure_indices(group_id='test')
 
@@ -193,8 +187,7 @@ class TestPerStatementFailureIsolation:
         doomed_statement, _specs = planned[0]
 
         graph = self._failing_graph(make_graph_mock, rows_for(TRAP_PRESENT), doomed_statement)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         result = await backend.ensure_indices(group_id='test')
 
@@ -211,8 +204,7 @@ class TestPerStatementFailureIsolation:
         expected = expected_index_set()
         graph = make_graph_mock([], header=LIVE_HEADER)
         graph.query = AsyncMock(side_effect=RuntimeError('everything is broken'))
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         result = await backend.ensure_indices(group_id='test')
 
@@ -237,8 +229,7 @@ class TestNoOperationalBarrier:
         self, mock_config, make_backend, make_graph_mock,
     ):
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.ensure_indices(group_id='test')
 
@@ -271,8 +262,7 @@ class TestConcurrentProvisioningIsSerialized:
         expected = expected_index_set()
         planned = plan_index_statements(expected - TRAP_PRESENT)
         graph = StatefulGraph(TRAP_PRESENT)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         first, second = await asyncio.gather(
             backend.ensure_indices(group_id='test'),
@@ -304,8 +294,7 @@ class TestConcurrentProvisioningIsSerialized:
         one lock between the two would hang that call rather than serialize it.
         """
         graph = make_graph_mock(rows_for(expected_index_set()), header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'my_project': graph}))
 
         await backend.ensure_indices(group_id='My-Project')
         await backend.ensure_indices(group_id='my_project')
@@ -324,7 +313,7 @@ class TestGroupArgCanonicalization:
     """The ``@_canonicalize_group_args`` seam (PRD seam S4), POSITIVE form.
 
     Correctness, not hygiene: the CREATE statements resolve a FalkorDB graph KEY
-    through ``_graph_for(group_id)``.  The inner ``list_indices`` call being
+    through ``graph_access.graph(group_id)``.  The inner ``list_indices`` call being
     decorated does not cover it — the diff read and the writes resolve the key
     independently.
 
@@ -340,9 +329,9 @@ class TestGroupArgCanonicalization:
     async def test_the_write_path_resolves_the_CANONICAL_graph_key(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        """Every ``_get_graph`` call this run makes asks for the canonical key.
+        """Every graph the run requests is the canonical key.
 
-        Asserted over the WHOLE call list, not just the first: a regression that
+        Asserted over EVERY request, not just the first: a regression that
         canonicalized only the read path (removing the outer decorator while
         ``list_indices`` stays decorated) would point the diff read at
         ``my_project`` and the CREATEs at ``My-Project`` — two different FalkorDB
@@ -350,23 +339,54 @@ class TestGroupArgCanonicalization:
         all pass an already-canonical id.
         """
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        access = FakeGraphAccess({'my_project': graph})
+        backend = make_backend(mock_config, graph_access=access)
 
         result = await backend.ensure_indices(group_id='My-Project')
 
         assert result.statements, 'the trap state must have produced writes to place'
-        assert backend._driver._get_graph.call_args_list == [
-            call('my_project')
-        ] * backend._driver._get_graph.call_count, (
+        assert access.requested_group_ids, 'the run must have requested a graph'
+        assert set(access.requested_group_ids) == {'my_project'}, (
             'ensure_indices resolved a non-canonical graph key: '
-            f'{backend._driver._get_graph.call_args_list!r}'
+            f'{access.requested_group_ids!r}'
         )
 
 
-def _with_graph_listing(backend, names: list[str]) -> None:
-    """Point the RAW FalkorDB client's ``list_graphs()`` at *names*."""
-    backend._driver.client.list_graphs = AsyncMock(return_value=names)
+class TestStopwordGraphRefused:
+    """FalkorDB#3348: a stopword graph is never indexed, whoever asks.
+
+    ``ensure_indices`` is not registry-gated (the arm harness calls it directly),
+    so the registry filter alone cannot keep a stopword graph unindexed.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_graph_named_after_a_stopword_is_refused_before_any_read_or_write(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = make_graph_mock([], header=LIVE_HEADER)
+        access = FakeGraphAccess({'it': graph})
+        backend = make_backend(mock_config, graph_access=access)
+
+        with pytest.raises(StopwordGraphNameError) as info:
+            await backend.ensure_indices(group_id='It')
+
+        assert info.value.group_id == 'it', 'the guard must see the canonical id'
+        assert 'FalkorDB#3348' in str(info.value)
+        assert statements_read(graph) == []
+        assert statements_written(graph) == []
+        assert access.requested_group_ids == ()
+
+    def test_the_predicate_matches_a_non_canonical_id_case_insensitively(self):
+        # Every backend path lowercases the id before the guard sees it, so only
+        # a direct call proves the guard itself folds case, as RediSearch does,
+        # for a caller that bypasses canonicalization.
+        with pytest.raises(StopwordGraphNameError) as info:
+            reject_stopword_graph_name('IT')
+
+        assert info.value.group_id == 'IT'
+
+    def test_the_predicate_passes_a_near_miss_of_a_stopword(self):
+        reject_stopword_graph_name('its')
 
 
 class TestAbsentGraph:
@@ -388,9 +408,10 @@ class TestAbsentGraph:
     ):
         graph = make_graph_mock([], header=LIVE_HEADER)
         graph.ro_query = AsyncMock(side_effect=EMPTY_KEY_ERROR)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
-        _with_graph_listing(backend, ['some_other_graph'])
+        backend = make_backend(
+            mock_config,
+            graph_access=FakeGraphAccess({'test': graph}, listing=['some_other_graph']),
+        )
 
         result = await backend.ensure_indices(group_id='test')
 
@@ -416,9 +437,9 @@ class TestUnreachableDriverPropagates:
     ):
         graph = make_graph_mock([], header=LIVE_HEADER)
         graph.ro_query = AsyncMock(side_effect=redis.exceptions.ConnectionError('down'))
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
-        _with_graph_listing(backend, ['test'])  # the graph DOES exist
+        backend = make_backend(  # the graph DOES exist
+            mock_config, graph_access=FakeGraphAccess({'test': graph}, listing=['test']),
+        )
 
         with pytest.raises(redis.exceptions.ConnectionError):
             await backend.ensure_indices(group_id='test')
@@ -427,16 +448,47 @@ class TestUnreachableDriverPropagates:
 
     @pytest.mark.asyncio
     async def test_a_list_graphs_failure_propagates_rather_than_reading_as_absent(
-        self, mock_config, make_backend, make_graph_mock,
+        self, mock_config, make_backend, make_graph_mock, make_graph_driver,
     ):
         """The existence probe itself failing must not be mistaken for "absent"."""
         graph = make_graph_mock([], header=LIVE_HEADER)
         graph.ro_query = AsyncMock(side_effect=EMPTY_KEY_ERROR)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
-        backend._driver.client.list_graphs = AsyncMock(
+        driver = make_graph_driver({'test': graph})
+        driver.client.list_graphs = AsyncMock(
             side_effect=redis.exceptions.ConnectionError('down')
         )
+        backend = make_backend(mock_config, driver=driver)
+
+        with pytest.raises(redis.exceptions.ConnectionError):
+            await backend.ensure_indices(group_id='test')
+
+        assert statements_written(graph) == []
+
+    @pytest.mark.asyncio
+    async def test_a_hanging_existence_probe_fails_on_the_read_budget(
+        self, mock_config, make_backend, make_graph_mock, make_graph_driver,
+    ):
+        graph = make_graph_mock([], header=LIVE_HEADER)
+        graph.ro_query = AsyncMock(side_effect=EMPTY_KEY_ERROR)
+        driver = make_graph_driver({'test': graph})
+        driver.client.list_graphs = AsyncMock(side_effect=wait_forever)
+        backend = make_backend(
+            with_backend_budgets(mock_config, read_s=0.05, write_s=0.08), driver=driver,
+        )
+
+        with pytest.raises(TimeoutError) as raised:
+            await asyncio.wait_for(backend.ensure_indices(group_id='test'), 5.0)
+
+        assert str(raised.value) == 'Graphiti list_graphs timed out after 0.05s'
+        assert statements_written(graph) == []
+
+    @pytest.mark.asyncio
+    async def test_the_existence_probe_reads_the_injected_provider(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = make_graph_mock([], header=LIVE_HEADER)
+        graph.ro_query = AsyncMock(side_effect=redis.exceptions.ConnectionError('down'))
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with pytest.raises(redis.exceptions.ConnectionError):
             await backend.ensure_indices(group_id='test')
@@ -462,9 +514,10 @@ class TestAlphaShapeErrorsFailClosed:
         self, mock_config, make_backend, make_graph_mock,
     ):
         graph = make_graph_mock([], header=[[1, 'surprise']])
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
-        _with_graph_listing(backend, ['some_other_graph'])  # absorbing branch
+        backend = make_backend(  # absorbing branch
+            mock_config,
+            graph_access=FakeGraphAccess({'test': graph}, listing=['some_other_graph']),
+        )
 
         with pytest.raises(IndexHeaderShapeError):
             await backend.ensure_indices(group_id='test')
@@ -478,9 +531,10 @@ class TestAlphaShapeErrorsFailClosed:
         """The normalize step is outside the absent-graph ``try`` — pinned here."""
         malformed = [['Entity', [], {}, {}, 'english', [], 'NODE', 'OPERATIONAL', {}]]
         graph = make_graph_mock(malformed, header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
-        _with_graph_listing(backend, ['some_other_graph'])  # absorbing branch
+        backend = make_backend(  # absorbing branch
+            mock_config,
+            graph_access=FakeGraphAccess({'test': graph}, listing=['some_other_graph']),
+        )
 
         with pytest.raises(IndexRecordShapeError):
             await backend.ensure_indices(group_id='test')
@@ -514,8 +568,7 @@ class TestStructuredLogging:
             return MagicMock(result_set=[], header=LIVE_HEADER)
 
         graph.query = AsyncMock(side_effect=_query)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with caplog.at_level(logging.WARNING, logger=self._LOGGER):
             await backend.ensure_indices(group_id='test')
@@ -531,8 +584,7 @@ class TestStructuredLogging:
         self, mock_config, make_backend, make_graph_mock, caplog,
     ):
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with caplog.at_level(logging.INFO, logger=self._LOGGER):
             result = await backend.ensure_indices(group_id='test')
@@ -563,8 +615,7 @@ class TestStructuredLogging:
     ):
         """INV-2: a no-op must not emit a line an operator would read as "provisioned"."""
         graph = make_graph_mock(rows_for(expected_index_set()), header=LIVE_HEADER)
-        backend = make_backend(mock_config)
-        _wire(backend, graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with caplog.at_level(logging.INFO, logger=self._LOGGER):
             result = await backend.ensure_indices(group_id='test')

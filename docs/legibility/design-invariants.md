@@ -21,7 +21,12 @@ added 2026-09-25 from the two-empty-ledgers investigation — four
 never-written ledgers, each with a live reader rendering emptiness as
 healthy (tasks 3790, 4863, 4718, 5890); INV-14 was added 2026-10-12 from
 the `/review-all` sampler-vocabulary finding (`fk-e86a10b9e217`, task
-6773). They gate `/prd`
+6773); INV-15 was added 2026-11-21 from the merge lane's restart-lost
+un-chained mark (`plans/merge-pool-batches-prd.md` L7, task 11060);
+INV-16 was added 2026-12-15 from the `/review-all` timing-budget finding
+(`fk-4b76c9695674`, task 9140); INV-17 was added 2026-12-22 from the
+`/review-all` metadata-registry finding (`fk-f528087f44c7`, task 9242). They
+gate `/prd`
 decompose (G7, `skills/prd/references/gates.md`) and `/review` phase 2's
 cross-module audit — both consumers Read this doc at run time;
 it is the single normative copy (no restatement, per INV-5). Stable slug
@@ -248,10 +253,10 @@ hoist the loop-invariant probe out of the body and bound the fan-out with
 an explicit cap that logs what it dropped (no silent truncation); loop-lag
 heartbeat firing above a threshold (INV-4 applied to scheduling).
 Mechanical enforcement now stands behind this slug:
-`shared/tests/test_loop_blocking_gate.py` scans `fused-memory/src` caller-side
-(`shared/tests/loop_blocking_scan.py::find_loop_blocking_sites`) and ratchets
+`tests/repo_guards/test_loop_blocking_gate.py` scans `fused-memory/src` caller-side
+(`tests/repo_guards/loop_blocking_scan.py::find_loop_blocking_sites`) and ratchets
 every coroutine call site reaching a blocking primitive against a
-dispositioned ledger, `shared/tests/loop_blocking_allowlist.py`. A new site
+dispositioned ledger, `tests/repo_guards/loop_blocking_allowlist.py`. A new site
 must be fixed or blessed with a stated reason in the same change, and a landed
 fix must delete its blessing. This is what the Census seam section below asks
 for when a slug is violated across repeated census batches — INV-8 was missed
@@ -340,7 +345,7 @@ the documented thing — `tests/scripts/test_package_source_lookup_convention.py
 a real package. (2) MIRROR a marker-delimited span against the live
 artifact — `tests/scripts/test_contributing_lint_command_drift.py` (task
 3558) against `dark-factory-orchestrator.yaml`'s `lint_command`, and
-`scripts/tests/test_design_invariants_consistency.py` (task 3802) against
+`tests/repo_guards/test_design_invariants_consistency.py` (task 3802) against
 this doc's own headings. (3) Nothing else: a substring/regex over prose is
 a finding, not a guard, and "harden the regex" is not a remedy. The
 reviewer's standing discriminator
@@ -366,11 +371,11 @@ answer is "the log says so", the path is silent. If it is "the caller gets
 fewer items", what tells the caller that fewer is not all?
 
 **Evidence**: Already machine-enforced per occurrence, with no slug to
-name it: `shared/tests/test_silent_fallthrough_gate.py` lints all
+name it: `tests/repo_guards/test_silent_fallthrough_gate.py` lints all
 first-party source for `except (Exception|BaseException|bare):` returning
 an empty/None value with no WARN+ log and no re-raise, against the
-burn-down allowlist `shared/tests/silent_fallthrough_allowlist.py`
-(scanner `shared/tests/silent_fallthrough_scan.py`, PRD
+burn-down allowlist `tests/repo_guards/silent_fallthrough_allowlist.py`
+(scanner `tests/repo_guards/silent_fallthrough_scan.py`, PRD
 `plans/silent-fallthrough-dedup-prd.md`). The concept was ALSO minted
 independently as a bare phrase across 55 tracked files (measured on base
 eba215060c; the figure grows as citations accrue); where those citations
@@ -437,18 +442,16 @@ tasks 4354, 4920 and 5215, each owning a burn-down that nothing connects to
 the entries it retires, so nothing notices when one of those tasks completes
 and entries remain.
 
-**House pattern**: `plans/inv12-exceptions-owned-or-ratified-prd.md` — the
-disposition vocabulary, the ratification table, the inline-marker grammar,
-the multiset ratchet kernel, the exception register and the owner-liveness
-sweep. The landed mechanism is `shared/src/shared/governed_exceptions.py`
-(the disposition vocabulary and the inline-marker grammar),
-`shared/src/shared/ratchet.py` (the multiset ratchet kernel),
-`scripts/exception_register.py` (the exception register and the
-ratification-table loader), `scripts/inline_suppressions.py` (the
-inline-suppression gate and ratchet) and
-`docs/legibility/exception-ratifications.yaml` (the ratification table). The
-owner-liveness sweep (PRD step η) has not landed yet; the PRD is its only
-reference.
+**House pattern**: `shared/src/shared/governed_exceptions.py` (the
+disposition vocabulary, the `governed_exceptions(...)` declaration and the
+inline-marker grammar), `shared/src/shared/ratchet.py` (the multiset ratchet
+kernel), `scripts/inline_suppressions.py` (the inline-suppression gate and
+ratchet over its committed baseline), `scripts/exception_register.py` (the
+exception register, the ratification-table loader and `--report`),
+`scripts/exception_owner_sweep.py` (the nightly owner-liveness sweep) and
+`docs/legibility/exception-ratifications.yaml` (the ratification table).
+Rationale: `plans/inv12-exceptions-owned-or-ratified-prd.md`. Operator
+runbook: `OPERATIONS.md` §12a.
 
 **Family boundary**: INV-7 `holds-owned-and-bounded` and INV-12 are
 adjacent — both ask who owns a thing and what notices when the owner is
@@ -519,10 +522,7 @@ INV-10; facing a report, gate or counter over a store, INV-13.
 sets, the gate-arm table, the calibration selectors and the dashboard's
 served metrics are projections computed from it. No other Python module
 spells a metric name, and a parity test between two spellings is not
-compliance. One known second spelling remains outside the guard's scope: the
-Host load card's presentation list (`METRICS` in
-`dashboard/src/dashboard/static/redux/tab_overview.jsx`), which renders only
-the names it lists; a served metric missing from it is not displayed.
+compliance.
 
 **Checkable design question(s)**: Does this feature add, rename or read a
 load-sampler metric, an admission rule, an arm-to-metric mapping, or a
@@ -546,6 +546,195 @@ invariant governs one named vocabulary and rejects the drift test as its
 enforcement. INV-9 `one-fact-one-home` governs world-facts written to
 records; this governs a code vocabulary.
 
+## INV-15 `scheduling-state-survives-restart`
+
+**Rule**: In-memory state that changes which task or merge request is
+picked, batched or held, or how it is verified, has one declared restart
+disposition:
+
+- (a) **restored** from a named store;
+- (b) **rebuilt** from named rows;
+- (c) **dropped** by declaration, stating what happens after a restart and
+  citing an owner task or a row in
+  `docs/legibility/exception-ratifications.yaml`.
+
+State under (a) or (b) has a test that restarts through the public seam (a
+fresh instance over the same store) and observes the state again. State
+with no declaration is a violation even when losing it is harmless: silence
+is not (c). The three words are exactly restored, rebuilt and dropped, as
+task 11062's register uses them; its fourth value, "not scheduling state",
+is this rule's scope boundary.
+
+**Checkable design question(s)**: Does this feature add or touch an
+attribute, a module-level mutable or a field on an in-memory request that a
+pick, batch, hold or verify decision reads? For each one:
+
+- Which of (a), (b) or (c) is it, and where is that declared?
+- Under (a) or (b): which store or rows, who writes them in the same step
+  as the change, and which test restarts through the public seam and sees
+  the same decision?
+- Under (c): what is done differently after a restart, and which live task
+  or ratification row owns that?
+
+**Evidence**: the merge lane's un-chained mark
+(`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._next_dispatch_unchained`,
+task 10617; as of 2026-11-21) lives only in memory. Measured 2026-11-17 to
+11-19, all 31 red-batch members that were batched again before their solo
+verify had crossed an orchestrator restart (`plans/merge-pool-batches-prd.md` §2 and L7; counting
+rule in `plans/merge-pool-batches-prd.evidence/REPORT.md` §1). The same
+inventory (REPORT.md §5) found the conflict-bounce registry, the retry
+counters, an operator's halt and the redispatch park's front priority lost
+the same way, none of them declared.
+
+**Owners of the state that exists today** (as of 2026-11-21): the merge
+lane's scheduling state is task 11062's (PRD ι2: the lane's register, and
+a guard that fails on undeclared state);
+`orchestrator/src/orchestrator/scheduler.py::Scheduler`'s state is task
+11063's (PRD ι3: the design gate that rules its register). A `/review`
+finding on state that predates this invariant in either component is
+answered by that task, not filed again. State a change ADDS is that
+change's own.
+
+**House pattern**: (a) `orchestrator/src/orchestrator/guard_state.py::PersistentSet`
+for the write-on-every-mutation substrate. Its load fails open, which suits
+a one-strike guard; scheduling state restored through it must still surface
+a failed or corrupt load in a result (INV-11), as (b)'s `ok: false` row
+does.
+(b) `orchestrator/src/orchestrator/merge_halt_rehydration.py::rehydrate_merge_halt`,
+which re-asserts the WIP halts from preserved escalation records at start;
+and the rebuild design in `plans/merge-pool-batches-prd.md` §6.6 — a change
+row written in the same step as the change, a checkpoint row, and a rebuild
+row per start whose `ok: false` says the state started empty (INV-11).
+(c) The owner-or-ratification vocabulary of INV-12
+(`shared/src/shared/governed_exceptions.py`). A restart test constructs a
+fresh instance through the public constructor — for the lane,
+`orchestrator/tests/_merge_lane_fakes.py::make_lane` over the same store —
+and observes the decision, never a private attribute.
+
+**Family boundary**: INV-7 `holds-owned-and-bounded` asks of a HOLD who
+exits it and what bounds it; INV-15 asks of ANY in-memory value a
+scheduling decision reads — a mark, a counter, a window, a priority — what
+becomes of it at restart. A hold falls under both. INV-12
+`exceptions-owned-or-ratified` governs tree-resident exception lists; (c)
+borrows its vocabulary for runtime state. INV-13
+`readers-prove-their-producer` governs a reader whose producer never
+wrote; under (b), the rows are that producer. A walker facing a held state
+checks INV-7, and INV-15 as well when the hold lives only in memory; facing
+any other in-memory state a pick, batch or verify reads, INV-15.
+
+## INV-16 `lane-budgets-exceed-verify-timeouts`
+
+**Rule**: Every merge-lane timing budget that bounds a verify — the
+in-flight no-progress budget, the resource-audit worktree grace and the
+periodic-reap minimum age — exceeds the merge-verify authorised budget: the
+maximum, over the global fallback and every registered module, of the warm
+per-command timeout (`verify_command_timeout_secs`, the per-module
+override) and the merge-cold one (`merge_verify_cold_command_timeout_secs`,
+else the per-module `verify_cold_command_timeout_secs`, else the root
+`verify_cold_command_timeout_secs`). One function computes that budget. The
+lane budgets are derived from it, never set as constants. The grace stays
+below the reap floor (detect early, destroy late), and the reap floor stays
+below the fleet-redeploy window. An operator pin or margin that breaks an
+ordering is refused at config load and again at merge-worker start, with a
+message naming both values.
+
+**Checkable design question(s)**: Does this change add or raise a verify
+timeout the merge cascade can resolve, or add a lane budget that watches a
+verify? Is the budget derived through `LaneTimingBudgets.derive`, or is it a
+constant someone must keep above the timeout by hand?
+
+**Evidence**: at `6551b75aba` the in-flight no-progress budget
+`INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS` was a 5400 s class constant while
+every live config authorised 7200–10800 s per merge-verify command (still
+5400 at `bb4ee1b008`, 2026-12-15). A healthy silent verify was torn down at
+5400 s and resolved `blocked` after three strikes (`fk-4b76c9695674`, run
+`review-all-dark_factory-20261008`). The same shape had already caused the
+2026-08-29 livelock that `2e58a8fc28` fixed by raising the constant by hand.
+
+**House pattern** (as of 2026-12-15):
+`orchestrator/src/orchestrator/verify_budget.py::merge_verify_command_budget_secs`
+is the one definition of the authorised budget, and
+`orchestrator/src/orchestrator/verify_budget.py::derive_lane_timing` the one
+derivation, checking every ordering through one table and raising
+`LaneTimingConfigError` with the slug and both values (INV-2).
+`orchestrator/src/orchestrator/verify_budget.py::derive_registry_lane_timing`
+is the one statement of what the lane covers (the root and every registered
+module), and
+`orchestrator/src/orchestrator/merge_lane/types.py::LaneTimingBudgets.for_registry`
+wraps it as the frozen record the merge worker holds. Both
+`orchestrator/src/orchestrator/config.py::load_config` and
+`orchestrator/src/orchestrator/harness.py::Harness._start_merge_worker`
+call it, the latter outside any non-fatal try.
+The fixture `orchestrator/tests/fixtures/lane_budget_below_timeout.yaml`
+fails `load_config` while the same pin under a lower governing timeout
+loads. Two AST guards in
+`orchestrator/tests/test_lane_timing_constant_guard.py`, each with a seeded
+negative proving it fires (INV-10), fail on a literal assignment to any
+retired budget name under `merge_lane/`, and on a `SpeculativeMergeWorker`
+built under `orchestrator/src` without `timing=`, which would run on the
+package defaults' derivation.
+
+**Family boundary**: INV-2 `structured-facts-at-failure` governs what a
+violation message carries; this invariant governs orderings between
+configuration values and requires them to hold by derivation. INV-9
+`one-fact-one-home` governs world-facts in records; this governs a derived
+configuration value with one derivation.
+
+## INV-17 `metadata-slices-one-table`
+
+**Rule**: `parse_metadata`'s set of typed metadata slices is one table,
+`shared.task_metadata.SLICES`, built from models the module imports
+downward. No module registers a slice as an import side effect, and the
+set a process validates against is identical in a fresh interpreter
+whatever first-party module was imported first.
+
+**Checkable design question(s)**: Does this feature add a typed metadata
+slice, or a model a slice depends on? Is it a row of `SLICES` with its
+model in a module that does not import `shared.task_metadata`, or a
+registration somewhere a process may or may not import?
+
+**Evidence**: at `6551b75aba` one blob received four verdicts by entry
+module; at `e634cfe658` six distinct registries (9 to 14 slices) over nine
+entry modules, and fused-memory's write-enforce gate accepted a malformed
+`delivered_checks` entry unless a module importing
+`shared.capability_manifest` happened to be imported (`fk-f528087f44c7`,
+run `review-all-dark_factory-20261008`). At `1771a902bc` the registry
+still took 15 slices from `shared.task_metadata` itself and 6 more from
+`register_metadata_submodel` calls made at import by four other modules
+(`capability_manifest`, `defects`, `deploy_state`, `followup_items`), until
+task 9240 replaced it with one static table of all 21.
+
+**House pattern** (as of 2026-12-22):
+`shared/src/shared/task_metadata.py::SLICES` is the one table, built by
+`shared/src/shared/task_metadata.py::slice_table` from
+`shared/src/shared/task_metadata.py::SliceSpec` rows whose models are
+imported downward from modules that do not import `shared.task_metadata`
+(such as `shared/src/shared/delivered_check.py`).
+`shared/src/shared/task_metadata.py::registered_slices` is its read view,
+and a test injects a table through
+`shared/src/shared/task_metadata.py::parse_metadata`'s `slices=` rather
+than registering into the live one. The guard
+`shared/tests/test_metadata_slices_one_table.py` has two halves. A
+`python -I` child per entry module binds this checkout through
+`scripts/_checkout.py`, imports the entry module first and must read the
+in-process table's keys, models and cardinalities. An AST scan of every
+`*/src` tree fails on a module that writes to or rebinds a module-level
+binding of `shared.task_metadata`, and on a function of
+`shared.task_metadata` that writes to one of its own module-level names (a
+registrar). The seeded module
+`shared/tests/fixtures/metadata_slice_side_effect_registration.py` proves
+the scan fires (INV-10), a seeded entry module that rebinds the table
+proves the child reads it after the entry's import side effects, and
+there is no exemption list (INV-12).
+
+**Family boundary**: INV-5 `no-lockstep-duplication` governs duplicated
+logic; INV-9 `one-fact-one-home` governs world-facts in records; this
+invariant governs one code table whose completeness must not depend on
+import order (heuristic 7). INV-14 `sampler-vocabulary-one-table` governs
+a vocabulary spelled in many modules; this governs a table whose rows were
+registered from many modules, so the set a process saw depended on what it
+had imported.
+
 ## Census seam
 
 Incident records MAY carry an optional `invariant_violated: <slug>` field.
@@ -568,4 +757,8 @@ INV-11 fixtures added with the `no-silent-fail-soft` promotion; INV-12
 fixtures added 2026-09-18 with the `exceptions-owned-or-ratified`
 invariant; INV-13 fixtures added 2026-09-25 with the
 `readers-prove-their-producer` invariant; INV-14 fixtures added 2026-10-12
-with the `sampler-vocabulary-one-table` invariant).
+with the `sampler-vocabulary-one-table` invariant; INV-15 fixtures added
+2026-11-21 with the `scheduling-state-survives-restart` invariant; INV-16
+fixtures added 2026-12-15 with the `lane-budgets-exceed-verify-timeouts`
+invariant; INV-17 fixtures added 2026-12-22 with the
+`metadata-slices-one-table` invariant).

@@ -22,9 +22,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import _make_rate_limit_error
+from _injected_backends import injected_backends
 
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 
@@ -38,11 +38,10 @@ def _parse_tool_result(result):
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """A REAL MemoryService with a mocked graphiti backend (no real DB needed)."""
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+    svc = build_memory_service(mock_config, graphiti=MagicMock())
+    injected_backends(svc).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
     return svc
 
 
@@ -53,8 +52,8 @@ class TestGetEntityToolDegradedSurfacing:
     async def test_quota_error_returns_degraded_not_error(self, service):
         """A quota/rate-limit error from graphiti surfaces as a degraded dict,
         not a hard {error, error_type} dict."""
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
         server = create_mcp_server(service)
 
         result = await server._tool_manager.call_tool(
@@ -83,8 +82,8 @@ class TestGetEntityToolDegradedSurfacing:
 
         mock_node = MockNode(name='Auth Service', uuid='node-uuid-1')
         mock_edge = MockEdge(fact='Auth service depends on Redis', uuid='edge-uuid-1')
-        service.graphiti.search_nodes = AsyncMock(return_value=[mock_node])
-        service.graphiti.search = AsyncMock(return_value=[mock_edge])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[mock_node])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[mock_edge])
         server = create_mcp_server(service)
 
         result = await server._tool_manager.call_tool(
@@ -120,15 +119,14 @@ class TestGetEntityToolFuzzyReadTimeout:
 
     @pytest.mark.asyncio
     async def test_search_nodes_timeout_returns_an_error_naming_it(
-        self, mock_config, make_backend,
+        self, mock_config, make_backend, build_memory_service,
     ):
         mock_config.queue.backend_read_timeout_seconds = 0.05
         backend = make_backend(mock_config)
         backend.get_nodes_by_exact_name = AsyncMock(return_value=[])
         backend.client.search_ = AsyncMock(side_effect=_hang)
         backend.client.search = AsyncMock(return_value=[])
-        service = MemoryService(mock_config)
-        service.graphiti = backend
+        service = build_memory_service(mock_config, graphiti=backend)
 
         result = await create_mcp_server(service)._tool_manager.call_tool(
             'get_entity',

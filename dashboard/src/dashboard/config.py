@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import yaml
+from shared import project_layout
 
 from dashboard.project_labels import ProjectLabels
 
@@ -26,17 +27,8 @@ DEFAULT_FUSED_MEMORY_URLS: Final = ('http://localhost:8002',)
 # The canonical top-level orchestrator config name (task 2698 / commit
 # 97f0bd9f85). Every onboarded project's top-level orchestrator config MUST
 # live at ``<project_root>/dark-factory-orchestrator.yaml`` — this is the
-# name dashboard discovery keys on first.
-_CANONICAL_CONFIG_NAME: Final = 'dark-factory-orchestrator.yaml'
-
-# Legacy spellings tolerated as a fallback (transitional symlinks left behind
-# by the migration to the canonical name). Resolution order matters: each is
-# tried in turn only after the canonical name is absent.
-_LEGACY_CONFIG_NAMES: Final = (
-    'orchestrator.yaml',
-    'orchestrator-config.yaml',
-    'orchestrator/config.yaml',
-)
+# name dashboard discovery reads.
+CANONICAL_CONFIG_NAME: Final = 'dark-factory-orchestrator.yaml'
 
 _ON_OFF: Final = {'on': True, 'off': False}
 
@@ -118,71 +110,49 @@ def _read_escalation_url(yaml_path: Path) -> str | None:
     return f'http://{host}:{port}/mcp'
 
 
-def _discover_root_escalation_url(root: Path) -> str | None:
-    """Resolve *root*'s escalation MCP URL, preferring the canonical config name.
+def discover_root_escalation_url(root: Path) -> str | None:
+    """Resolve *root*'s escalation MCP URL from ``<root>/dark-factory-orchestrator.yaml``.
 
-    If ``_CANONICAL_CONFIG_NAME`` exists on disk, it is authoritative: its
-    resolved URL (or None, if it exists but has no ``escalation.port``) is
-    returned without ever consulting legacy spellings. A present-but-
-    misconfigured canonical config must not be silently masked by a stale
-    legacy file's port — that would report a "please migrate" nudge instead
-    of the real problem (a broken canonical config). Only when the canonical
-    file is absent entirely does resolution fall back to each of
-    ``_LEGACY_CONFIG_NAMES`` in order, logging a WARNING naming the project
-    (``root.name``) when a legacy spelling is what resolved it — a nudge to
-    migrate. Returns None if no candidate yields a URL.
+    That is the only file read. Returns None when it is absent, malformed or
+    has no ``escalation.port`` (see ``_read_escalation_url``).
     """
-    canonical_path = root / _CANONICAL_CONFIG_NAME
-    if canonical_path.is_file():
-        return _read_escalation_url(canonical_path)
-    for legacy_name in _LEGACY_CONFIG_NAMES:
-        legacy_url = _read_escalation_url(root / legacy_name)
-        if legacy_url is not None:
-            logger.warning(
-                'Project %s: found orchestrator config at legacy path %s '
-                '(expected %s) — please migrate.',
-                root.name,
-                root / legacy_name,
-                _CANONICAL_CONFIG_NAME,
-            )
-            return legacy_url
-    return None
+    return _read_escalation_url(root / CANONICAL_CONFIG_NAME)
 
 
 def _discover_escalation_urls(roots: Iterable[Path]) -> dict[str, str]:
     """Derive each root's escalation MCP URL from its orchestrator config.
 
     Keyed by each root's project label, unique across *roots* (see
-    ``dashboard/project_labels.py::ProjectLabels``). Prefers the
-    canonical ``dark-factory-orchestrator.yaml`` name, falling back to legacy
-    spellings (see ``_discover_root_escalation_url``). A root that yields no
-    URL at all — no config found under any spelling, or a config found with
-    no ``escalation.port`` — logs a WARNING naming the root, rather than
-    degrading silently.
+    ``dashboard/project_labels.py::ProjectLabels``). Only
+    ``dark-factory-orchestrator.yaml`` is read (see
+    ``discover_root_escalation_url``). A root that yields no URL at all — no
+    such file, or one with no ``escalation.port`` — logs a WARNING naming the
+    root, rather than degrading silently.
 
-    The per-root WARNINGs (both the legacy-fallback nudge and this no-URL
-    one) are an intentional, persistent migration nudge — not transient
-    errors. Discovery runs once per process at startup (via
+    Discovery runs once per process at startup (via
     ``DashboardConfig.__post_init__`` / ``from_env``), never per request, so
-    a legitimately non-orchestrator or still-legacy root re-emits its WARNING
-    only once per process lifetime — a bounded reminder, not log spam.
+    a legitimately non-orchestrator root re-emits that WARNING only once per
+    process lifetime — a bounded reminder, not log spam.
     """
     roots = tuple(roots)
     labels = ProjectLabels.of_roots(roots)
     out: dict[str, str] = {}
     for root in roots:
-        url = _discover_root_escalation_url(root)
+        url = discover_root_escalation_url(root)
         if url is None:
             logger.warning(
-                'No escalation URL discovered for project root %s '
-                '(checked %s and legacy spellings %s)',
+                'No escalation URL discovered for project root %s (checked %s)',
                 root,
-                _CANONICAL_CONFIG_NAME,
-                _LEGACY_CONFIG_NAMES,
+                CANONICAL_CONFIG_NAME,
             )
             continue
         out[labels.of(root)] = url
     return out
+
+
+def burndown_db_of(root: Path) -> Path:
+    """The dashboard's own burndown store under the project at *root*; ``shared.project_layout`` owns no such store."""
+    return root / 'data' / 'burndown' / 'burndown.db'
 
 
 @dataclass
@@ -215,12 +185,13 @@ class DashboardConfig:
     fused_memory_urls: list[str] = field(default_factory=lambda: list(DEFAULT_FUSED_MEMORY_URLS))
     known_project_roots: list[Path] = field(default_factory=list)
     escalation_urls: dict[str, str] = field(default_factory=dict)
-    # Whether lifespan starts the two background samplers
-    # (dashboard/src/dashboard/loops.py::_burndown_loop / ::_metrics_loop), the
-    # only writers of the burndown and metrics history the charts read.
-    # Env DASHBOARD_SAMPLERS=on|off, default on. Under off that history stops
-    # accruing while every page still serves; that is how the test suite's
-    # function-scoped clients run (dashboard/tests/conftest.py::samplers_off).
+    # Whether lifespan starts the three background samplers
+    # (dashboard/src/dashboard/loops.py::burndown_loop / ::metrics_loop /
+    # ::quality_loop), the only writers of the history the charts read.
+    # Env DASHBOARD_SAMPLERS=on|off, default on. What off means for an operator:
+    # SETUP.md §"7. Dashboard + watchdog units", the DASHBOARD_SAMPLERS entry.
+    # The whole test suite runs with it off
+    # (dashboard/tests/_dashboard_helpers.py::apply_isolated_env).
     samplers_enabled: bool = True
 
     def __post_init__(self) -> None:
@@ -303,11 +274,11 @@ class DashboardConfig:
 
     @property
     def runs_db(self) -> Path:
-        return self.project_root / 'data' / 'orchestrator' / 'runs.db'
+        return project_layout.runs_db(self.project_root)
 
     @property
     def escalations_dir(self) -> Path:
-        return self.project_root / 'data' / 'escalations'
+        return project_layout.escalation_queue_dir(self.project_root)
 
     @property
     def reconciliation_escalations_dir(self) -> Path:
@@ -332,11 +303,21 @@ class DashboardConfig:
 
     @property
     def burndown_db(self) -> Path:
-        return self.project_root / 'data' / 'burndown' / 'burndown.db'
+        return burndown_db_of(self.project_root)
 
     @property
     def metrics_db(self) -> Path:
         return self.project_root / 'data' / 'burndown' / 'metrics.db'
+
+    @property
+    def quality_db(self) -> Path:
+        return self.project_root / 'data' / 'burndown' / 'quality.db'
+
+    @property
+    def quality_metrics_dir(self) -> Path:
+        """The nightly snapshot home, one subdirectory per project id; its writer's default is
+        scripts/quality_snapshot_cadence.py::DEFAULT_DATA_DIR."""
+        return self.project_root / 'data' / 'quality-metrics'
 
     @property
     def load_samples_db(self) -> Path:
@@ -376,8 +357,7 @@ class DashboardConfig:
             kwargs['project_root'] = Path(root)
         if (urls := os.environ.get('DASHBOARD_FUSED_MEMORY_URLS')) is not None:
             kwargs['fused_memory_urls'] = [u.strip() for u in urls.split(',') if u.strip()]
-        if (roots := os.environ.get('DASHBOARD_KNOWN_PROJECT_ROOTS')) is not None:
-            kwargs['known_project_roots'] = [Path(p.strip()) for p in roots.split(',') if p.strip()]
+        kwargs['known_project_roots'] = list(project_layout.known_project_roots(os.environ))
         if (samplers := os.environ.get('DASHBOARD_SAMPLERS')) is not None:
             kwargs['samplers_enabled'] = _parse_on_off('DASHBOARD_SAMPLERS', samplers)
 

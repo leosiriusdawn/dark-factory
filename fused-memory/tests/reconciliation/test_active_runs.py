@@ -12,15 +12,17 @@ mid-cycle cannot leak a phantom-busy entry.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from fused_memory.models.reconciliation import StageReport
-from fused_memory.reconciliation.active_runs import ActiveRunRegistry
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry, CycleProgress
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation._cycle_progress_fixtures import FakeClock
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
 
 RUN_ID = "run-abc"
@@ -110,6 +112,210 @@ def test_snapshot_returns_json_serializable_independent_copies():
 
 
 # ---------------------------------------------------------------------------
+# Progress stamps (task 3767): every entry carries the instant it last
+# advanced and the run whose stage CLI is executing, which the cycle-progress
+# alarm ages. snapshot() keeps its 4-key /health shape.
+# ---------------------------------------------------------------------------
+
+
+def test_track_entry_stamps_progress_at_entry():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    entered_at = clock()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        clock.advance(5)
+        assert reg.progress_snapshot() == (
+            CycleProgress(
+                project_id=PROJECT_ID,
+                run_id=RUN_ID,
+                started_at=STARTED_AT,
+                stage=None,
+                stage_run_id=RUN_ID,
+                progressed_at=entered_at,
+            ),
+        )
+
+
+def test_handle_stage_moves_progress_and_keeps_health_shape():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT) as active:
+        moved_to = clock.advance(30)
+        active.stage("memory_consolidator")
+        (progress,) = reg.progress_snapshot()
+        assert progress.stage == "memory_consolidator"
+        assert progress.progressed_at == moved_to
+        assert reg.snapshot() == [{
+            "project_id": PROJECT_ID,
+            "run_id": RUN_ID,
+            "stage": "memory_consolidator",
+            "started_at": STARTED_AT,
+        }]
+
+
+def test_enter_stage_sets_stage_stage_run_id_and_progress():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        moved_to = clock.advance(90)
+        reg.enter_stage(RUN_ID, "task_knowledge_sync", stage_run_id="child-run")
+        (progress,) = reg.progress_snapshot()
+        assert progress.stage == "task_knowledge_sync"
+        assert progress.stage_run_id == "child-run"
+        assert progress.progressed_at == moved_to
+
+
+def test_enter_stage_on_untracked_run_is_a_noop():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        before = reg.progress_snapshot()
+        clock.advance(10)
+        reg.enter_stage("not-tracked", "integrity_check", stage_run_id="x")
+        assert reg.progress_snapshot() == before
+    reg.enter_stage(RUN_ID, "integrity_check", stage_run_id="x")
+    assert reg.progress_snapshot() == ()
+
+
+def test_cycle_progress_is_frozen_and_cleared_on_exit():
+    reg = ActiveRunRegistry(clock=FakeClock())
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        (progress,) = reg.progress_snapshot()
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            progress.__setattr__("stage", "MUTATED")
+    assert reg.progress_snapshot() == ()
+    with pytest.raises(ValueError), reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        raise ValueError("boom")
+    assert reg.progress_snapshot() == ()
+
+
+# ---------------------------------------------------------------------------
+# project_of (task 4868): the submit_task boundary names a filing's origin
+# project from the in-flight run its _causation_id carries. A remediation-pass
+# stage is handed its own run id, so the lookup matches stage_run_id too.
+# ---------------------------------------------------------------------------
+
+
+def test_project_of_tracked_run_is_its_project():
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        assert reg.project_of(RUN_ID) == PROJECT_ID
+
+
+def test_project_of_executing_stage_run_id_is_its_cycles_project():
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        reg.enter_stage(RUN_ID, "task_knowledge_sync", stage_run_id="child-run")
+        assert reg.project_of("child-run") == PROJECT_ID
+
+
+def test_project_of_id_no_cycle_carries_is_none():
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        assert reg.project_of("not-tracked") is None
+
+
+def test_project_of_is_none_once_the_cycle_exits():
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        pass
+    assert reg.project_of(RUN_ID) is None
+
+
+# ---------------------------------------------------------------------------
+# lend (task 9762): a remediation pass reports its stages on its parent's
+# entry, executed by its own run id, and hands the entry back when it ends.
+# It never opens an entry of its own, so the cycle-progress alarm keeps aging
+# one entry per cycle.
+# ---------------------------------------------------------------------------
+
+BORROWER = "child-run"
+
+
+def test_lend_stage_moves_the_owners_entry_onto_the_borrower():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        moved_to = clock.advance(40)
+        reg.lend(RUN_ID, borrower_run_id=BORROWER).stage("task_knowledge_sync")
+        assert reg.progress_snapshot() == (
+            CycleProgress(
+                project_id=PROJECT_ID,
+                run_id=RUN_ID,
+                started_at=STARTED_AT,
+                stage="task_knowledge_sync",
+                stage_run_id=BORROWER,
+                progressed_at=moved_to,
+            ),
+        )
+        assert reg.project_of(BORROWER) == PROJECT_ID
+
+
+def test_hand_back_keeps_the_last_stage_and_points_back_at_the_owner():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        loan = reg.lend(RUN_ID, borrower_run_id=BORROWER)
+        loan.stage("memory_consolidator")
+        loan.stage("integrity_check")
+        handed_back_at = clock.advance(15)
+        loan.hand_back()
+        (progress,) = reg.progress_snapshot()
+        assert progress.stage == "integrity_check"
+        assert progress.stage_run_id == RUN_ID
+        assert progress.progressed_at == handed_back_at
+        assert reg.project_of(BORROWER) is None
+
+
+def test_hand_back_before_any_stage_is_a_noop():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        before = reg.progress_snapshot()
+        clock.advance(10)
+        reg.lend(RUN_ID, borrower_run_id=BORROWER).hand_back()
+        assert reg.progress_snapshot() == before
+
+
+def test_lending_against_an_untracked_owner_records_nothing():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        before = reg.progress_snapshot()
+        clock.advance(10)
+        loan = reg.lend("not-tracked", borrower_run_id=BORROWER)
+        loan.stage("memory_consolidator")
+        loan.hand_back()
+        assert reg.progress_snapshot() == before
+        assert reg.project_of(BORROWER) is None
+    reg.lend(RUN_ID, borrower_run_id=BORROWER).stage("memory_consolidator")
+    assert reg.progress_snapshot() == ()
+
+
+def test_the_tracked_handles_hand_back_is_a_noop():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT) as active:
+        active.stage("integrity_check")
+        before = reg.progress_snapshot()
+        clock.advance(10)
+        active.hand_back()
+        assert reg.progress_snapshot() == before
+    assert reg.progress_snapshot() == ()
+
+
+def test_registry_clock_is_injected_or_tz_aware_utc_by_default():
+    clock = FakeClock()
+    assert ActiveRunRegistry(clock=clock).clock is clock
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        (progress,) = reg.progress_snapshot()
+    assert progress.progressed_at.tzinfo is not None
+    assert progress.progressed_at.utcoffset() == timedelta(0)
+    assert reg.clock().utcoffset() == timedelta(0)
+
+
+# ---------------------------------------------------------------------------
 # Integration: the REAL ReconciliationHarness must open the registry while
 # run_full_cycle runs and clear it on every exit path.
 #
@@ -151,7 +357,7 @@ async def test_run_full_cycle_populates_registry_per_stage_and_clears_on_return(
         snapshots: list[list[dict]] = []
 
         async def capture(
-            self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+            self, events, watermark, prior_reports, run,
         ):
             snapshots.append(harness.recon_busy_snapshot())
             return _empty_report(self.stage_id)
@@ -178,6 +384,30 @@ async def test_run_full_cycle_populates_registry_per_stage_and_clears_on_return(
 
 
 @pytest.mark.asyncio
+async def test_project_of_run_resolves_each_stages_run_id_while_the_cycle_runs(
+    tmp_path, monkeypatch
+):
+    """Each stage's agent sends the run_id it was handed as its _causation_id;
+    project_of_run maps that id to the cycle's project while the cycle runs,
+    and to None once it returns."""
+    async with _open_cycle_harness(tmp_path) as harness:
+        projects: list[str | None] = []
+
+        async def capture(
+            self, events, watermark, prior_reports, run,
+        ):
+            projects.append(harness.project_of_run(run.run_id))
+            return _empty_report(self.stage_id)
+
+        stub_stage_runs(monkeypatch, capture)
+
+        run = await harness.run_full_cycle("test-project", "test-trigger")
+
+        assert projects == ["test-project"] * 3
+        assert harness.project_of_run(run.id) is None
+
+
+@pytest.mark.asyncio
 async def test_run_full_cycle_clears_registry_when_cancelled_mid_stage(tmp_path, monkeypatch):
     """A cycle cancelled mid-stage (the timeout/shutdown path, survey E1) must
     still clear its registry entry, so a restart cancelled mid-cycle cannot
@@ -186,7 +416,7 @@ async def test_run_full_cycle_clears_registry_when_cancelled_mid_stage(tmp_path,
         mid_run: list[list[dict]] = []
 
         async def capture_then_cancel_stage_1(
-            self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+            self, events, watermark, prior_reports, run,
         ):
             mid_run.append(harness.recon_busy_snapshot())
             if isinstance(self, MemoryConsolidator):
@@ -197,8 +427,8 @@ async def test_run_full_cycle_clears_registry_when_cancelled_mid_stage(tmp_path,
 
         # Patch the finally-block Stage-1 backstop to a no-op so the cancelled path
         # stays fast and side-effect-free; we are asserting registry cleanup only.
-        # return_value=True mirrors the real bool return, which the backstop stamps
-        # onto run.stage_reports['_error'] before that dict is JSON-persisted.
+        # return_value=True mirrors the real bool return, which the backstop records
+        # as a diagnostic on run.error before the run is JSON-persisted.
         with patch(
             "fused_memory.reconciliation.harness.write_stage1_cycle_summary",
             AsyncMock(return_value=True),

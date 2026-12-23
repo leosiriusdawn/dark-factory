@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 
 from fused_memory.models.reconciliation import StageId, StageReport
-from fused_memory.reconciliation.graphiti_degradation_probe import (
+from fused_memory.recon_state.graphiti_degradation_probe import (
     GRAPHITI_DEGRADATION_REPRODUCED_STAT_KEY,
     GRAPHITI_MIXED_STORE_PROBES_RUN_STAT_KEY,
 )
@@ -78,8 +78,8 @@ async def test_verify_boundary_s1_computed_stats_override_llm_report(journal):
             result_summary={'memory_ids': [f'm{i}'], 'stores': ['mem0']},
         )
 
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator,
             now - timedelta(minutes=1), now + timedelta(minutes=1),
             stats={
@@ -92,7 +92,7 @@ async def test_verify_boundary_s1_computed_stats_override_llm_report(journal):
 
     await verify_and_rewrite_stats(run_id, reports, journal)
 
-    stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.memory_consolidator].stats
     assert stats['memories_added'] == 2
     assert stats['_reported']['memories_added'] == 5
     assert stats['_reported']['memories_written'] == 5
@@ -104,7 +104,7 @@ async def test_verify_boundary_s1_computed_stats_override_llm_report(journal):
 def test_stats_verifier_has_no_alias_map():
     """_STAT_ALIASES is retired — memories_written no longer mirrors a
     canonical key; it's either dropped (S1) or absent entirely."""
-    import fused_memory.reconciliation.stats_verifier as sv  # noqa: PLC0415
+    import fused_memory.reconciliation.stats_verifier as sv
 
     assert not hasattr(sv, '_STAT_ALIASES')
 
@@ -129,8 +129,8 @@ async def test_verify_rewrites_inflated_stats(journal):
             result_summary={'memory_ids': [], 'stores': []},
         )
 
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator, stage_start, stage_end,
             stats={'memories_added': 3, 'llm_calls_extra': 42},
         ),
@@ -139,9 +139,10 @@ async def test_verify_rewrites_inflated_stats(journal):
     observed = await verify_and_rewrite_stats(run_id, reports, journal)
 
     # Observed reflects the 1 real add; the 2 dedup'd attempts are no-ops.
-    assert observed['memory_consolidator']['memories_added'] == 1
+    assert [type(stage) for stage in observed] == [StageId]
+    assert observed[StageId.memory_consolidator]['memories_added'] == 1
 
-    stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.memory_consolidator].stats
     assert stats['memories_added'] == 1
     # Original inflated value preserved for divergence visibility.
     assert stats['_reported']['memories_added'] == 3
@@ -157,8 +158,8 @@ async def test_verify_adds_zero_when_stage_claimed_none(journal):
     observed, 0-default, even when no ops occurred."""
     run_id = str(uuid.uuid4())
     now = datetime.now(UTC)
-    reports: dict[str, StageReport | dict] = {
-        'integrity_check': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.integrity_check: _stage_report(
             StageId.integrity_check,
             now - timedelta(minutes=1),
             now + timedelta(minutes=1),
@@ -168,7 +169,7 @@ async def test_verify_adds_zero_when_stage_claimed_none(journal):
 
     await verify_and_rewrite_stats(run_id, reports, journal)
 
-    stats = reports['integrity_check'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.integrity_check].stats
     # Every canonical stat-key present as 0 (no ops occurred).
     for key in _COMPUTED_STAT_KEYS:
         assert stats[key] == 0
@@ -190,8 +191,8 @@ async def test_verify_tallies_delete_and_update_edge(journal):
     await _log_write(journal, causation_id=run_id, operation='update_edge',
                      result_summary={'status': 'updated', 'verified': True})
 
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator,
             now - timedelta(minutes=1),
             now + timedelta(minutes=1),
@@ -201,7 +202,7 @@ async def test_verify_tallies_delete_and_update_edge(journal):
 
     await verify_and_rewrite_stats(run_id, reports, journal)
 
-    stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.memory_consolidator].stats
     assert stats['memories_deleted'] == 2
     assert stats['edges_updated'] == 1
     assert stats['_reported']['memories_deleted'] == 5
@@ -240,8 +241,8 @@ async def test_verify_tracks_graphiti_writes_queued_separately(journal):
         result_summary={'memory_ids': ['m2'], 'stores': ['mem0', 'graphiti']},
     )
 
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator, stage_start, stage_end,
             stats={'memories_added': 5, 'memories_written': 5, 'graphiti_writes_queued': 0},
         ),
@@ -249,10 +250,10 @@ async def test_verify_tracks_graphiti_writes_queued_separately(journal):
 
     observed = await verify_and_rewrite_stats(run_id, reports, journal)
 
-    assert observed['memory_consolidator']['memories_added'] == 2
-    assert observed['memory_consolidator']['graphiti_writes_queued'] == 1
+    assert observed[StageId.memory_consolidator]['memories_added'] == 2
+    assert observed[StageId.memory_consolidator]['graphiti_writes_queued'] == 1
 
-    stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.memory_consolidator].stats
     assert stats['memories_added'] == 2
     assert stats['graphiti_writes_queued'] == 1
     # LLM-emitted originals preserved for divergence visibility.
@@ -286,8 +287,8 @@ async def test_verify_overrides_all_computed_keys_with_divergent_originals(journ
         result_summary={'memory_ids': [], 'stores': ['graphiti']},
     )
 
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator, stage_start, stage_end,
             stats={'memories_added': 9, 'memories_written': 9, 'graphiti_writes_queued': 7},
         ),
@@ -295,10 +296,10 @@ async def test_verify_overrides_all_computed_keys_with_divergent_originals(journ
 
     observed = await verify_and_rewrite_stats(run_id, reports, journal)
 
-    assert observed['memory_consolidator']['memories_added'] == 1
-    assert observed['memory_consolidator']['graphiti_writes_queued'] == 1
+    assert observed[StageId.memory_consolidator]['memories_added'] == 1
+    assert observed[StageId.memory_consolidator]['graphiti_writes_queued'] == 1
 
-    stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.memory_consolidator].stats
     # Both computed keys overwritten with observed values.
     assert stats['memories_added'] == 1
     assert stats['graphiti_writes_queued'] == 1
@@ -344,8 +345,8 @@ async def test_verify_propagates_writes_dead_lettered_without_verifier_changes(j
         terminal_error='backend refused',
     )
 
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator,
             now - timedelta(minutes=1), now + timedelta(minutes=1),
             stats={'graphiti_writes_queued': 1},
@@ -354,10 +355,10 @@ async def test_verify_propagates_writes_dead_lettered_without_verifier_changes(j
 
     observed = await verify_and_rewrite_stats(run_id, reports, journal)
 
-    assert observed['memory_consolidator']['graphiti_writes_queued'] == 0
-    assert observed['memory_consolidator']['writes_dead_lettered'] == 1
+    assert observed[StageId.memory_consolidator]['graphiti_writes_queued'] == 0
+    assert observed[StageId.memory_consolidator]['writes_dead_lettered'] == 1
 
-    stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.memory_consolidator].stats
     # The write was accepted at enqueue but never landed: 0, not 1.
     assert stats['graphiti_writes_queued'] == 0
     # ...and the reason it is 0 is legible rather than silent.
@@ -370,8 +371,8 @@ async def test_verify_propagates_writes_dead_lettered_without_verifier_changes(j
 async def test_verify_returns_empty_when_no_write_journal():
     run_id = str(uuid.uuid4())
     now = datetime.now(UTC)
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator,
             now - timedelta(minutes=1),
             now + timedelta(minutes=1),
@@ -383,26 +384,31 @@ async def test_verify_returns_empty_when_no_write_journal():
 
     assert observed == {}
     # Stage reports untouched.
-    assert reports['memory_consolidator'].stats == {'memories_added': 2}  # type: ignore[union-attr]
+    assert reports[StageId.memory_consolidator].stats == {'memories_added': 2}
 
 
 @pytest.mark.asyncio
-async def test_verify_handles_plain_dict_report_without_stats_key(journal):
-    """A stage report given as a plain dict (not a StageReport), with no
-    pre-existing 'stats' key, gets one created and populated from observed
-    computed counters — same override behaviour as the StageReport branch."""
+async def test_verify_populates_a_report_that_carried_no_stats(journal):
+    """A stage report with no stats of its own gets them populated from the
+    observed computed counters, with no ``_reported`` snapshot."""
     run_id = str(uuid.uuid4())
+    now = datetime.now(UTC)
 
     await _log_write(
         journal, causation_id=run_id, operation='add_memory',
         result_summary={'memory_ids': ['m1'], 'stores': ['mem0']},
     )
 
-    reports: dict[str, StageReport | dict] = {'memory_consolidator': {}}
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
+            StageId.memory_consolidator,
+            now - timedelta(minutes=1), now + timedelta(minutes=1),
+        ),
+    }
 
     await verify_and_rewrite_stats(run_id, reports, journal)
 
-    stats = reports['memory_consolidator']['stats']  # type: ignore[index]
+    stats = reports[StageId.memory_consolidator].stats
     assert stats['memories_added'] == 1
     assert '_reported' not in stats
 
@@ -428,19 +434,19 @@ async def test_verify_per_stage_isolation_across_two_stages(journal):
         result_summary={'status': 'deleted'},
     )
 
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator, stage_start, stage_end,
         ),
-        'task_knowledge_sync': _stage_report(
+        StageId.task_knowledge_sync: _stage_report(
             StageId.task_knowledge_sync, stage_start, stage_end,
         ),
     }
 
     await verify_and_rewrite_stats(run_id, reports, journal)
 
-    mc_stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
-    tks_stats = reports['task_knowledge_sync'].stats  # type: ignore[union-attr]
+    mc_stats = reports[StageId.memory_consolidator].stats
+    tks_stats = reports[StageId.task_knowledge_sync].stats
 
     assert mc_stats['memories_added'] == 1
     assert mc_stats['memories_deleted'] == 0
@@ -470,8 +476,8 @@ async def test_verify_logs_mistagged_stage_writes(journal, caplog):
         result_summary={'memory_ids': ['m2'], 'stores': ['mem0']},
     )
 
-    reports: dict[str, StageReport | dict] = {
-        'memory_consolidator': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
             StageId.memory_consolidator,
             now - timedelta(minutes=1), now + timedelta(minutes=1),
         ),
@@ -481,29 +487,55 @@ async def test_verify_logs_mistagged_stage_writes(journal, caplog):
         await verify_and_rewrite_stats(run_id, reports, journal)
 
     # The real stage's count is unaffected by the mis-tagged op.
-    stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.memory_consolidator].stats
     assert stats['memories_added'] == 1
 
     messages = [r.getMessage() for r in caplog.records]
-    assert any('matched no known stage' in m and run_id in m for m in messages), (
+    assert any("no stage's tally counted" in m and run_id in m for m in messages), (
         f'expected an INFO diagnostic naming the mis-tagged op count; got {messages}'
     )
 
 
 @pytest.mark.asyncio
-async def test_verify_skips_non_stage_id_keys_like_error(journal):
-    """A non-StageId key such as '_error' (injected by the harness/judge for a
-    crashed stage) is skipped entirely — no counter keys are ever injected."""
+async def test_verify_reports_every_uncounted_recon_stage_spelling(journal, caplog):
+    """Both recon-stage spellings are recon-stage ops (PRD S14 I5). The tally
+    counts only the canonical 'recon-stage-<stage>' id, so an op in the
+    'reconciliation-stage' spelling -- of an unknown stage or of a known one --
+    is reported by the uncounted diagnostic rather than silently dropped. A
+    non-recon op is neither counted nor reported."""
     run_id = str(uuid.uuid4())
+    now = datetime.now(UTC)
 
-    reports: dict[str, StageReport | dict] = {
-        '_error': {'message': 'stage crashed', 'stats': {}},
+    for index, agent_id in enumerate((
+        'reconciliation-stage-1',
+        'reconciliation-stage-memory_consolidator',
+        'claude-task-9',
+        'recon-stage-memory_consolidator',
+    )):
+        await _log_write(
+            journal, causation_id=run_id, operation='add_memory',
+            agent_id=agent_id,
+            result_summary={'memory_ids': [f'm{index}'], 'stores': ['mem0']},
+        )
+
+    reports: dict[StageId, StageReport] = {
+        StageId.memory_consolidator: _stage_report(
+            StageId.memory_consolidator,
+            now - timedelta(minutes=1), now + timedelta(minutes=1),
+        ),
     }
 
-    observed = await verify_and_rewrite_stats(run_id, reports, journal)
+    with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.stats_verifier'):
+        await verify_and_rewrite_stats(run_id, reports, journal)
 
-    assert '_error' not in observed
-    assert reports['_error'] == {'message': 'stage crashed', 'stats': {}}
+    assert reports[StageId.memory_consolidator].stats['memories_added'] == 1
+
+    diagnostics = [
+        r.getMessage() for r in caplog.records
+        if "no stage's tally counted" in r.getMessage() and run_id in r.getMessage()
+    ]
+    assert len(diagnostics) == 1, diagnostics
+    assert diagnostics[0].startswith('stats_verifier: 2 write_op(s)'), diagnostics
 
 
 @pytest.mark.asyncio
@@ -536,8 +568,8 @@ async def test_verify_preserves_graphiti_probe_denominator_pair(journal):
             result_summary={'memory_ids': ['m'], 'stores': ['mem0']},
         )
 
-    reports: dict[str, StageReport | dict] = {
-        'task_knowledge_sync': _stage_report(
+    reports: dict[StageId, StageReport] = {
+        StageId.task_knowledge_sync: _stage_report(
             StageId.task_knowledge_sync, stage_start, stage_end,
             stats={
                 GRAPHITI_MIXED_STORE_PROBES_RUN_STAT_KEY: 3,
@@ -549,7 +581,7 @@ async def test_verify_preserves_graphiti_probe_denominator_pair(journal):
 
     await verify_and_rewrite_stats(run_id, reports, journal)
 
-    stats = reports['task_knowledge_sync'].stats  # type: ignore[union-attr]
+    stats = reports[StageId.task_knowledge_sync].stats
 
     # The probe pair survives at TOP LEVEL, values untouched.
     assert stats[GRAPHITI_MIXED_STORE_PROBES_RUN_STAT_KEY] == 3
@@ -582,8 +614,8 @@ class TestUpdateEdgeVerifiedFilter:
             result_summary={'verified': False, 'status': 'updated', 'store': 'graphiti'},
         )
 
-        reports: dict[str, StageReport | dict] = {
-            'memory_consolidator': _stage_report(
+        reports: dict[StageId, StageReport] = {
+            StageId.memory_consolidator: _stage_report(
                 StageId.memory_consolidator,
                 now - timedelta(minutes=1),
                 now + timedelta(minutes=1),
@@ -593,7 +625,7 @@ class TestUpdateEdgeVerifiedFilter:
 
         await verify_and_rewrite_stats(run_id, reports, journal)
 
-        stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+        stats = reports[StageId.memory_consolidator].stats
         assert stats['edges_updated'] == 1, (
             'Only the verified=True update_edge op should count; verified=False must be excluded'
         )
@@ -614,8 +646,8 @@ class TestUpdateEdgeVerifiedFilter:
             result_summary={'status': 'updated', 'store': 'graphiti'},  # no 'verified' key
         )
 
-        reports: dict[str, StageReport | dict] = {
-            'memory_consolidator': _stage_report(
+        reports: dict[StageId, StageReport] = {
+            StageId.memory_consolidator: _stage_report(
                 StageId.memory_consolidator,
                 now - timedelta(minutes=1),
                 now + timedelta(minutes=1),
@@ -624,7 +656,7 @@ class TestUpdateEdgeVerifiedFilter:
 
         await verify_and_rewrite_stats(run_id, reports, journal)
 
-        stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+        stats = reports[StageId.memory_consolidator].stats
         assert stats['edges_updated'] == 0, (
             'Legacy update_edge op without verified key must not count toward edges_updated'
         )
@@ -645,8 +677,8 @@ class TestUpdateEdgeVerifiedFilter:
             result_summary={'verified': 'true', 'status': 'updated', 'store': 'graphiti'},
         )
 
-        reports: dict[str, StageReport | dict] = {
-            'memory_consolidator': _stage_report(
+        reports: dict[StageId, StageReport] = {
+            StageId.memory_consolidator: _stage_report(
                 StageId.memory_consolidator,
                 now - timedelta(minutes=1),
                 now + timedelta(minutes=1),
@@ -655,7 +687,7 @@ class TestUpdateEdgeVerifiedFilter:
 
         await verify_and_rewrite_stats(run_id, reports, journal)
 
-        stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
+        stats = reports[StageId.memory_consolidator].stats
         assert stats['edges_updated'] == 0, (
             "Truthy-but-not-True 'verified' (e.g. string 'true') must not count as verified"
         )

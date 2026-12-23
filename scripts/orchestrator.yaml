@@ -28,30 +28,24 @@
 # and neither directory has an __init__.py, so under pytest's default prepend
 # mode the second copy of each basename fails collection with "import file
 # mismatch". The root pyproject.toml DOES set
-# addopts = "--import-mode=importlib ...", but that is not a guarantee this
-# command can lean on: orchestrator.verify::_serial_pytest_str rewrites every
-# pytest invocation to `-p no:xdist -o addopts=` when it re-runs a leg serially
-# (task 2045's shared-venv-mutation recovery, which means to clear `-n auto`),
-# and blanking addopts drops the import mode as COLLATERAL. Measured on this
-# repo: the serial-rewritten command collects 4197 tests + 2 collection errors,
-# rc=2; the same command with --import-mode=importlib restored collects 4218
-# and the suite is 4216 passed / 0 failed. Stating the flag here makes the
-# command self-sufficient under any addopts clearing. The general fix — deriving
-# the serial override from root addopts and stripping only the xdist tokens,
-# per cockpit/tests/test_root_config_smoke_deselection.py::_addopts_without_marker_filter
-# — belongs to _serial_pytest_str and is tracked separately; it would make this
-# flag redundant but not wrong.
+# addopts = "--import-mode=importlib ...", and stating the flag here too makes
+# the command self-sufficient. HISTORY: orchestrator.verify::_serial_pytest_str,
+# which re-runs a leg serially (task 2045's shared-venv-mutation recovery), used
+# to rewrite every pytest invocation to `-p no:xdist -o addopts=`, blanking
+# addopts and dropping the import mode as COLLATERAL. Measured then: the
+# serial-rewritten command collected 4197 tests + 2 collection errors, rc=2;
+# with --import-mode=importlib restored it collected 4218, 4216 passed.
+# Task 5079 landed the general fix: orchestrator/src/orchestrator/verify_cmd.py::
+# serial_pytest re-supplies the governing addopts minus the xdist tokens, so the
+# recovery form now renders `-o 'addopts=--import-mode=importlib -m ...'`. The
+# flag on this command stays correct but is redundant there.
 #
-# A DIFFERENT xdist strip now exists, and the two are easy to confuse. Since
-# this command gained -n auto --dist loadgroup below (task 5408) the worker
-# flags arrive on ARGV, where `-o addopts=` cannot reach them at all — and
-# `-p no:xdist` then unregisters the options they name, so the serial re-run
-# exited rc=4 with "unrecognized arguments: -n --dist". That is closed in
-# orchestrator/src/orchestrator/verify_cmd.py::serial_pytest, which sheds the
-# worker flags from argv before appending the recovery pair. It does NOT
-# implement the addopts-derivation described just above: `-o addopts=` still
-# blanks root addopts wholesale, so --import-mode=importlib stays load-bearing
-# here and that general fix stays outstanding.
+# A DIFFERENT xdist strip exists too. Since this command gained -n auto --dist
+# loadgroup below (task 5408) the worker flags arrive on ARGV, where `-o
+# addopts=` cannot reach them, and `-p no:xdist` then unregisters the options
+# they name, so the serial re-run exited rc=4 with "unrecognized arguments: -n
+# --dist". serial_pytest closes that as well: it sheds the worker flags from
+# argv before appending the recovery pair.
 #
 # Pin -n auto --dist loadgroup HERE and not in the root pyproject.toml's addopts
 # (task 5408). scripts/ has no pyproject.toml of its own, so this command's
@@ -73,7 +67,7 @@
 # here, so the A/B knob has one place to be re-argued rather than five.
 # MEASURED on the 5408 tree at `-n 8 --dist loadgroup`: 5333 passed / 2 skipped
 # in 117.71s, exit 0, against the 394-490s serial runs recorded below.
-# shared — the --project this command selects — gains "pytest-xdist>=3.5.0" in
+# shared — the --project this command selects — gains pytest-xdist in
 # its dev group for this, since that is the environment uv resolves the plugin
 # from. shared's OWN addopts stays serial deliberately (it measured FASTER
 # serial); see tests/scripts/test_merge_gate_parallelism_config.py::
@@ -196,32 +190,28 @@ test_command: "uv run --project shared pytest tests/scripts/ scripts/tests/ --tb
 # it, that same one-line edit ran NONE of the touched module's own tests.
 #
 # CLOSURE RECORD (task 3458). verify_command_timeout_secs no longer stays
-# UNSET here — see the PER-MODULE VERIFY BUDGET block at the bottom of this
-# file, which sizes it at 2400s from exactly the six measured runs above
+# UNSET here. Task 3458 sized it at 2400s, in the PER-MODULE VERIFY BUDGET
+# block at the bottom of this file, from exactly the six measured runs above
 # (four of the union, two of the command it replaced), using the SLOWEST
-# (930.59s wall, run 4) rather than the mean. The margin this paragraph used
+# (930.59s wall, run 4) rather than the mean; that block holds the current
+# figure and what it is sized against. The margin this paragraph used
 # to worry about — "only ~3.9x under that ceiling, not the ~6.4x the first
-# three runs implied" — is why 2400s (~2.6x the worst run) is the tightest
+# three runs implied" — is why 2400s (~2.6x the worst run) was the tightest
 # honestly declarable value: anything tighter risks red-walling this very
 # verification pass under load.
 #
-# THE DUPLICATE-RUN COST IS NOT RESOLVED BY THIS CHANGE. tests/scripts/ still
-# executes twice per full verify — once from this config and once from the
-# tests/scripts config — for the two structural reasons recorded in
-# tests/scripts/orchestrator.yaml's KNOWN COST block: run_full_verification
-# does not dedupe by command, and workflow._resolve_module_configs dedupes by
-# mc.prefix. That remains task 3383's, whose real fix is a dedupe-by-command
-# guard in run_full_verification — production code of a different class from a
-# yaml command edit. Note 3383's own "BYTE-IDENTICAL test_commands" framing is
-# now stale (these two commands differ); its substance survives unchanged.
-#
-# "Not resolved" UNDERSTATES it if read alone, so read it with the COST DELTA
-# block above: a full verify now collects tests/scripts/ twice AND
-# scripts/tests/ once, so this change did not merely leave the duplication in
-# place — it raised the absolute per-verify wall-clock (~+25%, measured) on top
-# of it. The duplicated leg is the smaller of the two trees by test count, but
-# it is duplicated on every review checkpoint, main-tip sweep and merge
-# full-verify, which is what makes 3383 worth doing rather than merely tidy.
+# THE DUPLICATE RUN, CLOSED (task 5280, discharging task 3383). The union made
+# a full verify collect tests/scripts/ twice, once here and once under the
+# tests/scripts config, and scripts/tests/ once (~+25% wall-clock, COST DELTA
+# above). A command-string dedupe could not catch it: the two commands differ.
+# A full-breadth pass (verify.run_full_verification, and the merge gate at
+# merge_verify_breadth "full") now drops a pytest target another listed module
+# owns, and that module's own leg collects, from the leg that reaches into it,
+# so tests/scripts/ runs only under its own leg there
+# (orchestrator/src/orchestrator/full_breadth_targets.py::drop_foreign_test_targets;
+# gated by tests/scripts/test_full_breadth_tree_ownership.py). The task-role
+# arm-3 floor still runs the declared union, which is what WHY A UNION AND NOT A
+# SWAP requires. A task-role diff touching both prefixes is not deduped.
 
 # LINT IS DECLARED DELIBERATELY (task 3445).
 #
@@ -276,7 +266,7 @@ test_command: "uv run --project shared pytest tests/scripts/ scripts/tests/ --tb
 # pyproject.toml, and held there by tests/scripts/test_nonmember_ruff_config.py.
 # Read them there; do not restate them here, or the two will drift and only one
 # copy is guarded.
-lint_command: "uv run --project shared ruff check scripts/ && python3 tests/scripts/raw_envelope_literal_guard.py scripts"
+lint_command: "uv run --project shared ruff check scripts/ && python3 tests/scripts/raw_envelope_literal_guard.py scripts && uv run --project shared python tests/scripts/git_history_census.py tests/scripts scripts/tests"
 
 # TYPE IS NOW DECLARED — task 3456 closed the gap task 3445 recorded here.
 #
@@ -292,8 +282,9 @@ lint_command: "uv run --project shared ruff check scripts/ && python3 tests/scri
 # corrected rather than deleted. 3445 measured `npx pyright scripts/` at 206
 # errors / 14 files, then measured 395 after adding "scripts" +
 # "scripts/legibility" to the root pyproject.toml [tool.pyright] extraPaths,
-# and reverted. 3456 added those two entries BACK and kept them: 9 of the
-# original 206 were reportMissingImports for the flat modules
+# and reverted. 3456 added those two entries BACK and kept them (task 6645
+# later dropped "scripts/legibility" once no module imported a sibling by its
+# bare name): 9 of the original 206 were reportMissingImports for the flat modules
 # census/codebook/coder/digest/inventory, and resolving them is what lets
 # pyright check against real signatures instead of Unknown. The extra 189 were
 # always latent; they were merely invisible. Two of the 206 were the reverse
@@ -430,11 +421,74 @@ type_check_command: "uv run --project shared pyright scripts/"
 
 # PER-MODULE VERIFY BUDGET (task 3458, closing the gap this file recorded as
 # knowingly-open above — see the CLOSURE RECORD in the COST DELTA block).
+# The module-independent rules (per-command scope, cold cascade, retries, the
+# full gather, sizing, the ceiling floor, raise-together) are in
+# docs/module-verify-budgets.md; this block keeps what is scripts' own.
 #
 # (1) MEASUREMENT PROVENANCE — every run this budget is sized against, so a
-# later reader sees the whole measured set, not the convenient half. Two
-# fresh, independent, sequential runs of the verbatim command above, at this
-# branch's base commit 37f761f5a4:
+# later reader sees the whole measured set, not the convenient half.
+#
+# W is an ARCHIVE figure since task 11825: the worst GREEN test command of
+# this leg in the main checkout's verify archive, read on 2026-12-04 by
+# `scripts/timeout_headroom_selfcheck.py --dry-run --project-root <main
+# checkout>` (slot timeout-headroom:leg_budget:scripts:2500). W is the leg's
+# longest green test command of ANY role and ANY command, because the family
+# floor sizes against whatever the leg actually runs
+# (scripts/timeout_headroom_selfcheck.py module docstring, LEG BUDGET). The
+# current worst, run 8, IS the verbatim union command above; the previous one,
+# run 7, was a scoped task-role leg over scripts/tests/ files.
+# RE-MEASURE by repeating that dry-run, never by scaling. Archive records age
+# out, so a W that DROPS between two dry-runs means records left the window,
+# not that the suite got faster.
+#
+#   run 8   rc=0   1757.71s   ARCHIVE: task 8398 attempt 1, task role,
+#                             verbatim test_command, xdist -n 8 (16 auto
+#                             workers), loadavg1 140 -> 183, started
+#                             2026-12-03T12:55:14Z; summary, in the main
+#                             checkout:
+#                             data/verify-logs/8398/attempt-1.scripts.summary-20261203T133251_084705Z.json
+#                                                         <- WORST ON RECORD; W
+#   run 7   rc=0   1219.31s   ARCHIVE: task 5296 attempt 1, task role,
+#                             scoped to scripts/tests/ files, xdist -n 8,
+#                             loadavg1 154 -> 191, started
+#                             2026-11-22T17:55:14Z; summary, in the main
+#                             checkout:
+#                             data/verify-logs/5296/attempt-1.scripts.summary-20261122T181534_082242Z.json
+#                                                         <- task 11825's W
+#
+# SERIAL RECOVERY FORM, hand-measured (task 5280). verify.py's ENV_TRANSIENT
+# recovery re-runs this leg serially under this SAME budget, and the archive
+# holds no serial run of it, so it was measured by hand. The command is the
+# production rendering, verify._serial_pytest_str(<test_command above>,
+# invocation_dir=<worktree root>), run from the worktree root with
+# VIRTUAL_ENV and UV_PROJECT_ENVIRONMENT unset and the venv bin off PATH
+# (verify.py::_target_subprocess_env):
+#   uv run --project shared pytest --tb=short -q --timeout=300
+#   --import-mode=importlib -p no:xdist -o 'addopts=--import-mode=importlib
+#   -m ...not smoke and not integration and not warm_lane_bash and not large
+#   and not host...' tests/scripts/ scripts/tests/
+#
+#   serial run 1   CENSORED, not green, so never W. Started
+#                  2026-12-13T10:29:56Z on task 5280's branch at its step-7
+#                  commit, loadavg 195.04 -> ~114-138 during the run.
+#                  Still running and at 47% of collected tests after 5562s, with
+#                  no failure printed. That already exceeds the 4300 below, so in
+#                  production this recovery form is killed at the budget.
+#
+# Any green run of this form is therefore at least 5562s, so
+# min_budget(S) >= 11100, past the 7200 that ruling D17 caps a leg budget at
+# (scripts/verify_budget_policy.py::CENSUS_FLOOR_REFUSAL_CEILING).
+# No value of this key can cover it, so W and the key below are NOT raised.
+# OPEN GAP, owned by task 13829 (a bound of its own for the serial recovery
+# leg, fleet-wide): until task 13829 lands, ENV_TRANSIENT serial recovery of
+# this leg is killed at this budget, and the verify ends as infra_timeout
+# ("Verification timed out during env-recovery retry") instead of recovering.
+# A second sequential run was not made: it could only raise S, so it could
+# not change that outcome.
+#
+# HISTORY: task 3458's measured set, sized against until task 11825. Two
+# fresh, independent, sequential runs of the verbatim command above, at task
+# 3458's base commit 37f761f5a4:
 #
 #   run 5   exit 0   2099 passed, 1 skipped   355.79s pytest / 360.47s wall
 #   run 6   exit 0   2099 passed, 1 skipped   275.44s pytest / 293.32s wall
@@ -452,7 +506,21 @@ type_check_command: "uv run --project shared pyright scripts/"
 # this command; runs 5-6 are otherwise the same command against the same two
 # target trees as runs 3-4.
 #
-# (2) THE SIZING ARITHMETIC. W = 930.59s (run 4), the largest wall-clock of
+# (2) THE SIZING ARITHMETIC (tasks 11916, 13082, 13236 and 14174). W = 1757.71s, run 8 of
+# (1), the worst GREEN run on record, never the mean. The key declares the
+# larger of the two gated floors (see the RAISE-TOGETHER RULE); at this W and
+# the sweep ceiling that is the CEILING FLOOR stated just above the key,
+# min_leg_budget_for_ceiling(W, ceiling) = 4300, above
+# MIN_MODULE_BUDGET_SECS = min_budget(W) = 3500. The ~2.6x multiple below is
+# this family's sizing habit, not a gate; 4300 is ~2.45x W.
+# W is the parallel form's archive worst only: the serial recovery form of
+# (1) has no green run and cannot fit under D17, an open gap task 13829 owns.
+# HISTORY (task 13236): the ceiling floor bound at 4100 while the ceiling was 2340.
+# HISTORY (task 13082): the ceiling floor bound at 3600 while the ceiling was 1800.
+# HISTORY (task 11916): min_budget bound at 3500 while the ceiling was <= 1560.
+# HISTORY (task 11825): W = 1219.31s (run 7) sized the key at 2500 through
+# the ceiling floor, which was the larger one at that W.
+# HISTORY (task 3458): W = 930.59s (run 4), the largest wall-clock of
 # the five runs that recorded one; run 3 recorded only a pytest-internal
 # duration (310.33s pytest, no wall-clock captured), well under W either way,
 # so it cannot change which run is worst — never the mean. A mean would land
@@ -464,56 +532,60 @@ type_check_command: "uv run --project shared pyright scripts/"
 # measurement time, not suite variance, which is exactly why the max and not
 # the mean is the sizing input (the same reasoning
 # tests/scripts/orchestrator.yaml applies to its own budget).
-# verify_command_timeout_secs: 2400 is ~2.6x W — the same multiple
-# tests/scripts/orchestrator.yaml uses for its own 600s budget (~2.6x its
-# 233.50s worst of two runs) — kept identical across the two sibling configs
-# deliberately, not coincidentally.
+# Task 3458 sized verify_command_timeout_secs at 2400, ~2.6x that W — the same
+# multiple tests/scripts/orchestrator.yaml then used for its own 600s budget
+# (~2.6x its 233.50s worst of two runs) — kept identical across the two
+# sibling configs deliberately, not coincidentally.
 #
-# (3) SCOPE: this is a PER-COMMAND budget. It bounds the TEST leg on its own,
-# not test+lint+type summed — each leg is timed independently by
-# verify._resolve_verify_timeout / run_verification. The type leg is
-# separately measured above (TYPE block): 46.3s / 42.1s when this text was
-# written against the then-declared `npx pyright scripts/`, and 83.1s / 27.61s
-# / 33.15s for the `uv run --project shared pyright scripts/` that task 4358
-# replaced it with — the numbers moved, but the point they support did not,
-# since even the worst of them is well inside this per-command budget. Lint
-# was not separately timed but is orders of magnitude cheaper than either.
+# (3) SCOPE: the budget bounds the TEST leg on its own (rule (a)). The type
+# leg is separately measured above (TYPE block) and, at its worst, is well
+# inside it; lint is orders of magnitude cheaper than either.
 #
 # (4) HOW MUCH THIS ACTUALLY BUYS, stated plainly rather than oversold: a
-# narrowing from the repo-root 3600s ceiling to 2400s — a hang surfaces in
-# ~40 minutes instead of ~60. That is modest, and deliberately NOT the
-# tests/scripts sibling's "surfaces a hang in minutes" framing: that suite
-# measures ~105-233s, so its 600s budget buys a far sharper narrowing than
-# this one can. Nothing tighter is honestly declarable here without risking
-# the green path itself, because an observed HONEST GREEN run has measured
-# 930.59s. THE DUPLICATE-RUN COST IS STILL NOT RESOLVED BY THIS CHANGE —
-# tests/scripts/ still executes twice per full verify (see "THE DUPLICATE-RUN
-# COST IS NOT RESOLVED BY THIS CHANGE" above); that remains task 3383's
-# dedupe-by-command guard in verify.run_full_verification, a fix of a
-# different class from a yaml budget.
+# narrowing under the repo-root ceiling,
+# dark-factory-orchestrator.yaml::verify_command_timeout_secs, to the value
+# below. That is modest, and deliberately NOT the tests/scripts sibling's
+# "surfaces a hang in minutes" framing: that suite measured ~105-233s when
+# this was written, so its then-600s budget bought a far sharper narrowing
+# than this one can. Nothing tighter is honestly declarable here without
+# risking the green path itself, because an observed HONEST GREEN run has
+# measured tests/scripts/test_scripts_module_config.py::
+# MEASURED_SUITE_WORST_SECS. A full-breadth pass no longer runs tests/scripts/
+# twice (see THE DUPLICATE RUN, CLOSED, above).
 #
-# (5) verify_cold_command_timeout_secs is DELIBERATELY LEFT UNSET — no build
-# step on this module to budget for. Per verify._resolve_verify_timeout's
-# cascade, an unset module cold knob does NOT inherit this warm value: a cold
-# verify falls through to the repo-root verify_cold_command_timeout_secs
-# (5400s), and a merge-cold verify falls through first to
-# config.merge_verify_cold_command_timeout_secs (7200s, shipped by the
-# package-bundled orchestrator/src/orchestrator/defaults.yaml, not overridden
-# by the root yaml). This asymmetry is deliberate, not an oversight, and is
-# GATED — not merely asserted here — by
-# tests/scripts/test_scripts_module_config.py::
+# (5) verify_cold_command_timeout_secs deliberately unset: a cold verify does
+# NOT inherit this warm value; see docs/module-verify-budgets.md, rule (b).
+# GATED by tests/scripts/test_scripts_module_config.py::
 # test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling.
 #
-# (6) RAISE-TOGETHER RULE. If this suite's measured cost grows toward 2400s,
-# re-measure and raise BOTH this value and MIN_MODULE_BUDGET_SECS in
-# tests/scripts/test_scripts_module_config.py — never quietly widen one
-# without the other; that guard exists specifically to make a silent widening
-# impossible.
+# (6) RAISE-TOGETHER RULE (rule (g)). Whenever a re-measure (the selfcheck
+# dry-run of (1)) moves W, re-record MEASURED_SUITE_WORST_SECS in
+# tests/scripts/test_scripts_module_config.py and, in the SAME commit, raise
+# the value declared below to the larger of the two gated floors,
+# max(min_leg_budget_for_ceiling(W, ceiling), MIN_MODULE_BUDGET_SECS).
+# MIN_MODULE_BUDGET_SECS follows BY DERIVATION (min_budget), so it is not a
+# separate thing to raise.
+#   IT HAS FIRED TWICE, each time in the same change:
+#   - task 11825: MEASURED_SUITE_WORST_SECS 930.59 -> 1219.31 and the budget
+#     below 2400 -> 2500; the derived floor followed 1800 -> 2400 with no
+#     hand edit.
+#   - task 11916: MEASURED_SUITE_WORST_SECS 1219.31 -> 1757.71 and the budget
+#     below 2500 -> 3500; the derived floor followed 2400 -> 3500 with no
+#     hand edit to MIN_MODULE_BUDGET_SECS.
 #
 # GATED by tests/scripts/test_scripts_module_config.py::
 # test_scripts_module_carries_its_own_measured_verify_budget (this value:
 # declared / measurement-derived floor / strictly below the root ceiling /
-# honoured by the real verify._resolve_verify_timeout resolver) and by
+# honoured by the real verify_budget.resolve_verify_timeout resolver), by
 # test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling
-# (point (5) above).
-verify_command_timeout_secs: 2400
+# (point (5) above), and, for the CEILING FLOOR below, by
+# tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
+#
+# CEILING FLOOR (task 11825; generalised by task 9396; rule (f)). This leg
+# runs tests holding the sweep ceiling,
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT,
+# the longest anchored per-test ceiling they spell. Paragraph (2) holds the
+# arithmetic at the current W. Gated by
+# tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
+# Task 14174 raised this key with the sweep ceiling, 2340 -> 2520; the gate above owns W and the floor.
+verify_command_timeout_secs: 4300

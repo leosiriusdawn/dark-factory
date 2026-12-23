@@ -20,8 +20,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _fm_git_repos import _init_git_repo, git_stdout
 from shared import task_deferral
+from shared.cancel_dispositions import CancelDispositionEntryVariant
 from shared.project_layout import tasks_db
+from shared.task_metadata_wire import MetadataMode
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import DeferralWriteAuthorityError
@@ -31,10 +34,12 @@ from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.targeted import TargetedReconciler
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _EVENT_PEEK_LIMIT = 1000
 
@@ -53,6 +58,7 @@ class RecordingReconciler(TargetedReconciler):
         task_before: dict,
         project_root: str,
         reopen_reason: str | None = None,
+        cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
         self.calls.append({'task_id': task_id, 'transition': transition})
         return {}
@@ -110,22 +116,9 @@ class Stack:
         return replace(self, interceptor=interceptor, server=server)
 
 
-def _git(root: Path, *args: str) -> str:
-    done = subprocess.run(
-        ['git', '-C', str(root), *args], check=True, capture_output=True, text=True,
-    )
-    return done.stdout.strip()
-
-
 def _git_main_checkout(root: Path) -> str:
     """A real main checkout, so the tool layer's project_root resolution runs unpatched."""
-    root.mkdir()
-    _git(root, 'init', '-q', '-b', 'main')
-    _git(root, 'config', 'user.email', 'deferral-gate@test')
-    _git(root, 'config', 'user.name', 'deferral-gate')
-    (root / 'README').write_text('deferral gate fixture\n')
-    _git(root, 'add', 'README')
-    _git(root, 'commit', '-q', '-m', 'seed')
+    _init_git_repo(root)
     return str(root.resolve())
 
 
@@ -269,9 +262,12 @@ async def test_entry_without_record_is_refused_and_journalled(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('terminal_status', ['done', 'cancelled'])
-async def test_terminal_row_answers_the_terminal_exit_gate_first(
+async def test_terminal_row_answers_the_deferral_gate_before_the_backend_verdict(
     stack: Stack, terminal_status: str,
 ) -> None:
+    # D7 (task 9248): the interceptor holds no transition gate, so the
+    # deferral gate answers first, and only a write that clears it meets the
+    # backend's terminal-exit refusal.
     task_id = await stack.seed(terminal_status, f'row 1 from {terminal_status}')
     condition = _until_condition(f'row 1 from {terminal_status}')
 
@@ -283,7 +279,7 @@ async def test_terminal_row_answers_the_terminal_exit_gate_first(
         'set_task_status', id=task_id, status='deferred', reopen_reason='re-scope',
     )
 
-    assert bare['error'] == 'terminal_exit_rejected', bare
+    assert bare['error'] == 'deferral_required', bare
     assert recorded['error'] == 'terminal_exit_rejected', recorded
     assert reopened['error'] == 'deferral_required', reopened
     await _assert_untouched(stack, task_id, terminal_status)
@@ -551,7 +547,7 @@ async def test_csv_entry_applies_one_record_to_every_id(stack: Stack) -> None:
 async def _exit_arguments(stack: Stack, exit_status: str) -> dict[str, Any]:
     if exit_status != 'done':
         return {}
-    head = _git(Path(stack.root), 'rev-parse', 'HEAD')
+    head = git_stdout(stack.root, 'rev-parse', 'HEAD')
     return {'done_provenance': {'kind': 'found_on_main', 'commit': head, 'note': 'test'}}
 
 
@@ -700,6 +696,23 @@ def _assert_changed(
 
 async def _stamped_at(stack: Stack, task_id: str) -> str:
     return (await stack.read(task_id))['metadata']['deferral']['stamped_at']
+
+
+@pytest.mark.asyncio
+async def test_a_moved_record_refusal_says_how_to_recover(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'row 9 remedy')
+    await _enter(stack, task_id, _until_condition('row 9 remedy first'))
+    s1 = await _stamped_at(stack, task_id)
+    await _enter(stack, task_id, _until_condition('row 9 remedy second'))
+
+    moved = await stack.call(
+        'set_task_status', id=task_id, status='pending', expected_stamped_at=s1,
+    )
+
+    assert moved['error'] == 'deferral_changed', moved
+    hint = moved.get('hint', '')
+    assert 'get_task' in hint, moved
+    assert 'expected_stamped_at' in hint and 'current_stamped_at' in hint, moved
 
 
 @pytest.mark.asyncio
@@ -884,6 +897,7 @@ async def test_commit_refuses_a_non_planning_hold(stack: Stack, target_status: s
 
     assert result['success'] is False, result
     _assert_invalid(_per_id(result)[held], held, 'not_planning_hold', 'deferral.kind')
+    assert 'set_task_status' in _per_id(result)[held]['hint'], result
     held_row = await stack.read(held)
     assert held_row['status'] == 'deferred'
     assert held_row['metadata']['deferral'] == stored
@@ -1032,6 +1046,27 @@ async def test_update_task_echo_of_stored_record_is_accepted(stack: Stack, mode:
         metadata['deferral'], sort_keys=True,
     )
     assert after[f'x_echo_{mode}'] == 'written'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', _MODES)
+async def test_update_task_cannot_retype_a_carried_by_deferral(stack: Stack, mode: MetadataMode) -> None:
+    carrier = await stack.seed('pending', f'row 8 retype carrier {mode}')
+    task_id = await stack.seed('pending', f'row 8 retype {mode}')
+    await _enter(stack, task_id, {'kind': 'carried_by', 'carrier_task_id': int(carrier)})
+    metadata = (await stack.read(task_id))['metadata']
+    deferral = metadata['deferral']
+    retyped = {**deferral, 'carrier_task_id': float(deferral['carrier_task_id'])}
+    payload = {**metadata, 'deferral': retyped} if mode == 'replace' else {'deferral': retyped}
+
+    with pytest.raises(DeferralWriteAuthorityError):
+        await stack.backend.update_task(
+            task_id, project_root=stack.root,
+            metadata=json.dumps(payload), metadata_mode=mode,
+        )
+
+    stored = (await stack.read(task_id))['metadata']['deferral']
+    assert type(stored['carrier_task_id']) is int
 
 
 @pytest.mark.asyncio

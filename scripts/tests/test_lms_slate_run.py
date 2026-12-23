@@ -27,6 +27,8 @@ import lms_fetch_weights
 import lms_slate_run
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 _BACKGROUND_SHELL_TOKENS = ('nohup', 'setsid', 'disown', '&', ';', '|')
 
 

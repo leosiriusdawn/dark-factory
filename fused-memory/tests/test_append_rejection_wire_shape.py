@@ -1,28 +1,29 @@
-"""The WIRE shape of the task-4039 append rejection, end to end (task 4039).
+"""The WIRE shape of update_task's raw backend refusals, end to end (tasks 4039, 4867).
 
-Two agent-facing surfaces promise callers one specific reply for
-``update_task(description=..., append=True)``:
-``server/tools.py::update_task``'s ``append``/``description`` docstring and the
-recon Stage-2 system prompt (``reconciliation/prompts/stage2.py``) both tell
-agents the write surfaces as ``TASKMASTER_TOOL_ERROR`` with
-``error_type='AppendUnsupportedFieldError'`` naming the offending field.
+The module is named for the task-4039 append rejection; the task-4867
+no-mutating-field refusal travels the same path and is pinned at the bottom.
 
-That shape is NOT produced by the backend guard alone. It is the product of two
-further hops the backend tests cannot see:
+The MCP tool refuses ``update_task(description=..., text_mode='append')``
+earlier, at the wire, as a ``WriteModeError`` (``text_append_to_replace_only``)
+through the shared rule ``shared/src/shared/task_metadata_wire.py::write_modes``.
+This module pins the IN-PROCESS seam instead: a caller that reaches the
+interceptor directly gets the backend floor's ``AppendUnsupportedFieldError``
+as ``{'error': str(e), 'error_type': 'AppendUnsupportedFieldError'}`` naming
+the offending field.
 
-1. ``TaskInterceptor.update_task`` must let the exception propagate RAW. Its
-   only ``except`` catches the two write-authority errors and converts them via
-   ``to_error_dict()``; adding ``AppendUnsupportedFieldError`` to that clause
-   would turn the raise into a dict and silently falsify both surfaces above
-   with the whole backend suite still green.
-2. ``@mcp_tool_errors()`` must be the thing that converts it, yielding
-   ``{'error': str(e), 'error_type': type(e).__name__}`` — the tool body itself
-   wraps the interceptor call in no ``try``.
+That shape is NOT produced by the backend guard alone: it is the product of
+``TaskInterceptor.update_task``, which renders every exception raised through
+the backend write with ``shared.mcp_envelope.error_envelope`` (task 9195), the
+same keys ``@mcp_tool_errors()`` answers, so the in-process caller and the
+wire see one reply. On this path the decorator only passes the returned dict
+through; it converts nothing.
 
 So this module drives a REAL ``SqliteTaskBackend`` behind a REAL
-``TaskInterceptor``, and composes the real ``mcp_tool_errors`` decorator over a
-handler that calls it exactly the way ``server/tools.py::update_task`` does
-(``return await task_interceptor.update_task(...)``, no interposed ``except``).
+``TaskInterceptor``. The end-to-end checks compose the real ``mcp_tool_errors``
+decorator over a handler that calls it exactly the way
+``server/tools.py::update_task`` does (``return await
+task_interceptor.update_task(...)``, no interposed ``except``), pinning the
+wire shape rather than the decorator's conversion.
 
 Separate file, deliberately: ``tests/test_sqlite_task_backend.py`` owns the
 guard's own contract and every one of its cases stops at the backend function.
@@ -37,11 +38,10 @@ import pytest
 import pytest_asyncio
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.backends.task_backend_errors import AppendUnsupportedFieldError
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tool_errors import mcp_tool_errors
 
 _ORIGINAL_DESCRIPTION = (
@@ -85,24 +85,21 @@ async def stack(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rejection_propagates_raw_through_the_interceptor(stack):
-    """Hop 1: the interceptor must NOT convert this raise into a dict.
+async def test_rejection_is_returned_by_the_interceptor_as_the_wire_reply(stack):
+    """Hop 1: the in-process caller gets the dict ``mcp_tool_errors`` would answer.
 
-    Catching it in the write-authority ``except`` clause would return a
-    rejection dict instead, and ``mcp_tool_errors`` would never see the
-    exception — so the ``error_type`` both agent-facing surfaces advertise
-    would silently disappear while every backend test stayed green.
+    Before task 9195 the interceptor let this raise propagate raw and only the
+    decorator rendered it; now the interceptor renders it itself, with the
+    same ``error_type``, and the error still names the offending field.
     """
     interceptor, backend, project_root = stack
 
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
-        await interceptor.update_task(
-            '1', project_root, description=_ADDENDUM, append=True,
-        )
-
-    assert exc.value.fields == ('description',), (
-        f'the raised error must name the offending field; got {exc.value.fields!r}'
+    result = await interceptor.update_task(
+        '1', project_root, description=_ADDENDUM, text_mode='append',
     )
+
+    assert result['error_type'] == 'AppendUnsupportedFieldError', result
+    assert "'append' write to description:" in result['error'], result
     task = await backend.get_task('1', project_root=project_root)
     assert task['description'] == _ORIGINAL_DESCRIPTION, (
         f'original description must survive the rejected write; got: '
@@ -112,7 +109,7 @@ async def test_rejection_propagates_raw_through_the_interceptor(stack):
 
 @pytest.mark.asyncio
 async def test_wire_reply_is_the_shape_agents_are_told_to_expect(stack):
-    """Hop 2: the composed handler returns exactly the advertised reply.
+    """Hop 2, end to end: the tool-shaped handler returns exactly the advertised reply.
 
     ``{'error': 'TASKMASTER_TOOL_ERROR: …description…',
        'error_type': 'AppendUnsupportedFieldError'}`` — the shape
@@ -128,7 +125,7 @@ async def test_wire_reply_is_the_shape_agents_are_told_to_expect(stack):
 
     result = await update_task_tool(
         task_id='1', project_root=project_root,
-        description=_ADDENDUM, append=True,
+        title='Renamed', description=_ADDENDUM, text_mode='append',
     )
 
     assert result['error_type'] == 'AppendUnsupportedFieldError', (
@@ -137,10 +134,37 @@ async def test_wire_reply_is_the_shape_agents_are_told_to_expect(stack):
     assert result['error'].startswith('TASKMASTER_TOOL_ERROR: '), (
         f'the code must survive into the wire message; got {result["error"]!r}'
     )
-    assert 'description' in result['error'], (
-        f'the wire message must name the offending field; got {result["error"]!r}'
-    )
+    for name in ('title', 'description', 'text_mode'):
+        assert name in result['error'], (
+            f'the wire message must name {name!r}; got {result["error"]!r}'
+        )
     task = await backend.get_task('1', project_root=project_root)
     assert task['description'] == _ORIGINAL_DESCRIPTION, (
         'a rejection reply must mean nothing was written'
     )
+
+
+@pytest.mark.asyncio
+async def test_fieldless_update_renders_as_error_type(stack):
+    """Task 4867: the no-mutating-field refusal takes the SAME path.
+
+    A fieldless ``update_task`` answers ``error_type='NoFieldsToUpdateError'``
+    in process and through ``mcp_tool_errors`` alike, the false-success reply
+    (``updated: True``) it replaces never appearing.
+    """
+    interceptor, backend, project_root = stack
+    before = await backend.get_task('1', project_root=project_root)
+
+    in_process = await interceptor.update_task('1', project_root, text_mode='replace')
+    assert in_process['error_type'] == 'NoFieldsToUpdateError', in_process
+
+    @mcp_tool_errors('update_task')
+    async def update_task_tool(**kwargs):
+        return await interceptor.update_task(**kwargs)
+
+    result = await update_task_tool(task_id='1', project_root=project_root)
+
+    assert result['error_type'] == 'NoFieldsToUpdateError', result
+    assert result['error'].startswith('TASKMASTER_TOOL_ERROR: '), result
+    assert 'updated' not in result, result
+    assert await backend.get_task('1', project_root=project_root) == before

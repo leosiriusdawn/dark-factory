@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import shlex
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -10,9 +11,25 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _npm_error_fixtures import (
+    INCIDENT_STALL_E_LINE,
+    NPM10_ERROR_REPORT,
+    PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS,
+)
 from _serial_recovery_helpers import ORCH_SHAPED_PYPROJECT, ROOT_SHAPED_PYPROJECT, addopts_values
+from _verify_virtual_clock import virtual_clock_leg_io
 from _xdist_crash_fixtures import (
+    NESTED_CRASH_QUOTING_NODEID,
+    NESTED_RUN_FAILED_NODEID,
+    PYTEST_INTERNALERROR_QUOTES_BAILOUT_OUTPUT,
+    PYTEST_Q_COMPLETE_ONE_FAILED_OUTPUT,
+    PYTEST_Q_NESTED_RUN_IN_CAPTURED_STDOUT_OUTPUT,
+    PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT,
+    PYTEST_V_ASSERTION_QUOTES_BAILOUT_OUTPUT,
+    PYTEST_V_NESTED_BAILOUT_IN_CAPTURED_STDOUT_OUTPUT,
+    XDIST_BAILOUT_COMPLETE_SESSION_OUTPUT,
     XDIST_BAILOUT_LINE,
+    XDIST_BAILOUT_PEER_FINISHED_ITS_QUEUE_OUTPUT,
     XDIST_BAILOUT_WITH_STOPPED_PROGRESS_OUTPUT,
     XDIST_CRASH_ATTRIBUTED_FAILED_LINE,
     XDIST_CRASH_ATTRIBUTED_FAILED_OUTPUT,
@@ -20,17 +37,22 @@ from _xdist_crash_fixtures import (
     XDIST_IN_FLIGHT_NODEID,
     XDIST_MAX_WORKERS_REACHED_OUTPUT,
     XDIST_PARTIAL_TALLY,
+    XDIST_Q_BAILOUT_UNDER_MAXFAIL_OUTPUT,
     XDIST_Q_KILLED_AFTER_RECOVERED_CRASH_OUTPUT,
     XDIST_Q_MAXFAIL_REAL_FAILED_LINE,
     XDIST_Q_RECOVERED_OUTPUT,
+    XDIST_Q_RECOVERED_THEN_KEYBOARD_INTERRUPTED_OUTPUT,
     XDIST_Q_RECOVERED_THEN_MAXFAIL_STOPPED_OUTPUT,
     XDIST_Q_TRUNCATED_AT_LINE_EDGE_OUTPUT,
     XDIST_Q_TRUNCATED_OUTPUT,
     XDIST_RESTART_DISABLED_MESSAGE,
     XDIST_SESSION_ABORTED_OUTPUT,
+    XDIST_V_BAILOUT_COMPLETE_SESSION_OUTPUT,
+    XDIST_V_BAILOUT_TRUNCATED_OUTPUT,
     XDIST_WORKER_CRASH_OUTPUT,
     XDIST_WORKER_REPLACED_OUTPUT,
 )
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator import verify, verify_plan
 from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -53,6 +75,7 @@ from orchestrator.verify import (
     _resolve_verify_env,
     _root_plus_single_subproject_prefix,
     _run_cmd,
+    _run_segmented,
     _scope_fallback_tool_to_subproject,
     _single_subproject_prefix,
     _worker_death_leg_note,
@@ -61,7 +84,9 @@ from orchestrator.verify import (
     run_verification,
 )
 from orchestrator.verify_classify import classify_failure
-from orchestrator.verify_cmd import ToolKind, render
+from orchestrator.verify_cmd import ToolKind, render, split_and_chain_segments
+
+pytestmark = pytest.mark.medium
 
 
 class TestKillCgroupScope:
@@ -404,121 +429,6 @@ class TestVerifyWarmMarker:
         assert (task_dir / expected_name).exists()
 
 
-class TestResolveVerifyTimeout:
-    """Tests for the updated _resolve_verify_timeout(config, module_config, *, is_cold) helper."""
-
-    def _make_config(self, warm=1800.0, cold=None, merge_cold=None):
-        """Build a minimal OrchestratorConfig with the given timeout values."""
-        from orchestrator.config import OrchestratorConfig
-        return OrchestratorConfig(
-            verify_command_timeout_secs=warm,
-            verify_cold_command_timeout_secs=cold,
-            merge_verify_cold_command_timeout_secs=merge_cold,
-        )
-
-    def _make_mc(self, warm=None, cold=None):
-        """Build a minimal ModuleConfig with the given timeout values."""
-        from orchestrator.config import ModuleConfig
-        return ModuleConfig(
-            prefix='test',
-            verify_command_timeout_secs=warm,
-            verify_cold_command_timeout_secs=cold,
-        )
-
-    def test_warm_no_module_override_returns_config_warm(self):
-        """is_cold=False + no module override → config.verify_command_timeout_secs."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        assert _resolve_verify_timeout(config, None, is_cold=False) == 1800.0
-
-    def test_cold_config_cold_set_returns_cold(self):
-        """is_cold=True + config.verify_cold_command_timeout_secs=5400 → 5400."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True) == 5400.0
-
-    def test_cold_all_none_falls_back_to_warm(self):
-        """is_cold=True + cold values all None at every level → warm timeout."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=None)
-        mc = self._make_mc(warm=None, cold=None)
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 1800.0
-
-    def test_module_cold_wins_over_config_cold(self):
-        """module_config.verify_cold_command_timeout_secs wins over config-level when is_cold=True."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        mc = self._make_mc(cold=7200.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 7200.0
-
-    def test_module_warm_wins_when_cold_false(self):
-        """module_config.verify_command_timeout_secs wins for the warm track when is_cold=False."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        mc = self._make_mc(warm=2000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=False) == 2000.0
-
-    def test_module_warm_only_cold_fallthrough(self):
-        """module has warm override but no cold; is_cold=True falls through to config.cold, then module.warm.
-
-        Fallthrough order: module.cold (None) → top.cold (None) → module.warm.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=None)
-        mc = self._make_mc(warm=2000.0, cold=None)
-        # cold cascade: mc.cold=None → config.cold=None → mc.warm=2000
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 2000.0
-
-    # ── is_merge_verify branch tests (step-3 RED) ────────────────────────
-
-    def test_merge_cold_wins_when_is_merge_verify_and_cold(self):
-        """is_merge_verify=True + is_cold=True + merge_cold=7200 → 7200 (merge knob wins)."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=True) == 7200.0
-
-    def test_merge_cold_none_falls_back_to_config_cold(self):
-        """is_merge_verify=True + is_cold=True + merge_cold=None → falls back to config.cold (5400)."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=None)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=True) == 5400.0
-
-    def test_merge_cold_ignored_when_not_is_merge_verify(self):
-        """is_merge_verify=False + is_cold=True + merge_cold=7200 → config.cold (5400); merge knob ignored."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=False) == 5400.0
-
-    def test_merge_cold_ignored_when_is_cold_false(self):
-        """is_merge_verify=True + is_cold=False + merge_cold=7200 → warm (1800); knob never applies."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=False, is_merge_verify=True) == 1800.0
-
-    def test_merge_cold_wins_over_module_cold_when_is_merge_verify(self):
-        """Global merge budget (7200) beats a per-module cold override (3000) when is_merge_verify=True.
-
-        This exercises the documented precedence: config.merge_verify_cold_command_timeout_secs
-        wins *before* the per-module cold knob, confirming the resolver itself honours the
-        global-beats-module invariant even when a module cold value is present.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        mc = self._make_mc(cold=3000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True, is_merge_verify=True) == 7200.0
-
-    def test_merge_cold_none_falls_back_to_module_cold(self):
-        """When merge_cold is None, the resolver falls back to mc.cold (3000) on the merge path.
-
-        Mirror of test_merge_cold_wins_over_module_cold_when_is_merge_verify: confirms that
-        clearing the global merge knob (None) still honours a per-module cold override.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=None)
-        mc = self._make_mc(cold=3000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True, is_merge_verify=True) == 3000.0
-
-
 class TestRunVerificationColdFirstUse:
     """Integration tests for cold-first-use timeout selection in run_verification.
 
@@ -777,7 +687,7 @@ class TestRunVerificationColdFirstUse:
         Worktree has NO .task/ dir — filesystem heuristic would say "warm" — but
         is_merge_verify=True forces is_cold=True, and the merge-verify cold budget
         (7200) wins over the general cold (5400).  Fails until step-6 threads
-        is_merge_verify into the _resolve_verify_timeout call.
+        is_merge_verify into the verify_budget.resolve_verify_timeout call.
         """
         from orchestrator.verify import run_verification
         # No .task/ — filesystem says warm, is_merge_verify overrides it.
@@ -842,6 +752,7 @@ def test_apply_cargo_scope_preserves_every_non_command_field(tmp_path: Path):
         sequential_lint_first=True,
         verify_env={'K': 'V'},
         scope_cargo=True,
+        verify_cache='never',
     )
     left_default = [f.name for f in fields(ModuleConfig) if getattr(mc, f.name) == f.default]
     assert left_default == [], (
@@ -2085,6 +1996,14 @@ class TestParsePytestFailures:
         )
         assert self._parse(output) == [('tests/a.py::test_x', 'failed', 'worker crashed')]
 
+    def test_a_nested_runs_crash_notice_quoted_in_a_traceback_names_no_failure(self):
+        failures = verify.parse_pytest_failures(PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT)
+        assert verify.node_ids_of(failures) == [NESTED_CRASH_QUOTING_NODEID]
+
+    def test_a_crash_notice_in_a_failed_lines_reason_names_only_that_line(self):
+        output = "FAILED tests/a.py::test_x - RuntimeError: worker 'gw1' crashed while running 'tests/t.py::x'\n"
+        assert verify.node_ids_of(verify.parse_pytest_failures(output)) == ['tests/a.py::test_x']
+
     def test_order_follows_position_across_interleaved_surfaces(self):
         output = (
             'FAILED tests/z.py::test_1 - a\n'
@@ -2182,6 +2101,146 @@ class TestParsePytestFailures:
             'tests/c.py',
             'tests/d.py::test_4',
         ]
+
+    _DIRECT_CAUSE = 'The above exception was the direct cause of the following exception:'
+    _DURING_HANDLING = 'During handling of the above exception, another exception occurred:'
+
+    @pytest.mark.parametrize('separator', [_DIRECT_CAUSE, _DURING_HANDLING], ids=['direct-cause', 'during-handling'])
+    def test_a_chained_failure_without_a_reason_takes_the_outermost_exceptions_e_line(self, separator):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            "base_events.py:723: in run_until_complete\n"
+            'E   RuntimeError: Event loop stopped before Future completed.\n'
+            '\n'
+            f'{separator}\n'
+            'pytest_timeout_delivery.py:122: in pytest_runtest_call\n'
+            'pytest_timeout_delivery.py:76: in _enforce_fired_timeout\n'
+            'E   Failed: Timeout (>10.0s) from pytest-timeout.\n'
+            '----------------------------- Captured stdout call -----------------------------\n'
+            '+++ Timeout +++\n'
+            'stack line\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [
+            ('tests/a.py::TestBox::test_x', 'failed', 'Failed: Timeout (>10.0s) from pytest-timeout.'),
+        ]
+
+    def test_a_three_exception_chain_takes_the_last_exceptions_e_line(self):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'E   KeyError: first\n'
+            '\n'
+            f'{self._DURING_HANDLING}\n'
+            'E   ValueError: second\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            'E   OSError: third\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', 'OSError: third')]
+
+    def test_a_chained_failures_first_line_is_the_same_with_or_without_the_summary_reason(self):
+        section = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'E   RuntimeError: inner cause\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            'E   ValueError: outer reason\n'
+            '=== short test summary info ===\n'
+        )
+        wide = self._parse(section + 'FAILED tests/a.py::TestBox::test_x - ValueError: outer reason\n')
+        narrow = self._parse(section + 'FAILED tests/a.py::TestBox::test_x\n')
+        assert wide == narrow == [('tests/a.py::TestBox::test_x', 'failed', 'ValueError: outer reason')]
+
+    def test_a_chain_separator_quoted_in_captured_output_does_not_move_the_reading(self):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'tests/a.py:3: in test_x\n'
+            'E   AssertionError: body\n'
+            '------------------------------ Captured log call -------------------------------\n'
+            'ERROR root:a.py:9 handler failed\n'
+            'Traceback (most recent call last):\n'
+            '  File "a.py", line 5, in f\n'
+            'KeyError: k\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            '\n'
+            'Traceback (most recent call last):\n'
+            '  File "a.py", line 7, in g\n'
+            'ValueError: v\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', 'AssertionError: body')]
+
+    _TRIMMED_TIMEOUT_OUTPUT = (
+        '=================================== FAILURES ===================================\n'
+        '___________________ TestMidLength.test_a_mid_length_node_id ____________________\n'
+        '\n'
+        'self = <test_t.TestMidLength object at 0x739bf2dc7610>\n'
+        '\n'
+        '    def test_a_mid_length_node_id(self):\n'
+        '>       pytest.fail("Timeout (>10.0s) from pytest-timeout.")\n'
+        'E       Failed: Timeout (>10.0s) from pytest-timeout.\n'
+        '\n'
+        'tests/test_t.py:6: Failed\n'
+        '=========================== short test summary info ============================\n'
+        'FAILED tests/test_t.py::TestMidLength::test_a_mid_length_node_id - Failed: Ti...\n'
+        '============================== 1 failed in 0.20s ===============================\n'
+    )
+
+    def test_a_reason_pytest_trimmed_to_fit_the_terminal_reads_in_full_from_the_section(self):
+        assert self._parse(self._TRIMMED_TIMEOUT_OUTPUT) == [
+            (
+                'tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed',
+                'Failed: Timeout (>10.0s) from pytest-timeout.',
+            ),
+        ]
+
+    def test_a_trimmed_reason_the_section_does_not_extend_is_kept_as_stated(self):
+        output = self._TRIMMED_TIMEOUT_OUTPUT.replace('E       Failed: Timeout', 'E       Other: Timeout')
+        assert self._parse(output) == [
+            ('tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed', 'Failed: Ti...'),
+        ]
+
+    def test_a_trimmed_reason_with_no_section_is_kept_as_stated(self):
+        output = (
+            '=== short test summary info ===\n'
+            'FAILED tests/test_t.py::TestMidLength::test_a_mid_length_node_id - Failed: Ti...\n'
+        )
+        assert self._parse(output) == [
+            ('tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed', 'Failed: Ti...'),
+        ]
+
+    @pytest.mark.parametrize('chained', [True, False], ids=['chained', 'unchained'])
+    def test_an_e_line_printed_in_captured_output_is_never_read_as_the_reason(self, chained):
+        cause = (
+            'Traceback (most recent call last):\n'
+            '  File "tests/a.py", line 5, in test_x\n'
+            "KeyError: 'inner'\n"
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            '\n'
+        ) if chained else ''
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            f'{cause}'
+            'Traceback (most recent call last):\n'
+            '  File "tests/a.py", line 7, in test_x\n'
+            'ValueError: outer\n'
+            '----------------------------- Captured stdout call -----------------------------\n'
+            'E   fake from stdout\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', '')]
 
 
 class TestReproducedFailures:
@@ -2361,6 +2420,7 @@ class TestExtractTestIdsFromJunit:
         assert ids == (
             ['tests.test_sample::test_error', 'tests.test_sample::test_fail'],
             ['tests.test_sample::test_skip'],
+            4,
         ), ids
         assert ids is not None
         assert verify._extract_failing_test_ids_from_junit(tmp_path / 'junit.xml') == ids.failing
@@ -2373,7 +2433,7 @@ class TestExtractTestIdsFromJunit:
             self._suite('<testcase classname="tests.test_sample" name="test_pass" />'),
         )
 
-        assert ids == ([], [])
+        assert ids == ([], [], 1)
 
     def test_xfail_ran_so_it_is_not_skipped(self, tmp_path: Path):
         """pytest writes an xfail as ``<skipped type="pytest.xfail">``
@@ -2391,7 +2451,7 @@ class TestExtractTestIdsFromJunit:
             ),
         )
 
-        assert ids == ([], ['t::test_skip']), ids
+        assert ids == ([], ['t::test_skip'], 2), ids
 
     def test_strict_xpass_ran_so_it_is_not_skipped(self, tmp_path: Path):
         """A strict XPASS is written as an UNTYPED ``<skipped>`` with a fixed
@@ -2407,7 +2467,7 @@ class TestExtractTestIdsFromJunit:
             ),
         )
 
-        assert ids == ([], ['t::test_module']), ids
+        assert ids == ([], ['t::test_module'], 2), ids
 
     def test_a_testcase_with_a_failure_is_failing_whatever_else_it_records(
         self, tmp_path: Path,
@@ -2423,7 +2483,7 @@ class TestExtractTestIdsFromJunit:
             ),
         )
 
-        assert ids == (['t::test_both'], []), ids
+        assert ids == (['t::test_both'], [], 1), ids
 
     def test_bare_testsuite_root_is_handled(self, tmp_path: Path):
         """A writer that omits the ``<testsuites>`` wrapper must not yield an
@@ -2437,7 +2497,7 @@ class TestExtractTestIdsFromJunit:
             '</testcase></testsuite>\n',
         )
 
-        assert ids == ([], ['tests.test_sample::test_skip'])
+        assert ids == ([], ['tests.test_sample::test_skip'], 1)
 
     def test_both_vectors_share_the_classname_file_name_id_fallback(self, tmp_path: Path):
         """The vectors are set-differenced against each other downstream, so
@@ -2451,7 +2511,7 @@ class TestExtractTestIdsFromJunit:
             ),
         )
 
-        assert ids == (['test_bare'], ['tests/test_x.py::test_by_file']), ids
+        assert ids == (['test_bare'], ['tests/test_x.py::test_by_file'], 2), ids
 
     def test_duplicate_ids_across_testsuites_are_deduplicated(self, tmp_path: Path):
         ids = self._parse(
@@ -2465,7 +2525,7 @@ class TestExtractTestIdsFromJunit:
             '</testsuites>\n',
         )
 
-        assert ids == ([], ['tests.test_sample::test_skip'])
+        assert ids == ([], ['tests.test_sample::test_skip'], 2)
 
     def test_nonexistent_path_returns_none(self, tmp_path: Path):
         """No junit collected — the B3 degrade signal, and NOT ``([], [])``,
@@ -2701,7 +2761,9 @@ class TestVerifyResultSkippedTestIds:
         failing_sentinel = ['sentinel::failing']
         skipped_sentinel = ['sentinel::skipped']
         parser = MagicMock(
-            return_value=verify._JunitTestIds(failing=failing_sentinel, skipped=skipped_sentinel),
+            return_value=verify._JunitTestIds(
+                failing=failing_sentinel, skipped=skipped_sentinel, testcases=2,
+            ),
         )
 
         with (
@@ -2741,7 +2803,7 @@ class TestVerifyResultSkippedTestIds:
         )
         parser = MagicMock(
             return_value=verify._JunitTestIds(
-                failing=['sentinel::failing'], skipped=['sentinel::skipped'],
+                failing=['sentinel::failing'], skipped=['sentinel::skipped'], testcases=2,
             ),
         )
 
@@ -2982,7 +3044,7 @@ class TestRunVerificationJunitxmlInjection:
         assert result.failing_test_ids is None
 
     async def test_scoped_breadth_does_not_inject_or_collect(self, tmp_path: Path):
-        """merge_verify_breadth='scoped' (the default) — merge role but no injection."""
+        """merge_verify_breadth='scoped' (the per-project opt-down) — merge role but no injection."""
         config = self._make_config(tmp_path, breadth='scoped')
         module_config = self._module_config()
         fake_run_cmd, captured = self._fake_run_cmd_writing_junit()
@@ -3028,6 +3090,57 @@ class TestRunVerificationJunitxmlInjection:
             f'non-pytest command must never receive --junitxml; got {captured}'
         )
         assert result.failing_test_ids is None
+
+    async def test_caller_named_report_replaces_the_prefix_keyed_one(self, tmp_path: Path):
+        config = self._make_config(tmp_path, breadth='full')
+        report = tmp_path / 'custom' / 'r.xml'
+        report.parent.mkdir()
+        fake_run_cmd, captured = self._fake_run_cmd_writing_junit()
+
+        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+            result = await run_verification(
+                tmp_path, config, self._module_config(), max_retries=0, role='merge',
+                junit_report=report,
+            )
+
+        [test_cmd] = [c for c in captured if 'pytest' in c]
+        parts = test_cmd.split()
+        assert parts.count('--junitxml') == 1, test_cmd
+        assert parts[parts.index('--junitxml') + 1] == str(report), test_cmd
+        assert result.failing_test_ids == ['tests.test_sample::test_fail']
+
+    async def test_caller_named_report_is_written_whatever_the_role_and_breadth(
+        self, tmp_path: Path,
+    ):
+        config = self._make_config(tmp_path, breadth='scoped')
+        report = tmp_path / 'custom' / 'r.xml'
+        report.parent.mkdir()
+        fake_run_cmd, captured = self._fake_run_cmd_writing_junit()
+
+        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+            result = await run_verification(
+                tmp_path, config, self._module_config(), max_retries=0, role='task',
+                junit_report=report,
+            )
+
+        [test_cmd] = [c for c in captured if 'pytest' in c]
+        parts = test_cmd.split()
+        assert parts.count('--junitxml') == 1, test_cmd
+        assert parts[parts.index('--junitxml') + 1] == str(report), test_cmd
+        assert result.failing_test_ids == ['tests.test_sample::test_fail']
+
+    async def test_caller_named_report_is_refused_with_a_segmented_test_leg(
+        self, tmp_path: Path,
+    ):
+        report = tmp_path / 'r.xml'
+
+        with pytest.raises(ValueError, match='segment_chained_test=True') as refused:
+            await run_verification(
+                tmp_path, self._make_config(tmp_path), self._module_config(),
+                max_retries=0, role='task', segment_chained_test=True, junit_report=report,
+            )
+
+        assert repr(report) in str(refused.value)
 
 
 # ---------------------------------------------------------------------------
@@ -3360,6 +3473,17 @@ class TestExtractCauseHint:
         hint = _extract_cause_hint(output)
         assert 'npm error' in hint, f'Unexpected hint: {hint!r}'
 
+    def test_npm_text_inside_a_passed_node_id_is_not_the_hint(self):
+        """A PASSED parametrize id naming ``npm ERR!`` text is not npm's own
+        report; the hint falls to the last ``E   `` line (task 10905)."""
+        hint = _extract_cause_hint(PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS)
+        assert hint == INCIDENT_STALL_E_LINE[:200]
+        assert 'npm' not in hint
+
+    def test_npm10_report_first_line_is_the_hint(self):
+        hint = _extract_cause_hint('building...\n' + NPM10_ERROR_REPORT)
+        assert hint == 'npm error code ENOENT'
+
     # (f) fallback — last non-blank line when no pattern matches
     def test_fallback_last_nonblank_line(self):
         """When no pattern matches, the last non-blank line is returned."""
@@ -3577,6 +3701,20 @@ class TestExtractCauseHint:
         )
         hint = _extract_cause_hint(output)
         assert hint == f'FAILED {XDIST_IN_FLIGHT_NODEID}', f'Unexpected hint: {hint!r}'
+
+    def test_non_truncated_crash_hint_names_the_real_failure_first(self):
+        """Rung 1 skips the report xdist fabricated for the crashed test when
+        a genuine FAILED line follows it, so a recovered session's hint does
+        not send the debugger after a failure that never happened."""
+        real_failure = 'FAILED orchestrator/tests/test_x.py::test_real - AssertionError'
+        output = (
+            XDIST_WORKER_CRASH_OUTPUT
+            + XDIST_CRASH_ATTRIBUTED_FAILED_LINE
+            + real_failure + '\n'
+            + '========== 2 failed, 2 passed in 5.00s ==========\n'
+        )
+        hint = _extract_cause_hint(output)
+        assert hint == real_failure, f'Unexpected hint: {hint!r}'
 
     @pytest.mark.parametrize(
         'surviving_line',
@@ -4119,7 +4257,8 @@ class TestWorkerDeathTruncationWithoutTheBailoutLine:
     Every ``-q`` module-scoped verify leg lacks the bailout literal (xdist
     gates it on ``verbose >= 0``), so these specimens exercise the
     progress-line witness alone: a crash signature, a final progress line
-    below ``[100%]``, and pytest's own failure tally after it.
+    below ``[100%]``, pytest's own failure tally after it, and no
+    interrupted-run banner after that line.
     """
 
     HEADING = '## Session Aborted After Worker Death'
@@ -4193,21 +4332,46 @@ class TestWorkerDeathTruncationWithoutTheBailoutLine:
             f'Unexpected summary: {result.summary!r}'
         )
 
-    def test_a_maxfail_stop_after_a_recovered_crash_is_labelled_without_masking(self):
-        """ACCEPTED RESIDUAL, pinned: once xdist has replaced a crashed worker,
-        a -x/--maxfail stop satisfies all three witness facts, so the leg is
-        labelled. Its tally IS partial; only the named cause is imprecise. The
-        real failure that stopped the run must still be reported beside it."""
-        output = XDIST_Q_RECOVERED_THEN_MAXFAIL_STOPPED_OUTPUT
-        summary = _test_leg_result(output).summary
-        fragments = summary.removeprefix('Failures: ').split(', ')
-        assert fragments[0] == 'tests failed', f'Unexpected summary: {summary!r}'
-        assert WORKER_DEATH_SUMMARY_MARKER in fragments[1], f'Unexpected summary: {summary!r}'
+    @pytest.mark.parametrize(
+        ('output', 'expected_hint'),
+        [
+            (
+                XDIST_Q_RECOVERED_THEN_MAXFAIL_STOPPED_OUTPUT,
+                XDIST_Q_MAXFAIL_REAL_FAILED_LINE.strip(),
+            ),
+            (
+                XDIST_Q_RECOVERED_THEN_KEYBOARD_INTERRUPTED_OUTPUT,
+                f'FAILED {XDIST_IN_FLIGHT_NODEID}',
+            ),
+        ],
+        ids=['maxfail-stop', 'keyboard-interrupt'],
+    )
+    def test_an_interrupted_run_after_a_recovered_crash_is_not_labelled(
+        self, output, expected_hint,
+    ):
+        """task 5905: the stop came from pytest's interrupted run loop, not
+        from xdist abandoning the queue, so failure_report must not claim the
+        --max-worker-restart cap was exceeded. The hint names the real failure
+        that stopped an -x run, never the report xdist fabricated for the
+        crashed test; with no real failure, that report is all there is."""
+        result = _test_leg_result(output)
+        assert result.summary == 'Failures: tests failed', (
+            f'Unexpected summary: {result.summary!r}'
+        )
+        report = result.failure_report()
+        assert self.HEADING not in report, f'Unexpected report: {report!r}'
         hint = _extract_cause_hint(output)
-        assert hint == (
-            f'{WORKER_DEATH_SUMMARY_MARKER}; '
-            f'first surviving failure: {XDIST_Q_MAXFAIL_REAL_FAILED_LINE.strip()}'
-        ), f'Unexpected hint: {hint!r}'
+        assert hint == expected_hint, f'Unexpected hint: {hint!r}'
+
+    def test_a_bailout_that_maxfail_also_counted_is_still_labelled(self):
+        """task 5905: a genuine bailout under -x prints pytest's 'stopping
+        after N failures' banner too, so that banner is no interruption."""
+        output = XDIST_Q_BAILOUT_UNDER_MAXFAIL_OUTPUT
+        _assert_labelled_aborted(output)
+        hint = _extract_cause_hint(output)
+        assert hint == f'{WORKER_DEATH_SUMMARY_MARKER}; run stopped at 46% of collected tests', (
+            f'Unexpected hint: {hint!r}'
+        )
 
     def test_a_run_stopped_short_without_a_worker_crash_is_not_labelled(self):
         """An -x/--maxfail stop: progress below 100% alone is never enough."""
@@ -4221,6 +4385,225 @@ class TestWorkerDeathTruncationWithoutTheBailoutLine:
         assert summary == 'Failures: tests failed', f'Unexpected summary: {summary!r}'
         hint = _extract_cause_hint(output)
         assert hint == failed_line, f'Unexpected hint: {hint!r}'
+
+
+_SESSION_START = ' test session starts '.center(80, '=') + '\n'
+_SESSION_ABORTED_HEADING = '## Session Aborted After Worker Death'
+_PASSING_SESSION = (
+    _SESSION_START
+    + '.' * 72 + ' [100%]\n'
+    + ' 300 passed in 5.00s '.center(80, '=') + '\n'
+)
+_STOPPED_PROGRESS_ONLY_OUTPUT = ''.join(
+    line
+    for line in XDIST_BAILOUT_WITH_STOPPED_PROGRESS_OUTPUT.splitlines(keepends=True)
+    if XDIST_RESTART_DISABLED_MESSAGE not in line
+)
+
+
+def _assert_labelled_aborted(output: str) -> None:
+    hint = _extract_cause_hint(output)
+    assert WORKER_DEATH_SUMMARY_MARKER in hint, f'Unexpected hint: {hint!r}'
+    result = _test_leg_result(output)
+    assert WORKER_DEATH_SUMMARY_MARKER in result.summary, (
+        f'Unexpected summary: {result.summary!r}'
+    )
+    report = result.failure_report()
+    assert _SESSION_ABORTED_HEADING in report, f'Unexpected report: {report!r}'
+
+
+async def _segmented_chain_output(*segments: tuple[int, str]) -> str:
+    """The aggregated output ``_run_segmented`` builds when each segment of a
+    two-subproject chain returns its ``(rc, output)`` pair, in order."""
+    chain = split_and_chain_segments(
+        'cd orchestrator && uv run pytest tests/ && cd ../fused-memory && uv run pytest tests/',
+    )
+    assert chain is not None and len(chain) == len(segments), f'Unexpected split: {chain!r}'
+    results = iter(segments)
+
+    async def run_one(cmd: str, cwd: Path, timeout: float, label: str) -> tuple[int, str, bool]:
+        rc, out = next(results)
+        return rc, out, False
+
+    _, output, _, _ = await _run_segmented(
+        chain,
+        run_one=run_one,
+        worktree=Path('.'),
+        budget_secs=10_000.0,
+        now=lambda: 0.0,
+    )
+    return output
+
+
+class TestCompleteSessionIsNotLabelledAborted:
+    """task 5891: a session whose every collected test reported is complete,
+    whatever worker-death text appears in its output."""
+
+    @pytest.mark.parametrize(
+        'output',
+        [
+            XDIST_BAILOUT_COMPLETE_SESSION_OUTPUT,
+            XDIST_BAILOUT_PEER_FINISHED_ITS_QUEUE_OUTPUT,
+            XDIST_V_BAILOUT_COMPLETE_SESSION_OUTPUT,
+        ],
+        ids=['crashed-test-was-last', 'peer-finished-its-queue', 'verbose-crashed-test-was-last'],
+    )
+    def test_a_bailout_that_still_reached_100_percent_keeps_its_verdict(self, output):
+        assert XDIST_RESTART_DISABLED_MESSAGE in output
+        result = _test_leg_result(output)
+        assert result.summary == 'Failures: tests failed', (
+            f'Unexpected summary: {result.summary!r}'
+        )
+        report = result.failure_report()
+        assert _SESSION_ABORTED_HEADING not in report, f'Unexpected report: {report!r}'
+        hint = _extract_cause_hint(output)
+        assert hint == f'FAILED {XDIST_IN_FLIGHT_NODEID}', f'Unexpected hint: {hint!r}'
+
+    def test_a_verbose_bailout_short_of_100_percent_is_still_labelled(self):
+        """GUARD: the -v outcome lines' percentage vetoes only at 100."""
+        _assert_labelled_aborted(XDIST_V_BAILOUT_TRUNCATED_OUTPUT)
+
+    def test_a_nested_runs_progress_line_in_captured_output_is_not_the_sessions(self):
+        output = PYTEST_Q_NESTED_RUN_IN_CAPTURED_STDOUT_OUTPUT
+        result = _test_leg_result(output)
+        assert result.summary == 'Failures: tests failed', (
+            f'Unexpected summary: {result.summary!r}'
+        )
+        report = result.failure_report()
+        assert _SESSION_ABORTED_HEADING not in report, f'Unexpected report: {report!r}'
+        hint = _extract_cause_hint(output)
+        assert hint == f'FAILED {NESTED_RUN_FAILED_NODEID} - assert 1 == 0', (
+            f'Unexpected hint: {hint!r}'
+        )
+
+    def test_an_earlier_sessions_recovered_crash_lends_nothing_to_a_later_session(self):
+        """The root test_command &&-chains default-verbosity sessions. A crash
+        the first session recovered from must not complete the -q witness for
+        a later session that ``-x`` stopped short."""
+        failed_line = 'FAILED orchestrator/tests/test_x.py::test_real - assert 0'
+        recovered_session = (
+            _SESSION_START
+            + '.' * 30 + '[gw0] node down: Not properly terminated\n'
+            + 'replacing crashed worker gw0\n'
+            + '.' * 41 + ' ' * 31 + '[100%]\n'
+            + ' 300 passed in 5.00s '.center(80, '=') + '\n'
+        )
+        stopped_session = (
+            _SESSION_START
+            + '....F'.ljust(73) + '[ 10%]\n'
+            + ' FAILURES '.center(80, '=') + '\n'
+            + 'E   assert 0\n'
+            + ' short test summary info '.center(80, '=') + '\n'
+            + failed_line + '\n'
+            + ' stopping after 1 failures '.center(80, '!') + '\n'
+            + ' 1 failed, 4 passed in 0.10s '.center(80, '=') + '\n'
+        )
+        output = recovered_session + stopped_session
+        summary = _test_leg_result(output).summary
+        assert summary == 'Failures: tests failed', f'Unexpected summary: {summary!r}'
+        hint = _extract_cause_hint(output)
+        assert hint == failed_line, f'Unexpected hint: {hint!r}'
+
+    @pytest.mark.parametrize(
+        'truncated_session',
+        [XDIST_BAILOUT_WITH_STOPPED_PROGRESS_OUTPUT, _STOPPED_PROGRESS_ONLY_OUTPUT],
+        ids=['with-bailout-literal', 'stopped-progress-only'],
+    )
+    def test_a_truncated_last_session_after_a_passing_one_is_still_labelled(
+        self, truncated_session,
+    ):
+        """GUARD: a session header must not hide the progress that follows it,
+        and an earlier session's [100%] must not veto the last session."""
+        output = _PASSING_SESSION + _SESSION_START + truncated_session
+        hint = _extract_cause_hint(output)
+        assert WORKER_DEATH_SUMMARY_MARKER in hint, f'Unexpected hint: {hint!r}'
+        summary = _test_leg_result(output).summary
+        assert WORKER_DEATH_SUMMARY_MARKER in summary, f'Unexpected summary: {summary!r}'
+
+    @pytest.mark.parametrize(
+        'output',
+        [
+            PYTEST_V_ASSERTION_QUOTES_BAILOUT_OUTPUT,
+            PYTEST_V_NESTED_BAILOUT_IN_CAPTURED_STDOUT_OUTPUT,
+            PYTEST_INTERNALERROR_QUOTES_BAILOUT_OUTPUT,
+        ],
+        ids=['assertion-quote', 'nested-run-in-captured-stdout', 'internalerror-mid-line'],
+    )
+    def test_a_quoted_bailout_literal_is_not_xdists(self, output):
+        hint = _extract_cause_hint(output)
+        assert WORKER_DEATH_SUMMARY_MARKER not in hint, f'Unexpected hint: {hint!r}'
+        result = _test_leg_result(output)
+        assert result.summary == 'Failures: tests failed', (
+            f'Unexpected summary: {result.summary!r}'
+        )
+        report = result.failure_report()
+        assert _SESSION_ABORTED_HEADING not in report, f'Unexpected report: {report!r}'
+
+
+class TestATruncatedSessionIsLabelledWhereverItSits:
+    """task 5891 review: each pytest session is judged alone, because the
+    segmented fallback runs every segment, so a truncated session need not be
+    last."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('first', 'second'),
+        [
+            ((1, _SESSION_START + XDIST_BAILOUT_WITH_STOPPED_PROGRESS_OUTPUT), (0, _PASSING_SESSION)),
+            ((1, _SESSION_START + _STOPPED_PROGRESS_ONLY_OUTPUT), (0, _PASSING_SESSION)),
+            ((1, XDIST_Q_TRUNCATED_OUTPUT), (0, '.' * 72 + ' [100%]\n300 passed in 5.00s\n')),
+        ],
+        ids=[
+            'default-verbosity-bailout',
+            'default-verbosity-stopped-progress',
+            'q-segment-without-session-header',
+        ],
+    )
+    async def test_a_truncated_segment_ahead_of_a_complete_one_is_labelled(self, first, second):
+        output = await _segmented_chain_output(first, second)
+        _assert_labelled_aborted(output)
+
+    def test_a_plain_join_of_a_truncated_session_then_a_complete_one_is_labelled(self):
+        output = _SESSION_START + XDIST_BAILOUT_WITH_STOPPED_PROGRESS_OUTPUT + _PASSING_SESSION
+        _assert_labelled_aborted(output)
+
+    def test_a_truncated_q_module_after_a_completed_failing_one_is_labelled(self):
+        """The header-less -q join ``_aggregate_results`` builds: the earlier
+        module's stats line closes its report body, so the truncated module's
+        run stream is read."""
+        aggregated = _aggregate_results([
+            _test_leg_result(PYTEST_Q_COMPLETE_ONE_FAILED_OUTPUT, module='orchestrator'),
+            _test_leg_result(XDIST_Q_TRUNCATED_OUTPUT, module='fused-memory'),
+        ])
+        report = aggregated.failure_report()
+        assert _SESSION_ABORTED_HEADING in report, f'Unexpected report: {report!r}'
+        hint = _extract_cause_hint(aggregated.test_output)
+        assert WORKER_DEATH_SUMMARY_MARKER in hint, f'Unexpected hint: {hint!r}'
+
+    def test_a_truncated_q_module_after_a_completed_verbose_one_is_labelled(self):
+        """The -q module joins the -v session's stream, and its later progress
+        reading, not the -v session's [100%], decides the veto."""
+        aggregated = _aggregate_results([
+            _test_leg_result(_SESSION_START + XDIST_V_BAILOUT_COMPLETE_SESSION_OUTPUT),
+            _test_leg_result(XDIST_Q_TRUNCATED_OUTPUT),
+        ])
+        report = aggregated.failure_report()
+        assert _SESSION_ABORTED_HEADING in report, f'Unexpected report: {report!r}'
+
+    @pytest.mark.asyncio
+    async def test_a_complete_segment_ahead_of_a_passing_one_keeps_its_verdict(self):
+        """GUARD: per-session judging keeps the [100%] veto per session."""
+        output = await _segmented_chain_output(
+            (1, _SESSION_START + XDIST_BAILOUT_COMPLETE_SESSION_OUTPUT), (0, _PASSING_SESSION),
+        )
+        result = _test_leg_result(output)
+        assert result.summary == 'Failures: tests failed', (
+            f'Unexpected summary: {result.summary!r}'
+        )
+        report = result.failure_report()
+        assert _SESSION_ABORTED_HEADING not in report, f'Unexpected report: {report!r}'
+        hint = _extract_cause_hint(output)
+        assert hint == f'FAILED {XDIST_IN_FLIGHT_NODEID}', f'Unexpected hint: {hint!r}'
 
 
 class TestVerifyResultCauseHint:
@@ -4819,7 +5202,7 @@ class TestClassifyFailure:
     """
 
     def _classify(self, output: str, rc: int, timed_out: bool) -> str:
-        from orchestrator.verify_classify import classify_failure  # noqa: PLC0415
+        from orchestrator.verify_classify import classify_failure
         return classify_failure(ToolKind.OPAQUE, rc, output, timed_out)
 
     # (a) rc == 0 → 'passed' regardless of output content
@@ -5228,7 +5611,7 @@ class TestPersistAttemptLogs:
     """
 
     def _persist(self, worktree, attempt_id, runs, category='cargo_cli_error', cause_hint='error: bad'):
-        from orchestrator.verify import _persist_attempt_logs  # noqa: PLC0415
+        from orchestrator.verify import _persist_attempt_logs
         return _persist_attempt_logs(
             worktree, attempt_id, runs,
             _build_summary_payload(runs, category, cause_hint, role='task'),
@@ -5396,7 +5779,7 @@ class TestArchiveAttemptLog:
     """
 
     def _archive(self, worktree_log_paths, archive_root, task_id, attempt_id, category):
-        from orchestrator.verify import _archive_attempt_log, _archive_stamp  # noqa: PLC0415
+        from orchestrator.verify import _archive_attempt_log, _archive_stamp
         return _archive_attempt_log(
             worktree_log_paths, archive_root, task_id, attempt_id, category,
             stamp=_archive_stamp(),
@@ -5491,7 +5874,7 @@ class TestPruneArchive:
     """
 
     def _prune(self, archive_root, max_age_days=30, max_total_bytes=1_000_000_000):
-        from orchestrator.verify import _prune_archive  # noqa: PLC0415
+        from orchestrator.verify import _prune_archive
         return _prune_archive(archive_root, max_age_days=max_age_days, max_total_bytes=max_total_bytes)
 
     # (a) old files deleted, fresh files kept
@@ -6184,9 +6567,7 @@ class TestRunVerificationMergeArchival:
 
     These tests use a fake worktree with NO .task/ dir (mimicking a merge
     worktree) and verify that passing role='merge' + archive_root causes
-    _archive_merge_verify_logs to be called directly.
-
-    Tests are RED until step-4 adds the role=='merge' branch to run_verification.
+    archive_verify_logs to be called directly.
     """
 
     def _make_config(self, tmp_path: Path) -> OrchestratorConfig:
@@ -6309,6 +6690,140 @@ class TestRunVerificationMergeArchival:
 
 
 @pytest.mark.asyncio
+class TestMergeArchivalIntoASubdirectory:
+    """A merge-path verify given an *archive_subdir* archives under ``<task_id>/<subdir>/`` (task 8927).
+
+    The drift check's legs archive there, so their files sit with the task
+    they sampled yet stay apart from that task's own post-merge verify, which
+    writes the same ``attempt-1`` stems.  The worktree has no ``.task/``, as a
+    merge worktree has none.  Each verify runs real, cheap commands through
+    its public entry point: a failing test command that prints a pytest
+    ``FAILED`` line, and for the scoped verify a stand-in ``pytest`` on the
+    module's PATH that writes the junit report it is asked for.
+    """
+
+    _TASK_ID = '9827'
+    _FAILING_TEST_COMMAND = "sh -c 'echo FAILED tests/test_x.py::test_x; exit 1'"
+    # The stand-in answers every pytest call with exit 0 and writes an empty
+    # report wherever --junitxml points.
+    _JUNIT_WRITING_PYTEST = (
+        '#!/bin/sh\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --junitxml) report="$2" ;;\n'
+        '    --junitxml=*) report="${1#--junitxml=}" ;;\n'
+        '  esac\n'
+        '  shift\n'
+        'done\n'
+        'if [ -n "$report" ]; then\n'
+        '  mkdir -p "$(dirname "$report")"\n'
+        '  printf \'<testsuites><testsuite name="pytest"/></testsuites>\' > "$report"\n'
+        'fi\n'
+    )
+
+    def _make_config(self, tmp_path: Path, **overrides) -> OrchestratorConfig:
+        return OrchestratorConfig(
+            project_root=tmp_path,
+            test_command=self._FAILING_TEST_COMMAND,
+            lint_command='true',
+            type_check_command='true',
+            **overrides,
+        )
+
+    async def _run_verification(self, tmp_path: Path, archive_root: Path, **subdir):
+        return await run_verification(
+            tmp_path, self._make_config(tmp_path),
+            max_retries=0,
+            role='merge',
+            archive_root=archive_root,
+            task_id=self._TASK_ID,
+            **subdir,
+        )
+
+    async def _run_scoped(self, tmp_path: Path, archive_root: Path, **subdir):
+        (tmp_path / 'pkg' / 'tests').mkdir(parents=True)
+        (tmp_path / 'pkg' / 'tests' / 'test_changed.py').write_text('def test_x(): pass\n')
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        stand_in = bin_dir / 'pytest'
+        stand_in.write_text(self._JUNIT_WRITING_PYTEST)
+        stand_in.chmod(0o755)
+        module = ModuleConfig(
+            prefix='pkg', test_command='pytest tests/',
+            verify_env={'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'},
+        )
+
+        return await run_scoped_verification(
+            tmp_path, self._make_config(tmp_path, merge_verify_breadth='full'),
+            [module],
+            task_files=['pkg/tests/test_changed.py'],
+            role='merge', is_merge_verify=True, max_retries=0,
+            task_id=self._TASK_ID, archive_root=archive_root,
+            **subdir,
+        )
+
+    async def test_a_failing_merge_verify_archives_its_logs_and_summary_in_the_subdirectory(
+        self, tmp_path: Path,
+    ):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+
+        result = await self._run_verification(tmp_path, archive_root, archive_subdir='drift')
+
+        task_dir = archive_root / self._TASK_ID
+        drift_dir = task_dir / 'drift'
+        assert list(drift_dir.glob('attempt-1.test-*.log')), f'no test log under {drift_dir}'
+        assert list(drift_dir.glob('attempt-1.summary-*.json')), f'no summary under {drift_dir}'
+        assert [entry for entry in task_dir.iterdir() if entry.is_file()] == [], (
+            f'nothing may be written directly in {task_dir}'
+        )
+        assert result.archive_log_paths, 'the archived paths must be reported'
+        for path in map(Path, result.archive_log_paths):
+            assert path.parent == drift_dir, f'{path} is not in {drift_dir}'
+            assert path.is_file(), f'{path} was reported but does not exist'
+
+    async def test_a_scoped_merge_verify_archives_its_plan_and_junit_in_the_subdirectory(
+        self, tmp_path: Path,
+    ):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+
+        await self._run_scoped(tmp_path, archive_root, archive_subdir='drift')
+
+        task_dir = archive_root / self._TASK_ID
+        drift_dir = task_dir / 'drift'
+        assert len(list(drift_dir.glob('attempt-1.plan-*.json'))) == 1, (
+            f'no archived plan under {drift_dir}: {sorted(drift_dir.rglob("*"))}'
+        )
+        assert len(list(drift_dir.glob('attempt-1*.junit-*.xml.gz'))) == 1, (
+            f'no archived junit under {drift_dir}: {sorted(drift_dir.rglob("*"))}'
+        )
+        assert [entry for entry in task_dir.iterdir() if entry.is_file()] == []
+
+    async def test_without_a_subdirectory_the_task_directory_is_used_as_before(self, tmp_path: Path):
+        archive_root = tmp_path / 'data' / 'verify-logs'
+        merge_root = tmp_path / 'merge'
+        merge_root.mkdir()
+
+        result = await self._run_verification(merge_root, archive_root)
+        await self._run_scoped(merge_root, archive_root)
+
+        task_dir = archive_root / self._TASK_ID
+        assert list(task_dir.glob('attempt-1.test-*.log'))
+        assert list(task_dir.glob('attempt-1.summary-*.json'))
+        assert list(task_dir.glob('attempt-1.plan-*.json'))
+        assert list(task_dir.glob('attempt-1*.junit-*.xml.gz'))
+        assert [entry for entry in task_dir.iterdir() if entry.is_dir()] == [], (
+            'no subdirectory may be created without archive_subdir'
+        )
+        assert all(Path(path).parent == task_dir for path in result.archive_log_paths)
+
+    async def test_task_archive_dir_composes_the_archive_layout(self, tmp_path: Path):
+        from orchestrator.verify import task_archive_dir
+
+        assert task_archive_dir(tmp_path, '9827') == tmp_path / '9827'
+        assert task_archive_dir(tmp_path, '9827', 'drift') == tmp_path / '9827' / 'drift'
+
+
+@pytest.mark.asyncio
 class TestTaskPathSummaryArchival:
     """Every task-path attempt leaves its summary JSON in the durable archive.
 
@@ -6352,11 +6867,11 @@ class TestTaskPathSummaryArchival:
 
     @staticmethod
     def _load(path: Path) -> dict:
-        import json  # noqa: PLC0415
+        import json
         return json.loads(path.read_text())
 
     async def test_green_attempt_summary_survives_worktree_teardown(self, tmp_path: Path):
-        import shutil  # noqa: PLC0415
+        import shutil
         worktree = self._worktree(tmp_path)
         archive_root = tmp_path / 'data' / 'verify-logs'
 
@@ -6506,7 +7021,7 @@ class TestPersistAttemptLogsModulePrefix:
         cause_hint='error: bad',
         module_prefix=None,
     ):
-        from orchestrator.verify import _persist_attempt_logs  # noqa: PLC0415
+        from orchestrator.verify import _persist_attempt_logs
 
         kwargs = {}
         if module_prefix is not None:
@@ -6704,7 +7219,7 @@ class TestShouldArchiveCategory:
     """
 
     def _should_archive(self, category: str) -> bool:
-        from orchestrator.verify import _should_archive_category  # noqa: PLC0415
+        from orchestrator.verify import _should_archive_category
         return _should_archive_category(category)
 
     # Categories that MUST be archived (human triage required)
@@ -8217,7 +8732,7 @@ class TestPruneArchiveDedupedAtAggregateSite:
 
     @pytest.fixture(autouse=True)
     def _reset_prune_throttle(self, monkeypatch):
-        from orchestrator import verify  # noqa: PLC0415
+        from orchestrator import verify
         monkeypatch.setattr(verify, '_LAST_PRUNE_AT', None)
 
     def _make_config(self, tmp_path: Path) -> OrchestratorConfig:
@@ -8250,8 +8765,8 @@ class TestPruneArchiveDedupedAtAggregateSite:
         ``_prune_archive`` belongs at the aggregate site in
         ``run_scoped_verification``, not inside the per-file copy loop.
         """
-        from orchestrator import verify  # noqa: PLC0415
-        from orchestrator.verify import _archive_attempt_log  # noqa: PLC0415
+        from orchestrator import verify
+        from orchestrator.verify import _archive_attempt_log
 
         log_file = tmp_path / 'attempt-1.test.log'
         log_file.write_text('cratea ERR\n')
@@ -8290,7 +8805,7 @@ class TestPruneArchiveDedupedAtAggregateSite:
                 return 1, 'error: --exclude crateb\ncrateb ERR\n', False
             return 0, 'ok', False
 
-        from orchestrator import verify  # noqa: PLC0415
+        from orchestrator import verify
 
         with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
                 patch.object(verify, '_prune_archive') as spy:
@@ -8319,7 +8834,7 @@ class TestPruneArchiveDedupedAtAggregateSite:
         async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
             return 1, 'error: --exclude\n', False
 
-        from orchestrator import verify  # noqa: PLC0415
+        from orchestrator import verify
 
         with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
                 patch.object(verify, '_prune_archive') as spy:
@@ -8348,7 +8863,7 @@ class TestPruneArchiveDedupedAtAggregateSite:
         async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
             return 1, 'error: --exclude\nfoo\n', False
 
-        from orchestrator import verify  # noqa: PLC0415
+        from orchestrator import verify
 
         with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
                 patch.object(verify, '_prune_archive') as spy:
@@ -8671,7 +9186,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -8717,7 +9232,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         # No orchestrator.yaml in tmp_path → discovery returns {} → global fallback fires
         passing = self._make_passing_result()
@@ -8752,7 +9267,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         # Pass a different root → resolved paths differ → must re-discover
         other_root = tmp_path / 'other_root'
@@ -8796,7 +9311,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -8856,7 +9371,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -8927,7 +9442,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9431,7 +9946,7 @@ class TestRoleThreading:
 
 
 # ---------------------------------------------------------------------------
-# Step-1 (task 1768): _build_summary_payload + _archive_merge_verify_logs
+# Step-1 (task 1768): _build_summary_payload + archive_verify_logs
 # ---------------------------------------------------------------------------
 
 
@@ -9471,7 +9986,7 @@ class TestBuildSummaryPayload:
     """Tests for the extracted _build_summary_payload(runs, category, cause_hint) helper."""
 
     def _build(self, runs, category='test_failure', cause_hint=''):
-        from orchestrator.verify import _build_summary_payload  # noqa: PLC0415
+        from orchestrator.verify import _build_summary_payload
         return _build_summary_payload(runs, category, cause_hint, role='task')
 
     def test_top_level_keys_present(self):
@@ -9529,13 +10044,19 @@ class TestBuildSummaryPayload:
         assert payload['rc'] == 0
         assert payload['commands'] == []
 
+    def test_leg_resources_rides_through_and_reads_none_on_a_run_without_it(self):
+        """A remote stream's ``leg_resources`` list survives the whitelist; any other entry carries None (task 10459)."""
+        leg_records = [{'leg': 'test', 'capture': 'unavailable'}]
+        runs = _make_runs(include_lint=True)
+        runs[0] = {**runs[0], 'leg_resources': leg_records}
 
-class TestArchiveMergeVerifyLogs:
-    """Tests for the new _archive_merge_verify_logs helper (task 1768).
+        commands = self._build(runs)['commands']
 
-    These tests import the symbol directly and will fail with ImportError /
-    AttributeError until step-2 implements the function — that is the RED state.
-    """
+        assert [c['leg_resources'] for c in commands] == [leg_records, None]
+
+
+class TestArchiveVerifyLogs:
+    """Tests for archive_verify_logs (introduced by task 1768)."""
 
     def _archive(
         self,
@@ -9548,10 +10069,10 @@ class TestArchiveMergeVerifyLogs:
         *,
         module_prefix=None,
     ):
-        from orchestrator.verify import _archive_merge_verify_logs  # noqa: PLC0415
-        return _archive_merge_verify_logs(
+        from orchestrator.verify import archive_verify_logs
+        return archive_verify_logs(
             runs, archive_root, task_id, attempt_id, category, cause_hint,
-            module_prefix=module_prefix,
+            module_prefix=module_prefix, role='merge',
         )
 
     # (a) writes per-command .log files into <archive_root>/<task_id>/
@@ -9583,7 +10104,7 @@ class TestArchiveMergeVerifyLogs:
         json_files = list(task_dir.glob('*.json'))
         assert len(json_files) == 1, f'Expected 1 summary.json, got {json_files}'
 
-        import json  # noqa: PLC0415
+        import json
         payload = json.loads(json_files[0].read_text())
         assert payload['category'] == 'test_failure'
         assert payload['cause_hint'] == 'assert x == y'
@@ -9633,7 +10154,7 @@ class TestArchiveMergeVerifyLogs:
     # (f) swallows OSError best-effort (no crash when dir unwritable)
     def test_swallows_oserror_best_effort(self, tmp_path: Path):
         """When the archive dir is unwritable, no exception is raised."""
-        import stat  # noqa: PLC0415
+        import stat
         runs = _make_runs(test_rc=1)
         archive_root = tmp_path / 'data' / 'verify-logs'
         archive_root.mkdir(parents=True)
@@ -9760,19 +10281,43 @@ exit 0
         )
 
     @pytest.mark.asyncio
-    async def test_script_exits_nonzero_returns_false(self, tmp_path: Path):
-        """Script present but exits non-zero → False (full gate not required)."""
+    @pytest.mark.parametrize(
+        ('rc', 'expected'),
+        [
+            (0, True),     # guard: full gate required
+            (1, False),    # guard: fast-path safe — the ONLY fail-open code
+            (2, True),     # guard: usage error → fail closed
+            (127, True),   # e.g. broken interpreter / command not found
+        ],
+    )
+    async def test_exit_code_mapping(self, tmp_path: Path, rc: int, expected: bool):
+        """Only exit 1 reads as fast-path safe; every other code requires the full gate."""
         from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
 
-        self._write_guard_script(tmp_path, """\
-#!/usr/bin/env bash
-exit 1
-""")
+        self._write_guard_script(tmp_path, f"#!/usr/bin/env bash\nexit {rc}\n")
 
         result = await _verify_pipeline_guard_requires_full_gate(
             tmp_path, ['scripts/verify.sh'],
         )
-        assert result is False
+        assert result is expected
+
+    @pytest.mark.asyncio
+    async def test_exception_on_present_script_returns_true(self, tmp_path: Path):
+        """Spawn failure on a present script → True (fail closed).
+
+        The shebang names a missing interpreter, so the real spawn raises
+        FileNotFoundError (cwd exists, so it is not re-classified as
+        WorktreeMissing).  The body is ``exit 1``: a script that somehow ran
+        would give False, so True can only come from the exception path.
+        """
+        from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
+
+        self._write_guard_script(tmp_path, "#!/nonexistent/interp\nexit 1\n")
+
+        result = await _verify_pipeline_guard_requires_full_gate(
+            tmp_path, ['scripts/verify.sh'],
+        )
+        assert result is True
 
     @pytest.mark.asyncio
     async def test_script_absent_returns_false(self, tmp_path: Path):
@@ -9800,19 +10345,23 @@ exit 0
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_non_executable_script_returns_false(self, tmp_path: Path):
-        """Non-executable script → False (fail-open); exception absorbed by broad except."""
+    async def test_non_executable_script_returns_true(self, tmp_path: Path):
+        """Non-executable script → True (fail closed); exception absorbed by broad except.
+
+        The body is ``exit 1`` so a script that somehow ran would give False:
+        True can only come from the PermissionError reaching the broad except.
+        """
         from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
 
         self._write_guard_script(tmp_path, """\
 #!/usr/bin/env bash
-exit 0
+exit 1
 """, executable=False)
 
         result = await _verify_pipeline_guard_requires_full_gate(
             tmp_path, ['scripts/verify.sh'],
         )
-        assert result is False
+        assert result is True
 
 
 class TestMergeConfigOnlyDiffForcesFullGate:
@@ -10394,7 +10943,10 @@ class TestRunVerificationGovernRouting:
     equivalent to be covered by.
     """
 
-    def _make_govern_config(self, tmp_path, enabled=True, create_exec=True):
+    def _make_govern_config(
+        self, tmp_path, enabled=True, create_exec=True, *,
+        breadth: Literal['scoped', 'full'] = 'full',
+    ):
         """Build an OrchestratorConfig with cpu_governance wired to a tmp executable."""
         from orchestrator.config import CpuGovernConfig
         scripts = tmp_path / 'scripts'
@@ -10403,7 +10955,7 @@ class TestRunVerificationGovernRouting:
         if create_exec:
             exec_file.write_text('#!/bin/sh\nexec "$@"\n')
             exec_file.chmod(0o755)
-        config = OrchestratorConfig()
+        config = OrchestratorConfig(merge_verify_breadth=breadth)
         config.cpu_governance = CpuGovernConfig(
             enabled=enabled,
             exec_path='scripts/cpu-governed-exec.sh',
@@ -10580,7 +11132,9 @@ class TestRunVerificationGovernRouting:
         import shlex
 
         from orchestrator.config import ModuleConfig
-        config, exec_file = self._make_govern_config(tmp_path)
+        # Under 'full', role='merge' injects --junitxml into the test leg,
+        # which would change the exact inner command this test pins.
+        config, exec_file = self._make_govern_config(tmp_path, breadth='scoped')
         module_config = ModuleConfig(
             prefix='pkg',
             test_command='pytest tests/x.py -v',
@@ -10601,7 +11155,8 @@ class TestRunVerificationGovernRouting:
             )
 
         assert len(captured_cmds) == 1
-        expected_inner = 'pytest -v tests/x.py'  # canonical: flags before targets
+        # canonical: flags before targets, the default defect mode's plugin pair among them
+        expected_inner = 'pytest -v -p _df_defect_plugin tests/x.py'
         expected = f'{shlex.quote(abs_exec)} --role merge -- /bin/bash -c {shlex.quote(expected_inner)}'
         assert captured_cmds[0] == expected, (
             f'Expected govern wrap around the canonically-rendered inner command '
@@ -10950,7 +11505,7 @@ class TestVerifyPlanClassificationDelegation:
         assert verify._is_conftest is verify_plan._is_conftest
 
     def test_is_collectable_test_file_delegates_to_verify_plan(self):
-        assert verify._is_collectable_test_file is verify_plan._is_collectable_test_file
+        assert verify._is_collectable_test_file is verify_plan.is_collectable_test_file
 
     def test_is_test_file_delegates_to_verify_plan(self):
         assert verify._is_test_file is verify_plan._is_test_file
@@ -10982,7 +11537,7 @@ class TestFailureAnchoredExcerpt:
 
     # (a) a buried failure marker deep inside a long PASS-wall must survive.
     def test_buried_failure_is_included_with_context(self):
-        from orchestrator.verify import _failure_anchored_excerpt  # noqa: PLC0415
+        from orchestrator.verify import _failure_anchored_excerpt
 
         pass_lines = [f'tests/test_mod.py::test_pass_{i} PASSED' for i in range(200)]
         buried = 'FAILED tests/pkg/test_mod.py::test_buried - AssertionError'
@@ -10996,7 +11551,7 @@ class TestFailureAnchoredExcerpt:
 
     # (b) no marker anywhere -> tail fallback, byte-identical to today's slice.
     def test_no_marker_falls_back_to_tail_slice(self):
-        from orchestrator.verify import _failure_anchored_excerpt  # noqa: PLC0415
+        from orchestrator.verify import _failure_anchored_excerpt
 
         output = '\n'.join(f'plain line {i}' for i in range(500))
 
@@ -11006,7 +11561,7 @@ class TestFailureAnchoredExcerpt:
 
     # (c) multiple markers: overlapping windows merge into one contiguous block.
     def test_overlapping_marker_windows_merge_without_elision_gap(self):
-        from orchestrator.verify import _failure_anchored_excerpt  # noqa: PLC0415
+        from orchestrator.verify import _failure_anchored_excerpt
 
         lines = [f'noise line {i}' for i in range(200)]
         lines[50] = 'FAILED tests/test_mod.py::test_alpha - AssertionError'
@@ -11023,7 +11578,7 @@ class TestFailureAnchoredExcerpt:
 
     # (c) multiple far-apart markers: total excerpt is capped.
     def test_many_far_apart_markers_capped_to_budget(self):
-        from orchestrator.verify import _failure_anchored_excerpt  # noqa: PLC0415
+        from orchestrator.verify import _failure_anchored_excerpt
 
         lines = []
         for i in range(40):
@@ -11045,7 +11600,7 @@ class TestFailureAnchoredExcerpt:
         ],
     )
     def test_marker_type_is_anchored(self, marker_line, needle):
-        from orchestrator.verify import _failure_anchored_excerpt  # noqa: PLC0415
+        from orchestrator.verify import _failure_anchored_excerpt
 
         pad = [f'noise line {i}' for i in range(100)]
         lines = pad[:50] + [marker_line] + pad[50:]
@@ -12324,7 +12879,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
         assert m is not None, f'no "after N.NNs" clause for signal {signal}: {summary!r}'
         return float(m.group(1))
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_killed_lint_leg_reports_the_lint_legs_survival_time(self, tmp_path: Path):
         """Only lint is killed, and it is the SLOW leg: test/type finish
         immediately.  A cross-wire to either of them reports ~0.00s."""
@@ -12334,18 +12889,17 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return -9, '', False  # SIGKILL: not one diagnostic emitted
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert not result.passed
         assert result.category == 'infra_kill'
         assert 'lint leg killed by signal 9' in result.summary
         assert 'lint issues' not in result.summary
-        # >= 0.25 is comfortably above the other two legs (~0.00s) and immune
-        # to scheduler jitter and the ``:.2f`` rounding.
+        # On the virtual clock lint reads exactly 0.30s and the other legs 0.00s.
         assert self._reported_duration(result.summary, 9) >= 0.25, result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_two_killed_legs_each_report_their_own_duration(self, tmp_path: Path):
         """The strict wiring test: distinct signals AND distinct durations, so
         a swap between any two of the three kwargs is detectable."""
@@ -12357,19 +12911,19 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return -9, '', False   # SIGKILL, immediate
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.category == 'infra_kill'
         assert 'test leg killed by signal 9' in result.summary
         assert 'type leg killed by signal 15' in result.summary
         assert 'lint' not in result.summary, 'the passing leg must not be named'
-        # test died instantly; type survived 0.40s.  Cross-wiring the kwargs
-        # swaps these two numbers.
+        # On the virtual clock test reads exactly 0.00s and type 0.40s, so
+        # cross-wiring the kwargs swaps these two numbers.
         assert self._reported_duration(result.summary, 9) < 0.25, result.summary
         assert self._reported_duration(result.summary, 15) >= 0.35, result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_control_a_genuine_lint_failure_is_worded_as_today(self, tmp_path: Path):
         """REGRESSION GUARD: the durations change nothing for a leg that
         actually produced a verdict."""
@@ -12379,7 +12933,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return 1, 'Found 1 error.\n', False
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert not result.passed
@@ -12387,7 +12941,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
         assert result.category != 'infra_kill'
         assert SIGNAL_KILL_SUMMARY_MARKER not in result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_lint_failure_beside_a_green_test_leg_records_the_test_leg_as_passed(
         self, tmp_path: Path,
     ):
@@ -12396,21 +12950,21 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return 1, 'x.py:1:1: F401 unused import\n', False
             return 0, '19639 passed in 2351s\n' if cmd == '__test_cmd__' else '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.test_leg_failed is False
         assert '19639 passed' in result.test_output
         assert '## Test Output' not in result.failure_report()
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_failed_test_leg_is_recorded_as_failed(self, tmp_path: Path):
         async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
             if cmd == '__test_cmd__':
                 return 1, '....\n19638 passed, 1 error in 2351s\n', False
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.test_leg_failed is True

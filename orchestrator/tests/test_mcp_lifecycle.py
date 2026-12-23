@@ -1,14 +1,11 @@
 """Regression-guard tests for mcp_lifecycle constants and helpers.
 
-TestApplyMcpStartupEnv — MCP_STARTUP_TIMEOUT_MS constant and
-apply_mcp_startup_env() helper (step-1/step-2).
+TestMcpConfigServerSet — mcp_config_json() assembles exactly fused-memory,
+plus escalation when a URL is given, and no other server.
 
-TestJcodemunchLaunchPinned — JCODEMUNCH_COMMAND/JCODEMUNCH_ENV constants and
-mcp_config_json() regression guard (step-3/step-4), including the
-JCODEMUNCH_GIT_ROOT_IDENTITY identity lever (task 4562 step-1/step-2).
-
-TestInvokeInjectsMcpStartupTimeout — _invoke_claude_with_sandbox injects
-MCP_TIMEOUT into env_overrides (step-5/step-6).
+TestMcpConfigEscalationIdentity — every escalation block carries an identity
+header; a URL without one is refused (task 9817, S2 PRD mu, C6). The tracked
+.mcp.json files expand ESCALATION_IDENTITY_ENV with a human default.
 
 TestManagedRuntimeDataDirs — managed_runtime_data_dirs() pure helper: XDG
 override, home fallback, and not-under-project-root (task 2439 step-1/step-2).
@@ -22,307 +19,209 @@ verdict_tools_mcp_server() launch-dict factory, modeled on
 plan_tools_mcp_server (task 2482, PRD mcp-verdict-servers-prd.md task β,
 step-1/step-2).
 
-TestToolErrorText / TestToolTextBlocks — tool_error_text() and
-tool_text_blocks(), the one reader of FastMCP's tool-result envelope, shared
-by the scheduler and briefing memory recall (task 6031).
+TestEnvelopeReadersAreReExported — tool_error_text() and tool_text_blocks()
+live in shared.mcp_envelope; mcp_lifecycle re-exports those same objects for
+scheduler.py and agents/memory_recall.py, so no second copy can drift
+(task 6216).
 """
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import shared.mcp_envelope
 from _orch_helpers import pydantic_spec
+from escalation.authority import HUMAN_IDENTITIES, watcher_connection_headers
+from escalation.models import IDENTITY_HEADER, parse_caller_identity
 
+import orchestrator.mcp_lifecycle
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp_lifecycle import (
+    ESCALATION_IDENTITY_ENV,
     plan_tools_mcp_server,
-    tool_error_text,
-    tool_text_blocks,
     verdict_tools_mcp_server,
 )
 
 # ---------------------------------------------------------------------------
-# Step-1/Step-2: apply_mcp_startup_env + MCP_STARTUP_TIMEOUT_MS
+# mcp_config_json server set
 # ---------------------------------------------------------------------------
 
 
-class TestApplyMcpStartupEnv:
-    """apply_mcp_startup_env injects MCP_TIMEOUT, is copy-safe, and lets
-    explicit caller values win."""
+class TestMcpConfigServerSet:
+    """mcp_config_json() assembles the 'orchestrator' family's servers and
+    nothing else: fused-memory always, escalation only with a URL."""
 
-    def test_none_input_returns_dict_with_mcp_timeout(self):
-        """apply_mcp_startup_env(None) returns dict containing MCP_TIMEOUT==MCP_STARTUP_TIMEOUT_MS."""
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS, apply_mcp_startup_env
-
-        result = apply_mcp_startup_env(None)
-        assert isinstance(result, dict)
-        assert 'MCP_TIMEOUT' in result
-        assert result['MCP_TIMEOUT'] == MCP_STARTUP_TIMEOUT_MS
-
-    def test_existing_keys_are_preserved(self):
-        """Passed keys survive; result also gains MCP_TIMEOUT."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        result = apply_mcp_startup_env({'FOO': 'bar'})
-        assert result['FOO'] == 'bar'
-        assert 'MCP_TIMEOUT' in result
-
-    def test_input_dict_is_not_mutated(self):
-        """apply_mcp_startup_env returns a copy; the original dict is unchanged."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        original = {'FOO': 'bar'}
-        result = apply_mcp_startup_env(original)
-        assert result is not original
-        assert 'MCP_TIMEOUT' not in original
-
-    def test_explicit_mcp_timeout_wins(self):
-        """An explicit MCP_TIMEOUT value in env_overrides is not overwritten."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        result = apply_mcp_startup_env({'MCP_TIMEOUT': '5'})
-        assert result['MCP_TIMEOUT'] == '5'
-
-
-# ---------------------------------------------------------------------------
-# Step-3/Step-4: JCODEMUNCH_COMMAND / JCODEMUNCH_ENV + mcp_config_json
-# ---------------------------------------------------------------------------
-
-
-class TestJcodemunchLaunchPinned:
-    """mcp_config_json() uses the named constants and is pinned to the prebuilt
-    launcher (not uvx), guarding against regressions."""
-
-    def test_command_is_prebuilt_launcher_not_uvx(self):
-        """JCODEMUNCH_COMMAND is 'jcodemunch-mcp' (prebuilt, not 'uvx')."""
-        from shared.jcodemunch_launch import JCODEMUNCH_COMMAND
-
-        assert JCODEMUNCH_COMMAND == 'jcodemunch-mcp'
-        assert JCODEMUNCH_COMMAND != 'uvx'
-
-    def test_env_contains_no_version_hint(self):
-        """JCODEMUNCH_ENV contains JCODEMUNCH_NO_VERSION_HINT."""
-        from shared.jcodemunch_launch import JCODEMUNCH_ENV
-
-        assert 'JCODEMUNCH_NO_VERSION_HINT' in JCODEMUNCH_ENV
-
-    def test_mcp_config_json_uses_constants(self, mock_orch_config):
-        """mcp_config_json() jcodemunch entry matches constants (regression guard)."""
-        from shared.jcodemunch_launch import JCODEMUNCH_COMMAND, JCODEMUNCH_ENV
-
+    def test_without_escalation_url_only_fused_memory(self, mock_orch_config):
         from orchestrator.mcp_lifecycle import McpLifecycle
 
         mock_orch_config.fused_memory.url = 'http://localhost:8000'
         lifecycle = McpLifecycle(mock_orch_config)
         out = lifecycle.mcp_config_json()
 
-        jc = out['mcpServers']['jcodemunch']
-        assert jc['command'] == JCODEMUNCH_COMMAND
-        assert jc['env'] == JCODEMUNCH_ENV
-        # Regression guard: 'uvx' must not appear in command or args
-        assert 'uvx' not in jc.get('command', '')
-        args = jc.get('args', [])
-        assert not any('uvx' in str(a) for a in args)
+        assert set(out['mcpServers']) == {'fused-memory'}
 
-    def test_env_sets_git_root_identity_lever(self):
-        """JCODEMUNCH_ENV pins the identity lever to the exact literal '0'.
-
-        jcodemunch's bool env parser treats '0' as False (lever ON, selecting
-        per-worktree local identity) but '1'/'true' as True (lever OFF,
-        silently reverting to the worktree-collapsing git-root default) — so
-        this must assert the literal value, not just key presence.
-        """
-        from shared.jcodemunch_launch import JCODEMUNCH_ENV
-
-        assert 'JCODEMUNCH_GIT_ROOT_IDENTITY' in JCODEMUNCH_ENV
-        assert JCODEMUNCH_ENV['JCODEMUNCH_GIT_ROOT_IDENTITY'] == '0'
-
-    def test_mcp_config_json_carries_git_root_identity_lever(self, mock_orch_config):
-        """The identity lever reaches the generated per-agent mcp_config_json.
-
-        Asserted against a literal, not against JCODEMUNCH_ENV — but this is
-        defense-in-depth, not a coverage gap this test alone closes. The
-        neighbouring pair already fails if the lever is dropped from either
-        side: test_env_sets_git_root_identity_lever pins the literal on the
-        constant, and test_mcp_config_json_uses_constants asserts
-        jc['env'] == JCODEMUNCH_ENV (full dict equality), which breaks if the
-        constant and the generated config ever diverge. This test instead
-        guards against that equality assert being loosened to a subset check
-        later, by pinning the user-observable value directly on the
-        generated config, independent of how it got there.
-        """
+    def test_with_escalation_url_adds_only_escalation(self, mock_orch_config):
         from orchestrator.mcp_lifecycle import McpLifecycle
 
         mock_orch_config.fused_memory.url = 'http://localhost:8000'
         lifecycle = McpLifecycle(mock_orch_config)
-        out = lifecycle.mcp_config_json()
-
-        jc = out['mcpServers']['jcodemunch']
-        assert jc['env']['JCODEMUNCH_GIT_ROOT_IDENTITY'] == '0'
-
-
-# ---------------------------------------------------------------------------
-# Step-1/Step-2 (task 2042): mcp_config_json escalation_headers
-# ---------------------------------------------------------------------------
-
-
-class TestMcpConfigEscalationHeaders:
-    """mcp_config_json() attaches escalation_headers to the escalation block
-    only when BOTH escalation_url and escalation_headers are supplied; the
-    default (no headers) output stays byte-for-byte unchanged so every other
-    caller (steward, review-checkpoint, workflow, dry-run-unblock) keeps
-    full-authority, header-less connections."""
-
-    def test_headers_and_url_both_present_in_escalation_block(self, mock_orch_config):
-        """escalation_headers + escalation_url -> escalation block carries both url and the exact headers dict."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
-
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        headers = {
-            'X-Escalation-Levels': '0,1',
-            'X-Escalation-Identity': 'orchestrator-escalation-watcher-auto',
-        }
         out = lifecycle.mcp_config_json(
-            escalation_url='http://h:9999/mcp',
-            escalation_headers=headers,
+            escalation_url='http://h:9999/mcp', escalation_identity='claude-task-9-steward',
         )
 
-        escalation = out['mcpServers']['escalation']
-        assert escalation['url'] == 'http://h:9999/mcp'
-        assert escalation['headers'] == headers
-
-    def test_no_headers_kwarg_leaves_escalation_block_byte_for_byte(self, mock_orch_config):
-        """escalation_url alone (no escalation_headers) -> escalation block has NO 'headers' key."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
-
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        out = lifecycle.mcp_config_json(escalation_url='http://h:9999/mcp')
-
-        escalation = out['mcpServers']['escalation']
-        assert escalation == {'type': 'http', 'url': 'http://h:9999/mcp'}
-        assert 'headers' not in escalation
-
-    def test_headers_without_url_ignored_no_escalation_block(self, mock_orch_config):
-        """No escalation_url -> no 'escalation' key at all, even if escalation_headers is passed (no crash)."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
-
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-
-        out_bare = lifecycle.mcp_config_json()
-        assert 'escalation' not in out_bare['mcpServers']
-
-        out_headers_only = lifecycle.mcp_config_json(
-            escalation_headers={'X-Escalation-Levels': '0,1'}
-        )
-        assert 'escalation' not in out_headers_only['mcpServers']
-
-    def test_headers_do_not_alter_other_server_blocks(self, mock_orch_config):
-        """escalation_headers only touches the escalation block; fused-memory/jcodemunch blocks unaffected."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
-
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        headers = {'X-Escalation-Levels': '0,1'}
-
-        baseline = lifecycle.mcp_config_json(escalation_url='http://h:9999/mcp')
-        with_headers = lifecycle.mcp_config_json(
-            escalation_url='http://h:9999/mcp',
-            escalation_headers=headers,
-        )
-
-        assert with_headers['mcpServers']['fused-memory'] == baseline['mcpServers']['fused-memory']
-        assert with_headers['mcpServers']['jcodemunch'] == baseline['mcpServers']['jcodemunch']
+        assert set(out['mcpServers']) == {'fused-memory', 'escalation'}
 
 
 # ---------------------------------------------------------------------------
-# Step-5/Step-6: _invoke_claude_with_sandbox injects MCP_TIMEOUT
+# mcp_config_json escalation identity (task 9817, S2 PRD mu, C6, row 26)
 # ---------------------------------------------------------------------------
 
+_ESC_URL = 'http://h:9999/mcp'
 
-class TestInvokeInjectsMcpStartupTimeout:
-    """_invoke_claude_with_sandbox transforms env_overrides before delegating.
 
-    Both test cases use sandbox_modules=None, which exercises the non-sandbox
-    delegate path (invoke_claude_agent).  The injection site is at the top of
-    the function — before the branch — so it covers both paths by construction,
-    but only the delegate path is directly observed here.
-    """
+def _lifecycle(mock_orch_config):
+    from orchestrator.mcp_lifecycle import McpLifecycle
 
-    @pytest.mark.asyncio
-    async def test_none_env_overrides_gets_mcp_timeout(self, tmp_path):
-        """With env_overrides=None, the delegate receives MCP_TIMEOUT."""
-        import orchestrator.agents.invoke as inv_mod
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS
+    mock_orch_config.fused_memory.url = 'http://localhost:8000'
+    return McpLifecycle(mock_orch_config)
 
-        mock_agent = AsyncMock(return_value=MagicMock())
-        monkeypatch_target = 'orchestrator.agents.invoke.invoke_claude_agent'
 
-        import unittest.mock as um
-        with um.patch(monkeypatch_target, mock_agent):
-            await inv_mod._invoke_claude_with_sandbox(
-                prompt='hello',
-                system_prompt='be helpful',
-                cwd=tmp_path,
-                model='claude-opus-4-5',
-                max_turns=1,
-                max_budget_usd=0.01,
-                allowed_tools=None,
-                disallowed_tools=None,
-                mcp_config=None,
-                output_schema=None,
-                permission_mode='bypassPermissions',
-                sandbox_modules=None,
-                effort=None,
-                env_overrides=None,
-            )
+class TestMcpConfigEscalationIdentity:
+    """Every escalation block mcp_config_json() builds carries an identity,
+    taken from escalation_identity or escalation_headers; a URL without one
+    is refused."""
 
-        mock_agent.assert_awaited_once()
-        _, kwargs = mock_agent.call_args
-        env = kwargs.get('env_overrides', {}) or {}
-        assert env.get('MCP_TIMEOUT') == MCP_STARTUP_TIMEOUT_MS, (
-            f"Expected MCP_TIMEOUT={MCP_STARTUP_TIMEOUT_MS!r} in env_overrides, got {env!r}"
+    def test_identity_kwarg_becomes_the_identity_header(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL, escalation_identity='claude-task-9-steward',
         )
 
-    @pytest.mark.asyncio
-    async def test_existing_env_overrides_preserved_and_mcp_timeout_added(self, tmp_path):
-        """With env_overrides={'FOO': 'bar'}, delegate gets FOO and MCP_TIMEOUT."""
-        import orchestrator.agents.invoke as inv_mod
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS
+        assert out['mcpServers']['escalation'] == {
+            'type': 'http',
+            'url': _ESC_URL,
+            'headers': {IDENTITY_HEADER: 'claude-task-9-steward'},
+        }
 
-        mock_agent = AsyncMock(return_value=MagicMock())
-
-        import unittest.mock as um
-        with um.patch('orchestrator.agents.invoke.invoke_claude_agent', mock_agent):
-            await inv_mod._invoke_claude_with_sandbox(
-                prompt='hello',
-                system_prompt='be helpful',
-                cwd=tmp_path,
-                model='claude-opus-4-5',
-                max_turns=1,
-                max_budget_usd=0.01,
-                allowed_tools=None,
-                disallowed_tools=None,
-                mcp_config=None,
-                output_schema=None,
-                permission_mode='bypassPermissions',
-                sandbox_modules=None,
-                effort=None,
-                env_overrides={'FOO': 'bar'},
+    @pytest.mark.parametrize('identity', [None, '', '   '])
+    def test_url_without_identity_is_refused(self, mock_orch_config, identity):
+        with pytest.raises(ValueError, match='escalation_identity'):
+            _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL, escalation_identity=identity,
             )
 
-        mock_agent.assert_awaited_once()
-        _, kwargs = mock_agent.call_args
-        env = kwargs.get('env_overrides', {}) or {}
-        assert env.get('FOO') == 'bar', f"Expected FOO='bar' in env_overrides, got {env!r}"
-        assert env.get('MCP_TIMEOUT') == MCP_STARTUP_TIMEOUT_MS, (
-            f"Expected MCP_TIMEOUT={MCP_STARTUP_TIMEOUT_MS!r} in env_overrides, got {env!r}"
+    def test_identity_from_headers_alone_is_accepted(self, mock_orch_config):
+        headers = watcher_connection_headers()
+
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL, escalation_headers=headers,
         )
+
+        assert out['mcpServers']['escalation']['headers'] == dict(headers)
+
+    def test_conflicting_identities_are_refused_naming_both(self, mock_orch_config):
+        with pytest.raises(ValueError) as excinfo:
+            _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL,
+                escalation_headers={IDENTITY_HEADER: 'orchestrator-escalation-watcher-auto'},
+                escalation_identity='claude-task-9-steward',
+            )
+
+        assert 'orchestrator-escalation-watcher-auto' in str(excinfo.value)
+        assert 'claude-task-9-steward' in str(excinfo.value)
+
+    def test_same_identity_in_both_is_one_header(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={'X-Escalation-Levels': '0,1', IDENTITY_HEADER: 'claude-task-9-steward'},
+            escalation_identity='claude-task-9-steward',
+        )
+
+        assert out['mcpServers']['escalation']['headers'] == {
+            'X-Escalation-Levels': '0,1',
+            IDENTITY_HEADER: 'claude-task-9-steward',
+        }
+
+    def test_identity_key_in_any_case_is_re_emitted_under_the_header_name(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={IDENTITY_HEADER.lower(): 'claude-task-9-steward'},
+        )
+
+        assert out['mcpServers']['escalation']['headers'] == {IDENTITY_HEADER: 'claude-task-9-steward'}
+
+    def test_blank_identity_header_yields_to_the_identity_kwarg(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={IDENTITY_HEADER: '  ', 'X-Escalation-Levels': '0,1'},
+            escalation_identity='claude-task-9-steward',
+        )
+
+        assert out['mcpServers']['escalation']['headers'] == {
+            'X-Escalation-Levels': '0,1',
+            IDENTITY_HEADER: 'claude-task-9-steward',
+        }
+
+    @pytest.mark.parametrize('identity', ['', ' ', '\t\n', 'a', ' claude-task-9-steward '])
+    def test_refusal_agrees_with_the_server_identity_rule(self, mock_orch_config, identity):
+        server_reads = parse_caller_identity(
+            {IDENTITY_HEADER.lower(): identity}, in_request=True,
+        ).identity
+
+        try:
+            out = _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL, escalation_identity=identity,
+            )
+        except ValueError:
+            assert server_reads is None
+        else:
+            assert out['mcpServers']['escalation']['headers'] == {IDENTITY_HEADER: server_reads}
+
+    def test_no_url_builds_no_escalation_server(self, mock_orch_config):
+        lifecycle = _lifecycle(mock_orch_config)
+
+        assert 'escalation' not in lifecycle.mcp_config_json()['mcpServers']
+        assert 'escalation' not in lifecycle.mcp_config_json(
+            escalation_headers={'X-Escalation-Levels': '0,1'},
+        )['mcpServers']
+        assert 'escalation' not in lifecycle.mcp_config_json(
+            escalation_identity='claude-task-9-steward',
+        )['mcpServers']
+
+    def test_identity_does_not_alter_the_fused_memory_block(self, mock_orch_config):
+        lifecycle = _lifecycle(mock_orch_config)
+
+        baseline = lifecycle.mcp_config_json()
+        with_identity = lifecycle.mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={'X-Escalation-Levels': '0,1'},
+            escalation_identity='claude-task-9-steward',
+        )
+
+        assert with_identity['mcpServers']['fused-memory'] == baseline['mcpServers']['fused-memory']
+
+
+# ---------------------------------------------------------------------------
+# Tracked client configs expand ESCALATION_IDENTITY_ENV (task 9817, row 27)
+# ---------------------------------------------------------------------------
+
+_CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize('relpath', ['.mcp.json', 'recon-watch/mcp.json'])
+def test_tracked_config_escalation_entry_expands_the_spawn_identity_variable(relpath):
+    """The variable every spawn sets is the one each tracked config expands,
+    and an unset variable falls back to a human identity."""
+    servers = json.loads((_CHECKOUT_ROOT / relpath).read_text())['mcpServers']
+
+    default = 'interactive'
+    assert servers['escalation']['headers'] == {
+        IDENTITY_HEADER: '${' + ESCALATION_IDENTITY_ENV + ':-' + default + '}',
+    }
+    assert default in HUMAN_IDENTITIES
 
 
 # ---------------------------------------------------------------------------
@@ -402,8 +301,12 @@ class TestPlanToolsLaunchDirectInterpreter:
         assert cfg['command'] == '/venv/bin/python'
 
     def test_args_exact_module_invocation_sequence(self, cfg):
-        """args equals ['-m', 'orchestrator.mcp.plan_tools', '--worktree', '/wt'] exactly."""
-        assert cfg['args'] == ['-m', 'orchestrator.mcp.plan_tools', '--worktree', '/wt']
+        """args equals ['-m', 'orchestrator.mcp.plan_tools', '--worktree', '/wt',
+        '--grants-enforced'] exactly: the grant marker always follows the root
+        args (task 7717)."""
+        assert cfg['args'] == [
+            '-m', 'orchestrator.mcp.plan_tools', '--worktree', '/wt', '--grants-enforced',
+        ]
 
     def test_no_uv_tokens_anywhere_in_full_command(self, cfg):
         """None of {'uv', 'run', '--no-sync', '--frozen', '--project'} appear
@@ -482,6 +385,57 @@ class TestPlanToolsLaunchMetaRoot:
             python_executable='/venv/bin/python',
         )
         assert '--meta-root' not in cfg['args']
+
+
+class TestPlanToolsLaunchCallerRole:
+    """plan_tools_mcp_server(caller_role=...) names the role the launched
+    server serves, as an adjacent '--caller-role <role>' pair, on both launch
+    forms. It is attribution on markup records only (task 5055). The default,
+    None, emits no flag, so every other launch shape is unchanged."""
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_role_follows_its_flag(self, python_executable):
+        args = plan_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'),
+            python_executable=python_executable, caller_role='architect',
+        )['args']
+
+        idx = args.index('--caller-role')
+        assert args[idx:idx + 2] == ['--caller-role', 'architect']
+        assert args.count('--caller-role') == 1
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_no_role_emits_no_flag(self, python_executable):
+        args = plan_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'),
+            python_executable=python_executable,
+        )['args']
+
+        assert '--caller-role' not in args
+
+
+class TestPlanToolsLaunchMarkupOutbox:
+    """plan_tools_mcp_server(markup_outbox=True) tells a sandboxed launch to
+    spool its markup escalation records under the task root, on both launch
+    forms (task 7927). The default emits no flag."""
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_flag_is_emitted_once(self, python_executable):
+        args = plan_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'),
+            python_executable=python_executable, markup_outbox=True,
+        )['args']
+
+        assert args.count('--markup-outbox') == 1
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_default_emits_no_flag(self, python_executable):
+        args = plan_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'),
+            python_executable=python_executable,
+        )['args']
+
+        assert '--markup-outbox' not in args
 
 
 # ---------------------------------------------------------------------------
@@ -635,6 +589,91 @@ class TestVerdictToolsLaunchMetaRoot:
             python_executable='/venv/bin/python',
         )
         assert '--meta-root' not in cfg['args']
+
+
+class TestVerdictToolsLaunchMarkupOutbox:
+    """verdict_tools_mcp_server(markup_outbox=True) tells a sandboxed reviewer
+    or judge launch to spool its markup escalation records under the task root,
+    on both launch forms (task 3262). The default emits no flag."""
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_flag_is_emitted_once(self, python_executable):
+        args = verdict_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'), role='judge',
+            python_executable=python_executable, markup_outbox=True,
+        )['args']
+
+        assert args.count('--markup-outbox') == 1
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_default_emits_no_flag(self, python_executable):
+        args = verdict_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'), role='judge',
+            python_executable=python_executable,
+        )['args']
+
+        assert '--markup-outbox' not in args
+
+
+# ---------------------------------------------------------------------------
+# Task 3155: plan-tools and verdict-tools launch with the task-lifetime root
+# ---------------------------------------------------------------------------
+
+_LANE_ROOT = Path('/base/.task-meta/wt')
+_TASK_ROOT = Path('/base/.task-meta/task-3155')
+_UV_PREFIX = ['run', '--project', '/orch', '--no-sync', '--frozen', 'python']
+
+
+def _plan_tools_launch(**kwargs) -> dict:
+    return plan_tools_mcp_server(orch_project_dir=Path('/orch'), worktree=Path('/wt'), **kwargs)
+
+
+def _verdict_tools_launch(**kwargs) -> dict:
+    return verdict_tools_mcp_server(
+        orch_project_dir=Path('/orch'), worktree=Path('/wt'), role='judge', **kwargs,
+    )
+
+
+@pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'])
+class TestStdioLaunchTaskRoot:
+    """``task_root`` is passed as ``--task-root`` right after the ``--meta-root``
+    pair, on the hot path and the uv fallback alike."""
+
+    @pytest.mark.parametrize('launch', [_plan_tools_launch, _verdict_tools_launch])
+    def test_task_root_pair_follows_meta_root_pair(self, launch, python_executable):
+        args = launch(
+            python_executable=python_executable, meta_root=_LANE_ROOT, task_root=_TASK_ROOT,
+        )['args']
+
+        start = args.index('--meta-root')
+        assert args[start:start + 4] == [
+            '--meta-root', str(_LANE_ROOT), '--task-root', str(_TASK_ROOT),
+        ]
+
+    def test_verdict_role_tail_follows_task_root_pair(self, python_executable):
+        args = _verdict_tools_launch(
+            python_executable=python_executable, meta_root=_LANE_ROOT, task_root=_TASK_ROOT,
+        )['args']
+
+        assert args[-4:] == ['--task-root', str(_TASK_ROOT), '--verdict-role', 'judge']
+
+    def test_plan_tools_args_without_task_root_are_unchanged(self, python_executable):
+        args = _plan_tools_launch(python_executable=python_executable, meta_root=_LANE_ROOT)['args']
+
+        prefix = [] if python_executable else _UV_PREFIX
+        assert args == [
+            *prefix, '-m', 'orchestrator.mcp.plan_tools',
+            '--worktree', '/wt', '--meta-root', str(_LANE_ROOT), '--grants-enforced',
+        ]
+
+    def test_verdict_tools_args_without_task_root_are_unchanged(self, python_executable):
+        args = _verdict_tools_launch(python_executable=python_executable, meta_root=_LANE_ROOT)['args']
+
+        prefix = [] if python_executable else _UV_PREFIX
+        assert args == [
+            *prefix, '-m', 'orchestrator.mcp.verdict_tools',
+            '--worktree', '/wt', '--meta-root', str(_LANE_ROOT), '--verdict-role', 'judge',
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -964,77 +1003,13 @@ class TestManagedSpawnEnvInjection:
 
 
 # ---------------------------------------------------------------------------
-# Task 6031: tool_error_text() — the one isError envelope reader
+# Task 6216: the envelope readers are shared.mcp_envelope's own objects
 # ---------------------------------------------------------------------------
 
 
-class TestToolErrorText:
-    """A tool reports its own failure in a well-formed body carrying isError;
-    tool_error_text() is the single reader that tells that apart from a result."""
+class TestEnvelopeReadersAreReExported:
+    """mcp_lifecycle re-exports the shared readers; it must not hold a copy."""
 
-    def test_a_reply_without_is_error_is_not_a_failure(self):
-        assert tool_error_text({'content': [{'type': 'text', 'text': 'ok'}]}) is None
-
-    def test_is_error_false_is_not_a_failure(self):
-        reply = {'isError': False, 'content': [{'type': 'text', 'text': 'ok'}]}
-        assert tool_error_text(reply) is None
-
-    def test_is_error_returns_the_text_block(self):
-        reply = {'isError': True, 'content': [{'type': 'text', 'text': 'Error: boom'}]}
-        assert tool_error_text(reply) == 'Error: boom'
-
-    def test_the_first_text_block_wins_past_non_dict_and_non_text_blocks(self):
-        reply = {
-            'isError': True,
-            'content': [
-                'not a block',
-                {'type': 'image', 'data': '...'},
-                {'type': 'text', 'text': 'first'},
-                {'type': 'text', 'text': 'second'},
-            ],
-        }
-        assert tool_error_text(reply) == 'first'
-
-    @pytest.mark.parametrize(
-        'reply',
-        [
-            {'isError': True, 'content': [{'type': 'image', 'data': '...'}]},
-            {'isError': True},
-            {'isError': True, 'content': None},
-            {'isError': True, 'content': 7},
-        ],
-        ids=['no-text-block', 'content-missing', 'content-none', 'content-not-a-list'],
-    )
-    def test_a_silent_failure_is_empty_text_not_none(self, reply):
-        assert tool_error_text(reply) == ''
-
-    def test_a_non_str_text_value_is_coerced(self):
-        reply = {'isError': True, 'content': [{'type': 'text', 'text': 42}]}
-        assert tool_error_text(reply) == '42'
-
-
-class TestToolTextBlocks:
-    """tool_text_blocks() is the one reader of an envelope's text content, so
-    the success path and tool_error_text() cannot disagree on its shape."""
-
-    def test_every_text_block_in_order_past_non_dict_and_non_text_blocks(self):
-        reply = {
-            'content': [
-                {'type': 'text', 'text': 'first'},
-                'not a block',
-                {'type': 'image', 'data': '...'},
-                {'type': 'text', 'text': 'second'},
-            ],
-        }
-        assert tool_text_blocks(reply) == ('first', 'second')
-
-    @pytest.mark.parametrize(
-        'reply',
-        [{}, {'content': None}, {'content': []}, {'content': 7}],
-        ids=['content-missing', 'content-none', 'content-empty', 'content-not-a-list'],
-    )
-    def test_an_envelope_without_a_content_list_has_no_text(self, reply):
-        assert tool_text_blocks(reply) == ()
-
-    def test_a_non_str_text_value_is_coerced(self):
-        assert tool_text_blocks({'content': [{'type': 'text', 'text': 42}]}) == ('42',)
+    @pytest.mark.parametrize('name', ['tool_error_text', 'tool_text_blocks'])
+    def test_the_re_exported_reader_is_the_shared_object(self, name):
+        assert getattr(orchestrator.mcp_lifecycle, name) is getattr(shared.mcp_envelope, name)

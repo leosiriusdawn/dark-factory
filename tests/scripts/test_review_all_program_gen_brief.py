@@ -12,6 +12,7 @@ are only ever copied.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import fcntl
 import json
@@ -38,13 +39,18 @@ from review_all_program_fixture import (
     FIXTURE_DIR,
     PROGRAM_DIR,
     REPO_ROOT,
-    load_session_registry,
+    load_session_records,
     running_fake_store,
 )
 from review_all_program_seeded_run import StoreCopy
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = 'gen_brief.py'
 S1_PRD = 'plans/review-all-fixture-s1-prd.md'
+S_PRDS = {stream: json.loads((FIXTURE_RETURNS / f'{stream}.author.json').read_text())['prd_path']
+          for stream in ('S1', 'S2', 'S3')}
+"""Each stream's PRD path, as its fixture author return records it."""
 S1_FILING = {
     'key': 'fk-0000000000a1', 'sources': ['review-all'], 'step': 'open',
     'ticket_or_task': None, 'disposition': 'open → deliberation',
@@ -80,6 +86,14 @@ class BriefRun:
     def applied(self, fixture_return: str, *flags: str) -> None:
         proc = self.env.run('apply_return.py', self.env.put_inbox(fixture_return), *flags)
         assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def landing(self, stream: str) -> Path:
+        """A landing worktree outside the checkout holding *stream*'s recorded PRD, as the lead publishes it."""
+        landing = self.project.parent / f'landing-{stream}'
+        prd = landing / S_PRDS[stream]
+        prd.parent.mkdir(parents=True, exist_ok=True)
+        prd.write_text(f'# {stream} PRD\n', encoding='utf-8')
+        return landing
 
     def written(self, *args: str | Path) -> str:
         """The brief ``gen_brief.py`` wrote for *args*, which must exit 0 and print ``wrote <path>``."""
@@ -316,10 +330,17 @@ def test_only_current_non_reask_rulings_binding_the_stream_are_carried(run: Brie
     assert 'D1' in d2.replace(',', ' ').split()
 
 
+QUESTION_FLAGS = ('needs_human', 'lead_rulable')
+"""The author's flags on an open question, which the triage reads."""
+
+
 def test_the_author_brief_states_the_sitting_rule(run: BriefRun) -> None:
     sitting = '\n'.join(section(run.written('S1', 'author'), _section_heading('SITTING')))
 
-    assert 'lead_rulable' in sitting
+    fields = {field.name for field in dataclasses.fields(load_program_module('state').OpenQuestion)}
+    assert fields >= set(QUESTION_FLAGS)
+    for flag in QUESTION_FLAGS:
+        assert f'`{flag}`' in sitting, flag
 
 
 def test_a_brief_is_rebuilt_from_state_on_every_run(run: BriefRun) -> None:
@@ -365,6 +386,11 @@ def decomposed(run: BriefRun) -> BriefRun:
     return run
 
 
+def s2_decompose(run: BriefRun) -> str:
+    """The S2 decompose brief, briefed with a landing worktree holding S2's published PRD."""
+    return run.written('S2', 'decompose', '--landing', run.landing('S2'))
+
+
 def task_ids(lines: list[str]) -> set[int]:
     """The task id each ``- <id> …`` line opens with."""
     return {int(entry.split()[0]) for entry in bullets(lines)}
@@ -390,21 +416,22 @@ class NoRows:
 def test_the_decompose_brief_reads_the_upstream_program_tasks_from_the_store(
     decomposed: BriefRun,
 ) -> None:
-    proc = decomposed.brief('S2', 'decompose')
+    landing = decomposed.landing('S2')
+    proc = decomposed.brief('S2', 'decompose', '--landing', landing)
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert re.search(r'^store read \S+$', proc.stdout, re.MULTILINE), proc.stdout
-    upstream = section(decomposed.written('S2', 'decompose'), _section_heading('UPSTREAM'))
+    upstream = section(s2_decompose(decomposed), _section_heading('UPSTREAM'))
     assert task_ids(upstream) == S1_UPSTREAM_TASKS
     assert 'held' in task_line(upstream, 103).split()
 
 
 def test_the_gate_section_names_the_gate_or_says_none_carries_the_run(decomposed: BriefRun) -> None:
-    gate = '\n'.join(section(decomposed.written('S2', 'decompose'), _section_heading('GATE')))
+    gate = '\n'.join(section(s2_decompose(decomposed), _section_heading('GATE')))
     assert re.search(r'\b110\b', gate), gate
 
     decomposed.store.edit({110: None})
-    gate = '\n'.join(section(decomposed.written('S2', 'decompose'), _section_heading('GATE')))
+    gate = '\n'.join(section(s2_decompose(decomposed), _section_heading('GATE')))
 
     assert f'no human_gate task carries trigger_chain.run_id = {RUN_ID}' in gate
 
@@ -412,19 +439,19 @@ def test_the_gate_section_names_the_gate_or_says_none_carries_the_run(decomposed
 def test_the_release_duties_are_the_unreleased_held_leaves_the_stream_owns(
     decomposed: BriefRun,
 ) -> None:
-    duties = section(decomposed.written('S2', 'decompose'), _section_heading('RELEASE_DUTIES'))
+    duties = section(s2_decompose(decomposed), _section_heading('RELEASE_DUTIES'))
 
     assert task_ids(duties) == {103}
 
 
 def test_the_decompose_brief_carries_the_xrefs_addressed_to_the_stream(decomposed: BriefRun) -> None:
-    xrefs = '\n'.join(section(decomposed.written('S2', 'decompose'), _section_heading('XREFS')))
+    xrefs = '\n'.join(section(s2_decompose(decomposed), _section_heading('XREFS')))
 
     assert "S2 consumes C2 once S1's alpha task 101 lands." in xrefs
 
 
 def test_the_decompose_brief_has_the_seat_sections_and_no_spawn(decomposed: BriefRun) -> None:
-    proc = decomposed.brief('S2', 'decompose')
+    proc = decomposed.brief('S2', 'decompose', '--landing', decomposed.landing('S2'))
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     text = (decomposed.home / 'briefs' / 'S2.decompose.md').read_text(encoding='utf-8')
@@ -438,7 +465,7 @@ def test_the_decompose_brief_has_the_seat_sections_and_no_spawn(decomposed: Brie
 def test_the_decompose_example_passes_the_form_checks(decomposed: BriefRun) -> None:
     state = load_program_module('state')
     home = state.Home(decomposed.home)
-    example = example_of(decomposed.written('S2', 'decompose'))
+    example = example_of(s2_decompose(decomposed))
 
     checked = state.validate_return(
         json.dumps(example),
@@ -457,7 +484,7 @@ def test_a_decompose_before_the_streams_author_return_is_refused(run: BriefRun) 
         state.parse_program(json.loads(home.program_json.read_text())), state.read_ledger(home),
     )
 
-    proc = run.brief('S2', 'decompose')
+    proc = run.brief('S2', 'decompose', '--landing', run.project.parent)
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert state.unauthored_reason(views['S2']) in proc.stderr
@@ -468,7 +495,7 @@ def test_a_decompose_before_its_upstream_is_decomposed_is_refused(run: BriefRun)
     run.applied('S1.author.json')
     run.applied('S2.author.json')
 
-    proc = run.brief('S2', 'decompose')
+    proc = run.brief('S2', 'decompose', '--landing', run.project.parent)
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert 'S1' in proc.stderr and 'authored' in proc.stderr
@@ -479,7 +506,7 @@ def test_a_store_without_include_rows_is_refused_naming_it(tmp_path: Path) -> No
     with _brief_run(tmp_path, '--no-include-rows') as run:
         run.applied('S3.author.json')
 
-        proc = run.brief('S3', 'decompose')
+        proc = run.brief('S3', 'decompose', '--landing', run.landing('S3'))
 
         assert proc.returncode == 1, proc.stdout + proc.stderr
         assert 'include_rows' in proc.stderr
@@ -517,20 +544,96 @@ def test_a_spawned_author_brief_records_the_session_and_prints_one_pointer_promp
     assert SPAWN_SCRIPT.is_file()
     text = brief_path.read_text(encoding='utf-8')
     spawn = '\n'.join(section(text, _section_heading('SPAWN')))
-    registry = load_session_registry()
-    for outcome in (registry.ResultOutcome.IN_PROGRESS, *registry.TERMINAL_RESULT_OUTCOMES):
+    records = load_session_records()
+    for outcome in (records.ResultOutcome.IN_PROGRESS, *records.TERMINAL_RESULT_OUTCOMES):
         assert f'`{outcome}`' in spawn, outcome
     assert str(run.home / 'inbox' / 'S1.author.json') in spawn
     assert example_of(text)['session'] == {'kind': 'spawn', 'title': S1_TITLE}
 
 
 def test_spawn_on_a_decompose_pass_is_a_usage_error(decomposed: BriefRun) -> None:
-    proc = decomposed.brief('S2', 'decompose', '--spawn', 'x')
+    proc = decomposed.brief('S2', 'decompose', '--landing', decomposed.landing('S2'), '--spawn', 'x')
 
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert '--spawn' in proc.stderr
     assert not (decomposed.home / 'briefs' / 'S2.decompose.md').exists()
     assert not (decomposed.home / 'sessions.json').exists()
+
+
+S2_SIDECAR = 'plans/review-all-fixture-s2-prd.capability-manifest.yaml'
+
+
+def test_the_decompose_brief_names_the_carrier_and_the_landing_worktree_as_manifest_root(
+    decomposed: BriefRun,
+) -> None:
+    landing = decomposed.landing('S2')
+    text = decomposed.written('S2', 'decompose', '--landing', landing)
+
+    decompose = '\n'.join(section(text, _section_heading('DECOMPOSE')))
+    assert str(landing / S_PRDS['S2']) in decompose
+    assert 'manifest_root' in decompose and str(landing) in decompose
+    assert 'merge_carrier_hold' in decompose and '`carrier`' in decompose
+    assert str(landing / S2_SIDECAR) in decompose
+    assert str(decomposed.home / 'prds' / 'S2' / Path(S2_SIDECAR).name) in decompose
+    assert str(decomposed.project / S_PRDS['S2']) not in decompose
+
+
+def test_the_decompose_return_section_requires_the_carrier(decomposed: BriefRun) -> None:
+    text = s2_decompose(decomposed)
+
+    assert example_of(text)['carrier'] == 0
+    (required,) = [line for line in section(text, _section_heading('RETURN'))
+                   if line.startswith('- required keys:')]
+    assert '`carrier`' in required
+
+
+def _briefs(run: BriefRun) -> list[str]:
+    briefs = run.home / 'briefs'
+    return sorted(path.name for path in briefs.iterdir()) if briefs.exists() else []
+
+
+@pytest.mark.parametrize('args', [
+    ('S2', 'decompose'),
+    ('S1', 'author', '--landing', '.'),
+    ('S1', 'investigate', '--item', 'Q2', '--landing', '.'),
+], ids=['decompose-without', 'author-with', 'investigate-with'])
+def test_landing_goes_with_the_decompose_pass_and_only_with_it(
+    decomposed: BriefRun, args: tuple[str, ...],
+) -> None:
+    before = _briefs(decomposed)
+
+    proc = decomposed.brief(*args)
+
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert '--landing' in proc.stderr
+    assert _briefs(decomposed) == before
+
+
+def _not_a_directory(run: BriefRun) -> Path:
+    stray = run.project.parent / 'landing-file'
+    stray.write_text('not a worktree', encoding='utf-8')
+    return stray
+
+
+@pytest.mark.parametrize(('landing_of', 'names'), [
+    (lambda run: run.project.parent / 'no-such-landing', ['no-such-landing']),
+    (_not_a_directory, ['landing-file']),
+    (lambda run: run.project, ['project_root']),
+    (lambda run: run.project.parent / 'empty', [f'empty/{S_PRDS["S2"]}', '--publish --into']),
+], ids=['absent', 'a-file', 'the-checkout', 'unpublished'])
+def test_a_landing_that_cannot_take_the_stamp_is_refused(
+    decomposed: BriefRun, landing_of: Any, names: list[str],
+) -> None:
+    (decomposed.project.parent / 'empty').mkdir()
+    landing = landing_of(decomposed)
+    before = _briefs(decomposed)
+
+    proc = decomposed.brief('S2', 'decompose', '--landing', landing)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    for name in names:
+        assert name in proc.stderr, (name, proc.stderr)
+    assert _briefs(decomposed) == before
 
 
 def test_a_taken_title_is_refused_and_nothing_changes(run: BriefRun) -> None:
@@ -731,3 +834,149 @@ def test_item_goes_with_the_investigate_pass_and_only_with_it(
     proc = questioned.brief(*args)
 
     assert proc.returncode == 2, proc.stdout + proc.stderr
+
+
+S1_Q3_QUESTION = 'Name the new module new_name.py or renamed.py?'
+S1_Q3_RULING = 'Name the new module new_name.py.'
+
+
+def _triage_row(ref: str, class_: str, ruling: str = '') -> dict[str, Any]:
+    stream, question = ref.split(':')
+    return {'stream': stream, 'id': question, 'class': class_, 'twin': None, 'ruling': ruling,
+            'reason': f'{ref} is {class_}'}
+
+
+@pytest.fixture
+def triaged(run: BriefRun) -> BriefRun:
+    """S1 authored and amended, its Q1 and Q2 triaged to the human and Q3 to the lead."""
+    run.applied('S1.author.json')
+    run.applied('S1.author.amend.json', '--amend')
+    draft = run.env.cwd / 'triage-draft.json'
+    rows = [_triage_row('S1:Q1', 'human'), _triage_row('S1:Q2', 'human'),
+            _triage_row('S1:Q3', 'lead', S1_Q3_RULING)]
+    draft.write_text(json.dumps({'rows': rows}))
+    proc = run.env.run('triage.py', '--run', RUN_ID, draft)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return run
+
+
+def _sitting_files(run: BriefRun, round_: int = 1) -> Any:
+    return load_program_module('state').Home(run.home).sitting(1, round_)
+
+
+def _sitting_brief(run: BriefRun, *args: str) -> str:
+    """The S1 sitting brief, which must exit 0 and print only its path."""
+    proc = run.brief('S1', 'sitting', *args)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (path,) = [Path(line.removeprefix('wrote ')) for line in proc.stdout.splitlines()]
+    return path.read_text(encoding='utf-8')
+
+
+def _recorded_s1(run: BriefRun) -> dict[str, Any]:
+    state = load_program_module('state')
+    recorded = load_program_module('questions').recorded_questions(state.read_ledger(state.Home(run.home)))
+    return {ref.question: question for ref, question in recorded.items() if ref.stream == 'S1'}
+
+
+def test_the_sitting_brief_is_written_at_its_layout_path_and_only_that_is_printed(triaged: BriefRun) -> None:
+    proc = triaged.brief('S1', 'sitting')
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    path = _sitting_files(triaged).brief('S1')
+    assert proc.stdout == f'wrote {path}\n'
+    assert path.is_file()
+
+
+def test_the_sitting_brief_carries_the_humans_questions_and_not_the_leads(triaged: BriefRun) -> None:
+    text = _sitting_brief(triaged)
+
+    asked = '\n'.join(section(text, _section_heading('SITTING_QUESTIONS')))
+    for ref in ('S1:Q1', 'S1:Q2'):
+        assert ref in asked
+    for question in (_recorded_s1(triaged)[q] for q in ('Q1', 'Q2')):
+        assert question.question in asked
+        assert all(option in asked for option in question.options)
+        assert question.recommendation in asked
+    assert 'needs_human: true' in asked
+    assert S1_Q3_QUESTION not in asked and 'S1:Q3' not in asked
+
+
+def test_the_sitting_brief_names_the_leads_points_with_the_drafted_ruling(triaged: BriefRun) -> None:
+    lead = '\n'.join(section(_sitting_brief(triaged), _section_heading('SITTING_LEAD_POINTS')))
+
+    assert 'S1:Q3' in lead and S1_Q3_RULING in lead
+
+
+def test_the_sitting_brief_names_the_draft_the_rulings_the_output_and_the_check(triaged: BriefRun) -> None:
+    ruling_id = rule(triaged, '--stream', 'S1')
+
+    text = _sitting_brief(triaged)
+
+    assert str(triaged.home / 'prds' / 'S1' / Path(S1_PRD).name) in text
+    rulings = bullets(section(text, _section_heading('RULINGS')))
+    assert ruling_id in {line.split()[0] for line in rulings}
+    write = '\n'.join(section(text, _section_heading('SITTING_WRITE')))
+    assert str(_sitting_files(triaged).section('S1')) in write
+    assert f'sitting_check.py --run {RUN_ID} --wave 1 --round 1 S1' in write
+
+
+def test_the_sitting_template_carries_the_ids_the_source_options_and_the_recommended_letter(
+    triaged: BriefRun,
+) -> None:
+    template = json.loads('\n'.join(fenced(section(_sitting_brief(triaged), _section_heading('SITTING_TEMPLATE')),
+                                           'json')))
+
+    recorded = _recorded_s1(triaged)
+    assert [question['id'] for question in template['questions']] == ['Q1', 'Q2']
+    for question in template['questions']:
+        source = recorded[question['id']]
+        assert [option['source_option'] for option in question['options']] == list(source.options)
+        letter = 'AB'[source.options.index(source.recommendation)]
+        assert question['recommended_letter'] == letter
+
+
+def test_a_later_round_writes_under_its_own_directory(triaged: BriefRun) -> None:
+    proc = triaged.brief('S1', 'sitting', '--round', '2')
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _sitting_files(triaged, 2).brief('S1').is_file()
+    assert not _sitting_files(triaged).brief('S1').exists()
+
+
+def test_a_stream_with_no_question_for_the_human_is_refused(triaged: BriefRun) -> None:
+    rule(triaged, '--answers', 'S1:Q1')
+    rule(triaged, '--answers', 'S1:Q2')
+
+    proc = triaged.brief('S1', 'sitting')
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert 'S1' in proc.stderr
+    assert not _sitting_files(triaged).brief('S1').exists()
+
+
+@pytest.mark.parametrize(
+    'extra', [('--spawn', 'a title'), ('--item', 'Q1'), ('--landing', '.')], ids=['spawn', 'item', 'landing'],
+)
+def test_spawn_item_and_landing_are_usage_errors_with_a_sitting_brief(
+    triaged: BriefRun, extra: tuple[str, str],
+) -> None:
+    proc = triaged.brief('S1', 'sitting', *extra)
+
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert extra[0] in proc.stderr
+
+
+def test_round_is_a_usage_error_without_a_sitting_brief(triaged: BriefRun) -> None:
+    proc = triaged.brief('S1', 'author', '--round', '2')
+
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert '--round' in proc.stderr
+
+
+def test_the_sitting_brief_is_rebuilt_from_state_on_every_run(triaged: BriefRun) -> None:
+    _sitting_brief(triaged)
+    ruling_id = rule(triaged, '--stream', 'S1')
+
+    rulings = bullets(section(_sitting_brief(triaged), _section_heading('RULINGS')))
+
+    assert ruling_id in {line.split()[0] for line in rulings}

@@ -8,35 +8,51 @@ invocation_end event tagging, sha-stamping, and keep-last-N trim.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json as _json
 import logging
+import os
 import re
 import subprocess
 from datetime import datetime
-from importlib import resources as pkg_resources
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-import yaml
+from _agent_result_fakes import make_agent_result as _make_agent_result
+from _dispatch_argv import assert_uncalled_builtins_denied
 from _orch_helpers import (
     pydantic_spec,
     skip_role_config_layer,
     stamp_stock_routing_config,
 )
-from shared.cli_invoke import (
-    AgentFailureKind,
-    AgentResult,
-    AllAccountsCappedException,
-    classify_agent_failure,
-)
+from _packaged_defaults import load_packaged_defaults
+from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
+from shared.invocation_outcome import CapHit
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
+from shared.testing_elision import ends_in_elided
+from shared.usage_gate import AccountVerdict, Decision
 
+from orchestrator.agents import sandbox_dispatch
+from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
+from orchestrator.agents.tool_surface import named_surfaces
+from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.scheduler import Scheduler
+from orchestrator.task_priority import TaskPriority
+from orchestrator.triage_text import PASSAGE_CHARS
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-3: config defaults
@@ -63,8 +79,7 @@ class TestUnblockAutoConfigDefaults:
         assert ua.b3_proposal_keep_last == 5
 
     def test_defaults_yaml_has_unblock_auto_section(self):
-        defaults_file = pkg_resources.files('orchestrator') / 'defaults.yaml'
-        data = yaml.safe_load(defaults_file.read_text())
+        data = load_packaged_defaults()
         assert 'unblock_auto' in data, (
             "defaults.yaml must have an 'unblock_auto' section"
         )
@@ -115,9 +130,10 @@ def _make_config(*, enabled=True, budget_usd=5.0, timeout_seconds=600.0,
                  attended_b3_enabled=False, b3_merge_cap_per_24h=6,
                  b3_proposal_keep_last=5, working_idle_secs=1800.0,
                  invocation_timeout=7200.0, project_root=None,
-                 transcript_archive=None, main_branch='main'):
+                 transcript_archive=None, main_branch='main', sandbox_enabled=False):
     cfg = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     cfg.git.main_branch = main_branch
+    cfg.sandbox.enabled = sandbox_enabled
     cfg.unblock_auto.enabled = enabled
     cfg.unblock_auto.budget_usd = budget_usd
     cfg.unblock_auto.timeout_seconds = timeout_seconds
@@ -173,51 +189,6 @@ def _init_git_repo(path) -> str:
     subprocess.run(['git', '-C', p, 'commit', '-m', 'initial commit'], check=True, capture_output=True)
     result = subprocess.run(['git', '-C', p, 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True)
     return result.stdout.strip()
-
-
-def _make_agent_result(*, success=True, cost_usd=0.50, structured_output=None,
-                       subtype='', output='', duration_ms=1000,
-                       timed_out=False, transcript_turns=None, session_id='',
-                       stderr='', turns=0, api_error_status=None,
-                       schema_salvaged=False, output_tokens=None,
-                       ended_awaiting_background=False):
-    # NOTE: duplicated verbatim in test_b3_gate.py (task 2020 review:
-    # code_duplication). Both copies must be extended together whenever
-    # shared.cli_invoke.AgentResult gains/renames a field consumed by
-    # classify_agent_failure(). Out of this task's locked scope: hoisting
-    # both into the existing orchestrator/tests/_orch_helpers.py shared-helper
-    # module (the established convention for cross-suite test helpers in this
-    # package) is a follow-up.
-    r = MagicMock()
-    r.success = success
-    r.cost_usd = cost_usd
-    r.structured_output = structured_output
-    r.subtype = subtype
-    r.output = output
-    r.duration_ms = duration_ms
-    # Faithful diagnostic-field defaults (mirrors shared.cli_invoke.AgentResult).
-    # A bare MagicMock auto-vivifies every unset attribute as a truthy
-    # MagicMock, which would silently corrupt classify_agent_failure()'s
-    # decision rules: .timed_out truthy -> misclassifies every failure as
-    # TIMED_OUT -> infra; .schema_salvaged truthy -> misclassifies a generic
-    # failure as STRUCTURAL instead of UNKNOWN. Setting explicit defaults for
-    # every field classify_agent_failure() consults (including
-    # .output_tokens, read when formatting the MAX_TURNS summary) keeps
-    # these mocks faithful stand-ins for its decision rules.
-    r.timed_out = timed_out
-    r.transcript_turns = transcript_turns
-    r.session_id = session_id
-    r.stderr = stderr
-    r.turns = turns
-    r.api_error_status = api_error_status
-    r.schema_salvaged = schema_salvaged
-    r.output_tokens = output_tokens
-    # task 2761: classify_agent_failure now reads .ended_awaiting_background
-    # (rule 2, above the timed_out rule). A bare MagicMock auto-vivifies it as
-    # a truthy stand-in, which would misclassify every failure as
-    # ENDED_AWAITING_BACKGROUND -> investigation_failed. Default it False.
-    r.ended_awaiting_background = ended_awaiting_background
-    return r
 
 
 def _assert_one_proposal_persist(scheduler) -> None:
@@ -306,9 +277,13 @@ class TestHappyPath:
         assert 'mcp__fused-memory__update_task' in disallowed
 
 
-class TestDryRunSkillDenied:
+class TestDryRunSkillNotGranted:
+    """Skill is never pre-granted; its deny rides on the spawn argv
+    (TestInvestigationPermissionEnvelope), since invoke_agent denies the
+    uncalled built-ins for every spawn (task 14135)."""
+
     @pytest.mark.asyncio
-    async def test_dry_run_invocation_denies_skill_tool(self, tmp_path):
+    async def test_dry_run_invocation_never_grants_skill_tool(self, tmp_path):
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
         agent_result = _make_agent_result(structured_output={
@@ -332,7 +307,6 @@ class TestDryRunSkillDenied:
             )
 
         invoke_kwargs = mock_invoke.call_args.kwargs
-        assert 'Skill' in invoke_kwargs['disallowed_tools']
         granted = [
             t for t in invoke_kwargs['allowed_tools']
             if t == 'Skill' or t.startswith('Skill(')
@@ -453,6 +427,44 @@ class TestAgentFailureFallback:
         assert 'session_id' in entry
         assert 'stderr_tail' in entry
         assert 'duration_ms' in entry
+
+    async def _fallback_entry(self, tmp_path, output: str) -> dict:
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        agent_result = _make_agent_result(
+            success=False, output=output, subtype='error_max_turns',
+            cost_usd=0.1, structured_output=None,
+        )
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+        with patch('orchestrator.dry_run_unblock.invoke_agent',
+                   new=AsyncMock(return_value=agent_result)):
+            await run_dry_run_unblock(
+                task_id='77', worktree=str(tmp_path), reason='verify exhausted',
+                detail='', scheduler=scheduler, mcp=MagicMock(), config=_make_config(),
+            )
+        _assert_one_proposal_persist(scheduler)
+        return scheduler.update_task.call_args.args[1]['dry_run_proposals'][0]
+
+    @pytest.mark.asyncio
+    async def test_a_long_agent_output_survives_whole_in_the_fallback(self, tmp_path):
+        output = 'The investigation ran out of turns while reading the verify log. ' * 15
+        assert 200 < len(output) < PASSAGE_CHARS
+
+        entry = await self._fallback_entry(tmp_path, output)
+
+        assert entry['status'] == 'investigation_failed'
+        assert output in entry['proposal_text']
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_agent_output_ends_the_fallback_in_the_marker(self, tmp_path):
+        output = 'The investigation ran out of turns while reading the verify log. ' * 120
+        assert len(output) > PASSAGE_CHARS
+
+        entry = await self._fallback_entry(tmp_path, output)
+
+        assert entry['status'] == 'investigation_failed'
+        assert ends_in_elided(entry['proposal_text'], output)
 
 
 # ---------------------------------------------------------------------------
@@ -1076,7 +1088,7 @@ class TestDryRunWireMode:
             for i in range(6)
         ]
         seeded_task_doc = {
-            'id': 'wire-test',
+            'id': '4242',
             'metadata': {
                 'dry_run_proposals': six_proposals,
                 'memory_hints': ['hint-A'],
@@ -1116,7 +1128,7 @@ class TestDryRunWireMode:
         with patch('orchestrator.dry_run_unblock.invoke_agent',
                    new=AsyncMock(return_value=agent_result)):
             await run_dry_run_unblock(
-                task_id='wire-test',
+                task_id='4242',
                 worktree=str(repo_dir),
                 reason='verify exhausted',
                 detail='',
@@ -1621,6 +1633,39 @@ class TestDryRunResilienceScaffolding:
         session_id_arg = call_kwargs.get('session_id')
         assert isinstance(session_id_arg, str) and session_id_arg
 
+    @pytest.mark.asyncio
+    async def test_env_names_its_escalation_identity_beside_the_investigation_keys(self, tmp_path):
+        """The dry run builds no escalation entry, but its worktree's ambient
+        .mcp.json does, so its env names the investigator (task 9817, row 26a)."""
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        agent_result = _make_agent_result(structured_output={
+            'proposal_text': 'Rebase on main and rerun verify',
+            'risk_label': 'low',
+            'files_referenced': [],
+        })
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+
+        with patch(
+            'orchestrator.dry_run_unblock.invoke_with_cap_retry',
+            new=AsyncMock(return_value=agent_result),
+        ) as mock_cap_retry:
+            await run_dry_run_unblock(
+                task_id='2101',
+                worktree=str(tmp_path),
+                reason='verify exhausted',
+                detail='',
+                scheduler=scheduler,
+                mcp=MagicMock(),
+                config=_make_config(),
+            )
+
+        env = mock_cap_retry.call_args.kwargs['env_overrides']
+        assert env[ESCALATION_IDENTITY_ENV] == 'claude-task-2101-unblock_auto'
+        assert env['CLAUDE_CODE_FORCE_SESSION_PERSISTENCE'] == '1'
+        assert env['DISABLE_AUTO_COMPACT'] == '1'
+
 
 # ---------------------------------------------------------------------------
 # task 2360 step-19: unblock_auto progress-extension wiring
@@ -1927,7 +1972,7 @@ class TestDryRunConfigDirPreserve:
 # ---------------------------------------------------------------------------
 
 class _ForcedCapSlot:
-    """Fake ``invoke_slot()`` context manager that reports a cap hit every time."""
+    """Fake ``invoke_slot()`` context manager whose observe gives every attempt a CAPPED verdict."""
 
     account_name = 'forced-cap-account'
     token = 'tok'
@@ -1938,14 +1983,13 @@ class _ForcedCapSlot:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
-    def detect_cap_hit(self, stderr, output, backend=None):
-        return True
-
-    def settle(self):
-        pass
-
-    def confirm(self, cost_usd):
-        pass
+    def observe(self, result):
+        return Decision(
+            CapHit(resets_at=None, reason='forced'),
+            AccountVerdict.CAPPED,
+            self.account_name,
+            None,
+        )
 
 
 class _ForcedCapUsageGate:
@@ -1962,7 +2006,11 @@ class _ForcedCapUsageGate:
     active_account_name = 'forced-cap-account'
     soonest_resets_at = None
 
-    def invoke_slot(self, scope=None, *, park=True, max_wait_secs=None):
+    def __init__(self) -> None:
+        self.work_classes: list = []
+
+    def invoke_slot(self, *, model, backend, leases_account, park, max_wait_secs, work_class=None):
+        self.work_classes.append(work_class)
         return _ForcedCapSlot()
 
 
@@ -1994,6 +2042,7 @@ class TestDryRunCapExhaustionRealLoop:
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
 
+        gate = _ForcedCapUsageGate()
         with patch(
             'orchestrator.dry_run_unblock.invoke_agent',
             new=AsyncMock(return_value=agent_result),
@@ -2006,8 +2055,13 @@ class TestDryRunCapExhaustionRealLoop:
                 scheduler=scheduler,
                 mcp=MagicMock(),
                 config=_make_config(),
-                usage_gate=_ForcedCapUsageGate(),
+                usage_gate=gate,
             )
+
+        assert gate.work_classes
+        assert all(
+            resolve_work_class(declared).kind is WorkKind.TASK for declared in gate.work_classes
+        )
 
         _assert_one_proposal_persist(scheduler)
         entry = scheduler.update_task.call_args.args[1]['dry_run_proposals'][0]
@@ -2018,6 +2072,74 @@ class TestDryRunCapExhaustionRealLoop:
         assert entry['risk_label'] == 'human-review-required'
         assert entry['files_referenced'] == []
         assert 'capped' in entry['proposal_text'].lower()
+
+
+def _answering_critical(task_id: str) -> TaskPriority:
+    return TaskPriority(tier='critical', pinned=False, base_tier='critical')
+
+
+def _fetching(task_doc: dict | None) -> AsyncMock:
+    return AsyncMock(return_value=task_doc)
+
+
+def _failing_fetch() -> AsyncMock:
+    return AsyncMock(side_effect=OSError('fused-memory unreachable'))
+
+
+class TestReserveWorkClass:
+    """The investigation declares its task's class to the allowance reserve (task 10430)."""
+
+    async def _declared(self, tmp_path, *, get_task: AsyncMock, **kwargs) -> WorkClass:
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        gate = make_gate_mock()
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+        scheduler.get_task = get_task
+        config = _make_config()
+        config.fused_memory.project_id = 'p'
+        structured = {'proposal_text': 'p', 'risk_label': 'low', 'files_referenced': []}
+
+        with patch(
+            'orchestrator.dry_run_unblock.invoke_agent',
+            new=AsyncMock(return_value=_make_agent_result(structured_output=structured)),
+        ):
+            await run_dry_run_unblock(
+                task_id='42', worktree=str(tmp_path), reason='verify exhausted', detail='',
+                scheduler=scheduler, mcp=MagicMock(), config=config, usage_gate=gate, **kwargs,
+            )
+
+        return resolve_work_class(gate.invoke_slot.call_args.kwargs['work_class'])
+
+    @pytest.mark.asyncio
+    async def test_the_lookups_tier_is_declared(self, tmp_path):
+        declared = await self._declared(
+            tmp_path, get_task=_fetching({'id': '42', 'title': 'T', 'priority': 'low'}),
+            task_priority=_answering_critical,
+        )
+
+        assert declared == WorkClass(
+            kind=WorkKind.TASK, project_id='p', tier='critical', task_id='42', role='unblock_auto',
+        )
+
+    @pytest.mark.asyncio
+    async def test_without_a_lookup_the_records_own_tier_is_declared(self, tmp_path):
+        declared = await self._declared(
+            tmp_path, get_task=_fetching({'id': '42', 'title': 'T', 'priority': 'high'}),
+        )
+
+        assert (declared.kind, declared.tier) == (WorkKind.TASK, 'high')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('get_task', [
+        pytest.param(_fetching({'id': '42', 'title': 'T'}), id='no_priority'),
+        pytest.param(_fetching(None), id='no_record'),
+        pytest.param(_failing_fetch(), id='fetch_raises'),
+    ])
+    async def test_without_a_lookup_or_an_own_tier_medium_is_declared(self, tmp_path, get_task):
+        declared = await self._declared(tmp_path, get_task=get_task)
+
+        assert (declared.kind, declared.tier) == (WorkKind.TASK, 'medium')
 
 
 class TestFrozenPoolInvestigationIsBounded:
@@ -2035,21 +2157,21 @@ class TestFrozenPoolInvestigationIsBounded:
         from datetime import UTC, datetime, timedelta
 
         from _orch_helpers import build_usage_gate
+        from shared.account_state import AccountPhase
         from shared.config_models import AccountConfig
-        from shared.invocation_outcome import AuthFailed, CapHit
+        from shared.testing import drive_to
 
         from orchestrator import dry_run_unblock
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
-        outcome = {
-            'cap': CapHit(resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap'),
-            'auth': AuthFailed(status=401),
-        }[freezing_outcome]
         gate = build_usage_gate(
             [AccountConfig(name='only', oauth_token_env='TEST_TOKEN_ONLY')], ['tok-only'],
         )
-        async with gate.invoke_slot() as slot:
-            slot.report(outcome)
+        if freezing_outcome == 'cap':
+            resets_at = (datetime.now(UTC) + timedelta(hours=5)).replace(second=0, microsecond=0)
+            drive_to(gate, 'only', AccountPhase.CAPPED, resets_at=resets_at)
+        else:
+            drive_to(gate, 'only', AccountPhase.AUTH_FAILED)
         assert gate.is_paused, 'fixture must freeze the pool before the investigation starts'
         monkeypatch.setattr(dry_run_unblock, '_DRY_RUN_CAP_WAIT_SANITY_SECS', 0.2)
         scheduler = MagicMock()
@@ -2094,7 +2216,7 @@ class TestCapHitRetriesFresh:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
         scheduler = MagicMock(
@@ -2118,7 +2240,7 @@ class TestCapHitRetriesFresh:
                     '\n'.join(_json.dumps(r) for r in records) + '\n',
                 )
                 return AgentResult(
-                    success=False, output='usage limit', cost_usd=0.5,
+                    success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.5,
                     session_id=kwargs['session_id'],
                 )
             return AgentResult(
@@ -2373,7 +2495,7 @@ def _archive_enc_of(path: Path, archive_root: Path):
     installed nowhere and is not on orchestrator's pytest pythonpath, so reuse
     the guarded sys.path insertion idiom of the other cross-package consumers
     (shared/tests/toolcall_markup_corpus_extract.py:86-94). No layering cycle:
-    inventory.py is stdlib-only and imports nothing first-party.
+    inventory.py imports only the stdlib and stdlib-only shared leaves.
     """
     import sys
 
@@ -2798,32 +2920,53 @@ class _TaskDocScheduler:
         return dict(self._task_doc)
 
 
-async def _capture_investigation_call(tmp_path, scheduler) -> dict:
-    """Run one investigation and return the kwargs handed to the agent."""
+_LOW_RISK_PROPOSAL = {
+    'proposal_text': 'Rebase on main and rerun verify',
+    'risk_label': 'low',
+    'files_referenced': [],
+}
+
+
+def _investigation_kwargs(tmp_path, scheduler, config=None, **overrides) -> dict:
+    """The ``run_dry_run_unblock`` arguments of one investigation of task 42.
+
+    *overrides* replace or add keyword arguments.
+    """
+    return {
+        'task_id': '42',
+        'worktree': str(tmp_path),
+        'reason': 'verify exhausted',
+        'detail': 'All 5 attempts timed out',
+        'scheduler': scheduler,
+        'mcp': MagicMock(),
+        'config': config if config is not None else _make_config(),
+        **overrides,
+    }
+
+
+async def _capture_investigation_call(tmp_path, scheduler, config=None, **overrides) -> dict:
+    """Run one investigation and return the kwargs handed to the agent.
+
+    *overrides* replace or add ``run_dry_run_unblock`` keyword arguments.
+    """
     from orchestrator.dry_run_unblock import run_dry_run_unblock
 
-    agent_result = _make_agent_result(structured_output={
-        'proposal_text': 'Rebase on main and rerun verify',
-        'risk_label': 'low',
-        'files_referenced': [],
-    })
+    agent_result = _make_agent_result(structured_output=dict(_LOW_RISK_PROPOSAL))
     mock_invoke = AsyncMock(return_value=agent_result)
+    investigation = _investigation_kwargs(tmp_path, scheduler, config, **overrides)
     with patch('orchestrator.dry_run_unblock.invoke_agent', new=mock_invoke):
-        await run_dry_run_unblock(
-            task_id='42',
-            worktree=str(tmp_path),
-            reason='verify exhausted',
-            detail='All 5 attempts timed out',
-            scheduler=scheduler,
-            mcp=MagicMock(),
-            config=_make_config(),
-        )
+        await run_dry_run_unblock(**investigation)
+    assert mock_invoke.call_args is not None, 'the investigation never reached the agent'
     return dict(mock_invoke.call_args.kwargs)
 
 
-async def _capture_investigation_prompt(tmp_path, scheduler) -> str:
+async def _capture_investigation_prompt(tmp_path, scheduler, **overrides) -> str:
     """Run one investigation and return the prompt handed to the agent."""
-    return (await _capture_investigation_call(tmp_path, scheduler))['prompt']
+    return (await _capture_investigation_call(tmp_path, scheduler, **overrides))['prompt']
+
+
+def _reviews_directory_line(prompt: str) -> str:
+    return next(line for line in prompt.splitlines() if line.startswith('**Reviews directory:**'))
 
 
 class TestPromptCarriesTaskContext:
@@ -2860,6 +3003,49 @@ class TestPromptCarriesTaskContext:
         assert 'verify exhausted' in prompt, prompt
         assert 'All 5 attempts timed out' in prompt, prompt
         assert 'Investigate and emit your structured proposal.' in prompt, prompt
+
+    @pytest.mark.asyncio
+    async def test_prompt_names_the_task_scoped_reviews_directory(self, tmp_path):
+        """Reviewer verdicts live in the task root, which no lane `.task/` link reaches."""
+        prompt = await _capture_investigation_prompt(tmp_path, _TaskDocScheduler())
+
+        reviews_dir = TaskArtifacts.for_task(tmp_path, '42').artifact_path('reviews')
+        assert f'**Reviews directory:** {reviews_dir}' in prompt.splitlines(), prompt
+        assert str(tmp_path / '.task' / 'reviews') not in prompt, prompt
+
+    @pytest.mark.asyncio
+    async def test_prompt_says_which_task_state_is_not_under_the_task_dir(self, tmp_path):
+        """All nine census sightings of fk-a6083fb7ed86 were unblock-auto
+        investigators reading `<worktree>/.task/metadata.json`, which no lane
+        link exposes. The note must point at where this investigator reads
+        that state, since its prompt does not carry it."""
+        prompt = await _capture_investigation_prompt(tmp_path, _TaskDocScheduler())
+
+        assert UNLINKED_TASK_STATE_GUIDANCE in prompt, prompt
+        start = prompt.index(UNLINKED_TASK_STATE_GUIDANCE)
+        paragraph = prompt[start:].split('\n\n', 1)[0]
+        assert 'mcp__fused-memory__get_task' in paragraph, paragraph
+
+    @pytest.mark.asyncio
+    async def test_prompt_names_the_reviews_directory_its_caller_chose(self, tmp_path):
+        """The dispatching workflow decides which root holds its reviews (an
+        eval-mode worktree keeps them in its lane root), so its choice wins."""
+        chosen = tmp_path / 'lane-root' / 'reviews'
+        prompt = await _capture_investigation_prompt(
+            tmp_path, _TaskDocScheduler(), reviews_dir=chosen,
+        )
+
+        assert _reviews_directory_line(prompt) == f'**Reviews directory:** {chosen}', prompt
+
+    @pytest.mark.asyncio
+    async def test_unroutable_task_id_degrades_only_the_reviews_line(self, tmp_path):
+        """A task id no task root can be named for costs the investigator its
+        reviews path, never the investigation."""
+        prompt = await _capture_investigation_prompt(tmp_path, _TaskDocScheduler(), task_id='4 2')
+
+        assert _reviews_directory_line(prompt).startswith(
+            "**Reviews directory:** (unavailable: invalid task id '4 2'"
+        ), prompt
 
     @pytest.mark.asyncio
     async def test_oversized_task_text_is_bounded_and_marked(self, tmp_path):
@@ -3217,27 +3403,59 @@ _FILE_WRITING_GIT_FLAGS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _rendered_argv(kwargs: dict) -> list[str]:
-    """The CLI argv the captured investigation call becomes."""
-    from shared.cli_invoke import build_claude_argv
+# The behaviours the host's user settings file supplied before the
+# investigation stopped reading it, and that it still relies on.
+_PINNED_INVESTIGATION_ENV = {
+    'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE': '1',
+    'DISABLE_AUTO_COMPACT': '1',
+}
 
-    argv, temp_files = build_claude_argv(
-        model=kwargs['model'],
-        max_budget_usd=kwargs['max_budget_usd'],
-        system_prompt=kwargs['system_prompt'],
-        max_turns=kwargs['max_turns'],
-        permission_mode=kwargs['permission_mode'],
-        allowed_tools=kwargs['allowed_tools'],
-        disallowed_tools=kwargs['disallowed_tools'],
-        mcp_config=None,
-        output_schema=kwargs['output_schema'],
-        effort=kwargs['effort'],
-        resume_session_id=None,
-        session_id=kwargs['session_id'],
-    )
-    for path in temp_files:
-        Path(path).unlink(missing_ok=True)
-    return argv
+
+async def _capture_investigation_spawn(tmp_path, config=None) -> tuple[list[str], dict[str, str]]:
+    """Run one investigation through the real ``invoke_agent`` and return the
+    argv and env its CLI would be spawned with.
+
+    The pinned env vars are removed from this process's environment first, so
+    the captured env shows what the investigation supplies, not what the
+    test's own shell happened to inherit.
+    """
+    from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+    spawns: list[tuple[list[str], dict[str, str]]] = []
+
+    async def recording_runner(cmd, cwd, env, **kwargs) -> SubprocessResult:
+        spawns.append((list(cmd), dict(env)))
+        return SubprocessResult(
+            stdout=_json.dumps({
+                'result': 'ok',
+                'is_error': False,
+                'subtype': 'success',
+                'total_cost_usd': 0.01,
+                'num_turns': 1,
+                'session_id': 'spawn-capture',
+                'structured_output': _LOW_RISK_PROPOSAL,
+            }),
+            stderr='',
+            returncode=0,
+            duration_ms=1,
+        )
+
+    mcp = MagicMock()
+    mcp.mcp_config_json.return_value = {'mcpServers': {}}
+    with (
+        patch.dict(os.environ),
+        patch(
+            'orchestrator.dry_run_unblock.invoke_agent',
+            new=functools.partial(invoke_agent, runner=recording_runner),
+        ),
+    ):
+        for name in _PINNED_INVESTIGATION_ENV:
+            os.environ.pop(name, None)
+        await run_dry_run_unblock(
+            **_investigation_kwargs(tmp_path, _TaskDocScheduler(), config, mcp=mcp),
+        )
+    assert len(spawns) == 1, f'expected exactly one CLI spawn; got {len(spawns)}'
+    return spawns[0]
 
 
 def _bash_rule_matches(rule: str, command: str) -> bool:
@@ -3283,17 +3501,44 @@ class TestInvestigationPermissionEnvelope:
 
     @pytest.mark.asyncio
     async def test_investigation_runs_under_dont_ask_not_bypass(self, tmp_path):
-        kwargs = await _capture_investigation_call(tmp_path, _TaskDocScheduler())
+        argv, _ = await _capture_investigation_spawn(tmp_path)
 
-        assert kwargs.get('permission_mode') == 'dontAsk', kwargs.get('permission_mode')
-        argv = _rendered_argv(kwargs)
         assert argv[argv.index('--permission-mode') + 1] == 'dontAsk', argv
 
     @pytest.mark.asyncio
-    async def test_every_builtin_file_writing_tool_is_denied(self, tmp_path):
-        kwargs = await _capture_investigation_call(tmp_path, _TaskDocScheduler())
+    async def test_the_uncalled_builtins_are_denied_but_glob_is_granted(self, tmp_path):
+        """PRD plans/tool-surface-slimming-prd.md §5 'Investigator spawn': the
+        six uncalled built-ins are denied together, and Glob stays usable
+        (83 of 305 investigator sessions called it)."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
 
-        denied = set(_flag_values(_rendered_argv(kwargs), '--disallowed-tools'))
+        assert_uncalled_builtins_denied(argv, 'unblock_auto')
+        assert 'Glob' not in _flag_values(argv, '--disallowed-tools')
+        assert 'Glob' in _flag_values(argv, '--allowed-tools')
+
+    @pytest.mark.asyncio
+    async def test_every_catalogue_tool_outside_the_allow_list_is_denied(self, tmp_path):
+        """Task 14137: the investigator's allow list is its visible set."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+        denied = set(_flag_values(argv, '--disallowed-tools'))
+
+        visible = named_surfaces()['investigator']
+        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in visible}
+        missing = sorted(expected - denied)
+        assert not missing, f'investigator spawn does not deny {missing}'
+        assert 'mcp__fused-memory__list_tickets' in denied
+        assert 'mcp__escalation__resolve_issue' in denied
+        for kept in (
+            'mcp__fused-memory__search', 'mcp__fused-memory__get_task',
+            'mcp__fused-memory__get_tasks', 'Glob',
+        ):
+            assert kept not in denied, kept
+
+    @pytest.mark.asyncio
+    async def test_every_builtin_file_writing_tool_is_denied(self, tmp_path):
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+
+        denied = set(_flag_values(argv, '--disallowed-tools'))
         missing = sorted({'Edit', 'Write', 'NotebookEdit'} - denied)
         assert not missing, f'file-writing tools not denied: {missing}'
 
@@ -3325,6 +3570,178 @@ class TestInvestigationPermissionEnvelope:
             if not any(_bash_rule_matches(rule, command) for rule in kwargs['disallowed_tools'])
         ]
         assert not undenied, f'file-writing git forms the envelope does not deny: {undenied}'
+
+
+class TestEnvelopeAdmitsTheBlockDiagnosisReads:
+    """After task 8704 the investigator still had these reads denied under
+    dontAsk (task 12149). It needs them to answer "is this commit on main?"
+    for an unattributable already-done block, and "does main's tree hold this
+    path?" for a post-merge verify failure."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('command', [
+        'git merge-base --is-ancestor 2d4d70982ac3 main',
+        'git ls-tree -r --name-only main -- fused-memory/tests/test_plan_cap_alarm.py',
+    ])
+    async def test_the_envelope_admits_the_read(self, tmp_path, command):
+        kwargs = await _capture_investigation_call(tmp_path, _TaskDocScheduler())
+
+        assert _admitted(command, kwargs), (
+            f'the envelope denies {command!r}; allowed_tools={kwargs["allowed_tools"]}'
+        )
+
+
+@pytest.fixture
+def landlock_backend():
+    """Prefer landlock for one test, restoring the process-global backend and refusal dedup after."""
+    saved = sandbox_dispatch.get_backend()
+    sandbox_dispatch.reset_escalation_dedupe()
+    sandbox_dispatch.set_backend('landlock')
+    yield
+    sandbox_dispatch.set_backend(saved)
+    sandbox_dispatch.reset_escalation_dedupe()
+
+
+def _landlock_writable_grants(argv: list[str]) -> list[Path]:
+    inner_start = argv.index('--')
+    return [Path(argv[i + 1]) for i in range(inner_start) if argv[i] == '--writable']
+
+
+class TestInvestigationIsConfined:
+    """The CLI matches deny rules against raw command text, so a quoted
+    ``--outp''ut=F`` passes them; the OS sandbox is the write boundary."""
+
+    @pytest.mark.asyncio
+    async def test_enabled_sandbox_confines_the_investigation_to_its_task_dir(
+        self, tmp_path, landlock_backend,
+    ):
+        with patch('shared.sandbox.landlock.is_landlock_available', return_value=True):
+            kwargs = await _capture_investigation_call(
+                tmp_path, _TaskDocScheduler(), config=_make_config(sandbox_enabled=True),
+            )
+            argv = sandbox_dispatch.wrap_command(
+                ['claude'], kwargs['cwd'], kwargs['sandbox_modules'], kwargs.get('sandbox_extras'),
+            )
+
+        assert kwargs['sandbox_modules'] == []
+        assert not kwargs.get('sandbox_extras')
+        grants = _landlock_writable_grants(argv)
+        assert grants == [tmp_path.resolve() / '.task']
+        assert Path(kwargs['config_dir']).resolve().is_relative_to(grants[0])
+
+    @pytest.mark.asyncio
+    async def test_disabled_sandbox_leaves_the_investigation_unconfined(self, tmp_path):
+        kwargs = await _capture_investigation_call(
+            tmp_path, _TaskDocScheduler(), config=_make_config(sandbox_enabled=False),
+        )
+
+        assert kwargs['sandbox_modules'] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('backend', ['codex', 'gemini', 'pi'])
+    async def test_only_the_claude_backend_is_confined_by_the_os_sandbox(self, tmp_path, backend):
+        kwargs = await _capture_investigation_call(
+            tmp_path, _TaskDocScheduler(), config=_make_config(sandbox_enabled=True, backend=backend),
+        )
+
+        assert kwargs['sandbox_modules'] is None
+
+    @pytest.mark.asyncio
+    async def test_an_unavailable_sandbox_refuses_the_launch(self, tmp_path, landlock_backend):
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        scheduler = _TaskDocScheduler()
+        mock_invoke = AsyncMock(return_value=_make_agent_result())
+        with (
+            patch('shared.sandbox.landlock.is_landlock_available', return_value=False),
+            patch('orchestrator.dry_run_unblock.invoke_agent', new=mock_invoke),
+        ):
+            await run_dry_run_unblock(
+                task_id='42',
+                worktree=str(tmp_path),
+                reason='verify exhausted',
+                detail='All 5 attempts timed out',
+                scheduler=scheduler,
+                mcp=MagicMock(),
+                config=_make_config(sandbox_enabled=True),
+            )
+
+        mock_invoke.assert_not_called()
+        entry = _persisted_entry(scheduler)
+        assert entry['status'] == 'investigation_failed'
+        assert entry['risk_label'] == 'human-review-required'
+        assert 'unconfined' in entry['proposal_text']
+
+    @pytest.mark.asyncio
+    async def test_a_refused_dry_run_leaves_the_outage_escalation_to_the_role_dispatches(
+        self, tmp_path, landlock_backend,
+    ):
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        with (
+            patch('shared.sandbox.landlock.is_landlock_available', return_value=False),
+            patch('orchestrator.dry_run_unblock.invoke_agent', new=AsyncMock()),
+        ):
+            await run_dry_run_unblock(
+                task_id='42',
+                worktree=str(tmp_path),
+                reason='verify exhausted',
+                detail='All 5 attempts timed out',
+                scheduler=_TaskDocScheduler(),
+                mcp=MagicMock(),
+                config=_make_config(sandbox_enabled=True),
+            )
+            with pytest.raises(sandbox_dispatch.SandboxUnavailable) as refusal:
+                sandbox_dispatch.resolve_backend_or_refuse()
+
+        assert refusal.value.should_escalate is True
+
+    @pytest.mark.asyncio
+    async def test_backend_none_is_the_escape_hatch_and_runs_unconfined(self, tmp_path, landlock_backend, caplog):
+        sandbox_dispatch.set_backend('none')
+        with caplog.at_level(logging.WARNING, logger='orchestrator.agents.sandbox_dispatch'):
+            kwargs = await _capture_investigation_call(
+                tmp_path, _TaskDocScheduler(), config=_make_config(sandbox_enabled=True),
+            )
+
+        assert kwargs['sandbox_modules'] is None
+        assert any('UNSANDBOXED' in record.getMessage() for record in caplog.records)
+
+
+class TestInvestigationReadsNoAmbientSettings:
+    """The per-investigation config dir symlinks the host's settings files, and
+    the cwd is the blocked task's own worktree, whose ``.claude/`` settings the
+    task under investigation may have written: any settings source would merge
+    its allow rules into the dontAsk envelope."""
+
+    @pytest.mark.asyncio
+    async def test_the_unsandboxed_spawn_reads_no_settings_file(self, tmp_path):
+        argv, _ = await _capture_investigation_spawn(
+            tmp_path, config=_make_config(sandbox_enabled=False),
+        )
+
+        assert '--setting-sources' in argv, argv
+        assert argv[argv.index('--setting-sources') + 1] == '', argv
+
+    @pytest.mark.asyncio
+    async def test_the_sandboxed_spawn_reads_no_settings_file(self, tmp_path, landlock_backend):
+        """The sandboxed path builds its own argv, so it is pinned separately."""
+        with patch('shared.sandbox.landlock.is_landlock_available', return_value=True):
+            argv, _ = await _capture_investigation_spawn(
+                tmp_path, config=_make_config(sandbox_enabled=True),
+            )
+
+        assert '--setting-sources' in argv, argv
+        assert argv[argv.index('--setting-sources') + 1] == '', argv
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_keeps_what_the_settings_file_used_to_supply(self, tmp_path):
+        """The watchdog and the zero-output retry read the transcript, and
+        compaction stays off as before."""
+        _, env = await _capture_investigation_spawn(tmp_path)
+
+        pinned = {name: env.get(name) for name in _PINNED_INVESTIGATION_ENV}
+        assert pinned == _PINNED_INVESTIGATION_ENV
 
 
 _FENCE = re.compile(r'^```(\w*)\n(.*?)^```', re.MULTILINE | re.DOTALL)
@@ -3388,6 +3805,31 @@ class TestSkillCommandsFitTheEnvelope:
         unadmitted = [call for call in calls if not _admitted(call, kwargs)]
         assert not unadmitted, (
             f'the unblock-auto skill instructs calls its envelope denies: {unadmitted}'
+        )
+
+
+_GRANTED_TOOLS_ENTRIES = re.compile(r'^\*\*Granted tools:\*\* (?P<entries>.+?)\. ', re.MULTILINE)
+
+
+def _granted_tools_listed(prompt: str) -> list[str] | None:
+    match = _GRANTED_TOOLS_ENTRIES.search(prompt)
+    return match['entries'].split(', ') if match else None
+
+
+class TestPromptNamesTheGrantedTools:
+    """Under dontAsk the investigator could not see its own allowlist, so it kept
+    retrying `cat`/`head`/`grep` Bash calls the CLI denies every time (task 8704)."""
+
+    @pytest.mark.asyncio
+    async def test_prompt_lists_exactly_the_tools_the_envelope_grants(self, tmp_path):
+        kwargs = await _capture_investigation_call(tmp_path, _TaskDocScheduler())
+        listed = _granted_tools_listed(kwargs['prompt'])
+        assert listed is not None, kwargs['prompt']
+
+        granted = set(kwargs['allowed_tools'])
+        assert set(listed) == granted, (
+            f'granted but not listed: {sorted(granted - set(listed))}; '
+            f'listed but not granted: {sorted(set(listed) - granted)}'
         )
 
 

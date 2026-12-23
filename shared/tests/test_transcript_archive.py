@@ -10,12 +10,15 @@ from pathlib import Path
 import pytest
 
 from shared import transcript_archive as transcript_archive_module
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.transcript_archive import (
     archive_before_delete,
     archive_task_transcripts,
     durable_archive_path,
     restore_archived_transcript,
 )
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 # A representative encoded-project directory name (Claude Code encodes the
 # absolute project path into this leaf; the exact encoding is irrelevant here).
@@ -998,6 +1001,24 @@ class TestDurableArchivePathLookup:
         assert durable_archive_path(root, '42', sid) is not None
         assert durable_archive_path(root, '99', sid) is None
 
+    def test_b4_glob_metacharacters_in_task_id_are_matched_literally(self, tmp_path):
+        """B4: a task_id that looks like a glob pattern names only itself.
+
+        Task 4637: a session archived under task 42 must not answer for task
+        ``4*``, ``4?`` or ``[4]2``. Matching the task_id literally is also what
+        keeps one lookup inside its own key's subtree.
+        """
+        root = tmp_path / 'archive'
+        sid = 'sess-b4-literal'
+
+        _write(root / '42' / ENC / f'{sid}.jsonl', b'{}')
+
+        assert durable_archive_path(root, '42', sid) is not None
+        for pattern_like_task_id in ('4*', '4?', '[4]2'):
+            assert durable_archive_path(root, pattern_like_task_id, sid) is None, (
+                f'task_id {pattern_like_task_id!r} was globbed and matched task 42'
+            )
+
     def test_b3_uncompressed_archive_is_found(self, tmp_path):
         """B3 (I-C): the post-task-3618 plain-``.jsonl`` shape is located too."""
         root = tmp_path / 'archive'
@@ -1343,9 +1364,9 @@ class TestRestoreArchivedTranscript:
         path is RETURNED (not a bool), the archive's own ``<enc>/<name>``
         relative path is mirrored VERBATIM with no cwd re-encoding, the bytes
         round-trip, and — the property the CLI actually keys on —
-        :func:`shared.cli_invoke.transcript_exists` now answers True.
+        :func:`shared.transcript.transcript_exists` now answers True.
         """
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-restore-happy'
         task_id = '42'
@@ -1419,7 +1440,7 @@ class TestRestoreArchivedTranscript:
         """
         import gzip
 
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-restore-gz'
         task_id = '42'
@@ -1580,7 +1601,7 @@ class TestRestoreArchivedTranscript:
         # The predicate the dispatch path corroborates on still says "absent",
         # so the arm-site veto fires and the invocation starts fresh — cheap —
         # instead of resuming into a file the CLI will reject.
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         assert transcript_exists(config_dir, sid) is False
 
@@ -1595,7 +1616,7 @@ class TestRestoreArchivedTranscript:
         """
         import gzip
 
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-torn-gz'
         task_id = '42'

@@ -48,7 +48,7 @@ def test_root_and_archive_records_are_both_loaded(tmp_path):
 
 
 def test_the_root_copy_wins_over_an_archive_copy_of_the_same_escalation(tmp_path):
-    """Mirrors escalation/src/escalation/queue.py::iter_all_escalation_paths."""
+    """Mirrors escalation/src/escalation/scan.py::iter_all_escalation_paths."""
     _write(tmp_path, _record('esc-4377-1', status='dismissed'))
     _write(tmp_path / 'archive' / '2026-09-20', _record('esc-4377-1', status='pending'))
 

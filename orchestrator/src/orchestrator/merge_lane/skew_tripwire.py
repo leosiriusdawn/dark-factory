@@ -178,7 +178,7 @@ async def _run_load_bearing_oracle(
     try:
         if not oracle_cmd or not changed_files:
             return False
-        from orchestrator.git_ops import _run  # noqa: PLC0415, I001 — lazy, mirrors _verify_pipeline_guard_requires_full_gate
+        from orchestrator.git_ops import _run  # lazy, mirrors verify's pipeline-guard check
 
         task = asyncio.ensure_future(_run([*oracle_cmd, *changed_files], cwd=project_root))
         try:

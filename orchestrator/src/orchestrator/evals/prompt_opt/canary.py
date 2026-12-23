@@ -159,10 +159,10 @@ def load_window_rows(
 
     Opened strictly read-only via a ``mode=ro`` SQLite URI — the same
     ``Path.resolve().as_uri() + '?mode=ro'`` + ``uri=True`` idiom
-    ``fused_memory.mcp_tools.scheduler_state.read_scheduler_events`` uses
-    for this same ``runs.db``. A plain ``sqlite3.connect(str(db_path))``
+    shared/src/shared/tasks_db_readonly.py::read_only_uri builds for every
+    shared read-only open. A plain ``sqlite3.connect(str(db_path))``
     would silently CREATE an empty database file when *db_path* doesn't
-    exist — masking a misconfigured ``--runs-db``/``PROMPT_OPT_RUNS_DB``
+    exist — masking a misconfigured ``--runs-db``
     path (a caller that bypasses the CLI's own ``is_file()`` pre-check) as
     an innocuous empty-window result instead of failing loud — and would
     take a write-capable handle against a live ``runs.db`` a separate

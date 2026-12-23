@@ -1,0 +1,18 @@
+{
+  "task_id": "12348",
+  "reason": "bug fix: a raw cancel of SpeculativeMergeWorker.run() ends its in-flight verifies and the merger's pending getter instead of leaking them into loop teardown",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1520,
+      "current": 1525
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5816,
+      "current": 5821
+    }
+  ]
+}

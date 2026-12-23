@@ -20,6 +20,7 @@ import httpx
 import openai
 import pytest
 from _fm_helpers import load_script_module
+from _judge_wording_reload import wording_imported_under
 from _sdk_client_stubs import sdk_client_double
 
 from fused_memory.config.schema import FusedMemoryConfig
@@ -31,6 +32,8 @@ from fused_memory.server.write_triage_judge import (
     resolve_judge_timeout,
 )
 from fused_memory.utils.clip_disclosure import elision_marker
+
+pytestmark = pytest.mark.medium
 
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 
@@ -186,7 +189,7 @@ class TestArms:
         assert {arm.model for arm in _mod().ARMS} <= set(_scorer().LIST_PRICES)
 
     def test_an_arm_is_immutable(self) -> None:
-        import dataclasses  # noqa: PLC0415
+        import dataclasses
 
         with pytest.raises(dataclasses.FrozenInstanceError):
             _mod().ARMS[0].width = 7  # type: ignore[misc]
@@ -440,7 +443,7 @@ _ONE_CALL_USD = _scorer().LIST_PRICES['gpt-4o-mini'].usd(1_000, 50)
 
 class TestTheRunSet:
     def test_the_order_is_the_snapshot_hash_order_of_the_judge_band(self, tmp_path: Path) -> None:
-        import hashlib  # noqa: PLC0415
+        import hashlib
 
         path = _snapshot_file(tmp_path)
         snapshot, sha = _freeze_mod().load_snapshot(path)
@@ -608,7 +611,7 @@ def _calibrate() -> types.ModuleType:
 
 
 def _sha(data: bytes | str) -> str:
-    import hashlib  # noqa: PLC0415
+    import hashlib
 
     return hashlib.sha256(data.encode() if isinstance(data, str) else data).hexdigest()
 
@@ -884,6 +887,15 @@ class TestThePublishCommand:
         assert not (tmp_path / 'pairs.jsonl').exists()
         assert list(tmp_path.glob('*.tmp')) == []
 
+    def test_an_operators_sibling_tmp_file_survives_a_publish(
+        self, published: _Published, tmp_path: Path,
+    ) -> None:
+        scratch = tmp_path / 'pairs.jsonl.tmp'
+        scratch.write_text('operator scratch\n', encoding='utf-8')
+        published.write_arm_files()
+        assert self._publish(published, tmp_path) == 0
+        assert scratch.read_bytes() == b'operator scratch\n'
+
 
 class TestTheSpend:
     def test_the_total_and_the_price_table_it_was_priced_at(self, published: _Published) -> None:
@@ -1044,6 +1056,13 @@ def _committed_pairs() -> tuple[bytes, tuple[dict, ...]]:
     return body, tuple(json.loads(line) for line in body.decode('utf-8').splitlines())
 
 
+def _assert_each_arm_names_the_prompt_it_measured(wording: types.ModuleType) -> None:
+    measured = wording.PROMPTS_WHILE_PSI_SHIPPED  # π ran while ψ shipped (task 6151)
+    for row in _committed()['arms']:
+        assert row['wording'] in measured, (row['arm'], row['wording'], sorted(measured))
+        assert row['system_prompt_sha256'] == _sha(measured[row['wording']]), row['arm']
+
+
 class TestCommittedPopulationIsTraceable:
     """The committed π artifacts say which arms ran, how, and over what.
 
@@ -1061,10 +1080,12 @@ class TestCommittedPopulationIsTraceable:
             )
 
     def test_each_arm_names_the_prompt_its_wording_sends(self) -> None:
-        for row in _committed()['arms']:
-            assert row['system_prompt_sha256'] == _sha(
-                _wording().system_prompt(row['wording']),
-            ), row['arm']
+        _assert_each_arm_names_the_prompt_it_measured(_wording())
+
+    def test_each_arm_still_names_its_prompt_when_the_shipped_prompt_moves_on(self) -> None:
+        with wording_imported_under('a shipped prompt other than psi') as wording:
+            assert wording.system_prompt('shipped') == 'a shipped prompt other than psi'
+            _assert_each_arm_names_the_prompt_it_measured(wording)
 
     def test_every_arm_ran_the_whole_run_set(self) -> None:
         n_judge_band = _committed()['population']['n_judge_band']

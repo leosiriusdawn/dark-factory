@@ -20,10 +20,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+import _checkout as _checkout
+from escalation.models import Escalation
 from sitting.inventory import cited_ids
 
 Disposition = Literal['closeable', 'report_only']
-MemberClass = Literal['ruled', 'dedup_marker', 'open']
+MemberClass = Literal['ruled', 'dedup_survivor', 'open', 'unknown']
 
 GATE_NAMES: tuple[str, ...] = (
     'ruling_is_leos_own',
@@ -41,11 +43,6 @@ DOCUMENTED_RULING_SOURCES = frozenset({
     'escalation_resolution',
     'task_metadata_ruling',
 })
-
-VETO_PIN_PREFIX = 'veto-pin-do-not-close:'
-
-DEDUP_MARKER = 'survivor, stays open'
-"""Same marker as ``scripts/member-chain-sweep.py::DEDUP_MARKER``; that script's hyphenated name makes it unimportable."""
 
 TERMINAL_STATUSES = frozenset({'resolved', 'dismissed'})
 
@@ -72,7 +69,7 @@ UNKNOWN = Fact(held=None, evidence='')
 class MemberOutcome:
     member_id: str
     status: str
-    resolution: str
+    member_class: MemberClass
 
 
 @dataclass(frozen=True)
@@ -84,7 +81,6 @@ class CarveoutFacts:
     session_terminated: Fact = UNKNOWN
     pin_declared_by: tuple[str, ...] = ()
     pins_recovery: tuple[str, ...] | None = None
-    root_cause: str = ''
     do_not_close_companions: tuple[str, ...] | None = None
     sideways: Fact = UNKNOWN
     members: tuple[MemberOutcome, ...] = ()
@@ -117,11 +113,30 @@ class Verdict:
         return next(gate for gate in self.gates if gate.name == name)
 
 
-def classify_member(status: str, resolution: str) -> MemberClass:
-    """Classify a member by its resolution TEXT; status alone cannot tell a ruling from a dedup survivor."""
-    if status not in TERMINAL_STATUSES:
+def classify_member(member: Escalation, cascade_parent: Escalation | None) -> MemberClass:
+    """Classify a member by ``duplicate_of`` on itself or on the L2 its ``cascade_parent_id`` names, never by prose.
+
+    A dedup dismissal stamps ``duplicate_of`` on the record it dismisses but not on that record's cascade
+    members (escalation/src/escalation/queue.py::EscalationQueue.resolve), so a cascade-closed member is
+    classified by its parent, and an unreadable parent (``cascade_parent=None``) is unknown.
+    """
+    if member.status not in TERMINAL_STATUSES:
         return 'open'
-    return 'dedup_marker' if DEDUP_MARKER in resolution else 'ruled'
+    if member.duplicate_of:
+        return 'dedup_survivor'
+    if not member.cascade_parent_id:
+        return 'ruled'
+    if cascade_parent is None:
+        return 'unknown'
+    if cascade_parent.id != member.cascade_parent_id:
+        raise ValueError(
+            f'{member.id} names cascade parent {member.cascade_parent_id}, but {cascade_parent.id} was passed',
+        )
+    return 'dedup_survivor' if cascade_parent.duplicate_of else 'ruled'
+
+
+def member_outcome(member: Escalation, cascade_parent: Escalation | None) -> MemberOutcome:
+    return MemberOutcome(member.id, member.status, classify_member(member, cascade_parent))
 
 
 def evaluate_carveout(facts: CarveoutFacts, *, recommend_only: bool) -> Verdict:
@@ -181,21 +196,25 @@ def _gate_record_is_not_a_pin(facts: CarveoutFacts) -> GateResult:
         signals.append('pins_recovery unknown')
     elif facts.pins_recovery:
         signals.append(f'pins_recovery={list(facts.pins_recovery)}')
-    if facts.root_cause.startswith(VETO_PIN_PREFIX):
-        signals.append(f'root_cause={facts.root_cause!r}')
     if facts.do_not_close_companions is None:
         signals.append('do-not-close companions unknown')
     elif facts.do_not_close_companions:
         signals.append(f'do-not-close companions={list(facts.do_not_close_companions)}')
     evidence = (
         f'pin_declared_by={list(facts.pin_declared_by)} pins_recovery={facts.pins_recovery!r} '
-        f'root_cause={facts.root_cause!r} do_not_close_companions={facts.do_not_close_companions!r}'
+        f'do_not_close_companions={facts.do_not_close_companions!r}'
     )
     return _result(5, not signals, evidence, '; '.join(signals))
 
 
 def _gate_sideways_check_ran(facts: CarveoutFacts) -> GateResult:
-    survivors = [m.member_id for m in facts.members if classify_member(m.status, m.resolution) == 'dedup_marker']
+    survivors = [m.member_id for m in facts.members if m.member_class == 'dedup_survivor']
     if survivors:
         return _result(6, False, facts.sideways.evidence, f'dedup kept this record live via {survivors}')
+    unknown = [m.member_id for m in facts.members if m.member_class == 'unknown']
+    if unknown:
+        return _result(
+            6, False, facts.sideways.evidence,
+            f'member or its cascade parent unreadable for {unknown}; cannot tell a ruling from a dedup',
+        )
     return _result(6, facts.sideways.held is True, facts.sideways.evidence)

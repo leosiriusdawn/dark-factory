@@ -1,0 +1,372 @@
+META {"commit": {"7d": 431, "3.5d": 249}, "grouped": {"7d": 414, "3.5d": 232}, "mergeverify": {"7d": 238, "3.5d": 151}} modules ['cockpit', 'client-feed', 'sampler', 'escalation', 'dashboard', 'scripts', 'fused-memory', 'orchestrator', 'shared', 'tests--scripts']
+PINS {
+"cockpit": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.cockpit.junit-20261206T133802_043804Z.xml.gz",
+"client-feed": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.client-feed.junit-20261206T133746_518829Z.xml.gz",
+"sampler": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.sampler.junit-20261206T140656_769824Z.xml.gz",
+"escalation": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.escalation.junit-20261206T134114_963752Z.xml.gz",
+"dashboard": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.dashboard.junit-20261206T134004_212746Z.xml.gz",
+"scripts": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.scripts.junit-20261206T141406_187657Z.xml.gz",
+"fused-memory": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.fused-memory.junit-20261206T134943_058089Z.xml.gz",
+"orchestrator": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.orchestrator.junit-20261206T140634_117051Z.xml.gz",
+"shared": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.shared.junit-20261206T142005_012600Z.xml.gz",
+"tests--scripts": "<main-checkout>/data/verify-logs/deploy-memory-metadata-census-20261206T050500Z/attempt-1.tests_scripts.junit-20261206T142720_754888Z.xml.gz"
+}
+
+PER-MODULE (grouped unit) module | win | hit | design | U replay c/t | U avoided c/t | R replay c/t | R avoided c/t
+cockpit | 7d | 37.9 | D0 | 98.8/98.8 | 98.8/98.8 | 91.5/91.5 | 93.2/93.2
+cockpit | 7d | 37.9 | D0n | 98.8/98.8 | 98.8/98.8 | 91.5/91.5 | 93.2/93.2
+cockpit | 7d | 37.9 | D3n | 98.8/98.8 | 98.8/98.8 | 91.5/91.5 | 93.2/93.2
+cockpit | 7d | 37.9 | D4n | 98.8/98.8 | 98.8/98.8 | 91.5/91.5 | 93.2/93.2
+cockpit | 7d | 37.9 | D2n | 98.8/98.8 | 98.8/98.8 | 91.5/91.5 | 93.2/93.2
+cockpit | 3.5d | 26.3 | D0 | 98.7/98.7 | 98.7/98.7 | 91.4/91.4 | 92.7/92.7
+cockpit | 3.5d | 26.3 | D0n | 98.7/98.7 | 98.7/98.7 | 91.4/91.4 | 92.7/92.7
+cockpit | 3.5d | 26.3 | D3n | 98.7/98.7 | 98.7/98.7 | 91.4/91.4 | 92.7/92.7
+cockpit | 3.5d | 26.3 | D4n | 98.7/98.7 | 98.7/98.7 | 91.4/91.4 | 92.7/92.7
+cockpit | 3.5d | 26.3 | D2n | 98.7/98.7 | 98.7/98.7 | 91.4/91.4 | 92.7/92.7
+client-feed | 7d | 76.3 | D0 | 96.1/96.1 | 96.1/96.1 | 88.8/89.0 | 94.1/94.2
+client-feed | 7d | 76.3 | D0n | 96.1/96.1 | 96.1/96.1 | 88.9/89.1 | 94.2/94.2
+client-feed | 7d | 76.3 | D3n | 98.1/97.3 | 98.1/97.3 | 90.6/90.2 | 95.9/95.3
+client-feed | 7d | 76.3 | D4n | 98.5/97.7 | 98.5/97.7 | 91.0/90.5 | 96.3/95.7
+client-feed | 7d | 76.3 | D2n | 98.7/98.4 | 98.7/98.4 | 91.2/91.1 | 96.5/96.2
+client-feed | 3.5d | 75.9 | D0 | 96.1/96.1 | 96.1/96.1 | 88.7/88.7 | 94.4/94.4
+client-feed | 3.5d | 75.9 | D0n | 96.1/96.1 | 96.1/96.1 | 88.8/88.8 | 94.4/94.4
+client-feed | 3.5d | 75.9 | D3n | 98.1/97.4 | 98.1/97.4 | 90.7/90.0 | 96.3/95.6
+client-feed | 3.5d | 75.9 | D4n | 98.5/97.9 | 98.5/97.9 | 91.1/90.6 | 96.7/96.2
+client-feed | 3.5d | 75.9 | D2n | 98.7/98.7 | 98.7/98.7 | 91.3/91.3 | 97.0/97.0
+sampler | 7d | 76.3 | D0 | 98.3/98.3 | 98.3/98.3 | 91.1/91.1 | 96.1/96.1
+sampler | 7d | 76.3 | D0n | 98.3/98.3 | 98.3/98.3 | 91.1/91.1 | 96.1/96.1
+sampler | 7d | 76.3 | D3n | 98.3/98.3 | 98.3/98.3 | 91.1/91.1 | 96.1/96.1
+sampler | 7d | 76.3 | D4n | 98.5/98.3 | 98.5/98.3 | 91.3/91.1 | 96.4/96.2
+sampler | 7d | 76.3 | D2n | 98.7/98.7 | 98.7/98.7 | 91.4/91.4 | 96.5/96.5
+sampler | 3.5d | 75.9 | D0 | 98.3/98.3 | 98.3/98.3 | 90.9/90.9 | 96.6/96.6
+sampler | 3.5d | 75.9 | D0n | 98.3/98.3 | 98.3/98.3 | 90.9/90.9 | 96.6/96.6
+sampler | 3.5d | 75.9 | D3n | 98.3/98.3 | 98.3/98.3 | 90.9/90.9 | 96.6/96.6
+sampler | 3.5d | 75.9 | D4n | 98.6/98.3 | 98.6/98.3 | 91.2/91.0 | 96.8/96.6
+sampler | 3.5d | 75.9 | D2n | 98.7/98.7 | 98.7/98.7 | 91.4/91.4 | 97.0/97.0
+escalation | 7d | 37.9 | D0 | 47.8/47.8 | 59.2/59.2 | 44.2/44.3 | 57.1/57.2
+escalation | 7d | 37.9 | D0n | 63.3/63.3 | 63.8/63.8 | 58.4/58.5 | 61.0/61.2
+escalation | 7d | 37.9 | D3n | 64.9/64.9 | 64.9/64.9 | 60.0/60.1 | 62.2/62.3
+escalation | 7d | 37.9 | D4n | 92.0/86.7 | 92.0/86.7 | 84.1/80.0 | 86.3/82.2
+escalation | 7d | 37.9 | D2n | 96.6/93.8 | 96.6/93.8 | 87.9/85.9 | 90.1/88.1
+escalation | 3.5d | 26.3 | D0 | 43.5/43.5 | 51.3/51.3 | 39.4/39.6 | 48.9/49.1
+escalation | 3.5d | 26.3 | D0n | 56.0/56.0 | 56.9/56.9 | 51.1/51.3 | 53.9/54.0
+escalation | 3.5d | 26.3 | D3n | 57.7/57.7 | 57.7/57.7 | 52.6/52.8 | 54.7/54.8
+escalation | 3.5d | 26.3 | D4n | 91.4/86.1 | 91.4/86.1 | 82.7/78.7 | 84.8/80.7
+escalation | 3.5d | 26.3 | D2n | 96.2/93.2 | 96.2/93.2 | 86.7/84.4 | 88.7/86.4
+dashboard | 7d | 36.5 | D0 | 49.0/49.0 | 58.5/58.5 | 45.7/45.3 | 56.5/56.3
+dashboard | 7d | 36.5 | D0n | 89.6/89.5 | 89.6/89.5 | 82.4/81.3 | 84.2/83.3
+dashboard | 7d | 36.5 | D3n | 90.6/90.5 | 90.6/90.5 | 82.9/81.7 | 84.7/83.8
+dashboard | 7d | 36.5 | D4n | 96.3/94.4 | 96.3/94.4 | 88.2/85.3 | 90.0/87.4
+dashboard | 7d | 36.5 | D2n | 97.6/95.6 | 97.6/95.6 | 89.1/86.2 | 90.9/88.3
+dashboard | 3.5d | 24.1 | D0 | 44.8/44.8 | 49.6/49.6 | 41.1/40.4 | 47.5/47.0
+dashboard | 3.5d | 24.1 | D0n | 87.9/87.8 | 87.9/87.8 | 79.8/77.5 | 81.5/79.8
+dashboard | 3.5d | 24.1 | D3n | 88.8/88.6 | 88.8/88.6 | 80.2/78.0 | 82.0/80.3
+dashboard | 3.5d | 24.1 | D4n | 95.5/93.3 | 95.5/93.3 | 86.5/82.3 | 88.2/84.6
+dashboard | 3.5d | 24.1 | D2n | 97.1/94.7 | 97.1/94.7 | 88.0/83.6 | 89.7/85.9
+scripts | 7d | 0.7 | D0 | 36.5/35.7 | 36.5/35.7 | 33.4/32.2 | 33.4/32.3
+scripts | 7d | 0.7 | D0n | 44.6/43.8 | 44.6/43.8 | 41.3/40.2 | 41.4/40.2
+scripts | 7d | 0.7 | D3n | 82.2/79.5 | 82.2/79.5 | 73.7/70.1 | 73.7/70.1
+scripts | 7d | 0.7 | D4n | 92.3/89.8 | 92.3/89.8 | 82.4/78.9 | 82.4/78.9
+scripts | 7d | 0.7 | D2n | 97.7/95.4 | 97.7/95.4 | 86.8/83.2 | 86.8/83.3
+scripts | 3.5d | 0.4 | D0 | 35.2/34.3 | 35.2/34.3 | 31.1/29.8 | 31.1/29.8
+scripts | 3.5d | 0.4 | D0n | 40.9/40.1 | 40.9/40.1 | 36.7/35.4 | 36.7/35.4
+scripts | 3.5d | 0.4 | D3n | 79.1/76.0 | 79.1/76.0 | 68.8/64.2 | 68.8/64.2
+scripts | 3.5d | 0.4 | D4n | 91.8/89.0 | 91.8/89.0 | 79.7/75.3 | 79.7/75.3
+scripts | 3.5d | 0.4 | D2n | 97.3/94.8 | 97.3/94.8 | 84.1/79.7 | 84.1/79.7
+fused-memory | 7d | 20.8 | D0 | 29.1/29.0 | 39.0/38.9 | 24.5/24.3 | 37.6/37.5
+fused-memory | 7d | 20.8 | D0n | 40.8/40.8 | 41.3/41.3 | 35.0/34.9 | 39.5/39.5
+fused-memory | 7d | 20.8 | D3n | 76.4/69.7 | 76.4/69.7 | 65.6/59.7 | 69.7/63.8
+fused-memory | 7d | 20.8 | D4n | 90.4/87.7 | 90.4/87.8 | 77.7/75.2 | 81.8/79.3
+fused-memory | 7d | 20.8 | D2n | 95.9/92.9 | 95.9/92.9 | 82.9/80.0 | 87.0/84.1
+fused-memory | 3.5d | 17.2 | D0 | 28.3/28.2 | 38.2/38.1 | 26.7/26.6 | 37.2/37.0
+fused-memory | 3.5d | 17.2 | D0n | 39.6/39.6 | 40.5/40.5 | 37.0/36.9 | 39.3/39.3
+fused-memory | 3.5d | 17.2 | D3n | 75.1/67.2 | 75.1/67.2 | 66.5/59.7 | 68.0/61.1
+fused-memory | 3.5d | 17.2 | D4n | 91.4/89.0 | 91.4/89.0 | 80.7/78.3 | 82.1/79.8
+fused-memory | 3.5d | 17.2 | D2n | 95.3/92.7 | 95.3/92.7 | 84.1/81.6 | 85.6/83.1
+orchestrator | 7d | 37.9 | D0 | 1.2/1.2 | 38.4/38.4 | 0.5/0.5 | 37.9/37.9
+orchestrator | 7d | 37.9 | D0n | 37.4/37.3 | 50.7/50.6 | 24.8/24.5 | 47.7/47.6
+orchestrator | 7d | 37.9 | D3n | 63.6/62.8 | 63.6/62.9 | 42.8/41.8 | 56.9/56.4
+orchestrator | 7d | 37.9 | D4n | 71.8/69.3 | 71.8/69.4 | 49.5/47.2 | 63.6/61.8
+orchestrator | 7d | 37.9 | D2n | 88.7/82.5 | 88.7/82.6 | 60.4/56.1 | 74.6/70.7
+orchestrator | 3.5d | 26.3 | D0 | 0.4/0.4 | 26.3/26.3 | 0.4/0.4 | 26.3/26.3
+orchestrator | 3.5d | 26.3 | D0n | 30.5/30.5 | 39.6/39.6 | 25.0/24.8 | 37.9/37.9
+orchestrator | 3.5d | 26.3 | D3n | 56.2/55.8 | 56.2/55.9 | 43.2/42.8 | 49.5/49.4
+orchestrator | 3.5d | 26.3 | D4n | 66.7/64.3 | 66.7/64.4 | 52.2/50.2 | 58.5/56.8
+orchestrator | 3.5d | 26.3 | D2n | 87.1/80.3 | 87.1/80.4 | 66.9/62.2 | 73.2/68.8
+shared | 7d | 76.3 | D0 | 15.0/15.0 | 78.3/78.3 | 13.5/13.4 | 78.2/78.2
+shared | 7d | 76.3 | D0n | 84.3/84.3 | 87.4/87.4 | 74.0/73.3 | 85.9/85.8
+shared | 7d | 76.3 | D3n | 95.5/95.4 | 95.5/95.4 | 83.2/82.4 | 93.0/92.8
+shared | 7d | 76.3 | D4n | 97.5/97.5 | 97.6/97.5 | 85.2/84.4 | 95.1/94.8
+shared | 7d | 76.3 | D2n | 98.2/97.9 | 98.2/97.9 | 85.8/84.8 | 95.7/95.2
+shared | 3.5d | 75.9 | D0 | 10.8/10.8 | 77.2/77.2 | 9.7/9.6 | 77.1/77.1
+shared | 3.5d | 75.9 | D0n | 82.3/82.3 | 86.6/86.6 | 74.1/73.1 | 85.3/85.1
+shared | 3.5d | 75.9 | D3n | 95.6/95.5 | 95.6/95.5 | 85.3/84.0 | 93.1/92.7
+shared | 3.5d | 75.9 | D4n | 97.5/97.4 | 97.6/97.4 | 87.2/85.9 | 95.0/94.6
+shared | 3.5d | 75.9 | D2n | 98.3/98.0 | 98.3/98.0 | 88.0/86.4 | 95.8/95.1
+tests--scripts | 7d | 0.7 | D0 | 36.2/34.6 | 36.2/34.6 | 33.1/31.5 | 33.1/31.5
+tests--scripts | 7d | 0.7 | D0n | 55.5/53.6 | 55.5/53.6 | 50.6/48.8 | 50.6/48.8
+tests--scripts | 7d | 0.7 | D3n | 64.5/62.4 | 64.5/62.4 | 58.7/56.6 | 58.7/56.6
+tests--scripts | 7d | 0.7 | D4n | 87.5/84.1 | 87.5/84.1 | 78.7/75.5 | 78.7/75.5
+tests--scripts | 7d | 0.7 | D2n | 97.4/93.3 | 97.4/93.3 | 86.4/82.5 | 86.4/82.5
+tests--scripts | 3.5d | 0.4 | D0 | 34.9/33.2 | 34.9/33.2 | 30.8/29.3 | 30.8/29.3
+tests--scripts | 3.5d | 0.4 | D0n | 50.1/48.3 | 50.1/48.3 | 44.5/42.7 | 44.5/42.7
+tests--scripts | 3.5d | 0.4 | D3n | 56.9/54.7 | 56.9/54.7 | 50.0/48.0 | 50.0/48.0
+tests--scripts | 3.5d | 0.4 | D4n | 85.3/81.6 | 85.3/81.6 | 74.9/71.6 | 74.9/71.6
+tests--scripts | 3.5d | 0.4 | D2n | 97.0/92.5 | 97.0/92.5 | 83.6/79.6 | 83.6/79.6
+
+POOLED ALL executions avoided c/t: unit | win | design | UPPER | REALISTIC | STRICT 8/4/2
+grouped | 7d | module key | 30.7/25.1
+grouped | 7d | D0 | UPPER 44.6/40.4 | REALISTIC 43.3/38.8 | STRICT_8h 32.3/27.0 | STRICT_4h 33.8/29.1 | STRICT_2h 35.3/30.6
+grouped | 7d | D0n | UPPER 53.5/51.1 | REALISTIC 50.8/47.9
+grouped | 7d | D3 | UPPER 68.6/61.7 | REALISTIC 63.8/56.8 | STRICT_8h 45.9/38.7 | STRICT_4h 50.7/43.9 | STRICT_2h 54.7/48.7
+grouped | 7d | D3n | UPPER 74.7/69.6 | REALISTIC 68.5/62.9
+grouped | 7d | D4 | UPPER 77.0/70.1 | REALISTIC 71.0/64.0 | STRICT_8h 58.2/48.3 | STRICT_4h 64.2/55.6 | STRICT_2h 67.4/59.6
+grouped | 7d | D4n | UPPER 85.2/80.3 | REALISTIC 77.4/72.1
+grouped | 7d | D2 | UPPER 80.2/73.6 | REALISTIC 73.7/66.8 | STRICT_8h 70.7/61.2 | STRICT_4h 74.1/65.4 | STRICT_2h 75.4/67.4
+grouped | 7d | D2n | UPPER 94.1/89.2 | REALISTIC 83.9/78.5
+grouped | 3.5d | module key | 24.7/18.4
+grouped | 3.5d | D0 | UPPER 39.3/34.0 | REALISTIC 38.1/32.3 | STRICT_8h 26.2/20.2 | STRICT_4h 27.7/22.3 | STRICT_2h 28.5/23.1
+grouped | 3.5d | D0n | UPPER 48.4/44.6 | REALISTIC 46.2/41.8
+grouped | 3.5d | D3 | UPPER 63.9/55.4 | REALISTIC 58.5/49.7 | STRICT_8h 39.4/30.2 | STRICT_4h 44.5/36.5 | STRICT_2h 47.6/39.7
+grouped | 3.5d | D3n | UPPER 70.9/64.4 | REALISTIC 64.1/57.1
+grouped | 3.5d | D4 | UPPER 73.5/65.4 | REALISTIC 66.7/58.3 | STRICT_8h 53.1/40.3 | STRICT_4h 60.5/49.5 | STRICT_2h 64.0/53.9
+grouped | 3.5d | D4n | UPPER 83.5/77.9 | REALISTIC 75.1/68.8
+grouped | 3.5d | D2 | UPPER 76.2/68.7 | REALISTIC 69.0/60.8 | STRICT_8h 64.8/54.1 | STRICT_4h 69.1/59.2 | STRICT_2h 70.9/61.7
+grouped | 3.5d | D2n | UPPER 93.2/87.9 | REALISTIC 82.4/76.4
+commit | 7d | module key | 30.1/24.3
+commit | 7d | D0 | UPPER 45.4/41.0 | REALISTIC 43.3/38.4 | STRICT_8h 31.6/26.1 | STRICT_4h 33.8/29.3 | STRICT_2h 35.3/30.8
+commit | 7d | D0n | UPPER 54.1/51.5 | REALISTIC 50.6/47.2
+commit | 7d | D3 | UPPER 68.6/61.5 | REALISTIC 63.1/55.7 | STRICT_8h 44.8/37.5 | STRICT_4h 51.1/44.2 | STRICT_2h 55.0/48.8
+commit | 7d | D3n | UPPER 75.7/70.7 | REALISTIC 67.6/61.7
+commit | 7d | D4 | UPPER 76.6/69.6 | REALISTIC 69.9/62.6 | STRICT_8h 56.9/46.9 | STRICT_4h 64.3/55.6 | STRICT_2h 67.4/59.4
+commit | 7d | D4n | UPPER 85.8/81.0 | REALISTIC 76.2/70.5
+commit | 7d | D2 | UPPER 79.7/73.0 | REALISTIC 72.6/65.3 | STRICT_8h 69.0/59.4 | STRICT_4h 73.8/65.0 | STRICT_2h 75.1/67.0
+commit | 7d | D2n | UPPER 94.3/89.6 | REALISTIC 82.4/76.7
+commit | 3.5d | module key | 24.0/17.6
+commit | 3.5d | D0 | UPPER 41.0/35.5 | REALISTIC 38.5/32.0 | STRICT_8h 25.4/19.3 | STRICT_4h 28.1/23.2 | STRICT_2h 28.9/23.9
+commit | 3.5d | D0n | UPPER 49.8/45.8 | REALISTIC 46.1/41.1
+commit | 3.5d | D3 | UPPER 64.1/55.5 | REALISTIC 57.6/48.3 | STRICT_8h 37.9/28.8 | STRICT_4h 45.7/37.6 | STRICT_2h 48.6/40.6
+commit | 3.5d | D3n | UPPER 72.8/66.7 | REALISTIC 63.0/55.3
+commit | 3.5d | D4 | UPPER 73.0/64.8 | REALISTIC 65.2/56.3 | STRICT_8h 51.3/38.5 | STRICT_4h 60.9/50.0 | STRICT_2h 64.2/54.0
+commit | 3.5d | D4n | UPPER 84.6/79.3 | REALISTIC 73.2/66.2
+commit | 3.5d | D2 | UPPER 75.6/67.9 | REALISTIC 67.3/58.6 | STRICT_8h 62.3/51.5 | STRICT_4h 69.0/59.0 | STRICT_2h 70.6/61.3
+commit | 3.5d | D2n | UPPER 93.7/88.6 | REALISTIC 80.0/73.4
+
+POOLED OLD7 executions avoided c/t: unit | win | design | UPPER | REALISTIC | STRICT 8/4/2
+grouped | 7d | module key | 31.5/34.2
+grouped | 7d | D0 | UPPER 42.0/41.8 | REALISTIC 40.9/40.8 | STRICT_8h 32.6/35.1 | STRICT_4h 33.1/35.5 | STRICT_2h 34.5/36.4
+grouped | 7d | D0n | UPPER 50.4/52.2 | REALISTIC 47.9/49.3
+grouped | 7d | D3 | UPPER 63.0/56.3 | REALISTIC 58.6/52.7 | STRICT_8h 42.2/41.0 | STRICT_4h 45.7/43.5 | STRICT_2h 48.6/45.6
+grouped | 7d | D3n | UPPER 71.3/67.3 | REALISTIC 64.8/61.1
+grouped | 7d | D4 | UPPER 71.2/62.6 | REALISTIC 65.5/58.1 | STRICT_8h 54.8/48.3 | STRICT_4h 59.0/51.6 | STRICT_2h 61.4/53.8
+grouped | 7d | D4n | UPPER 82.2/76.9 | REALISTIC 74.2/69.3
+grouped | 7d | D2 | UPPER 74.0/64.9 | REALISTIC 68.0/59.9 | STRICT_8h 64.0/53.0 | STRICT_4h 66.8/55.8 | STRICT_2h 68.3/57.8
+grouped | 7d | D2n | UPPER 92.7/86.8 | REALISTIC 81.7/76.4
+grouped | 3.5d | module key | 23.5/24.8
+grouped | 3.5d | D0 | UPPER 35.2/33.2 | REALISTIC 34.5/32.6 | STRICT_8h 24.5/25.6 | STRICT_4h 25.0/26.1 | STRICT_2h 25.7/26.6
+grouped | 3.5d | D0n | UPPER 44.5/44.7 | REALISTIC 42.8/42.7
+grouped | 3.5d | D3 | UPPER 57.5/49.2 | REALISTIC 52.7/45.3 | STRICT_8h 35.0/31.8 | STRICT_4h 38.3/34.5 | STRICT_2h 41.2/37.0
+grouped | 3.5d | D3n | UPPER 66.9/61.9 | REALISTIC 60.2/55.6
+grouped | 3.5d | D4 | UPPER 66.6/56.5 | REALISTIC 60.4/51.5 | STRICT_8h 49.7/40.3 | STRICT_4h 54.8/44.2 | STRICT_2h 57.6/47.0
+grouped | 3.5d | D4n | UPPER 80.2/73.9 | REALISTIC 71.8/66.1
+grouped | 3.5d | D2 | UPPER 68.6/58.2 | REALISTIC 62.2/52.8 | STRICT_8h 56.7/44.3 | STRICT_4h 60.6/47.8 | STRICT_2h 62.6/50.5
+grouped | 3.5d | D2n | UPPER 91.7/85.2 | REALISTIC 80.3/74.7
+commit | 7d | module key | 30.5/33.0
+commit | 7d | D0 | UPPER 42.4/41.7 | REALISTIC 40.8/40.4 | STRICT_8h 31.6/34.0 | STRICT_4h 32.4/34.7 | STRICT_2h 33.6/35.6
+commit | 7d | D0n | UPPER 50.7/51.9 | REALISTIC 47.6/48.7
+commit | 7d | D3 | UPPER 62.7/55.7 | REALISTIC 57.9/51.9 | STRICT_8h 40.7/39.6 | STRICT_4h 45.9/43.2 | STRICT_2h 48.7/45.3
+commit | 7d | D3n | UPPER 72.4/68.5 | REALISTIC 64.0/60.1
+commit | 7d | D4 | UPPER 70.5/61.8 | REALISTIC 64.5/57.1 | STRICT_8h 53.3/46.9 | STRICT_4h 58.8/51.1 | STRICT_2h 61.2/53.2
+commit | 7d | D4n | UPPER 82.9/77.7 | REALISTIC 73.0/68.0
+commit | 7d | D2 | UPPER 73.3/64.0 | REALISTIC 66.9/58.8 | STRICT_8h 62.2/51.5 | STRICT_4h 66.4/55.2 | STRICT_2h 67.8/57.1
+commit | 7d | D2n | UPPER 93.0/87.2 | REALISTIC 80.2/74.8
+commit | 3.5d | module key | 22.2/23.5
+commit | 3.5d | D0 | UPPER 36.4/33.6 | REALISTIC 34.8/32.5 | STRICT_8h 23.2/24.3 | STRICT_4h 24.2/25.3 | STRICT_2h 24.9/25.8
+commit | 3.5d | D0n | UPPER 45.5/44.8 | REALISTIC 42.7/42.1
+commit | 3.5d | D3 | UPPER 57.3/48.6 | REALISTIC 51.9/44.4 | STRICT_8h 33.0/30.1 | STRICT_4h 39.1/34.7 | STRICT_2h 41.8/37.0
+commit | 3.5d | D3n | UPPER 69.1/64.4 | REALISTIC 59.1/54.2
+commit | 3.5d | D4 | UPPER 65.8/55.4 | REALISTIC 59.1/50.1 | STRICT_8h 47.4/38.4 | STRICT_4h 54.8/43.9 | STRICT_2h 57.4/46.5
+commit | 3.5d | D4n | UPPER 81.5/75.6 | REALISTIC 69.8/64.0
+commit | 3.5d | D2 | UPPER 67.7/57.0 | REALISTIC 60.7/51.3 | STRICT_8h 54.1/42.3 | STRICT_4h 60.3/47.3 | STRICT_2h 62.1/49.8
+commit | 3.5d | D2n | UPPER 92.2/86.2 | REALISTIC 77.8/72.0
+
+CEILING (grouped, 7d) module | tests | (a) count | (a) time | (b) replay c/t D0, D3n, D4n, D2n | all-seconds avoided D0, D3n, D4n, D2n
+7d | cockpit | 542 | 3.0 | 10.0 | D0 98.8/98.8 D3n 98.8/98.8 D4n 98.8/98.8 D2n 98.8/98.8 | D0 92.7 D3n 92.7 D4n 92.7 D2n 92.7
+7d | client-feed | 1737 | 0.5 | 11.9 | D0 96.1/96.1 D3n 98.1/97.3 D4n 98.5/97.7 D2n 98.7/98.4 | D0 93.8 D3n 94.8 D4n 95.1 D2n 95.8
+7d | sampler | 385 | 0.0 | 0.0 | D0 98.3/98.3 D3n 98.3/98.3 D4n 98.5/98.3 D2n 98.7/98.7 | D0 98.3 D3n 98.3 D4n 98.3 D2n 98.7
+7d | escalation | 3696 | 1.3 | 4.5 | D0 47.8/47.8 D3n 64.9/64.9 D4n 92.0/86.3 D2n 96.6/93.7 | D0 58.2 D3n 63.7 D4n 84.2 D2n 91.2
+7d | dashboard | 5075 | 5.2 | 50.2 | D0 49.0/49.0 D3n 90.6/90.6 D4n 96.4/96.3 D2n 97.7/97.6 | D0 47.4 D3n 63.4 D4n 66.3 D2n 66.9
+7d | scripts | 17396 | 26.1 | 84.2 | D0 36.5/34.3 D3n 82.6/78.6 D4n 92.6/87.6 D2n 97.8/92.6 | D0 6.0 D3n 13.0 D4n 14.4 D2n 15.2
+7d | fused-memory | 42055 | 3.4 | 21.9 | D0 29.1/28.9 D3n 76.7/69.3 D4n 90.5/87.5 D2n 96.1/92.7 | D0 34.9 D3n 58.7 D4n 72.9 D2n 77.0
+7d | orchestrator | 47444 | 5.7 | 25.4 | D0 1.2/1.2 D3n 63.6/63.0 D4n 71.8/69.6 D2n 88.9/83.2 | D0 38.3 D3n 56.7 D4n 61.6 D2n 71.7
+7d | shared | 13248 | 4.4 | 56.1 | D0 15.0/15.0 D3n 95.5/95.4 D4n 97.5/97.1 D2n 98.2/97.7 | D0 77.2 D3n 84.7 D4n 85.4 D2n 85.7
+7d | tests--scripts | 5280 | 31.0 | 84.1 | D0 36.1/30.0 D3n 64.5/56.1 D4n 87.4/74.2 D2n 97.3/81.6 | D0 5.4 D3n 9.5 D4n 12.4 D2n 13.6
+7d | POOLED | 136858 | 8.2 | 42.5 | D0: (b) replay 21.4/16.5, all-seconds avoided 30.6 ; D3n: (b) replay 74.8/67.5, all-seconds avoided 45.6 ; D4n: (b) replay 85.1/77.6, all-seconds avoided 51.4 ; D2n: (b) replay 94.1/87.4, all-seconds avoided 57.1
+3.5d | cockpit | 542 | 3.0 | 10.0 | D0 98.7/98.7 D3n 98.7/98.7 D4n 98.7/98.7 D2n 98.7/98.7 | D0 91.5 D3n 91.5 D4n 91.5 D2n 91.5
+3.5d | client-feed | 1737 | 0.5 | 11.9 | D0 96.1/96.1 D3n 98.1/97.4 D4n 98.5/97.9 D2n 98.7/98.7 | D0 93.7 D3n 94.8 D4n 95.3 D2n 96.0
+3.5d | sampler | 385 | 0.0 | 0.0 | D0 98.3/98.3 D3n 98.3/98.3 D4n 98.6/98.3 D2n 98.7/98.7 | D0 98.3 D3n 98.3 D4n 98.3 D2n 98.7
+3.5d | escalation | 3696 | 1.3 | 4.5 | D0 43.5/43.5 D3n 57.7/57.7 D4n 91.3/85.7 D2n 96.2/93.0 | D0 50.2 D3n 56.3 D4n 83.0 D2n 90.0
+3.5d | dashboard | 5075 | 5.2 | 50.2 | D0 44.8/44.8 D3n 88.8/88.8 D4n 95.6/95.5 D2n 97.2/97.1 | D0 36.8 D3n 56.3 D4n 59.7 D2n 60.5
+3.5d | scripts | 17396 | 26.1 | 84.2 | D0 35.2/32.9 D3n 79.6/75.5 D4n 92.2/86.9 D2n 97.5/92.0 | D0 5.6 D3n 12.3 D4n 14.1 D2n 14.9
+3.5d | fused-memory | 42055 | 3.4 | 21.9 | D0 28.3/28.1 D3n 75.4/66.9 D4n 91.5/88.8 D2n 95.4/92.6 | D0 33.5 D3n 56.0 D4n 73.1 D2n 76.1
+3.5d | orchestrator | 47444 | 5.7 | 25.4 | D0 0.4/0.4 D3n 56.2/56.0 D4n 66.7/64.7 D2n 87.3/81.1 | D0 26.3 D3n 48.5 D4n 55.0 D2n 67.2
+3.5d | shared | 13248 | 4.4 | 56.1 | D0 10.8/10.8 D3n 95.6/95.6 D4n 97.6/97.2 D2n 98.3/97.9 | D0 76.4 D3n 84.5 D4n 85.2 D2n 85.5
+3.5d | tests--scripts | 5280 | 31.0 | 84.1 | D0 34.7/28.7 D3n 56.9/48.8 D4n 85.2/71.7 D2n 96.8/80.5 | D0 4.9 D3n 8.1 D4n 11.8 D2n 13.2
+3.5d | POOLED | 136858 | 8.2 | 42.5 | D0: (b) replay 20.0/15.4, all-seconds avoided 24.3 ; D3n: (b) replay 71.0/62.3, all-seconds avoided 40.8 ; D4n: (b) replay 83.5/75.0, all-seconds avoided 48.1 ; D2n: (b) replay 93.2/86.1, all-seconds avoided 54.5
+
+TOP FILES (grouped, 7d): module | file | seconds | tests | share (a) | D2n UPPER replay (time-weighted)
+cockpit | cockpit/tests/test_app.py | 31 | 68 | 0.0 | 98.8
+cockpit | cockpit/tests/test_priority.py | 12 | 44 | 0.0 | 98.8
+cockpit | cockpit/tests/test_app_spawn.py | 8 | 16 | 0.0 | 98.8
+cockpit | cockpit/tests/test_collection_preloads_capped_test_imports.py | 7 | 8 | 100.0 | 98.8
+cockpit | cockpit/tests/test_app_weight_editor.py | 5 | 10 | 0.0 | 98.8
+cockpit | cockpit/tests/test_app_scan_pipeline.py | 3 | 8 | 0.0 | 98.8
+cockpit | cockpit/tests/test_app_copy.py | 3 | 7 | 0.0 | 98.8
+cockpit | cockpit/tests/test_weight_editor.py | 1 | 12 | 0.0 | 98.8
+cockpit | cockpit/tests/test_priorities_config.py | 1 | 18 | 0.0 | 98.8
+cockpit | cockpit/tests/test_detail_pane.py | 1 | 23 | 0.0 | 98.8
+client-feed | client-feed/tests/test_publisher.py | 53 | 35 | 0.0 | 98.3
+client-feed | client-feed/tests/test_reveals.py | 36 | 34 | 0.0 | 98.3
+client-feed | client-feed/tests/test_defect_acknowledgement.py | 33 | 26 | 0.0 | 98.3
+client-feed | client-feed/tests/test_sources_events.py | 25 | 50 | 0.0 | 98.3
+client-feed | client-feed/tests/test_isolation.py | 21 | 4 | 50.0 | 98.3
+client-feed | client-feed/tests/test_cli_publish.py | 17 | 11 | 18.2 | 98.3
+client-feed | client-feed/tests/test_sources_tasks.py | 15 | 93 | 0.0 | 98.3
+client-feed | client-feed/tests/test_sources_git.py | 15 | 72 | 0.0 | 98.8
+client-feed | client-feed/tests/test_sources_tree.py | 10 | 12 | 8.3 | 98.8
+client-feed | client-feed/tests/test_stream_events.py | 10 | 33 | 0.0 | 98.3
+sampler | sampler/tests/test_load_store.py | 6 | 61 | 0.0 | 98.8
+sampler | sampler/tests/test_load_sampler.py | 3 | 32 | 0.0 | 98.6
+sampler | sampler/tests/test_due_groups.py | 2 | 34 | 0.0 | 98.6
+sampler | sampler/tests/test_load_metrics.py | 1 | 61 | 0.0 | 98.6
+sampler | sampler/tests/test_vocabulary_one_table.py | 0 | 13 | 0.0 | 98.6
+sampler | sampler/tests/test_consumers.py | 0 | 94 | 0.0 | 98.6
+sampler | sampler/tests/test_consumer_accounting.py | 0 | 29 | 0.0 | 98.6
+sampler | sampler/tests/test_metric_groups.py | 0 | 44 | 0.0 | 98.6
+sampler | sampler/tests/test_host_memory.py | 0 | 16 | 0.0 | 98.8
+sampler | sampler/tests/test_sampler_suite_secret_env_scrub.py | 0 | 1 | 0.0 | 98.8
+escalation | escalation/tests/test_server.py | 77 | 347 | 0.0 | 95.1
+escalation | escalation/tests/test_merge_status_boundary.py | 45 | 64 | 0.0 | 87.6
+escalation | escalation/tests/test_queue.py | 42 | 364 | 1.4 | 96.3
+escalation | escalation/tests/test_merge_status_tiers.py | 31 | 62 | 0.0 | 89.2
+escalation | escalation/tests/test_server_chokepoint.py | 23 | 97 | 0.0 | 90.7
+escalation | escalation/tests/test_merge_status_git_authority.py | 21 | 43 | 0.0 | 90.0
+escalation | escalation/tests/test_git_authority.py | 20 | 87 | 1.1 | 89.7
+escalation | escalation/tests/test_markup_middleware_registration.py | 15 | 75 | 0.0 | 96.0
+escalation | escalation/tests/test_capability_guard_http.py | 14 | 27 | 0.0 | 95.5
+escalation | escalation/tests/test_watcher_rearm.py | 12 | 18 | 94.4 | 98.0
+dashboard | dashboard/tests/test_boundary_js.py | 263 | 35 | 100.0 | 91.8
+dashboard | dashboard/tests/test_api_prds.py | 107 | 35 | 97.1 | 92.8
+dashboard | dashboard/tests/test_quality_snapshots.py | 51 | 54 | 85.2 | 97.6
+dashboard | dashboard/tests/test_quality_api.py | 45 | 50 | 36.0 | 97.4
+dashboard | dashboard/tests/test_reconciliation.py | 30 | 82 | 0.0 | 97.8
+dashboard | dashboard/tests/test_quality_marker_sampler.py | 27 | 21 | 90.5 | 97.3
+dashboard | dashboard/tests/test_merge_queue_data.py | 27 | 173 | 0.0 | 97.8
+dashboard | dashboard/tests/test_escalation_analytics.py | 26 | 72 | 0.0 | 97.1
+dashboard | dashboard/tests/test_burndown_data.py | 25 | 133 | 0.0 | 97.3
+dashboard | dashboard/tests/test_costs_data.py | 23 | 87 | 0.0 | 97.6
+scripts | tests/scripts/test_spawn_claude.py | 470 | 184 | 91.3 | 98.3
+scripts | scripts/tests/test_restart_all_orchestrators.py | 249 | 60 | 95.0 | 96.9
+scripts | scripts/tests/test_check_write_triage_flip_preconditions.py | 176 | 105 | 97.1 | 98.3
+scripts | tests/scripts/test_hook_module_checks.py | 121 | 71 | 100.0 | 98.0
+scripts | scripts/tests/test_install_laptop_task_verify_lanes.py | 119 | 19 | 100.0 | 97.6
+scripts | scripts/tests/test_check_verify_host.py | 115 | 16 | 100.0 | 98.1
+scripts | scripts/tests/test_check_run_completion.py | 112 | 103 | 52.4 | 89.6
+scripts | scripts/tests/test_repaired_delivered_check_descriptors.py | 91 | 54 | 100.0 | 94.0
+scripts | tests/scripts/test_review_all_program_gen_brief.py | 88 | 48 | 100.0 | 98.2
+scripts | scripts/tests/test_build_cache_store.py | 88 | 55 | 100.0 | 98.3
+fused-memory | fused-memory/tests/test_scripts_cli_boundary_wiring.py | 145 | 102 | 100.0 | 97.8
+fused-memory | fused-memory/tests/test_harness.py | 131 | 498 | 13.5 | 90.8
+fused-memory | fused-memory/tests/test_write_triage_m3_levers_committed.py | 126 | 20 | 0.0 | 97.8
+fused-memory | fused-memory/tests/test_cancel_children_gate.py | 94 | 71 | 100.0 | 86.6
+fused-memory | fused-memory/tests/test_lane_dependency_probe.py | 85 | 21 | 85.7 | 97.6
+fused-memory | fused-memory/tests/test_task_interceptor.py | 68 | 541 | 13.1 | 91.6
+fused-memory | fused-memory/tests/test_memory_service.py | 63 | 646 | 0.0 | 92.0
+fused-memory | fused-memory/tests/test_task_tools.py | 56 | 194 | 9.3 | 90.9
+fused-memory | fused-memory/tests/test_targeted.py | 53 | 274 | 0.0 | 92.1
+fused-memory | fused-memory/tests/test_audit_found_on_main_provenance.py | 49 | 131 | 16.8 | 97.4
+orchestrator | orchestrator/tests/test_merge_queue.py | 235 | 579 | 0.9 | 82.4
+orchestrator | orchestrator/tests/test_scheduler.py | 231 | 532 | 0.0 | 80.3
+orchestrator | orchestrator/tests/test_verify_cache_integration_gate.py | 214 | 24 | 100.0 | 83.2
+orchestrator | orchestrator/tests/test_workflow_e2e.py | 198 | 197 | 27.9 | 71.1
+orchestrator | orchestrator/tests/test_merge_queue_deep_reservation.py | 142 | 27 | 0.0 | 80.4
+orchestrator | orchestrator/tests/test_git_ops.py | 130 | 460 | 5.9 | 86.3
+orchestrator | orchestrator/tests/test_scheduler_starvation.py | 129 | 69 | 94.2 | 77.7
+orchestrator | orchestrator/tests/test_verify_cache_per_test.py | 126 | 65 | 27.7 | 83.4
+orchestrator | orchestrator/tests/test_task_verify_integration.py | 122 | 48 | 89.6 | 75.3
+orchestrator | orchestrator/tests/test_code_default_hatch_guard.py | 119 | 2837 | 0.0 | 92.7
+shared | shared/tests/test_testing_own_time.py | 32 | 53 | 11.3 | 98.3
+shared | shared/tests/test_quality_series_rows.py | 21 | 66 | 100.0 | 98.3
+shared | shared/tests/test_proc_group.py | 20 | 143 | 20.3 | 98.3
+shared | shared/tests/test_cli_invoke.py | 17 | 314 | 1.0 | 96.6
+shared | shared/tests/test_delivered_check_polarity_diagnostics.py | 14 | 50 | 100.0 | 98.3
+shared | shared/tests/test_delivered_check_polarity.py | 13 | 151 | 46.4 | 98.3
+shared | shared/tests/test_mcp_markup_middleware.py | 11 | 250 | 0.0 | 98.6
+shared | shared/tests/test_delivered_check_scope.py | 8 | 67 | 41.8 | 98.3
+shared | shared/tests/test_usage_gate_park_visibility.py | 8 | 23 | 0.0 | 98.3
+shared | shared/tests/test_pure_stdlib_leaves.py | 7 | 81 | 97.5 | 97.8
+tests--scripts | tests/scripts/test_spawn_claude.py | 575 | 184 | 91.3 | 98.3
+tests--scripts | tests/scripts/test_hook_module_checks.py | 159 | 71 | 100.0 | 98.0
+tests--scripts | tests/scripts/test_review_all_program_gen_brief.py | 101 | 48 | 100.0 | 98.3
+tests--scripts | tests/scripts/test_review_all_program_fixture_walk.py | 96 | 6 | 100.0 | 98.2
+tests--scripts | tests/scripts/test_review_all_program_program_doc.py | 92 | 45 | 100.0 | 98.3
+tests--scripts | tests/scripts/test_project_checks_merge_gate_parity.py | 91 | 19 | 0.0 | 97.8
+tests--scripts | tests/scripts/test_quality_metrics_snapshot.py | 89 | 129 | 90.7 | 76.5
+tests--scripts | tests/scripts/test_review_all_program_watch_sessions.py | 61 | 54 | 100.0 | 98.3
+tests--scripts | tests/scripts/test_review_all_program_apply_return.py | 52 | 37 | 100.0 | 98.3
+tests--scripts | tests/scripts/test_quality_snapshot_cadence.py | 44 | 27 | 92.6 | 98.3
+
+MERGEVERIFY CUT (7d): pooled executions avoided c/t
+module key | 19.6/14.8
+D0 | UPPER 28.7/24.4 | REALISTIC 27.6/23.1
+D0n | UPPER 38.1/34.4 | REALISTIC 34.9/30.8
+D3n | UPPER 63.4/57.1 | REALISTIC 54.3/47.7
+D4n | UPPER 76.4/69.6 | REALISTIC 64.8/57.5
+D2n | UPPER 90.0/82.5 | REALISTIC 74.2/66.3
+MERGEVERIFY all-seconds avoided (UPPER, (a) never replays): module | D0 | D3n | D4n | D2n
+cockpit | 90.4 | 90.4 | 90.4 | 90.4
+client-feed | 89.7 | 91.6 | 92.1 | 93.2
+sampler | 97.1 | 97.1 | 97.1 | 97.7
+escalation | 39.5 | 49.8 | 74.1 | 86.0
+dashboard | 29.4 | 51.8 | 56.5 | 57.7
+scripts | 3.0 | 11.1 | 12.8 | 14.1
+fused-memory | 20.3 | 45.4 | 64.9 | 71.2
+orchestrator | 22.3 | 41.8 | 45.6 | 59.6
+shared | 63.8 | 76.4 | 77.4 | 77.8
+tests--scripts | 2.6 | 6.7 | 10.0 | 12.0
+POOLED | 18.7 | 35.1 | 41.6 | 49.7
+MERGEVERIFY per module: module | landings | hit | D0 U c/t R c/t | D4n | D2n
+cockpit | 238 | 22.3 | D0 U 97.9/97.9 R 86.1/86.1 | D4n U 97.9/97.9 R 86.1/86.1 | D2n U 97.9/97.9 R 86.1/86.1
+client-feed | 238 | 63.4 | D0 U 93.2/93.2 R 81.6/81.8 | D4n U 97.3/96.0 R 85.3/84.4 | D2n U 97.7/97.2 R 85.6/85.4
+sampler | 238 | 63.4 | D0 U 97.1/97.1 R 85.3/85.3 | D4n U 97.5/97.1 R 85.7/85.3 | D2n U 97.7/97.7 R 85.9/85.9
+escalation | 238 | 22.3 | D0 U 28.6/28.6 R 23.3/23.5 | D4n U 86.2/77.2 R 73.5/66.4 | D2n U 94.1/89.3 R 80.0/76.5
+dashboard | 238 | 19.7 | D0 U 30.7/30.7 R 25.8/25.1 | D4n U 93.7/90.4 R 80.4/75.6 | D2n U 95.8/92.4 R 82.1/77.1
+scripts | 238 | 0.0 | D0 U 20.1/19.6 R 17.5/16.6 | D4n U 87.4/84.1 R 74.4/69.6 | D2n U 96.2/93.1 R 81.4/76.5
+fused-memory | 238 | 10.9 | D0 U 15.9/15.8 R 14.3/14.2 | D4n U 84.2/80.3 R 70.1/66.7 | D2n U 93.1/88.3 R 78.5/74.0
+orchestrator | 238 | 22.3 | D0 U 0.0/0.0 R 0.0/0.0 | D4n U 56.0/53.2 R 39.2/37.0 | D2n U 81.0/71.4 R 54.0/47.8
+shared | 238 | 63.4 | D0 U 5.0/5.0 R 4.5/4.5 | D4n U 95.9/95.8 R 80.7/79.6 | D2n U 96.9/96.5 R 81.7/80.3
+tests--scripts | 238 | 0.0 | D0 U 19.9/18.9 R 17.4/16.4 | D4n U 78.6/74.6 R 67.6/63.9 | D2n U 95.8/90.6 R 81.0/76.0
+MERGEVERIFY ceiling pooled, (a) never replays: design | UPPER count/time | REALISTIC count/time
+mergeverify | module | U 19.6/14.8 | R 19.6/14.8
+mergeverify | D0 | U 27.6/18.7 | R 26.7/18.2
+mergeverify | D0n | U 36.2/23.9 | R 33.3/22.0
+mergeverify | D3n | U 59.1/35.1 | R 50.8/29.9
+mergeverify | D4n | U 70.9/41.6 | R 60.3/35.0
+mergeverify | D2n | U 83.5/49.7 | R 69.0/40.4
+grouped | module | U 30.7/25.1 | R 30.7/25.1
+grouped | D0 | U 42.7/30.6 | R 41.6/30.0
+grouped | D0n | U 50.7/36.3 | R 48.4/34.7
+grouped | D3n | U 70.1/45.6 | R 64.4/42.1
+grouped | D4n | U 79.5/51.4 | R 72.5/47.0
+grouped | D2n | U 87.8/57.1 | R 78.5/51.1
+MERGEVERIFY ceiling per module (time): module | D0 U/R | D4n U/R | D2n U/R
+cockpit | D0 90.4/81.7 | D4n 90.4/81.7 | D2n 90.4/81.7
+client-feed | D0 89.7/86.7 | D4n 92.1/89.0 | D2n 93.2/89.9
+sampler | D0 97.1/93.3 | D4n 97.1/93.3 | D2n 97.7/93.9
+escalation | D0 39.5/36.3 | D4n 74.1/66.8 | D2n 86.0/76.7
+dashboard | D0 29.4/27.7 | D4n 56.5/51.0 | D2n 57.7/51.9
+scripts | D0 3.0/2.6 | D4n 12.8/11.0 | D2n 14.1/12.0
+fused-memory | D0 20.3/19.4 | D4n 64.9/54.8 | D2n 71.2/60.5
+orchestrator | D0 22.3/22.3 | D4n 45.6/36.9 | D2n 59.6/45.3
+shared | D0 63.8/63.8 | D4n 77.4/75.7 | D2n 77.8/76.1
+tests--scripts | D0 2.6/2.3 | D4n 10.0/8.7 | D2n 12.0/10.2

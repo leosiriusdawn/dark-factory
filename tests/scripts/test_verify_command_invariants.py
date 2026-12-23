@@ -63,6 +63,8 @@ import shlex
 import pytest
 import verify_command_invariants as vci
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 # Spelled as LITERALS on purpose, even though ``vci`` now exports the same three
 # strings. This file is the module's oracle, so it must be able to disagree with
 # it; ``test_exported_keywords_are_the_strings_the_guards_parse`` below is the
@@ -975,3 +977,217 @@ def test_marked_body_fails_loudly_and_names_the_artifact(doc: str, case: str) ->
     assert "<!-- demo-policy:begin" in message, case
     assert "CONTRIBUTING.md" in message, case
     assert "5769" in message, case
+
+
+# ---------------------------------------------------------------------------
+# marked_bullet_command
+# ---------------------------------------------------------------------------
+
+_BULLET_KWARGS = {
+    "slug": "demo-recipe",
+    "bullet_label": "Demo recipe (v2.0)",
+    "source": "self-test-doc.md",
+    "task": "6883",
+}
+
+_MARKED_BULLET_DOC = """\
+- **Demo recipe (v2.0)**: `python3 decoy.py --outside-the-span`
+
+<!-- demo-recipe:begin the opener cites `pwd` in its own inline code -->
+- **Other recipe**: `ls`
+- **Demo recipe (v2.0)**: `  python3 demo.py --flag  `
+<!-- demo-recipe:end -->
+"""
+
+_MARKER_NAMES_IN_PROSE_DOC = """\
+The span below opens at `demo-recipe:begin` and closes at `demo-recipe:end`.
+
+<!-- demo-recipe:begin -->
+- **Demo recipe (v2.0)**: `python3 demo.py --flag`
+<!-- demo-recipe:end -->
+"""
+
+
+def test_marked_bullet_command_returns_the_labelled_bullets_command_stripped() -> None:
+    """Only the labelled bullet inside the span is read, and its command is stripped.
+
+    The same-label bullet above the span, the other label's bullet and the
+    opener's inline code are all decoys; the label's parens and dot must match
+    literally.
+    """
+    assert (
+        vci.marked_bullet_command(_MARKED_BULLET_DOC, **_BULLET_KWARGS)
+        == "python3 demo.py --flag"
+    )
+
+
+def test_marked_bullet_command_counts_only_comment_markers() -> None:
+    """A prose mention of the bare marker names is not a second marker."""
+    assert (
+        vci.marked_bullet_command(_MARKER_NAMES_IN_PROSE_DOC, **_BULLET_KWARGS)
+        == "python3 demo.py --flag"
+    )
+
+
+@pytest.mark.parametrize(
+    ("doc", "case"),
+    [
+        ("- **Demo recipe (v2.0)**: `python3 demo.py`\n", "no marker at all"),
+        (
+            "<!-- demo-recipe:begin -->\n- **Demo recipe (v2.0)**: `alpha`\n"
+            "<!-- demo-recipe:end -->\n"
+            "<!-- demo-recipe:begin -->\n- **Demo recipe (v2.0)**: `beta`\n"
+            "<!-- demo-recipe:end -->\n",
+            "duplicated span",
+        ),
+        (
+            "<!-- demo-recipe:end -->\n- **Demo recipe (v2.0)**: `alpha`\n"
+            "<!-- demo-recipe:begin -->\n",
+            "inverted markers",
+        ),
+        (
+            "<!-- demo-recipe:begin -->\n- **Other recipe**: `ls`\n"
+            "<!-- demo-recipe:end -->\n",
+            "no bullet under that label",
+        ),
+        (
+            "<!-- demo-recipe:begin -->\n- **Demo recipe (v2.0)**: `   `\n"
+            "<!-- demo-recipe:end -->\n",
+            "blank command",
+        ),
+    ],
+)
+def test_marked_bullet_command_fails_loudly_and_names_the_callers_source(
+    doc: str, case: str
+) -> None:
+    """The single home of the guards' broken-marker cases; the caller's source must reach the message."""
+    with pytest.raises(AssertionError) as excinfo:
+        vci.marked_bullet_command(doc, **_BULLET_KWARGS)
+
+    message = str(excinfo.value)
+    assert "<!-- demo-recipe:begin" in message, case
+    assert "self-test-doc.md" in message, case
+    assert "6883" in message, case
+
+
+# ---------------------------------------------------------------------------
+# marked_table_rows
+# ---------------------------------------------------------------------------
+
+_TABLE_KWARGS = {
+    "slug": "demo-table",
+    "source": "self-test-doc.md",
+    "label": "the demo table",
+    "task": "9244",
+}
+
+_MARKED_TABLE_DOC = """\
+| Decoy | Above |
+|---|---|
+| `decoy_above` | outside the span |
+
+<!-- demo-table:begin the opener names `opener_name` in its own prose -->
+
+| Key | Note |
+|---|---|
+|   `alpha`   |  first  |
+| `beta` + `gamma` | second |
+| plain | prose |
+
+<!-- demo-table:end -->
+
+| Decoy | Below |
+|---|---|
+| `decoy_below` | outside the span |
+"""
+
+_ALIGNED_SEPARATOR_DOC = """\
+<!-- demo-table:begin -->
+
+| Key | Note |
+|:---|---:|
+| `alpha` | first |
+
+<!-- demo-table:end -->
+"""
+
+
+def test_marked_table_rows_returns_the_body_rows_as_stripped_cells() -> None:
+    """Only the span's body rows come back, in document order, cell by cell.
+
+    The decoy tables above and below the span, the opener's inline code, the
+    header row and the separator are all excluded; outer pipes and cell padding
+    are stripped. The all-prose last row comes back too: the header is found by
+    position, so a body row with no inline code is never mistaken for it.
+    """
+    assert vci.marked_table_rows(_MARKED_TABLE_DOC, **_TABLE_KWARGS) == [
+        ("`alpha`", "first"),
+        ("`beta` + `gamma`", "second"),
+        ("plain", "prose"),
+    ]
+
+
+def test_marked_table_rows_accepts_an_aligned_separator() -> None:
+    """A colon-aligned separator is still a separator, so the row above it is the header."""
+    assert vci.marked_table_rows(_ALIGNED_SEPARATOR_DOC, **_TABLE_KWARGS) == [
+        ("`alpha`", "first"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("doc", "case"),
+    [
+        ("| Key | Note |\n|---|---|\n| `alpha` | first |\n", "no marker at all"),
+        (
+            "<!-- demo-table:begin -->\n| Key |\n|---|\n| `alpha` |\n"
+            "<!-- demo-table:end -->\n"
+            "<!-- demo-table:begin -->\n| Key |\n|---|\n| `beta` |\n"
+            "<!-- demo-table:end -->\n",
+            "duplicated span",
+        ),
+        (
+            "<!-- demo-table:end -->\n| Key |\n|---|\n| `alpha` |\n"
+            "<!-- demo-table:begin -->\n",
+            "inverted markers",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n| Key | Note |\n|---|---|\n\n"
+            "<!-- demo-table:end -->\n",
+            "header and separator but no body row",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n| `alpha` | first |\n| `beta` | second |\n\n"
+            "<!-- demo-table:end -->\n",
+            "pipe rows but no separator line",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n| Key | Note |\n|---|---|\n| `alpha` | first |\n\n"
+            "| Key | Note |\n|---|---|\n| `beta` | second |\n\n"
+            "<!-- demo-table:end -->\n",
+            "two tables in the span",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n| `stray` | above the header |\n"
+            "| Key | Note |\n|---|---|\n| `alpha` | first |\n\n"
+            "<!-- demo-table:end -->\n",
+            "a row above the header",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n|---|---|\n| `alpha` | first |\n\n"
+            "<!-- demo-table:end -->\n",
+            "a separator with no header row",
+        ),
+    ],
+)
+def test_marked_table_rows_fails_loudly_and_names_the_callers_source(
+    doc: str, case: str
+) -> None:
+    """The single home of the table guards' broken-span cases; the caller's source must reach the message."""
+    with pytest.raises(AssertionError) as excinfo:
+        vci.marked_table_rows(doc, **_TABLE_KWARGS)
+
+    message = str(excinfo.value)
+    assert "<!-- demo-table:begin" in message, case
+    assert "self-test-doc.md" in message, case
+    assert "the demo table" in message, case
+    assert "9244" in message, case

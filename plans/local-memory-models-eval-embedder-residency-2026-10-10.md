@@ -133,3 +133,80 @@ model was also decoding on the card. No errors occurred, and the process's memor
 - α's baseline records in `$XDG_RUNTIME_DIR/lms-baselines` are unmodified (Sep 12 / Oct 7
   mtimes).
 - fused-memory, its config and every orchestrator were not touched.
+
+## 8. Production service re-check (α2, 2026-12-13)
+
+Task 6801 (cutover PRD α2) re-ran the §6 "no production unit tested" check, this time against the
+permanent compose service `embedder` (`fused-memory/docker/docker-compose.yml`, vLLM v0.26.0
+pooling runner, `--gpu-memory-utilization 0.062`). It ran on the attended host with WhisperWriter
+running. fused-memory still embeds with text-embedding-3-small. Nothing points at the embedder
+until η.
+
+**Check 1: endpoint.** `up -d embedder` served `granite-embedding-english-r2` about 110 s after
+the container started. A `/v1/embeddings` probe returned a **768**-length vector.
+
+**Check 2: listener.** `ss -ltn '( sport = :8420 )'` lists only `127.0.0.1:8420`. There is no
+`0.0.0.0` or `[::]` listener.
+
+**Check 3: residency.** `run_phase.sh loaded service-20261213 --embed-url
+http://127.0.0.1:8420/v1/embeddings` was the full battery: idle, query rate, query stress,
+real-text backfill, max-length backfill and cooldown. `analyse.py logs/service-20261213` gives:
+
+| bar | measured | verdict |
+|---|---|---|
+| engine (`VLLM::EngineCore`) ≤ 1536 MiB | 782 MiB post-load → **934 MiB** peak and last (+152, S4 bound +256) | PASS |
+| device peak ≤ 20889 MiB (85%); borderline > 18800 | **12014 MiB** (48.9%), in the real-text backfill; includes the probe's second Whisper copy (+4242) | PASS, not borderline |
+| no OOM | 0 OOM/CUDA/alloc lines in the embedder container's `docker logs`, `probe.log`, the WhisperWriter journal and the kernel log over the window; 0 embed errors over 497 requests (12,341 vectors) | PASS |
+| WhisperWriter resident | same pid before and after, 4050 MiB throughout | PASS |
+| Whisper functional (S3) | word match 1.0 on all 23 scored 11 s-clip transcriptions | PASS |
+
+Reported, not gating for α2:
+- Real-text backfill ran at 422 vec/s.
+- The 11 s-clip median was 1.00 s with the engine idle and 1.19 s at query rate (2.4 req/s). The
+  host load average was 330–390, so there was no A/B, five samples per phase and ±30% jitter as in
+  §2.
+- Dictation was 1.76× slower than idle during the real-text backfill and 3.18× slower during the
+  max-length backfill (D9, accepted).
+
+**Unit patch.** The installed `~/.config/systemd/user/fused-memory.service` was backed up
+as `fused-memory.service.bak-6801-20261213T204306Z`. Then only α1's two new `ExecStartPre` lines
+were inserted, verbatim from `scripts/fused-memory.service.template` at its positions (`<repo>` =
+the checkout root). `diff` against the backup:
+
+```
+31a32
+> ExecStartPre=-/usr/bin/timeout 10 /usr/bin/docker compose -f <repo>/fused-memory/docker/docker-compose.yml up -d --pull=never --no-deps embedder
+35a37
+> ExecStartPre=-~/bin/wait-for-port.py --timeout 5 127.0.0.1:8420
+```
+
+`scripts/fused-memory-cutover-hold.conf` is installed as `fused-memory-cutover-hold.conf` in
+both `fused-memory.service.d/` and `fused-memory.socket.d/`. `systemctl --user cat` shows both
+drop-ins, and the lock `~/.local/state/dark-factory/fused-memory-cutover.lock` is absent, so the
+hold is inert.
+
+**Check 4: live signal (β1/β2).** `systemctl --user restart fused-memory.service` was active
+58 s later. The journal shows the new embedder `ExecStartPre` ran (`Container docker-embedder-1
+Running`). Live `get_status` at 126 s uptime:
+
+```
+embedder: status ok, model text-embedding-3-small, endpoint https://api.openai.com/v1,
+  dimensions 1536, reachable true, native_width 1536, model_served true, errors []
+width_guard: status ok, unclassified [], cause null
+  in-scope, all outcome ok at configured 1536: qdrant_mem0 13, qdrant_curator 9, graph 12
+  excluded 16, each with pattern and reason: evalmem_* (frozen eval reference), _probe*
+  (probe graphs), task_curator_test_* (test pollution) ×4, task_dedup_* (retired task_dedup
+  module) ×2, _test_* (test fixtures) ×6, mem0migrations (telemetry placeholder), test
+  (ad-hoc test collection)
+config_overlay: absent
+```
+
+At 49 s uptime the overall `width_guard.status` read `pending`, with three graphs not yet probed.
+It read `ok` once the startup sweep finished.
+
+**Parity checker.** `python3 scripts/check_fused_memory_unit_parity.py` exits 1, as α2 expects.
+It reports `[known-dropin]` for the existing project-owned `predone-hook-reify.conf` and
+`[override]` for `fused-memory.service.d/fused-memory-cutover-hold.conf`, and no unit-file drift.
+
+Inputs `audio/jfk.flac` (sha256 matched) and `data/mem0_texts.json` (6000 texts, read-only
+scroll of `fused_dark_factory`) were recreated for the run and are not committed.

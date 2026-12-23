@@ -1,0 +1,189 @@
+# Machine-readable twin of resume-interrupted-tasks-prd.capability-manifest.md
+# Anchors verified against main 8523515f07 (2026-12-13). Cited by symbol.
+# Delivered-check patterns are names each task's description lists as required names.
+prd: plans/resume-interrupted-tasks-prd.md
+schema_version: 1
+signal_leaves:
+- Gate
+tasks:
+- label: T0
+  task_id: 13854
+  title: The main-health-fix pin ahead of the start-first step
+  note: Leo's ruling of 2026-12-13 at gate 10301. Applies to waiting rejoin tasks from the day it lands. Edits scheduler.py, so T1 is serialised behind it.
+  capabilities:
+  - name: tick-phase-order
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._TICK_PHASE_ORDER` the single source of start order; the new phase goes ahead of select_start_first'
+    verdict: PASS
+  - name: start-first-step
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._phase_select_start_first` producer:task-13821 (done)'
+    verdict: PASS
+  - name: shared-dispatch-loop
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._dispatch_first_admitted` the loop the new phase calls; no fifth copy'
+    verdict: PASS
+  - name: main-health-fix-predicate
+    binding: '`grep:orchestrator/src/orchestrator/main_health_fix_owner.py::is_main_health_fix` `grep:shared/src/shared/scheduler_overrides.py::OverrideStore.pin_main_health_fix` who the fix is and how it is pinned'
+    verdict: PASS
+  - name: main-health-fix-phase
+    binding: built here; one phase ahead of select_start_first
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: "'select_main_health_fix'"
+      paths:
+      - orchestrator/src/orchestrator/scheduler.py
+      expect: present
+- label: T1
+  task_id: 13855
+  title: The resume record
+  note: Intermediate; consumed by T2's start-up step. Serialised behind T0 (scheduler.py).
+  capabilities:
+  - name: lock-change-sites
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.handle_blast_radius_expansion` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_uncontested` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.release` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._claim` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._unclaim` the sites one hook must cover'
+    verdict: PASS
+  - name: shutdown-signal
+    binding: '`grep:orchestrator/src/orchestrator/harness.py::Harness.run` Harness._draining is set in the shutdown path before any workflow is cancelled'
+    verdict: PASS
+  - name: resume-record-module
+    binding: built here; orchestrator/src/orchestrator/resume_record.py with its own table
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def take_rows_for_restart
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: resume-record-write
+    binding: built here; the write the scheduler's hook calls
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def record_held
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+- label: T2
+  task_id: 13856
+  title: Restore at start-up
+  note: Intermediate; makes resumed tasks members of the start-first step through their kind. Ships with restart_resume.enabled false.
+  capabilities:
+  - name: restore-entry
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.restore_hold` producer:task-10216 (done); T2 adds the all-or-nothing form'
+    verdict: PASS
+  - name: restored-hold-record
+    binding: '`grep:orchestrator/src/orchestrator/restored_hold.py::RestoredHoldKind` `grep:orchestrator/src/orchestrator/restored_hold.py::RestoredHold` `grep:orchestrator/src/orchestrator/restored_hold.py::start_first_order` the typed record; a waiting kind is a start-first member'
+    verdict: PASS
+  - name: waiting-hold-rule
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.held_task_ids` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.is_actively_held` ruling esc-10216-5, built by task 10216'
+    verdict: PASS
+  - name: startup-steps
+    binding: '`grep:orchestrator/src/orchestrator/harness.py::Harness._reconcile_stranded_at_startup` `grep:orchestrator/src/orchestrator/harness.py::Harness._recover_crashed_tasks` `grep:orchestrator/src/orchestrator/task_ground_truth.py::TaskGroundTruth.recovery_for` `grep:orchestrator/src/orchestrator/run_store.py::RunStore.finish_run` steps 2c and 2d, the fast-restart rule and the unclean-stop signal'
+    verdict: PASS
+  - name: stack-base-ledger
+    binding: '`grep:orchestrator/src/orchestrator/branch_stack.py::StackBaseLedger` the edges a start on queued work was built on'
+    verdict: PASS
+  - name: resume-record
+    binding: producer:T1 upstream
+    verdict: PASS
+  - name: resumed-kind
+    binding: built here; a new RestoredHoldKind value that waits for a start
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: RESUMED = 'resumed'
+      paths:
+      - orchestrator/src/orchestrator/restored_hold.py
+      expect: present
+  - name: summary-event
+    binding: built here; one restart_resume_summary event per start-up
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: restart_resume_summary
+      paths:
+      - orchestrator/src/orchestrator/
+      - shared/src/shared/
+      expect: present
+  - name: restart-resume-config
+    binding: built here; the three keys of section 7
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: max_unclean_stops_without_outcome
+      paths:
+      - orchestrator/src/orchestrator/config.py
+      expect: present
+- label: T3
+  task_id: 13857
+  title: Resumed first, and the release
+  note: Intermediate; depends on task 13826 so a reserve put-back keeps a restored hold.
+  capabilities:
+  - name: dependency-verdict
+    binding: '`grep:orchestrator/src/orchestrator/dependency_verdict.py::deps_verdict` `grep:orchestrator/src/orchestrator/dependency_verdict.py::DepState` `grep:orchestrator/src/orchestrator/dependency_verdict.py::DepsVerdict` three states; UNSATISFIED is the positive evidence; sealed_dependencies names a start on queued work'
+    verdict: PASS
+  - name: empty-candidate-gate
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._phase_empty_candidate_gate` the release phase goes before it'
+    verdict: PASS
+  - name: own-key-rule
+    binding: '`grep:orchestrator/src/orchestrator/lock_table.py::ModuleLockTable._contended` producer:task-10216 (done)'
+    verdict: PASS
+  - name: reserve-put-back
+    binding: '`grep:orchestrator/src/orchestrator/harness.py::Harness._put_back_if_reserve_holds` producer:task-13826 upstream (a dependency of T3)'
+    verdict: PASS
+  - name: resumed-kind
+    binding: producer:T2 upstream
+    verdict: PASS
+  - name: release-phase
+    binding: built here; the per-pass release of resumed holds
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: "'release_resumed_holds'"
+      paths:
+      - orchestrator/src/orchestrator/scheduler.py
+      expect: present
+- label: T4
+  task_id: 13858
+  title: The alert and the count
+  note: Intermediate; the last code task before the gate.
+  capabilities:
+  - name: rejoin-wait-shape
+    binding: '`grep:orchestrator/src/orchestrator/rejoin_wait.py::RejoinWaitPass` `grep:orchestrator/src/orchestrator/harness.py::Harness._run_rejoin_wait_pass` the periodic service shape the alert follows'
+    verdict: PASS
+  - name: outcome-sites
+    binding: '`grep:orchestrator/src/orchestrator/mcp/plan_tools.py` `grep:orchestrator/src/orchestrator/merge_lane/intake.py` a finished step (the mark_step_done tool) and a queued merge; the verify and review results are in workflow.py'
+    verdict: PASS
+  - name: resume-record
+    binding: producer:T1 upstream
+    verdict: PASS
+  - name: hold-alert
+    binding: built here; the alert's escalation is filed under its own agent role
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: harness-restart-resume-wait
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: outcome-hooks
+    binding: built here; every outcome site resets the count
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: \.record_outcome\(
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+- label: Gate
+  task_id: 13859
+  title: 'Human gate: switch restart-resume on and read two restarts'
+  note: Signal leaf. A human gate; it fires when T4 is done, and the switch waits for every orchestrator to run T0 to T4.
+  capabilities:
+  - name: restart-resume-shipped
+    binding: producer:T4 upstream
+    verdict: PASS
+  - name: two-restart-readout
+    binding: built here; the report of section 9 for two restarts, then Leo's ruling
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: A human reading of two live restarts; no mechanical check expresses it.

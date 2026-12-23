@@ -18,8 +18,8 @@ Covered surfaces:
     (briefing.py)
   - ``_plan()`` threading the detector into the architect briefing (workflow.py)
   - ``_execute_iterations`` emitting ``phase_skipped(phase='execute')`` and an
-    honest ``agent='architect', event='execute_skipped'`` iteration-log entry
-    when nothing is pending (workflow.py)
+    ``ExecuteSkipped`` iteration-log entry (``kind: execute_skipped``, no
+    agent label) when nothing is pending (workflow.py)
 
 Boundary tests from the PRD:
 
@@ -39,18 +39,21 @@ to an agent): real temp git repo, real ``GitOps``, a real worktree from
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
+from _iteration_log_fixtures import disk_lines, write_raw_lines
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ExecuteSkipped, ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Shared real-git scaffolding (pre-1)
@@ -59,19 +62,7 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
-    return repo
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'lib.py').write_text('x = 1\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial'], cwd=repo)
+    return seed_repo(tmp_path / 'repo', LIB_VARIABLE_SEED)
 
 
 @pytest.fixture
@@ -201,7 +192,7 @@ _MARK_COMMITTED = 'mcp__plan-tools__mark_step_committed'
 
 class TestArchitectCanReachMarkStepCommitted:
     def test_architect_is_granted_mark_step_committed(self):
-        from orchestrator.agents.roles import ARCHITECT  # noqa: PLC0415
+        from orchestrator.agents.roles import ARCHITECT
 
         assert _MARK_COMMITTED in ARCHITECT.allowed_tools, (
             f'ARCHITECT.allowed_tools omits {_MARK_COMMITTED!r} — the backend '
@@ -218,13 +209,13 @@ class TestArchitectCanReachMarkStepCommitted:
         with a description tag claiming committed provenance would defeat the
         whole TDD bookkeeping.
         """
-        from orchestrator.agents.roles import IMPLEMENTER  # noqa: PLC0415
+        from orchestrator.agents.roles import IMPLEMENTER
 
         assert _MARK_COMMITTED not in IMPLEMENTER.allowed_tools
         assert 'mcp__plan-tools__mark_step_done' in IMPLEMENTER.allowed_tools
 
     def test_debugger_is_not_granted_mark_step_committed(self):
-        from orchestrator.agents.roles import DEBUGGER  # noqa: PLC0415
+        from orchestrator.agents.roles import DEBUGGER
 
         assert _MARK_COMMITTED not in DEBUGGER.allowed_tools
 
@@ -236,7 +227,7 @@ class TestArchitectCanReachMarkStepCommitted:
         ``plan_tools`` family; asserted here too so a grant added without the
         family declaration fails in this suite as well.
         """
-        from orchestrator.agents.roles import ARCHITECT  # noqa: PLC0415
+        from orchestrator.agents.roles import ARCHITECT
 
         assert 'plan_tools' in ARCHITECT.mcp_families
 
@@ -249,7 +240,7 @@ class TestGrantedToolActuallyExists:
         Mirrors the registration assertion at test_plan_tools_server.py:1089 —
         an allowlist entry for a non-existent tool is a silent dead grant.
         """
-        from orchestrator.mcp import plan_tools  # noqa: PLC0415
+        from orchestrator.mcp import plan_tools
 
         artifacts = TaskArtifacts(tmp_path)
         artifacts.init('42', 'X', 'desc', base_commit='base')
@@ -343,18 +334,21 @@ class TestDetectCommittedBranchWork:
 
         assert await workflow._detect_committed_branch_work() == []
 
-    async def test_unset_base_commit_returns_empty(
+    async def test_unset_stored_base_still_lists_only_the_branch_s_commit(
         self, config, git_ops, task_assignment,
     ):
+        """The fork point bounds the range, so main's 'Initial' is excluded."""
         wt_info = await git_ops.create_worktree(task_assignment.task_id)
         wt = wt_info.path
         workflow, artifacts = _make_workflow(config, git_ops, task_assignment, wt)
         artifacts.update_base_commit('')
 
         (wt / 'impl.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'feat: GREEN — x')
+        sha = await git_ops.commit(wt, 'feat: GREEN — x')
 
-        assert await workflow._detect_committed_branch_work() == []
+        assert await workflow._detect_committed_branch_work() == [
+            {'sha': sha, 'subject': 'feat: GREEN — x'},
+        ]
 
     @pytest.mark.parametrize('missing', ['worktree', 'git_ops', 'artifacts'])
     async def test_missing_collaborator_returns_empty(
@@ -398,7 +392,7 @@ class TestDetectCommittedBranchWork:
 @pytest.fixture
 def briefing_assembler(tmp_path: Path):
     """Real BriefingAssembler, mirroring test_briefing.py's construction."""
-    from orchestrator.agents.briefing import BriefingAssembler  # noqa: PLC0415
+    from orchestrator.agents.briefing import BriefingAssembler
 
     return BriefingAssembler(OrchestratorConfig(
         project_root=tmp_path,
@@ -534,7 +528,7 @@ class TestArchitectPromptCommittedWorkSection:
         long-lived branch, and the section's protocol asks for one
         ``git show`` per bullet. Cap it, and make the truncation VISIBLE
         (no-silent-caps norm)."""
-        from orchestrator.agents.briefing import COMMIT_BULLET_LIMIT  # noqa: PLC0415
+        from orchestrator.agents.briefing import COMMIT_BULLET_LIMIT
 
         overflow = 7
         commits = [
@@ -577,7 +571,7 @@ class TestCommitBulletHelper:
     """
 
     def test_renders_abbreviated_sha_and_subject(self):
-        from orchestrator.agents.briefing import _format_commit_bullets  # noqa: PLC0415
+        from orchestrator.agents.briefing import _format_commit_bullets
 
         assert _format_commit_bullets(_COMMITTED_WORK) == (
             f"- `{_SHA_A[:12]}` — feat: GREEN — the thing\n"
@@ -585,7 +579,7 @@ class TestCommitBulletHelper:
         )
 
     def test_unlimited_by_default(self):
-        from orchestrator.agents.briefing import _format_commit_bullets  # noqa: PLC0415
+        from orchestrator.agents.briefing import _format_commit_bullets
 
         commits = [{'sha': f'{i:040x}', 'subject': f's{i}'} for i in range(200)]
 
@@ -593,7 +587,7 @@ class TestCommitBulletHelper:
         assert 'more commit(s)' not in _format_commit_bullets(commits)
 
     def test_limit_truncates_head_first_and_names_the_remainder(self):
-        from orchestrator.agents.briefing import _format_commit_bullets  # noqa: PLC0415
+        from orchestrator.agents.briefing import _format_commit_bullets
 
         rendered = _format_commit_bullets(_COMMITTED_WORK, limit=1)
 
@@ -614,11 +608,11 @@ class TestCommitBulletHelper:
 
 
 def _make_plan_workflow(tmp_path: Path) -> tuple[TaskWorkflow, AsyncMock]:
-    from unittest.mock import AsyncMock as _AsyncMock  # noqa: PLC0415
+    from unittest.mock import AsyncMock as _AsyncMock
 
-    from _orch_helpers import pydantic_spec  # noqa: PLC0415
-    from _workflow_helpers import invoke_stub_awaiting_builder  # noqa: PLC0415
-    from shared.cli_invoke import AgentResult  # noqa: PLC0415
+    from _orch_helpers import pydantic_spec
+    from _workflow_helpers import invoke_stub_awaiting_builder
+    from shared.cli_result import AgentResult
 
     assignment = MagicMock()
     assignment.task_id = '3033'
@@ -752,6 +746,7 @@ def _write_plan(artifacts: TaskArtifacts, workflow: TaskWorkflow) -> None:
         ],
         'steps': [dict(s) for s in _PLAN_STEPS],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     workflow.plan = artifacts.read_plan()
 
@@ -873,6 +868,7 @@ class TestA1PartiallyCommittedPlanStillRunsExecute:
             'prerequisites': [],
             'steps': [dict(s) for s in _PLAN_STEPS],
         })
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
 
         (wt / 'red.py').write_text('def test_x(): assert True\n')
@@ -887,7 +883,7 @@ class TestA1PartiallyCommittedPlanStillRunsExecute:
         invoke, build_implementer_prompt = _stub_execute_collaborators(workflow)
 
         async def _mark_pending_done(_role, build_prompt, *_args, **_kwargs):
-            from shared.cli_invoke import AgentResult  # noqa: PLC0415
+            from shared.cli_result import AgentResult
 
             await build_prompt()
             artifacts.update_step_status('step-2', 'done', 'impl-commit-sha')
@@ -924,8 +920,8 @@ class TestA1PartiallyCommittedPlanStillRunsExecute:
 # ---------------------------------------------------------------------------
 #
 # Why an iteration-log entry is REQUIRED, not cosmetic: _has_prior_implementation
-# (workflow.py:11156) requires BOTH SHA divergence AND at least one
-# _iteration_entry_is_work entry, and the merge-phase guard _recover_before_merge
+# requires BOTH SHA divergence AND at least one work entry (an entry whose kind
+# derives is_work=True), and the merge-phase guard _recover_before_merge
 # uses the iteration-log-only fallback (wt_head=None). An all-committed plan
 # writes zero implementer/debugger/judge entries, so without an entry of its own
 # γ would make an already-landed branch resolve has_work=False and REFUSE to
@@ -956,46 +952,48 @@ class TestSkippedExecuteWritesDurableLogEntry:
         assert outcome == WorkflowOutcome.DONE
         return workflow, artifacts, green_sha
 
-    async def test_writes_one_honest_architect_execute_skipped_entry(
+    async def test_writes_one_execute_skipped_entry_of_its_own_kind(
         self, config, git_ops, task_assignment,
     ):
-        """An HONEST label, not a forged implementer entry.
+        """An entry of its own kind, not a forged implementer entry.
 
-        Forging ``agent='implementer'`` would pass the existing classifier with
-        zero code change but would assert in the durable record that an
-        implementer ran when none did — corrupting the very log the reconciler
-        and future architects read.
+        Forging an implementer round would assert in the durable record that
+        an implementer ran when none did — corrupting the very log the
+        reconciler and future architects read. The line names what happened
+        (``kind: execute_skipped``) and carries no agent label at all.
         """
         _workflow, artifacts, _sha = await self._run_all_committed(
             config, git_ops, task_assignment,
         )
 
-        entries, corrupted = artifacts.read_iteration_log()
+        entries, corrupted = artifacts.read_iteration_entries()
 
         assert corrupted == []
         assert len(entries) == 1, (
             f'Expected exactly one iteration-log entry, got {entries}'
         )
         entry = entries[0]
-        assert entry['agent'] == 'architect'
-        assert entry['event'] == 'execute_skipped'
-        assert set(entry['steps_completed']) == {'pre-1', 'step-1', 'step-2'}
-        assert entry['committed'] is True
-        assert entry['source'] == 'orchestrator'
+        assert isinstance(entry, ExecuteSkipped)
+        assert set(entry.steps_completed) == {'pre-1', 'step-1', 'step-2'}
+        assert entry.is_work is True
+        [line] = disk_lines(artifacts)
+        assert (line['kind'], line['source'], line['is_work']) == (
+            'execute_skipped', 'orchestrator', True,
+        )
+        assert 'agent' not in line
 
     async def test_entry_counts_as_work_so_merge_recovery_still_fires(
         self, config, git_ops, task_assignment,
     ):
-        """The entry must satisfy _iteration_entry_is_work AND, with a real
-        diverged HEAD, _has_prior_implementation."""
-        from orchestrator.workflow import _iteration_entry_is_work  # noqa: PLC0415
-
+        """The entry must read back as a work entry AND, with a real diverged
+        HEAD, satisfy _has_prior_implementation."""
         workflow, artifacts, head_sha = await self._run_all_committed(
             config, git_ops, task_assignment,
         )
-        entries, _ = artifacts.read_iteration_log()
+        entries, _ = artifacts.read_iteration_entries()
 
-        assert _iteration_entry_is_work(entries[0]) is True
+        assert isinstance(entries[0], ExecuteSkipped)
+        assert entries[0].is_work is True
 
         # SHA-primary path: real diverged HEAD + the log entry ⇒ has_work.
         assert head_sha != artifacts.read_base_commit(), 'Setup: HEAD must diverge'
@@ -1005,41 +1003,50 @@ class TestSkippedExecuteWritesDurableLogEntry:
 
 
 class TestClassifierExtensionOpensNoFalseDoneHole:
-    """The new architect clause must be narrow: BOTH the event name AND a
+    """The execute-skip work rule must be narrow: BOTH the event name AND a
     non-empty steps_completed are required, and the pre-existing
-    ``committed is False`` early-return still applies."""
+    ``committed is False`` early-return still applies.
+
+    Each case seeds one untagged orchestrator line (the shape the writer
+    produced before task 9178) and reads its ``is_work`` back through
+    ``read_iteration_entries``."""
 
     @staticmethod
-    def _is_work(entry: dict) -> bool:
-        from orchestrator.workflow import _iteration_entry_is_work  # noqa: PLC0415
+    def _is_work(tmp_path: Path, line: dict) -> bool:
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init('42', 'X', 'd')
+        write_raw_lines(artifacts, {'source': 'orchestrator'} | line)
+        (entry,), corrupted = artifacts.read_iteration_entries()
+        assert corrupted == []
+        return entry.is_work
 
-        return _iteration_entry_is_work(entry)
-
-    def test_architect_execute_skipped_with_no_steps_is_not_work(self):
-        assert self._is_work({
+    def test_architect_execute_skipped_with_no_steps_is_not_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'architect', 'event': 'execute_skipped',
             'steps_completed': [], 'committed': True,
         }) is False
 
-    def test_architect_execute_skipped_uncommitted_is_not_work(self):
-        assert self._is_work({
+    def test_architect_execute_skipped_uncommitted_is_not_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'architect', 'event': 'execute_skipped',
             'steps_completed': ['step-1'], 'committed': False,
         }) is False
 
-    def test_architect_entry_with_other_event_is_not_work(self):
-        assert self._is_work({
+    def test_architect_entry_with_other_event_is_not_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'architect', 'event': 'plan_written',
             'steps_completed': ['step-1'], 'committed': True,
         }) is False
 
-    def test_zero_work_implementer_entry_stays_not_work(self):
-        assert self._is_work({
+    def test_zero_work_implementer_entry_stays_not_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'implementer', 'steps_completed': [],
         }) is False
 
-    def test_debugger_entry_stays_work(self):
-        assert self._is_work({
+    def test_debugger_entry_stays_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'debugger', 'steps_completed': [],
         }) is True
 
@@ -1089,7 +1096,7 @@ class TestA1VerifyRemainsTheGate:
         requires a PRIOR passing workflow_verify recorded at the EXACT tip — a
         condition a falsely pre-satisfied branch cannot meet.
         """
-        from orchestrator.verify_checkpoint import (  # noqa: PLC0415
+        from orchestrator.verify_checkpoint import (
             green_checkpoint_at_tip,
         )
 
@@ -1139,13 +1146,14 @@ class TestA1VerifyRemainsTheGate:
 #
 # Review blocker (robustness / false-DONE at workflow.py:6193): the entry's
 # steps_completed is derived purely from `status == 'done'` and ignores
-# `commit` entirely. α's authoring-time guard `_sha_exists_on_branch`
-# (mcp/plan_tools.py:514) is `git merge-base --is-ancestor <sha> HEAD`, which
+# `commit` entirely. α's authoring-time guard
+# (orchestrator/mcp/branch_probes.py::sha_exists_on_branch) is
+# `git merge-base --is-ancestor <sha> HEAD`, which
 # is satisfied by `base_commit` ITSELF and by every main ancestor below base.
 # An architect can therefore pre-satisfy every step against base-reachable
 # shas on a branch carrying ZERO commits beyond base and still get a
-# `committed: True` work entry — which _iteration_entry_is_work classifies as
-# real work, which lets _recover_before_merge resolve has_work=True and
+# work entry — an ExecuteSkipped naming steps derives is_work=True — which
+# lets _recover_before_merge resolve has_work=True and
 # recovery-DONE a branch that implemented nothing.
 #
 # The fix belongs at the WRITER: only ids whose recorded commit is a genuine
@@ -1185,6 +1193,7 @@ def _write_steps_plan(
         'prerequisites': [dict(p) for p in (prerequisites or [])],
         'steps': [dict(s) for s in steps],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     workflow.plan = artifacts.read_plan()
 
@@ -1207,10 +1216,19 @@ def _skip_event(workflow: TaskWorkflow) -> dict:
     return skips[0]
 
 
-def _skipped_entries(artifacts: TaskArtifacts) -> list[dict]:
-    entries, corrupted = artifacts.read_iteration_log()
+def _skipped_entries(artifacts: TaskArtifacts) -> list[ExecuteSkipped]:
+    """The ExecuteSkipped entries, each asserted to be a tagged line with no agent label."""
+    entries, corrupted = artifacts.read_iteration_entries()
     assert corrupted == []
-    return [e for e in entries if e.get('event') == 'execute_skipped']
+    skipped = [e for e in entries if isinstance(e, ExecuteSkipped)]
+    lines = [line for line in disk_lines(artifacts) if line.get('kind') == 'execute_skipped']
+    assert len(lines) == len(skipped), (
+        f'every execute-skip entry must be written tagged; lines={disk_lines(artifacts)}'
+    )
+    for line, entry in zip(lines, skipped, strict=True):
+        assert 'agent' not in line
+        assert line['is_work'] is entry.is_work
+    return skipped
 
 
 @pytest.mark.asyncio
@@ -1234,11 +1252,11 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
     ):
         """WHY status alone is insufficient: α's guard is reachability-only.
 
-        If α's ``_sha_exists_on_branch`` is ever tightened to REJECT
+        If α's ``branch_probes.sha_exists_on_branch`` is ever tightened to REJECT
         base-reachable shas, this assertion fails loudly and the writer-side
         filter below can be revisited rather than silently kept forever.
         """
-        from orchestrator.mcp import plan_tools  # noqa: PLC0415
+        from orchestrator.mcp import branch_probes
 
         await _advance_main(config, 'below_base')
         _rc, below_base_sha, _err = await _run(
@@ -1246,13 +1264,13 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
         )
         wt_info = await git_ops.create_worktree(task_assignment.task_id)
 
-        assert plan_tools._sha_exists_on_branch(
+        assert branch_probes.sha_exists_on_branch(
             wt_info.path, wt_info.base_commit,
         ) is True, 'PREMISE: the guard admits base_commit itself'
-        assert plan_tools._sha_exists_on_branch(
+        assert branch_probes.sha_exists_on_branch(
             wt_info.path, below_base_sha,
         ) is True, 'PREMISE: the guard admits arbitrary main ancestors below base'
-        assert plan_tools._sha_exists_on_branch(
+        assert branch_probes.sha_exists_on_branch(
             wt_info.path, _ABSENT_SHA,
         ) is False, 'PREMISE: the guard does reject a non-existent sha'
 
@@ -1425,7 +1443,7 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
         assert _skip_event(workflow)['data']['committed_step_ids'] == ['step-1']
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1
-        assert entries[0]['steps_completed'] == ['step-1']
+        assert entries[0].steps_completed == ('step-1',)
 
     # -- (e) MIXED plan ----------------------------------------------------
 
@@ -1464,13 +1482,12 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1, f'Expected exactly one entry, got {entries}'
         entry = entries[0]
-        assert entry['agent'] == 'architect'
-        assert entry['steps_completed'] == ['step-good']
-        assert 'step-base' not in entry['steps_completed'], (
+        assert entry.steps_completed == ('step-good',)
+        assert 'step-base' not in entry.steps_completed, (
             'A base-reachable sha is not beyond-base work'
         )
-        assert 'step-bare' not in entry['steps_completed']
-        assert entry['committed'] is True
+        assert 'step-bare' not in entry.steps_completed
+        assert entry.is_work is True
 
     # -- (f) FAIL-CLOSED on a detector failure -----------------------------
 
@@ -1552,8 +1569,8 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
         }
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1
-        assert set(entries[0]['steps_completed']) == {'pre-1', 'step-1', 'step-2'}
-        assert entries[0]['committed'] is True
+        assert set(entries[0].steps_completed) == {'pre-1', 'step-1', 'step-2'}
+        assert entries[0].is_work is True
         assert workflow._has_prior_implementation(wt_head=None).has_work is True
 
 
@@ -1572,7 +1589,7 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
 # On that path the steps were completed by an IMPLEMENTER, so the authoring-time
 # 'pre-satisfied via mark_step_committed' summary would be a false statement in
 # the durable record the reconciler and future architects read — the same harm
-# the honest 'architect' (not forged 'implementer') label avoids — and would
+# its own entry kind (not a forged implementer round) avoids — and would
 # re-list step ids the implementer entries already attribute, once per review
 # cycle. The merge-recovery motivation is already satisfied there by those
 # earlier work entries, so nothing is written; the fallback (a log with no work
@@ -1612,11 +1629,10 @@ class TestSkippedExecuteAtReEntry:
             config, git_ops, task_assignment,
         )
         # An earlier EXECUTE pass that really did the work.
-        artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer',
-            'steps_completed': ['step-1', 'step-2'], 'committed': True,
-            'summary': 'implemented both steps', 'source': 'orchestrator',
-        })
+        artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_completed=('step-1', 'step-2'), committed=True,
+            summary='implemented both steps',
+        ))
         workflow.metrics.execute_iterations = 2
 
         outcome = await workflow._execute_iterations()
@@ -1643,11 +1659,9 @@ class TestSkippedExecuteAtReEntry:
             config, git_ops, task_assignment,
         )
         # Non-empty log, but the zero-work implementer shape — not work.
-        artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer',
-            'steps_completed': [], 'committed': True,
-            'summary': 'no steps completed', 'source': 'orchestrator',
-        })
+        artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, committed=True, summary='no steps completed',
+        ))
         workflow.metrics.execute_iterations = 3
 
         outcome = await workflow._execute_iterations()
@@ -1657,13 +1671,13 @@ class TestSkippedExecuteAtReEntry:
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1, f'Expected the fallback entry, got {entries}'
         entry = entries[0]
-        assert entry['iteration'] == 3
-        assert set(entry['steps_completed']) == {'step-1', 'step-2'}
-        assert 'authoring time' not in entry['summary'], (
+        assert entry.iteration == 3
+        assert set(entry.steps_completed) == {'step-1', 'step-2'}
+        assert 'authoring time' not in entry.summary, (
             'The re-entry path must not claim authoring-time pre-satisfaction'
         )
-        assert 'mark_step_committed' not in entry['summary']
-        assert 're-entry' in entry['summary']
+        assert 'mark_step_committed' not in entry.summary
+        assert 're-entry' in entry.summary
         assert workflow._has_prior_implementation(wt_head=None).has_work is True
 
     async def test_authoring_path_keeps_the_pre_satisfied_summary(
@@ -1680,7 +1694,7 @@ class TestSkippedExecuteAtReEntry:
         assert _skip_event(workflow)['data']['execute_iterations'] == 0
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1
-        assert entries[0]['summary'] == (
+        assert entries[0].summary == (
             'EXECUTE skipped — every plan step pre-satisfied at authoring time '
             'via mark_step_committed'
         )

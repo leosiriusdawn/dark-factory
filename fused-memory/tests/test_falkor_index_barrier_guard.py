@@ -1,5 +1,5 @@
 """Migration guard: every live-index test module must route through the shared
-``_fm_helpers.await_index_operational`` barrier — and may not re-fork it.
+``_fm_falkor_live.await_index_operational`` barrier — and may not re-fork it.
 
 Task 3377. FalkorDB builds indices **asynchronously**, so a test that queries
 an index immediately after creating it can silently succeed for a query the
@@ -29,7 +29,8 @@ barrier and this guard fails on the next run, with no edit here required.
 
 Selection criterion (the intersection the task verified by hand):
   1. contains a **string constant** matching ``CREATE INDEX`` /
-     ``createNodeIndex`` — i.e. it creates an index; and
+     ``CREATE FULLTEXT INDEX`` / ``createNodeIndex`` — i.e. it creates an
+     index; and
   2. contains a real **call** to ``select_graph(...)``, or to
      ``_falkor_index_live.scratch_graphs(...)``, which calls ``select_graph`` on
      the module's behalf — i.e. it drives a live FalkorDB graph rather than a
@@ -57,7 +58,7 @@ of quietly passing zero modules.
 
 AST (not string grep) for the assertions themselves so a docstring or comment
 that merely *describes* the barrier — e.g. "see
-_fm_helpers.await_index_operational" — cannot satisfy the check; only real
+_fm_falkor_live.await_index_operational" — cannot satisfy the check; only real
 ImportFrom / Call / FunctionDef nodes count. The parse and node-search
 machinery is shared with the sibling guards via ``_ast_guard``
 (``parse_python_module`` / ``calls_named`` / ``imported_names_from``), so the
@@ -78,19 +79,23 @@ import re
 
 import pytest
 from _ast_guard import calls_named, imported_names_from, parse_python_module
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 TESTS_ROOT = pathlib.Path(__file__).parent
 SELF = pathlib.Path(__file__).resolve()
 
-HELPERS_MODULE = '_fm_helpers'
+HELPERS_MODULE = '_fm_falkor_live'
 BARRIER = 'await_index_operational'
 # The pre-extraction private spelling (task 3334) must not come back either.
 LOCAL_FORKS = {BARRIER, f'_{BARRIER}'}
 
-# Criterion (1): the module issues an index-creating statement. Matches both
-# the range form (`CREATE INDEX FOR (n:Entity) ON (n.name)`) and the fulltext
+# Criterion (1): the module issues an index-creating statement. Matches the
+# range form (`CREATE INDEX FOR (n:Entity) ON (n.name)`), the fulltext DDL
+# (`CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name)`) and the fulltext
 # procedure (`CALL db.idx.fulltext.createNodeIndex(...)`).
-_INDEX_CREATION = re.compile(r'CREATE\s+INDEX|createNodeIndex', re.IGNORECASE)
+_INDEX_CREATION = re.compile(r'CREATE\s+(?:FULLTEXT\s+)?INDEX|createNodeIndex', re.IGNORECASE)
 # Criterion (2): the module drives a live FalkorDB graph, directly or through
 # the shared scratch-graph helper. Also the text prefilter — see the module
 # docstring for why that is safe.
@@ -183,6 +188,20 @@ class TestDiscoveryItself:
         )
         assert [p.name for p in _discover_live_index_modules(tmp_path)] == [
             'test_helper_route.py'
+        ]
+
+    def test_a_fulltext_ddl_literal_puts_a_module_in_scope(self, tmp_path):
+        (tmp_path / 'test_fulltext_ddl.py').write_text(
+            'from _falkor_index_live import scratch_graphs\n'
+            '\n'
+            '\n'
+            'async def build():\n'
+            "    async with scratch_graphs('x') as make:\n"
+            "        name, graph = make('y')\n"
+            "        await graph.query('CREATE FULLTEXT INDEX FOR (n:E) ON (n.f)')\n"
+        )
+        assert [p.name for p in _discover_live_index_modules(tmp_path)] == [
+            'test_fulltext_ddl.py'
         ]
 
     def test_a_module_only_mentioning_the_scratch_helper_is_not_discovered(self, tmp_path):

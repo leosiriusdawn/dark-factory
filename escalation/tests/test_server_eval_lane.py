@@ -16,12 +16,15 @@ from unittest.mock import AsyncMock
 import pytest
 from _escalation_http import escalation_http_call
 from _escalation_seed import seed_escalation
-from _filing_tools import call_blocker, call_info
+from _filing_tools import call_blocker, call_info, call_promote
+from fastmcp import FastMCP
 
 from escalation.action_effects import WORKFLOW_NONE, effect_for
-from escalation.models import Escalation
+from escalation.models import ResolutionEvent
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
+
+pytestmark = pytest.mark.medium
 
 ADV_FIXTURE_ID = 'df_task_2430_adv_plan'
 SHADOW_FIXTURE_ID = 'shadow_5383_01JCELL'
@@ -45,7 +48,7 @@ def _server(
     *,
     status: str | None = 'in-progress',
     claimant: str | None = 'run-live',
-) -> tuple[object, AsyncMock, AsyncMock]:
+) -> tuple[FastMCP, AsyncMock, AsyncMock]:
     status_lookup = AsyncMock(return_value=status)
     claimant_lookup = AsyncMock(return_value=claimant)
     server = create_server(
@@ -118,15 +121,16 @@ class TestContainedDispositionIsCloseOnly:
     async def test_resolve_callback_sees_a_no_effect_action(
         self, queue, task_id, worktree
     ):
-        seen: list[Escalation] = []
+        seen: list[ResolutionEvent] = []
         queue.set_resolve_callback(seen.append)
         server, _, _ = _server(queue)
 
         await call_blocker(server, task_id=task_id, worktree=worktree, **_FILING)
 
         assert len(seen) == 1
-        assert seen[0].resolution_action == 'close_only'
-        effect = effect_for(seen[0].resolution_action, seen[0].level, seen[0].category)
+        rec = seen[0].record
+        assert rec.resolution_action == 'close_only'
+        effect = effect_for(rec.resolution_action, rec.level, rec.category)
         assert effect is not None
         assert effect.workflow_disposition == WORKFLOW_NONE
 
@@ -216,11 +220,6 @@ class TestProductionFilingsStillQueue:
         assert [e.id for e in queue.get_pending()] == [result['id']]
 
 
-async def _promote(server, **kwargs: Any) -> dict[str, Any]:
-    tool = await server.get_tool('promote_to_l2')
-    return await tool.fn(**kwargs)
-
-
 def _promote_args(task_id: str, member_ids: list[str], root_cause: str) -> dict[str, Any]:
     return {
         'task_id': task_id,
@@ -251,7 +250,7 @@ class TestPromoteToL2RefusesEvalLane:
         files_before = _queue_files(queue)
         member_before = queue.get(member.id).to_dict()
 
-        result = await _promote(
+        result = await call_promote(
             server,
             **_promote_args(
                 task_id,
@@ -269,14 +268,14 @@ class TestPromoteToL2RefusesEvalLane:
     async def test_eval_lane_promote_never_folds_into_a_production_l2(self, queue):
         server = create_server(queue, startup_sweep=False)
         prod_member = seed_escalation(queue, level=1, task_id='3096')
-        created = await _promote(
+        created = await call_promote(
             server, **_promote_args('3096', [prod_member.id], 'shared-root-cause')
         )
         assert created['status'] == 'created', created
         prod_l2_before = queue.get(created['id'])
         eval_member = seed_escalation(queue, level=1, task_id=ADV_FIXTURE_ID)
 
-        result = await _promote(
+        result = await call_promote(
             server, **_promote_args(ADV_FIXTURE_ID, [eval_member.id], 'shared-root-cause')
         )
 
@@ -299,7 +298,7 @@ class TestPromoteToL2RefusesEvalLane:
         eval_member = seed_escalation(queue, level=1, **eval_member_fields)
         files_before = _queue_files(queue)
 
-        result = await _promote(
+        result = await call_promote(
             server,
             **_promote_args('3096', [prod_member.id, eval_member.id], 'mixed-cluster'),
         )
@@ -312,14 +311,14 @@ class TestPromoteToL2RefusesEvalLane:
     async def test_eval_lane_member_never_folds_into_a_production_l2(self, queue):
         server = create_server(queue, startup_sweep=False)
         prod_member = seed_escalation(queue, level=1, task_id='3096')
-        created = await _promote(
+        created = await call_promote(
             server, **_promote_args('3096', [prod_member.id], 'shared-root-cause')
         )
         assert created['status'] == 'created', created
         prod_l2_before = queue.get(created['id'])
         eval_member = seed_escalation(queue, level=1, task_id=ADV_FIXTURE_ID)
 
-        result = await _promote(
+        result = await call_promote(
             server, **_promote_args('3096', [eval_member.id], 'shared-root-cause')
         )
 
@@ -334,7 +333,7 @@ class TestPromoteToL2RefusesEvalLane:
         server = create_server(queue, startup_sweep=False)
         member = seed_escalation(queue, level=1, task_id=task_id)
 
-        result = await _promote(
+        result = await call_promote(
             server, **_promote_args(task_id, [member.id], f'production-cause-{task_id}')
         )
 
@@ -360,3 +359,29 @@ class TestPromoteToL2RefusesEvalLane:
         )
 
         assert result.get('code') == 'level_forbidden', result
+
+
+class TestContainedKeepsTheFilingAsFiled:
+    """Boundary row 1's contained branch: a non-sentinel critical at level 1 is not downgraded."""
+
+    @pytest.mark.asyncio
+    async def test_a_non_sentinel_critical_at_level_1_is_contained_as_filed(self, queue, caplog):
+        server, _, claimant_lookup = _server(queue, claimant='run-live')
+        with caplog.at_level('WARNING', logger='escalation.filing'):
+            result = await call_blocker(
+                server, task_id=ADV_FIXTURE_ID, severity='critical', level=1, **_FILING,
+            )
+        # No downgrade happens to a contained filing, so none is logged.
+        assert not [r for r in caplog.records if 'Downgraded severity' in r.getMessage()]
+        assert set(result) == {'id', 'status', 'resolution', 'resolved_by', 'level', 'action'}
+        assert result['id'].startswith(f'esc-{ADV_FIXTURE_ID}-')
+        assert (result['status'], result['resolved_by'], result['level'], result['action']) == (
+            'resolved', CONTAINMENT_RESOLVER, 1, 'terminate_cleanly',
+        )
+        _assert_contained(queue, result, f'fixture-task-id:{ADV_FIXTURE_ID}')
+        record = queue.get(result['id'])
+        assert record is not None
+        assert (record.severity, record.level) == ('critical', 1)
+        assert record.original_severity is None
+        assert record.filing_claimant_run_id is None
+        claimant_lookup.assert_not_awaited()

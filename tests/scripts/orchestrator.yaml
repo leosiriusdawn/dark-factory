@@ -86,8 +86,8 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 # test_skills_py_ruff_probe_is_collected_by_a_registered_module_config_test_command
 # fails if that happens. It deliberately does NOT assert that THIS config is
 # the carrier — scripts/orchestrator.yaml's test_command collects tests/scripts/
-# too, and task 3383's pending dedupe-by-command fix will legitimately change
-# that arrangement — only that SOME registered module config still carries it.
+# too, and a full-breadth pass now runs it only under this leg (task 5280) —
+# only that SOME registered module config still carries it.
 #
 # That is only HALF the gate, and the other half is not this config's to keep:
 # collecting the probe's PATH is worthless if the probe stops globbing skills/.
@@ -119,49 +119,20 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 # at this suite" was FALSE in its first clause, which is precisely the coverage
 # gap task 3460 closed.
 #
-# THE COST SURVIVES, in narrowed form. `scripts` and `tests/scripts` both still
-# run tests/scripts/ under a full verify, so THIS suite still executes twice —
-# only the second command is now a superset rather than a copy. Both legs run it
-# parallel, so the duplicated work is one parallel run of this suite: see the
-# PARALLEL runs in the MEASUREMENT PROVENANCE block below. The two dedupe layers
-# still each miss it for a different reason, cited by SYMBOL rather than by
-# file:line: the pins this block previously carried (verify.py:4735,
-# workflow.py:3558) were BOTH
-# stale at the time of writing — run_full_verification had drifted ~510 lines
-# and `seen[mc.prefix]` ~100, and each pin landed on unrelated code, so the
-# rot was compounding exactly as scripts/orchestrator.yaml's LINT block records
-# for its own inherited pins.
-#
-#   * verify.run_full_verification asyncio.gathers over module_configs.values()
-#     with NO dedupe by command, so on every review checkpoint,
-#     run_main_tip_sweep and merge full-verify, `scripts` and `tests/scripts`
-#     both collect tests/scripts/ CONCURRENTLY in one worktree — two pytest
-#     processes sharing the worktree-root .pytest_cache and
-#     tests/scripts/__pycache__.
-#   * workflow._resolve_module_configs dedupes by `mc.prefix` (`seen[mc.prefix]
-#     = mc`), not by command, so a SCOPED verify whose touched files span both
-#     scripts/ and tests/scripts/ also runs it twice.
-#
-# That cuts against this file's own premise — the 1000s budget below is sized
-# for a 2.91x run-to-run spread attributed to host oversubscription, and
-# duplicate execution is itself a contributor to that oversubscription.
-#   CORRECTED IN PLACE (task 4320): this paragraph said "the 600s budget below
-#   ... a ~39% run-to-run spread". Both figures moved when the suite was
-#   re-measured — the budget to 1000s and the measured band to 2.91x
-#   (136.37s -> 397.47s on byte-identical input) — and the point they support is
-#   unchanged and now stronger, not weaker.
-#
-# OWNED BY TASK 3383, not by this file and not by task 3460. It is documented
-# rather than fixed because the real fix is a dedupe-by-command guard in
-# run_full_verification — production code of a different class from a yaml
-# command edit, and outside the locks of every task that has touched these two
-# configs. Note 3383's own framing ("BYTE-IDENTICAL test_commands") is now
-# STALE while its substance is unchanged: the duplication is a property of two
-# module configs collecting the same directory, not of the two command strings
-# matching, so a dedupe keyed on string equality would no longer catch it.
-# Recording this keeps the cost measured and visible — the same standard this
-# file applies to its timeout budgets — instead of leaving a silent 2x for
-# someone to rediscover under load.
+# THE DUPLICATE RUN, CLOSED (task 5280, discharging task 3383). Both
+# `scripts` and `tests/scripts` collect tests/scripts/, so a full verify ran
+# this suite twice: verify.run_full_verification gathered every module with no
+# dedupe, and workflow._resolve_module_configs dedupes by `mc.prefix`, not by
+# what a command collects. A command-string dedupe could not catch it, since
+# the two commands differ. A full-breadth pass (verify.run_full_verification,
+# and the merge gate at merge_verify_breadth "full") now drops a pytest target
+# another listed module owns, and that module's own leg collects, from the leg
+# that reaches into it, so tests/scripts/ runs once there, under this leg with
+# this leg's flags
+# (orchestrator/src/orchestrator/full_breadth_targets.py::drop_foreign_test_targets;
+# gated by tests/scripts/test_full_breadth_tree_ownership.py). Still not
+# deduped: a task-role verify whose diff touches both scripts/ production code
+# and a tests/scripts/ file, where the scripts leg's arm-3 floor runs the union.
 
 # ALL THREE commands are declared DELIBERATELY, not incidentally.
 #
@@ -314,19 +285,24 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 # this one and scripts/ included, for parity with a live member. Read them
 # there; do not restate them here, or the two will drift and only one copy is
 # guarded.
-lint_command: "uv run --project shared ruff check tests/scripts/ && python3 tests/scripts/raw_envelope_literal_guard.py tests/scripts"
+lint_command: "uv run --project shared ruff check tests/scripts/ && python3 tests/scripts/raw_envelope_literal_guard.py tests/scripts && uv run --project shared python tests/scripts/git_history_census.py tests/scripts"
 type_check_command: "uv run --project shared pyright tests/scripts/"
 
-# Per-module verify budget. MEASUREMENT PROVENANCE — every recorded run, the
+# Per-module verify budget. The module-independent rules (per-command scope,
+# cold cascade, retries, the full gather, sizing, the ceiling floor,
+# raise-together) are in docs/module-verify-budgets.md; this block keeps what
+# is tests/scripts' own.
+#
+# MEASUREMENT PROVENANCE — every recorded run, the
 # inconvenient ones included, LABELLED by which command produced it. That
 # labelling is load-bearing and was added by task 3703: the 105-127s figures
 # are a DIFFERENT command, and crediting them was half of what let the owning
 # guard's floor sit at 300s while this block recorded 233.50s.
 #
 #   SERIAL-FORM runs — the test_command above WITHOUT `-n auto --dist
-#   loadgroup`. Every one was the verbatim command until task 5470, and they
-#   remain the sizing basis because the serial form is what verify's
-#   ENV_TRANSIENT recovery re-runs under this SAME budget:
+#   loadgroup`. Every one was the verbatim command until task 5470. The budget
+#   must never be sized below their worst, because the serial form is what
+#   verify's ENV_TRANSIENT recovery re-runs under this SAME budget:
 #   verify.py::_serial_pytest_str sheds -n/--dist, then _run_or_skip_timed
 #   applies the same per-command timeout.
 #     233.50s, 167.73s               two runs, 369 passed / 1 skipped each, on
@@ -352,8 +328,8 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 #     283.00s wall / 270.40s pytest  architect run 3, same base/counts, rc=0;
 #                                    loadavg 69.83 -> 119.24
 #     397.47s wall                   architect run 4, same base/counts, rc=0;
-#                                    loadavg 119.24 -> 187.04.  <-- WORST ON
-#                                    RECORD; this is the figure sized against
+#                                    loadavg 119.24 -> 187.04.  <-- the SERIAL
+#                                    form's WORST; sized against until task 11824
 #     323.88s wall                   architect run 5, same base/counts, rc=0;
 #                                    loadavg 187.04 -> 130.22
 #     234.34s wall / 230.67s pytest  task 4320 pre-1 run 1, same base; rc=0,
@@ -371,7 +347,17 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 #                                    54a84fba86; rc=0, 2535 passed / 2 skipped
 #                                    / 10 deselected; loadavg 51.04 -> 139.61
 #
-#   PARALLEL runs (verbatim since task 5470) — NOT a sizing input:
+#   PARALLEL runs (verbatim since task 5470). They were left out of sizing
+#   while they ran FASTER than the serial form; the archive run below does not,
+#   and the ceiling floor's W is the leg's worst green run of EITHER form:
+#     735.04s green                  ARCHIVE: task 9123 attempt 2, task role,
+#                                    the verbatim test_command; read on
+#                                    2026-11-26 by
+#                                    `scripts/timeout_headroom_selfcheck.py
+#                                    --dry-run` (task 11824); summary, in the
+#                                    main checkout:
+#                                    data/verify-logs/9123/attempt-2.tests_scripts.summary-20261124T210358_428905Z.json
+#                                    <-- WORST ON RECORD; W, sized against
 #     70.12s wall / 68.16s pytest    task 5470 architect run, base 54a84fba86,
 #                                    PYTEST_XDIST_AUTO_NUM_WORKERS=16; rc=0,
 #                                    2535 passed / 2 skipped; loadavg
@@ -390,20 +376,27 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 #   tests/scripts diff. Kept for history, never for sizing:
 #     105-127s                       four runs (task 3062, esc-3062-3)
 #
-# SIZING (task 4320). Size against 397.47s — the largest figure across every
-# SERIAL-FORM run above, because the serial form is what the ENV_TRANSIENT
-# recovery runs inside this budget (sizing against the faster parallel form
-# would re-create the false-infra_timeout trap on that recovery path). 1000s is
-# 2.52x it, which is this family's own convention for the multiple (this module
-# sat at 600/233.50 = 2.57x until today; scripts/ sits at 2400/930.59 = 2.58x),
-# and it clears the 700s floor the owning guard DERIVES from the same figure
-# (2 * 397.47 -> 794.94 -> 700) by 1.43x — scripts/ sits at 1.33x above its own.
-# Sizing at exactly 700 would leave 1.76x headroom over the worst run, THINNER
-# than the 2.91x band measured below on byte-identical input, i.e. it would
-# re-create the false-infra_timeout-on-the-green-path failure this per-module
-# budget exists to stop. Still 3.6x under the repo-root 3600s warm ceiling, and
-# still tight enough to surface a genuine hang in minutes rather than in the ~50
-# the whole-fleet ceiling permits.
+# SIZING (task 11824). W is the largest figure across EVERY row above, either
+# form: since task 11824, the parallel-form archive run. The key declares the
+# larger of the two gated floors (see the RAISE-TOGETHER RULE); at this W that
+# is min_leg_budget_for_ceiling(W, ceiling), the CEILING FLOOR stated just above
+# the key. Task 4320's argument still
+# bounds it from below: the serial form is what the ENV_TRANSIENT recovery runs
+# inside this budget, so the budget must never be sized below the serial worst
+# (sizing against a faster form would re-create the false-infra_timeout trap on
+# that recovery path). The budget stays strictly under the repo-root warm
+# ceiling (dark-factory-orchestrator.yaml::verify_command_timeout_secs), tight
+# enough to surface a genuine hang before the whole-fleet ceiling would.
+# HISTORY (task 4320): sized against 397.47s, the serial worst. 1000s, the
+# convention-sized figure, was 2.52x it, which is this family's own
+# convention for the multiple (this module sat at 600/233.50 = 2.57x until
+# task 4320; scripts/ sat at 2400/930.59 = 2.58x),
+# and it cleared the 700s floor the owning guard then DERIVED from the same
+# figure by 1.43x. Sizing at exactly 700 would have left 1.76x headroom over
+# the worst run, THINNER than the 2.91x band measured below on byte-identical
+# input, i.e. it would have re-created the false-infra_timeout-on-the-green-path
+# failure this per-module budget exists to stop. Task 8402's CEILING
+# FLOOR then overtook the convention figure.
 #
 # THE BAND IS 2.91x ON IDENTICAL INPUT, which is what makes "the worst RUN,
 # never the mean and never the freshest" operative rather than stylistic: the
@@ -444,12 +437,14 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # ~2 min") was left standing in the root yaml until it was off by an order of
 # magnitude.
 #
-# RAISE-TOGETHER RULE. If this suite's measured cost grows toward the value
-# declared below, re-measure and raise BOTH that value and
-# MEASURED_SUITE_WORST_SECS in tests/scripts/test_tests_scripts_module_config.py,
-# from which MIN_MODULE_BUDGET_SECS follows BY DERIVATION (_min_budget: ~2x the
-# worst run, floored to the nearest 100s) — never quietly widen one without the
-# other.
+# RAISE-TOGETHER RULE (docs/module-verify-budgets.md, rule (g)). Whenever a
+# re-measure (the selfcheck dry-run of the ARCHIVE row above) moves W, raise
+# BOTH the value declared below, to the larger of the two gated floors,
+# max(min_leg_budget_for_ceiling(W, ceiling), MIN_MODULE_BUDGET_SECS), and
+# MEASURED_SUITE_WORST_SECS in
+# tests/scripts/test_tests_scripts_module_config.py, from which
+# MIN_MODULE_BUDGET_SECS follows BY DERIVATION (min_budget) — never quietly
+# widen one without the other.
 #   IT HAS NOW FIRED ONCE, and this records how it was discharged (task 4320).
 #   The re-measurement moved MEASURED_SUITE_WORST_SECS 233.50 -> 397.47, the
 #   derived floor followed 400 -> 700 with no hand edit, and the then-declared
@@ -464,30 +459,25 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 #   it — and naming one would re-create the very drift this rule is for: the
 #   300s floor and this block's 233.50s figure had already fallen out of step,
 #   caught by a reviewer rather than by anything in the repo.
+#   IT FIRED AGAIN (task 11824): MEASURED_SUITE_WORST_SECS 397.47 -> 735.04
+#   and the budget below moved in the same change; the derived floor followed
+#   700 -> 1400 with no hand edit.
 #
 # This is where the root yaml's "tight timeouts surface hangs" intent actually
 # lives now. It could never hold at the whole-fleet level, because a ceiling
 # the honest green path cannot clear surfaces nothing but false infra_timeouts;
 # it holds here, scoped to a suite whose real cost is known.
 #
-# verify_command_timeout_secs is a PER-COMMAND budget
-# (skills/orchestrate/references/project-setup.md:150), so this bounds the TEST
-# leg on its own — not the sum of test+lint+type.
+# verify_cold_command_timeout_secs deliberately unset: a cold verify does NOT
+# inherit this warm value; see docs/module-verify-budgets.md, rule (b). This
+# file's commands run VERBATIM under merge_verify_breadth: "full", so a merge
+# cold verify takes config.merge_verify_cold_command_timeout_secs first.
 #
-# verify_cold_command_timeout_secs is deliberately left UNSET here: this suite
-# has no build step whose cold cost would justify a separate cold budget. An
-# unset module cold knob falls through to
-# config.verify_cold_command_timeout_secs (5400) — per the
-# verify._resolve_verify_timeout cascade, cited by SYMBOL, not file:line, since
-# a prior numeric pin here had already rotted onto unrelated code within a week
-# of being written — NOT to the 1000 below, which is the warm budget only. Under
-# a merge-role cold verify (this file's commands run VERBATIM under
-# merge_verify_breadth: "full", noted above), the cascade instead consults
-# config.merge_verify_cold_command_timeout_secs (7200) FIRST: that value ships
-# from the package-bundled orchestrator/src/orchestrator/defaults.yaml, not
-# dark-factory-orchestrator.yaml, so it stays invisible to a reader checking
-# only the root config — the same defaults.yaml-shadows-root blind spot
-# test_tests_scripts_module_config.py::
-# test_tests_scripts_is_a_registered_module_config already records for
-# lock_depth.
-verify_command_timeout_secs: 1000
+# CEILING FLOOR (task 8402; generalised by task 9396; rule (f)). This leg
+# runs tests holding the sweep ceiling,
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT,
+# the longest anchored per-test ceiling they spell; at today's W this floor is
+# the larger of the two. Gated by
+# tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
+# Task 14174 raised this key with the sweep ceiling, 2340 -> 2520; the gate above owns W and the floor.
+verify_command_timeout_secs: 3300

@@ -30,7 +30,7 @@ _StoreFactory = Callable[[state.Program], state.StoreView]
 _ReaderFactory = Callable[[state.Program], state.StoreReader]
 
 DEGENERATE_BYTES = 100
-LOST_WITH_THE_RETURN = ('open_questions', 'xrefs', 'lead_actions', 'moves')
+LOST_WITH_THE_RETURN = ('open_questions', 'xrefs', 'lead_actions', 'moves', 'carrier')
 
 
 class RefusalKind(enum.StrEnum):
@@ -50,6 +50,7 @@ class Applied:
     digest: str
     needs_human: tuple[questions.RecordedQuestion, ...]
     measured_at: str | None
+    carrier: int | None = None
 
 
 @dataclass(frozen=True)
@@ -108,16 +109,26 @@ def _xref_entries(ret: state.PrdReturn, return_name: str) -> list[_Entry]:
     ]
 
 
-def _target_json(target: Any) -> Any:
-    return list(target) if isinstance(target, tuple) else target
+def _plain_json(value: Any) -> Any:
+    """A validated field as ``json.dumps`` takes it: the inverse of ``state.py::_frozen``."""
+    if isinstance(value, Mapping):
+        return {key: _plain_json(entry) for key, entry in value.items()}
+    if isinstance(value, tuple):
+        return [_plain_json(entry) for entry in value]
+    return value
+
+
+def _children_json(action: state.LeadAction) -> dict[str, Any]:
+    return {} if action.children is None else {'children': _plain_json(action.children)}
 
 
 def _action_entries(ret: state.PrdReturn, return_name: str) -> list[_Entry]:
     """One ``action`` entry per lead action; ``home_writer.stamp`` mints its id."""
     return [
         (state.LedgerOp.ACTION, {
-            'lead_op': str(action.op), 'task': action.task, 'target': _target_json(action.target),
+            'lead_op': str(action.op), 'task': action.task, 'target': _plain_json(action.target),
             'text': action.text, 'needs_human': action.needs_human, 'return': return_name,
+            **_children_json(action),
         })
         for action in ret.lead_actions
     ]
@@ -412,7 +423,7 @@ def plan_application(
         ledger=lines.ledger, rulings=lines.rulings,
         digest=_digest(ret, lines, target, return_name),
         needs_human=tuple(q for q in recorded.values() if q.needs_human),
-        measured_at=measured_at,
+        measured_at=measured_at, carrier=ret.carrier,
     )
 
 
@@ -612,6 +623,9 @@ def report(outcome: Applied | Refused, subject: str | Path, *, prefix: str = '')
         print(_CLOSING[outcome.kind].format(subject=subject), file=sys.stderr)
         return 1
     print(prefix + outcome.digest)
+    if outcome.carrier is not None:
+        print(f'  carrier {outcome.carrier}: land the stream\'s PRD family on branch '
+              f'task/{outcome.carrier} through /merge-queue with task_id {outcome.carrier}')
     if outcome.measured_at is not None:
         print(f'  store read {outcome.measured_at}')
     for question in outcome.needs_human:

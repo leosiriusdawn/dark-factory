@@ -11,9 +11,9 @@ from _fm_helpers import LoopFreedomProbe
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
-from fused_memory.reconciliation import backlog_policy
-from fused_memory.reconciliation.backlog_policy import BacklogPolicy
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state import backlog_policy
+from fused_memory.recon_state.backlog_policy import BacklogPolicy
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 
 @pytest_asyncio.fixture
@@ -108,3 +108,28 @@ class TestFilingRunsOffTheEventLoop:
         assert verdict.escalation_path is not None
         record = json.loads(Path(verdict.escalation_path).read_text(encoding='utf-8'))
         assert record['error_type'] == 'ReconciliationJudgeHalted'
+
+
+class TestOrchestratorProbeRunsOffTheEventLoop:
+    @pytest.mark.asyncio
+    async def test_the_orchestrator_probe_leaves_the_event_loop_free(
+        self, event_buffer, tmp_path,
+    ):
+        project_root = tmp_path / 'proj_root'
+        probe = LoopFreedomProbe()
+        seen: list[str] = []
+
+        def _blocking_lock_probe(project_root):
+            seen.append(project_root)
+            probe.block()
+            return True
+
+        policy = BacklogPolicy(event_buffer, None, _blocking_lock_probe)
+        policy.register_project_root('proj', str(project_root))
+
+        verdict = await policy.on_judge_halt('proj', reason='probe')
+
+        probe.assert_loop_stayed_free()
+        assert seen == [str(project_root)]
+        assert verdict.outcome == 'escalated'
+        assert verdict.escalation_path is not None

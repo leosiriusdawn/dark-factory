@@ -6,7 +6,7 @@ tasks:
   capabilities:
   - name: merge-lane-event-schema-on-main
     binding: capability→producer (wired) — EventType.{merge_queued,merge_dequeued,merge_verify,merge_heartbeat,merge_attempt,merge_finalized,speculative_merge,verdict_voided}
-      emitted from production paths (event_store.py::EventType; verify_runner.py::VerifyRunnerPool.dispatch
+      emitted from production paths (shared/src/shared/run_events.py::EventType; verify_runner.py::VerifyRunnerPool.dispatch
       emit)
     verdict: PASS
     delivered_check:

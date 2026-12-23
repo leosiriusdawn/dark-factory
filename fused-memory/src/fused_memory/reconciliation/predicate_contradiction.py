@@ -51,7 +51,7 @@ from typing import Any
 from pydantic import ValidationError
 from shared.task_metadata import BeforeDone
 
-from fused_memory.reconciliation.recon_self_model import EXECUTION_CLASSES
+from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
 
 __all__ = [
     'PROVENANCE_METADATA_KEY',

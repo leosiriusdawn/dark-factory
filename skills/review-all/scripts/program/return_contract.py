@@ -12,10 +12,12 @@ import shlex
 import types
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 import state
+
+from shared import merge_carrier_hold
 
 APPLY_RETURN = Path(__file__).resolve().with_name('apply_return.py')
 PLACEHOLDER_TASK_ID = 0
@@ -39,9 +41,17 @@ class ExampleIdentity:
     options: tuple[str, ...] = ('<option A>', '<option B>')
 
 
-def _sibling_path(prd_path: str, suffix: str) -> str:
-    prd = PurePosixPath(prd_path)
-    return str(prd.with_name(prd.stem + suffix))
+MANIFEST_SUFFIX = '.capability-manifest.md'
+"""Mirrors ``shared.capability_manifest.MD_TWIN_SUFFIX``, restated because this program imports no third-party
+package (Import rule); pinned by ``tests/scripts/test_review_all_program_return_contract.py``."""
+SIDECAR_SUFFIX = '.capability-manifest.yaml'
+"""Mirrors ``shared.capability_manifest.SIDECAR_SUFFIX``, restated and pinned like MANIFEST_SUFFIX."""
+
+
+def family_path(prd_path: str, suffix: str) -> str:
+    """*prd_path* less one trailing ``.md``, plus *suffix*: mirrors ``shared.capability_manifest``'s
+    ``sidecar_path`` / ``md_twin_path``, restated and pinned like MANIFEST_SUFFIX."""
+    return prd_path.removesuffix('.md') + suffix
 
 
 _Builder = Callable[[ExampleIdentity], Any]
@@ -54,8 +64,8 @@ _EXAMPLES: Mapping[str, _Builder] = types.MappingProxyType({
     'session': lambda i: {'kind': str(i.session.kind), 'title': i.session.title},
     'item': lambda i: i.item,
     'prd_path': lambda i: i.prd_path,
-    'manifest_path': lambda i: _sibling_path(i.prd_path, '.capability-manifest.md'),
-    'sidecar_path': lambda i: _sibling_path(i.prd_path, '.capability-manifest.yaml'),
+    'manifest_path': lambda i: family_path(i.prd_path, MANIFEST_SUFFIX),
+    'sidecar_path': lambda i: family_path(i.prd_path, SIDECAR_SUFFIX),
     'commits': lambda i: [],
     'open_questions': lambda i: [{
         'id': 'Q1', 'question': '<a design-level question the PRD cannot settle alone>',
@@ -74,6 +84,7 @@ _EXAMPLES: Mapping[str, _Builder] = types.MappingProxyType({
     }],
     'notes': lambda i: f'<one paragraph for the lead, at most {state.NOTES_CAP} characters>',
     'touches': lambda i: ['<repo-relative path the PRD changes>'],
+    'carrier': lambda i: PLACEHOLDER_TASK_ID,
     'filed': lambda i: [{
         'label': 'α', 'task_id': PLACEHOLDER_TASK_ID, 'priority': str(state.Priority.HIGH),
         'keys': list(i.keys[:1]), 'gate_dep': True, 'adopted': False,
@@ -131,6 +142,10 @@ def _vocabulary_lines(carried: frozenset[str]) -> list[str]:
     if 'lead_actions' in carried:
         ops = ', '.join(f'`{op}` (target: {state.LEAD_ACTION_TARGETS[op]})' for op in state.LeadActionOp)
         lines.append(f'`lead_actions[].op`: {ops}')
+    if 'carrier' in carried:
+        lines.append("`carrier`: the id of your stream's carrier task, parked `merge-deferred` under "
+                     f'`{merge_carrier_hold.MERGE_CARRIER_HOLD_KEY}`, which every root task of your batch '
+                     'depends on')
     if 'filed' in carried:
         lines.append(f'`filed[].priority`: {_spans(state.Priority)}')
     if 'notes' in carried:

@@ -1,0 +1,36 @@
+{
+  "task_id": "11053",
+  "reason": "beta1: the batch rule and its fitted rates in two new pure modules, the scan: auto switch and the shadow plan's wiring",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py",
+      "baseline": 43,
+      "current": 44
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py::merge_observation_data",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py",
+      "baseline": 66,
+      "current": 70
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1548,
+      "current": 1552
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6323,
+      "current": 6417
+    }
+  ]
+}

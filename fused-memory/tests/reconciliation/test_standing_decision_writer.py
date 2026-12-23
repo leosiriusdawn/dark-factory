@@ -12,10 +12,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _code_writer_links import assert_writes_c5
+from shared.agent_identity import AgentKind
 
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
+from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_GROWTH,
     EXPIRY_REASON_MERGE,
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
@@ -26,6 +28,7 @@ from fused_memory.reconciliation.standing_decision_constants import (
     STATE_EXPIRED,
 )
 from fused_memory.reconciliation.standing_decision_writer import (
+    HUMAN_AUTHORED_KINDS,
     EvidenceGateRejected,
     LedgerUnavailable,
     evaluate_evidence_gate,
@@ -91,14 +94,15 @@ class TestEvidenceGateArm1:
         assert stamped['agent_id'] == 'claude-interactive-leo'
 
     @pytest.mark.asyncio
-    async def test_agent_authored_mem0_ref_does_not_satisfy_arm1(self):
+    @pytest.mark.parametrize('agent_id', ['reconciliation-stage-2', 'claude-task-9'])
+    async def test_agent_authored_mem0_ref_does_not_satisfy_arm1(self, agent_id):
         """A resolvable mem0 ref authored by a stage/agent id (not human) is
         locally_resolved but does NOT satisfy arm 1 (under-suppression bias)."""
         service = _memory_service(
             memory_record={
                 'id': _MEM0_REF_ID,
                 'content': 'stage-authored note',
-                'metadata': {'agent_id': 'reconciliation-stage-2'},
+                'metadata': {'agent_id': agent_id},
             },
             metadata_records=[],
         )
@@ -112,7 +116,13 @@ class TestEvidenceGateArm1:
         assert result.satisfied is False
         stamped = result.resolved_evidence[0]
         assert stamped['locally_resolved'] is True
-        assert stamped['agent_id'] == 'reconciliation-stage-2'
+        assert stamped['agent_id'] == agent_id
+
+    def test_human_authored_kinds_are_interactive_only(self):
+        """Arm 1's human-authored population is the INTERACTIVE kind alone,
+        parsed by shared.agent_identity (PRD decision 10's under-suppression
+        bias)."""
+        assert frozenset({AgentKind.INTERACTIVE}) == HUMAN_AUTHORED_KINDS
 
     @pytest.mark.asyncio
     async def test_foreign_escalation_ref_never_counts(self):
@@ -356,7 +366,7 @@ async def writer_memory_service(tmp_path):
     service.get_memory_by_id = AsyncMock(return_value=None)
     service.get_memories_by_metadata = AsyncMock(return_value=[])
     service.add_memory = AsyncMock(return_value=AddMemoryResponse(memory_ids=['mirror-id']))
-    service.graphiti.get_valid_edges_for_node = AsyncMock(
+    service.valid_edges_for_node = AsyncMock(
         return_value=[{'uuid': 'e1'}, {'uuid': 'e2'}]
     )
     try:
@@ -387,9 +397,9 @@ class TestWriteEntityStandingDecision:
         assert result['status'] == 'written'
         assert result['edge_count_at_decision'] == 2
 
-        # Graphiti sampled with the exact (uuid, group_id) shape.
-        service.graphiti.get_valid_edges_for_node.assert_called_once_with(
-            _ENTITY_UUID, group_id=_PROJECT_ID
+        # The live edge count sampled with the exact (uuid, project_id) shape.
+        service.valid_edges_for_node.assert_called_once_with(
+            _ENTITY_UUID, project_id=_PROJECT_ID
         )
 
         rows = await service.recon_ledger.list_entity_standing_decisions(_PROJECT_ID)
@@ -420,6 +430,8 @@ class TestWriteEntityStandingDecision:
         assert md['kind'] == RECORD_KIND_ENTITY_STANDING_DECISION
         assert md['entity_uuid'] == _ENTITY_UUID
         assert md['grounds'] == GROUNDS_STRUCTURAL_SIZE_CONFLATION
+        # C5: an entity decision has no subject task, and names no task status.
+        assert_writes_c5(service.add_memory.call_args.kwargs, project_id=_PROJECT_ID, subject=None)
 
     @pytest.mark.asyncio
     async def test_gated_write_when_arm2_satisfied(self, writer_memory_service):
@@ -459,7 +471,7 @@ class TestWriteEntityStandingDecision:
 
         rows = await service.recon_ledger.list_entity_standing_decisions(_PROJECT_ID)
         assert rows == []
-        service.graphiti.get_valid_edges_for_node.assert_not_called()
+        service.valid_edges_for_node.assert_not_called()
         service.add_memory.assert_not_called()
 
     @pytest.mark.asyncio
@@ -467,7 +479,7 @@ class TestWriteEntityStandingDecision:
         """A graphiti edge-count sampling failure RAISES (loud-over-silent) — no
         poisoned row, no mem0 mirror."""
         service = writer_memory_service
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        service.valid_edges_for_node = AsyncMock(
             side_effect=RuntimeError('graphiti unavailable')
         )
         with pytest.raises(RuntimeError):
@@ -515,7 +527,7 @@ class TestWriteEntityStandingDecision:
         service.add_memory = AsyncMock(
             return_value=AddMemoryResponse(memory_ids=['mirror-id'])
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        service.valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': 'e1'}]
         )
         with pytest.raises(LedgerUnavailable):
@@ -528,7 +540,7 @@ class TestWriteEntityStandingDecision:
                 authorized_by='operator-x',
             )
         # Fail-fast: no edge-count sampling and no best-effort mem0 mirror ran.
-        service.graphiti.get_valid_edges_for_node.assert_not_called()
+        service.valid_edges_for_node.assert_not_called()
         service.add_memory.assert_not_called()
 
 

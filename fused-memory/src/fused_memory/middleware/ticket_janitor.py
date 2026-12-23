@@ -8,27 +8,38 @@ plan), tickets would otherwise sit or terminalise silently in
 0. **Drain.** Every due ``awaiting_curation`` ticket, oldest first, is handed
    back to curation through the injected ``requeue_ticket``. It runs first
    because a requeue registers worker intent, which the reaper must see. It is
-   the only retrier of parked tickets.
+   the only retrier of parked tickets, and so also replays the tickets a
+   restart or a dead worker orphaned.
 1. **Reap.** The ``pending`` tickets of a project whose curator worker is gone
-   are recovered by the store's one rule (re-parked if already deferred, else
-   ``failed/worker_dead``) and their waiters woken.
-2. **Dedup outage.** A blocking ``infra_issue`` for the curator dedup-outage
-   signature (see ``plans/curator-dedup-outage-2026-08-15-rca.md``).
+   are recovered by the store's one rule
+   (:meth:`TicketStore.recover_pending_for_dead_worker`): re-parked, due now,
+   for the next drain to replay, or, past the replay bound,
+   ``failed/worker_dead_retries_exhausted``. Their waiters are woken.
+2. **Dedup outage.** A blocking ``infra_issue`` when enough of a project's
+   curated tickets in the window were created with no curator verdict behind
+   them (``tickets.fail_open_mode``; see §10 of
+   ``plans/curator-dedup-outage-2026-08-15-rca.md``).
 3. **Failed tickets.** Failures are batched by
    ``(project_id, task_id, escalation_id)`` into one info-severity
    ``ticket_failure`` escalation per batch, so the next steward loop can
    re-stamp metadata and retriage if it chooses.
 4. **Curation backlog.** One folded ``infra_issue`` per
-   ``(project_id, defer_reason)`` once a parked ticket there has survived a
-   retry, under :func:`curation_backlog_anchor`, with the reason's
+   ``(project_id, defer_reason, kind)`` once a parked ticket there has
+   deferred for that reason ``curation_backlog_min_attempts`` times in a row
+   (twice by default), or five times that many in all whatever its reasons,
+   under :func:`curation_backlog_anchor`. The kind
+   (:class:`~fused_memory.middleware.curation_deferral.BacklogKind`) says
+   whether other submissions of the project curated while those tickets kept
+   failing; reason and kind choose the record's
    :func:`~fused_memory.middleware.curation_deferral.backlog_severity` and
-   :func:`~fused_memory.middleware.curation_deferral.backlog_remediation`.
+   :func:`~fused_memory.middleware.curation_deferral.backlog_remediation`, and
+   each named ticket carries the last error that deferred it.
 
 Routing parallels :mod:`curator_escalator`:
 
-* Per-project :class:`EscalationQueue` instances built lazily.
+* Each filing opens the project's :class:`EscalationQueue` inside its off-loop hop.
 * Orchestrator liveness via
-  ``fused_memory/services/orchestrator_detector.py::is_orchestrator_lock_held``.
+  ``fused_memory/utils/orchestrator_detector.py::is_orchestrator_lock_held``.
   No live orchestrator → log + retry on the next tick (failures stay flagged
   until somebody runs).
 * Per-group rolling cooldown to prevent escalation storms when the curator
@@ -41,10 +52,18 @@ whose fold into the pending record under its anchor survives restarts, and it
 does not wait for a live orchestrator. After the record is resolved, the
 cooldown spaces a refile.
 
+The dedup-outage signature uses no cooldown either. Its re-file decision is
+durable in ``tickets.db`` (:meth:`TicketStore.last_dedup_outage_filing`), so
+neither a restart nor closing the record re-files a reported signature; only
+window turnover, a fail-open mode the filing did not name, or a fresh
+signature after a model-verdict combine re-arms it
+(:func:`dedup_outage_evidence_start`).
+
 Notes:
-    * ``failed/server_restart`` rows from
-      :meth:`TicketStore.flush_pending_on_startup` are picked up the same
-      way as any other failure.
+    * ``failed/server_restart_retries_exhausted`` rows from
+      :meth:`TicketStore.recover_pending_on_startup` and
+      ``failed/worker_dead_retries_exhausted`` rows from the reaper are
+      picked up the same way as any other failure.
     * ``failed/bad_candidate_json`` falls back to the ``_unparseable_``
       pseudo-group; still emits one escalation.
     * ``combined/idempotency_hit`` is happy-path; the SQL filter excludes
@@ -60,18 +79,20 @@ import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, assert_never
 
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.middleware.curation_deferral import (
+    BacklogKind,
     DeferReason,
     backlog_remediation,
     backlog_severity,
 )
+from fused_memory.middleware.ticket_store import DedupOutageFiling
 from fused_memory.models.scope import build_known_projects_map
-from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
+from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from escalation.models import Escalation  # type: ignore[import-untyped]
@@ -80,8 +101,8 @@ if TYPE_CHECKING:
     from fused_memory.config.schema import DedupOutageDetectorConfig
     from fused_memory.middleware.ticket_store import CurationBacklog, DedupHealth, TicketStore
 
-# Match curator_escalator's defensive import so the janitor degrades to a
-# log-only no-op in minimal envs without the escalation package.
+# Leftover defensive import: escalation is a declared dependency of
+# fused-memory, so the ImportError arm is dead.  Task 11688 removes this guard.
 try:
     from escalation.models import Escalation  # type: ignore[import-untyped,no-redef]
     from escalation.queue import EscalationQueue  # type: ignore[import-untyped,no-redef]
@@ -108,9 +129,6 @@ _NO_ESCALATION = '_no_escalation_'
 # escalation_id) triples derived from candidate metadata.
 _PROBE_DEFECT = '_probe_defect_'
 
-# Cooldown-key sentinel for dedup-outage escalations, in the same style.
-_DEDUP_OUTAGE = '_dedup_outage_'
-
 # The curator-bucket SUBJECT pseudo-task id, shared deliberately with curator_escalator;
 # pinned equal by tests/test_folded_escalation.py::_DELIBERATE_ALIASES.
 _ANCHOR_TASK_ID: str = 'task-curator'
@@ -118,29 +136,87 @@ _ANCHOR_TASK_ID: str = 'task-curator'
 _CURATION_BACKLOG = '_curation_backlog_'
 CURATION_BACKLOG_ANCHOR: Final = 'curation-backlog'
 _CURATION_BACKLOG_DETAIL_TICKETS: Final = 20
+# A ticket whose reason changes at every deferral never builds a reason streak,
+# so it also surfaces once its deferrals in all reach this multiple of the gate.
+_OSCILLATING_BACKLOG_GATE_FACTOR: Final = 5
 
 
-def curation_backlog_anchor(reason: DeferReason) -> str:
-    return f'{CURATION_BACKLOG_ANCHOR}-{reason}'
+def curation_backlog_anchor(reason: DeferReason, kind: BacklogKind) -> str:
+    match kind:
+        case BacklogKind.NOTHING_CURATED:
+            return f'{CURATION_BACKLOG_ANCHOR}-{reason}'
+        case BacklogKind.OTHERS_CURATED:
+            return f'{CURATION_BACKLOG_ANCHOR}-{reason}-{kind}'
+        case _:
+            assert_never(kind)
 
 
-def _curation_backlog_action(reason: DeferReason) -> str:
+def _curation_backlog_action(reason: DeferReason, kind: BacklogKind) -> str:
     return (
         'These submissions are parked and retried automatically on backoff until the '
         'curator reaches a verdict; nothing is lost and nothing should be re-submitted. '
-        f'{backlog_remediation(reason)}'
+        f'{backlog_remediation(reason, kind)}'
     )
+
+
+def _curation_backlog_summary(backlog: CurationBacklog) -> str:
+    extent = f'(oldest {backlog.oldest_created_at}, up to {backlog.max_attempts} deferrals)'
+    match backlog.kind:
+        case BacklogKind.NOTHING_CURATED:
+            return (
+                f'{backlog.count} task submission(s) parked awaiting curation for project '
+                f'{backlog.project_id}: {backlog.defer_reason}; no other submission curated '
+                f'while they failed {extent}'
+            )
+        case BacklogKind.OTHERS_CURATED:
+            return (
+                f'{backlog.count} task submission(s) keep failing curation for project '
+                f'{backlog.project_id} ({backlog.defer_reason}) while '
+                f'{backlog.curated_meanwhile} other submission(s) curated {extent}'
+            )
+        case _:
+            assert_never(backlog.kind)
 
 
 def is_dedup_outage(health: DedupHealth, cfg: DedupOutageDetectorConfig) -> bool:
-    """True when a window holds enough curated tickets, none combined, resolved implausibly fast."""
-    return (
-        health.resolved >= cfg.min_samples
-        and health.combined == 0
-        and health.median_resolve_seconds is not None
-        and health.median_resolve_seconds <= cfg.max_median_resolve_seconds
-    )
+    """True when enough of a window's curated tickets were created with no curator verdict behind them."""
+    return health.resolved >= cfg.min_samples and health.fail_open >= cfg.min_fail_open_share * health.resolved
 
+
+def dedup_outage_evidence_start(
+    filing: DedupOutageFiling | None, health: DedupHealth, *, window_start: datetime,
+) -> datetime | None:
+    """Where the evidence *filing* has not reported begins in the window *health* covers, or None when it holds none.
+
+    The whole window is unreported when nothing was filed, the filing predates
+    the window, or the window holds a fail-open mode the filing did not name.
+    A model-verdict combine resolved after the filing shows the curator
+    recovered, so only the tickets resolved since that combine are unreported.
+    """
+    if filing is None or filing.filed_at < window_start:
+        return window_start
+    if health.fail_open_modes - filing.fail_open_modes:
+        return window_start
+    if health.last_model_combine_at is not None and health.last_model_combine_at > filing.filed_at:
+        return health.last_model_combine_at
+    return None
+
+
+def _file_janitor_escalation(
+    project_root: str, *, task_id: str, severity: str, category: str, summary: str, detail: str,
+) -> str:
+    """Open the project's queue, mint and durably submit one janitor record; blocking queue I/O, so callers run it off the loop."""
+    queue = EscalationQueue(escalation_queue_dir(project_root))
+    return queue.submit(Escalation(
+        id=queue.make_id('ticket-janitor'),
+        task_id=task_id,
+        agent_role='fused-memory/ticket-janitor',
+        severity=severity,
+        category=category,
+        summary=summary,
+        detail=detail,
+        level=1,
+    ))
 
 
 class TicketJanitor:
@@ -197,11 +273,12 @@ class TicketJanitor:
         self._primary_root = primary_project_root
         # Worker-liveness reaper: when set, ``tick()`` asks this probe whether
         # each project with pending tickets has a live curator worker; rows
-        # for projects whose worker is dead are terminalised as
-        # ``failed/worker_dead``. None disables the reaper (legacy behaviour).
+        # for projects whose worker is dead are re-parked for replay, or
+        # failed ``worker_dead_retries_exhausted`` past the replay bound.
+        # None disables the reaper (legacy behaviour).
         self._liveness_probe = liveness_probe
         # Optional callback invoked once per reaped ticket id after the
-        # terminalising UPDATE commits.  Mirrors the liveness_probe injection
+        # recovering UPDATE commits.  Mirrors the liveness_probe injection
         # pattern.  Wired in server/main.py to
         # task_interceptor._signal_ticket_event so blocked resolve_ticket
         # waiters are woken promptly instead of waiting for their own timeout.
@@ -223,9 +300,9 @@ class TicketJanitor:
         )
         # group_key → monotonic timestamps of recent escalations, used for
         # rolling-window cooldown. group_key is (project_id, task_id,
-        # escalation_id). Reset on process restart by design.
+        # escalation_id). Reset on process restart by design; the dedup-outage
+        # signature keeps its durable filing in the store instead.
         self._escalation_log: dict[tuple[str, str, str], list[float]] = defaultdict(list)
-        self._queues: dict[str, EscalationQueue] = {}
         if not TicketJanitor._registry_log_emitted:
             TicketJanitor._registry_log_emitted = True
             logger.info(
@@ -233,13 +310,6 @@ class TicketJanitor:
                 'restart to pick up DASHBOARD_KNOWN_PROJECT_ROOTS changes (task 1164)',
                 len(self._known_projects),
             )
-
-    def _queue_for(self, project_root: str) -> EscalationQueue:
-        q = self._queues.get(project_root)
-        if q is None:
-            q = EscalationQueue(escalation_queue_dir(project_root))
-            self._queues[project_root] = q
-        return q
 
     def _parse_candidate(self, row: dict) -> dict:
         """Extract the candidate metadata block, gracefully handling bad JSON.
@@ -288,21 +358,22 @@ class TicketJanitor:
 
     async def _submit_infra_escalation(
         self, pid: str, *, severity: str, summary: str, detail: str,
-    ) -> bool:
+    ) -> str | None:
         """Route one janitor ``infra_issue`` escalation to *pid*'s queue.
 
         The routing ladder used by tick() step 4:
         HAS_ESCALATION → _known_projects → is_orchestrator_lock_held → submit.
-        Returns True only on a successful ``queue.submit``. A caller records its
-        rate limit only on True, so every bail-out (no escalation package,
-        unresolved root, no orchestrator, submit failure) retries next tick.
+        Returns the filed escalation id only on a successful ``queue.submit``,
+        else None. A caller records its rate limit only on an id, so every
+        bail-out (no escalation package, unresolved root, no orchestrator,
+        submit failure) retries next tick.
         """
         if not HAS_ESCALATION:
             logger.warning(
                 'ticket_janitor: escalation package unavailable; not surfaced '
                 'for %s: %s', pid, summary,
             )
-            return False
+            return None
 
         project_root = self._known_projects.get(pid)
         if project_root is None:
@@ -310,39 +381,36 @@ class TicketJanitor:
                 'ticket_janitor: cannot resolve project_root for %s; not '
                 'surfaced: %s', pid, summary,
             )
-            return False
+            return None
 
         if not await asyncio.to_thread(is_orchestrator_lock_held, project_root):
             logger.info(
                 'ticket_janitor: orchestrator not running for %s; will retry '
                 'on next tick: %s', pid, summary,
             )
-            return False
+            return None
 
-        queue = self._queue_for(project_root)
-        escalation = Escalation(
-            id=queue.make_id('ticket-janitor'),
-            task_id=_ANCHOR_TASK_ID,
-            agent_role='fused-memory/ticket-janitor',
-            severity=severity,
-            category='infra_issue',
-            level=1,
-            summary=summary,
-            detail=detail,
-        )
         try:
-            queue.submit(escalation)
+            escalation_id = await asyncio.to_thread(
+                _file_janitor_escalation,
+                project_root,
+                task_id=_ANCHOR_TASK_ID,
+                severity=severity,
+                category='infra_issue',
+                summary=summary,
+                detail=detail,
+            )
         except Exception:
-            logger.warning(
+            logger.exception(
                 'ticket_janitor: failed to submit infra escalation for %s; '
                 'will retry next tick: %s', pid, summary,
             )
-            return False
+            return None
         logger.warning(
             'ticket_janitor: surfaced infra escalation %s for %s: %s',
-            escalation.id, pid, summary,
+            escalation_id, pid, summary,
         )
-        return True
+        return escalation_id
 
     async def _surface_probe_defect(self, pid: str, count: int) -> None:
         """Surface an infra_issue escalation when the liveness probe has raised consecutively.
@@ -386,8 +454,10 @@ class TicketJanitor:
     async def _check_dedup_outage(self, cfg: DedupOutageDetectorConfig) -> None:
         """Escalate each known project whose recent tickets show the dedup-outage signature.
 
-        Rate-limited per project on ``cfg.window_seconds``, so a sustained
-        outage yields at most one escalation per window of fresh evidence.
+        The re-file decision is durable in ``tickets.db``: a signature already
+        reported is not re-filed across restarts or after its record closes,
+        until window turnover, a new fail-open mode, or a fresh signature after
+        a model-verdict combine re-arms it (:func:`dedup_outage_evidence_start`).
         """
         for pid in self._known_projects:
             try:
@@ -398,36 +468,61 @@ class TicketJanitor:
     async def _check_project_dedup_outage(
         self, pid: str, cfg: DedupOutageDetectorConfig,
     ) -> None:
-        since = datetime.now(UTC) - timedelta(seconds=cfg.window_seconds)
-        health = await self._store.dedup_health(pid, since=since)
-        if not is_dedup_outage(health, cfg):
+        now = datetime.now(UTC)
+        window_start = now - timedelta(seconds=cfg.window_seconds)
+        window = await self._store.dedup_health(pid, since=window_start)
+        if not is_dedup_outage(window, cfg):
             return
-        now = time.monotonic()
-        key = (pid, _DEDUP_OUTAGE, _DEDUP_OUTAGE)
-        if self._cooldown_blocks(key, now, cooldown_secs=cfg.window_seconds):
+        filing = await self._store.last_dedup_outage_filing(pid)
+        start = dedup_outage_evidence_start(filing, window, window_start=window_start)
+        if start is None:
+            logger.info('ticket_janitor: dedup outage signature for %s already reported: %s', pid, filing)
             return
-        median = health.median_resolve_seconds
-        submitted = await self._submit_infra_escalation(
+        evidence = window if start == window_start else await self._store.dedup_health(pid, since=start)
+        if not is_dedup_outage(evidence, cfg):
+            return
+        escalation_id = await self._file_dedup_outage(pid, evidence, cfg, evidence_since=start)
+        if escalation_id is None:
+            return
+        try:
+            await self._store.record_dedup_outage_filing(pid, DedupOutageFiling(
+                filed_at=now, fail_open_modes=window.fail_open_modes, escalation_id=escalation_id,
+            ))
+        except Exception:
+            logger.exception(
+                'ticket_janitor: filed dedup-outage escalation %s for %s but could not record the '
+                'filing; the next tick refiles the same signature',
+                escalation_id, pid,
+            )
+
+    async def _file_dedup_outage(
+        self, pid: str, evidence: DedupHealth, cfg: DedupOutageDetectorConfig, *, evidence_since: datetime,
+    ) -> str | None:
+        """File the blocking record for *evidence*, the tickets resolved since *evidence_since*."""
+        modes = sorted(mode.value for mode in evidence.fail_open_modes)
+        return await self._submit_infra_escalation(
             pid,
             severity='blocking',
             summary=(
                 f'curator dedup outage signature for project {pid}: '
-                f'{health.resolved} tickets resolved, {health.combined} combined, '
-                f'median resolve {median:.1f}s'
+                f'{evidence.fail_open} of {evidence.resolved} tickets created with no curator verdict '
+                f'({", ".join(modes)}), {evidence.combined} combined'
             ),
             detail=json.dumps({
                 'project_id': pid,
                 'window_seconds': cfg.window_seconds,
-                'resolved': health.resolved,
-                'combined': health.combined,
-                'median_resolve_seconds': median,
+                'evidence_since': evidence_since.isoformat(),
+                'resolved': evidence.resolved,
+                'combined': evidence.combined,
+                'fail_open': evidence.fail_open,
+                'fail_open_modes': modes,
+                'min_fail_open_share': cfg.min_fail_open_share,
+                'median_resolve_seconds': evidence.median_resolve_seconds,
                 'top_create_reasons': [
-                    [reason, count] for reason, count in health.top_create_reasons
+                    [reason, count] for reason, count in evidence.top_create_reasons
                 ],
             }),
         )
-        if submitted:
-            self._escalation_log[key].append(now)
 
     async def _drain_awaiting_curation(self, requeue_ticket: Callable[[str, str], Awaitable[bool]]) -> None:
         try:
@@ -447,32 +542,41 @@ class TicketJanitor:
                 )
 
     async def _escalate_curation_backlog(self) -> None:
-        """File one folded escalation per ``(project, defer_reason)`` backlog that survived a retry."""
+        """File one folded escalation per ``(project, defer_reason, kind)`` backlog whose reason recurred."""
         try:
             backlogs = await self._store.summarise_awaiting_curation()
         except Exception:
             logger.exception('ticket_janitor: summarise_awaiting_curation failed')
             return
         for backlog in backlogs:
-            if backlog.max_attempts < self._curation_backlog_min_attempts:
+            if not self._curation_backlog_is_due(backlog):
                 continue
             try:
                 await self._escalate_one_curation_backlog(backlog)
             except Exception:
                 logger.exception(
-                    'ticket_janitor: curation-backlog escalation failed for %s/%s',
-                    backlog.project_id, backlog.defer_reason,
+                    'ticket_janitor: curation-backlog escalation failed for %s/%s/%s',
+                    backlog.project_id, backlog.defer_reason, backlog.kind,
                 )
+
+    def _curation_backlog_is_due(self, backlog: CurationBacklog) -> bool:
+        gate = self._curation_backlog_min_attempts
+        return (
+            backlog.max_reason_attempts >= gate
+            or backlog.max_attempts >= gate * _OSCILLATING_BACKLOG_GATE_FACTOR
+        )
 
     async def _escalate_one_curation_backlog(self, backlog: CurationBacklog) -> None:
         now = time.monotonic()
-        key = (backlog.project_id, _CURATION_BACKLOG, backlog.defer_reason.value)
+        anchor = curation_backlog_anchor(backlog.defer_reason, backlog.kind)
+        key = (backlog.project_id, _CURATION_BACKLOG, anchor)
         if self._cooldown_blocks(key, now):
             return
-        severity = backlog_severity(backlog.defer_reason)
+        severity = backlog_severity(backlog.defer_reason, backlog.kind)
         parked = await self._store.oldest_awaiting_curation(
             backlog.project_id,
             defer_reason=backlog.defer_reason,
+            kind=backlog.kind,
             limit=_CURATION_BACKLOG_DETAIL_TICKETS,
         )
         tickets = [
@@ -482,34 +586,37 @@ class TicketJanitor:
                 'created_at': row['created_at'],
                 'attempts': row['attempts'],
                 'next_attempt_at': row['next_attempt_at'],
+                'last_error': row['last_defer_error'],
+                'reason_attempts': row['reason_attempts'],
+                'last_deferred_at': row['last_deferred_at'],
+                'curated_meanwhile': row['curated_meanwhile'],
             }
             for row in parked
         ]
         esc_id = await asyncio.to_thread(
             file_folded_escalation,
             self._known_projects.get(backlog.project_id),
-            anchor_task_id=curation_backlog_anchor(backlog.defer_reason),
+            anchor_task_id=anchor,
             agent_role='fused-memory/ticket-janitor',
             category='infra_issue',
             severity=severity,
-            summary=(
-                f'{backlog.count} task submission(s) parked awaiting curation for project '
-                f'{backlog.project_id}: {backlog.defer_reason} (oldest {backlog.oldest_created_at}, '
-                f'up to {backlog.max_attempts} deferrals)'
-            ),
+            summary=_curation_backlog_summary(backlog),
             detail=json.dumps({
                 'project_id': backlog.project_id,
                 'defer_reason': backlog.defer_reason.value,
                 'severity': severity,
+                'kind': backlog.kind.value,
                 'count': backlog.count,
                 'oldest_created_at': backlog.oldest_created_at,
                 'max_attempts': backlog.max_attempts,
+                'max_reason_attempts': backlog.max_reason_attempts,
+                'curated_meanwhile': backlog.curated_meanwhile,
                 'tickets': tickets,
             }),
-            suggested_action=_curation_backlog_action(backlog.defer_reason),
+            suggested_action=_curation_backlog_action(backlog.defer_reason, backlog.kind),
             logger=logger,
             log_label='ticket_janitor',
-            context=f'curation backlog {backlog.project_id}/{backlog.defer_reason}',
+            context=f'curation backlog {backlog.project_id}/{backlog.defer_reason}/{backlog.kind}',
         )
         if esc_id is not None:
             self._escalation_log[key].append(now)
@@ -563,9 +670,7 @@ class TicketJanitor:
                     self._probe_failures.pop(pid, None)
                 if not alive:
                     try:
-                        recovery = await self._store.recover_pending_for_dead_worker(
-                            pid, reason='worker_dead',
-                        )
+                        recovery = await self._store.recover_pending_for_dead_worker(pid)
                     except Exception:
                         logger.exception(
                             'ticket_janitor: recover_pending_for_dead_worker '
@@ -575,13 +680,14 @@ class TicketJanitor:
                     reaped_ids = recovery.failed_ids + recovery.reparked_ids
                     if reaped_ids:
                         logger.warning(
-                            'ticket_janitor: reaped %d pending ticket(s) for '
-                            'dead worker on project %s', len(reaped_ids), pid,
+                            'ticket_janitor: dead worker on project %s: re-parked %d '
+                            'pending ticket(s) for replay, failed %d as replays exhausted',
+                            pid, len(recovery.reparked_ids), len(recovery.failed_ids),
                         )
                         # Signal blocked resolve_ticket waiters so they wake
-                        # promptly with failed/worker_dead (or
-                        # awaiting_curation, if re-parked) instead of waiting
-                        # for their own timeout.  Strictly after the
+                        # promptly with awaiting_curation (re-parked for
+                        # replay) or failed/worker_dead_retries_exhausted
+                        # instead of waiting for their own timeout.  Strictly after the
                         # recovering UPDATE so the woken caller re-reads a
                         # row that is no longer pending.  Best-effort:
                         # a buggy callback must not crash the janitor loop.
@@ -681,8 +787,6 @@ class TicketJanitor:
                     )
                 continue
 
-            # Build the escalation
-            queue = self._queue_for(project_root)
             detail_payload = []
             for row, cand in items:
                 detail_payload.append({
@@ -693,21 +797,19 @@ class TicketJanitor:
                     'created_at': row.get('created_at'),
                     'resolved_at': row.get('resolved_at'),
                 })
-            escalation = Escalation(
-                id=queue.make_id('ticket-janitor'),
-                task_id=task_id if task_id and task_id != '_unparseable_' else _ANCHOR_TASK_ID,
-                agent_role='fused-memory/ticket-janitor',
-                severity='info',
-                category='ticket_failure',
-                summary=(
-                    f'{len(items)} ticket(s) failed for task {task_id} '
-                    f'escalation {escalation_id}'
-                ),
-                detail=json.dumps(detail_payload, indent=2),
-                level=1,
-            )
             try:
-                queue.submit(escalation)
+                filed_id = await asyncio.to_thread(
+                    _file_janitor_escalation,
+                    project_root,
+                    task_id=task_id if task_id and task_id != '_unparseable_' else _ANCHOR_TASK_ID,
+                    severity='info',
+                    category='ticket_failure',
+                    summary=(
+                        f'{len(items)} ticket(s) failed for task {task_id} '
+                        f'escalation {escalation_id}'
+                    ),
+                    detail=json.dumps(detail_payload, indent=2),
+                )
             except Exception:
                 logger.exception(
                     'ticket_janitor: failed to submit escalation for group %s; '
@@ -730,7 +832,7 @@ class TicketJanitor:
             logger.info(
                 'ticket_janitor: queued escalation %s for project %s '
                 '(task=%s escalation=%s, %d ticket(s))',
-                escalation.id, project_id, task_id, escalation_id, len(items),
+                filed_id, project_id, task_id, escalation_id, len(items),
             )
 
     async def run_loop(self, interval_seconds: float) -> None:

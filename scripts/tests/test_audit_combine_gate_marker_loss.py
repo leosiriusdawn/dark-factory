@@ -32,19 +32,10 @@ import sys
 from pathlib import Path
 
 import pytest
-from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-)
+from _task_db_scan import AuditExit
 from audit_combine_gate_marker_loss import (
     _COVERAGE_CAVEAT,
     _FIDELITY_CAVEAT,
-    EXIT_LIVE_FINDINGS,
-    EXIT_NO_ROOT,
-    EXIT_NOTHING_SCANNED,
-    EXIT_OK,
     NO_COMPARISON_SOURCE_KEY,
     SEVERITY_BENIGN,
     SEVERITY_DISPATCH,
@@ -74,6 +65,8 @@ from audit_combine_gate_marker_loss import (
     tickets_db_path,
 )
 from shared.project_id import project_id_for_root
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # load_combine_targets — the combine-target population.
@@ -1451,7 +1444,7 @@ def test_main_audits_a_relative_project_root_under_its_directorys_id(
     root = _make_project(tmp_path, make_tasks_db, name="Know-Live")
     monkeypatch.chdir(root)
 
-    assert main(["--project-root", ".", "--json"]) == EXIT_OK
+    assert main(["--project-root", ".", "--json"]) is AuditExit.OK
     assert json.loads(capsys.readouterr().out)["projects"][0]["project_id"] == "know_live"
 
 
@@ -1692,30 +1685,13 @@ def test_main_exit_0_when_a_gate_removing_loss_is_terminal(tmp_path, make_tasks_
     assert f"severity={SEVERITY_GATE_REMOVING}" in result.stdout
 
 
-def test_exit_constants_alias_the_shared_tier_3_codes():
-    """The per-script EXIT_* names must stay the SHARED values, not copies.
-
-    audit_combine_gate_marker_loss.py:1068 states the constants are named "so
-    the epilog, main()'s docstring and the returns can never drift into
-    disagreeing about what a number means". Since task 3616 the returns live in
-    _task_db_scan.run_audit_cli, so that no-drift property now spans a module
-    boundary and nothing else enforces it: this script could redefine EXIT_OK =
-    9 and its epilog would keep promising 0 while run_audit_cli kept returning
-    it. This assertion is what keeps the alias honest.
-    """
-    assert EXIT_OK == AUDIT_EXIT_OK
-    assert EXIT_LIVE_FINDINGS == AUDIT_EXIT_FINDINGS
-    assert EXIT_NO_ROOT == AUDIT_EXIT_NO_ROOT
-    assert EXIT_NOTHING_SCANNED == AUDIT_EXIT_NOTHING_AUDITED
-
-
 def test_main_exit_2_when_no_project_root_resolves(tmp_path):
     """Nothing resolvable -> exit 2, empty stdout, reason on stderr.
 
     The 2 is HARDCODED on purpose, unlike the in-process Tier-3 tests. This
     observes a real process exit code, i.e. the boundary _build_parser's epilog
     promises to an operator ("2 = no project root resolved..."). Asserting
-    ``== EXIT_NO_ROOT`` would import the expected value from the module under
+    ``== AuditExit.NO_ROOT`` would import the expected value from the code under
     test, so renumbering the shared code to 7 would leave this green while the
     epilog kept promising 2 -- the one place a literal is stronger than a name.
     """

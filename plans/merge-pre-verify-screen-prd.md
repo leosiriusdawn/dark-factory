@@ -125,14 +125,11 @@ No lane, metadata or diff-reachability proxy separates fixing verifies from doom
    - **Re-merges on the verifier loop are not re-screened.** `SpeculativeMergeWorker._remerge` re-enters `classify_and_merge` after a head-failure cascade, a stale-main discard or a dead base. The item was screened at its first merge, and a re-screen there would occupy the loop that finalizes landings (INV-8).
    - **Admission screening was rejected because of the tree it sees.** At admission only the branch-level tree exists, and it goes stale while the item waits. The merge-time screen sees the exact tree the verify will run, and the task-role screen gives the branch-level verdict earlier (C1 §7, rows A and B).
 2. **The task-role verify runs the same screen** (Leo, 2026-10-29).
-   - `verify_plan.py::derive_verify_plan` reads the screen manifest (decision 3) through its existing `worktree_reader`. It adds **one structured pytest `PlannedRun` per manifest module** to every task-role plan, whatever the diff scope. Each run takes that module's own `module_prefix`, cwd and `uv run` form from the module registry.
+   - `verify_plan.py::derive_verify_plan` reads the screen manifest (decision 3) through its existing `worktree_reader`, and every task-role plan runs the manifest's node ids. A prose-only diff is not TRIVIAL while the screen has runnable ids. The one exception is a diff whose source no module in the verify's set owns. There verify.py's case-(b) per-subproject fan-out runs the full suites of the verify's OWN modules, and the screen stands aside so it does not pre-empt that fan-out. A manifest module outside that set does not run its screen checks for such a diff. For example, a task with modules [orchestrator] that touches only `skills/x.py` runs neither the scripts ratchet nor the tests/scripts checks at task role. That is a known gap, and the merge screen catches it.
+   - **Screen ids merge into each manifest module's one structured pytest slot**, never a second pytest run on the prefix, because the executor keeps one command per leg (`verify.py::_executed_module_configs_from_plan`). An untouched module runs only its screen ids, with lint and pyright skipped. A file-scoped run is extended by them, and a full-suite run already covers them. The ids are made root-relative from the module's cwd and scoped through `verify_plan.py::scope_prefix_to_keyword`, the form every task-role file-scoped run takes.
+   - **The module set is widened at both executors** by `verify_plan.py::with_demanded_modules`, which adds the registered modules holding runnable screen ids to the behavioural-artifact consumers. `verify.py::_run_scoped_verification_body` and `task_verify_dispatch.py::TaskVerifyDispatcher._scope_of` call it, so the remote spec ships the screen modules. The spec also carries the dispatcher's `merge_screen.manifest` (`task_verify_spec.py::TaskVerifySpec.merge_screen_manifest`, task 13954), and `task_verify_spec.py::apply_task_verify_spec` installs it on the host, so the host plans the same screen whatever its own yaml says. Before task 13954 the host's own kill switch silently dropped the screen on every remote task verify.
    - A finding fails the task verify, and the implementer sees it in its own verify–review loop.
-   - **Base attribution reuses the existing task-verify contagion guard;** no second tree is needed. The structured per-module runs are what make it connect:
-     - junit injection fires only for structured pytest commands (`verify.py::_with_junitxml_str`), and `VerifyResult.failing_test_ids` comes only from that junit;
-     - `failing_test_ids_by_module` is keyed per run;
-     - the ids are spelled `classname::name` under the module's own cwd, as in main's per-module baseline.
-
-     So the guard (`workflow.py`, around `self._inherited_break_info`: `verify_failure_is_preexisting_on_main`, then `_block_on_inherited_break`) takes its baseline fork, probes the red module on main, and finds the same ids. A wrapper command would produce no junit, push the guard onto its legacy signature path, and blame the task (critic K41).
+   - **Base attribution is the contagion guard's legacy signature path;** no second tree is needed. Task-role verify records no junit ids: `verify.py::_JunitReportPlan.for_leg` gives role='task' the 'cost' kind, which is archived and never parsed. So the guard (`workflow.py`, around `self._inherited_break_info`: `verify_failure_is_preexisting_on_main`, then `_block_on_inherited_break`) re-runs the task's scoped plan on main. Main's executor widens the same screen modules, so a screen check red on main reproduces there with the same (category, cause_hint) signature. Task-role attribution by id is a separate CPU study (team:df#7920 verify-cpu-saving-study, ruling 2026-11-27).
    - **What an inherited break costs.** Each task blocks on a `preexisting_main_break` **L0** that is folded into one shared parent across tasks, and its steward runs a cycle. There is no self-patching and no signature advance. Every red-main test a task verify runs gets this treatment today.
    - **The blast radius is wider than today's.** The screen runs in **every** task-role plan, while the orchestrator whole-tree guard family reaches only orchestrator-touching task verifies (M1 §1.2).
    - **How often it would have fired.** In the window, none of the seven was red on a main tip. The ratchet was red on 0 of 95 sampled lane-landed tips. The other base-red hits on failed verifies were speculative children of defective parents, not main (M1 §2.5). A red main on these checks can arrive by a direct-to-main commit, since hooks on main run none of them. ζ counts the blocks and their steward cycles.
@@ -156,6 +153,8 @@ No lane, metadata or diff-reachability proxy separates fixing verifies from doom
      The lane screen and the task-role screen both read it.
    - The orchestrator holds only the manifest's path, `merge_screen.manifest`, and the node-id runner (decision 5), so its code stays project-agnostic (heuristic 9, deep module, narrow interface). Reify sets no path, so nothing changes there.
    - The next tier (14–31 s checks) waits for the readout (ζ).
+   - Task 12420 (Leo, 2026-12-02) added the repo-wide guard-family census of tests/scripts and of scripts/tests, and the atomic-write renamer guard, after four merges between 11-29 and 12-01 failed on them (7195, 7056, 12088, 7927; 9934 and 6696 failed on the inline-suppression ratchet, already screened); the manifest stays the only list.
+   - Task 11478 (2026-12) added the killpg frozen-pgid ratchet (orchestrator module), after task 10921's tests/scripts-only diff failed it only post-merge (esc-10921-1/-2); its tree pass costs about 5.5 s CPU. The manifest stays the only list.
 4. **The screen provisions its environment exactly as the verify does: `uv run` in the screened tree.**
    - Nothing is borrowed from the dispatcher (no interpreter, no `PYTHONPATH`), so there is no skew between dispatcher and tree.
    - Measured (L2, L3, L6):
@@ -189,12 +188,11 @@ No lane, metadata or diff-reachability proxy separates fixing verifies from doom
      - It returns `pass`, `fail`, `error` or `skipped` per node id, from junit's failing and never-ran vectors.
      - `screen.py` makes **one** `run_node_ids` call per screen, with every manifest id, and maps the per-id results back to checks through the manifest.
        - With `concurrent_groups=True`, the runner runs its module groups (here `scripts` and `orchestrator`) concurrently, each with its own junit path.
-       - The discriminator keeps the serial default.
        - Separate concurrent calls per check would collide on the per-module junit file, `<tree>/.df-verify-junit/report.<module>.xml` (critic K47).
      - A check is a `finding` when any of its ids fails.
      - A check is an `error` when any of its ids errors, is skipped or is not collected. SKIP is not ALLOW: the ratchet's node skips when its baseline is absent, and it must not read as green.
      - The finding text is the failure summary plus captured output. The ratchet test asserts on the scanner's stderr, so its output carries the `file:line` violations.
-   - **The task role** gets the same ids in junit through its structured per-module runs (decision 2).
+   - **The task role** runs the same ids in its per-module pytest slots (decision 2). It records no junit, so its verdict is the verify's own pass or fail.
    - The orchestrator validates the manifest on load. An unknown key, an unregistered module, or an empty id list is an `error` for that check (INV-1).
 6. **Attribution is base-first.** A check that is red on the merged tree is re-run on the base, the merge commit's first parent. Base verdicts are cached per sha, so a base checkout happens only when an item is red.
    - **Red on the item only:** the item bounces.
@@ -287,13 +285,13 @@ Each assumed capability is either verified by reading main `07bd68fd99` or built
 | A per-request "held" predicate in `_pop_next_pickable` / `chain_snapshot` | **built here (γ1)** | both skip only halted lanes today. `test_merge_queue_build_chain.py::test_is_the_merge_request_typed_twin_of_unfrozen_suffix` pins `chain_snapshot() == unfrozen_suffix()`; γ1 states the new relation and updates the test |
 | The red's owner (fix-main task + L1) and owner-resolution clearing | exists; one return value **built here (γ1)** | `_file_main_health_escalation` returns the id (`Optional[str]`); `_escalate_owned_main_break` returns `None` today, and γ1 threads the id out; `set_lane_halt_owner`; `Harness._on_escalation_resolved`. `force_unhalt_merge_queue` refuses owned halts, so the operator exit is `resolve_issue` |
 | The verdict's probe sha and failing ids at confirmation | exists inside the probe; **exported here (γ1)** | `_build_main_health_outcome` is the one builder on both probe modes; `VerifyResult.failing_test_ids`; γ1 adds structured fields on the MAIN_RED outcome |
-| Run named pytest node ids on a given tree and report each one's result | **built here (γ0)** | `verify.py::confirm_isolated_rerun_verdict` takes a `VerifyResult` and returns a flake verdict per call-site policy. γ0 extracts its group → command → `run_verification` body into a public `verify.py::run_node_ids`, which both the discriminator and the screen call (INV-5) |
+| Run named pytest node ids on a given tree and report each one's result | **built here (γ0)** | `verify.py::confirm_isolated_rerun_verdict` takes a `VerifyResult` and returns a flake verdict per call-site policy. It keeps its per-call-site `_RerunPolicy` engines, because it classifies each attempt from the whole `VerifyResult` (category, infra sentinels, `PYTEST_USAGE_ERROR`, setup-errors-only), which a per-id `Literal` return cannot carry. γ0 builds a public `verify.py::run_node_ids` for the screen and the F run. What the discriminator shares with it is the node-id → module mapping `verify.py::_group_node_ids_by_subproject`, which exists on main, and the group → scoped/serial/timeout test command builder `verify.py::_node_id_test_config`, which main does not have: γ0 builds it by extracting the identical block from the discriminator and both main-tip sweep sites (`_sweep_failure_reproduces_in_isolation`, `confirm_main_tip_failure_is_real`). After γ0, `run_node_ids`, the discriminator and both main-tip sweep sites all call those two (INV-5) |
 | `OutcomeKind` and `ChainTruncationReason` are extendable | exists | `merge_lane/types.py` |
 | A persistent worktree reset in place, keeping its venv | exists (pattern); **two screen lanes built here (α)** | `GitOps.reset_persistent_merge_worktree`, which serves the `_merge-verify` lane. The warm spec pool (`merge_spec_warm_lane_pool`) is off in this repo, so `acquire_spec_lane` is cold here |
 | A throwaway worktree at any sha, for the screen's cold fallback | exists | `GitOps.ephemeral_worktree(kind, sha)`. Bare-main re-probes run in `_screen-merger` (decision 4). The new `WorktreeKind.MERGE_SCREEN` and the two persistent screen lanes also need `git_ops.py::PROTECTED_PREFIXES` entries and their bash mirror in `orchestrator/scripts/warm-lane/lib_lane_state.sh::lane_protect_glob` |
 | Provisioning a tree with `uv run` alone, without a cold-preprovision `npm ci` | exists, measured | `verify.py::run_verification` runs `_preprovision_shared_venv` only when `_is_verify_cold`, which is False without `.task/` (critic-verified); cost in L2 |
 | The ratchet as a pytest node | exists | `scripts/tests/test_inline_suppression_ratchet.py::test_the_live_tree_passes_the_gate_once_the_baseline_is_seeded` runs `inline_suppressions.main(['--check', …])` against the tree holding the test file. It skips while the baseline is absent |
-| Task-role base attribution for a red main | exists | the task-verify contagion guard: `workflow.py` calls `verify_failure_is_preexisting_on_main` on a failing task verify, then `_block_on_inherited_break` |
+| Task-role base attribution for a red main | exists | the task-verify contagion guard's legacy signature path: `workflow.py` calls `verify_failure_is_preexisting_on_main` on a failing task verify, which re-runs the task's scoped plan on main and compares the (category, cause_hint) signature; then `_block_on_inherited_break` |
 | Annotating an open escalation | exists | `escalation/queue.py::EscalationQueue.amend` |
 | `held` reported in `merge_status` and the lane snapshot | **built here (γ1)** | `merge_lane/worker.py::_REGISTRY_STATE_TO_WIRE` maps `LANE_BUFFERED` to `queued` today; γ1 overrides it from the held set after the map, and adds no lifecycle state |
 | The operator halt surface | exists, extended here | `harness.py::Harness.get_merge_halt_status` → `{wired, halted, owner_esc_id}`; γ1 adds the verdict, the held requests and the oldest age |
@@ -312,7 +310,7 @@ Each assumed capability is either verified by reading main `07bd68fd99` or built
 | Main-health classification (1690, 3597, 5627), fix ownership (5471), auto-heal | consumes | γ1 arms only after the existing owner path has run. It does not change `verify_failure_is_preexisting_on_main`, `is_auto_heal_eligible` or `MainFixTaskFiler` | main-health; **this PRD** owns the verdict record and the hold |
 | Verify-base guard ruling (3206, 3981) | distinct | γ1 judges base *health* (failing tests), not base *identity* (frozen prefix). The advisory-by-decision ruling is untouched | — |
 | `plans/orchestrator-atomic-train-merge-prd.md`; task 6755 (train verify parity) | consumes, coordinates | α screens at `_do_train_merge`: a finding is a blocked outcome *without* `TRAIN_VERIFY_FAILED_REASON_PREFIX`, so the tip workflow escalates to a human. A γ1 hold uses `_stand_down_train`. α adds a call; 6755 rebinds the verify. There is no edge between them: whichever lands second rebases | **this PRD** owns the screen call; 6755 owns the verify binding |
-| `verify.py` (12k lines) | γ0 edits it | `run_node_ids` is extracted from the isolated-rerun discriminator, which keeps working through it | γ0 |
+| `verify.py` (12k lines) | γ0 edits it | `run_node_ids` is built on the mapping `_group_node_ids_by_subproject` and the command builder `_node_id_test_config`. γ0 extracts that builder, as a behaviour-preserving refactor, from the identical block in the isolated-rerun discriminator (`confirm_isolated_rerun_verdict`) and both main-tip sweep sites (`_sweep_failure_reproduces_in_isolation`, `confirm_main_tip_failure_is_real`). That extraction is γ0's only edit to the discriminator, which is not rewired onto `run_node_ids` | γ0 |
 | INV-12 inline-suppression gate (5611) | consumes | the manifest names the gate's own test node and does not change its contract | INV-12 PRD |
 | task 5375 (former deployed with 0 events) | answers | the flip rides this PRD's carrier; code deletion stays with 5375 | 5375 |
 | task 7739 (coalesce off) | sequenced | 7739 has landed; the former flip sits after it on this PRD's branch (adjacent yaml lines) | 7739 |
@@ -327,7 +325,7 @@ checks:
     node_ids: [scripts/tests/test_inline_suppression_ratchet.py::test_the_live_tree_passes_the_gate_once_the_baseline_is_seeded]
   - ...                            # C8 C11 C14 C15 C18 C20
 
-# orchestrator/src/orchestrator/verify.py (extracted, shared with the isolated-rerun discriminator)
+# orchestrator/src/orchestrator/verify.py (built on _group_node_ids_by_subproject and the _node_id_test_config that γ0 extracts; the discriminator shares both)
 async run_node_ids(tree: Path, config, module_configs, ids: Collection[str], *,
                    concurrent_groups: bool = False)   # True: per-group junit path
     -> Mapping[str, Literal['pass', 'fail', 'error', 'skipped']]
@@ -382,7 +380,7 @@ Invariants:
 | Instrument error fails open | a check errors, is not collected, or times out; or the manifest is malformed | item verifies; `merge_screen` event with status `error`; K consecutive errors ⇒ one `merge_screen_unavailable` L1, closed by the next clean screen |
 | Kill switch | `merge_screen.manifest` unset | byte-identical dispatch (golden transcript); the hold enabled without a screen fails config load |
 | Task-role catch | orchestrator-only diff with an unowned suppression | task verify fails with the scanner finding |
-| Task-role red main | a screen check red on main as well as on the task tree; the screen's two modules both run | the contagion guard takes its baseline fork, because junit ids are present for each module run; `_block_on_inherited_break` files a `preexisting_main_break` L0 folded into a shared parent; no self-patch; no signature advance |
+| Task-role red main | a screen check red on main as well as on the task tree | the task verify fails on the screen check; the legacy contagion guard applies, because `verify.py::verify_failure_is_preexisting_on_main` re-runs the task's scoped plan on main, whose executor widens the same screen modules (`verify_plan.py::with_demanded_modules`), and finds the same (category, cause_hint) signature; `_block_on_inherited_break` files a `preexisting_main_break` L0 folded into a shared parent; no self-patch; no signature advance |
 | Task-role screen error | a check uncollectable in a task-role verify | non-failing note; task verify not failed |
 | Fixer verifies at once | verdict armed (F = {t}, owner L1 open); item's tree passes t | verify starts; lands; re-probe at the advance passes t; verdict cleared; held items released; merger woken |
 | Doomed item is held | verdict armed; item fails t; bare main fails t | no verify, no outcome, status unchanged; `merge_held` event; listed with its age in `get_merge_halt_status`; not a chain link; no look-ahead stacked on it |
@@ -428,11 +426,12 @@ Rules for every leaf:
 The leaves:
 
 - **γ0, the shared node-id runner** (medium). No dependencies. It touches no `worker.py`, so it can start at once.
-  - Extracts `verify.py::run_node_ids` from the isolated-rerun discriminator (`confirm_isolated_rerun_verdict`), which then calls it.
+  - First extracts the command builder `verify.py::_node_id_test_config` from the identical scope → serial → per-test timeout → test-leg-only block in `confirm_isolated_rerun_verdict`, `_sweep_failure_reproduces_in_isolation` and `confirm_main_tip_failure_is_real`. The extraction is behaviour-preserving and is γ0's only edit to `confirm_isolated_rerun_verdict`.
+  - Builds `verify.py::run_node_ids` on the shared node-id → module mapping (`_group_node_ids_by_subproject`) and that command builder. The isolated-rerun discriminator (`confirm_isolated_rerun_verdict`) does **not** call `run_node_ids`: it keeps its `_RerunPolicy` engines and classifies each attempt from the whole `VerifyResult`, which `run_node_ids`'s per-id return cannot support.
     - It groups ids by module, runs each group as a structured pytest command under the module's own cwd and `uv run` form, and reads junit into `pass` / `fail` / `error` / `skipped`.
-    - `concurrent_groups=True` runs the groups concurrently, each with its own junit path. The default stays serial, as the discriminator's isolation requires.
-  - Modules: orchestrator (`verify.py` and the discriminator's tests). ~300 LOC.
-  - **Signal:** the discriminator's existing tests pass unchanged through the extracted runner. A new public-seam test runs `run_node_ids` on a real fixture tree with one passing, one failing and one uncollectable id, and gets `pass` / `fail` / `error`.
+    - `concurrent_groups=True` runs the groups concurrently, each with its own junit path. The default stays serial.
+  - Modules: orchestrator (`verify.py`). ~300 LOC.
+  - **Signal:** the discriminator's existing tests (`test_flake_discriminator.py`) pass unchanged, since the `_node_id_test_config` extraction is behaviour-preserving and the discriminator is not rewired onto `run_node_ids`. A new public-seam test runs `run_node_ids` on a real fixture tree with one passing, one failing and one uncollectable id, and gets `pass` / `fail` / `error`.
 - **α, the screen and the per-item lane screen** (high). Depends on γ0.
   - Builds `scripts/merge_screen.yaml` (the seven checks), `merge_lane/screen.py` (manifest load and validation, plus `run_screen` over `run_node_ids`), and the `classify_and_merge` (merger path) and `_do_train_merge` call sites.
   - Adds:
@@ -443,6 +442,7 @@ The leaves:
     - the config block `merge_screen.{manifest, timeout_secs, chain_timeout_secs, error_streak_alarm}` (reloadable, default off), enabled in this repo's yaml. That is a shipped-config change, so the whole orchestrator suite runs first (the conftest pins `ORCH_CONFIG_PATH` to the shipped yaml).
   - Adds a guard test that *runs* every manifest node id on the pinned tree and fails if any is missing or skipped (INV-10): a renamed or skipping test must not silently empty the screen.
   - Builds the two persistent screen lanes, each with an ephemeral fallback (decision 4).
+  - **Note, failure text (decision 5):** a screen finding carries the failure summary plus captured output, but `run_node_ids` returns per-id statuses only. α must either widen that return (for example to carry per-id failure text and captured output) or obtain the failure text some other way. If widened, the discriminator is unaffected, as it does not call `run_node_ids`.
   - **Acceptance:** the per-item lane screen's median wall is ≤ 20 s (decision 4), recorded in the commit, together with the warm figure re-measured through `run_node_ids`.
     - Basis: the `scripts` group ≈ 8–10 s warm and the `orchestrator` group ≈ 3–5 s, run concurrently, plus a reset of a few seconds.
     - With the groups run serially it would be ≈ 15–20 s, which is borderline.
@@ -450,10 +450,10 @@ The leaves:
   - **Signal:** the boundary rows "own-defect bounce", "review category", "red base is not blamed", "instrument error fails open", "kill switch" and "declared train finding".
   - Live confirmation: a `merge_attempt outcome=screen_failed` row in runs.db with no `merge_verify` row for that request.
 - **β, the task-role screen** (high). Depends on α, for the manifest and its loader.
-  - `verify_plan.py::derive_verify_plan` adds one structured pytest `PlannedRun` per manifest module to every task-role plan, so junit, `failing_test_ids_by_module` and the contagion guard line up (decision 2).
+  - `verify_plan.py::derive_verify_plan` runs per-module screen ids merged into each module's single pytest slot, with the module set widened at both executors (`verify_plan.py::with_demanded_modules`; decision 2).
   - An `error` is a non-failing note (decision 8).
-  - It stays inside `verify_plan.py` and shares no file with γ0.
-  - Modules: orchestrator. ~350 LOC.
+  - Outside `verify_plan.py` it touches only the manifest text parser and the two executors' module-set call sites.
+  - Modules: orchestrator (`verify_plan.py`, `screen_manifest.py`, and the `verify.py` and `task_verify_dispatch.py` call sites). ~350 LOC.
   - **Signal:** the boundary rows "task-role catch", "task-role red main" and "task-role screen error".
   - Live confirmation: a task-role verify of an `orchestrator/`-only diff shows the screen run in its plan file (`data/verify-logs/<task>/attempt-*.plan-*.json`).
 - **γ1, the main-red verdict and F-screen hold** (medium). Depends on α (same file) and γ0.
@@ -507,7 +507,7 @@ The former-off flip is not a leaf. It rides this PRD's carrier (decision 11).
 | INV-2 | bounces carry structured findings and check ids; verdict events carry sha, F and owner |
 | INV-3 | arming re-checks the probe sha against main; clearing is a fresh probe; holds key on real main |
 | INV-4 | the screen's error streak files an L1. The verdict's re-probe has its own streak, which degrades the verdict and amends the owner L1. Expiry does the same |
-| INV-5 / INV-9 | one check list (the manifest), read by both screens; one node-id runner (`run_node_ids`) for the screen, the F run and the discriminator; one verdict home (`VerdictBook`) |
+| INV-5 / INV-9 | one check list (the manifest), read by both screens; one node-id runner (`run_node_ids`) for the screen and the F run, with the discriminator sharing its mapping (`_group_node_ids_by_subproject`) and command builder (`_node_id_test_config`); one verdict home (`VerdictBook`) |
 | INV-6 | holds write no status |
 | INV-7 | each hold is owned (`owner_esc_id`), bounded (`max_hold_secs`, degrade), operator-exitable (`resolve_issue` on the owner, or the disable reload) and visible with its age; a restart drops it coherently |
 | INV-8 | every screen is an awaited subprocess with a timeout, so nothing blocks the loop thread |
@@ -547,6 +547,6 @@ No waiver needed.
 | 1 | `merge_main_red_hold` defaults | `reprobe_interval_secs` 300 (it also bounds how long a direct-commit fix goes unseen), `reprobe_error_streak` 3, `f_screen_timeout_secs` 300, `max_failing_ids` 25 (disk-pressure mass failures carry 45–159 ids), `max_hold_secs` 21600 (6 h; M2's longest episode ran 1,360 min to its last advance). Use the probe's own timings | γ1 |
 | 2 | `merge_screen` defaults | `timeout_secs` 180, `chain_timeout_secs` 30, `error_streak_alarm` 5 | α |
 | 3 | Culprit search in δ: bisect or a linear prefix walk? | The bound is the contract (C7); pick by chain-lane checkout cost | δ |
-| 4 | β's non-failing note | Needs a run shape the task-verify runner reports without failing; use `PlannedRun`'s existing fields | β |
+| 4 | β's non-failing note | **Decided in β:** notes ride `VerifyPlan.screen_notes`. Errors detectable at planning time are notes. A runtime skip is non-failing (pytest rc 0). A runtime collection error still fails, as at the merge gate | β |
 | 5 | Do held requests stay in `unfrozen_suffix` for the needs_rebase conflict graph? | They are already out of `chain_snapshot`. Either way, the twin test states the chosen relation | γ1 |
 | 6 | What triggers the screen lane's ephemeral fallback: lane flock held, reset failure, disk | Fall back and count it on the `merge_screen` event; never block the merger | α |

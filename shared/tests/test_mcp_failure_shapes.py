@@ -5,15 +5,24 @@ against both a stateless and a stateful server, must surface as a typed failure:
 an :class:`McpCallError` of a known kind, or an :class:`EnvelopeParseError` of a
 known shape once the reply is parsed. Composed end to end, ``call_tool`` →
 ``parse_tool_result`` → ``write_failure_reason`` never yields a success verdict.
-``SyncMcpSession`` folds the parse in, so it raises for every one of them.
+``SyncMcpSession`` and ``McpToolSession`` fold the parse in, sharing one reply
+rule, so each raises for every one of them, of the same kind.
 """
 from __future__ import annotations
 
 import pytest
 
 from shared.mcp_envelope import EnvelopeShape, parse_tool_result, write_failure_reason
-from shared.mcp_session import McpCallError, McpFailureKind, McpSession, SyncMcpSession
+from shared.mcp_session import (
+    McpCallError,
+    McpFailureKind,
+    McpSession,
+    McpToolSession,
+    SyncMcpSession,
+)
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
+
+pytestmark = pytest.mark.medium
 
 UPDATE = ('update_task', {'id': '7', 'status': 'done'})
 
@@ -85,5 +94,16 @@ def test_sync_session_raises_each_failure_typed(stateful, answer):
         pytest.raises(McpCallError) as excinfo,
     ):
         session.call_tool(*UPDATE)
+
+    assert excinfo.value.kind is SYNC_EXPECTED[answer]
+
+
+@STATEFULNESS
+@pytest.mark.parametrize('answer', list(SYNC_EXPECTED), ids=str)
+async def test_async_tool_session_raises_each_failure_as_the_sync_session_does(stateful, answer):
+    with StubMcpServer(stateful=stateful, answer=answer) as server:
+        async with McpToolSession(server.url, client_name='b9') as session:
+            with pytest.raises(McpCallError) as excinfo:
+                await session.call_tool(*UPDATE)
 
     assert excinfo.value.kind is SYNC_EXPECTED[answer]

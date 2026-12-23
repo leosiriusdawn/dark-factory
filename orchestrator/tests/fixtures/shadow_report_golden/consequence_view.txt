@@ -1,0 +1,37 @@
+consequence view (architect-consequence): architect-fable52-max against architect-opus-max, project demo
+pairs 2, n_min 3, tags UNDERPOWERED
+n_min 3: a line with fewer pairs is UNDERPOWERED (provisional, PRD open question 2; not a power calculation)
+
+leg-2 deltas, arm minus against, over the tasks both arms scored
+outcome                 Δ [95% CI]               var    n
+----------------------  -----------------------  -----  -
+usable                  -0.500 [-1.000, +0.000]  0.500  2
+tests_pass              -0.500 [-1.000, +0.000]  0.500  2
+review_blocking_issues  +0.000 [+0.000, +0.000]  0.000  2
+iterations              +0.000 [+0.000, +0.000]  0.000  2
+leg2_cost_usd           -1.00 [-1.00, -1.00]     0.000  2
+chain_cost_usd          -1.00 [-1.00, -1.00]     0.000  2
+chain $/usable          +3.75 [-1.00, +3.75]     -      2
+
+per arm: all-in cost per usable (every leg-1 attempt, declines included, plus leg 2), abandoned spend beside it, the leg-1 decline split and the counts
+figure                  architect-fable52-max  architect-opus-max
+----------------------  ---------------------  --------------------
+$/usable all-in         11.00                  9.75
+credits/usable all-in   -                      -
+abandoned $             -                      -
+leg-1 terminal_kind     declined:1,planned:2   declined:1,planned:3
+leg-1 cap_excluded      1                      0
+leg-1 stuck             0                      0
+leg-1 expired           0                      0
+leg-1 failed            0                      0
+leg-1 lost to restarts  0                      0
+leg-1 re-run            0                      0
+leg-2 cap_excluded      0                      0
+leg-2 stuck             0                      0
+leg-2 expired           0                      0
+leg-2 failed            0                      0
+leg-2 lost to restarts  0                      0
+leg-2 re-run            0                      0
+leg-2 unreferenced      0                      0
+leg-2 unreviewed        0                      0
+leg-2 in_flight         0                      0

@@ -1,0 +1,24 @@
+{
+  "task_id": "11056",
+  "reason": "read_merge_observation reads a row written before rule_plan was recorded (no key) as rule_plan None; 269 of 295 live rows lacked the key",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py",
+      "baseline": 53,
+      "current": 54
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py::read_merge_observation",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6466,
+      "current": 6467
+    }
+  ]
+}

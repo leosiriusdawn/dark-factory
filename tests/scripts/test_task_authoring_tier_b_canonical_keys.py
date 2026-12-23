@@ -31,12 +31,10 @@ source-parsing implementation would silently miss it and report phantom drift �
 or be "fixed" by deleting a real entry.
 
 A SEPARATE FILE FROM ``test_task_authoring_blessed_keys_drift.py``, deliberately.
-That guard's docstring carries an explicit OUT OF SCOPE clause: it asserts
-equality between two enumerations of the same allowlist, "makes NO assertion
-about the surrounding prose", and states that "this guard must not be extended
-to them" — naming the very paragraphs this table sits among. This is a different
-invariant over a different region of the document, so it gets its own markers
-and its own failure message.
+That guard pins only the Tier-A table's Key column against the frozenset, and
+its OUT OF SCOPE clause says it must not be extended past that column. This is a
+different invariant over a different region of the document, so it gets its own
+markers and its own failure message.
 
 PLACEMENT IS LOAD-BEARING, not incidental. ``dark-factory-orchestrator.yaml``'s
 ``test_command`` ends with ``uv run --project shared pytest tests/scripts/
@@ -56,9 +54,8 @@ this guard constrains the Canonical column only. Parser BEHAVIOUR for the
 individual keys is pinned by ``shared/tests/test_task_metadata.py``; neither
 implies the other.
 
-Marker plumbing lives in ``task_authoring_marker_span.marked_span`` (task 4999),
-shared with the task-3780 guard next door; read that module for why the markers
-are explicit and why every failure is loud.
+The table rows come from ``tests/scripts/verify_command_invariants.py::marked_table_rows``,
+whose ``marked_span`` docstring says why every marker failure is loud.
 """
 from __future__ import annotations
 
@@ -66,65 +63,33 @@ import pathlib
 import re
 
 import pytest
+import verify_command_invariants as vci
 from shared.task_metadata import _BLESSED_METADATA_KEYS
-from task_authoring_marker_span import marked_span
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
 TASK_AUTHORING_PATH = REPO_ROOT / "docs" / "task-authoring.md"
 
-# The full HTML-comment forms, not the bare slug: `marked_span` requires the two
-# literals not to overlap as substrings, and the bare slug sits inside both.
-# Distinct slug from the `tier-a-blessed-keys-mirror` pair higher up the same
+# Distinct slug from the `tier-a-blessed-keys-table` pair higher up the same
 # document — the two marker pairs are independent.
-MARKER_BEGIN = "<!-- tier-b-canonical-keys -->"
-MARKER_END = "<!-- /tier-b-canonical-keys -->"
+MARKER_SLUG = "tier-b-canonical-keys"
 
 # `key` — every backtick-quoted name in a cell. Deliberately matched globally
 # per cell rather than treating a cell as one key: see `_canonical_keys`.
 _BACKTICKED = re.compile(r"`([^`]+)`")
 
-# The markdown header/separator rows, which carry no keys.
-_SEPARATOR = re.compile(r"^\|[\s:|-]+\|$")
-
 
 def _table_rows(markdown_text):
-    """The markdown table rows between the Tier-B markers, header/separator dropped.
-
-    Everything below the ``marked_span`` call is this guard's OWN table-content
-    extraction; it raises loudly rather than returning ``[]`` for the same reason
-    ``marked_span`` does.
-    """
-    marked = marked_span(
+    """The Tier-B table's body rows as cell tuples; ``vci.marked_table_rows`` raises on an empty or malformed span."""
+    return vci.marked_table_rows(
         markdown_text,
-        MARKER_BEGIN,
-        MARKER_END,
-        doc_path="docs/task-authoring.md",
-        task="task 4303",
-        delimits="the Tier-B table",
+        slug=MARKER_SLUG,
+        source="docs/task-authoring.md",
+        label="the Tier-B table",
+        task="4303",
     )
-    rows = [
-        line.strip()
-        for line in marked.splitlines()
-        if line.strip().startswith("|") and not _SEPARATOR.match(line.strip())
-    ]
-    # Drop the header row (`| Canonical | Aliases to avoid |`) — it carries no
-    # backticked names, so it contributes nothing, but dropping it explicitly
-    # keeps the row count honest for the more-keys-than-rows assertion below.
-    #
-    # This filter matches a backtick ANYWHERE in the row, deliberately: it is a
-    # header discriminator, not the strictness. A row whose Aliases cell has
-    # backticks but whose Canonical cell does not survives here ON PURPOSE, so
-    # that `_canonical_keys` can reject it BY NAME rather than have it vanish
-    # into an unexplained row/key count mismatch.
-    rows = [row for row in rows if _BACKTICKED.search(row)]
-
-    assert rows, (
-        f"the table between {MARKER_BEGIN!r} and {MARKER_END!r} in "
-        f"docs/task-authoring.md has no key-bearing rows (task 4303) — this "
-        f"invariant would pass vacuously against an empty table"
-    )
-    return rows
 
 
 def _canonical_keys(markdown_text):
@@ -141,29 +106,23 @@ def _canonical_keys(markdown_text):
     """
     names = []
     for row in _table_rows(markdown_text):
-        # `row` is `| canonical | aliases |`; split on the pipes and take the
-        # first non-empty cell. Only the Canonical column is in scope — the
-        # Aliases column is deliberately unpinned (they must stay UNblessed,
-        # which is asserted as parser behaviour in
-        # shared/tests/test_task_metadata.py, not here).
-        cells = row.strip("|").split("|")
-        in_row = _BACKTICKED.findall(cells[0])
+        # Only the Canonical column (the first cell) is in scope — the Aliases
+        # column is deliberately unpinned (they must stay UNblessed, which is
+        # asserted as parser behaviour in shared/tests/test_task_metadata.py,
+        # not here).
+        in_row = _BACKTICKED.findall(row[0])
         assert in_row, (
-            f"Tier-B row {row!r} in docs/task-authoring.md names no backticked "
-            f"canonical key — write the canonical spelling in backticks or this "
-            f"row is unpinned (task 4303).\n"
-            f"How this row got here: `_table_rows` keeps any row with a backtick "
-            f"ANYWHERE in it, so a row whose Aliases cell is backticked but whose "
-            f"Canonical cell is bare prose passes the row filter, contributes zero "
-            f"names, and would sail through the membership assertion below having "
-            f"pinned NOTHING — the same silent-under-coverage failure as the "
-            f"' + '-joined cell that `test_canonical_cell_with_two_keys_yields_both` "
-            f"guards against, and the exact failure mode this whole file exists to "
-            f"prevent.\n"
+            f"Tier-B row {' | '.join(row)!r} in docs/task-authoring.md names no "
+            f"backticked canonical key — write the canonical spelling in "
+            f"backticks or this row is unpinned (task 4303).\n"
+            f"Every body row reaches this check, and names are read from the "
+            f"first cell only, so a row whose Canonical cell is bare prose "
+            f"would otherwise contribute zero names and sail through the "
+            f"membership assertion below having pinned NOTHING.\n"
             f"Remedy: backtick the canonical spelling in the first cell. If the row "
             f"genuinely nominates no canonical key, it does not belong inside the "
-            f"{MARKER_BEGIN!r} span — move it below {MARKER_END!r} with the other "
-            f"deliberately-unpinned prose."
+            f"{MARKER_SLUG!r} span — move it below '<!-- {MARKER_SLUG}:end -->' "
+            f"with the other deliberately-unpinned prose."
         )
         names.extend(in_row)
     return names
@@ -176,14 +135,14 @@ def _canonical_keys(markdown_text):
 _HAPPY_DOC = """\
 Some preamble prose naming `zeta`, deliberately outside the marker.
 
-<!-- tier-b-canonical-keys -->
+<!-- tier-b-canonical-keys:begin -->
 
 | Canonical | Aliases to avoid |
 |---|---|
 | `alpha` + `beta` | `alfa`, `bta` |
 | `gamma` | `gama` |
 
-<!-- /tier-b-canonical-keys -->
+<!-- tier-b-canonical-keys:end -->
 
 Qualifying paragraphs mentioning `eta`, deliberately outside the marker and
 therefore unpinned.
@@ -191,50 +150,27 @@ therefore unpinned.
 
 _NO_BEGIN_MARKER_DOC = """\
 | `alpha` | `alfa` |
-<!-- /tier-b-canonical-keys -->
-"""
-
-_NO_END_MARKER_DOC = """\
-<!-- tier-b-canonical-keys -->
-| `alpha` | `alfa` |
-"""
-
-_DUPLICATE_MARKER_DOC = """\
-<!-- tier-b-canonical-keys -->
-| `alpha` | `alfa` |
-<!-- /tier-b-canonical-keys -->
-
-## A later section
-
-<!-- tier-b-canonical-keys -->
-| `gamma` | `gama` |
-<!-- /tier-b-canonical-keys -->
-"""
-
-_INVERTED_MARKER_DOC = """\
-<!-- /tier-b-canonical-keys -->
-| `alpha` | `alfa` |
-<!-- tier-b-canonical-keys -->
+<!-- tier-b-canonical-keys:end -->
 """
 
 _BARE_CANONICAL_CELL_DOC = """\
-<!-- tier-b-canonical-keys -->
+<!-- tier-b-canonical-keys:begin -->
 
 | Canonical | Aliases to avoid |
 |---|---|
 | `alpha` | `alfa` |
 | the delta family | `dleta`, `delt` |
 
-<!-- /tier-b-canonical-keys -->
+<!-- tier-b-canonical-keys:end -->
 """
 
 _EMPTY_TABLE_DOC = """\
-<!-- tier-b-canonical-keys -->
+<!-- tier-b-canonical-keys:begin -->
 
 | Canonical | Aliases to avoid |
 |---|---|
 
-<!-- /tier-b-canonical-keys -->
+<!-- tier-b-canonical-keys:end -->
 
 Prose naming `alpha` outside the marker, which must NOT be picked up.
 """
@@ -269,56 +205,48 @@ def test_canonical_keys_ignores_names_outside_the_marker():
     assert "alfa" not in keys and "gama" not in keys
 
 
-@pytest.mark.parametrize(
-    "markdown_text, case",
-    [
-        (_NO_BEGIN_MARKER_DOC, "missing begin marker"),
-        (_NO_END_MARKER_DOC, "missing end marker"),
-        (_DUPLICATE_MARKER_DOC, "duplicated marker pair"),
-        (_INVERTED_MARKER_DOC, "inverted markers"),
-        (_EMPTY_TABLE_DOC, "marked span holds no key-bearing rows"),
-    ],
-)
-def test_canonical_keys_fails_loudly_on_a_broken_marker(markdown_text, case):
-    """A broken marker must raise, never return an empty list.
+def _assert_names_this_guard(excinfo):
+    message = str(excinfo.value)
+    assert "tier-b-canonical-keys" in message
+    assert "task-authoring.md" in message
+    assert "4303" in message
 
-    A silent ``[]`` would turn the invariant below green while pinning nothing —
-    the vacuity failure that makes a guard worse than no guard, because the suite
-    still reports success.
 
-    The message must tell a human what to restore and where, so the assertions
-    check the marker slug, the doc path and this guard's task are all named. That
-    is not prose-wording pedantry: ``doc_path`` and ``task`` are ARGUMENTS
-    threaded into ``marked_span``, so a copy-paste from the task-3780 caller next
-    door would otherwise leave all 11 tests here green while sending every
-    broken-marker reader to the wrong guard and the wrong document. Identifiers
-    only, so any rewording of the shared message templates stays green.
+def test_canonical_keys_names_its_marker_document_and_task_on_a_missing_marker():
+    """A missing opening marker raises, naming this guard's slug, document and task.
+
+    The malformed-marker shapes are the shared helper's contract, pinned once in
+    `test_verify_command_invariants.py`; this pins only that the wrapper passes
+    this guard's slug, source and task to it.
     """
     with pytest.raises(AssertionError) as excinfo:
-        _canonical_keys(markdown_text)
+        _canonical_keys(_NO_BEGIN_MARKER_DOC)
 
-    message = str(excinfo.value)
-    assert "tier-b-canonical-keys" in message, case
-    assert "task-authoring.md" in message, case
-    assert "4303" in message, case
+    _assert_names_this_guard(excinfo)
+
+
+def test_canonical_keys_refuses_a_table_with_no_key_bearing_rows():
+    """The header rows make the span non-blank, so the table helper's no-body-row assertion must refuse it."""
+    with pytest.raises(AssertionError) as excinfo:
+        _canonical_keys(_EMPTY_TABLE_DOC)
+
+    _assert_names_this_guard(excinfo)
 
 
 def test_canonical_keys_fails_loudly_on_a_row_naming_no_canonical_key():
-    """A row that survives the filter but yields NO canonical name must raise.
+    """A body row that yields NO canonical name must raise.
 
-    NOT a broken-marker case, which is why it is a sibling test rather than a
-    sixth parametrization above: the markers are intact, the span is populated,
+    NOT a broken-marker case: the markers are intact, the span is populated,
     and the extractor returns a perfectly plausible non-empty list. That is what
     makes this the nastier failure of the two — the guard stays GREEN while one
     Tier-B row is silently unpinned.
 
-    THE MECHANISM. ``_table_rows`` keeps a row if a backtick appears ANYWHERE in
-    it, but ``_canonical_keys`` reads names out of ``cells[0]`` only. A row whose
-    Aliases cell is backticked (as every Tier-B row's is) but whose Canonical
-    cell is written as bare prose therefore passes the filter, contributes zero
-    names, and never reaches ``_BLESSED_METADATA_KEYS`` — so §8 could nominate a
-    canonical spelling that is not blessed, this file's entire reason for
-    existing, and nothing would fail.
+    THE MECHANISM. Every body row reaches ``_canonical_keys``, which reads names
+    out of the first cell only. A row whose Canonical cell is written as bare
+    prose therefore contributes zero names and never reaches
+    ``_BLESSED_METADATA_KEYS`` — so §8 could nominate a canonical spelling that
+    is not blessed, this file's entire reason for existing, and nothing would
+    fail without the per-row assertion.
 
     Same SHAPE as the ``' + '``-joined cell pinned by
     ``test_canonical_cell_with_two_keys_yields_both``: a parsing detail that
@@ -416,9 +344,9 @@ def test_every_tier_b_canonical_key_is_tier_a_blessed():
         f"spelling' — becomes false. Worse, the drift signal stops "
         f"discriminating: `grep code=unknown_key` then returns the compliant "
         f"authors alongside the drifting ones and is no longer actionable.\n"
-        f"Remedy: bless the key (add it to _BLESSED_METADATA_KEYS with a "
-        f"rationale comment AND mirror it into the Tier-A listing inside the "
-        f"`tier-a-blessed-keys-mirror` fence — those two are pinned to each "
-        f"other by test_task_authoring_blessed_keys_drift.py and must move in "
-        f"one commit), or stop nominating it as canonical."
+        f"Remedy: bless the key (add it to _BLESSED_METADATA_KEYS AND add its "
+        f"row to the table inside the `tier-a-blessed-keys-table` marker in "
+        f"docs/task-authoring.md §8 — those two are pinned to each other by "
+        f"test_task_authoring_blessed_keys_drift.py and must move in one "
+        f"commit), or stop nominating it as canonical."
     )

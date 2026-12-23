@@ -30,7 +30,7 @@ class WatchableQueue(Protocol):
 
 
 class SqliteWatchdog:
-    """Background watchdog over an :class:`~fused_memory.reconciliation.event_queue.EventQueue` drainer.
+    """Background watchdog over an :class:`~fused_memory.recon_state.event_queue.EventQueue` drainer.
 
     Wedge condition (both must hold):
       ``now - last_commit_ts > stall_threshold_seconds`` AND

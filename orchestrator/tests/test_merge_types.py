@@ -121,6 +121,45 @@ class TestQueuedBranch:
         with pytest.raises(dataclasses.FrozenInstanceError):
             qb.bare_id = 'x'  # type: ignore[misc]
 
+    @pytest.mark.parametrize(
+        'ref', ['docs/fallback-soundness-evidence', '_solo-b2', 'prd/foo'],
+    )
+    def test_of_ref_names_a_non_task_ref_as_is(self, ref: str) -> None:
+        """of_ref on a ref outside the prefix namespace keeps it as the full name and the bare id."""
+        from orchestrator.merge_lane.types import QueuedBranch
+
+        qb = QueuedBranch.of_ref(ref, 'task/')
+        assert qb.full_name == ref
+        assert qb.bare_id == ref
+
+    def test_of_ref_on_a_task_ref_equals_parse(self) -> None:
+        """A task ref keeps parse()'s canonical value, so its bookkeeping key is unchanged."""
+        from orchestrator.merge_lane.types import QueuedBranch
+
+        assert QueuedBranch.of_ref('task/4778', 'task/') == QueuedBranch.parse('4778', 'task/')
+
+    def test_of_ref_round_trips_the_full_name(self) -> None:
+        """of_ref(qb.full_name) reproduces qb for a task branch and a non-task branch."""
+        from orchestrator.merge_lane.types import QueuedBranch
+
+        task_branch = QueuedBranch.parse('4778', 'task/')
+        non_task_branch = QueuedBranch.of_ref('prd/foo', 'task/')
+        assert QueuedBranch.of_ref(task_branch.full_name, 'task/') == task_branch
+        assert QueuedBranch.of_ref(non_task_branch.full_name, 'task/') == non_task_branch
+
+    def test_of_ref_empty_prefix_equals_parse(self) -> None:
+        """An empty branch_prefix gives the same value as parse()."""
+        from orchestrator.merge_lane.types import QueuedBranch
+
+        assert QueuedBranch.of_ref('4778', '') == QueuedBranch.parse('4778', '')
+
+    def test_of_ref_of_the_bare_prefix_raises(self) -> None:
+        """The prefix alone strips to an empty bare id, which the existing guard refuses."""
+        from orchestrator.merge_lane.types import QueuedBranch
+
+        with pytest.raises(ValueError):
+            QueuedBranch.of_ref('task/', 'task/')
+
 
 # ---------------------------------------------------------------------------
 # TestTerminalOutcomeForget — task ε (2928) step-1 RED / step-2 GREEN

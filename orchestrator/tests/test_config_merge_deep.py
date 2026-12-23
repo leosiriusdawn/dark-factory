@@ -19,12 +19,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from importlib import resources as pkg_resources
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
+from _packaged_defaults import load_packaged_defaults
 from pydantic import ValidationError
 
 from orchestrator.config import (
@@ -39,6 +39,8 @@ from orchestrator.config import (
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # ---------------------------------------------------------------------------
 # Harness helpers replicated (not imported) from test_harness_config_reload.py:37-71
@@ -58,15 +60,6 @@ def _make_harness(tmp_path: Path) -> tuple[Harness, EventStore]:
     event_store = EventStore(tmp_path / 'events.db', 'run-test-0001')
     harness.event_store = event_store
     return harness, event_store
-
-
-def _load_package_defaults() -> dict:
-    """Read the shipped defaults.yaml so tests stay in sync automatically.
-
-    Copied from test_chronic_flake.py:35-38.
-    """
-    defaults_file = pkg_resources.files('orchestrator') / 'defaults.yaml'
-    return yaml.safe_load(defaults_file.read_text())
 
 
 def _query_events(event_store: EventStore, event_type_str: str) -> list[dict]:
@@ -115,15 +108,25 @@ class TestMergeDeepKnobInProjectYaml:
         )
 
 
+    def test_the_retired_depth_table_is_censused_as_unknown(self, tmp_path):
+        """An operator still setting the retired table is told, not silently ignored.
+
+        The batch rule sizes batches now (task 11055), so ``depth_table`` is no
+        longer a leaf; ``chain_cap`` beside it still censuses clean.
+        """
+        project_cfg = tmp_path / 'orchestrator.yaml'
+        project_cfg.write_text(yaml.dump({'merge_deep': {'chain_cap': 6, 'depth_table': [[0.0, 4]]}}))
+        paths = [uk.path for uk in census_config_keys(project_cfg).unknown]
+        assert paths == ['merge_deep.depth_table']
+
+
 class TestChainCapBoundValidation:
     """``chain_cap`` must be >= 0, with deliberately NO upper bound."""
 
     @pytest.mark.parametrize('bad_value', [-1, -6, -32])
     def test_negative_cap_rejected(self, bad_value):
-        """A negative cap is meaningless in
-        ``target_depth = min(len(queue), cap, halving_state)`` — it would silently
-        win that min() and disable or underflow the gate, so it must fail loudly
-        at construction (loud over silent degradation).
+        """A negative cap is neither "off" nor "on", so it must fail loudly at
+        construction (loud over silent degradation).
         """
         with pytest.raises(ValidationError):
             MergeDeepConfig(chain_cap=bad_value)
@@ -138,10 +141,10 @@ class TestChainCapBoundValidation:
             OrchestratorConfig(merge_deep={'chain_cap': -1})  # type: ignore[arg-type]
 
     @pytest.mark.parametrize('good_value', [0, 1, 6, 32])
-    def test_whole_staging_ladder_is_representable(self, good_value):
-        """0 = kill switch, 1 = the halving floor (d=1, byte-identical to today's
-        adjacent verify), 6 = the ζ canary depth, 32 = η2's "uncapped in
-        practice". No upper bound is imposed — θ owns the ceiling question.
+    def test_any_non_negative_cap_is_representable(self, good_value):
+        """0 is the kill switch; every positive value simply means "on" (task
+        8528). The batch rule sizes each batch (plans/merge-pool-batches-prd.md
+        6.5, task 11055), so the cap bounds nothing and no upper bound is imposed.
         """
         assert MergeDeepConfig(chain_cap=good_value).chain_cap == good_value
 
@@ -156,6 +159,33 @@ class TestChainBuildTimeout:
     def test_non_positive_rejected(self, bad_value):
         with pytest.raises(ValidationError):
             MergeDeepConfig(chain_build_timeout_secs=bad_value)
+
+
+class TestChainReservationTimeout:
+    """``chain_reservation_timeout_secs``: shipped default 7200, strictly positive,
+    green-tier, and declared in the shipped defaults.yaml (task 7720).
+    """
+
+    def test_default_is_7200(self):
+        assert MergeDeepConfig().chain_reservation_timeout_secs == 7200.0
+
+    @pytest.mark.parametrize('bad_value', [0, -1])
+    def test_non_positive_rejected(self, bad_value):
+        with pytest.raises(ValidationError):
+            MergeDeepConfig(chain_reservation_timeout_secs=bad_value)
+
+    def test_is_green_tier(self):
+        assert 'merge_deep.chain_reservation_timeout_secs' in RELOADABLE_FIELDS
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_defaults_yaml_ships_7200(self):
+        defaults = load_packaged_defaults()
+        assert (
+            OrchestratorConfig().merge_deep.chain_reservation_timeout_secs
+            == defaults['merge_deep']['chain_reservation_timeout_secs']
+            == MergeDeepConfig.model_fields['chain_reservation_timeout_secs'].default
+            == 7200
+        )
 
 
 class TestMergeDeepReloadDisposition:
@@ -207,6 +237,71 @@ class TestMergeDeepReloadDisposition:
             'apply_reload must mutate the merge_deep submodel in place (I3), not rebind it'
         )
         assert submodel.chain_cap == 6
+
+
+class TestChainTipHosts:
+    """``merge_deep.chain_tip_hosts`` (task 7825): which verify hosts may run a
+    deep chain's tip. ``any`` (the default) or ``remote_only``; validated at
+    load, green-tier, and its meaning lives in ``allows_chain_tip``.
+
+    The default is declared on the Field only (the task's S16 amendment), so no
+    test here reads defaults.yaml for this leaf.
+    """
+
+    def test_default_is_any(self):
+        assert MergeDeepConfig().chain_tip_hosts == 'any'
+
+    @pytest.mark.parametrize('bad_value', ['remote', 'local_only', 'ANY', ''])
+    def test_unknown_value_rejected_at_construction(self, bad_value):
+        with pytest.raises(ValidationError):
+            MergeDeepConfig(chain_tip_hosts=bad_value)
+
+    def test_unknown_value_rejected_at_load(self, tmp_path):
+        """A bad value in a project YAML fails at load_config, not at the first dispatch."""
+        project_cfg = tmp_path / 'orchestrator.yaml'
+        project_cfg.write_text(yaml.dump({'merge_deep': {'chain_tip_hosts': 'remote'}}))
+        with pytest.raises(ValidationError):
+            load_config(project_cfg)
+
+    def test_project_yaml_loads_through_and_censuses_clean(self, tmp_path):
+        project_cfg = tmp_path / 'orchestrator.yaml'
+        project_cfg.write_text(yaml.dump({'merge_deep': {'chain_tip_hosts': 'remote_only'}}))
+        cfg = load_config(project_cfg)
+        assert cfg.merge_deep.chain_tip_hosts == 'remote_only'
+        assert census_config_keys(project_cfg).unknown == []
+
+    @pytest.mark.parametrize(
+        ('hosts', 'is_local', 'allowed'),
+        [
+            ('any', True, True),
+            ('any', False, True),
+            ('remote_only', True, False),
+            ('remote_only', False, True),
+        ],
+        ids=['any-local', 'any-remote', 'remote_only-local', 'remote_only-remote'],
+    )
+    def test_allows_chain_tip_truth_table(self, hosts, is_local, allowed):
+        assert MergeDeepConfig(chain_tip_hosts=hosts).allows_chain_tip(is_local=is_local) is allowed
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_reload_applies_in_place(self):
+        """Green tier: an edit is an applied candidate, never restart-required,
+        and lands on the HELD submodel (invariant I3), so the next dispatch
+        reads it.
+        """
+        live = OrchestratorConfig(merge_deep=MergeDeepConfig(chain_cap=6))
+        fresh = OrchestratorConfig(
+            merge_deep=MergeDeepConfig(chain_cap=6, chain_tip_hosts='remote_only'),
+        )
+        diff = diff_config(live, fresh)
+        assert 'merge_deep.chain_tip_hosts' in diff.applied_candidates
+        assert 'merge_deep.chain_tip_hosts' not in diff.restart_required
+
+        submodel = live.merge_deep
+        report = apply_reload(live, fresh)
+        assert report['applied']['merge_deep.chain_tip_hosts'] == {'old': 'any', 'new': 'remote_only'}
+        assert live.merge_deep is submodel
+        assert submodel.chain_tip_hosts == 'remote_only'
 
 
 @pytest.mark.usefixtures("code_default_config")
@@ -267,7 +362,7 @@ class TestDefaultsYamlMergeDeepBlock:
         it fails loudly if the stanza is dropped or retuned, if the Field default
         changes, or if the knob stops being reachable through a loaded config.
         """
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert 'merge_deep' in defaults, (
             'the shipped defaults.yaml must declare the merge_deep: block so the '
             'knob is discoverable by an operator reading it'

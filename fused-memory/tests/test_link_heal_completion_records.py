@@ -47,14 +47,14 @@ from fused_memory.maintenance.link_heal_ledger import (
     LinkHealLedger,
     RunSource,
 )
-from fused_memory.memory_metadata import ORCHESTRATOR_COMPLETION_SOURCE
-from fused_memory.models.enums import MemoryCategory
-from fused_memory.server.grouped_read import (
+from fused_memory.memory_metadata import (
     AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
+    ORCHESTRATOR_COMPLETION_SOURCE,
     PARENT_ID_KEY,
     SIGHTING_KIND,
 )
+from fused_memory.models.enums import MemoryCategory
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 COMPLETION_TEXT = 'task 4242 completed: the link healer shipped'
 
@@ -65,9 +65,9 @@ AGENT_PARENT = '99999999-9999-4999-8999-999999999999'
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
+async def harness(build_memory_service, mock_config, tmp_path):
     built = await build_harness(
-        mock_config, tmp_path, metadata_patch_prefixes=ALL_LINK_HEAL_PREFIXES,
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=ALL_LINK_HEAL_PREFIXES,
     )
     yield built
     await built.journal.close()

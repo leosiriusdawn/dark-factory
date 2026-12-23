@@ -9,18 +9,24 @@ import os
 import posixpath
 import re
 import stat
-from dataclasses import dataclass
-from pathlib import Path
-from types import UnionType
-from typing import Annotated, Any, Literal, NamedTuple, Union, get_args, get_origin
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType, UnionType
+from typing import Annotated, Any, Literal, NamedTuple, Union, assert_never, get_args, get_origin
 
 import yaml
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     PrivateAttr,
+    TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -29,16 +35,30 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+from shared.billing_mode import BillingMode, bills_api_key
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
     park_eviction_requests_db,
+    resume_record_db,
     scheduler_eligibility_db,
     scheduler_overrides_db,
 )
-from shared.task_metadata import KNOWN_ROLE_NAMES
+from shared.roles import DISPATCHABLE_ROLES, RoleName, UnknownRole, config_role
+from shared.secret_env import redact_secret_env_values
+from shared.task_claimant import (
+    CLAIMANT_LIVENESS,
+    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+    claimant_liveness_violation,
+)
+from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
+from shared.task_priorities import DEFAULT_TIER, PINNED, PRIORITY_RANK, tier_table
+from shared.watchdog_bounds import require_startup_extension_covers_grace
+from shared.yaml_memo import load_yaml_file
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.build_canon_config import BuildCanonConfig
 
 # Strictly one-way (config -> config_census_ignore): the census-ignore grammar
 # and audit are kept OUT of this already-oversized module, and that module
@@ -50,9 +70,33 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
     audit_census_ignore_entries,
     parse_census_ignore_entries,
 )
-from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
+from orchestrator.defect_tests_config import DefectTestsConfig
+from orchestrator.env_probe_seam import require_project_root
+from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig
+from orchestrator.mcp_connect_limit import (
+    MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
+    MCP_TIMEOUT_ENV_VAR,
+    parse_mcp_connect_limit_ms,
+    require_mcp_connect_limits_below_startup_grace,
+)
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
+from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
+from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.merge_verify_progress_config import MergeVerifyProgressConfig
+from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.shadow_types import ShadowShape
+from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.verify_admission_gate import AdmissionOrder
+from orchestrator.verify_budget import derive_registry_lane_timing
+from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
+from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
+from orchestrator.verify_host_battery_config import VerifyHostBatteryConfig
+from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
+from orchestrator.verify_selection import SelectorMode
 
 logger = logging.getLogger(__name__)
 
@@ -68,30 +112,48 @@ logger = logging.getLogger(__name__)
 # verify_runner.py, so there is no cycle.
 VerifyHostPolicy = Literal['prefer_local', 'prefer_remote']
 
+# --- Task-verify host policy (remote task leg, task 6670) ---
+#
+# Same single-home rule as VerifyHostPolicy: task_verify_dispatch.py imports
+# this name as its HostPolicy, so the config field and the dispatcher's
+# eligibility match share one vocabulary.
+VerifyTaskHostPolicy = Literal['local', 'remote_modules', 'remote_all']
+
+#: The script names GitOps's warm-lane wrappers resolve (git_ops.py::GitOps._resolve_warm_lane_script_logged).
+WarmLaneWrapperScript = Literal[
+    'warm-lane-disk-guard.sh',
+    'warm-lane-audit.sh',
+    'warm-lane-gc.sh',
+    'warm-lane-degenerate-ref-check.sh',
+    'thin-warm-lane.sh',
+]
+
 
 # --- Priority-tier constants (value/h scheduler) ---
 #
-# Canonical 5-tier priority order.  Lower rank = higher priority.  An unset
-# (None) priority silently coerces to DEFAULT_TIER — that is a normal,
+# The tier vocabulary (PriorityTier), PRIORITY_RANK and DEFAULT_TIER live in
+# shared/src/shared/task_priorities.py.
+# Lower rank = higher priority.  An unset (None) priority silently coerces
+# to DEFAULT_TIER — that is a normal,
 # expected state (e.g. subtasks in this repo's tasks.json routinely carry no
 # priority), not an anomaly.  An unrecognized non-None value (a typo or a
 # stale tier string) also coerces to DEFAULT_TIER so it never crashes the
 # scheduler, but that path is logged loudly instead, since it means some
 # upstream caller passed something the config layer doesn't understand.
-PRIORITY_TIERS: tuple[str, ...] = ('critical', 'high', 'medium', 'low', 'polish')
-PRIORITY_RANK: dict[str, int] = {tier: i for i, tier in enumerate(PRIORITY_TIERS)}
-DEFAULT_TIER: str = 'medium'
 
 # Scoring base per tier, with uniform TIER_WIDTH between adjacent tiers so
 # age / CPM bonuses can never bump a task across a tier boundary (Fix 1).
 TIER_WIDTH: int = 1000
-TIER_BASE: dict[str, int] = {
-    'critical': 16000,
-    'high': 8000,
-    'medium': 4000,
-    'low': 2000,
-    'polish': 1000,
-}
+TIER_BASE: Mapping[str, int] = tier_table(
+    'TIER_BASE',
+    {
+        'critical': 16000,
+        'high': 8000,
+        'medium': 4000,
+        'low': 2000,
+        'polish': 1000,
+    },
+)
 
 # Defaults of ScoringConfig's sub-budgets (plans/scheduler-dispatch-scoring-and-
 # lock-layer-prd.md C2).  Each bonus term is bounded by its own budget, and the
@@ -103,6 +165,10 @@ AGE_HALF_SECS: float = 259200.0
 CONTINUITY_CREDIT: float = 120.0
 CONTINUITY_PROBE_TTL_SECS: float = 300.0
 CONTINUITY_CREDIT_MAX_AGE_SECS: float = 604800.0
+
+# Default of DeterministicConfig.predicate_recheck_stall_cap
+# (plans/completion-driven-triggers-prd.md C1).
+PREDICATE_RECHECK_STALL_CAP: int = 30
 
 # Per-process warn-once dedup for coerce_tier()'s unrecognized-value WARNING
 # below, keyed by a length-capped repr(value) (safe for unhashable/non-str
@@ -135,8 +201,9 @@ def coerce_tier(value: Any) -> str:
     so it falls back to DEFAULT_TIER silently; it is a default, not a
     fail-soft fallback, and the repo's no-silent-fail-soft invariant does
     not apply to it. An unrecognized non-None value (a typo or a stale tier
-    string) still falls back to DEFAULT_TIER so legacy tasks and typos never
-    crash the scheduler, but that fallback IS logged loudly (rather than
+    string) still falls back to DEFAULT_TIER so legacy tasks and typos do
+    not crash the scheduler (``PINNED`` is the one exception, see below),
+    but that fallback IS logged loudly (rather than
     silently): it means some upstream caller passed something the config
     layer doesn't understand, and that should be observable.
     ``stacklevel=2`` attributes the log record to the caller's file/line
@@ -144,8 +211,22 @@ def coerce_tier(value: Any) -> str:
     hot path (e.g. the scheduler re-coercing the same raw values every
     tick), each distinct unrecognized value is only warned about once per
     process — see ``_warned_priority_values`` above.
+
+    ``PINNED``, the effective-only tier, passes through unchanged and
+    silently: only a reader of effective tiers can hand it one, because
+    stored priorities refuse it. It is not a key of stored-tier tables such
+    as ``PRIORITY_RANK`` or ``TIER_BASE``, so a caller that indexes such a
+    table with the result fails loudly with ``KeyError`` on a ``'pinned'``
+    that reached storage anyway (a server deployed before the write
+    refusals, or a direct sqlite write): every current caller does. Those
+    are ``Scheduler._compute_effective_priorities`` (``PRIORITY_RANK``, run
+    each tick over every task, so one such row stops the tick's priority
+    walk), ``pin_reservation.py::park_rank`` (``PRIORITY_RANK``) and the
+    scheduler's ``TIER_BASE`` scores. This is deliberate: a stored
+    ``'pinned'`` is a broken invariant, not a typo to rank as medium.
+    ``orchestrator/tests/test_pinned_stored_tier_readers.py`` pins it.
     """
-    if isinstance(value, str) and value in PRIORITY_RANK:
+    if isinstance(value, str) and (value in PRIORITY_RANK or value == PINNED):
         return value
     if value is None:
         return DEFAULT_TIER
@@ -190,6 +271,10 @@ class ConfigRequiredError(Exception):
     """
 
 
+class VerifyRunnersDeclaredTwiceError(ValueError):
+    """A project names verify hosts both inline and in the roster file (PRD verify-host-roster decision 7)."""
+
+
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """Deep-merge *override* into *base*.  Override values win at leaf level."""
     merged = base.copy()
@@ -204,8 +289,16 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 def _load_defaults() -> dict[str, Any]:
     """Load the package-bundled defaults.yaml."""
     defaults_path = importlib.resources.files('orchestrator').joinpath('defaults.yaml')
-    with importlib.resources.as_file(defaults_path) as p, open(p) as f:
-        return yaml.safe_load(f) or {}
+    with importlib.resources.as_file(defaults_path) as p:
+        return load_yaml_file(p)
+
+
+def _without_env_placeholders(block: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: _without_env_placeholders(value) if isinstance(value, dict) else value
+        for key, value in block.items()
+        if not (isinstance(value, str) and '${' in value)
+    }
 
 
 class YamlSettingsSource(PydanticBaseSettingsSource):
@@ -252,14 +345,19 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
         base = _load_defaults()
         # Layer 2: project config file (overrides defaults via deep merge)
         if self.config_path.exists():
-            with open(self.config_path) as f:
-                project_config = yaml.safe_load(f) or {}
+            project_config = load_yaml_file(self.config_path)
             base = _deep_merge(base, project_config)
         # Expand env vars on the final merged dict (covers both defaults and overrides)
         return self._expand_env_vars(base)
 
 
 # --- Sub-models ---
+
+
+_EVAL_ONLY_JUDGE_DESCRIPTION = (
+    'Completion judge setting; the judge runs in evals only '
+    '(see OrchestratorConfig.judge_after_each_iteration).'
+)
 
 
 class ModelsConfig(BaseModel):
@@ -271,11 +369,10 @@ class ModelsConfig(BaseModel):
     reviewer: str = Field(default='sonnet')
     merger: str = Field(default='opus')
     steward: str = Field(default='opus')
-    triage: str = Field(default='sonnet')
-    module_tagger: str = Field(default='haiku')
     deep_reviewer: str = Field(default='opus')
-    judge: str = Field(default='sonnet')
+    judge: str = Field(default='sonnet', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='sonnet')
+    leaf_owner: str = Field(default='opus')
 
 
 class BudgetsConfig(BaseModel):
@@ -287,11 +384,10 @@ class BudgetsConfig(BaseModel):
     reviewer: float = Field(default=2.0)
     merger: float = Field(default=5.0)
     steward: float = Field(default=5.0)
-    triage: float = Field(default=2.0)
-    module_tagger: float = Field(default=2.0)
     deep_reviewer: float = Field(default=15.0)
-    judge: float = Field(default=0.50)
+    judge: float = Field(default=0.50, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: float = Field(default=2.50)
+    leaf_owner: float = Field(default=25.0)
 
 
 class TurnsConfig(BaseModel):
@@ -303,11 +399,10 @@ class TurnsConfig(BaseModel):
     reviewer: int = Field(default=30)
     merger: int = Field(default=50)
     steward: int = Field(default=100)
-    triage: int = Field(default=25)
-    module_tagger: int = Field(default=30)
     deep_reviewer: int = Field(default=100)
-    judge: int = Field(default=15)
+    judge: int = Field(default=15, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: int = Field(default=50)
+    leaf_owner: int = Field(default=200)
 
 
 class EffortConfig(BaseModel):
@@ -319,15 +414,21 @@ class EffortConfig(BaseModel):
     reviewer: str = Field(default='medium')
     merger: str = Field(default='high')
     steward: str = Field(default='high')
-    triage: str = Field(default='medium')
-    module_tagger: str = Field(default='medium')
-    deep_reviewer: str = Field(default='max')
-    judge: str = Field(default='medium')
+    deep_reviewer: str = Field(default='xhigh')
+    judge: str = Field(default='medium', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='high')
+    leaf_owner: str = Field(default='max')
 
 
 class TimeoutsConfig(BaseModel):
-    """Wall-clock timeout (seconds) per agent role.
+    """Per-role watchdog ceiling (seconds) for one agent invocation.
+
+    For a role dispatched through ``workflow.py::TaskWorkflow._invoke`` on the
+    claude backend it is a wall-clock limit only until the first assistant
+    turn; after that it is the floor of the no-new-turn idle window (see
+    ``working_idle_secs``). An ``_invoke`` role routed to a non-claude
+    backend, and ``steward`` (``steward.py::TaskSteward``), keep it as a flat
+    wall-clock limit.
 
     Note: ``steward`` here is the *per-invocation* wall-clock limit for a
     single ``invoke_agent`` call.  It is intentionally decoupled from
@@ -345,23 +446,28 @@ class TimeoutsConfig(BaseModel):
     reviewer: float = Field(default=600.0)
     merger: float = Field(default=600.0)
     steward: float = Field(default=1800.0)
-    triage: float = Field(default=300.0)
-    module_tagger: float = Field(default=300.0)
-    deep_reviewer: float = Field(default=2400.0)
-    judge: float = Field(default=300.0)
-    # Dedicated per-role knob (deliberately decoupled from
-    # OrchestratorConfig.invocation_timeout — see that field's docstring):
-    # today simple_task's timeout comes from the getattr(timeouts_cfg,
-    # role_key, self.config.invocation_timeout) fallback, so at stock config
-    # (invocation_timeout=7200.0) this literal is byte-equivalent.
+    judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
+    # Dedicated per-role knob, deliberately decoupled from
+    # OrchestratorConfig.invocation_timeout.
     simple_task: float = Field(default=7200.0)
+    # The idle-window floor only, the architect's; the leaf owner's 4 h
+    # wall-clock budget is OrchestratorConfig.invocation_timeout_by_role.
+    leaf_owner: float = Field(default=2400.0)
+    # Per-invocation ceiling of the classification-only adjudicator
+    # dispatched through workflow.py::TaskWorkflow._invoke.
+    resettled_adjudicator: float = Field(default=1200.0)
+    # Per-invocation ceiling of the read-only blocker severity checker (task 12182).
+    blocker_severity_checker: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
+        ge=0,
         description=(
             "Pre-turn-1 STARTUP grace window (seconds). "
-            "If no assistant turn appears within this period, _run_subprocess "
-            "kills the subprocess fast — this catches genuine from-source-build / "
-            "uv / MCP-startup wedges. "
+            "shared.cli_invoke.run_cli_subprocess kills a run whose transcript "
+            "exists but shows no assistant turn within this window. A run that "
+            "never writes a transcript (a from-source-build / uv wedge) is not "
+            "killed here but at the per-role ceiling; see "
+            "docs/startup-completion-artifact-matrix.md F2. "
             "Distinct from the per-role post-turn-1 ceiling (e.g. implementer=1200s): "
             "once ≥1 assistant turn is observed, liveness is proven and the full "
             "per-role ceiling applies."
@@ -369,6 +475,7 @@ class TimeoutsConfig(BaseModel):
     )
     working_idle_secs: float = Field(
         default=1800.0,
+        ge=0,
         description=(
             "Post-turn-1 no-progress idle bound (seconds). Once the STARTUP "
             "grace window has passed (≥1 assistant turn observed), the "
@@ -385,10 +492,35 @@ class TimeoutsConfig(BaseModel):
             "per-role-ceiling kill (B7 conservative degrade)."
         ),
     )
+    server_error_startup_grace_secs: float = Field(
+        default=900.0,
+        ge=0,
+        description=(
+            "The pre-turn-1 bound (seconds) a run gets instead of "
+            "startup_grace_secs once its session transcript proves startup "
+            "completed (shared.cli_invoke.startup_complete_for_session; C5 of "
+            "plans/server-side-api-error-handling-prd.md; "
+            "docs/startup-completion-artifact-matrix.md). Must be >= "
+            "startup_grace_secs; setting it equal to startup_grace_secs turns "
+            "the extension off. The per-role ceiling still caps it."
+        ),
+    )
+
+    @model_validator(mode='after')
+    def _startup_extension_covers_grace(self) -> 'TimeoutsConfig':
+        require_startup_extension_covers_grace(
+            'timeouts',
+            startup_grace_secs=self.startup_grace_secs,
+            server_error_startup_grace_secs=self.server_error_startup_grace_secs,
+        )
+        return self
 
 
 class BackendsConfig(BaseModel):
-    """Backend CLI selection per agent role. Values: 'claude', 'codex', 'gemini', 'pi'."""
+    """Backend CLI selection per agent role. Values: 'claude', 'codex', 'gemini', 'pi', 'zcode', 'mimo'.
+
+    'gemini' is Google's Gemini models through the Antigravity CLI (agy).
+    """
 
     architect: str = Field(default='claude')
     implementer: str = Field(default='claude')
@@ -396,11 +528,35 @@ class BackendsConfig(BaseModel):
     reviewer: str = Field(default='claude')
     merger: str = Field(default='claude')
     steward: str = Field(default='claude')
-    triage: str = Field(default='claude')
-    module_tagger: str = Field(default='claude')
     deep_reviewer: str = Field(default='claude')
-    judge: str = Field(default='claude')
+    judge: str = Field(default='claude', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='claude')
+    leaf_owner: str = Field(default='claude')
+
+
+class SplitMatch(BaseModel):
+    """One arm of a salted-hash split of the task id, evaluated by
+    ``orchestrator/src/orchestrator/routing.py::_rule_matches`` via
+    ``shared/src/shared/routing_split.py::split_bucket`` and validated at
+    load and reload.
+    """
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    salt: str = Field(min_length=1)
+    buckets: int = Field(ge=2)
+    bucket: int = Field(ge=0)
+
+    @field_validator('bucket')
+    @classmethod
+    def _bucket_within_buckets(cls, value: int, info: ValidationInfo) -> int:
+        buckets = info.data.get('buckets')
+        if buckets is not None and value >= buckets:
+            raise ValueError(
+                f'bucket {value} is out of range for buckets={buckets}; '
+                'a split needs 0 <= bucket < buckets'
+            )
+        return value
 
 
 class RuleMatch(BaseModel):
@@ -421,6 +577,9 @@ class RuleMatch(BaseModel):
     silently never match; populate ``metadata['priority']`` explicitly if
     you need this condition to fire. See ``orchestrator.routing.
     _rule_matches``'s docstring for the same note.
+
+    ``split`` (a ``SplitMatch``) matches only the task ids that fall in one
+    arm of a salted-hash split.
     """
 
     model_config = ConfigDict(extra='forbid')
@@ -434,6 +593,7 @@ class RuleMatch(BaseModel):
     min_routing_tier: int | None = None
     min_dispatch_count: int | None = None
     simple_saturated: bool | None = None
+    split: SplitMatch | None = None
 
 
 class RuleSet(BaseModel):
@@ -471,6 +631,24 @@ class RoutingRule(BaseModel):
     set: RuleSet = Field(default_factory=RuleSet)
 
 
+# The CODE-DEFAULT Claude-backend allowlist (task beta): what a config that
+# specifies no routing.allowed_models falls back to. It deliberately carries
+# no fable alias, because admission is a per-config operator decision rather
+# than a code default that would silently apply to every project the factory
+# operates. An operator config MAY admit one (dark-factory's own does), and
+# orchestrator/src/orchestrator/routing.py::probe_models unions in
+# FABLE_CANDIDATE_MODEL either way, so the candidate is exercised even where a
+# config has not admitted it.
+DEFAULT_ALLOWED_MODELS: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
+
+# Default model ladder (weakest -> strongest), used by the resolver (task
+# epsilon) for ladder-relative rule bumps (RoutingRule.set.model == '+N',
+# clamped at the top). Distinct from DEFAULT_ALLOWED_MODELS: the ladder is an
+# ORDER consulted only for relative bumps, while the allowlist is an
+# unordered admission set consulted at every resolution layer.
+DEFAULT_LADDER: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
+
+
 class RoutingConfig(BaseModel):
     """Model allowlist + policy-rule table (tasks beta/epsilon,
     plans/adaptive-model-routing-prd.md).
@@ -478,13 +656,12 @@ class RoutingConfig(BaseModel):
     ``allowed_models`` is the fail-fast admission list enforced by
     ``OrchestratorConfig._validate_models_in_allowlist`` against every
     claude-backend role's configured model string (``models.<role>`` and
-    ``unblock_auto.model``). Defaults from ``routing.DEFAULT_ALLOWED_MODELS``
-    — the PRD-named "allowlist home" — so this schema and its default stay
-    single-sourced.
+    ``unblock_auto.model``). Defaults from ``DEFAULT_ALLOWED_MODELS``, so
+    this schema and its default stay single-sourced.
 
     ``ladder`` orders models weakest -> strongest for ladder-relative rule
-    bumps (``RuleSet.model == '+N'``); defaults from
-    ``routing.DEFAULT_LADDER``. ``per_model_daily_ceiling_usd`` is an
+    bumps (``RuleSet.model == '+N'``); defaults from ``DEFAULT_LADDER``.
+    ``per_model_daily_ceiling_usd`` is an
     optional per-model trailing-24h USD spend ceiling (task epsilon
     invariant 6) — empty by default, so the ceiling check never trips and
     ``_invoke`` never issues the extra cost_store read at stock config.
@@ -520,16 +697,25 @@ class ReviewConfig(BaseModel):
     """Periodic deep review checkpoint configuration."""
 
     enabled: bool = Field(default=True)
-    interval: int = Field(default=5, description='Trigger checkpoint every N merges')
+    interval: int = Field(
+        default=5,
+        description=(
+            'A focused review is due every N landings: merge_finalized '
+            'events whose request advanced main (state done or '
+            'done_wip_recovery) since the last review checkpoint that ran'
+        ),
+    )
+    # Enables the full review: due on landings and time (the two
+    # full_review_min_* gates below), plus the unconditional full review on
+    # the --until-idle exit path.
     full_review_on_complete: bool = Field(default=True)
     briefing_path: str = Field(default='review/briefing.yaml')
     reports_dir: str = Field(default='data/review-checkpoints')
-    # Run-forever rate-limit on the per-idle-cycle full review.  Both gates
-    # must be open (a true ceiling) before a drain-to-idle triggers another
-    # full review: at least ``full_review_min_interval_secs`` wall-clock since
-    # the last full review AND at least ``full_review_min_tasks`` merges since
-    # then.  Only consulted on the run-forever idle path; the exit /
-    # --until-idle post-loop review stays unconditional.
+    # The full review's two gates, both read off run events
+    # (review_cadence.py::ReviewBacklog.due) and both required: at least
+    # ``full_review_min_interval_secs`` wall-clock since the last full review
+    # that ran AND at least ``full_review_min_tasks`` landings since it.  The
+    # --until-idle exit review ignores them.
     full_review_min_interval_secs: float = Field(default=86400.0)
     full_review_min_tasks: int = Field(default=20)
     # Which reviewer generation a task's review dispatches (task 5369): the
@@ -556,75 +742,24 @@ class ReviewConfig(BaseModel):
     )
 
 
-_DEFAULT_SKIP_THRESHOLD: dict[str, int] = {
-    'critical': 0,
-    'high': 1,
-    'medium': 2,
-    'low': 4,
-    'polish': 9999,
-}
+class DeterministicConfig(BaseModel):
+    """Deterministic-task runner knobs (plans/completion-driven-triggers-prd.md C1).
 
-
-class FairnessConfig(BaseModel):
-    """Scheduler fairness / anti-starvation configuration.
-
-    When a broad-footprint task keeps losing the greedy lock race to narrow
-    tasks, the scheduler increments a per-task skip counter.  Once the counter
-    reaches ``skip_threshold`` for the task's tier, the scheduler installs a
-    reservation ("park") on every module the starved task wants.  Parks use
-    eager, full-module-set coverage: every module the starved task needs is
-    reserved at once, including modules that are currently free, to prevent
-    lower-priority tasks from grabbing them while the owner waits.
-
-    Parks are coupled to the owner's live state via owner-state GC: they
-    evaporate the moment the owner completes, is cancelled, or has its
-    dependencies un-satisfied — no wall-clock lease needed.  Cross-tier
-    preemption ensures a parked high-priority task is not blocked indefinitely
-    by a flood of lower-priority tasks.
+    ``predicate_recheck_stall_cap`` is how many consecutive exit-75 "not yet"
+    verdicts a re-arming predicate may return before ``DeterministicRunner``
+    files ``milestone_check_stalled``. ``Harness._run_deterministic_slot``
+    reads it whenever a slot builds its runner, so every leaf is green-tier.
+    Calibrate it from ``predicate_recheck_stalled`` events.
     """
 
-    skip_threshold: int | dict[str, int] = Field(
-        default_factory=lambda: dict(_DEFAULT_SKIP_THRESHOLD),
+    predicate_recheck_stall_cap: int = Field(
+        default=PREDICATE_RECHECK_STALL_CAP,
+        ge=1,
         description=(
-            'Consecutive top-candidate skips before installing a reservation.  '
-            'Accepts either an int (applies to every tier) or a '
-            'dict[tier -> int] for per-tier thresholds.  Thresholds >= 1000 '
-            'effectively disable parking for that tier and auto-enable '
-            'rate-limited task_skipped emission.'
+            'Consecutive exit-75 "not yet" verdicts a re-arming predicate may return '
+            'before the runner files milestone_check_stalled (PRD C1).'
         ),
     )
-
-    @field_validator('skip_threshold', mode='before')
-    @classmethod
-    def _validate_skip_threshold(cls, v: Any) -> Any:
-        if v is None:
-            return dict(_DEFAULT_SKIP_THRESHOLD)
-        if isinstance(v, int):
-            return v
-        if isinstance(v, dict):
-            bad_keys = set(v) - set(PRIORITY_RANK)
-            if bad_keys:
-                raise ValueError(
-                    f'fairness.skip_threshold has unknown priority tier(s): '
-                    f'{sorted(bad_keys)}.  Known tiers: {list(PRIORITY_RANK)}.'
-                )
-            return {k: int(val) for k, val in v.items()}
-        raise ValueError(
-            f'fairness.skip_threshold must be int or dict[tier -> int]; '
-            f'got {type(v).__name__}.'
-        )
-
-    def skip_threshold_for(self, tier: str) -> int:
-        """Return the skip threshold that applies to *tier*."""
-        tier = coerce_tier(tier)
-        if isinstance(self.skip_threshold, dict):
-            return int(
-                self.skip_threshold.get(
-                    tier,
-                    self.skip_threshold.get(DEFAULT_TIER, _DEFAULT_SKIP_THRESHOLD.get(tier, 4)),
-                )
-            )
-        return int(self.skip_threshold)
 
 
 class ScoringConfig(BaseModel):
@@ -744,6 +879,10 @@ class StarvationWatchdogConfig(BaseModel):
     - ``park_blocked`` — the task owns a live park, one of whose modules is
       held by another task, for at least ``park_blocked_age_secs``.  It takes
       precedence over the other two and never pins.
+    - ``heal_blocked_by_merge_waiter`` — a main-health fix's live park waits
+      on a module held by a task whose merge request waits, undecided, in a
+      halted merge lane, for at least ``heal_blocked_by_merge_waiter_age_secs``
+      (task 12013).  It takes precedence over ``park_blocked`` and never pins.
 
     The eligibility age is measured from a durable wall-clock anchor stamped
     the first tick the task is a dispatch candidate
@@ -754,7 +893,9 @@ class StarvationWatchdogConfig(BaseModel):
     overrides row auto-pins it (``source='starvation_watchdog'``, TTL
     ``auto_pin_ttl_secs``), at most ``auto_pin_max_concurrent`` at a time, with
     an INFO trail; firings beyond the cap file no per-task escalation, only one
-    shared level-1 escalation naming the capped cohort.  A ``park_blocked``
+    shared level-1 escalation naming the capped cohort.  A task still pending
+    when its pin lapses may be pinned again, behind every waiting task not
+    pinned since it became ready.  A ``park_blocked``
     firing files a level-1 INFO escalation naming the blocking holder.  Every
     firing emits a ``starvation_detected`` event.  Escalations auto-resolve
     when the task dispatches.
@@ -781,8 +922,7 @@ class StarvationWatchdogConfig(BaseModel):
         description=(
             'Count threshold of the stuck signal, for BOTH gates that count: '
             'top-candidate skips (dual gate) and rank-relative lock refusals '
-            '(lock_refused gate).  Must be >= 1.  Well above the fairness park '
-            'thresholds (0–9 / polish 9999).  Crossing it alone never fires: '
+            '(lock_refused gate).  Must be >= 1.  Crossing it alone never fires: '
             'the gate\'s eligibility-age floor must also be crossed.'
         ),
     )
@@ -822,6 +962,22 @@ class StarvationWatchdogConfig(BaseModel):
             'module, and never pins.  Must be > 0.  Default 14400s (4h).'
         ),
     )
+    heal_blocked_by_merge_waiter_age_secs: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            'Minimum park age, in seconds, before the '
+            'heal_blocked_by_merge_waiter gate fires.  The gate covers a '
+            'main-health fix (metadata.main_health_signature) whose park waits '
+            'on a module held by a task whose merge request waits in a halted '
+            'merge lane: such a wait cannot end on its own.  It files a level-1 '
+            'escalation naming each such holder and its merge request, and '
+            'never pins.  0 (the default) fires on the first tick the '
+            'condition is seen.  It takes precedence over park_blocked.  '
+            '`enabled: false` silences it with the rest of the watchdog.  '
+            'Must be >= 0.'
+        ),
+    )
     auto_pin_max_concurrent: int = Field(
         default=3,
         ge=0,
@@ -838,6 +994,8 @@ class StarvationWatchdogConfig(BaseModel):
         description=(
             'Lifetime, in seconds, of a watchdog-owned pin; the overrides TTL '
             'sweep removes it after that even if the task never dispatches.  '
+            'A task still pending when its pin lapses may be pinned again, '
+            'behind every waiting task not pinned since it became ready.  '
             'Must be > 0.  Default 86400s (24h).'
         ),
     )
@@ -943,8 +1101,8 @@ class PsiAdmissionConfig(BaseModel):
         ge=0,
         le=100,
         description=(
-            'PSI memory "some" avg10 (%) threshold. Deliberately tighter than '
-            'io_some_avg10 — memory ranks above io per DA-D1. None = arm off.'
+            'PSI memory "some" avg10 (%) threshold — memory ranks above io per '
+            'DA-D1. None = arm off.'
         ),
     )
     mem_full_avg10: float | None = Field(
@@ -953,13 +1111,25 @@ class PsiAdmissionConfig(BaseModel):
         le=100,
         description='PSI memory "full" avg10 (%) threshold — memory hard-trip. None = arm off.',
     )
-    io_some_avg10: float | None = Field(
-        default=40.0,
+    io_full_avg10: float | None = Field(
+        default=8.0,
         ge=0,
         le=100,
         description=(
-            'PSI io "some" avg10 (%) threshold — looser than mem_some_avg10. '
-            'None = arm off.'
+            'PSI io "full" avg10 (%) threshold — the I/O arm: every runnable '
+            'task stalled on I/O at once, which is lost throughput (Leo\'s '
+            'ruling 2026-11-26, PRD load-throttle-harmonisation §6.2 '
+            'amendment). None = arm off.'
+        ),
+    )
+    io_some_avg10: float | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description=(
+            'PSI io "some" avg10 (%) threshold — off by default in favour of '
+            'io_full_avg10, because on a busy host "some" measures occupancy, '
+            'not lost throughput. None = arm off.'
         ),
     )
     runqueue_ratio: float | None = Field(
@@ -1030,6 +1200,33 @@ class DeliveredChecksConfig(BaseModel):
             'budget remain uncached and are retried next tick (fail-safe wait).'
         ),
     )
+    max_record_fetches_per_tick: int = Field(
+        default=50,
+        ge=1,
+        description=(
+            'Maximum number of terminal dep records '
+            'Scheduler._phase_backfill_terminal_dep_records fetches per '
+            'scheduler tick; the delivered-check gate and the scheduled '
+            'self-deploy hold both read those records. Must be >= 1. A '
+            'never-cached dep it defers makes its dependents wait for a later '
+            'tick, so after a restart it sets how fast the cold record cache '
+            'warms; one slot per tick is kept for never-cached deps while any '
+            'wait.'
+        ),
+    )
+    record_revalidate_interval_secs: float = Field(
+        default=900.0,
+        ge=0,
+        description=(
+            'Age in seconds at which the scheduler re-fetches a cached '
+            'terminal dep record that carries metadata.delivered_checks; '
+            'until its last fetch is this old the cached record is served. '
+            "An operator's in-place correction of a DONE dep's check "
+            'descriptor is therefore observed within this interval. 0 '
+            're-fetches on every tick. Held scheduled-deploy records are '
+            're-fetched every tick regardless (task 6656).'
+        ),
+    )
     grace_cycles: int = Field(
         default=3,
         ge=1,
@@ -1050,6 +1247,16 @@ class DeliveredChecksConfig(BaseModel):
             'uncached, retried next tick). Primary bound for the timeout-less grep '
             'kind; defense-in-depth for scripts, which also carry their own '
             'descriptor timeout_secs.'
+        ),
+    )
+    premise_recheck_after_days: int = Field(
+        default=14,
+        ge=1,
+        description=(
+            "Age in days past which a premise-carrying delivered check's "
+            'premise.as_of files one info escalation against the task that '
+            'declares it, asking for a recheck. Must be >= 1. Never changes a '
+            'verdict or a dispatch (docs/task-authoring.md §3.3).'
         ),
     )
 
@@ -1200,9 +1407,16 @@ class SessionResumeConfig(BaseModel):
         description=(
             'A task whose sidecar resume_count has reached this cap degrades '
             'to fresh dispatch with a session_resume_capped event (by-design '
-            'throttling — does NOT feed the fallback-storm streak). Must be '
-            '>= 1. Default 3 matches the 8h restart cadence against a '
-            'multi-day (~30h) task legitimately resuming ~3x.'
+            'throttling — does NOT feed the fallback-storm streak). Every '
+            'adopted --resume increments the sidecar resume_count, both a '
+            'crash-recovery resume and an in-process progress-resume of an '
+            'implementer the watchdog killed while still making progress, so '
+            'both consume this cap. Must be >= 1. Default 3 was sized for '
+            'restart resumes alone (the 8h restart cadence against a '
+            'multi-day, ~30h task legitimately resuming ~3x); progress-resumes '
+            'of the same session also consume it, so a session '
+            'progress-resumed 3 times degrades to fresh at its next restart '
+            '(by design).'
         ),
     )
     fallback_storm_threshold: int = Field(
@@ -1308,6 +1522,68 @@ class SessionResumeConfig(BaseModel):
         return self
 
 
+class EarlyStartConfig(BaseModel):
+    """Starting a task on top of finished work that is waiting to merge.
+
+    ``plans/start-on-queued-work-prd.md`` section 7, "Configuration", is the
+    group's home.  The defaults live here only, not in ``defaults.yaml``.
+    Every leaf is green tier.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            'Gates new starts on queued work only; a task that already has edges '
+            'finishes under section 5.6 of plans/start-on-queued-work-prd.md '
+            'whatever it says. Turned off, no edge is created, and every start, '
+            'widening, restore and reservation decision about a task without an '
+            'edge returns to the ordinary rules (invariant 12 of that plan).'
+        ),
+    )
+    merge_entry_alert_secs: float = Field(
+        default=129600,
+        gt=0,
+        description=(
+            'Seconds a task may wait at merge entry on the attempts it is built on before one '
+            'non-gating escalation names them; the wait stays (plans/start-on-queued-work-prd.md '
+            'section 5.6; 36 h, as queue-to-land runs near 19 to 34 h at its 90th percentile). '
+            'A main-health fix waiting on a request in a halted merge lane is named at once '
+            '(docs/main-health-fix-run-slot-reserve.md section 6).'
+        ),
+    )
+    unknown_streak_alert: int = Field(
+        default=3,
+        ge=1,
+        description='Unknown answers in a row to the landed question after which one escalation is raised.',
+    )
+    requeue_streak_alert: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'A task requeued without a count this many times in a row is offered only '
+            'ordinary starts until it next starts, with one escalation '
+            '(plans/start-on-queued-work-prd.md section 5.4).'
+        ),
+    )
+    settle_poll_secs: float = Field(
+        default=300,
+        gt=0,
+        description=(
+            'Seconds after which a transient base refusal is retried and the settle asks '
+            'again (plans/start-on-queued-work-prd.md sections 5.5 and 5.6).'
+        ),
+    )
+    refusal_streak_pause: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            'Starts on queued work in a row, across tasks, abandoned for a fault, after '
+            'which the feature pauses itself with one escalation '
+            '(plans/start-on-queued-work-prd.md section 5.4).'
+        ),
+    )
+
+
 class SpeculationProbeConfig(BaseModel):
     """Variable-depth speculative verify placement (task 2359, sibling of
     task 2340's depth telemetry).
@@ -1385,6 +1661,64 @@ class SpeculationProbeConfig(BaseModel):
         return v
 
 
+class _RoleModeFields(NamedTuple):
+    """The VerifyCacheConfig fields holding one verify role's modes."""
+
+    mode: str
+    remote_mode: str
+
+
+#: The roles the verify cache acts for; it has no mode for any other (background is always OFF).
+_ROLE_MODE_FIELDS: dict[VerifyRole, _RoleModeFields] = {
+    'task': _RoleModeFields('task_mode', 'remote_task_mode'),
+    'merge': _RoleModeFields('merge_mode', 'remote_merge_mode'),
+}
+
+
+class VerifyCacheConfig(BaseModel):
+    """How far the verify-result cache may act, per verify role
+    (plans/verify-result-cache-prd.md § Amendments, A3: per-role modes).
+
+    Each role's mode is its own green-tier reload leaf. The kill switch is not
+    here: it lives in the registry's policy_state. Remote replay has its own
+    per-role mode, never less conservative than the role's (A5.2).
+    """
+
+    model_config = ConfigDict(extra='forbid')
+
+    task_mode: CacheMode = CacheMode.OFF
+    merge_mode: CacheMode = CacheMode.OFF
+    remote_task_mode: CacheMode = CacheMode.OFF
+    remote_merge_mode: CacheMode = CacheMode.OFF
+    remote_candidates_per_unit: int = Field(default=16, ge=1)
+
+    def mode_for(self, role: VerifyRole) -> CacheMode:
+        """*role*'s mode; the cache has no background role, so that is always OFF.
+        DF_VERIFY_CACHE=off forces every role OFF (plans/verify-result-cache-prd.md, Amendment A3)."""
+        fields = _ROLE_MODE_FIELDS.get(role)
+        if forced_off() or fields is None:
+            return CacheMode.OFF
+        return getattr(self, fields.mode)
+
+    def remote_mode_for(self, role: VerifyRole) -> CacheMode:
+        """The mode a remote verify of *role* may act under: the role's own mode, capped by its remote mode."""
+        fields = _ROLE_MODE_FIELDS.get(role)
+        if fields is None:
+            return CacheMode.OFF
+        return most_conservative(self.mode_for(role), getattr(self, fields.remote_mode))
+
+    def with_mode(self, role: VerifyRole, mode: CacheMode) -> 'VerifyCacheConfig':
+        """A validated copy whose *role* acts under *mode*, as a runner pins the mode its dispatcher shipped."""
+        fields = _ROLE_MODE_FIELDS.get(role)
+        if fields is None:
+            raise ValueError(f'the verify cache has no {role!r} mode to pin')
+        return type(self).model_validate({**self.model_dump(), fields.mode: mode})
+
+
+#: Which verify hosts may run a deep chain's tip (task 7825); MergeDeepConfig.allows_chain_tip is its meaning.
+ChainTipHosts = Literal['any', 'remote_only']
+
+
 class MergeDeepConfig(BaseModel):
     """Deep merge-ahead chains (task 3183, plans/deep-merge-ahead-prd.md α).
 
@@ -1392,20 +1726,21 @@ class MergeDeepConfig(BaseModel):
     worktree, sequential in-order merges, one verify on the tip) instead of one
     item at a time, so a passing tip lands the whole clean prefix in one round.
 
-    ``chain_cap`` is the single gate for the whole feature. The dispatch contract
-    it feeds (when a chain is built, and how ``target_depth`` is derived) and the
-    cap-staging plan live in the PRD, which is the ONE canonical narrative for
-    both — deliberately not restated here, because β (task 3184, the chain
-    builder) and γ (task 3185, the dispatch gate) are the consumers that
-    implement that contract and may change it.
+    ``chain_cap`` is the KILL SWITCH and nothing else (task 8528): 0 (the
+    shipped default) means no chain code runs on any dispatch path, so
+    behaviour is byte-identical to pre-PRD merging — the ``probe_fraction=0.0``
+    precedent in :class:`SpeculationProbeConfig`. Any positive value turns
+    chains on and bounds nothing. The batch rule of
+    plans/merge-pool-batches-prd.md 6.5 sizes and fills each batch, within the
+    caps in ``merge_evidence`` (task 11055); that PRD is the one canonical
+    narrative, deliberately not restated here.
 
     ``chain_build_timeout_secs`` bounds one chain build (lane acquisition plus
-    the merges) inside ``SpeculativeMergeWorker._deep_chain_placement``.
+    the merges) in the dispatched item's verify task
+    (``SpeculativeMergeWorker._build_planned_chain``).
 
-    ``chain_cap=0`` (the shipped default) is the KILL SWITCH: the gate can never
-    open, so no chain code runs on any dispatch path and behaviour is
-    byte-identical to pre-PRD merging — the ``probe_fraction=0.0`` precedent in
-    :class:`SpeculationProbeConfig`.
+    ``chain_tip_hosts`` is the host-locality leaf: which verify hosts may run a
+    chain's tip, decided by :meth:`allows_chain_tip` (task 7825).
 
     Plain BaseModel (no ``frozen``, no ``validate_assignment``) so ``_set_leaf``
     can mutate it in place on hot-reload and held references observe the update
@@ -1420,13 +1755,13 @@ class MergeDeepConfig(BaseModel):
         default=0,
         ge=0,
         description=(
-            'Maximum number of queued items a single deep merge-ahead chain may '
-            'contain. 0 (the default) disables the feature entirely -- the kill '
-            'switch: no chain is ever built, so merge behaviour is byte-identical '
-            'to pre-task-3183 behaviour. Must be >= 0; a negative cap is rejected '
-            'at load rather than reaching dispatch. No upper bound is imposed. '
-            'See plans/deep-merge-ahead-prd.md for the dispatch contract this '
-            'gates and for the cap-staging plan.'
+            'Kill switch for deep merge-ahead chains. 0 (the default) disables '
+            'the feature entirely: no chain is ever built, so merge behaviour is '
+            'byte-identical to pre-task-3183 behaviour. Any positive value turns '
+            'chains on; it does not bound the batch, which the batch rule sizes '
+            'within the merge_evidence caps. Must be >= 0; a negative cap is '
+            'rejected at load rather than reaching dispatch. See '
+            'plans/merge-pool-batches-prd.md 6.5.'
         ),
     )
     chain_build_timeout_secs: float = Field(
@@ -1436,10 +1771,105 @@ class MergeDeepConfig(BaseModel):
             'Deadline in seconds for one deep-chain build: lane acquisition '
             '(git reset/clean, the CoW re-seed of target/) plus the sequential '
             'merges. On overrun the dispatch degrades to the adjacent verify. '
-            'The build blocks the verifier loop, so this is also the worst-case '
-            'stall on finalising a green head. Read live per dispatch; must be > 0.'
+            'The build runs inside the verify task, holding its host lease; '
+            'the verifier loop stays live. Read live per dispatch; must be > 0.'
         ),
     )
+    chain_reservation_timeout_secs: float = Field(
+        default=7200.0,
+        gt=0,
+        description=(
+            'Bound in seconds on how long a built chain\'s links stay reserved '
+            'for its tip verify. On expiry they go back to the ordinary pipeline '
+            'with a WARNING. Read live at each chain\'s confirm; must be > 0.'
+        ),
+    )
+    chain_tip_hosts: ChainTipHosts = Field(
+        default='any',
+        description=(
+            'Which verify hosts may run a deep chain\'s tip. "any" (the default) '
+            'chains on whichever host lease the dispatch holds. "remote_only" '
+            'declines the chain when the dispatch\'s lease is local, and the '
+            'dispatch takes the ordinary adjacent verify. With every remote host '
+            'quarantined or parked, remote_only means no chains at all, which is '
+            'intended. Read live per dispatch; validated at load. How it '
+            'combines with verify_host_policy: OPERATIONS.md section "Deep '
+            'merge-ahead chains".'
+        ),
+    )
+
+    def allows_chain_tip(self, *, is_local: bool) -> bool:
+        """Whether a chain tip may be verified on a host of this locality."""
+        match self.chain_tip_hosts:
+            case 'any':
+                return True
+            case 'remote_only':
+                return not is_local
+            case unreachable:
+                assert_never(unreachable)
+
+
+class MergeScreenConfig(BaseModel):
+    """The merge pre-verify screen (task 7919, plans/merge-pre-verify-screen-prd.md).
+
+    ``manifest`` is the kill switch: ``None`` (the default) means no screen
+    code runs at any dispatch site. Every bound below fails OPEN: an
+    instrument fault, timeout or unavailable lane lets the item proceed to
+    its ordinary verify. Decisions 3, 4 and 8 of the PRD are the canonical
+    narrative.
+
+    Plain BaseModel (no ``frozen``) so ``_set_leaf`` mutates it in place on
+    hot-reload, as :class:`MergeDeepConfig` does; every leaf is green-tier.
+    """
+
+    manifest: str | None = Field(
+        default=None,
+        description=(
+            'Repo-relative path of the screen manifest, read in the SCREENED '
+            'tree. null is the kill switch: no screen code runs at any site. '
+            'See plans/merge-pre-verify-screen-prd.md decision 3.'
+        ),
+    )
+    timeout_secs: float = Field(
+        default=180.0,
+        gt=0,
+        description=(
+            'Bound on one whole item screen, base re-runs and lane reset '
+            'included. On overrun the item proceeds (fail open). See '
+            'plans/merge-pre-verify-screen-prd.md decisions 4 and 8.'
+        ),
+    )
+    chain_timeout_secs: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            'Bound on one chain-tip screen. On overrun the chain proceeds '
+            '(fail open). See plans/merge-pre-verify-screen-prd.md decisions 4 and 8.'
+        ),
+    )
+    error_streak_alarm: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            'Consecutive instrument-error screens that file one info L1 naming '
+            'the kill switch. Errors never block an item. See '
+            'plans/merge-pre-verify-screen-prd.md decision 8.'
+        ),
+    )
+
+    @field_validator('manifest', mode='after')
+    @classmethod
+    def _validate_manifest(cls, manifest: str | None) -> str | None:
+        if manifest is None:
+            return None
+        if not manifest:
+            raise ValueError('manifest must be a repo-relative path or null, not empty')
+        path = PurePosixPath(manifest)
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError(
+                f'manifest must be repo-relative with no ".." segment; got {manifest!r}'
+            )
+        return manifest
 
 
 class RetentionConfig(BaseModel):
@@ -1459,14 +1889,16 @@ class RetentionConfig(BaseModel):
         ),
     )
     max_task_dirs: int = Field(
-        default=50000,
+        default=100000,
         description=(
             'Soft cap on the number of per-task archive dirs kept; the GC '
             'sweep (δ/task 2731) prunes oldest-first beyond this. A DERIVED '
             'bound, not a chosen number: max_age_days x the archive\'s '
-            'observed peak daily arrival rate x a safety factor, re-derived '
-            'against the live archive every run by '
-            'scripts/tests/test_gc_agent_transcripts.py (see '
+            'observed peak daily arrival rate x a safety factor, re-measured '
+            'against the live archive by the nightly transcript-retention '
+            'sweep (the derived_bound block of '
+            'scripts/gc_agent_transcripts.py\'s report, escalated by '
+            'scripts/gc_agent_transcripts_alarm.py; see '
             'gc_agent_transcripts.required_max_task_dirs). Sized so the AGE '
             'cap is the only policy that binds in normal operation, because '
             'this axis prunes OLDEST-FIRST — when it binds it truncates the '
@@ -1474,7 +1906,8 @@ class RetentionConfig(BaseModel):
             'reports the full window. Such a bind is now LOUD: the sweep '
             'emits a WARNING and a count_cap block in its JSON report. '
             'Raised 5,000 -> 50,000 by plans/transcript-preservation-seam-prd.md '
-            'D8 (task 3621).'
+            'D8 (task 3621); re-derived by task 11829 against the recorded '
+            'peak in scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY.'
         ),
     )
 
@@ -1559,7 +1992,8 @@ class FusedMemoryConfig(BaseModel):
         default='',
         description=(
             'Empty means derived from project_root by OrchestratorConfig '
-            '(shared.project_id.project_id_for_root); a declared value wins.'
+            '(shared.project_id.project_id_for_root); a declared value must '
+            'equal it.'
         ),
     )
     config_path: str = Field(default='fused-memory/config/config.yaml')
@@ -1581,7 +2015,7 @@ class SandboxConfig(BaseModel):
       (``agents/sandbox_dispatch.py::resolve_backend_or_refuse``, PRD D4)
     - ``landlock``: kernel LSM; works in all namespaces. Requires kernel 5.13+.
       Validated on x86_64 only: its syscall numbers are hardcoded with no
-      architecture gate (``agents/landlock.py::SYS_landlock_create_ruleset``).
+      architecture gate (``shared/src/shared/sandbox/landlock.py::SYS_landlock_create_ruleset``).
       The fleet's posture: ``docs/sandbox-fleet-status.md``
     - ``bwrap``: bubblewrap + user namespace; legacy passthrough (PRD D10).
       Bun v1.3.13 crashes under this on kernel 6.17; prefer landlock on
@@ -1657,6 +2091,60 @@ class SccacheConfig(BaseModel):
         this model instance.
         """
         return dict(self.backend_env) if self.enabled else {}
+
+
+class VerifyCgroupMemoryConfig(BaseModel):
+    """Memory limits every verify scope is spawned with, as ``systemd-run -p``
+    properties; applied only when verify_use_cgroup_scope is on, one value for
+    every role.
+
+    Leaves are integer GiB, rendered with systemd's base-1024 ``G`` suffix. An
+    unset leaf adds no property (systemd's default applies). high may not
+    exceed max.
+    """
+
+    high_gib: int | None = Field(default=None, ge=1)
+    max_gib: int | None = Field(default=None, ge=1)
+    swap_max_gib: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode='after')
+    def _reject_high_above_max(self) -> 'VerifyCgroupMemoryConfig':
+        if (
+            self.high_gib is not None
+            and self.max_gib is not None
+            and self.high_gib > self.max_gib
+        ):
+            raise ValueError(
+                f'VerifyCgroupMemoryConfig.high_gib={self.high_gib} exceeds '
+                f'max_gib={self.max_gib}: MemoryHigh above MemoryMax never '
+                f'throttles before the kill; lower high_gib or raise max_gib.'
+            )
+        return self
+
+    def systemd_properties(self) -> tuple[str, ...]:
+        """Return ``<Property>=<n>G`` for each set leaf, in a fixed order."""
+        pairs = (
+            ('MemoryHigh', self.high_gib),
+            ('MemoryMax', self.max_gib),
+            ('MemorySwapMax', self.swap_max_gib),
+        )
+        return tuple(f'{prop}={gib}G' for prop, gib in pairs if gib is not None)
+
+
+CgroupCpuWeight = Annotated[int, Field(ge=1, le=10000)]
+"""The range cgroup v2 ``cpu.weight`` accepts."""
+
+
+class ProjectSliceConfig(BaseModel):
+    """The CPU weights the daemon applies at startup step 1c1i.
+
+    Contract: docs/cgroup-slice-topology.md §Slice weight.
+    """
+
+    cpu_weight: CgroupCpuWeight = 100
+    """This project's slice, against the other project slices under df.slice."""
+    service_cpu_weight: CgroupCpuWeight = 33
+    """The orchestrator service inside its slice, beside the verify scopes."""
 
 
 class JobserverConfig(BaseModel):
@@ -1937,7 +2425,9 @@ class LaneCommand(BaseModel):
     with ``DF_VERIFY_ROLE=offline``, off the merge hot path, always from the
     current ``main`` head. A red result routes through the existing
     ``OfflineLaneWorker`` red path: a red detection run is confirmed and
-    narrowed to the named tests; a command that declares ``outage_probe``
+    narrowed to the named tests, by the lane for a structured pytest command
+    or by the command itself when it declares ``confirm_appends_ids``; a
+    command that declares ``outage_probe``
     runs it first, and a probe that exits 75 naming a dependency makes the
     pass an outage, escalated rather than filed; each failing test is a
     per-test episode; an episode is filed as one fix task (at ``fix_task_priority``) once it is
@@ -1951,7 +2441,12 @@ class LaneCommand(BaseModel):
     name: str = Field(
         description=(
             'Short, stable identifier for this sub-run, used in the '
-            "``offline-lane: <name> sub-run ...`` log line. Required."
+            "``offline-lane: <name> sub-run ...`` log line. Required. It keys "
+            'the run-record directory, the episode record and the sentinel '
+            'escalation id, so it must be its own '
+            '``offline_lane_names.py::command_key`` (lowercase [a-z0-9] runs '
+            'joined by single hyphens), must not be a legacy leg name, and '
+            'must be unique within ``git.offline_lane_commands``. Checked at load.'
         ),
     )
     command: str = Field(
@@ -1961,7 +2456,9 @@ class LaneCommand(BaseModel):
             'exits non-zero while naming no test is held and filed under the '
             "lane's unconfirmable pseudo-test "
             '(``offline_lane_episode_state.py::UNCONFIRMABLE_SUFFIX``) rather '
-            'than being swallowed as a flake.'
+            'than being swallowed as a flake, except that a detect exiting '
+            '``shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS`` that '
+            'way gives no verdict instead.'
         ),
     )
     cwd: str = Field(
@@ -1970,7 +2467,10 @@ class LaneCommand(BaseModel):
             "Working directory for the command, relative to the reset "
             "``_offline-deep`` worktree root. Defaults to '.' (the worktree "
             'root == project_root inside the worktree); a static string, since '
-            'a pydantic default cannot reference the runtime project_root.'
+            'a pydantic default cannot reference the runtime project_root. '
+            "Must be relative with no '..' component, checked at load; "
+            '``offline_lane_runs.py::command_cwd`` additionally refuses one '
+            'whose resolution (symlinks followed) leaves the worktree.'
         ),
     )
     fix_task_priority: Literal['low', 'medium', 'high'] = Field(
@@ -2019,6 +2519,55 @@ class LaneCommand(BaseModel):
             'by ``reload_config``.'
         ),
     )
+    confirm_appends_ids: bool = Field(
+        default=False,
+        description=(
+            'When true, the confirm of a red detection that named tests runs '
+            '``command`` with the detection\'s failing test ids appended as '
+            'separate arguments (``sh -c \'<command> "$@"\' sh <ids>``) instead '
+            'of re-running it whole. The command must then run only those '
+            'tests, print each failure in the same id format its detection '
+            'prints, and print a pytest-shaped final summary line only when '
+            'its session completed. The declaration takes precedence over the '
+            "lane's own narrowing of a structured pytest command "
+            '(plans/offline-lane-red-path-prd.md D3). Read by '
+            '``offline_lane_confirm.py::narrowing``. Green tier: part of the '
+            '``git.offline_lane_commands`` leaf, hot-reloaded by '
+            '``reload_config``.'
+        ),
+    )
+
+    @field_validator('name', mode='after')
+    @classmethod
+    def _name_is_a_generic_record_key(cls, name: str) -> str:
+        if name in LEGACY_COMMANDS:
+            raise ValueError(
+                f'LaneCommand.name {name!r} is reserved for the legacy '
+                f'numeric/infra legs ({sorted(LEGACY_COMMANDS)!r})'
+            )
+        if command_key(name) != name:
+            slug = name_slug(name)
+            suggestion = f', e.g. {slug!r}' if slug else ''
+            raise ValueError(
+                f'LaneCommand.name {name!r} must be its own run-record key '
+                f'(lowercase [a-z0-9] runs joined by single hyphens){suggestion}; it '
+                'keys the run-record directory, the episode record and the sentinel '
+                'escalation id'
+            )
+        return name
+
+    @field_validator('cwd', mode='after')
+    @classmethod
+    def _cwd_stays_in_the_worktree(cls, cwd: str) -> str:
+        path = PurePosixPath(cwd)
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError(
+                f"LaneCommand.cwd {cwd!r} must be relative to the offline-deep "
+                "worktree root with no '..' component, so the command cannot "
+                'run outside the reset worktree (e.g. in the live project_root '
+                'checkout)'
+            )
+        return cwd
 
 
 class GitConfig(BaseModel):
@@ -2225,6 +2774,20 @@ class GitConfig(BaseModel):
             'only costs granularity.'
         ),
     )
+    offline_lane_run_timeout_secs: float = Field(
+        default=28800.0,
+        gt=0,
+        description=(
+            'Seconds one offline-lane detect or confirm run may take before '
+            'its process group is killed; the run is then recorded '
+            '``ended_by`` timeout and its pass is unconfirmable, never filed '
+            'as the tests it named. Read by '
+            '``orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker._run_timeout_secs`` '
+            'at the start of every run, never cached. Green tier: a '
+            '``git.offline_lane_*`` leaf, hot-reloaded by ``reload_config`` '
+            'and read at the next run.'
+        ),
+    )
     merge_park_lock_grace_seconds: float = Field(
         default=300.0,
         ge=0,
@@ -2246,9 +2809,12 @@ class GitConfig(BaseModel):
             'because parking through a foreign process\'s index lock would '
             'clobber the in-flight commit\'s staged/working state. This knob '
             'governs the WAIT only: the crashed-leftover verdict that offers '
-            'an operator destructive `rm -f <lock>` recovery keys on '
+            'an operator destructive `rm -f <lock>` recovery, and skips the '
+            'wait, requires a holder scan that found no live git process in '
+            'project_root\'s work tree AND a first-observed age past '
             'max(this, merge_gates._STALE_LOCK_FLOOR_S), so lowering it (0 '
-            'included) never widens what counts as a stale lock.'
+            'included) never widens what counts as a stale lock, and no '
+            'setting makes a lock with a live holder count as one.'
         ),
     )
     offline_lane_persist_passes: int = Field(
@@ -2298,7 +2864,9 @@ class GitConfig(BaseModel):
             'head — that reuses the existing red path (confirm → per-test '
             'episodes → fix task filed on persistence); a declared '
             '``outage_probe`` can turn a red into an escalated outage. Generic commands run IN ADDITION to whichever '
-            'legacy seams (numeric / infra) are enabled. Defaults to [] '
+            'legacy seams (numeric / infra) are enabled. Entry names must be '
+            'unique, disabled entries included: each keys its own episodes, '
+            'run records and escalations; checked at load. Defaults to [] '
             '(opt-in, byte-identical no-op). Uses default_factory to avoid a '
             'shared mutable default across model instances.'
         ),
@@ -2309,6 +2877,34 @@ class GitConfig(BaseModel):
             'D2 gate: when True the legacy unconditional numeric '
             'run-offline-deep.sh sub-run fires; projects without that script '
             'set False; default True keeps reify byte-identical.'
+        ),
+    )
+    task_verify_lanes: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'Number of persistent task-verify lanes `orchestrator verify-task` '
+            'may run in on this host; 0 = off (a throwaway _merge- worktree, as '
+            'before).  plans/task-verify-lanes-prd.md §5 C1.'
+        ),
+    )
+    task_verify_lane_root: str = Field(
+        default='',
+        description=(
+            'Absolute directory holding the task-verify lanes, outside the '
+            'worktree base.  Checked at use, not at load: with lanes on, an '
+            'empty, relative or in-worktree-base value makes verify-task fall '
+            'back with note lane_root_unavailable.  '
+            'plans/task-verify-lanes-prd.md §5 C1.'
+        ),
+    )
+    task_verify_lane_min_free_gib: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'GiB of free space required on the lane root\'s filesystem before a '
+            'lane keeps its build directories; below it they are dropped before '
+            'the build.  0 = no check.  plans/task-verify-lanes-prd.md §5 C1.'
         ),
     )
     persistent_merge_worktree_safety_valve_every_n: int = Field(
@@ -2405,7 +3001,8 @@ class GitConfig(BaseModel):
         ge=0,
         description=(
             'Extra warm task-lanes allocated ABOVE the derived pool size '
-            '(max_concurrent_tasks); effective pool N = max_concurrent_tasks + '
+            '(max_concurrent_tasks + main_health_fix_reserved_slots); effective '
+            'pool N = max_concurrent_tasks + main_health_fix_reserved_slots + '
             'spare_warm_lanes when warm_lane_pool is on (read once at startup by '
             'Harness, passed to GitOps). Gives acquire headroom so a transient '
             'lane-leak / stuck-ASSIGNED lane does not exhaust the pool and force '
@@ -2421,7 +3018,8 @@ class GitConfig(BaseModel):
             'warm-lane pool on disk at startup (GitOps.prewarm_pool), instead of '
             'letting each _lane-k be created lazily on its first acquire.  Root '
             'cause it addresses: the pool is effective_N = max_concurrent_tasks + '
-            'spare_warm_lanes FREE lanes in memory, but the on-disk git worktree '
+            'main_health_fix_reserved_slots + spare_warm_lanes FREE lanes in '
+            'memory, but the on-disk git worktree '
             'add for each lane happens only in the acquire create-once branch, '
             'lowest-numbered-first — so on a host peaking below effective_N the '
             'spare lanes are never demanded, never created, and the intended '
@@ -2486,6 +3084,42 @@ class GitConfig(BaseModel):
             'Default False → byte-identical and revertible, mirroring the '
             'warm_lane_disk_guard convention; reify enables it in its own '
             'orchestrator.yaml.'
+        ),
+    )
+    warm_lane_df_preferred_scripts: list[WarmLaneWrapperScript] = Field(
+        default_factory=list,
+        description=(
+            "Warm-lane wrapper scripts that resolve dark-factory's copy "
+            '(orchestrator/scripts/warm-lane/<name>) first and the '
+            "project's scripts/<name> second. Default [] keeps project-first "
+            'for every script. warm-lane-disk-guard.sh covers both the hard '
+            'and the soft guard wrapper. Green tier: removing an entry and '
+            'calling reload_config reverts it. See '
+            'git_ops.py::GitOps._warm_lane_script_candidates and '
+            'plans/warm-lane-infra-repatriation-prd.md D3.'
+        ),
+    )
+    warm_base_promote_max_landings_behind: int = Field(
+        default=50,
+        ge=0,
+        description=(
+            "Promote the persistent merge-verify lane's build into the warm base "
+            'only when the base is more than this many first-parent commits '
+            'behind main, or at once when a warm_base_promote_on_change_paths '
+            'pathspec differs between the base stamp and the offered build. 0 '
+            'promotes after every eligible landing. Read per landing (task 6696 '
+            'ruling 2); see orchestrator/src/orchestrator/warm_base_promote.py.'
+        ),
+    )
+    warm_base_promote_on_change_paths: list[str] = Field(
+        default_factory=lambda: [
+            'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', '.cargo/config.toml', '.cargo/config',
+        ],
+        description=(
+            'Build-input pathspecs that promote the warm base at once, whatever '
+            'its lag, when they differ between the base stamp and the offered '
+            'build. [] disables the at-once arm. Read per landing (task 6696 '
+            'ruling 2).'
         ),
     )
     warm_lane_min_free_gib: int = Field(
@@ -2561,6 +3195,18 @@ class GitConfig(BaseModel):
         ),
     )
 
+    @field_validator('offline_lane_commands', mode='after')
+    @classmethod
+    def _reject_duplicate_lane_command_names(cls, commands: list[LaneCommand]) -> list[LaneCommand]:
+        duplicated = sorted(name for name, count in Counter(c.name for c in commands).items() if count > 1)
+        if duplicated:
+            raise ValueError(
+                'git.offline_lane_commands names must be unique: each keys its '
+                'own episodes, run records and escalations, and two entries '
+                f'sharing one merge them; duplicated: {duplicated!r}'
+            )
+        return commands
+
     @model_validator(mode='after')
     def _reject_soft_floor_at_or_below_hard_floor(self) -> 'GitConfig':
         if self.warm_lane_soft_floor and (
@@ -2616,8 +3262,9 @@ class GitConfig(BaseModel):
             'When True, LOCAL speculative merge-verify slots allocate from a '
             'per-box pool of K CoW-seeded warm lanes (_spec-0 .. _spec-{K-1}), '
             'one per speculation depth, instead of using the single serial '
-            '_merge-verify worktree.  K = 1 + len(enabled_verify_runners) '
-            '(same expression as speculation_depth).  Each acquire re-seeds '
+            "_merge-verify worktree.  K = the lane's speculation depth "
+            '(orchestrator/src/orchestrator/harness.py::Harness._speculation_k).  '
+            'Each acquire re-seeds '
             'target/ from the CURRENT warm base (inv.8 always-re-seed-at-acquire). '
             'On pool exhaustion or seed failure, falls back to a cold ephemeral '
             'worktree — never blocks the scheduler (inv.6).  The existing '
@@ -2797,70 +3444,158 @@ class GitConfig(BaseModel):
 
 
 class ChronicFlakeConfig(BaseModel):
-    """Chronic pool-infra flake auto-file configuration (task 2358).
+    """reify chronic-flaky marker feed into the flake ledger (tasks 2358, 3794).
 
-    Substrate (reify task 5142, lands separately): reify's
-    ``tests/infra/run_all.sh`` persists every serial-retry pass to
-    ``data/verify-logs/flaky-ledger.jsonl`` (``{ts, test, role,
-    flaky_count_window}``) and emits a line-anchored ``=== CHRONIC-FLAKY
-    test=<name> count=<n> window=<m> ===`` marker when a test is flaky
-    ``>= threshold`` times in the last ``window`` ledger-recorded runs.
+    reify's ``tests/infra/run_all.sh`` writes ``WARNING: chronic flaky member
+    <name> (flaky in <count> of last <M> recorded runs; N=<n>) -- ...`` to
+    STDERR, which verify merges into ``test_output``. When enabled,
+    ``chronic_flake.record_chronic_markers`` records each such line in a
+    merge verify's output as one flake-ledger occurrence (call site
+    ``chronic_marker``), and the ledger's own debt invariant owns the
+    de-flake task.
 
-    When enabled, ``TaskWorkflow._maybe_file_chronic_flakes`` reads this
-    marker/ledger after a verify completes and auto-files a medium-priority
-    De-flake fix task — the gate stays green (retry-once already absorbed
-    the failure); the flake debt becomes visible, owned work instead of a
-    warning nobody reads. Filing is non-blocking: failures here must never
-    fail the verify/merge path.
-
-    Shipped ``enabled: false`` in defaults.yaml — gated until reify:5142
-    lands and is confirmed on the target project's main, mirroring the
-    ``git.offline_lane_infra_enabled`` precedent for reify-substrate
-    features. All fields are green-tier hot-tunable via RELOADABLE_FIELDS.
+    The 3-in-20 gate, the reader of reify's ``flaky-ledger.jsonl`` and the
+    separate filing path are retired (plans/flake-ledger-prd.md §5.10), so
+    ``threshold``, ``window``, ``rate_limit_days`` and ``ledger_relpath`` are
+    read nowhere; they stay only so existing configs still validate (§11 Q4).
+    All fields are green-tier hot-tunable via RELOADABLE_FIELDS.
     """
 
     enabled: bool = Field(
-        default=False,
+        default=True,
         description=(
-            'Set to true to enable the chronic-flake auto-file detector. '
-            'Requires reify task 5142 (the flaky-ledger.jsonl + '
-            'CHRONIC-FLAKY marker substrate) to be present on the target '
-            'project; a harmless no-op until then.'
+            "Records reify's chronic-flaky WARNING lines from merge-verify "
+            'output as flake-ledger occurrences (call_site chronic_marker). '
+            'Set to false, a hot-reloadable kill switch, to stop recording them.'
         ),
     )
     threshold: int = Field(
         default=3,
         ge=1,
         description=(
-            'Minimum number of flaky occurrences for a test within the '
-            'last `window` ledger-recorded runs before it is considered '
-            'chronic. Must be >= 1. Mirrors reify run_all.sh\'s own '
-            'CHRONIC-FLAKY threshold (independent/fallback trigger).'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the minimum number of flaky occurrences of a test within '
+            'the last `window` flaky-ledger rows before it was considered '
+            'chronic.'
         ),
     )
     window: int = Field(
         default=20,
         ge=1,
         description=(
-            'Number of most-recent ledger-recorded runs considered when '
-            'computing chronic-flake occurrences. Must be >= 1. Mirrors '
-            'reify run_all.sh\'s own CHRONIC-FLAKY window.'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the number of most-recent flaky-ledger rows considered '
+            'when computing chronic-flake occurrences.'
         ),
     )
     rate_limit_days: int = Field(
         default=7,
         ge=1,
         description=(
-            'Minimum days between auto-filed De-flake tasks for the same '
-            'test, persisted in the FilingLedger. Must be >= 1.'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the minimum days between auto-filed De-flake tasks for '
+            'the same test.'
         ),
     )
     ledger_relpath: str = Field(
         default='data/verify-logs/flaky-ledger.jsonl',
         description=(
-            'Project-root-relative path to reify\'s flaky-ledger.jsonl '
-            '(a STABLE project-root path, not the ephemeral verify '
-            'worktree).'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            "Formerly the project-root-relative path to reify's "
+            'flaky-ledger.jsonl.'
+        ),
+    )
+
+
+class MergeRejoinConfig(BaseModel):
+    """How long a rejoin stamp's file hold waits for its task's dispatch before an L1 (plans/one-merge-request-per-task-prd.md D19)."""
+
+    max_wait_secs: float = Field(
+        default=21600,
+        gt=0,
+        description=(
+            'Seconds a stamp-owned file hold may wait for its task to be dispatched '
+            'before one merge_request_stuck L1 is filed; the hold is kept either way.'
+        ),
+    )
+
+
+class LandedOutboxConfig(BaseModel):
+    """Age bound on the landed rows RC-3 keeps for parked tasks (merge_lane/worker.py::reconcile_landed_row, 'skipped_parked')."""
+
+    parked_row_max_age_secs: float = Field(
+        default=86400,
+        gt=0,
+        description=(
+            'Seconds a landed-outbox row RC-3 keeps for a parked task may age '
+            'before one blocking L1 lists it; the row is kept either way.'
+        ),
+    )
+
+
+class FlakeLedgerConfig(BaseModel):
+    """Flake-ledger health sweep: kill switch, cadence and thresholds (task 3792).
+
+    Ships enabled: the sweep reads only this project's own ledger in
+    ``data/orchestrator/runs.db``, so there is no cross-project substrate to
+    wait for. Every leaf is green-tier and read per sweep tick. Rationale for
+    each value: plans/flake-ledger-prd.md §5.6 and §10.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description='Set to false to stop the ledger-health sweep from filing any escalation.',
+    )
+    debt_age_escalate_days: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Days an open flake-debt row may stay open before it escalates as '
+            'non-convergence; provisional, re-derived after ~30 days live.'
+        ),
+    )
+    gate_blind_rate_threshold: float = Field(
+        default=0.25,
+        gt=0,
+        le=1,
+        description=(
+            'Unconfirmable share of a call site\'s flake verdicts in the window '
+            'above which that call site escalates as gate-blind.'
+        ),
+    )
+    gate_blind_min_observations: int = Field(
+        default=8,
+        ge=1,
+        description='Fewest verdicts in the window before the gate-blind rate is trusted.',
+    )
+    gate_blind_window_hours: int = Field(
+        default=168,
+        ge=1,
+        description='Look-back window, in hours, over which the gate-blind rate is measured.',
+    )
+    systemic_distinct_tests: int = Field(
+        default=4,
+        ge=2,
+        description=(
+            'Distinct tests suppressed or cleared inside one systemic window '
+            'that mark the host, not the suite, as the cause.'
+        ),
+    )
+    systemic_window_minutes: int = Field(
+        default=60,
+        ge=1,
+        description='Width, in minutes, of the window the systemic distinct-test count is taken over.',
+    )
+    health_sweep_interval_secs: float = Field(
+        default=900.0,
+        gt=0,
+        description=(
+            'The sweep wakes on a fixed harness tick and runs a health pass '
+            'once this many seconds have passed since its last one.'
         ),
     )
 
@@ -2882,10 +3617,8 @@ class ZeroProgressRequeueConfig(BaseModel):
     busy-fleet contention, which is why those dispositions are non-counting
     in the first place.
 
-    Unlike ``chronic_flake`` (shipped ``enabled: false``, gated on an
-    un-landed reify substrate) this ships ENABLED: it reads only
-    ``TaskReport`` fields that already exist, so shipping it off would leave
-    the gap open indefinitely.  All fields are green-tier hot-tunable via
+    This ships ENABLED: it reads only ``TaskReport`` fields that already
+    exist, so shipping it off would leave the gap open indefinitely.  All fields are green-tier hot-tunable via
     RELOADABLE_FIELDS, so a noisy detector can be retuned or silenced live.
     """
 
@@ -2928,6 +3661,124 @@ class ZeroProgressRequeueConfig(BaseModel):
             'positive. 900s (15 min) of CONTINUOUS zero progress is well '
             'past any contention blip but still hours short of the 46h '
             'origin incident.'
+        ),
+    )
+
+
+class TaskMetaGcConfig(BaseModel):
+    """The terminal-task ``.task-meta/task-<id>/`` GC sweep (task 3159).
+
+    Knobs for ``orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc``,
+    which runs as the ``task-meta-gc`` background service. Not hot-reloadable:
+    the interval is read when the service is registered.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'task-meta-gc' sweep.",
+    )
+    interval_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description='Seconds between passes (6h). Read at registration.',
+    )
+    grace_days: float = Field(
+        default=14.0,
+        gt=0,
+        description=(
+            "A terminal task's root is reclaimed only once its newest write is "
+            'this many days old. Deliberately longer than any observed requeue '
+            "gap (reify task 5069's was 2 days); plans/task-meta-task-keying-prd.md M5."
+        ),
+    )
+    failure_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description='Consecutive failed passes before the born-at-L1 escalation is filed.',
+    )
+
+    @property
+    def grace_secs(self) -> float:
+        return self.grace_days * 86400
+
+
+class ProgressAgeConfig(BaseModel):
+    """The progress-age detector (task 3171).
+
+    Knobs for ``orchestrator/src/orchestrator/progress_age.py::ProgressAgeDetector``,
+    which runs as the ``progress-age`` background service. Every leaf except
+    ``interval_secs`` is read on each pass; the measured basis of the thresholds
+    is OPERATIONS.md §"A workflow that makes no progress".
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'progress-age' detector, read on every pass.",
+    )
+    interval_secs: float = Field(
+        default=900.0,
+        gt=0,
+        description='Seconds between passes. Read when the service is registered.',
+    )
+    threshold_secs: float = Field(
+        default=43200.0,
+        gt=0,
+        description=(
+            'Seconds without a runs.db event before a slot in any phase not named by '
+            'the two thresholds below, or in no phase yet, is escalated (12h).'
+        ),
+    )
+    escalated_threshold_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description="The same limit for a slot in phase 'escalated' (6h).",
+    )
+    queue_wait_threshold_secs: float = Field(
+        default=259200.0,
+        gt=0,
+        description=(
+            "The same limit for a slot in phase 'verify', 'merge' or 'merge-deferred' (72h), "
+            'queue waits that have their own stall alarms.'
+        ),
+    )
+
+
+class IdleWorkflowReaperConfig(BaseModel):
+    """The idle-workflow reaper (task 5153).
+
+    Knobs for ``orchestrator/src/orchestrator/idle_workflow_reaper.py``, whose
+    module docstring says why it exists; the operator view is OPERATIONS.md
+    §"Reclaiming an idle workflow". Every leaf is read on each pass.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'idle-workflow-reaper' service, read on every pass.",
+    )
+    evict_grace_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description=(
+            "Seconds past the slot's progress_age phase threshold before the reaper "
+            'evicts the workflow (6h).'
+        ),
+    )
+    soft_cancel_grace_secs: float = Field(
+        default=30.0,
+        gt=0,
+        description='Seconds an eviction waits for the soft cancel to end the slot before hard-cancelling.',
+    )
+    hard_cancel_grace_secs: float = Field(
+        default=30.0,
+        gt=0,
+        description='Seconds an eviction waits for the hard cancel to end the slot before force-releasing it.',
+    )
+    retries_before_hold: int = Field(
+        default=1,
+        ge=0,
+        description=(
+            "Idle evictions of one task re-pended to 'pending' before the next parks it "
+            "on 'infra-hold' (0 parks at once)."
         ),
     )
 
@@ -3066,6 +3917,28 @@ class RemoteGatePaths(NamedTuple):
     root: str
 
 
+# The name the merge lane and the task-side pool give the local slot
+# (verify_runner.py::HostAllocator, verify_hosts.py::HostPool).
+LOCAL_VERIFY_HOST_NAME = 'local'
+
+
+def require_unique_unreserved_runner_names(names: Sequence[str]) -> None:
+    """Raise ValueError unless every name is unique and none is the local slot's."""
+    duplicated = sorted(name for name, count in Counter(names).items() if count > 1)
+    reserved = LOCAL_VERIFY_HOST_NAME in names
+    if not duplicated and not reserved:
+        return
+    found = []
+    if duplicated:
+        found.append(f'duplicated {duplicated}')
+    if reserved:
+        found.append(f'reserved {[LOCAL_VERIFY_HOST_NAME]}')
+    raise ValueError(
+        f'verify_runners: runner names must be unique and none may be '
+        f'{LOCAL_VERIFY_HOST_NAME!r}; {", ".join(found)}'
+    )
+
+
 class VerifyRunnerConfig(BaseModel):
     """Configuration for a single remote verify runner (Lever C).
 
@@ -3118,11 +3991,71 @@ class VerifyRunnerConfig(BaseModel):
             'Allows temporary disabling without removing the entry.'
         ),
     )
+    watchdog_heartbeat_timeout_secs: float | None = Field(
+        default=None,
+        description=(
+            'Remote stdin-watchdog heartbeat timeout (seconds) this dispatcher '
+            'sends with every verify on this runner as '
+            'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS '
+            '(verify_runner.py::RemoteRunner).  It wins over the host '
+            "wrapper's wrapper_env default.  None sends nothing, so the host's "
+            'own default applies (its wrapper_env entry, else '
+            'verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS).  At least two '
+            'heartbeat periods (verify_cancel.py::check_watchdog_heartbeat_timeout).  '
+            'Read at orchestrator start like the rest of the runner.'
+        ),
+    )
+    project_checkout_path: str | None = Field(
+        default=None,
+        description=(
+            'Absolute remote-host path of THIS project\'s checkout on the '
+            'runner, from the roster\'s host_config.project_root.  Distinct '
+            'from df_checkout_path (the Dark-Factory repo the gate is built '
+            'from).  Env probes (verify_env_probes) re-root an argv element '
+            'that is the local project root, or a path under it, onto this '
+            'path.  None sends probe argv unmapped.'
+        ),
+    )
+    min_free_disk_gib: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'Free GiB this runner\'s verify host must report on its verify '
+            'worktree volume before a verify builds there (task 7038, '
+            'host_disk.py).  Below it the host refuses the verify, the '
+            'dispatcher benches it in the disk class and verifies elsewhere '
+            'until a reprobe reads at least this much.  0 = off: nothing is '
+            'measured and the verify command is unchanged.  Restart tier like '
+            'the rest of the runner.  Distinct from the roster\'s provision-time '
+            'disk_footprint_gib.'
+        ),
+    )
+
+    @model_validator(mode='after')
+    def _require_an_absolute_project_checkout(self) -> 'VerifyRunnerConfig':
+        # The rule's one home is env_probe_seam.py::require_project_root, which
+        # remote_runner_for's ProjectRoots applies again: a value refused there
+        # must already be refused here, at load, naming the runner.
+        if self.project_checkout_path is not None:
+            require_project_root(
+                f'verify_runners[{self.name!r}].project_checkout_path',
+                self.project_checkout_path,
+            )
+        return self
 
     @model_validator(mode='after')
     def _require_gate_paths_when_enabled(self) -> 'VerifyRunnerConfig':
         if self.enabled:
             self.gate_paths()
+        return self
+
+    @model_validator(mode='after')
+    def _require_a_live_watchdog_window(self) -> 'VerifyRunnerConfig':
+        if self.watchdog_heartbeat_timeout_secs is not None:
+            check_watchdog_heartbeat_timeout(
+                f'verify_runners[{self.name!r}].watchdog_heartbeat_timeout_secs',
+                self.watchdog_heartbeat_timeout_secs,
+            )
         return self
 
     def gate_paths(self) -> RemoteGatePaths:
@@ -3181,7 +4114,16 @@ class EnvProbeConfig(BaseModel):
             'and the ssh path can shlex-join explicitly.  Must be non-empty — a '
             'probe with no command is a config error, not a silent no-op.  Keep '
             'it short, read-only and fast: it runs on both hosts on every drift '
-            'check.'
+            'check.  An element that is the project root, or a path under it, '
+            'is sent to a remote host re-rooted at that runner\'s project '
+            'checkout (project_checkout_path); pass the root as its own element '
+            '(e.g. a positional $1), since text inside a script is never '
+            'rewritten.  Each host\'s $HOME prefix in the output is compared '
+            'as "~".  Output is normalised for $HOME only, not re-rooted: a '
+            'path under the project root that the probe PRINTS (e.g. a project '
+            '.venv interpreter) still diverges unless the remote checkout sits '
+            'at the same ~-relative path as the local one, so keep it there or '
+            'have the probe print a value that omits the project path.'
         ),
     )
 
@@ -3194,8 +4136,15 @@ _OVERRIDABLE_FIELDS = frozenset({
     'verify_command_timeout_secs',
     'verify_cold_command_timeout_secs',
     'concurrent_verify', 'sequential_lint_first', 'verify_env',
-    'scope_cargo',
+    'scope_cargo', 'verify_cache',
 })
+
+ModuleVerifyCache = Literal['default', 'never']
+
+
+def check_module_verify_cache(owner: str, value: object) -> None:
+    if value not in get_args(ModuleVerifyCache):
+        raise ValueError(f'{owner}: verify_cache is {value!r}, expected one of {get_args(ModuleVerifyCache)}')
 
 _DISCOVERY_EXCLUDED_DIRS = frozenset({
     '.git', '.venv', 'venv', '.worktrees',
@@ -3231,6 +4180,41 @@ class ModuleConfig:
     sequential_lint_first: bool | None = None
     verify_env: dict[str, str] | None = None
     scope_cargo: bool | None = None
+    # 'never' keeps every unit of this module out of the verify-result cache.
+    # At task role it also runs the module's full suite on a production diff
+    # in a registered module (docs/task-role-pytest-floor.md).
+    verify_cache: ModuleVerifyCache = 'default'
+
+    def __post_init__(self) -> None:
+        check_module_verify_cache(f'module {self.prefix!r}', self.verify_cache)
+
+
+class ConfigYamlLoadError(ValueError):
+    """A config YAML exists but does not load as a mapping."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(f'config YAML {path} does not load: {reason}')
+
+
+def _read_yaml_mapping(path: Path) -> dict[Any, Any]:
+    """The top-level mapping of the YAML file at *path*; ``{}`` when the file is empty.
+
+    Raises ``ConfigYamlLoadError`` when the file cannot be read, does not parse (an
+    undecodable byte included: PyYAML decodes the bytes itself), or its top level is
+    not a mapping. Keys are whatever YAML parsed them as, so ``on:`` is ``True``.
+    """
+    try:
+        with open(path, 'rb') as f:
+            raw = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as exc:
+        raise ConfigYamlLoadError(path, str(exc)) from exc
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigYamlLoadError(path, f'top level is a {type(raw).__name__}, expected a mapping')
+    return raw
 
 
 def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
@@ -3259,6 +4243,10 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
       will not follow it.
     - Results are inserted into the returned dict in ``(depth, lex)`` order so iteration is
       deterministic regardless of filesystem order.
+    - A discovered ``orchestrator.yaml`` that cannot be read, does not parse, or whose top
+      level is not a mapping raises ``ConfigYamlLoadError`` naming the file and the cause;
+      a broken file is never treated as absent. A file that loads but sets no overridable
+      field is skipped with a WARNING.
 
     Performance note:
     This performs a full recursive walk of *project_root* on every call.  In the normal flow
@@ -3338,22 +4326,36 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     found.sort(key=lambda item: (item[0].count('/'), item[0]))
     configs: dict[str, ModuleConfig] = {}
     for prefix, yaml_path in found:
-        try:
-            with open(yaml_path) as f:
-                raw = yaml.safe_load(f) or {}
-        except Exception:
-            logger.warning('Failed to parse %s, skipping', yaml_path)
-            continue
+        raw = _read_yaml_mapping(yaml_path)
         kwargs = {k: raw[k] for k in _OVERRIDABLE_FIELDS if k in raw}
-        if kwargs:
-            configs[prefix] = ModuleConfig(prefix=prefix, **kwargs)
-            logger.info('Loaded module config for %r: %s', prefix, list(kwargs))
+        if not kwargs:
+            logger.warning(
+                'Module config %s sets no overridable field (keys %s; recognised %s); '
+                'module %r is not registered',
+                yaml_path, sorted(raw, key=str), sorted(_OVERRIDABLE_FIELDS), prefix,
+            )
+            continue
+        configs[prefix] = ModuleConfig(prefix=prefix, **_never_cache_if_unknown(prefix, kwargs))
+        logger.info('Loaded module config for %r: %s', prefix, list(kwargs))
     return configs
+
+
+def _never_cache_if_unknown(prefix: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """*kwargs* with an unknown ``verify_cache`` value read as 'never': a typo in
+    one module's yaml keeps that module out of the cache, not the orchestrator down."""
+    value = kwargs.get('verify_cache', 'default')
+    if value in get_args(ModuleVerifyCache):
+        return kwargs
+    logger.error(
+        'module %r: verify_cache is %r, expected one of %s; treating it as never',
+        prefix, value, get_args(ModuleVerifyCache),
+    )
+    return {**kwargs, 'verify_cache': 'never'}
 
 
 _DEFAULT_PRICES: dict[str, dict[str, float]] = {
     # Per-model USD cost per 1M tokens, for backends without native cost
-    # reporting (codex, gemini). Migrated from the former invoke.py
+    # reporting (codex, and agy on backend 'gemini'). Migrated from the former invoke.py
     # `_MODEL_COSTS` constant (task 2459). defaults.yaml's `prices:` block is
     # the operator-editable seed source; this constant is the safety-net
     # default for OrchestratorConfig.prices and backs default_price_table(),
@@ -3361,15 +4363,22 @@ _DEFAULT_PRICES: dict[str, dict[str, float]] = {
     # config is threaded in. Kept in lockstep with defaults.yaml's `prices:`
     # block by test_config.py's test_default_price_table_matches_defaults_yaml.
     'gpt-5.4': {'input_per_1m': 2.50, 'output_per_1m': 10.00},
-    # Codex sticker rates. codex reports cached_input_tokens inside input_tokens and astra prices
-    # that split; sol and terra have no cached rate yet, so theirs is an uncached upper bound.
-    # gpt-5.6-sol's rate is promotional through at least 2026-11-21.
+    # No longer a codex slate arm; read by
+    # orchestrator/evals/reviewer_trial/variants.py::VARIANT_CROSS_FAMILY.
     'gpt-6-astra': {'input_per_1m': 10.00, 'output_per_1m': 50.00, 'cached_input_per_1m': 1.00},
-    'gpt-5.6-sol': {'input_per_1m': 4.00, 'output_per_1m': 20.00},
-    'gpt-5.6-terra': {'input_per_1m': 2.00, 'output_per_1m': 12.00},
+    # Codex sticker rates; each codex arm's cached rate is required by
+    # orchestrator/tests/test_eval_codex_pi_bundles.py::TestCodexSlatePin.
+    'gpt-6.2-sol': {
+        'input_per_1m': 2.00, 'output_per_1m': 10.00,
+        'cached_input_per_1m': 0.10, 'cache_write_per_1m': 2.50,
+    },
+    # Rates at up to 272K input; the long-context tier is recorded in
+    # plans/live-shadow-eval-prd.md decision 12 and not modelled.
+    'gpt-6.3-astra': {
+        'input_per_1m': 8.00, 'output_per_1m': 40.00,
+        'cached_input_per_1m': 0.40, 'cache_write_per_1m': 10.00,
+    },
     'o4-mini': {'input_per_1m': 1.10, 'output_per_1m': 4.40},
-    'gemini-3.1-pro-preview': {'input_per_1m': 1.25, 'output_per_1m': 5.00},
-    'gemini-3-flash': {'input_per_1m': 0.075, 'output_per_1m': 0.30},
 }
 
 
@@ -3377,7 +4386,7 @@ class PriceEntry(BaseModel):
     """Per-model USD price, in dollars per 1M tokens.
 
     Used by cost estimation for backends without native cost reporting
-    (codex, gemini) — see orchestrator.agents.invoke._estimate_cost.
+    (codex, and agy on backend 'gemini') — see orchestrator.agents.invoke._estimate_cost.
     """
 
     input_per_1m: float = Field(ge=0, description='USD per 1M input tokens.')
@@ -3386,6 +4395,11 @@ class PriceEntry(BaseModel):
         default=None,
         ge=0,
         description='USD per 1M cached input tokens; None prices them at input_per_1m.',
+    )
+    cache_write_per_1m: float | None = Field(
+        default=None,
+        ge=0,
+        description='USD per 1M cache-creation input tokens; None prices them at input_per_1m.',
     )
 
 
@@ -3547,6 +4561,13 @@ _SampleRate = Annotated[float, Field(ge=0.0, le=1.0)]
 _CandidateName = Annotated[str, Field(min_length=1)]
 
 
+# The one home of the shadow_eval keys task 11756 retired, and why.
+_RETIRED_SHADOW_EVAL_KEYS: Mapping[str, str] = MappingProxyType({
+    'max_concurrent': 'PRD decision 7: a sampled task runs its whole slate at once; cells take no slots',
+    'candidate_sample_rates': 'PRD decision 8: one draw per task against sample_rate',
+})
+
+
 class ShadowEvalConfig(BaseModel):
     """Live paired shadow eval (plans/live-shadow-eval-prd.md C6), under ``shadow_eval:``.
 
@@ -3558,11 +4579,11 @@ class ShadowEvalConfig(BaseModel):
 
     enabled: bool = Field(default=False, description='Master switch; off opens no cell.')
     sample_rate: _SampleRate = Field(
-        default=0.0, description='Probability a matching trigger opens a cell.',
-    )
-    candidate_sample_rates: dict[str, _SampleRate] = Field(
-        default_factory=dict,
-        description='Per-candidate sample_rate overrides; keys must be listed in candidates.',
+        default=0.0,
+        description=(
+            'The probability that a task is sampled; a sampled task runs every '
+            'candidate of each triggered shape.'
+        ),
     )
     shapes: list[ShadowShape] = Field(
         default_factory=list, description='The enabled cell shapes.',
@@ -3575,13 +4596,28 @@ class ShadowEvalConfig(BaseModel):
         default_factory=list,
         description='The candidates that also run end-to-end cells; each must be in candidates.',
     )
-    max_concurrent: int = Field(default=1, ge=1, description='Cells running at once.')
+    control: _CandidateName | None = Field(
+        default=None,
+        description=(
+            'The incumbent control arm, which must be listed in candidates. It runs as an '
+            'ordinary arm of every block, and the report compares every other arm with it.'
+        ),
+    )
+    consequence_implementer: _CandidateName = Field(
+        default='implementer-opus-xhigh-control',
+        description=(
+            "The EvalConfig name of the incumbent implementer that executes a candidate "
+            "architect's plan in consequence leg 2, resolved by name when the leg runs."
+        ),
+    )
     daily_budget_usd: float = Field(
         default=50.0,
         ge=0.0,
         description=(
-            'auto_eval_redo_budget_usd semantics: a trailing-24h USD sum of shadow '
-            'invocation cost, above which no cell opens.'
+            "A trailing-24h cap on shadow model spend at what each cell's purchase costs "
+            '(the plan basis, eval judge included, verify hours excluded), with list '
+            'dollars for a cell the plan basis cannot price; above it no cell opens and '
+            'the storm guard pauses. See plans/live-shadow-eval-prd.md decision 10.'
         ),
     )
     settle_deadline_hours: float = Field(
@@ -3600,13 +4636,34 @@ class ShadowEvalConfig(BaseModel):
         description='Pairs below which a report line is UNDERPOWERED (provisional, PRD open question 2).',
     )
     seed: int = Field(default=0, description='Seed of the sampling RNG.')
+    stuck_active_hours: float = Field(
+        default=24.0, gt=0,
+        description=(
+            "Active hours (wall time less the time spent queued for a verify slot or "
+            "parked on a usage limit; running verify counts) after which a workflow "
+            "cell is ended as stuck; never shorter than production_work_limit_secs."
+        ),
+    )
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_retired_keys(cls, data: Any) -> Any:
+        """Refuse a retired key by name; ``extra='ignore'`` would drop it silently."""
+        if isinstance(data, Mapping):
+            for key, reason in _RETIRED_SHADOW_EVAL_KEYS.items():
+                if key in data:
+                    raise ValueError(
+                        f'shadow_eval.{key} was retired ({reason}, '
+                        f'plans/live-shadow-eval-prd.md); delete it from the config'
+                    )
+        return data
 
     @model_validator(mode='after')
     def _listed_candidates_only(self) -> 'ShadowEvalConfig':
         listed = set(self.candidates)
         unlisted = {
             'end_to_end_candidates': [c for c in self.end_to_end_candidates if c not in listed],
-            'candidate_sample_rates': sorted(set(self.candidate_sample_rates) - listed),
+            'control': [self.control] if self.control is not None and self.control not in listed else [],
         }
         for field_name, names in unlisted.items():
             if names:
@@ -3616,11 +4673,173 @@ class ShadowEvalConfig(BaseModel):
                 )
         return self
 
-    def sample_rate_for(self, candidate: str) -> float:
-        return self.candidate_sample_rates.get(candidate, self.sample_rate)
+
+_MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
+
+
+# The code default of OrchestratorConfig.invocation_timeout_by_role, which a
+# configured mapping is merged over: the leaf owner's 4 h session (task 5372).
+DEFAULT_INVOCATION_TIMEOUT_BY_ROLE: Mapping[RoleName, float] = MappingProxyType({
+    RoleName.LEAF_OWNER: 14400.0,
+})
+
+
+def _production_work_limits(config: 'OrchestratorConfig') -> dict[str, float]:
+    """Each limit production applies to one task's work, in seconds, by config path.
+
+    A module's own verify timeouts are named by its prefix, and count only once
+    ``load_config`` has registered the module.
+    """
+    limits = {
+        'invocation_timeout': config.invocation_timeout,
+        'verify_command_timeout_secs': config.verify_command_timeout_secs,
+    }
+    if config.verify_cold_command_timeout_secs is not None:
+        limits['verify_cold_command_timeout_secs'] = config.verify_cold_command_timeout_secs
+    for name, secs in config.timeouts.model_dump().items():
+        limits[f'timeouts.{name}'] = secs
+    for name, secs in config.invocation_timeout_by_role.items():
+        limits[f'invocation_timeout_by_role.{name}'] = secs
+    for prefix, module in config.module_configs_or_empty.items():
+        for name in _MODULE_VERIFY_TIMEOUTS:
+            if (secs := getattr(module, name)) is not None:
+                limits[f'{prefix}/orchestrator.yaml:{name}'] = secs
+    return limits
+
+
+def production_work_limit_secs(config: 'OrchestratorConfig') -> float:
+    """The longest limit production applies to the same work a shadow cell does."""
+    return max(_production_work_limits(config).values())
+
+
+def stuck_limit_shortfall(config: 'OrchestratorConfig') -> str | None:
+    """Why ``shadow_eval.stuck_active_hours`` is shorter than :func:`production_work_limit_secs`, or None when it is not."""
+    stuck_secs = config.shadow_eval.stuck_active_hours * 3600
+    if stuck_secs >= production_work_limit_secs(config):
+        return None
+    limits = _production_work_limits(config)
+    bound_by = max(limits, key=limits.__getitem__)
+    return (
+        f'shadow_eval.stuck_active_hours={config.shadow_eval.stuck_active_hours} '
+        f"({stuck_secs}s) is shorter than production's longest work limit, "
+        f'{bound_by}={limits[bound_by]}s. Raise shadow_eval.stuck_active_hours '
+        f'to at least {limits[bound_by] / 3600} hours.'
+    )
+
+
+@dataclass(frozen=True)
+class ModuleResolution:
+    """What a set of paths resolves to in the module registry."""
+
+    configs: list[ModuleConfig]
+    """One config per registered prefix the paths resolve to, in first-seen order."""
+    unconfigured: set[str]
+    """The top-level directory of each path no registered prefix covers."""
+
+
+def resolve_module_configs(config: 'OrchestratorConfig', paths: Sequence[str]) -> ModuleResolution:
+    """Resolve each of *paths* through ``config.for_module``, one config per registered prefix."""
+    by_prefix: dict[str, ModuleConfig] = {}
+    unconfigured: set[str] = set()
+    for path in paths:
+        module = config.for_module(path)
+        if module:
+            by_prefix[module.prefix] = module
+        else:
+            unconfigured.add(path.strip('/').split('/')[0])
+    return ModuleResolution(list(by_prefix.values()), unconfigured)
+
+
+def _prefix_shape_problem(prefix: str) -> str | None:
+    """What makes *prefix* unusable as an unlimited-holder prefix, or None when it is well formed."""
+    if not prefix:
+        return 'must not be empty'
+    if not prefix.endswith('/'):
+        return 'must end in "/"'
+    if prefix.startswith('/'):
+        return 'must be relative (no leading "/")'
+    if '\\' in prefix:
+        return 'must use "/" separators, not "\\"'
+    problems = (_segment_problem(segment) for segment in prefix[:-1].split('/'))
+    return next((problem for problem in problems if problem), None)
+
+
+def _segment_problem(segment: str) -> str | None:
+    """What makes one path *segment* of a prefix match no lock key, or None."""
+    if segment in ('', '.', '..'):
+        return 'must not contain an empty, "." or ".." segment'
+    if segment != segment.strip():
+        return 'must not have a segment with leading or trailing whitespace'
+    if any(char in segment for char in '*?['):
+        return 'is a literal path, not a glob: no "*", "?" or "["'
+    return None
+
+
+class UnlimitedHolderLocksConfig(BaseModel):
+    """Lock keys any number of tasks may hold at once, chosen by rule rather than key by key.
+
+    Matched against the lock KEY, after ``normalize_lock`` at ``lock_depth``. Where
+    it sits among the other limits is stated once, at
+    ``orchestrator/src/orchestrator/lock_table.py::ModuleLockTable._resolve_limit``.
+    The keys stay in every task's lock list; only their holder limit changes.
+    Off unless a project sets it. Restart tier, like ``module_overrides``.
+    """
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    prefixes: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            'Directory prefixes, each a relative path ending in "/". A key matches '
+            'when it lies under one or is that directory itself.'
+        ),
+    )
+    root_markdown: bool = Field(
+        default=False,
+        description='Also match every key at the repository root ending in ".md" (case-sensitive).',
+    )
+
+    @field_validator('prefixes')
+    @classmethod
+    def _well_formed_prefixes(cls, prefixes: tuple[str, ...]) -> tuple[str, ...]:
+        for prefix in prefixes:
+            problem = _prefix_shape_problem(prefix)
+            if problem:
+                raise ValueError(f'unlimited_holder_locks.prefixes entry {prefix!r} {problem}')
+        duplicates = sorted({prefix for prefix in prefixes if prefixes.count(prefix) > 1})
+        if duplicates:
+            raise ValueError(f'unlimited_holder_locks.prefixes lists {duplicates} more than once')
+        return prefixes
+
+    def takes_unlimited_holders(self, lock_key: str) -> bool:
+        """Whether *lock_key*, already normalised to ``lock_depth``, takes unlimited holders."""
+        if self.root_markdown and '/' not in lock_key and lock_key.endswith('.md'):
+            return True
+        return any(
+            lock_key.startswith(prefix) or lock_key == prefix[:-1] for prefix in self.prefixes
+        )
 
 
 # --- Top-level ---
+
+
+# The one top-level key no field models that the loader still checks
+# (OrchestratorConfig._reject_a_disagreeing_top_level_project_id).
+TOP_LEVEL_PROJECT_ID_KEY = 'project_id'
+
+
+def _require_root_project_id(key: str, declared: str, project_root: Path) -> None:
+    derived = project_id_for_root(project_root)
+    if declared != derived:
+        raise ValueError(
+            f'{key} {declared!r} disagrees with {derived!r}, the project_id of '
+            f'project_root {project_root} (shared.project_id.project_id_for_root); '
+            f"a project's id is never declared — rename the directory or drop {key}"
+        )
+
+
+# The roles whose agents run under OrchestratorConfig.env_overrides.
+ENV_OVERRIDE_ROLES: frozenset[str] = frozenset({'implementer', 'debugger'})
 
 
 class OrchestratorConfig(BaseSettings):
@@ -3628,9 +4847,16 @@ class OrchestratorConfig(BaseSettings):
 
     # Concurrency
     max_concurrent_tasks: int = Field(default=3)
+    # Run slots outside max_concurrent_tasks that only a main-health fix task may
+    # take, used when every general slot is held; 0 disables. Restart-only (not in
+    # RELOADABLE_FIELDS). Rationale: docs/main-health-fix-run-slot-reserve.md.
+    main_health_fix_reserved_slots: int = Field(default=1, ge=0)
     max_per_module: int = Field(default=1)
     lock_depth: int = Field(default=2)
     module_overrides: dict[str, int] = Field(default_factory=dict)
+    unlimited_holder_locks: UnlimitedHolderLocksConfig = Field(
+        default_factory=UnlimitedHolderLocksConfig,
+    )
 
     # Run-forever idle poll cadence (seconds).  When the queue drains and the
     # orchestrator is running forever (no --until-idle), it idles and re-polls
@@ -3650,6 +4876,11 @@ class OrchestratorConfig(BaseSettings):
 
     # Iteration limits
     max_execute_iterations: int = Field(default=10)
+    # Whole-plan or one-step implementer brief, and the bounds each implies:
+    # orchestrator/src/orchestrator/implementer_brief_variant.py (live-shadow-eval PRD decision 14).
+    implementer_brief_variant: ImplementerBriefVariant = Field(
+        default=ImplementerBriefVariant.WHOLE_PLAN,
+    )
     # Independent bound on progress-timeout+resume churn. A ceiling-kill of a
     # productive run (transcript_turns>0) followed by its resume counts as
     # ONE iteration against max_execute_iterations (see
@@ -3697,6 +4928,11 @@ class OrchestratorConfig(BaseSettings):
     # to disable the temporal suppression entirely (the spatial task-2750
     # amendment-delta scope is unaffected).
     suppress_resettled_review_suggestions: bool = Field(default=True)
+    # The blocker severity check (task 12182): after the review is aggregated,
+    # one claude-fable-5-2 call demotes the blocking findings it judges
+    # needless to suggestions (never drops one). Fleet default off; on in
+    # dark-factory-orchestrator.yaml, the one project that admits the model.
+    review_blocker_severity_check: bool = Field(default=False)
     # Circuit-breaker threshold for consecutive fresh-invocation zero-output
     # timeouts (timed_out=True, turns=0, cost_usd=0.0).  After this many
     # consecutive such timeouts the orchestrator fast-fails to BLOCKED with an
@@ -3713,10 +4949,17 @@ class OrchestratorConfig(BaseSettings):
     # (that dir is preserved for forensics regardless of this flag).
     recycle_config_dir_on_zero_output: bool = Field(default=True)
 
-    # Completion judge — opt-in loop-exit hint after each implementer iteration.
-    # Default False: production orchestrator runs unaffected. Eval runner
-    # enables this per-task (see evals/runner.py build_eval_orch_config).
-    judge_after_each_iteration: bool = Field(default=False)
+    judge_after_each_iteration: bool = Field(
+        default=False,
+        description=(
+            'Run the completion judge (role judge) after each implementer iteration; '
+            'a verdict of complete with substantive work ends EXECUTE early. '
+            'Evals only: production leaves it False, and '
+            'orchestrator/src/orchestrator/evals/runner.py::build_eval_orch_config '
+            'turns it on for every eval run, shadow cells included, unless the '
+            'fixture sets it False (task 5377).'
+        ),
+    )
 
     # Merge conflict reduction
     max_advance_attempts: int = Field(default=3)
@@ -3724,7 +4967,8 @@ class OrchestratorConfig(BaseSettings):
     # Rollback switch only (task 6580, Leo ruling 2026-10-09): the merge
     # phase rebases and submits; the merge gate verifies every landing
     # (task 1724). True restores the advisory task-role re-verify of the
-    # rebased tip. OPERATIONS.md §"Config reload vs restart" (green tier).
+    # rebased tip, and stands the merge-phase strand sweep down (task 4589).
+    # OPERATIONS.md §"Config reload vs restart" (green tier).
     pre_merge_reverify: bool = Field(default=False)
     max_merge_retries: int = Field(default=3)
     inter_iteration_rebase: bool = Field(default=True)
@@ -3761,9 +5005,19 @@ class OrchestratorConfig(BaseSettings):
     # backoff_secs: base delay for the first retry (seconds).  Subsequent
     #   delays are min(backoff * 2^attempt, max_backoff).
     # max_backoff_secs: ceiling on a single retry delay (seconds).
+    # max_signature_repeat: CONSECUTIVE attempts whose returned
+    #   classified-infra-transient failure signature (category, normalised
+    #   cause_hint), the tuple max_failure_signature_repeat keys on, must be
+    #   identical before the transient hypothesis is falsified.  The failure
+    #   then falls through to the debugfix loop instead of using up the rest
+    #   of max_attempts.  No repeat falsifies a verdict-indeterminate label
+    #   or a hint that is the host's own report of the labelled condition
+    #   (verify_repeat_guard.py::repeat_falsifies_transient_label).  A value
+    #   above max_attempts disables the guard.
     verify_infra_retry_max_attempts: int = Field(default=5, ge=1)
     verify_infra_retry_backoff_secs: float = Field(default=2.0, gt=0)
     verify_infra_retry_max_backoff_secs: float = Field(default=60.0, gt=0)
+    verify_infra_retry_max_signature_repeat: int = Field(default=2, ge=2)
     # Fix 3 — thrash threshold for repeated steward-resolved merge-phase
     # failures with the same outcome signature.  Counter increments when
     # the merge queue returns a blocked outcome whose signature matches
@@ -3811,13 +5065,10 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     requeue_cooldown_secs: float = Field(default=30.0)
-    # PRD plans/task-status-authority-prd.md contract C4/D4 (task 2188, omega1):
-    # cadence for TaskWorkflow's background claimant-heartbeat loop, which
-    # refreshes claimant_run_id/heartbeat_at on the dispatched task so
-    # shared.task_claimant.is_stranded() does not treat a still-live workflow
-    # as abandoned mid-phase (e.g. during one long execute-agent call).  Must
-    # stay comfortably below the (separate, W10-owned) stranded-ttl.
-    claimant_heartbeat_interval_secs: float = Field(default=60.0)
+    # Cadence of the claimant lease's heartbeat refresh
+    # (orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease); the default
+    # is shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS.
+    claimant_heartbeat_interval_secs: float = Field(default=CLAIMANT_LIVENESS.heartbeat_interval.total_seconds())
     # Per-task settle window applied after a dispatch when reconciliation or
     # steward signals are present (recon_reset_count > 1, steward_clear_at,
     # recon_stage2_blocked_at, or reopen_reason containing 'steward').  The
@@ -3835,7 +5086,7 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     requeue_cap: int = Field(
-        default=3,
+        default=10,
         ge=1,
         description=(
             'Max WorkflowOutcome.REQUEUED iterations per task before '
@@ -3851,7 +5102,7 @@ class OrchestratorConfig(BaseSettings):
         default=10,
         ge=1,
         description=(
-            'Higher ceiling for WorkflowOutcome.REQUEUED iterations caused by '
+            'Separate ceiling for WorkflowOutcome.REQUEUED iterations caused by '
             'transient external-API failures (HTTP 529/5xx "agent API error" '
             'summaries).  These are exempt from `requeue_cap` and counted '
             'separately in `_transient_requeue_counts`.  Guards against '
@@ -4025,10 +5276,16 @@ class OrchestratorConfig(BaseSettings):
     # TaskVerifySpec, applied by verify_spec_shared.py::apply_spec_to_host_config),
     # so the deployed value still lives only in dark-factory-orchestrator.yaml,
     # and a remote host's copy is a fallback.
+    # A second consumer is the offline lane (task 13110). Its reset's
+    # ``git clean -xfd`` deletes ``.venv`` and ``node_modules``, so after every
+    # reset, before any leg, offline_lane.py::OfflineLaneWorker._fresh_tree runs
+    # this command in the ``_offline-deep`` worktree through
+    # offline_lane_runs.py::provision_worktree. It fails open there too: the
+    # lane logs a failed provision and its legs run anyway.
     verify_cold_preprovision_command: str = Field(default='')
 
     # Per-model USD/1M-token prices for backends without native cost
-    # reporting (codex, gemini). Seeded from defaults.yaml's `prices:` block
+    # reporting (codex, and agy on backend 'gemini'). Seeded from defaults.yaml's `prices:` block
     # (task 2459; migrated off invoke.py's former hardcoded _MODEL_COSTS).
     # Green-tier hot-reloadable (see RELOADABLE_FIELDS): a `prices` edit is
     # picked up by reload_config like any other green-tier field.
@@ -4040,7 +5297,7 @@ class OrchestratorConfig(BaseSettings):
     # same **invoke_kwargs forwarding path as backend= (task 2457) through
     # to invoke_agent(prices=...), so orchestrator.agents.invoke.
     # _estimate_cost() resolves this LIVE, operator-tunable table for
-    # codex/gemini/pi (claude ignores it — reports native cost) instead of
+    # codex/agy/pi (claude ignores it — reports native cost) instead of
     # always falling back to the packaged default_price_table(). steward.py
     # and cli.py's eval-flow invoke_agent() call sites do NOT yet pass
     # prices=config.prices — still a noted future follow-up.
@@ -4064,7 +5321,7 @@ class OrchestratorConfig(BaseSettings):
     # builds into one merge worktree.  Defaults False to preserve the existing
     # scoped/fan-out behaviour for multi-subproject projects.
     # Per-command timeout for cold merge-verify runs.  Applied by
-    # _resolve_verify_timeout when is_merge_verify=True and is_cold=True,
+    # verify_budget.resolve_verify_timeout when merge_cold=True and is_cold=True,
     # BEFORE the module.cold → config.cold → warm cascade.  When None, the
     # resolver falls back to verify_cold_command_timeout_secs then warm
     # (byte-identical to behaviour before task 1603).
@@ -4079,18 +5336,16 @@ class OrchestratorConfig(BaseSettings):
     # configs that do not merge defaults.yaml keep the old fallback behaviour.
     merge_verify_cold_command_timeout_secs: float | None = Field(default=None)
     merge_verify_workspace: bool = Field(default=False)
-    # Staged-rollout gate for the broad merge gate (λ, task 2589).  'scoped'
-    # (default) is the legacy per-touched-module verify plan — byte-identical
-    # rollback path.  'full' makes merge-role (role='merge') verify run EVERY
-    # REGISTERED module's full suite (pytest+ruff+pyright, per configured
-    # command), not just the modules touched by the merging diff — closing
-    # the source-only-diff hole where an untouched sibling module's tests
-    # never ran at merge time.  Restart-only: deliberately NOT in
-    # RELOADABLE_FIELDS, because flipping the gate's breadth mid-process
-    # could split behaviour across an in-flight merge on the most
-    # load-bearing lane.  Flipped 'scoped' → 'full' by the σ capstone and
-    # activated by the τ deterministic-deploy fleet restart.
-    merge_verify_breadth: Literal['scoped', 'full'] = Field(default='scoped')
+    # Breadth of the merge-role (role='merge') verify gate.  'full' (the
+    # shipped default, task 7008) runs EVERY REGISTERED module's full suite
+    # (pytest+ruff+pyright, per configured command) on the merged tree,
+    # whatever the diff touched; 'scoped' is the per-project opt-down to the
+    # legacy per-touched-module plan.  The paired task/merge verify policy is
+    # stated once, in defaults.yaml's merge_verify_breadth comment.
+    # Restart-only: deliberately NOT in RELOADABLE_FIELDS, because flipping
+    # the gate's breadth mid-process could split behaviour across an
+    # in-flight merge on the most load-bearing lane.
+    merge_verify_breadth: Literal['scoped', 'full'] = Field(default='full')
     # Soundness narrowing for the CAS-loop disjoint-delta fast path (the
     # 2026-09-22 whole-tree-drift incident).  ``merge_gates._reverify_rebased_tree``
     # skips the post-rebase re-verify when the branch's touched files and the
@@ -4114,8 +5369,9 @@ class OrchestratorConfig(BaseSettings):
     # behaviour (disjointness alone clears the gate) if the extra re-verifies
     # ever have to be traded away under load; the P1 arm keyed on
     # ``merge_verify_breadth == 'full'`` is NOT covered by this switch,
-    # because a project that has declared a whole-tree gate has declared the
-    # skip unsound outright.
+    # because a project whose merge gate is whole-tree (breadth 'full', the
+    # shipped default unless it opts down to 'scoped') has made the skip
+    # unsound outright.
     #
     # GREEN TIER (see RELOADABLE_FIELDS below, and OPERATIONS.md
     # section "Config reload vs restart").  Unlike its restart-only
@@ -4145,24 +5401,23 @@ class OrchestratorConfig(BaseSettings):
     # leg, so that rebase skips.
     merge_gate_history_test_command: str | None = Field(default=None)
     # Fix (b), task 2822 — per-land cross-check of a REMOTE merge-verify green.
-    # When True (default), after a remote two-host verify returns a real-suite
+    # When True, after a remote two-host verify returns a real-suite
     # PASS that would DECIDE a land, the merge worker re-runs the LOCAL
     # trust-anchor on the intact merge worktree as an independent second
     # opinion BEFORE the land: agree -> proceed (verdict_parity_ok); local
     # FAIL vs remote PASS -> fail-closed (withhold the land, quarantine the
     # remote runner, file a blocking verify_cross_check_mismatch escalation);
     # local RunnerUnavailable -> fail-safe (trust the remote green, emit
-    # verify_cross_check_inconclusive).  Default True is safety-first per the
-    # loud-over-silent norm AND provably INERT on main today: reify's
-    # verify_runners is not yet enabled, so _run_post_merge_verify always gets
-    # runner=None (local dispatch path) and the ``runner is not None``
-    # cross-check branch never executes — zero behaviour change until Lever C
-    # is turned on.  UNLIKE its restart-only merge_verify_workspace /
+    # verify_cross_check_inconclusive).  OPT-IN (default False since task
+    # 5291): a soak-period second opinion, on only where a project names it
+    # true.  The 2026-08-25 ruling keeps this mechanism and leaves the drift
+    # check as the standing guarantee; see task 5291 for it.  UNLIKE its
+    # restart-only merge_verify_workspace /
     # merge_verify_breadth neighbours, this knob IS green-tier hot-reloadable
     # (see RELOADABLE_FIELDS, beside verify_env): flipping the cross-check gate
     # mid-process is safe — it only ever ADDS a second-opinion verify, never
     # splits an in-flight merge's breadth.
-    verify_cross_check_remote_green: bool = Field(default=True)
+    verify_cross_check_remote_green: bool = Field(default=False)
     # Train-former opt-in knob (β).  OFF by default so β can land before γ/δ
     # complete the full stack; an always-on former would assign metadata.train
     # and route members to merge-deferred with no stacking (γ) in place, which
@@ -4209,6 +5464,10 @@ class OrchestratorConfig(BaseSettings):
     # post-upgrade — it does not inherit the old tuned value — and must retune
     # this knob explicitly.
     merge_verify_max_concurrent_modules: int = Field(default=4, ge=1)
+    # How many DETACHED merge-lane main-health probes run at once; the
+    # synchronous probe and the merge verify itself are never counted.
+    # Design: plans/verify-oversubscription-control-prd.md §10.
+    deferred_main_probe_max_concurrent: int = Field(default=1, ge=1)
     # When True, each verify command is spawned inside a transient systemd
     # ``--scope`` (its own cgroup) so a timeout/cancel can kill the ENTIRE
     # subtree by cgroup, regardless of process-group escapes (e.g. an inner GNU
@@ -4220,12 +5479,21 @@ class OrchestratorConfig(BaseSettings):
     # Per-role cgroup v2 cpu.weight each verify scope is spawned with
     # (`systemd-run -p CPUWeight=`), only when verify_use_cgroup_scope is on.
     # nice orders threads only INSIDE one cgroup, so without a weight the role
-    # tiers are inert across sibling scopes. task/background are lowered rather than merge raised, so the
-    # merge scope stays at parity (100) with each orchestrator unit and the
-    # operator's terminals under app.slice; 33/10 keep the 3:1 merge:task intent.
-    verify_cgroup_cpu_weight_merge: int = Field(default=100, ge=1, le=10000)
-    verify_cgroup_cpu_weight_task: int = Field(default=33, ge=1, le=10000)
-    verify_cgroup_cpu_weight_background: int = Field(default=10, ge=1, le=10000)
+    # tiers are inert across sibling scopes. The weights split the project's
+    # df-<project_id>.slice among its verify scopes; project_slice
+    # .service_cpu_weight is the fourth sibling, the daemon and its agents
+    # (contract: docs/cgroup-slice-topology.md). The defaults keep merge:task
+    # 3:1 and merge:background 10:1.
+    verify_cgroup_cpu_weight_merge: CgroupCpuWeight = 100
+    verify_cgroup_cpu_weight_task: CgroupCpuWeight = 33
+    verify_cgroup_cpu_weight_background: CgroupCpuWeight = 10
+    # Memory limits each verify scope is spawned with (`systemd-run -p
+    # MemoryHigh=/MemoryMax=/MemorySwapMax=`), only when verify_use_cgroup_scope
+    # is on; one value covers every role.
+    verify_cgroup_memory: VerifyCgroupMemoryConfig = Field(
+        default_factory=VerifyCgroupMemoryConfig,
+    )
+    project_slice: ProjectSliceConfig = Field(default_factory=ProjectSliceConfig)
 
     # ── Verify admission control (task 2390 T2; PRD
     # plans/verify-oversubscription-control-prd.md) ────────────────────────
@@ -4272,13 +5540,17 @@ class OrchestratorConfig(BaseSettings):
     verify_admission_pytest_n: str = Field(default='auto')
     # The in-process admission gate in front of that flock slot (task 5628;
     # plans/verify-admission-fifo-prd.md). The code default 'unordered' keeps
-    # today's random winner; a project flips to 'arrival' in its yaml. Promote
-    # is the gate age at which a background waiter ranks with task verifies,
-    # keeping its own arrival stamp. The alarm age sits above today's p90 wait
-    # (about 11h), so it is not a standing alarm.
+    # today's random winner; a project flips to 'arrival' or 'priority' in its
+    # yaml. Promote is the gate age at which a background waiter ranks with task
+    # verifies, keeping its own arrival stamp. The alarm age sits above today's
+    # p90 wait (about 11h), so it is not a standing alarm. Under 'priority'
+    # (task 8261) a task leg below 'high' rises one tier per priority age; the
+    # default's derivation is plans/priority-at-later-gates-prd.md D9, measured
+    # by scripts/verify_admission_promotion_period.py.
     verify_admission_order: AdmissionOrder = Field(default='unordered')
     verify_admission_background_promote_secs: float = Field(default=7200.0, gt=0)
     verify_admission_wait_alarm_secs: float = Field(default=43200.0, gt=0)
+    verify_admission_priority_age_secs: float = Field(default=14400.0, gt=0)
 
     # Steward lifecycle
     steward_lifetime_budget: float = Field(default=12.0)
@@ -4286,9 +5558,11 @@ class OrchestratorConfig(BaseSettings):
     steward_completion_timeout: float = Field(default=900.0)
     steward_max_timeouts_per_escalation: int = Field(default=3, ge=2, le=5)
     steward_max_empty_outputs_per_escalation: int = Field(default=2, ge=2, le=4)
-
-    # Pre-triage threshold for review suggestions
-    suggestion_triage_threshold: int = Field(default=10)
+    # 'fresh_per_l0' handles every L0 in a new session with a full briefing plus a
+    # digest of the L0s this steward already concluded; 'resume' keeps one resumed
+    # session across L0s (the shadow-eval comparison arm, task 5820). Behaviour:
+    # orchestrator/src/orchestrator/steward.py::TaskSteward.
+    steward_session_mode: StewardSessionMode = Field(default='fresh_per_l0')
 
     # ── Architect cost optimisations ────────────────────────────────────
     # Lever B — skip the revalidation architect call when the diff main has
@@ -4338,10 +5612,34 @@ class OrchestratorConfig(BaseSettings):
     strict_mcp_config: bool = Field(
         default=False,
         description=(
-            'Scope every TaskWorkflow agent invocation to ONLY the orchestrator-built '
-            'mcp_config (--strict-mcp-config), ignoring the ambient project .mcp.json. '
-            'False in production (argv unchanged); EVAL_PROFILE sets it True so an eval '
-            'agent cannot reach live escalation / task DB / fused-memory (task 4757).'
+            'Scope every orchestrator role invocation (TaskWorkflow, steward, review '
+            'checkpoint) to ONLY the orchestrator-built mcp_config (--strict-mcp-config), '
+            'ignoring the ambient project .mcp.json. Code default False; a project opts in '
+            'in its own yaml. EVAL_PROFILE sets it True so an eval agent cannot reach live '
+            'escalation / task DB / fused-memory (task 4757).'
+        ),
+    )
+    codex_auth: CodexAuth = Field(
+        default=CodexAuth.ANY,
+        description=(
+            'What a codex child may authenticate with. '
+            "'any' (code default) keeps codex's own precedence over its API-key variables "
+            '(agents/codex_login.py::CODEX_CREDENTIAL_VARS) and the ~/.codex login. '
+            "'chatgpt_login' removes those variables from the child and refuses to spawn "
+            "without the ChatGPT login in codex's home. EVAL_PROFILE sets it so no eval or "
+            'shadow cell can bill OPENAI_API_KEY (task 14423).'
+        ),
+    )
+    claude_md_in_system_prompt: list[str] = Field(
+        default_factory=list,
+        description=(
+            'Dispatch roles (role.name) whose system prompt carries the session '
+            "directory's CLAUDE.md and ~/.claude/CLAUDE.md, with "
+            'CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 set so the CLI does not load them again. '
+            'Honoured by the TaskWorkflow, steward and deep-reviewer dispatches. The '
+            "default [] changes nothing. The collapsed key 'reviewer' is inert; use "
+            "'reviewer_comprehensive'. Composed in "
+            'shared/src/shared/claude_md_system_prompt.py (task 10454).'
         ),
     )
 
@@ -4366,8 +5664,8 @@ class OrchestratorConfig(BaseSettings):
             'Block phases that trigger auto-eval. Merge/infra failures are '
             'excluded — they are unlikely to differ on the full path; '
             'infra-class block categories are excluded by '
-            'orchestrator/src/orchestrator/harness.py::'
-            '_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES whatever their phase.'
+            'orchestrator/src/orchestrator/auto_eval_trigger.py::'
+            'AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES whatever their phase.'
         ),
     )
     shadow_eval: ShadowEvalConfig = Field(default_factory=ShadowEvalConfig)
@@ -4561,37 +5859,40 @@ class OrchestratorConfig(BaseSettings):
     # escalations sit pending until the next orchestrator restart dismisses
     # them unread.  Set ``orphan_l0_reaper_enabled = False`` to disable.
     orphan_l0_reaper_enabled: bool = Field(default=True)
+    # Also the startup strand sweep's classification threshold:
+    # orchestrator/src/orchestrator/harness.py::Harness._dismiss_stale_escalations.
     orphan_l0_timeout_secs: float = Field(default=600.0)
     orphan_l0_check_interval_secs: float = Field(default=60.0)
-    # Task 2931: freshness grace (seconds) for the divergence-class
-    # ``routing.latest`` liveness gate in the orphan-L0 reaper. The
-    # plan.files/metadata.files divergence false positive recurred after task
-    # 2878 because the lock-free ``reviewer_comprehensive`` /
-    # ``resettled_adjudicator`` stages hold no module locks and are absent
-    # from ``_dispatched``, so ``Scheduler.is_actively_held`` cannot see a task
-    # that is genuinely live mid-dispatch. Those stages DO stamp
-    # ``metadata.routing.latest.decided_at`` fresh per LLM invocation; if that
-    # timestamp is within this grace of the reaper's sweep ``now`` snapshot the
-    # task is live mid-dispatch and its divergence L0 is deferred (not
-    # promoted). Default 300s covers a single long reviewer/adjudicator
-    # invocation while staying well under ``orphan_l0_timeout_secs``=600, so a
-    # genuinely stranded task's stale decision still ages out and promotes.
-    # Green-tier hot-reloadable (see RELOADABLE_FIELDS).
-    orphan_l0_dispatch_freshness_secs: float = Field(default=300.0)
-    # Task 2991: freshness grace (seconds) for the merge-phase-liveness gate in
-    # the orphan-L0 divergence reaper. The divergence false positive recurred
-    # for MERGE-stage tasks (successor to task 2931): the pre-enqueue merge
-    # loop (rebase + scoped verify + queue submit) makes NO LLM calls, so it
-    # never refreshes ``metadata.routing.latest.decided_at`` — a legitimately
-    # live merge-stage task therefore fails the ``_has_fresh_dispatch`` gate
-    # and gets false-promoted. A durable ``metadata.merge_phase_liveness.
-    # entered_at`` stamp (restart-survivable, written at merge entry) is read
-    # by ``_has_fresh_merge_phase``; if within this grace of the sweep ``now``
-    # the divergence L0 is deferred (not promoted). Default 600.0 anchored to
-    # ``orchestrator_restart_merge_phase_grace_secs`` (the existing legitimate
-    # pre-enqueue merge-phase duration bound), not a guessed threshold.
-    # Green-tier hot-reloadable (see RELOADABLE_FIELDS).
-    orphan_l0_merge_phase_freshness_secs: float = Field(default=600.0)
+
+    # Mid-run sweep that surfaces L0s still pending past the threshold and
+    # never resolves them (task 5543):
+    # orchestrator/src/orchestrator/stale_l0_strands.py::StaleL0SurfaceSweep.
+    stale_l0_surface_enabled: bool = Field(
+        default=True,
+        description='Register the stale-l0-surface sweep; read once at registry build.',
+    )
+    stale_l0_surface_interval_secs: float = Field(
+        default=900.0, gt=0,
+        description='Seconds between stale-l0-surface passes; read once at registry build.',
+    )
+    stale_l0_surface_threshold_secs: float = Field(
+        default=3600.0, gt=0,
+        description='Pending age past which a level-0 is surfaced; must exceed orphan_l0_timeout_secs.',
+    )
+
+    @model_validator(mode='after')
+    def _stale_l0_surface_waits_out_the_orphan_reaper(self) -> 'OrchestratorConfig':
+        if not self.stale_l0_surface_enabled:
+            return self
+        if self.stale_l0_surface_threshold_secs <= self.orphan_l0_timeout_secs:
+            raise ValueError(
+                f'stale_l0_surface_threshold_secs ({self.stale_l0_surface_threshold_secs}s) '
+                f'must exceed orphan_l0_timeout_secs ({self.orphan_l0_timeout_secs}s): '
+                'a level-0 is surfaced as stranded only after the orphan reaper has '
+                'had its chance to promote it. Raise the surface threshold, lower '
+                'the strand threshold, or set stale_l0_surface_enabled false.'
+            )
+        return self
 
     # Info-L0 disposition router (plans/info-l0-disposition-router-prd.md
     # D5/D9/D12, plus beta's reviewer block): routes info-severity L0s at
@@ -4694,8 +5995,10 @@ class OrchestratorConfig(BaseSettings):
     # Catches tasks stranded by transient backend failures (taskmaster
     # restart, fused-memory crash) that the workflow's own retry layer
     # exhausted; they sit in-progress with no live claimant otherwise.
-    # Also fires opportunistically when the main loop is stuck-blocked
-    # (no acquirable assignment, no active workflows) — see Fix 4.
+    # The main loop also sweeps once per work cycle, on the first drained
+    # poll (no acquirable assignment, no active workflows) after a dispatch
+    # — see Fix 4; dead-idle polls leave the periodic pass to this service
+    # (task 6656).
     stranded_reconcile_enabled: bool = Field(default=True)
     stranded_reconcile_interval_secs: float = Field(default=900.0)
 
@@ -4779,17 +6082,21 @@ class OrchestratorConfig(BaseSettings):
     # escalations whose real work lives OUTSIDE the task record.  This allowlist
     # restricts the auto-close to categories where a done/cancelled subject truly
     # MOOTS the ask: task_failure and stranded_blocked are reliably about THIS
-    # task.  infra_issue is deliberately EXCLUDED (its remediation can outlive the
-    # task record; accepted tradeoff — a couple of historically-correct closes
-    # return to the human queue).  A non-allowlisted category on a terminal
-    # subject stays pending for a human.  Green-tier hot-reloadable (see its leaf
+    # task, and a cancelled or completed gate carrier moots its milestone_gate
+    # (task 3587).  infra_issue is deliberately EXCLUDED (its remediation can
+    # outlive the task record; accepted tradeoff — a couple of historically-
+    # correct closes return to the human queue).  A non-allowlisted category on
+    # a terminal subject stays pending for a human.  Membership is necessary,
+    # not sufficient: a cluster L2 also closes only when every pending member
+    # is moot on its own task (orchestrator/src/orchestrator/escalation_moot.py
+    # ::judge).  Green-tier hot-reloadable (see its leaf
     # name in RELOADABLE_FIELDS) so the allowlist can be widened/narrowed live via
     # mcp__escalation__reload_config without a restart.  frozenset gives
     # order-independent equality (no spurious reload diffs) and a safe immutable
     # default.  Distinct from escalation_revalidation_enabled (the kill switch —
     # left unchanged).
     escalation_revalidation_allowlist: frozenset[str] = Field(
-        default=frozenset({'task_failure', 'stranded_blocked'})
+        default=frozenset({'task_failure', 'stranded_blocked', 'milestone_gate'})
     )
 
     # Warm-lane auto-GC cadence loop (task 1926).
@@ -4821,6 +6128,21 @@ class OrchestratorConfig(BaseSettings):
             '(600 s = 10 min, provisional/tunable).  Independent of the '
             'reactive admit-time disk-pressure gate (warm_lane_disk_guard).'
         ),
+    )
+    # The PTODO liveness sweep (task 5796): orchestrator/src/orchestrator/ptodo_liveness_sweep.py.
+    # Restart-only, like the main_tip_sweep_* family: absent from RELOADABLE_FIELDS.
+    ptodo_liveness_sweep_enabled: bool = Field(
+        default=False,
+        description=(
+            "Run reify-audit's PTODO task-DB lanes against project_root every "
+            'ptodo_liveness_sweep_interval_secs and file deduplicated healing tasks.  Enable it only in a '
+            'project that ships crates/reify-audit.  Restart-only.'
+        ),
+    )
+    ptodo_liveness_sweep_interval_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description='Seconds between PTODO liveness sweep passes (21600 s = 6 h).  Restart-only.',
     )
     lane_stale_report_days: float = Field(
         default=7.0,
@@ -4889,11 +6211,12 @@ class OrchestratorConfig(BaseSettings):
     # hot-flipped under a running sweep.
     #
     # THE PROMOTION PATH, in the order an operator walks it:
-    #   1. OBSERVE.  With the default False, count the log-mode lines
+    #   1. OBSERVE.  With the field False, count the log-mode lines
     #      (`would convert_to_blocked`) against the `recovery_vetoed` stream
     #      they shadow.  Log mode is byte-identical to pre-3539, so the counts
     #      are a pure measurement of the population — nothing has moved.
-    #   2. ENFORCE.  Once those counts look right, flip this default to True.
+    #   2. ENFORCE.  DONE (task 9212): the default is now True; a yaml that
+    #      sets `false` still selects log mode.
     #      Conversion is structurally one-shot (every CONVERT row is keyed
     #      `TaskStatus.IN_PROGRESS`, so a converted row can never match one
     #      again), so the flip cannot start an oscillation.
@@ -4905,23 +6228,21 @@ class OrchestratorConfig(BaseSettings):
     #      it, per the `zero_progress_requeue` / `recovery_emission`
     #      one-canonical-explanation convention.
     convert_to_blocked_enforce: bool = Field(
-        default=False,
+        default=True,
         description=(
-            'Enforce the CONVERT_TO_BLOCKED recovery row (task 3539).  False — '
-            'the shipped default — is LOG MODE: the reconcile sweep logs the '
-            'conversion it WOULD perform for each escalation-pinned, '
-            'unclaimed, stranded in-progress task and then falls back '
-            'byte-identically to pre-3539 behaviour (no status write, same '
-            'return value, same `recovery_vetoed` row with reason '
-            '`escalation_pinned`), so an operator can count the population '
-            'from the journal before any row moves.  Flipping it to True is '
-            'the observe-to-enforce promotion: the sweep then writes '
-            "`blocked` — the honest resting status for \"pinned, awaiting a "
-            'human\" — instead of leaving the row churning a dispatchable '
-            '`in-progress` forever (measured: 39 consecutive `recovery_vetoed` '
-            'over 10.5h on task 3717).  Conversion is NOT completion: the '
-            'converted row keeps its pin, and its exit is a human or task '
-            '3541 — never an automatic self-heal.'
+            'Enforce the CONVERT_TO_BLOCKED recovery row (task 3539).  True — '
+            'the shipped default — makes the reconcile sweep write `blocked` '
+            "— the honest resting status for \"pinned, awaiting a human\" — "
+            'for each escalation-pinned, unclaimed, stranded in-progress task, '
+            'instead of leaving the row churning a dispatchable `in-progress` '
+            'forever (measured: 39 consecutive `recovery_vetoed` over 10.5h on '
+            'task 3717).  Log mode (a yaml that sets `false`) logs the '
+            'conversion the sweep WOULD perform and falls back byte-identically '
+            'to pre-3539 behaviour (no status write, same return value, same '
+            '`recovery_vetoed` row with reason `escalation_pinned`); it remains '
+            'selectable only until this field is deleted.  Conversion is NOT '
+            'completion: the converted row keeps its pin, and its exit is a '
+            'human or task 3541 — never an automatic self-heal.'
         ),
     )
 
@@ -4966,12 +6287,9 @@ class OrchestratorConfig(BaseSettings):
     # phase that sweep-redispatches a genuinely-stranded `blocked` task
     # (is_stranded_blocked — no live claimant, deps resolved, not
     # deliberately parked) back to `pending`.  claimant_liveness_ttl_secs is
-    # the SHARED heartbeat-staleness threshold consumed by BOTH mechanisms —
-    # 300s = 5x the 60s claimant_heartbeat_interval_secs so a briefly-delayed
-    # heartbeat (GC pause / backend hiccup) is never misread as stranded.
-    # This is the "separate, W10-owned stranded-ttl" the
-    # claimant_heartbeat_interval_secs comment above already anticipates.
-    claimant_liveness_ttl_secs: float = Field(default=300.0)
+    # the heartbeat-staleness threshold both consume; its default is the
+    # dispatch TTL of shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS.
+    claimant_liveness_ttl_secs: float = Field(default=CLAIMANT_LIVENESS.dispatch_ttl.total_seconds())
     # Kill-switch for mechanism 1 (the acquire_next live-claimant dispatch
     # refusal in _eligible_for_dispatch).
     claimant_dispatch_gate_enabled: bool = Field(default=True)
@@ -4981,13 +6299,13 @@ class OrchestratorConfig(BaseSettings):
     # blocked->pending flip safety net.
     stranded_blocked_redispatch_enabled: bool = Field(default=True)
 
-    # Scheduler park-and-stop (AFK hardening, task 1322).
-    # When park_stop_parked_threshold tasks transition to 'blocked' within
-    # park_stop_parked_window_hours, the scheduler is paused automatically.
-    # Pause persists across orchestrator restart via the scheduler_state table
-    # in runs.db.  Resume is human-driven (Harness.resume_scheduler()).
-    # Sibling tasks 1323 (cost ceiling) and 1327 (EWA digest) call
-    # Harness.pause_scheduler(reason) directly to use the same mechanism.
+    # Scheduler park-and-stop trip (AFK hardening, task 1322).
+    # When park_stop_parked_threshold distinct tasks transition to 'blocked'
+    # within park_stop_parked_window_hours, the trip files one level-1
+    # park_stop_exceeded escalation on __park_stop__ (facts on
+    # Escalation.park_stop_trip), deduped while it stays open, with a streak
+    # record on __park_stop_streak__.  It NEVER pauses dispatch
+    # (plans/scheduler-pause-halt-retirement-prd.md decision 3, task 4688).
     park_stop_enabled: bool = Field(
         default=True,
         description=(
@@ -5001,14 +6319,39 @@ class OrchestratorConfig(BaseSettings):
         ge=1,
         description=(
             'Number of tasks transitioned to blocked within '
-            'park_stop_parked_window_hours to trip the scheduler park-stop pause.'
+            'park_stop_parked_window_hours to file a park_stop_exceeded escalation.'
         ),
     )
     park_stop_parked_window_hours: float = Field(
         default=1.0,
         gt=0,
         description=(
-            'Rolling-window length (hours) for the park-stop parked-count threshold.'
+            'Rolling-window length (hours) for the park-stop parked-count threshold. '
+            'A hot-reload that widens the window cannot restore transitions already '
+            'evicted under the narrower one, so the count catches up over the new '
+            'window; a narrowed window applies at the next blocked write.'
+        ),
+    )
+    park_stop_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many park-stop trips the open-L1 dedup on __park_stop__ may '
+            'suppress inside park_stop_streak_window_secs before one distinct '
+            'park_stop_exceeded streak record files on __park_stop_streak__. '
+            'The cap bounds ALARM VOLUME and gates no halt. The default is '
+            'held, not derived: it mirrors digest_ewa_streak_threshold. '
+            'Task 4688.'
+        ),
+    )
+    park_stop_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which park_stop_streak_threshold counts '
+            'suppressed park-stop trips. The cap bounds ALARM VOLUME and gates '
+            'no halt. The default is held, not derived: it mirrors '
+            'digest_ewa_streak_window_secs. Task 4688.'
         ),
     )
 
@@ -5119,16 +6462,37 @@ class OrchestratorConfig(BaseSettings):
             'or the task leaving the pin queue, resets it.'
         ),
     )
+    park_refused_emit_interval_secs: float = Field(
+        default=1800.0,
+        gt=0,
+        description=(
+            'park_refused is emitted once a dispatch candidate has been refused '
+            'its locks by parks alone, none of which outranks it, for this many '
+            'seconds, then at most once per this many seconds while that lasts. '
+            'A dispatch, a refusal by anything else, or the task leaving the '
+            'dispatch candidates ends the episode.'
+        ),
+    )
+    passed_over_event_stride: int = Field(
+        default=100,
+        ge=1,
+        description=(
+            'task_passed_over is emitted each time a task\'s passed-over count '
+            'reaches a multiple of this stride. The state snapshot\'s '
+            'passed_over_counts carries every count regardless. Observability '
+            'only, never a dispatch-policy input (PRD C8, INV-4).'
+        ),
+    )
 
     # Escalation-watcher subprocess supervisor (AFK hardening, task 1326).
     # Keeps a fresh escalation-watcher-auto agent alive across multi-day AFK
-    # windows with rotation, exponential backoff, and a crashloop→pause_scheduler
-    # guard.  The supervisor restarts the agent after each clean rotation exit
+    # windows with rotation, exponential backoff, and a crashloop guard that
+    # stops only the supervisor.  The supervisor restarts the agent after each clean rotation exit
     # (agent self-exits after ROTATION_ESCALATIONS or ROTATION_HOURS) with no
     # backoff.  Unclean exits (crash, timeout-kill) incur exponential backoff.
     # When ≥watcher_max_crashloop_restarts unclean exits occur within
-    # watcher_crashloop_window_secs, pause_scheduler('watcher_crashloop') is
-    # called and the supervisor stops.
+    # watcher_crashloop_window_secs ('watcher_crashloop'), the supervisor stops
+    # and files the watcher_supervisor_down L2; dispatch continues (task 6473).
     #
     # Sibling tasks: 1321 (L1 persistence), 1322 (park-and-stop),
     # 1323 (cost-ceiling), 1325 (unblock-auto), 1327 (EWA digest).
@@ -5140,13 +6504,21 @@ class OrchestratorConfig(BaseSettings):
     watcher_crashloop_window_secs: int = Field(default=600)
     # Cost-runaway guard for degenerate-clean exits (task 1388).
     # A clean rotation shorter than watcher_misconfigured_min_rotation_secs seconds
-    # is classified as degenerate (empty queue, SKILL.md drift, misconfigured env).
+    # is classified as degenerate (empty queue, SKILL.md drift, misconfigured env),
+    # unless the supervisor honours its exit_reason=drained (task 4000).
     # After watcher_max_misconfigured_clean_exits such exits within
-    # watcher_crashloop_window_secs, pause_scheduler('watcher_misconfigured') is
-    # called and the supervisor stops.  Reuses watcher_crashloop_window_secs as the
-    # burst-detection window — semantically identical for both failure modes.
+    # watcher_crashloop_window_secs ('watcher_misconfigured'), the supervisor stops
+    # and files the watcher_supervisor_down L2; dispatch continues.  Reuses
+    # watcher_crashloop_window_secs as the burst-detection window — semantically
+    # identical for both failure modes.
     watcher_misconfigured_min_rotation_secs: float = Field(default=120.0)
     watcher_max_misconfigured_clean_exits: int = Field(default=5)
+    # Drained exits bypass the misconfigured guard above, so their rate gets its
+    # own INV-4 visibility alarm (task 4000): at this many honoured drained
+    # exits (late arrivals included) within the window, the supervisor files a watcher_drained_exit_storm
+    # born-at-L2.  An alarm only, never a trip.
+    watcher_drained_exit_alarm_threshold: int = Field(default=20, ge=1)
+    watcher_drained_exit_alarm_window_secs: int = Field(default=3600, gt=0)
 
     # Empty-queue rotation skip (task 2629): idle re-check cadence when
     # _watcher_has_actionable_l1() finds no actionable L1 work. Polling is a
@@ -5163,13 +6535,11 @@ class OrchestratorConfig(BaseSettings):
 
     # Invocation knobs for each watcher rotation (per UnblockAutoConfig precedent).
     # watcher_model defaults to sonnet (task 2629): the top-level rotation is
-    # cheap mechanical triage/orchestration; hard or investigation-class items
-    # are delegated to an opus subagent via the Task tool instead of running
-    # the whole rotation on opus (see SKILL.md). watcher_rotation_budget_usd
-    # is retained at its opus-era sizing — sonnet/high is ~5x cheaper, so the
-    # $40 ceiling now doubles as headroom for opus subagents spawned within a
-    # rotation; using invoke_agent's default $5 would exhaust within minutes
-    # and falsely trip the crashloop guard.
+    # cheap mechanical triage/orchestration; a hard or investigation-class item
+    # it cannot confirm is promoted to L2 with what it has (see SKILL.md).
+    # watcher_rotation_budget_usd is retained at its opus-era sizing; using
+    # invoke_agent's default $5 would exhaust within minutes and falsely trip
+    # the crashloop guard.
     watcher_model: str = Field(default='sonnet')
     watcher_rotation_budget_usd: float = Field(default=40.0)
     watcher_max_turns: int = Field(default=400)
@@ -5178,24 +6548,30 @@ class OrchestratorConfig(BaseSettings):
 
     # Daily cost ceilings (AFK hardening, task 1323).
     # Both measure the trailing-24h SUM(cost_usd) from the invocations table.
-    # The watcher ceiling is the early-warning trip (runaway dispatch is the
-    # most likely cost source); the orch-wide ceiling is the final safety net.
-    # On breach, Harness.pause_scheduler() is called with reason
-    # 'cost_ceiling_watcher_exceeded' or 'cost_ceiling_orch_exceeded'.
-    # Watcher check runs first; when both would trip, the watcher reason wins.
+    # The watcher ceiling caps a runaway escalation watcher: on breach the
+    # watcher supervisor launches no rotation until the spend falls under it,
+    # and dispatch is never paused (task 14413).  The orch-wide ceiling is the
+    # final safety net: on breach Harness.pause_scheduler() is called with
+    # reason 'cost_ceiling_orch_exceeded'.
     # Disable either ceiling by setting to a very high value (no enable-flag
     # needed — mirrors auto_eval_redo_budget_usd pattern).
     watcher_daily_cost_ceiling_usd: float = Field(
-        default=50.0,
+        default=500.0,
         description=(
             'Daily USD ceiling for escalation-watcher invocations (trailing 24h '
-            'sum of cost_usd WHERE role LIKE \'%watcher%\'). On breach, '
-            'pause_scheduler is called with reason cost_ceiling_watcher_exceeded. '
-            'Task 1323.'
+            'sum of cost_usd WHERE role LIKE \'%watcher%\'). On breach the '
+            'watcher supervisor launches no rotation until the spend falls '
+            'under the ceiling, and dispatch is never paused (task 14413, Leo '
+            'ruling on gate 14412, 2026-12-17). Sized to cap a runaway without '
+            'binding normal operation: the worst trailing-24h watcher spend '
+            'over the 60 days to 2026-12-19 across the ten hosted projects was '
+            '$14.74 (dark-factory) and the all-time worst $57.63 (reify, '
+            '2026-06-21), so 500 is ~34x and ~8.7x those, about 12 full-budget '
+            '$40 rotations a day. Task 1323.'
         ),
     )
     orch_daily_cost_ceiling_usd: float = Field(
-        default=200.0,
+        default=10000.0,
         description=(
             'Daily USD ceiling for ALL orchestrator invocations (trailing 24h '
             'sum of all cost_usd rows). On breach, pause_scheduler is called '
@@ -5219,21 +6595,24 @@ class OrchestratorConfig(BaseSettings):
     #     window now has numerator 0, so the EWA decays — draining HEALS the
     #     breaker instead of re-tripping it.
     #
-    # The EWA of submissions/done is updated each digest step; when it exceeds
-    # digest_ewa_threshold, Harness.pause_scheduler('ewa_trip_<value>') is called.
+    # The EWA of submissions/done is updated each digest step.  A step at or
+    # above digest_ewa_threshold files one level-1 `ewa_rate_exceeded`
+    # escalation on the sentinel __ewa_rate__, with its facts on
+    # Escalation.ewa_rate_trip.  It is deduped while that record is open, and
+    # the trips the dedup suppressed feed a streak record on
+    # __ewa_rate_streak__, capped by digest_ewa_streak_threshold /
+    # digest_ewa_streak_window_secs.  THE THRESHOLD NO LONGER GATES A HALT: the
+    # EWA escalates and never pauses dispatch
+    # (plans/scheduler-pause-halt-retirement-prd.md decision 1, task 4687).
     # digest_ewa_alpha: smoothing factor for EWA(t+1) = alpha*(subs/max(done,1)) + (1-alpha)*EWA(t).
     # digest_ewa_threshold default: reify 23-day baseline mean+2σ ≈ 24.6 — that
     # provenance is NOT reproducible; see the field's own comment below.
     #
-    # EWA state is process-local EXCEPT across an ewa_trip_ pause (task 4559):
-    # pause_scheduler persists the tripping value on the scheduler_state row, and
-    # _load_persisted_scheduler_pause restores it and RE-TESTS the predicate before
-    # re-asserting the halt — a stored value now below the (possibly retuned)
-    # threshold is not re-asserted, and the row is cleared.  A NULL value (a row
-    # predating the migration) or any non-ewa_trip pause reason is restored blind,
-    # exactly as before.  With no pause row the EWA still starts at 0.0 on process
-    # start.
-    # EWA is also reset to 0.0 on resume_scheduler() when pause was caused by ewa_trip.
+    # EWA state is process-local and starts at 0.0 on process start.
+    # scheduler_state.ewa_value records the live EWA at pause time for any held
+    # class, as evidence only; nothing restores or re-tests it.  (The digest
+    # WINDOW END is restored from runs.db since task 8560; that is a different
+    # value from the EWA.)
     digest_enabled: bool = Field(
         default=True,
         description=(
@@ -5293,38 +6672,74 @@ class OrchestratorConfig(BaseSettings):
         # as empirically derived; treat it as a held-constant while the
         # corrected series accumulates.  The knob is now hot-reloadable
         # (RELOADABLE_FIELDS), so a future retune needs no fleet restart.
+        # Since task 4687 the threshold gates an escalation, never a halt.
         default=24.6,
         gt=0.0,
         description=(
-            'EWA threshold above which the scheduler is paused via '
-            'pause_scheduler(\'ewa_trip_<value>\'). The recorded provenance of '
+            'EWA threshold at or above which a digest step files an '
+            'ewa_rate_exceeded escalation; it no longer gates a halt (task '
+            '4687). The recorded provenance of '
             'the 24.6 default (reify 23-day escalation/done history, mean+2σ) '
             'is not reproducible and a retune was deliberately declined — see '
-            'the comment above the default. EWA starts at 0.0 on process start '
-            '(unless restored from a persisted ewa_trip pause row, task 4559); '
-            'reaching 24.6 from a cold start requires sustained high ratios '
-            'across multiple digest steps. Task 1327.'
+            'the comment above the default. EWA starts at 0.0 on process start; '
+            'from that cold start a single digest step trips the threshold when '
+            'alpha*ratio exceeds it (a ratio of about 82 at the default alpha '
+            'of 0.3), so no sustained series is required. Task 1327.'
+        ),
+    )
+    digest_ewa_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many EWA trips the open-L1 dedup on __ewa_rate__ may suppress '
+            'inside digest_ewa_streak_window_secs before one distinct streak '
+            'record files on __ewa_rate_streak__. The cap bounds ALARM VOLUME '
+            'and gates no halt. The default is held, not derived: there is no '
+            'data for it. Task 4687.'
+        ),
+    )
+    digest_ewa_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which digest_ewa_streak_threshold counts '
+            'suppressed EWA trips. The cap bounds ALARM VOLUME and gates no '
+            'halt. The default is held, not derived: there is no data for it, '
+            "and it mirrors the digest's own 24h cold-start window. Task 4687."
         ),
     )
 
     # Two LIVE uses: (1) per-role timeout FALLBACK — workflow._invoke reads
-    # `getattr(timeouts_cfg, role_key, self.config.invocation_timeout)` keyed
-    # on the role's FULL name (role_key = role.name; routing alpha, task
-    # 2531 retired the old split('_')[0] derivation), so this only engages
-    # for a role whose full name has no matching TimeoutsConfig field —
-    # every role _invoke currently routes (architect/implementer/debugger/
-    # judge/merger/reviewer_*/simple_task) has one, so today this is a
-    # defensive catch-all for a future role added without a submodel field,
-    # not a live fallback. module_tagger and deep_reviewer never reach this
-    # path at all — both are dispatched out-of-band (harness.py /
-    # review_checkpoint.py) via their own full-name config lookups, not
-    # through _invoke; (2) the working-regime ABSOLUTE CAP — the outer
-    # bound on the post-turn-1 progress extension (see
-    # TimeoutsConfig.working_idle_secs), regardless of how much the
-    # transcript keeps advancing. Default 7200.0 matches defaults.yaml,
-    # which has shipped this value since before this scalar was repurposed
-    # as the absolute cap.
+    # `timeouts.<role_key>` keyed on the role's FULL name (role_key =
+    # role.name; routing alpha, task 2531 retired the old split('_')[0]
+    # derivation), so this only engages for a role whose full name has no
+    # matching TimeoutsConfig field — every role _invoke currently routes
+    # (architect/implementer/debugger/judge/merger/reviewer_*/simple_task/
+    # resettled_adjudicator/blocker_severity_checker) has one, so today this is a defensive
+    # catch-all for a future role added without a submodel field, not a
+    # live fallback, and _invoke logs a WARNING whenever it engages.
+    # deep_reviewer never reaches this path at all — it is dispatched
+    # out-of-band (review_checkpoint.py) via its own full-name config
+    # lookup, not through _invoke; (2) the
+    # working-regime ABSOLUTE CAP — the outer bound on the post-turn-1
+    # progress extension (see TimeoutsConfig.working_idle_secs), regardless
+    # of how much the transcript keeps advancing. Default 7200.0 matches
+    # defaults.yaml, which has shipped this value since before this scalar
+    # was repurposed as the absolute cap. It is the DEFAULT absolute cap:
+    # invocation_timeout_by_role overrides it per role (absolute_cap_secs).
     invocation_timeout: float = Field(default=7200.0)
+    invocation_timeout_by_role: dict[RoleName, float] = Field(
+        default_factory=lambda: dict(DEFAULT_INVOCATION_TIMEOUT_BY_ROLE),
+        description=(
+            'Per-role working-regime absolute cap (seconds), keyed by '
+            'dispatchable role name; a role absent here gets '
+            'invocation_timeout. Read through absolute_cap_secs. A configured '
+            'mapping is merged over the code default, which gives the leaf '
+            'owner (task 5372) 4 h, so naming other roles keeps that 4 h; '
+            'restate leaf_owner to change it. Its idle floor stays '
+            'timeouts.leaf_owner.'
+        ),
+    )
 
     # Models, budgets, turns, timeouts per role
     models: ModelsConfig = Field(default_factory=ModelsConfig)
@@ -5341,6 +6756,11 @@ class OrchestratorConfig(BaseSettings):
     test_command: str = Field(default='pytest')
     lint_command: str = Field(default='ruff check')
     type_check_command: str = Field(default='pyright')
+    # When a no-module-config fallback verify's test slot runs nothing, True lets it
+    # pass and False fails it as no_tests_ran; see docs/fallback-test-floor.md.
+    verify_allow_no_tests_ran: bool = Field(default=False)
+    # Task-role pytest narrowing for tests-only diffs; see docs/tests-only-task-selection.md.
+    verify_task_tests_only_selection: SelectorMode = Field(default=SelectorMode.OFF)
 
     # Fused memory
     fused_memory: FusedMemoryConfig = Field(default_factory=FusedMemoryConfig)
@@ -5354,13 +6774,13 @@ class OrchestratorConfig(BaseSettings):
     # Review checkpoints
     review: ReviewConfig = Field(default_factory=ReviewConfig)
 
-    # Scheduler fairness / anti-starvation
-    fairness: FairnessConfig = Field(default_factory=FairnessConfig)
-
     # Dispatch-score sub-budgets (task 3819).  An absent stanza yields the
     # default instance; age_alpha / cpm_beta below remain the legacy formula's
     # knobs, which the anchor-coverage gate still falls back to.
     scoring: ScoringConfig = Field(default_factory=ScoringConfig)
+
+    # Deterministic-task runner knobs (PRD completion-driven-triggers C1).
+    deterministic: DeterministicConfig = Field(default_factory=DeterministicConfig)
 
     # Scheduler starvation watchdog (task 1880).
     starvation_watchdog: StarvationWatchdogConfig = Field(
@@ -5380,6 +6800,16 @@ class OrchestratorConfig(BaseSettings):
     # checks PRD delta). Task 2583 (epsilon) extends this sub-model further.
     delivered_checks: DeliveredChecksConfig = Field(default_factory=DeliveredChecksConfig)
 
+    # Defect-test gates and the verify-leg plugin injection (plans/defect-tests-prd.md).
+    defect_tests: DefectTestsConfig = Field(default_factory=DefectTestsConfig)
+
+    # The leaf-owner execution path switch and its trial arms (task 5372,
+    # docs/leaf-owner-trial.md).
+    leaf_owner_path: LeafOwnerPathConfig = Field(default_factory=LeafOwnerPathConfig)
+
+    # Canonical build path, host-local (plans/canonical-build-path-shared-cache-prd.md C8).
+    build_canon: BuildCanonConfig = Field(default_factory=BuildCanonConfig)
+
     # Warm-lane session-resume guard (task γ, plans/warm-lane-session-resume-prd.md).
     # An absent stanza yields the enabled-by-default instance (default_factory
     # suffices — no defaults.yaml edit, like delivered_checks). Read by the
@@ -5396,6 +6826,39 @@ class OrchestratorConfig(BaseSettings):
     # (chain_cap=0, byte-identical current merge behaviour); the shipped
     # defaults.yaml declares the block explicitly so the knob is discoverable.
     merge_deep: MergeDeepConfig = Field(default_factory=MergeDeepConfig)
+
+    # The merge pre-verify screen (task 7919). manifest null is its kill switch;
+    # the defaults live in MergeScreenConfig only, not in defaults.yaml.
+    merge_screen: MergeScreenConfig = Field(default_factory=MergeScreenConfig)
+
+    # The merge pool's order, promotion period and bounce cap (task 9933,
+    # plans/priority-at-later-gates-prd.md). Nothing reads it yet.
+    merge_pool: MergePoolConfig = Field(default_factory=MergePoolConfig)
+
+    # What the lane does with the evidence of a red batch (task 11051,
+    # plans/merge-pool-batches-prd.md 6.7): scanning, batch caps, checkpoints, rates.
+    merge_evidence: MergeEvidenceConfig = Field(default_factory=MergeEvidenceConfig)
+
+    # The margins the lane timing budgets add to the merge-verify budget (task 9140,
+    # INV-16). Red tier: the merge worker derives its budgets once, at start.
+    merge_verify_progress: MergeVerifyProgressConfig = Field(default_factory=MergeVerifyProgressConfig)
+
+    # The docs-only and comments-only merge gate (task 5411, docs/narrow-merge-gate.md). Off by default.
+    narrow_merge_gate: NarrowMergeGateConfig = Field(default_factory=NarrowMergeGateConfig)
+
+    # Starting on queued work (plans/start-on-queued-work-prd.md).
+    # The defaults live in EarlyStartConfig only, not in defaults.yaml.
+    early_start: EarlyStartConfig = Field(default_factory=EarlyStartConfig)
+
+    # Verify-result cache modes per role (task 5652, plans/verify-result-cache-prd.md).
+    # An absent stanza is OFF for both roles.
+    verify_cache: VerifyCacheConfig = Field(default_factory=VerifyCacheConfig)
+
+    # The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md). Off by default.
+    merge_test_schedule: MergeTestScheduleConfig = Field(default_factory=MergeTestScheduleConfig)
+
+    # The known-red book (plans/rotating-merge-test-schedule-prd.md §6.11). Off by default.
+    merge_known_red: MergeKnownRedConfig = Field(default_factory=MergeKnownRedConfig)
 
     # Agent-transcript archival (task 2742, plans/agent-transcript-archival-prd.md
     # alpha). An absent stanza yields the enabled-by-default instance; the
@@ -5431,12 +6894,29 @@ class OrchestratorConfig(BaseSettings):
     # (gated until reify:5142's ledger/marker substrate is confirmed).
     chronic_flake: ChronicFlakeConfig = Field(default_factory=ChronicFlakeConfig)
 
+    # Flake-ledger health sweep (task 3792), plans/flake-ledger-prd.md §5.6.
+    flake_ledger: FlakeLedgerConfig = Field(default_factory=FlakeLedgerConfig)
+    merge_rejoin: MergeRejoinConfig = Field(default_factory=MergeRejoinConfig)
+    landed_outbox: LandedOutboxConfig = Field(default_factory=LandedOutboxConfig)
+
     # Zero-progress requeue backstop (task 3068). An absent stanza in
     # orchestrator.yaml yields the ENABLED-by-default instance — this is the
     # only detector for requeue loops the per-task requeue cap cannot see.
     zero_progress_requeue: ZeroProgressRequeueConfig = Field(
         default_factory=ZeroProgressRequeueConfig
     )
+
+    # Terminal-task .task-meta/task-<id>/ GC sweep (task 3159).
+    task_meta_gc: TaskMetaGcConfig = Field(default_factory=TaskMetaGcConfig)
+
+    # Progress-age detector (task 3171).
+    progress_age: ProgressAgeConfig = Field(default_factory=ProgressAgeConfig)
+
+    # Idle-workflow reaper (task 5153).
+    idle_workflow_reaper: IdleWorkflowReaperConfig = Field(default_factory=IdleWorkflowReaperConfig)
+
+    # Merge-phase strand sweep (task 4589).
+    merge_phase_strand: MergePhaseStrandConfig = Field(default_factory=MergePhaseStrandConfig)
 
     # Structured recovery-decision emission (task 3535, PRD D5). An absent
     # stanza in orchestrator.yaml yields the ENABLED-by-default instance —
@@ -5487,9 +6967,11 @@ class OrchestratorConfig(BaseSettings):
         default=20,
         ge=1,
         description=(
-            'When Lever C is on (verify_runners non-empty), run an async drift check '
-            '(local vs remote verdict comparison via DriftDetector) after every Nth '
-            'successful land.  Must be >= 1.  Mirrors the '
+            'When Lever C is on (verify_runners non-empty), every Nth successful '
+            'land makes one async drift check owed (local vs remote verdict '
+            'comparison via DriftDetector).  A due check is satisfied by the next '
+            "landing resting on a remote host's passing merge verify, whose commit "
+            'it samples.  Must be >= 1.  Mirrors the '
             'warm_verify_shadow_compare_every_n_merges cadence knob pattern.'
         ),
     )
@@ -5506,8 +6988,9 @@ class OrchestratorConfig(BaseSettings):
     # false-alarmed by a stray ~/.cargo/bin/rustc on one host.
     #
     # Deliberately NOT in RELOADABLE_FIELDS (restart-only), by choice rather
-    # than necessity: merge_lane/drift.py::_run_drift_check reads it live at
-    # each drift check, so a reload WOULD apply, but the probe set describes
+    # than necessity: merge_lane/drift.py::DriftCheck reads it live when it
+    # runs the env probes, at the tick that makes a check owed, so a reload
+    # WOULD apply, but the probe set describes
     # the verify_runners pool (itself restart-only) and is kept changing in
     # the same restart as the hosts it compares.
     verify_env_probes: list[EnvProbeConfig] = Field(
@@ -5519,7 +7002,11 @@ class OrchestratorConfig(BaseSettings):
             'event and files one deduped L1.  Default [] means the env detector '
             'is off (no host is probed).  Only these probes are compared — the '
             'hardcoded rustc/cargo/sccache dimensions are skipped, so a non-Rust '
-            'project is never false-alarmed; a Rust project declares them here.'
+            'project is never false-alarmed; a Rust project declares them here.  '
+            'An argv element that is the project root, or a path under it, is '
+            'sent to a remote host re-rooted at that runner\'s project checkout '
+            '(project_checkout_path), and each host\'s $HOME prefix is compared '
+            'as "~".'
         ),
     )
     verify_host_unreachable_escalate_after_n: int = Field(
@@ -5544,6 +7031,17 @@ class OrchestratorConfig(BaseSettings):
             'trip (streak-only).  Complements verify_host_unreachable_escalate_after_n: '
             'the time-based threshold guarantees the alarm fires within ~T seconds even '
             'when merges are sparse and RU events are infrequent.'
+        ),
+    )
+    verify_host_low_disk_escalate_after_secs: float = Field(
+        default=1800.0,
+        ge=0,
+        description=(
+            'When Lever C is on, file one verify_host_low_disk L1 once a remote host '
+            "benched in the 'disk' class (below its runner's min_free_disk_gib) has "
+            'stayed below its floor for at least this many seconds, evaluated on the '
+            'reprobe cadence (task 7038).  A benched host takes no dispatch, so there is '
+            'no streak arm.  0 disables the alarm; the bench itself is unaffected.'
         ),
     )
     verify_host_policy: VerifyHostPolicy = Field(
@@ -5578,6 +7076,56 @@ class OrchestratorConfig(BaseSettings):
             'an orchestrator restart.  Must be >= 1.'
         ),
     )
+    verify_host_battery: VerifyHostBatteryConfig = Field(
+        default_factory=VerifyHostBatteryConfig,
+        description=(
+            'When Lever C is on, a reached remote whose battery is Discharging below '
+            'floor_percent is benched (class power, no L1) and takes no new verify '
+            'until it reaches readmit_percent, or is Charging/Full at the floor or '
+            'above (task 9050).  Restart-only, like the unreachable-alarm thresholds '
+            'HostQuarantine.adopt_config captures with it.'
+        ),
+    )
+    verify_task_host_policy: VerifyTaskHostPolicy = Field(
+        default='local',
+        description=(
+            "Which task-role verifies may run on a remote verify host.  'local' "
+            '(default) short-circuits the dispatcher before it records anything, '
+            "so every task verify runs locally exactly as before.  'remote_modules' "
+            'makes a verify eligible when its executed module set intersects '
+            "verify_task_remote_modules; 'remote_all' makes every verify eligible.  "
+            'Read per dispatch, so rollback is one reload to \'local\'.  See '
+            'plans/remote-task-leg-verify-prd.md decision 6.'
+        ),
+    )
+    verify_task_remote_modules: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Module prefixes eligible for a remote task verify under "
+            "verify_task_host_policy 'remote_modules' (must then be non-empty).  "
+            'See plans/remote-task-leg-verify-prd.md decision 6.'
+        ),
+    )
+    verify_task_remote_cross_check_every_n: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'Parity knob: every n-th task verify that returns a remote verdict, '
+            'green or red, counted per orchestrator process, is re-run locally, '
+            'the local verdict authoritative, recording the agreement in the '
+            'dispatch sidecar (the false-green direction).  0 (default) is off.  '
+            'See plans/remote-task-leg-verify-prd.md decision 9.'
+        ),
+    )
+    verify_task_remote_red_confirms_locally: bool = Field(
+        default=False,
+        description=(
+            'Parity knob: a remote red re-runs the ordinary local verify before the '
+            'verdict is returned, and the local verdict is returned (the '
+            'false-red direction).  Default false.  See '
+            'plans/remote-task-leg-verify-prd.md decision 9.'
+        ),
+    )
 
     # Usage cap handling
     usage_cap: UsageCapConfig = Field(default_factory=UsageCapConfig)
@@ -5585,7 +7133,7 @@ class OrchestratorConfig(BaseSettings):
     # Autonomous dry-run unblock hook
     unblock_auto: UnblockAutoConfig = Field(default_factory=UnblockAutoConfig)
 
-    # Environment overrides forwarded to agent invocations
+    # Environment overrides forwarded to the ENV_OVERRIDE_ROLES agents' invocations
     env_overrides: dict[str, str] = Field(default_factory=dict)
 
     # Per-role OPT-IN endpoint-env map (e.g. ANTHROPIC_BASE_URL /
@@ -5595,6 +7143,10 @@ class OrchestratorConfig(BaseSettings):
     # an alternate Claude-compatible endpoint requires explicitly naming
     # 'judge' here. See _build_agent_env (workflow.py).
     role_env_overrides: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+    # Which Anthropic billing claude invocations declare (shared/src/shared/billing_mode.py).
+    # Restart-only: it must flip together with the credential env above.
+    billing_mode: BillingMode = BillingMode.POOL
 
     # Unknown-config-key census escape hatch.  Declared as a REAL model field
     # (not read off the raw tree alone) so the census does not self-flag the very
@@ -5634,10 +7186,45 @@ class OrchestratorConfig(BaseSettings):
     # _unknown_key_census above; read through `ignored_key_census`.
     _ignored_key_census: list[ConfigIgnoredKey] | None = PrivateAttr(default=None)
 
+    # The fused_memory.project_id this model last derived from project_root.
+    # A current id equal to it was derived, so it follows a reassigned root;
+    # any other non-empty id was declared, and must equal the root rule.
+    _derived_fused_memory_project_id: str = PrivateAttr(default='')
+
     @field_validator('project_root', mode='after')
     @classmethod
     def _resolve_project_root(cls, v: Path) -> Path:
         return v.resolve()
+
+    @field_validator('invocation_timeout_by_role', mode='before')
+    @classmethod
+    def _refuse_a_non_dispatchable_role_key(cls, v: object) -> object:
+        """Name the bad key and every dispatchable role, before pydantic parses the keys into RoleName."""
+        if isinstance(v, Mapping):
+            allowed = tuple(sorted(role.value for role in DISPATCHABLE_ROLES))
+            for role_name in v:
+                if role_name not in allowed:
+                    raise UnknownRole(str(role_name), allowed=allowed)
+        return v
+
+    @field_validator('invocation_timeout_by_role', mode='after')
+    @classmethod
+    def _merge_invocation_timeout_by_role(cls, v: dict[RoleName, float]) -> dict[RoleName, float]:
+        """Refuse a non-positive cap, then merge the configured caps over the code default."""
+        for role, secs in v.items():
+            if secs <= 0:
+                raise ValueError(
+                    f'invocation_timeout_by_role.{role} must be positive; got {secs!r}'
+                )
+        return {**DEFAULT_INVOCATION_TIMEOUT_BY_ROLE, **v}
+
+    @field_validator('verify_runners', mode='after')
+    @classmethod
+    def _require_unique_unreserved_runner_names(
+        cls, v: list[VerifyRunnerConfig],
+    ) -> list[VerifyRunnerConfig]:
+        require_unique_unreserved_runner_names([runner.name for runner in v])
+        return v
 
     @field_validator('verify_env_probes', mode='after')
     @classmethod
@@ -5712,26 +7299,95 @@ class OrchestratorConfig(BaseSettings):
         taking down orchestrator startup over one mis-keyed role. A key outside
         KNOWN_ROLE_NAMES (e.g. 'judg', 'implementor') is silently never read by
         _build_agent_env's ``role_env_overrides.get(role.name, {})`` lookup --
-        this makes that silent no-op visible at config load/reload.
+        this makes that silent no-op visible at config load/reload. A name in
+        shared.task_metadata.RETIRED_ROLE_NAMES warns as retired: it stays
+        accepted only for old task-metadata model_overrides pins, which no
+        operator YAML carries.
 
-        CAVEAT: KNOWN_ROLE_NAMES is a superset that also includes collapsed
-        config-only keys ('reviewer', 'triage', 'module_tagger') which pass
-        this check but are still inert here -- exactly as documented for
+        CAVEAT: the collapsed config-only key 'reviewer' passes this check but
+        is still inert here -- exactly as documented for
         metadata.model_overrides -- because _build_agent_env keys strictly on
         the full dispatch role.name (e.g. 'reviewer_comprehensive'), never the
-        collapsed key. This validator only catches keys that are not even a
-        recognized role name at all.
+        collapsed key.
         """
+        live_role_names = KNOWN_ROLE_NAMES - RETIRED_ROLE_NAMES
         for role_name in v:
-            if role_name not in KNOWN_ROLE_NAMES:
+            if role_name in RETIRED_ROLE_NAMES:
+                logger.warning(
+                    'role_env_overrides: retired role %r -- no dispatch site uses '
+                    'it, so this entry is never read by _build_agent_env; remove it',
+                    role_name,
+                )
+            elif role_name not in live_role_names:
                 logger.warning(
                     'role_env_overrides: unrecognized role %r (known roles: %s) -- '
                     'this entry is silently never read by _build_agent_env; check '
                     'for a typo',
                     role_name,
-                    sorted(KNOWN_ROLE_NAMES),
+                    sorted(live_role_names),
                 )
         return v
+
+    @field_validator('claude_md_in_system_prompt', mode='after')
+    @classmethod
+    def _warn_unknown_claude_md_roles(cls, v: list[str]) -> list[str]:
+        """WARN (never reject) on a role name no dispatch carries, as role_env_overrides does."""
+        live_role_names = KNOWN_ROLE_NAMES - RETIRED_ROLE_NAMES
+        for role_name in v:
+            if role_name in RETIRED_ROLE_NAMES:
+                logger.warning(
+                    'claude_md_in_system_prompt: retired role %r -- no dispatch site uses '
+                    'it, so this entry switches nothing on; remove it',
+                    role_name,
+                )
+            elif role_name not in live_role_names:
+                logger.warning(
+                    'claude_md_in_system_prompt: unrecognized role %r (known roles: %s) -- '
+                    'this entry switches nothing on; check for a typo',
+                    role_name,
+                    sorted(live_role_names),
+                )
+        return v
+
+    @model_validator(mode='after')
+    def _warn_billing_mode_route_disagreement(self) -> 'OrchestratorConfig':
+        """WARN (never raise) when billing_mode disagrees with the key-carrying env routes.
+
+        Warn-only for the reasons of _warn_unknown_role_env_overrides_keys, and
+        because a raising validator would render the ``${VAR}``-expanded key as
+        pydantic's input_value. Messages name routes, never values.
+        """
+        routes = {'env_overrides': self.env_overrides} | {
+            f"role_env_overrides['{role}']": env
+            for role, env in self.role_env_overrides.items()
+        }
+        key_routes = sorted(route for route, env in routes.items() if bills_api_key(env))
+        if self.billing_mode is BillingMode.API and not key_routes:
+            logger.warning(
+                'billing_mode is api but no env_overrides or role_env_overrides route '
+                'carries a direct ANTHROPIC_API_KEY: every claude invocation will '
+                'bill a pool OAuth account'
+            )
+        elif self.billing_mode is BillingMode.POOL and key_routes:
+            logger.warning(
+                'billing_mode is pool but %s carry a direct ANTHROPIC_API_KEY: the CLI '
+                'prefers the key, so those invocations bill it while their rows record pool',
+                ', '.join(key_routes),
+            )
+        return self
+
+    def mcp_connect_limit_ms(self, role_name: str) -> int:
+        """*role_name*'s MCP connect limit: role_env_overrides, else env_overrides for ENV_OVERRIDE_ROLES, else the default (mirrors workflow.py::TaskWorkflow._build_agent_env then mcp_connect_limit.py::apply_mcp_startup_env)."""
+        role_env = self.role_env_overrides.get(role_name, {})
+        if MCP_TIMEOUT_ENV_VAR in role_env:
+            return parse_mcp_connect_limit_ms(
+                role_env[MCP_TIMEOUT_ENV_VAR], source=f"role_env_overrides['{role_name}']",
+            )
+        if role_name in ENV_OVERRIDE_ROLES and MCP_TIMEOUT_ENV_VAR in self.env_overrides:
+            return parse_mcp_connect_limit_ms(
+                self.env_overrides[MCP_TIMEOUT_ENV_VAR], source='env_overrides',
+            )
+        return parse_mcp_connect_limit_ms(None, source='default')
 
     @model_validator(mode='after')
     def _default_verify_admission_slots_dir(self) -> 'OrchestratorConfig':
@@ -5761,19 +7417,71 @@ class OrchestratorConfig(BaseSettings):
 
     @model_validator(mode='after')
     def _derive_fused_memory_project_id(self) -> 'OrchestratorConfig':
-        """Fill an empty ``fused_memory.project_id`` from ``project_root``.
+        """Set ``fused_memory.project_id`` to the ``project_root`` rule.
 
-        Same sentinel idiom as ``_default_verify_admission_slots_dir``. The
-        submodel is replaced by a copy, never mutated, so an instance shared
-        with another config keeps its own id.
+        A declared id must equal it. A derived one is re-derived, so it follows
+        a reassigned ``project_root``. The submodel is replaced by a copy,
+        never mutated, so an instance shared with another config keeps its own
+        id. Pydantic does not roll back a refused assignment: the instance keeps
+        the declared id and refuses every later assignment, so discard it.
         """
-        if not self.fused_memory.project_id:
-            derived = project_id_for_root(self.project_root)
+        derived = project_id_for_root(self.project_root)
+        current = self.fused_memory.project_id
+        if current and current != self._derived_fused_memory_project_id:
+            _require_root_project_id('fused_memory.project_id', current, self.project_root)
+        if current != derived:
             object.__setattr__(
                 self,
                 'fused_memory',
                 self.fused_memory.model_copy(update={'project_id': derived}),
             )
+        self._derived_fused_memory_project_id = derived
+        return self
+
+    @model_validator(mode='wrap')
+    @classmethod
+    def _reject_a_disagreeing_top_level_project_id(
+        cls, data: Any, handler: ModelWrapValidatorHandler['OrchestratorConfig'],
+    ) -> 'OrchestratorConfig':
+        """Refuse a top-level ``project_id`` other than the ``project_root`` rule.
+
+        ``extra='ignore'`` drops the key before any after-validator sees it,
+        so only the raw input carries it. On assignment ``data`` is the model
+        instance, not a dict, which leaves this check inert there.
+        """
+        config = handler(data)
+        if isinstance(data, dict) and data.get(TOP_LEVEL_PROJECT_ID_KEY):
+            _require_root_project_id(
+                TOP_LEVEL_PROJECT_ID_KEY, str(data[TOP_LEVEL_PROJECT_ID_KEY]), config.project_root,
+            )
+        return config
+
+    @model_validator(mode='after')
+    def _claimant_knobs_keep_the_liveness_rule(self) -> 'OrchestratorConfig':
+        """The heartbeat cadence and dispatch TTL an operator sets must still satisfy
+        ``shared/src/shared/task_claimant.py::claimant_liveness_violation`` against the
+        shared stranded TTL, as the rule's own defaults do."""
+        violation = claimant_liveness_violation(
+            timedelta(seconds=self.claimant_heartbeat_interval_secs),
+            timedelta(seconds=self.claimant_liveness_ttl_secs),
+            DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+        )
+        if violation is not None:
+            raise ValueError(
+                f'claimant_heartbeat_interval_secs={self.claimant_heartbeat_interval_secs} and '
+                f'claimant_liveness_ttl_secs={self.claimant_liveness_ttl_secs}: {violation}'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _shadow_stuck_limit_covers_production(self) -> 'OrchestratorConfig':
+        """A shadow cell is never ended as stuck sooner than production would end the same work.
+
+        Module verify timeouts are registered after construction, so
+        ``evals/cell_run_limit.py::ActiveTimeLimit`` checks again at use.
+        """
+        if (shortfall := stuck_limit_shortfall(self)) is not None:
+            raise ValueError(shortfall)
         return self
 
     @model_validator(mode='after')
@@ -5840,6 +7548,65 @@ class OrchestratorConfig(BaseSettings):
                 'short inside the grace window. '
                 'Raise timeouts.steward to >= steward_completion_timeout, or lower '
                 'steward_completion_timeout in your orchestrator.yaml.'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _mcp_connect_limit_below_startup_grace(self) -> 'OrchestratorConfig':
+        """Check the code default and each configured MCP_TIMEOUT route against the grace.
+
+        Checks routes, not role names: the steward and deep reviewer read
+        neither override map, so a per-role resolution for them would judge a
+        value no dispatch uses. A retired role's entry is skipped, and
+        env_overrides only while some ENV_OVERRIDE_ROLES role still reads it.
+        See mcp_connect_limit.py::require_mcp_connect_limits_below_startup_grace.
+        """
+        routes: dict[str, int] = {
+            MCP_CONNECT_LIMIT_DEFAULT_ROUTE: parse_mcp_connect_limit_ms(
+                None, source=MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
+            ),
+        }
+        for role_name, role_env in self.role_env_overrides.items():
+            if role_name in RETIRED_ROLE_NAMES or MCP_TIMEOUT_ENV_VAR not in role_env:
+                continue
+            source = f"role_env_overrides['{role_name}']"
+            routes[source] = parse_mcp_connect_limit_ms(
+                role_env[MCP_TIMEOUT_ENV_VAR], source=source,
+            )
+        env_override_readers = sorted(
+            role for role in ENV_OVERRIDE_ROLES
+            if MCP_TIMEOUT_ENV_VAR not in self.role_env_overrides.get(role, {})
+        )
+        if MCP_TIMEOUT_ENV_VAR in self.env_overrides and env_override_readers:
+            source = f"env_overrides (read by {', '.join(env_override_readers)})"
+            routes[source] = parse_mcp_connect_limit_ms(
+                self.env_overrides[MCP_TIMEOUT_ENV_VAR], source=source,
+            )
+        require_mcp_connect_limits_below_startup_grace(
+            routes, startup_grace_secs=self.timeouts.startup_grace_secs,
+        )
+        return self
+
+    @model_validator(mode='after')
+    def _unlimited_holder_prefixes_within_lock_depth(self) -> 'OrchestratorConfig':
+        too_deep = [
+            p for p in self.unlimited_holder_locks.prefixes if p.count('/') > self.lock_depth
+        ]
+        if too_deep:
+            raise ValueError(
+                f'unlimited_holder_locks.prefixes {too_deep} have more path components '
+                f'than lock_depth {self.lock_depth}, so no lock key can ever match them'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _validate_verify_task_remote_modules(self) -> 'OrchestratorConfig':
+        if self.verify_task_host_policy == 'remote_modules' and not self.verify_task_remote_modules:
+            raise ValueError(
+                "verify_task_host_policy 'remote_modules' needs a non-empty "
+                'verify_task_remote_modules; an empty list would make no task '
+                "verify eligible.  Name the module prefixes, or use 'local' or "
+                "'remote_all'."
             )
         return self
 
@@ -6001,6 +7768,18 @@ class OrchestratorConfig(BaseSettings):
         """
         return self._ignored_key_census or []
 
+    def absolute_cap_secs(self, role_name: str) -> float:
+        """The working-regime absolute cap for one session of *role_name*, in seconds.
+
+        ``invocation_timeout_by_role``'s entry for the role's config role (a
+        reviewer variant reads ``reviewer``), else ``invocation_timeout``.
+        """
+        try:
+            role = config_role(role_name)
+        except UnknownRole:
+            return self.invocation_timeout
+        return self.invocation_timeout_by_role.get(role, self.invocation_timeout)
+
     def for_module(self, module_path: str) -> ModuleConfig | None:
         """Return the ModuleConfig whose registered prefix is the longest (deepest) match
         for *module_path*, or None if no registered prefix matches at all.
@@ -6064,6 +7843,11 @@ class OrchestratorConfig(BaseSettings):
         """
         return scheduler_eligibility_db(self.project_root)
 
+    @property
+    def resume_record_db_path(self) -> Path:
+        """Path to the resume record: the files each task holds through a workflow, kept across restarts."""
+        return resume_record_db(self.project_root)
+
     model_config = SettingsConfigDict(
         env_prefix='ORCH_',
         env_nested_delimiter='__',
@@ -6084,6 +7868,31 @@ class OrchestratorConfig(BaseSettings):
         config_path = Path(os.environ.get('ORCH_CONFIG_PATH', '') or 'config.yaml')
         yaml_settings = YamlSettingsSource(settings_cls, config_path)
         return (init_settings, env_settings, yaml_settings, dotenv_settings)
+
+
+class _PackageDefaultsOnlyConfig(OrchestratorConfig):
+    """An OrchestratorConfig that reads its init arguments and nothing else."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
+
+
+def package_defaults_config() -> OrchestratorConfig:
+    """An OrchestratorConfig from the package defaults.yaml alone.
+
+    Hermetic: no project file, no ``ORCH_`` environment and no ``${VAR}``
+    expansion. A defaults.yaml value that names an environment variable takes
+    its field default instead.
+    """
+    return _PackageDefaultsOnlyConfig(**_without_env_placeholders(_load_defaults()))
 
 
 # ---------------------------------------------------------------------------
@@ -6178,6 +7987,7 @@ def _walk_unknown_keys(
 
     Classification happens at this ONE site (INV-5), so the loud consumers
     (WARNING/L2) and the informational one (check-config) can never disagree.
+    A top-level ``TOP_LEVEL_PROJECT_ID_KEY`` is neither: the loader checks it.
     """
     fields_lower = {
         name.lower(): (name, field) for name, field in model_cls.model_fields.items()
@@ -6189,6 +7999,8 @@ def _walk_unknown_keys(
         dotted = f'{prefix}{key_name}'
         match = fields_lower.get(key_lower)
         if match is None:
+            if not prefix and key_name == TOP_LEVEL_PROJECT_ID_KEY:
+                continue
             if key_lower.startswith(_CENSUS_RESERVED_PREFIXES):
                 ignored.append(ConfigIgnoredKey(dotted, 'reserved_prefix', None))
             elif (
@@ -6260,29 +8072,9 @@ def census_config_keys(config_path: Path) -> ConfigKeyCensus:
     is treated as a genuinely clean census with ``parse_error=None``.
     """
     try:
-        with open(config_path) as f:
-            tree = yaml.safe_load(f)
-    except (OSError, UnicodeDecodeError) as e:
-        # UnicodeDecodeError is a ValueError, NOT an OSError, and it surfaces
-        # lazily from inside safe_load()'s read rather than from open() — so
-        # without it named here a non-UTF-8 file is the one "could not be read
-        # at all" shape that escapes BOTH handlers, propagating out of a
-        # function documented to never raise and giving check-config a
-        # traceback where the structured diagnostic belongs.
-        return ConfigKeyCensus([], [], f'cannot read {config_path}: {e}')
-    except yaml.YAMLError as e:
-        return ConfigKeyCensus([], [], f'invalid YAML in {config_path}: {e}')
-    if tree is None:
-        # An EMPTY (or comments-only) project YAML is legitimate — it means "all
-        # defaults", and pydantic-settings loads it without complaint — so it is
-        # a genuinely clean census, NOT a parse failure.
-        return ConfigKeyCensus([], [])
-    if not isinstance(tree, dict):
-        return ConfigKeyCensus(
-            [], [],
-            f'top-level YAML document in {config_path} is a '
-            f'{type(tree).__name__}, expected a mapping',
-        )
+        tree = _read_yaml_mapping(config_path)
+    except ConfigYamlLoadError as e:
+        return ConfigKeyCensus([], [], str(e))
     shadow_index = _build_shadow_index(OrchestratorConfig)
     ignored: list[ConfigIgnoredKey] = []
     unknown = _walk_unknown_keys(
@@ -6315,11 +8107,35 @@ def config_unknown_keys_signature(census: list[ConfigUnknownKey]) -> str:
     return hashlib.sha256(joined.encode('utf-8')).hexdigest()[:16]
 
 
-def load_config(config_path: Path | None = None) -> OrchestratorConfig:
+def _roster_verify_runners(
+    config: OrchestratorConfig, env: Mapping[str, str], config_path: Path,
+) -> list[VerifyRunnerConfig]:
+    """This project's runners from the private roster file (SETUP.md §12, PRD verify-host-roster §6.3)."""
+    roster_path = roster_file_path(env)
+    project_id = config.fused_memory.project_id
+    runners = load_roster(roster_path).runners_for_project(project_id)
+    try:
+        roster_runners = [VerifyRunnerConfig.model_validate(asdict(runner)) for runner in runners]
+        require_unique_unreserved_runner_names([runner.name for runner in roster_runners])
+    except ValueError as exc:
+        raise RosterFileError(f'{roster_path}: project {project_id!r}: {exc}') from exc
+    if roster_runners and config.verify_runners:
+        raise VerifyRunnersDeclaredTwiceError(
+            f'project {project_id!r} names its verify hosts twice: inline runners '
+            f'{[runner.name for runner in config.verify_runners]}, declared by {config_path} '
+            f'or by the ORCH_VERIFY_RUNNERS environment variable, which ranks above it; '
+            f'and roster hosts {[runner.name for runner in roster_runners]} in {roster_path}.  '
+            f'Keep the roster file: remove the verify_runners block from {config_path} '
+            f'and any ORCH_VERIFY_RUNNERS entry (SETUP.md §12).'
+        )
+    return roster_runners
+
+
+def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     """Load configuration from an explicit YAML file.
 
     Resolution order:
-    1. ``config_path`` argument (typically from ``--config`` flag)
+    1. ``config_path`` argument, a str or a Path (typically from ``--config`` flag)
     2. ``ORCH_CONFIG_PATH`` environment variable
 
     If neither is set, raises :class:`ConfigRequiredError`. The orchestrator does
@@ -6342,9 +8158,10 @@ def load_config(config_path: Path | None = None) -> OrchestratorConfig:
                 'See skills/orchestrate/references/project-setup.md for setup '
                 'instructions.'
             )
-        config_path = Path(env_path)
+        config_path = env_path
+    config_path = Path(config_path)
 
-    if not config_path.exists():
+    if not config_path.is_file():
         raise ConfigRequiredError(
             f'Config file not found: {config_path}\n\n'
             f'Pass an explicit --config path or set ORCH_CONFIG_PATH to a valid '
@@ -6354,6 +8171,9 @@ def load_config(config_path: Path | None = None) -> OrchestratorConfig:
 
     os.environ['ORCH_CONFIG_PATH'] = str(config_path)
     config = OrchestratorConfig()
+    roster_runners = _roster_verify_runners(config, os.environ, config_path)
+    if roster_runners:
+        config.verify_runners = roster_runners
     # κ: fold the shared sccache backend into verify_env so the LOCAL merge-verify
     # path (run_scoped_verification in verify.py reads config.verify_env) points at
     # the shared backend without requiring verify.py changes.  The assignment is
@@ -6361,6 +8181,7 @@ def load_config(config_path: Path | None = None) -> OrchestratorConfig:
     # verify_env winning), and is a no-op when sccache is disabled.
     config.verify_env = config.effective_verify_env
     config._module_configs = _discover_module_configs(config.project_root)
+    derive_registry_lane_timing(config)
     # Warn when a discovered config prefix is deeper than lock_depth: its test/lint
     # commands will run in full verification, but scheduler and workflow consumers
     # truncate module paths to lock_depth components via normalize_lock, so the
@@ -6427,7 +8248,7 @@ def load_config(config_path: Path | None = None) -> OrchestratorConfig:
         hard_findings = [
             f for f in audit_census_ignore_entries(config_path) if f.kind in HARD_KINDS
         ]
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         # Deliberately broad but ALWAYS logged at WARNING, never a silent
         # swallow (which is what shared/tests/test_silent_fallthrough_gate.py
         # ratchets against).  Breadth is the point here: load_config runs on
@@ -6454,16 +8275,33 @@ PROJECT_CONFIG_FILENAME = 'dark-factory-orchestrator.yaml'
 """The canonical name of a project's orchestrator config, at its project root."""
 
 
-def project_review_config(project_root: Path) -> ReviewConfig:
-    """The ``review`` block the orchestrator of the project at *project_root* runs with.
+def _project_config_layers(project_root: Path) -> dict[str, Any]:
+    """The YAML layers of the orchestrator config of the project at *project_root*.
 
     Layered the way OrchestratorConfig layers its YAML source (defaults.yaml,
     then the project's own file, then ``${VAR}`` expansion), but without
     setting ``ORCH_CONFIG_PATH``, so one process can read another project's
-    setting. A project with no config file gets the shipped defaults.
+    settings. A project with no config file gets the shipped defaults.
     """
-    layered = YamlSettingsSource(OrchestratorConfig, project_root / PROJECT_CONFIG_FILENAME)()
-    return ReviewConfig.model_validate(layered.get('review') or {})
+    return YamlSettingsSource(OrchestratorConfig, project_root / PROJECT_CONFIG_FILENAME)()
+
+
+def project_review_config(project_root: Path) -> ReviewConfig:
+    """The ``review`` block the orchestrator of the project at *project_root* runs with."""
+    return ReviewConfig.model_validate(_project_config_layers(project_root).get('review') or {})
+
+
+_ROLE_ENV_OVERRIDES = TypeAdapter(OrchestratorConfig.model_fields['role_env_overrides'].annotation)
+
+
+def project_role_env_overrides(project_root: Path) -> dict[str, dict[str, str]]:
+    """The role_env_overrides the orchestrator of the project at *project_root* gives its agents.
+
+    Validated as the field validates it: its own annotation, then its unknown-role warning.
+    """
+    layers = _project_config_layers(project_root)
+    shaped = _ROLE_ENV_OVERRIDES.validate_python(layers.get('role_env_overrides') or {})
+    return OrchestratorConfig._warn_unknown_role_env_overrides_keys(shaped)
 
 
 # ---------------------------------------------------------------------------
@@ -6501,9 +8339,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('backends', BackendsConfig),
     _submodel_leaf_paths('unblock_auto', UnblockAutoConfig),
     # L3b dispatch-admission gate (task 2327, DA2) — mirrors the
-    # fairness/starvation_watchdog submodel-group pattern: every threshold
+    # starvation_watchdog submodel-group pattern: every threshold
     # is green-tier hot-reloadable.
     _submodel_leaf_paths('psi_admission', PsiAdmissionConfig),
+    # Read at each verify scope spawn (verify.py::_run_cmd via _scope_kw), so a
+    # reload applies from the next spawn, as the task-5205 CPUWeight knobs do.
+    _submodel_leaf_paths('verify_cgroup_memory', VerifyCgroupMemoryConfig),
     # Model allowlist (task beta, plans/adaptive-model-routing-prd.md):
     # green-tier hot-reloadable. apply_reload()'s existing post-apply
     # model_validate re-check already enforces
@@ -6530,6 +8371,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # dedicated submodel, so its whole-submodel group auto-covers every
     # leaf (idiom shared with psi_admission/routing above).
     _submodel_leaf_paths('chronic_flake', ChronicFlakeConfig),
+    # Flake-ledger health sweep (task 3792): every leaf is read per sweep tick.
+    _submodel_leaf_paths('flake_ledger', FlakeLedgerConfig),
+    # Read at each rejoin-wait pass (rejoin_wait.py::RejoinWaitPass).
+    _submodel_leaf_paths('merge_rejoin', MergeRejoinConfig),
+    # Read at each landed-outbox reconcile pass (Harness._reconcile_landed_outbox).
+    _submodel_leaf_paths('landed_outbox', LandedOutboxConfig),
     # Zero-progress requeue backstop (task 3068) — same whole-submodel-group
     # idiom.  Green-tier deliberately: an operator must be able to retune the
     # threshold or silence a noisy detector WITHOUT a fleet restart, because a
@@ -6549,11 +8396,26 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # hot-reloadable with no separate RELOADABLE_FIELDS edit.
     _submodel_leaf_paths('speculation_probe', SpeculationProbeConfig),
     # Deep merge-ahead chains (task 3183, PRD alpha, decision #7) — a new
-    # dedicated submodel, same whole-submodel-group idiom: chain_cap (and any
-    # knob beta/gamma add later) is green-tier hot-reloadable with no separate
-    # RELOADABLE_FIELDS edit, so the cap can be raised, retuned, or killed
-    # (-> 0) without a restart. See MergeDeepConfig for the rest.
+    # dedicated submodel, same whole-submodel-group idiom: chain_cap (the kill
+    # switch; the batch rule sizes batches) and any later knob are green-tier
+    # hot-reloadable with no separate RELOADABLE_FIELDS edit, so chains can be
+    # turned on or killed (chain_cap -> 0) without a restart. See MergeDeepConfig.
     _submodel_leaf_paths('merge_deep', MergeDeepConfig),
+    # The merge screen (task 7919): read per screen, so its kill switch applies live.
+    _submodel_leaf_paths('merge_screen', MergeScreenConfig),
+    # The merge pool's knobs (task 9933): every leaf hot, as merge_deep's are.
+    _submodel_leaf_paths('merge_pool', MergePoolConfig),
+    # The merge evidence knobs (task 11051): every leaf read when it acts, so all hot.
+    _submodel_leaf_paths('merge_evidence', MergeEvidenceConfig),
+    # The narrow merge gate (task 5411): read per merge verify, so its kill switch applies live.
+    _submodel_leaf_paths('narrow_merge_gate', NarrowMergeGateConfig),
+    # Verify-result cache (task 5652): read per verify decision, so green tier;
+    # each role's mode is its own leaf, so a task-only edit applies alone.
+    _submodel_leaf_paths('verify_cache', VerifyCacheConfig),
+    # Read per merge-verify dispatch, so green tier (PRD section 13 item 1).
+    _submodel_leaf_paths('merge_test_schedule', MergeTestScheduleConfig),
+    # The known-red book (task 12435): read when the book acts, so green tier (PRD section 13 item 1).
+    _submodel_leaf_paths('merge_known_red', MergeKnownRedConfig),
     # Agent-transcript archival (task 2742, PRD alpha) — a new dedicated
     # submodel, same whole-submodel-group idiom: enabled/root and the atomic
     # .retention leaf are all green-tier hot-reloadable with no separate
@@ -6573,12 +8435,18 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # count that drifts reads as a checked claim and is not one — the check is
     # test_config.py::TestSessionResumeConfig::test_leaves_in_reloadable_fields.
     _submodel_leaf_paths('session_resume', SessionResumeConfig),
+    # Green tier: every reader reads each leaf at use (plans/start-on-queued-work-prd.md
+    # section 7, "Configuration").
+    _submodel_leaf_paths('early_start', EarlyStartConfig),
     # Dispatch-score sub-budgets (task 3819, PRD D8) — same whole-submodel
     # idiom.  Green-tier because a scoring retune used to cost a fleet restart,
     # which is why the old age_alpha / cpm_beta constants were never tuned.
     # I-1 / I-3 still bind a reload through apply_reload's whole-config
     # re-validation.
     _submodel_leaf_paths('scoring', ScoringConfig),
+    # Read when each deterministic slot builds its runner, so a reload applies
+    # from the next dispatch.
+    _submodel_leaf_paths('deterministic', DeterministicConfig),
     # Unknown-config-key census escape hatch (task 2989) — same whole-submodel
     # idiom.  Green-tier ON PURPOSE: the born-at-L2 this census files tells the
     # operator to add a path to config_key_census.ignore and hot-reload, and a
@@ -6590,32 +8458,53 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # Live shadow eval (task 5382, plans/live-shadow-eval-prd.md C6): green tier on
     # purpose, NOT auto_eval_redo_budget_usd's restart tier (PRD S2).
     _submodel_leaf_paths('shadow_eval', ShadowEvalConfig),
+    # Defect tests: green tier, so the human gate flips mode without a restart (PRD Config).
+    _submodel_leaf_paths('defect_tests', DefectTestsConfig),
+    # Leaf-owner path: green tier, read at each dispatch, so adoption flips
+    # trial_arms to 'off' without a restart (docs/leaf-owner-trial.md).
+    _submodel_leaf_paths('leaf_owner_path', LeafOwnerPathConfig),
+    # Build canon: read at each leg launch and agent launch, so a reload applies to the next one.
+    _submodel_leaf_paths('build_canon', BuildCanonConfig),
     {
         # Steward grace
         'steward_completion_timeout',
         'steward_lifetime_budget',
+        'steward_session_mode',
         # Scheduler tuning
-        'fairness.skip_threshold',
-        # Transient-requeue jittered backoff (task 3317 / PRD contract C3,
-        # open question 2 decided GREEN).  Explicit literals, not a
-        # _submodel_leaf_paths group: these are FLAT top-level fields.  No
-        # reload hook is needed — ``Scheduler.release()`` reads
-        # ``self.config.<knob>`` at ARM time and ``apply_reload``/``_set_leaf``
-        # mutates the same object the Scheduler holds, so a retune lands on
-        # the NEXT arming.  ONE CAVEAT, identical to the existing
-        # ``requeue_cooldown_secs`` behaviour: an ALREADY-ARMED absolute
-        # deadline in ``Scheduler._requeue_until`` keeps its old window; the
-        # new values apply from the next arming onward.  Green-tier on
-        # purpose — retuning the backoff mid-outage is precisely when an
-        # operator needs it, and a restart-only tier would make the knob
-        # useless at the moment it matters.
+        # Requeue cooldown and the transient-requeue jittered backoff (task
+        # 3317 / PRD contract C3, open question 2 decided GREEN; flat cooldown
+        # added by task 5309).  Explicit literals, not a _submodel_leaf_paths
+        # group: these are FLAT top-level fields.  No reload hook is needed —
+        # ``Scheduler.release()`` reads ``self.config.<knob>`` at ARM time and
+        # ``apply_reload``/``_set_leaf`` mutates the same object the Scheduler
+        # holds, so a retune lands on the NEXT arming.  ONE CAVEAT: an
+        # ALREADY-ARMED absolute deadline in ``Scheduler._requeue_until``
+        # keeps its old window.  Green-tier on purpose — retuning the backoff
+        # mid-outage is precisely when an operator needs it, and a
+        # restart-only tier would make the knob useless at the moment it
+        # matters.  Task 5309 adds three more read off the same live object:
+        # dispatch_cooldown_secs is compared on each eligibility check against
+        # a relative last-dispatch time, so a retune re-times every open window
+        # at once (a window already expired and swept is not revived by a
+        # raise); the two caps are compared by the Harness at each REQUEUED
+        # outcome, so a lowered cap fires at a task's next requeue, never
+        # retroactively, and the counters stay process-local.
+        'requeue_cooldown_secs',
         'transient_requeue_backoff_base_secs',
         'transient_requeue_backoff_cap_secs',
+        'dispatch_cooldown_secs',
+        'requeue_cap',
+        'transient_requeue_cap',
         # Merge-phase re-verify rollback switch (task 6580).  Flat field read
         # by TaskWorkflow._rebase_before_enqueue at each merge attempt from
         # the shared live config object, so a flip applies from the next
         # merge attempt.
         'pre_merge_reverify',
+        # Flat field read at use by the brief, the EXECUTE cap and resolve_route off
+        # the shared live object (task 5385), like pre_merge_reverify.
+        'implementer_brief_variant',
+        # Read at each dispatch through invocation_scope off the shared live config (task 10454).
+        'claude_md_in_system_prompt',
         # EASY-backfill admission (task 3823 / PRD C7).  Explicit literals, not
         # a _submodel_leaf_paths group: these are FLAT top-level fields, not a
         # submodel.  Green-tier on purpose — PRD Open Q3 ships safety_factor
@@ -6631,6 +8520,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'pin_reservations_enabled',
         'pin_reservation_max_active',
         'pin_blocked_emit_interval_secs',
+        # park_refused cadence (task 6328): the same flat, tick-time read.
+        'park_refused_emit_interval_secs',
+        # passed-over event stride (task 3825): flat, read from self.config at each emission.
+        'passed_over_event_stride',
         # Digest + EWA breaker knobs (task 4559).  Explicit literals for the
         # same reason as the backfill_* group above: these are FLAT top-level
         # fields, not a submodel, so _submodel_leaf_paths does not apply.
@@ -6640,44 +8533,65 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # zero_progress_requeue and recovery_emission above: a detector you can
         # only retune by restarting is one that gets silenced by ignoring it.
         # Here the asymmetry was worse than inert — recovery_emission.* let an
-        # operator quiet a noisy ALARM live, while the BREAKER that halts
-        # fleet-wide dispatch could only be retuned by restarting every
-        # orchestrator.  This changes the reload TIER only:
-        # digest_ewa_threshold's VALUE stays at its default (a retune was
-        # deliberately declined — see the field's own docstring).
-        # OPERATIONS.md §"Config reload vs restart" (the operator-facing tier
-        # authority) and plans/config-hot-reload-prd.md do NOT yet enumerate
-        # these five; both files are outside task 4559's assigned scope, so
-        # that bullet is owned by task 4632.  Until it lands, this list is the
-        # only place an operator can learn the breaker is live-retunable.
+        # operator quiet a noisy ALARM live, while the BREAKER that halted
+        # fleet-wide dispatch until task 4687 retired the halt could only be
+        # retuned by restarting every orchestrator.  This changes the reload
+        # TIER only: digest_ewa_threshold's VALUE stays at its default (a
+        # retune was deliberately declined — see the field's own docstring).
+        # Task 4687's two streak knobs (digest_ewa_streak_threshold,
+        # digest_ewa_streak_window_secs) joined the group: they are read fresh
+        # on every trip, the same way.
+        # Operator-facing: OPERATIONS.md §"Config reload vs restart" lists this group.
         'digest_enabled',
         'digest_every_n_escalations',
         'digest_dir',
         'digest_ewa_alpha',
         'digest_ewa_threshold',
+        'digest_ewa_streak_threshold',
+        'digest_ewa_streak_window_secs',
+        # Park-stop trip knobs (tasks 4688, 12749): siblings of the digest_ewa_*
+        # group above, green for the same reason.  Read fresh off the config
+        # object the Scheduler shares with the Harness — by
+        # Scheduler._maybe_fire_park_stop_trip and _record_blocked_transition at
+        # each blocked write, and by Harness._escalate_park_stop_trip at each
+        # trip.  A widened window cannot restore transitions already evicted
+        # (see park_stop_parked_window_hours).
+        'park_stop_enabled',
+        'park_stop_parked_threshold',
+        'park_stop_parked_window_hours',
+        'park_stop_streak_threshold',
+        'park_stop_streak_window_secs',
         'starvation_watchdog.enabled',
         'starvation_watchdog.skip_threshold',
         'starvation_watchdog.idle_secs',
         'starvation_watchdog.idle_only_secs',
         'starvation_watchdog.park_blocked_age_secs',
+        'starvation_watchdog.heal_blocked_by_merge_waiter_age_secs',
         'starvation_watchdog.auto_pin_max_concurrent',
         'starvation_watchdog.auto_pin_ttl_secs',
         'warm_base_hard_down.enabled',
         'warm_base_hard_down.l2_window_secs',
+        # Progress-age detector (task 3171): read on every pass.  interval_secs is
+        # restart-tier, read when the service is registered.
+        'progress_age.enabled',
+        'progress_age.threshold_secs',
+        'progress_age.escalated_threshold_secs',
+        'progress_age.queue_wait_threshold_secs',
+        # Idle-workflow reaper (task 5153): read on every pass.
+        'idle_workflow_reaper.enabled',
+        'idle_workflow_reaper.evict_grace_secs',
+        'idle_workflow_reaper.soft_cancel_grace_secs',
+        'idle_workflow_reaper.hard_cancel_grace_secs',
+        'idle_workflow_reaper.retries_before_hold',
+        # Merge-phase strand sweep (task 4589): read on every stranded-reconcile pass.
+        'merge_phase_strand.enabled',
+        'merge_phase_strand.threshold_secs',
         # Loop-pass thresholds (+ the two crashloop-window params read live
         # per rotation; the misconfigured-guard params are a distinct
         # failure-mode family and stay restart-only)
         'idle_poll_secs',
         'orphan_l0_timeout_secs',
-        # Task 2931: sibling of orphan_l0_timeout_secs — freshness grace for
-        # the divergence-class routing.latest liveness gate; hot-reloadable so
-        # the FP-suppression window can be tuned without a redeploy.
-        'orphan_l0_dispatch_freshness_secs',
-        # Task 2991: sibling of orphan_l0_dispatch_freshness_secs — freshness
-        # grace for the merge-phase-liveness gate in the divergence reaper;
-        # hot-reloadable so the merge-phase FP-suppression window can be tuned
-        # without a redeploy.
-        'orphan_l0_merge_phase_freshness_secs',
+        'stale_l0_surface_threshold_secs',
         # Siblings of orphan_l0_timeout_secs, read live on each sweep or exit:
         # a retune lands on the next routing pass, and the kill switch must not need a restart.
         'info_l0_router_enabled',
@@ -6691,6 +8605,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Empty-queue rotation-skip poll cadence (task 2629) — read live per
         # loop iteration, same reload tier as the crashloop-window params above.
         'watcher_empty_queue_poll_secs',
+        # Drained-exit rate alarm (task 4000) — passed per call to StormCounter.record.
+        'watcher_drained_exit_alarm_threshold',
+        'watcher_drained_exit_alarm_window_secs',
+        # Read live by the supervisor loop's cost gate each iteration and by the
+        # digest's cost_spike flag; raising it resumes rotations (task 14413).
+        'watcher_daily_cost_ceiling_usd',
         # Review knobs
         'review.enabled',
         'review.interval',
@@ -6707,6 +8627,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # split), so an operator can tune or disable the pre-provision live
         # without a restart.
         'verify_cold_preprovision_command',
+        # Read fresh off the config at each fallback verify; decides one verdict only.
+        'verify_allow_no_tests_ran',
+        # Read fresh at each fallback task verify; decides that verify's pytest scope only.
+        'verify_task_tests_only_selection',
         # Per-land remote-green cross-check gate (task 2822, fix b) — green-tier
         # unlike its restart-only merge_verify_workspace/merge_verify_breadth
         # siblings: it only ever ADDS a second-opinion local verify, so flipping
@@ -6735,6 +8659,14 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # dispatch prefers and cannot split an in-flight merge.  Read the
         # field's trust-anchor caveat before flipping it live.
         'verify_host_policy',
+        # Remote task-leg dispatch policy and parity knobs (task 6670) — read
+        # per dispatch and per remote grant through
+        # task_verify_dispatch.py::policy_from_config, so a reload never
+        # changes a leg already running.
+        'verify_task_host_policy',
+        'verify_task_remote_modules',
+        'verify_task_remote_cross_check_every_n',
+        'verify_task_remote_red_confirms_locally',
         # Per-model USD/1M-token price table (task 2459) — green-tier like
         # verify_env above. Threaded into every task-workflow role
         # invocation via the shared TaskWorkflow._invoke chokepoint (task
@@ -6746,6 +8678,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # `offline_lane_episodes.lane_policy` at every pass, never cached
         'git.offline_lane_test_threads',
         'git.offline_lane_poll_interval_secs',
+        'git.offline_lane_run_timeout_secs',
         'git.offline_lane_persist_passes',
         'git.offline_lane_recheck_secs',
         'git.offline_lane_red_unlanded_hours',
@@ -6754,6 +8687,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # captured at startup), so a reload takes effect on the very next
         # advance and an operator can retune the stand-off live.
         'git.merge_park_lock_grace_seconds',
+        # GitOps reads it per resolution off this same GitConfig object (I3): a reload applies
+        # from the next wrapper invocation, never to a run already spawned. List leaf, compared by equality.
+        'git.warm_lane_df_preferred_scripts',
+        # GitOps reads both per landing off this same GitConfig object (task 6696).
+        'git.warm_base_promote_max_landings_behind',
+        'git.warm_base_promote_on_change_paths',
         # Generic per-project offline-lane commands + legacy-numeric gate (task
         # 2789, D6 green-tier): the worker re-reads config.git each _run_once,
         # so the command list, per-command priorities, and the legacy-numeric
@@ -6762,15 +8701,17 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # The offline_lane_enabled START gate stays restart-only (unchanged).
         'git.offline_lane_commands',
         'git.offline_lane_legacy_numeric_enabled',
-        # Verify admission control (task 2390 T2; task 2394 T6 adds the
-        # seventh, `_pytest_n`) — all seven knobs are green-tier: an operator
-        # can retune slot counts / nice tiers / the -n cap / toggle the gate
-        # without a process restart. The admission gate's knobs (task 5628)
-        # are read at each grant (slots/order/promote) or each watch tick
-        # (alarm), so a reload applies to the next grant or tick.
+        # Verify admission control (tasks 2390, 2394, 5628). Every knob below
+        # is green-tier: slot counts, nice tiers, the -n cap, the gate toggle,
+        # and the gate's order, promotion, priority-age and alarm ages. The
+        # gate reads them at each grant or watch tick, and
+        # harness.py::Harness.reload_config re-offers queued turns at reload,
+        # so a raised slot count grants waiting legs at once. The slots dir,
+        # verify_admission_slots_dir, is restart-only (task 12399): both
+        # verify_admission_gate.py::gate_for and the shared.verify_admission
+        # flock slots key on it, so a hot change would split each in two.
         'verify_admission_enabled',
         'verify_admission_task_slots',
-        'verify_admission_slots_dir',
         'verify_admission_nice_merge',
         'verify_admission_nice_task',
         'verify_admission_nice_background',
@@ -6778,6 +8719,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'verify_admission_order',
         'verify_admission_background_promote_secs',
         'verify_admission_wait_alarm_secs',
+        'verify_admission_priority_age_secs',
         # Per-role verify scope CPUWeight (task 5205): read at each verify scope
         # spawn (verify.py::_resolve_scope_cpu_weight), so a reload applies from
         # the next spawn; a scope already running keeps the weight it started with.
@@ -6788,10 +8730,17 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # read fresh per run_scoped_verification call, so a live reload
         # lowers the merge fan-out without a restart.
         'merge_verify_max_concurrent_modules',
+        # Read at each detached main-health probe's arrival and departure.
+        'deferred_main_probe_max_concurrent',
         # Delivered-check dep-gate sweep budget (task 2580, capability-
-        # delivered-checks PRD delta) — scheduler tuning, same tier as
-        # fairness.skip_threshold / starvation_watchdog.*.
+        # delivered-checks PRD delta) and the terminal-dep record-fetch budget
+        # (task 9029, S16 D13) — scheduler tuning, same tier as
+        # starvation_watchdog.*. The checks-carrying record re-validation
+        # interval (task 6656) is the same family: the scheduler reads it at
+        # each tick's fetch plan, so a reload applies from the next tick.
         'delivered_checks.max_checks_per_tick',
+        'delivered_checks.max_record_fetches_per_tick',
+        'delivered_checks.record_revalidate_interval_secs',
         # Delivered-check grace-streak escalation knobs (task 2583, epsilon
         # of the same PRD) — same green tier: an operator may flip the kill
         # switch, retune the grace window, or adjust the per-check timeout
@@ -6799,12 +8748,18 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'delivered_checks.enabled',
         'delivered_checks.grace_cycles',
         'delivered_checks.check_timeout_secs',
+        # The premise-recheck warning threshold (task 4700): warn-only, same tier.
+        'delivered_checks.premise_recheck_after_days',
         # Escalation-revalidation terminal-subject category allowlist (task
         # 2724) — green-tier hot-reloadable via mcp__escalation__reload_config.
         # A frozenset[str] leaf: _iter_leaves yields it as an atomic set-valued
         # leaf compared by equality, so widening/narrowing the allowlist reloads
         # cleanly (order-independent, no spurious diffs) with no new reload code.
         'escalation_revalidation_allowlist',
+        # Read per review off the shared live config
+        # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
+        # live kill switch for the blocker severity check (task 12182).
+        'review_blocker_severity_check',
     },
 )
 
@@ -6906,6 +8861,14 @@ def _set_leaf(model: 'OrchestratorConfig', path: str, value: Any) -> None:
         setattr(getattr(model, sub_name), leaf, value)
 
 
+def _redacted_report_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Copy reload-report {old, new} entries with secret-named env values masked."""
+    return {
+        path: {side: redact_secret_env_values(value) for side, value in old_new.items()}
+        for path, old_new in entries.items()
+    }
+
+
 def apply_reload(
     live: 'OrchestratorConfig',
     fresh: 'OrchestratorConfig',
@@ -6925,7 +8888,10 @@ def apply_reload(
 
     Returns {reloaded, applied, restart_required, unchanged, error} — see
     plans/config-hot-reload-prd.md §Contract. config_path is intentionally
-    absent; the harness-level reload_config (task beta) supplies it.
+    absent; the harness-level reload_config (task beta) supplies it. The
+    report's applied and restart_required values have secret-named env values
+    masked, because the report reaches runs.db and the MCP caller; *live*
+    still receives the real values.
     """
     d = diff_config(live, fresh, allowlist)
     applied: dict[str, dict[str, Any]] = {}
@@ -6943,14 +8909,14 @@ def apply_reload(
         return {
             'reloaded': False,
             'applied': {},
-            'restart_required': d.restart_required,
+            'restart_required': _redacted_report_entries(d.restart_required),
             'unchanged': d.unchanged,
             'error': f'hybrid-invariant: {exc}',
         }
     return {
         'reloaded': True,
-        'applied': applied,
-        'restart_required': d.restart_required,
+        'applied': _redacted_report_entries(applied),
+        'restart_required': _redacted_report_entries(d.restart_required),
         'unchanged': d.unchanged,
         'error': None,
     }

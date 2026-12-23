@@ -1,66 +1,45 @@
-"""Tests for scripts/migrate_metadata_modules_to_files.py — the ``_client_name``
-seam on :class:`FusedMemoryClient`, and the migration's own branch behaviour.
+"""Tests for scripts/migrate_metadata_modules_to_files.py — the migration's
+branch behaviour, its ``main_async`` surface over the shared MCP client, and
+:func:`call_tool_with_retry`.
 
-TWO GROUPS, and they are deliberately different in kind. The first (task 3437)
-pins the handshake EXTENSION SURFACE and is described immediately below. The
-second (task 4528) pins ``_migrate_one_project``: what it writes, what it
-counts, what it skips and what it refuses to call a success. Both run against
-constructed doubles — no socket, no ``httpx.AsyncClient``, no live server.
-
-This script had NO test coverage anywhere in the repo before task 3437. It gets
-a file of its own now because 3437 changes its EXTENSION SURFACE, not its
-behaviour: ``_initialize`` used to bake ``clientInfo.name`` in as a literal, so
-a subclass that needed a different name had to restate the entire handshake —
-both JSON-RPC posts, ``protocolVersion`` and the capabilities block — to vary
-one leaf. ``scripts/repair_wiped_metadata_files.py`` did exactly that, and
-recorded the clone as knowingly-drifting in its own class docstring.
+``_migrate_one_project`` is driven against :class:`_CannedProject` and
+:class:`_UnreadableProject`, which replace ``call_tool`` outright: no socket,
+no server. ``main_async`` and :func:`call_tool_with_retry` are driven over a
+real-socket ``shared.testing_mcp_stub.StubMcpServer`` whose tool handler is
+the same double's sync ``answer``, so the handshake, the write payloads and
+the ``client_op_id`` are wire facts the stub observes, and nothing in the
+script is patched by dotted path.
 
 WHY ``clientInfo.name`` IS LOAD-BEARING, NOT COSMETIC. fused-memory's
 ``_resolve_identity`` (fused-memory/src/fused_memory/server/tools.py) derives a
-write's ``agent_id`` from ``ctx.session.client_params.clientInfo.name``. Every
-memory write, journal entry and reconciliation event a client makes is filed
-under that string, so a tool that handshakes under someone else's name makes its
-own writes unattributable — which is the failure exactly when a human is trying
-to work out who touched a historical record.
-
-Every test in the FIRST group runs against a CONSTRUCTED CLIENT with ``_post``
-stubbed out (see :func:`_record_handshake`); every test in the second runs
-against :class:`_CannedProject`, which replaces ``call_tool`` outright. No
-server is dialled and no socket is opened anywhere in this file (the
-``call_tool`` reply-shape tests build their client over
-``httpx.MockTransport``), so it costs nothing to run and cannot be made flaky
-by the state of a live server.
+write's ``agent_id`` from ``ctx.session.client_params.clientInfo.name``, and
+this migration's writes are already journalled under ``migrate-metadata`` in
+every project it has run against. The handshake itself is
+``shared.mcp_session``'s, covered by shared/tests.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import threading
+from collections.abc import Mapping
 from typing import Any
 
-import httpx
-
 # scripts/ is put on sys.path by tests/scripts/conftest.py at collection time,
-# and — as of task 3456 — is ALSO listed (with scripts/legibility) in
-# [tool.pyright] extraPaths in the root pyproject.toml, so this import resolves
-# statically too and needs no ignore. Before 3456 this comment claimed scripts/
+# and — as of task 3456 — is ALSO listed in [tool.pyright] extraPaths in the
+# root pyproject.toml, so this import resolves statically too and needs no
+# ignore. Before 3456 this comment claimed scripts/
 # was "deliberately absent" from that table; declaring the `scripts` module's
 # type gate required the opposite. Same correction in
 # tests/scripts/test_repair_wiped_metadata_files.py.
 import migrate_metadata_modules_to_files as migrate_mod
+import pytest
 from migrate_metadata_modules_to_files import (
-    FusedMemoryClient,
     _migrate_one_project,
+    call_tool_with_retry,
     main_async,
 )
-
-# The SIBLING script's copy of the same reply-classification contract, imported
-# only by the drift guard at the bottom of this file. Resolvable for the same
-# reason `migrate_metadata_modules_to_files` is: tests/scripts/conftest.py puts
-# scripts/ on sys.path at collection time. This is a SOURCE module, not a test
-# module — the "never import one test module from another" rule this file
-# records elsewhere is untouched.
-from repair_wiped_metadata_files import classify_reply
 
 # The repo root's conftest.py puts shared/src on sys.path for the whole suite,
 # so this needs no bootstrap of its own. Imported to assert the WRITTEN list
@@ -69,114 +48,15 @@ from repair_wiped_metadata_files import classify_reply
 # rather than against a literal transcribed into this file — a transcription
 # would keep passing if the charter moved underneath it.
 from shared.locking import directory_locks
+from shared.mcp_session import (
+    MCP_PROTOCOL_VERSION,
+    McpCallError,
+    McpFailureKind,
+    McpToolSession,
+)
+from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 
-
-def _record_handshake(client: Any) -> list[dict]:
-    """Run ``_initialize`` against a stubbed ``_post`` and return the payloads.
-
-    NO SERVER, NO SOCKET, NO TRANSPORT. ``_initialize`` only ever calls
-    ``self._post``, which is replaced here on the INSTANCE (an instance
-    attribute shadows the class's method), so the real ``_post`` — and its
-    ``assert self._client is not None`` — never runs. The client is constructed
-    directly rather than via ``async with``, so ``__aenter__``, the only thing
-    that builds an ``httpx.AsyncClient``, never fires either.
-
-    Returning the raw JSON-RPC payloads makes the handshake itself observable,
-    which is what lets the seam be asserted on behaviour rather than on source
-    text.
-
-    DELIBERATELY A TWIN of the helper in
-    tests/scripts/test_repair_wiped_metadata_files.py rather than a shared
-    import: importing one test module from another couples their collection, and
-    a two-caller double does not belong in a conftest.py that ~20 unrelated
-    modules in this directory also load.
-
-    THE COPIES NEVER STRADDLE A SINGLE ASSERTION, which is what makes the
-    duplication safe rather than merely cheap. Each file's tests record only
-    through their own copy — the cross-client comparison over there
-    (``test_repair_handshake_is_the_parents_with_only_the_name_substituted``)
-    records BOTH clients through that file's copy — so the two drifting apart
-    cannot silently change what any test means.
-    """
-    posts: list[dict] = []
-
-    async def _fake_post(payload: dict) -> dict:
-        posts.append(payload)
-        return {}
-
-    client._post = _fake_post
-    asyncio.run(client._initialize())
-    return posts
-
-
-def test_initialize_honours_a_subclass_client_name():
-    """THE SEAM: a subclass sets ``_client_name`` and the handshake follows it.
-
-    This is the whole point of task 3437. Before it, the only way for a subclass
-    to change one leaf of the handshake was to restate all of it, which is a
-    silent-drift clone: bump the parent's ``protocolVersion`` and the copy keeps
-    handshaking with the stale one, with nothing going red.
-
-    The name has to reach the WIRE, not merely sit on the class — fused-memory
-    reads ``clientInfo.name`` off the initialize params to derive the ``agent_id``
-    it files a write under, so an attribute the handshake ignores would attribute
-    nothing. Hence asserting on the recorded payload rather than on the attribute.
-    """
-
-    class _Named(FusedMemoryClient):
-        _client_name = 'some-other-tool'
-
-    posts = _record_handshake(_Named('http://127.0.0.1:9'))
-
-    assert posts[0]['method'] == 'initialize'
-    assert posts[0]['params']['clientInfo']['name'] == 'some-other-tool'
-
-
-def test_initialize_defaults_to_migrate_metadata():
-    """THE NON-REGRESSION HALF: an un-overridden client is still the migration.
-
-    The seam must not change what THIS script puts on the wire. Its own writes
-    are filed under ``agent_id='migrate-metadata'`` — a string that is already
-    recorded in the journal of every project it has been run against — so a
-    refactor that quietly renamed it would retroactively split one tool's history
-    across two identities.
-
-    Pinned on a bare ``FusedMemoryClient`` so the default lives at the class
-    surface, not inside ``_initialize``: a future reader looking for what to
-    override sees the documented attribute, and this test fails if the default is
-    ever moved or renamed out from under it.
-    """
-    posts = _record_handshake(FusedMemoryClient('http://127.0.0.1:9'))
-
-    assert posts[0]['params']['clientInfo']['name'] == 'migrate-metadata'
-
-
-def test_initialize_posts_both_steps_of_the_mcp_handshake():
-    """A dropped ``notifications/initialized`` is a real defect. Pin the steps.
-
-    MCP requires that second post before any ``tools/call`` is accepted. Lose it
-    and ``_initialize`` still returns cleanly — the failure surfaces later, as
-    every subsequent call being refused by a live server — so nothing else in
-    this file's stubbed, serverless setup would notice.
-
-    ONLY THE TWO METHOD NAMES ARE PINNED, deliberately. This does not assert the
-    ``protocolVersion``, the capabilities block or the ``clientInfo.version``:
-    those literals exist nowhere but the one implementation this file tests, so
-    restating them here cannot detect a defect — there is no second source of
-    truth for them to disagree with — while still going red on a legitimate
-    protocol bump. That is a pure change-detector: false positives, no true
-    positives. It is also the same objection that deleted 3329's source-scraping
-    guard at 57eb02b53f, one abstraction level up.
-
-    Drift between the parent and the repair client is guarded where it is
-    genuinely observable, by
-    ``test_repair_handshake_is_the_parents_with_only_the_name_substituted``,
-    which compares the two clients' RECORDED payloads against each other and
-    needs no literal from this file.
-    """
-    posts = _record_handshake(FusedMemoryClient('http://127.0.0.1:9'))
-
-    assert [p['method'] for p in posts] == ['initialize', 'notifications/initialized']
+pytestmark = pytest.mark.medium
 
 
 # ---------------------------------------------------------------------------
@@ -185,19 +65,17 @@ def test_initialize_posts_both_steps_of_the_mcp_handshake():
 
 
 class _CannedProject:
-    """Serverless double for :func:`_migrate_one_project`'s one collaborator.
+    """The fake task store behind :func:`_migrate_one_project`'s one collaborator.
 
-    ``_migrate_one_project`` touches its client through exactly one method —
-    ``call_tool`` — so the double replaces that and nothing else. No ``_post``,
-    no ``httpx.AsyncClient``, no socket: this is not a subclass of
-    :class:`FusedMemoryClient` with a stubbed transport, because subclassing
-    would drag in the handshake the first group of tests already covers and
-    couple these assertions to it.
+    :meth:`answer` is the store's sync tool handler: ``StubMcpServer(tools=
+    project.answer)`` serves it over a real socket for the ``main_async``
+    tests, where a raise becomes an ``isError`` reply. :meth:`call_tool` is a
+    thin async face over it for the direct ``_migrate_one_project`` tests,
+    which need no socket.
 
     DELIBERATELY A LOCAL DOUBLE, not a conftest fixture. tests/scripts/
     conftest.py is loaded by ~30 unrelated modules in this directory, and a
-    double that models ONE script's two tool calls has no business there — the
-    same reasoning :func:`_record_handshake` records for its own duplication.
+    double that models ONE script's two tool calls has no business there.
 
     ``update_reply`` is a callable rather than a value so a test can vary the
     reply per task (task 4528 step 7 needs one task rejected and its neighbour
@@ -209,17 +87,20 @@ class _CannedProject:
         self.updates: list[dict] = []
         self._update_reply = update_reply or (lambda args: {'success': True})
 
-    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
+    def answer(self, name: str, arguments: Mapping[str, Any]) -> Any:
         if name == 'get_tasks':
             return {'tasks': self._tasks}
         if name == 'update_task':
-            self.updates.append(arguments)
+            self.updates.append(dict(arguments))
             return self._update_reply(arguments)
         raise AssertionError(f'unexpected tool call: {name}')
 
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> Any:
+        return self.answer(name, arguments)
+
 
 def _run(client: Any, *, dry_run: bool = False, project_root: str = '/p') -> Any:
-    """Drive one migration pass. ``asyncio.run``, matching :func:`_record_handshake`."""
+    """Drive one migration pass against *client*, in-process."""
     return asyncio.run(_migrate_one_project(client, project_root, dry_run=dry_run))
 
 
@@ -351,50 +232,78 @@ def test_the_write_drops_done_provenance_and_preserves_every_other_key():
     }
 
 
-class _CannedServer:
-    """Stand in for the ``FusedMemoryClient`` CLASS so ``main_async`` can be driven.
+def _main_args(server_url: str, *, dry_run: bool = False, project_roots: list[str] | None = None) -> argparse.Namespace:
+    return argparse.Namespace(server_url=server_url, dry_run=dry_run, project_roots=project_roots)
 
-    ``main_async`` builds its client with ``async with FusedMemoryClient(url)``,
-    so the seam for a serverless end-to-end test is the class name in the
-    module namespace, not the instance. This object is callable (standing in for
-    the constructor) and is its own async context manager, yielding the one
-    double every root then shares — :class:`_CannedProject` or, since the
-    amendment pass, :class:`_UnreadableProject`.
 
-    Driving the REAL ``main_async`` rather than re-deriving its arithmetic here
-    is the point: the per-project line and the ``---- summary ----`` totals are
-    the operator-facing surface this task has to change, and a test that
-    recomputed them from the returned counts could not see them go wrong.
+def _run_main(client: Any, *, dry_run: bool = False) -> int:
+    """Drive the REAL ``main_async`` end to end against *client*, one project root.
+
+    *client*'s ``answer`` is served by a real-socket StubMcpServer, so the
+    script builds its own MCP session and nothing is patched. Driving
+    ``main_async`` rather than re-deriving its arithmetic here is the point:
+    the per-project line and the ``---- summary ----`` totals are the
+    operator-facing surface, and a test that recomputed them from the returned
+    counts could not see them go wrong.
+    """
+    with StubMcpServer(stateful=False, tools=client.answer) as server:
+        return asyncio.run(main_async(_main_args(server.url, dry_run=dry_run, project_roots=['/p'])))
+
+
+def _initializes(server: StubMcpServer) -> list[dict]:
+    return [r.body for r in server.requests if isinstance(r.body, dict) and r.body.get('method') == 'initialize']
+
+
+def test_main_handshakes_once_with_the_shared_protocol_under_its_own_name():
+    """The migration's writes stay filed under ``migrate-metadata``.
+
+    The protocol version is the shared client's: no hand-written
+    ``protocolVersion`` survives in this script.
+    """
+    project = _CannedProject([_task('ok', modules=['scripts/a.py'])])
+
+    with StubMcpServer(stateful=False, tools=project.answer) as server:
+        rc = asyncio.run(main_async(_main_args(server.url, project_roots=['/p'])))
+        initializes = _initializes(server)
+
+    assert rc == 0
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == 'migrate-metadata'
+    assert _written(project, 'ok')['files'] == ['scripts/a.py']
+
+
+def test_an_is_error_write_is_counted_failed_named_and_exits_nonzero(capsys):
+    """B9 for this script: a write the server answers with ``isError`` is a failure.
+
+    The handler raises, which the stub answers as an ``isError`` envelope with
+    no ``error`` key inside the payload; the shared client raises it as a
+    TOOL_ERROR, so it can never reach a success tally.
     """
 
-    def __init__(self, project: Any) -> None:
-        self._project = project
+    def refuse(args: Mapping[str, Any]) -> dict:
+        raise ValueError('argument validation failed')
 
-    def __call__(self, server_url: str) -> _CannedServer:
-        return self
+    rc = _run_main(_CannedProject([_task('r1', modules=['scripts/a.py'])], update_reply=refuse))
 
-    async def __aenter__(self) -> Any:
-        return self._project
+    assert rc != 0
+    out = capsys.readouterr()
+    assert 'failed: 1' in out.out.split('---- summary ----')[1]
+    assert 'copied: 0' in out.out.split('---- summary ----')[1]
+    assert 'r1' in out.err
 
-    async def __aexit__(self, *exc: Any) -> None:
-        return None
 
+def test_without_project_roots_the_known_project_roots_are_read(monkeypatch):
+    """``DASHBOARD_KNOWN_PROJECT_ROOTS`` names the roots, entries stripped, in order."""
+    monkeypatch.setenv('DASHBOARD_KNOWN_PROJECT_ROOTS', 'a, b')
+    project = _CannedProject([])
 
-def _run_main(monkeypatch: Any, client: Any, *, dry_run: bool = False) -> int:
-    """Drive ``main_async`` end to end against *client*, one project root.
+    with StubMcpServer(stateful=False, tools=project.answer) as server:
+        rc = asyncio.run(main_async(_main_args(server.url)))
+        read = [args['project_root'] for args in server.tool_call_arguments('get_tasks')]
 
-    ``client: Any`` for the same reason :func:`_run` above takes ``Any``, and it
-    is not laziness: the two doubles that drive this — :class:`_CannedProject`
-    and :class:`_UnreadableProject` — deliberately share no base class, and the
-    production function underneath declares its parameter NOMINALLY
-    (``client: FusedMemoryClient``), so no structural type admits either one.
-    This was annotated ``_CannedProject`` when that was the only double; the
-    amendment pass added the second and the type gate caught the stale name.
-    """
-    monkeypatch.setattr(migrate_mod, 'FusedMemoryClient', _CannedServer(client))
-    return asyncio.run(main_async(argparse.Namespace(
-        server_url='http://127.0.0.1:9', dry_run=dry_run, project_roots=['/p'],
-    )))
+    assert rc == 0
+    assert read == ['a', 'b']
 
 
 def _one_of_each() -> _CannedProject:
@@ -447,7 +356,7 @@ def test_the_outcome_is_decided_by_the_sanitized_result_not_by_files_alone():
     assert (counts.copied, counts.sanitized_empty) == (1, 1)
 
 
-def test_the_per_project_line_and_the_summary_both_name_sanitized_empty(monkeypatch, capsys):
+def test_the_per_project_line_and_the_summary_both_name_sanitized_empty(capsys):
     """The count has to reach the OPERATOR, not just the return value.
 
     The PR's before/after table is transcribed from this stdout, and the run
@@ -459,7 +368,7 @@ def test_the_per_project_line_and_the_summary_both_name_sanitized_empty(monkeypa
     ``main_async`` — the per-root line and the aggregate — and a fix that
     updated one and not the other is exactly the plausible half-done change.
     """
-    _run_main(monkeypatch, _one_of_each())
+    _run_main(_one_of_each())
 
     out = capsys.readouterr().out
     per_project, summary = out.split('---- summary ----')
@@ -549,7 +458,7 @@ def test_merge_deferred_is_processed_and_never_skipped():
     assert counts.residual_by_status == {}
 
 
-def test_the_residual_counts_reach_the_per_project_line_and_the_summary(monkeypatch, capsys):
+def test_the_residual_counts_reach_the_per_project_line_and_the_summary(capsys):
     """The by-status numbers have to be READ OFF the run, not reconstructed later.
 
     The run evidence committed with this migration records residual carriers
@@ -558,7 +467,7 @@ def test_the_residual_counts_reach_the_per_project_line_and_the_summary(monkeypa
     byte-comparable reports — an unordered dict repr would make the evidence
     file churn for no reason and defeat a diff.
     """
-    _run_main(monkeypatch, _CannedProject([
+    _run_main(_CannedProject([
         _terminal('d1', 'done', modules=['a/b.py']),
         _terminal('d2', 'done', modules=['c/']),
         _terminal('c1', 'cancelled', modules=['e/f.py']),
@@ -572,13 +481,10 @@ def test_the_residual_counts_reach_the_per_project_line_and_the_summary(monkeypa
     assert 'cancelled=1' in summary and 'done=2' in summary
 
 
-# The reply shapes THIS SCRIPT'S OWN TRANSPORT can actually deliver for a
-# rejected write. Not hypothetical: `call_tool` raises only on a JSON-RPC-level
-# `error`, while a fused-memory tool rejection comes back as an ORDINARY reply
-# (`@mcp_tool_errors` converts every exception into one), and `_post` returns a
-# bare `{}` for a 202 or an empty body. scripts/repair_wiped_metadata_files.py:
-# 405-450 cites this module's `_post` (:89-90) and `call_tool` (:126) by line
-# number as the source of the reachable `{}`.
+# Tool replies that are not a successful write. A fused-memory tool rejection
+# comes back as an ORDINARY reply (`@mcp_tool_errors` converts every exception
+# into one), so these reach the classifier rather than raising, and
+# `shared.mcp_envelope.write_failure_reason` must refuse each.
 REJECTION_REPLIES = [
     # A lock_charter_error, the gate this whole migration collides with: an
     # `error` marker and no `success` key at all.
@@ -588,61 +494,19 @@ REJECTION_REPLIES = [
     'not a dict at all',
 ]
 
-#: The two shapes the TRANSPORT stamps rather than the tool body — kept in
-#: their own vector because they entered this predicate later than the four
-#: above and are the shapes the sibling script's classifier USED to accept
-#: (task 4608 closed that by delegation; see the drift guard at the bottom of
-#: this file). Both are NON-EMPTY dicts with no `error` and no `success` key,
-#: so before these checks existed they reached the success branch: a silent
-#: success inside the very predicate added to abolish silent successes.
-TRANSPORT_REJECTION_REPLIES = [
-    # `call_tool`'s not-JSON fallback. FastMCP-level failures that never enter
-    # an `@mcp_tool_errors`-decorated body — argument validation, the
-    # `_install_safe_tool_wrapper` backstop — stringify exactly like this.
-    {migrate_mod.RAW_REPLY_KEY: 'Error calling tool update_task: boom'},
-    # The MCP envelope's own `isError` flag, which `call_tool` stamps on.
-    {migrate_mod.MCP_IS_ERROR_KEY: True, 'id': '9'},
+#: Answers the shared client RAISES rather than returns: an ``isError``
+#: envelope (FastMCP-level failures that never enter an
+#: ``@mcp_tool_errors``-decorated body, such as argument validation) and a
+#: reply that carries no readable payload. They are counted as failures by the
+#: write's except arm, never by the classifier.
+CLIENT_REFUSALS = [
+    McpCallError(McpFailureKind.TOOL_ERROR, 'MCP tool update_task reply refused (IS_ERROR): boom'),
+    McpCallError(McpFailureKind.REPLY_SHAPE, 'MCP tool update_task reply is not a dict: []'),
 ]
 
 
 def _reply_ids() -> list[str]:
     return ['lock_charter_error', 'success_false', 'empty_dict', 'non_dict']
-
-
-def _transport_reply_ids() -> list[str]:
-    return ['raw_unparsed_text', 'mcp_is_error_flag']
-
-
-#: What the SIBLING's second axis must say about each vector above, keyed by
-#: the ids from :func:`_reply_ids` / :func:`_transport_reply_ids`.
-#:
-#: WHY THIS EXISTS. `write_failure_reason` returns a bare `str | None` and has
-#: no need of an `answered` axis, so `classify_reply` RE-SPELLS two of this
-#: predicate's probes — `bool(reply.get('error'))` and
-#: `not reply.get('success', True)` — to compute it. That re-spelling is the
-#: one fragment of the old transcribed twin the delegation could not remove,
-#: and the `.ok` guards below cannot see it drift: they compare only the first
-#: axis. So the expectation is carried per vector here and asserted alongside
-#: `.ok`. If a change to THIS module's marker set — a new structured rejection
-#: key, a narrowed falsy-`success` rule — should have moved `answered`, one of
-#: these goes red, instead of silently shifting `repair_project`'s
-#: SKIP_MISSING-vs-FAILED_LIVE_READ split
-#: (scripts/repair_wiped_metadata_files.py::repair_project). The divergence
-#: direction happens to be fail-safe today; that is luck, not construction, and
-#: this is the construction.
-#:
-#: THE RULE BEING PINNED: True means the server EXPLAINED ITSELF with an
-#: explicit `error` / falsy `success` marker. False means it said nothing
-#: usable — an empty or non-dict reply, or one wearing only a TRANSPORT stamp,
-#: which is the envelope talking rather than the tool body's verdict.
-EXPECTED_ANSWERED = {
-    'lock_charter_error': True,
-    'success_false': True,
-    'empty_dict': False,
-    'non_dict': False,
-    'raw_unparsed_text': False,
-    'mcp_is_error_flag': False,
-}
 
 
 def test_a_rejected_write_is_counted_as_a_failure_not_as_a_migration():
@@ -657,12 +521,7 @@ def test_a_rejected_write_is_counted_as_a_failure_not_as_a_migration():
     present in ``failed``: double-counting it would keep the copied/dropped
     figures wrong in exactly the direction that hides the problem.
     """
-    cases = list(zip(
-        REJECTION_REPLIES + TRANSPORT_REJECTION_REPLIES,
-        _reply_ids() + _transport_reply_ids(),
-        strict=True,
-    ))
-    for reply, name in cases:
+    for reply, name in zip(REJECTION_REPLIES, _reply_ids(), strict=True):
         client = _CannedProject(
             [_task('r1', modules=['scripts/a.py'])],
             update_reply=lambda args, _r=reply: _r,
@@ -672,6 +531,21 @@ def test_a_rejected_write_is_counted_as_a_failure_not_as_a_migration():
 
         assert counts.failed == 1, name
         assert (counts.copied, counts.sanitized_empty, counts.dropped) == (0, 0, 0), name
+
+
+def test_a_write_the_client_refuses_is_counted_as_a_failure_and_tried_once():
+    """An ``isError`` or unreadable answer raises; it is a failure, never retried."""
+    for refusal in CLIENT_REFUSALS:
+        def refuse(args: Mapping[str, Any], _e: McpCallError = refusal) -> dict:
+            raise _e
+
+        client = _CannedProject([_task('r1', modules=['scripts/a.py'])], update_reply=refuse)
+
+        counts = _run(client)
+
+        assert counts.failed == 1, refusal.kind
+        assert (counts.copied, counts.sanitized_empty, counts.dropped) == (0, 0, 0), refusal.kind
+        assert len(client.updates) == 1, refusal.kind
 
 
 def test_a_rejected_write_is_named_on_stderr(capsys):
@@ -735,7 +609,7 @@ def test_a_success_shaped_reply_with_no_success_key_still_counts():
     assert (counts.failed, counts.copied) == (0, 1)
 
 
-def test_a_nonzero_failed_total_makes_the_process_exit_nonzero(monkeypatch, capsys):
+def test_a_nonzero_failed_total_makes_the_process_exit_nonzero(capsys):
     """A partly-rejected run must not be mistakable for a clean one at the shell.
 
     ``main_async``'s return value becomes the process exit status. A migration
@@ -747,11 +621,11 @@ def test_a_nonzero_failed_total_makes_the_process_exit_nonzero(monkeypatch, caps
         [_task('r1', modules=['scripts/a.py'])],
         update_reply=lambda args: {'error': 'rejected'},
     )
-    assert _run_main(monkeypatch, rejected) != 0
+    assert _run_main(rejected) != 0
     assert 'failed: 1' in capsys.readouterr().out.split('---- summary ----')[1]
 
     clean = _CannedProject([_task('ok', modules=['scripts/a.py'])])
-    assert _run_main(monkeypatch, clean) == 0
+    assert _run_main(clean) == 0
 
 
 #: One canned task per outcome, with the ACTION LABEL and RESULTING FILES the
@@ -1016,12 +890,15 @@ class _UnreadableProject:
         self._reply = reply
         self.updates: list[dict] = []
 
-    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> Any:
+    def answer(self, name: str, arguments: Mapping[str, Any]) -> Any:
         if name != 'get_tasks':
             raise AssertionError(f'unreadable root must not reach {name}')
         if self._raises is not None:
             raise self._raises
         return self._reply
+
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> Any:
+        return self.answer(name, arguments)
 
 
 def test_a_root_whose_read_raises_is_counted_as_read_failed(capsys):
@@ -1033,31 +910,32 @@ def test_a_root_whose_read_raises_is_counted_as_read_failed(capsys):
     root the script never managed to read is otherwise indistinguishable from a
     root that is genuinely finished.
 
-    ``RuntimeError`` rather than a transport error so the retry ladder does not
+    A TOOL_ERROR rather than a TRANSPORT failure so the retry ladder does not
     fire: the retry path has its own tests below.
     """
-    counts = _run(_UnreadableProject(raises=RuntimeError('connection refused')))
+    refusal = McpCallError(McpFailureKind.TOOL_ERROR, 'MCP tool get_tasks reply refused (IS_ERROR): connection refused')
+    counts = _run(_UnreadableProject(raises=refusal))
 
     assert counts.read_failed == 1
     assert (counts.visited, counts.copied, counts.dropped, counts.failed) == (0, 0, 0, 0)
     err = capsys.readouterr().err
-    assert 'RuntimeError' in err
+    assert 'McpCallError' in err
     assert 'connection refused' in err
 
 
 def test_a_read_that_answers_with_no_task_list_is_also_read_failed():
     """The server ANSWERING uselessly is as unread as the server not answering.
 
-    Every shape here is one this script's own transport can deliver: a bare
-    ``{}`` from ``_post``'s 202/empty-body return, an error reply from
-    ``@mcp_tool_errors``, the ``_raw`` not-JSON fallback, and a non-dict. The
-    read is classified with the same predicate as the write, because the
-    question is the same one: does this reply carry a positive signal.
+    A bare ``{}``, an error reply from ``@mcp_tool_errors`` and a non-dict all
+    carry no task list. The read is classified with the same predicate as the
+    write, because the question is the same one: does this reply carry a
+    positive signal. An answer the shared client cannot read at all raises
+    instead, which :func:`test_a_root_whose_read_raises_is_counted_as_read_failed`
+    covers.
     """
     for reply, name in [
         ({}, 'empty dict'),
         ({'error': 'boom', 'error_type': 'TaskNotFoundError'}, 'error reply'),
-        ({migrate_mod.RAW_REPLY_KEY: 'Error calling tool get_tasks'}, 'raw text'),
         ('not a dict', 'non dict'),
     ]:
         counts = _run(_UnreadableProject(reply=reply))
@@ -1078,14 +956,14 @@ def test_an_empty_but_readable_project_is_not_a_read_failure():
     assert (counts.read_failed, counts.visited) == (0, 0)
 
 
-def test_a_read_failure_reaches_the_operator_and_the_exit_status(monkeypatch, capsys):
+def test_a_read_failure_reaches_the_operator_and_the_exit_status(capsys):
     """It has to be visible on the per-root line, in the summary, AND in ``$?``.
 
     A migration that could not read a root and still exited 0 will be recorded
     as a green run by anything driving it non-interactively — and the run
     evidence for this task is transcribed from precisely this stdout.
     """
-    rc = _run_main(monkeypatch, _UnreadableProject(raises=RuntimeError('nope')))
+    rc = _run_main(_UnreadableProject(raises=RuntimeError('nope')))
 
     assert rc != 0
     per_project, summary = capsys.readouterr().out.split('---- summary ----')
@@ -1098,18 +976,23 @@ def test_a_read_failure_reaches_the_operator_and_the_exit_status(monkeypatch, ca
 # ---------------------------------------------------------------------------
 
 
-def test_a_transport_failure_names_the_exception_class(monkeypatch, capsys):
-    """``httpx.ReadTimeout`` stringifies to ``''``. The class name is the whole message.
+def _timed_out() -> McpCallError:
+    """What the shared client raises when a call times out; its message names ``ReadTimeout``."""
+    return McpCallError(McpFailureKind.TRANSPORT, 'MCP tools/call failed after 1 attempts: ReadTimeout: ')
 
-    NOT HYPOTHETICAL: the live run of this migration lost four writes this way
-    and printed four bare ``update_task raised:`` lines with nothing after the
-    colon. The operator could not tell "retry it" from "escalate it" without
-    re-measuring by hand, which is exactly what had to happen.
+
+def test_a_transport_failure_names_the_exception_class(monkeypatch, capsys):
+    """A timeout must reach the operator by name, not as an empty message.
+
+    NOT HYPOTHETICAL: the live run of this migration lost four writes to
+    ``httpx.ReadTimeout``, which stringifies to ``''``, and printed four bare
+    ``update_task raised:`` lines with nothing after the colon. The operator
+    could not tell "retry it" from "escalate it" without re-measuring by hand.
     """
     monkeypatch.setattr(migrate_mod, 'CALL_RETRY_BACKOFF_S', 0)
 
     def _always_times_out(args: dict) -> dict:
-        raise httpx.ReadTimeout('')
+        raise _timed_out()
 
     counts = _run(_CannedProject(
         [_task('t1', modules=['scripts/a.py'])], update_reply=_always_times_out,
@@ -1135,7 +1018,7 @@ def test_a_transient_transport_failure_is_retried_rather_than_lost(monkeypatch):
     def _flaky(args: dict) -> dict:
         attempts.append(args)
         if len(attempts) < migrate_mod.CALL_RETRY_ATTEMPTS:
-            raise httpx.ReadTimeout('')
+            raise _timed_out()
         return {'success': True}
 
     client = _CannedProject(
@@ -1152,7 +1035,7 @@ def test_a_transient_transport_failure_is_retried_rather_than_lost(monkeypatch):
 def test_a_server_rejection_is_never_retried(monkeypatch):
     """A GUARD MUST NOT BE RETRIED INTO SUBMISSION — and structurally cannot be.
 
-    Only ``httpx.TransportError`` is retried, and a server-side rejection never
+    Only a TRANSPORT failure is retried, and a server-side rejection never
     raises at all: ``@mcp_tool_errors`` converts it into an ordinary reply. So a
     rejected write is attempted exactly ONCE, which is what keeps a retry
     ladder from turning a deterministic gate failure into N identical ones in
@@ -1171,193 +1054,70 @@ def test_a_server_rejection_is_never_retried(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Amendment pass: the transport must PRODUCE the shapes the classifier rejects.
+# call_tool_with_retry over the shared session, against a real socket.
 # ---------------------------------------------------------------------------
 
+# The handler's own cap: a failing run must never leave a stub thread blocked
+# past the test.
+_HANDLER_WAIT_CAP_SECONDS = 5.0
+_UPDATE_ARGS = {'id': '7', 'project_root': '/p', 'metadata': '{}', 'metadata_mode': 'replace'}
 
-def _call_tool_against(result: dict) -> Any:
-    """Drive the REAL client over an ``httpx.MockTransport`` that answers the tool call with *result*.
 
-    No socket, as ever: the handshake posts get an empty 202.
+def _first_call_blocks(release: threading.Event):
+    """A tools handler whose first call waits on *release*; every later one answers at once."""
+    seen: list[str] = []
+    lock = threading.Lock()
+
+    def tools(name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        with lock:
+            seen.append(name)
+            first = len(seen) == 1
+        if first:
+            release.wait(_HANDLER_WAIT_CAP_SECONDS)
+        return {'id': '7', 'status': 'pending'}
+
+    return tools
+
+
+async def _retry_once_entered(server_url: str, name: str, arguments: dict, *, timeout: float | None) -> dict:
+    async with McpToolSession(server_url, client_name='migrate-metadata') as session:
+        return await call_tool_with_retry(session, name, arguments, timeout=timeout)
+
+
+@pytest.mark.timing(reason='a per-call timeout that expires is the transport failure being retried')
+def test_a_timed_out_call_is_retried_under_one_client_op_id(monkeypatch, capsys):
+    """The live run's ``ReadTimeout`` losses, absorbed over the real shared session.
+
+    The retried write carries the SAME ``client_op_id`` on every attempt:
+    the session mints a fresh key per call, so a retry above it must mint its
+    own once, or the server cannot recognise the second attempt as a replay.
     """
+    monkeypatch.setattr(migrate_mod, 'CALL_RETRY_BACKOFF_S', 0)
+    release = threading.Event()
+    try:
+        with StubMcpServer(stateful=False, tools=_first_call_blocks(release)) as server:
+            reply = asyncio.run(_retry_once_entered(server.url, 'update_task', dict(_UPDATE_ARGS), timeout=0.5))
+            err = capsys.readouterr().err
+            release.set()
+            sent = server.tool_call_arguments('update_task')
+    finally:
+        release.set()
 
-    def answer(request: httpx.Request) -> httpx.Response:
-        if json.loads(request.content).get('method') == 'tools/call':
-            return httpx.Response(200, json=result)
-        return httpx.Response(202)
-
-    async def call() -> Any:
-        transport = httpx.MockTransport(answer)
-        async with FusedMemoryClient('http://127.0.0.1:9', transport=transport) as client:
-            return await client.call_tool('update_task', {})
-
-    return asyncio.run(call())
-
-
-def test_call_tool_marks_an_unparseable_text_reply_instead_of_swallowing_it():
-    """The classifier can only reject ``_raw`` if the transport still produces it.
-
-    Pinned end to end — the transport's fallback and the classifier's verdict —
-    because the two halves are what make the hole closed: a reply the script
-    cannot parse must arrive at the classifier wearing a marker, and the
-    classifier must call that marker a failure.
-    """
-    reply = _call_tool_against({'result': {'content': [
-        {'type': 'text', 'text': 'Error calling tool update_task: boom'},
-    ]}})
-
-    assert reply[migrate_mod.RAW_REPLY_KEY].startswith('Error calling tool')
-    assert migrate_mod.write_failure_reason(reply) is not None
+    assert reply == {'id': '7', 'status': 'pending'}
+    assert len([line for line in err.splitlines() if '[retry] update_task attempt 1/' in line]) == 1
+    assert len(sent) == 2
+    [op_id] = {arguments.get('client_op_id') for arguments in sent}
+    assert isinstance(op_id, str) and op_id
 
 
-def test_call_tool_propagates_the_mcp_is_error_flag():
-    """``isError`` lives on the ENVELOPE, so a successful-looking payload can carry it.
+def test_an_is_error_answer_is_raised_after_one_attempt(monkeypatch):
+    """A refusal is the server's verdict, so it is never retried into submission."""
+    monkeypatch.setattr(migrate_mod, 'CALL_RETRY_BACKOFF_S', 0)
 
-    FastMCP sets it for failures that never enter an ``@mcp_tool_errors``-
-    decorated body at all — argument validation, the
-    ``_install_safe_tool_wrapper`` backstop — and those payloads have no
-    ``error`` key inside them. Discarding the flag left the classifier
-    structurally unable to see that whole class.
-    """
-    reply = _call_tool_against({'result': {
-        'isError': True,
-        'structuredContent': {'id': '9', 'status': 'pending'},
-    }})
+    with StubMcpServer(stateful=False, answer=StubAnswer.IS_ERROR) as server:
+        with pytest.raises(McpCallError) as excinfo:
+            asyncio.run(_retry_once_entered(server.url, 'update_task', dict(_UPDATE_ARGS), timeout=None))
+        sent = server.tool_call_arguments('update_task')
 
-    assert reply[migrate_mod.MCP_IS_ERROR_KEY] is True
-    assert migrate_mod.write_failure_reason(reply) is not None
-
-
-def test_call_tool_leaves_an_ordinary_success_reply_unmarked():
-    """THE POSITIVE CONTROL: neither marker appears on a clean reply."""
-    reply = _call_tool_against({'result': {
-        'structuredContent': {'id': '9', 'status': 'pending'},
-    }})
-
-    assert reply == {'id': '9', 'status': 'pending'}
-    assert migrate_mod.write_failure_reason(reply) is None
-
-
-def test_clip_passes_a_str_through_unquoted_and_reprs_everything_else():
-    '''THE CANONICAL PIN for `_clip`'s one surprising rule — kept HERE, where it lives.
-
-    `_clip` is this module's, so its operator-facing wording is pinned in this
-    module's tests. The sibling script INHERITS that wording through
-    :func:`write_failure_reason` (scripts/repair_wiped_metadata_files.py::
-    classify_reply delegates to it), and its own truth table deliberately
-    asserts only the COMPONENTS — type named, value present, not `repr`-quoted
-    — so a reword made entirely in THIS file can never turn a test red over
-    there. One place owns the prose; the other owns the decision.
-
-    THE RULE: a `str` goes through AS-IS, everything else through `repr`. That
-    is what makes a non-dict `str` reply read `... str: boom` rather than
-    `... str: 'boom'` — the single wording change task 4608's delegation
-    brought to the repair side, accepted rather than worked around because
-    nothing parses this text and an operator staring at a stringified HTML
-    error page does not need it quoted.
-    '''
-    assert migrate_mod._clip('boom') == 'boom'
-    assert migrate_mod._clip(None) == 'None'
-    assert migrate_mod._clip(['a']) == "['a']"
-
-    # End to end: the wording the predicate actually hands the operator, which
-    # is what the sibling's component assertions are the loose counterpart of.
-    assert migrate_mod.write_failure_reason('boom') == (
-        'server reply was not a dict: str: boom'
-    )
-
-    # The truncation `_clip` exists for, asserted so the pass-through pin above
-    # cannot be read as "the value always survives whole": an unreadable reply
-    # can be an entire HTML error page, and a failure line that scrolls the
-    # real ones off the terminal is its own kind of silence.
-    clipped = migrate_mod._clip('x' * 300)
-    assert clipped.endswith('…')
-    assert len(clipped) == 201
-
-
-# ---------------------------------------------------------------------------
-# Amendment pass: drift guard against the sibling script's copy.
-# ---------------------------------------------------------------------------
-
-
-def test_the_two_reply_classifiers_agree_on_every_shared_shape():
-    """DRIFT GUARD. ``write_failure_reason`` is the one implementation.
-
-    ``scripts/repair_wiped_metadata_files.py::classify_reply`` used to be a
-    TRANSCRIBED TWIN — the same four load-bearing checks in the same order,
-    with the same ``error_type`` naming and the same falsy-``success`` rule.
-    Task 4608 deduplicated them: it now DELEGATES to this function and wraps
-    the ``str | None`` in its own ``ReplyVerdict``. Delegation runs in that
-    direction and not the reverse because repair imports
-    :class:`FusedMemoryClient` FROM this script's module — importing
-    ``classify_reply`` back would make this base module depend on its
-    subclass's module.
-
-    So this no longer guards a second copy of the cascade; it guards the
-    WRAPPER, which is still repair-side code that could short-circuit ahead of
-    the delegate or mis-map its result. Feed the shared vector through both,
-    assert the verdicts match. Without it, the wrapper can move and nothing
-    goes red. It is also the STABLE CONTROL for task 4608's own change: these
-    shapes were never the drift, so this test stays green throughout.
-
-    BOTH AXES, not just ``ok``. The wrapper still re-spells two of this
-    predicate's probes to compute ``answered`` — the one fragment of the old
-    transcribed twin delegation could not remove — and a guard that compared
-    only ``ok`` would let that fragment drift out from under
-    ``repair_project``'s SKIP_MISSING-vs-FAILED_LIVE_READ split with nothing
-    going red. The per-vector expectations live in :data:`EXPECTED_ANSWERED`.
-    """
-    # A vector added later must DECLARE its `answered` expectation rather than
-    # silently opting out of the second axis by not appearing in the table.
-    assert set(EXPECTED_ANSWERED) == set(_reply_ids() + _transport_reply_ids())
-
-    for reply, name in zip(REJECTION_REPLIES, _reply_ids(), strict=True):
-        assert migrate_mod.write_failure_reason(reply) is not None, name
-        verdict = classify_reply(reply)
-        assert verdict.ok is False, name
-        assert verdict.answered is EXPECTED_ANSWERED[name], name
-
-    for reply in [{'success': True}, {'id': '9', 'status': 'pending'}]:
-        assert migrate_mod.write_failure_reason(reply) is None, reply
-        verdict = classify_reply(reply)
-        assert verdict.ok is True, reply
-        # A reply this predicate accepts is by construction one the server
-        # answered; the wrapper's success arm must not claim otherwise.
-        assert verdict.answered is True, reply
-
-
-def test_the_two_classifiers_now_agree_on_the_transport_stamped_shapes_too():
-    """The drift the guard above could not fix, now closed — and kept red-able.
-
-    This script's classifier used to be STRICTLY STRICTER than the sibling's:
-    it rejects the two transport-stamped shapes, and ``classify_reply``
-    accepted them, so a script that repairs LIVE task metadata reported both as
-    a repair that never happened. That divergence was pinned here as an
-    executable fact rather than left implicit, precisely so the follow-up would
-    have to flip it instead of changing behaviour silently.
-
-    Task 4608 is that follow-up: ``classify_reply`` now delegates to
-    :func:`write_failure_reason`, so the hole closed by construction and these
-    assertions flipped.
-
-    The vector is KEPT rather than folded into the agreement guard above,
-    because these are the shapes that WERE the hole: this is the executable
-    record that both of them reach the sibling's classifier as FAILURES. A
-    future author who "simplifies" the delegation back into a transcribed copy
-    goes red here as well as in that script's own structural delegation guard
-    (tests/scripts/test_repair_wiped_metadata_files.py::
-    test_classify_reply_delegates_to_the_migrations_predicate_rather_than_restating_it).
-    """
-    for reply, name in zip(
-        TRANSPORT_REJECTION_REPLIES, _transport_reply_ids(), strict=True,
-    ):
-        assert migrate_mod.write_failure_reason(reply) is not None, name
-        verdict = classify_reply(reply)
-        # The closed hole, asserted: the sibling rejects these too now.
-        assert verdict.ok is False, name
-        # And on the SECOND axis, which the delegate does not compute: a
-        # transport stamp is the envelope talking, not the server explaining
-        # itself, so neither shape may be read as an answer. See
-        # :data:`EXPECTED_ANSWERED` for why this is asserted rather than left
-        # to the wrapper's re-spelled probes.
-        assert verdict.answered is EXPECTED_ANSWERED[name], name
+    assert excinfo.value.kind is McpFailureKind.TOOL_ERROR
+    assert len(sent) == 1

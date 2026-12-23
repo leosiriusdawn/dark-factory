@@ -5,7 +5,7 @@ Task 3816, PRD ``plans/scheduler-dispatch-scoring-and-lock-layer-prd.md`` §C1
 and CONSUMED by the orchestrator scheduler's age term (task beta) and the
 watchdog idle clock (task delta); this file owns the producer side.
 
-Three layers, deliberately separated:
+The layers, deliberately separated:
 
 * :class:`TestStampPendingSinceTransitionTable` drives the pure helper
   ``stamp_pending_since`` with no database at all — the full C1 transition
@@ -15,19 +15,26 @@ Three layers, deliberately separated:
   (PRD :496-498).
 * :class:`TestPendingSinceBatchIdentity` drives the interceptor's CSV branch,
   the shape ``commit_planning`` uses.
+* :class:`TestAnchorlessPendingRepair` opens a real store file a schema step
+  behind and reads it back with plain sqlite: the one-shot v6 -> v7 repair.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
+import sqlite3
 from datetime import datetime, timedelta
 from unittest.mock import create_autospec
 
 import pytest
 import pytest_asyncio
+from _task_store_shapes import full_store
+from shared.project_layout import tasks_db
 from shared.task_statuses import TaskStatus
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.sqlite_task_backend import (
     _MACHINE_AUTHORED_METADATA_KEYS,
@@ -410,10 +417,10 @@ class TestPendingSinceThroughStatusWriters:
         assert original is not None
 
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.IN_PROGRESS, project_root=project_root
+            str(dto['id']), TaskStatus.IN_PROGRESS, project_root=project_root, actor=ActorClass.HUMAN
         )
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.PENDING, project_root=project_root
+            str(dto['id']), TaskStatus.PENDING, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert await self._anchor(backend, project_root, dto['id']) == original
 
@@ -440,10 +447,11 @@ class TestPendingSinceThroughStatusWriters:
             (blocked, TaskStatus.BLOCKED),
         ):
             await backend.set_task_status(
-                str(task['id']), away, project_root=project_root
+                str(task['id']), away, project_root=project_root, actor=ActorClass.HUMAN
             )
             await backend.set_task_status(
-                str(task['id']), TaskStatus.PENDING, project_root=project_root
+                str(task['id']), TaskStatus.PENDING, project_root=project_root,
+                actor=ActorClass.HUMAN, reopen_reason='return to pending',
             )
 
         after_cancel = await self._anchor(backend, project_root, cancelled['id'])
@@ -467,7 +475,7 @@ class TestPendingSinceThroughStatusWriters:
         original = await self._anchor(backend, project_root, dto['id'])
 
         await backend.set_task_status(
-            str(dto['id']), exit_status, project_root=project_root
+            str(dto['id']), exit_status, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert await self._anchor(backend, project_root, dto['id']) == original
 
@@ -483,11 +491,11 @@ class TestPendingSinceThroughStatusWriters:
         assert await self._anchor(backend, project_root, dto['id']) is None
 
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.IN_PROGRESS, project_root=project_root
+            str(dto['id']), TaskStatus.IN_PROGRESS, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert await self._anchor(backend, project_root, dto['id']) is None
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.PENDING, project_root=project_root
+            str(dto['id']), TaskStatus.PENDING, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert await self._anchor(backend, project_root, dto['id']) is not None
 
@@ -513,14 +521,14 @@ class TestPendingSinceThroughStatusWriters:
         await conn.commit()
 
         result = await backend.set_task_status(
-            str(dto['id']), TaskStatus.BLOCKED, project_root=project_root
+            str(dto['id']), TaskStatus.BLOCKED, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert result['tasks'][0]['newStatus'] == TaskStatus.BLOCKED
 
         # And the re-entry: still no raise, still no anchor invented from a
         # blob that cannot be merged into.
         result = await backend.set_task_status(
-            str(dto['id']), TaskStatus.PENDING, project_root=project_root
+            str(dto['id']), TaskStatus.PENDING, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert result['tasks'][0]['newStatus'] == TaskStatus.PENDING
         assert await self._anchor(backend, project_root, dto['id']) is None
@@ -615,12 +623,13 @@ class TestPendingSinceThroughTheAuditWriter:
             'pending_since'
         ]
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.CANCELLED, project_root=project_root
+            str(dto['id']), TaskStatus.CANCELLED, project_root=project_root, actor=ActorClass.HUMAN
         )
 
         await backend.set_status_and_stamp_audit(
             str(dto['id']), TaskStatus.PENDING, project_root,
-            audit_fields=dict(self._AUDIT),
+            audit_fields=dict(self._AUDIT), actor=ActorClass.HUMAN,
+            reopen_reason='un-cancel',
         )
 
         merged = await self._metadata(backend, project_root, dto['id'])
@@ -639,12 +648,12 @@ class TestPendingSinceThroughTheAuditWriter:
             'pending_since'
         ]
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.BLOCKED, project_root=project_root
+            str(dto['id']), TaskStatus.BLOCKED, project_root=project_root, actor=ActorClass.HUMAN
         )
 
         await backend.set_status_and_stamp_audit(
             str(dto['id']), TaskStatus.PENDING, project_root,
-            audit_fields={**self._AUDIT, 'reopen_from': 'blocked'},
+            audit_fields={**self._AUDIT, 'reopen_from': 'blocked'}, actor=ActorClass.HUMAN,
         )
 
         merged = await self._metadata(backend, project_root, dto['id'])
@@ -664,7 +673,7 @@ class TestPendingSinceThroughTheAuditWriter:
 
         await backend.set_status_and_stamp_audit(
             str(dto['id']), TaskStatus.DONE, project_root,
-            audit_fields={'done_provenance': {'kind': 'merged', 'commit': 'a' * 40}},
+            audit_fields={'done_provenance': {'kind': 'merged', 'commit': 'a' * 40}}, actor=ActorClass.HUMAN,
         )
 
         merged = await self._metadata(backend, project_root, dto['id'])
@@ -682,7 +691,7 @@ class TestPendingSinceThroughTheAuditWriter:
         from unittest.mock import AsyncMock
 
         from fused_memory.middleware.task_interceptor import TaskInterceptor
-        from fused_memory.reconciliation.event_buffer import EventBuffer
+        from fused_memory.recon_state.event_buffer import EventBuffer
 
         taskmaster = AsyncMock()
         taskmaster.get_task = AsyncMock(
@@ -732,7 +741,7 @@ class TestPendingSinceBatchIdentity:
 
     async def _interceptor_over(self, backend, tmp_path):
         from fused_memory.middleware.task_interceptor import TaskInterceptor
-        from fused_memory.reconciliation.event_buffer import EventBuffer
+        from fused_memory.recon_state.event_buffer import EventBuffer
 
         event_buffer = EventBuffer(
             db_path=tmp_path / 'batch_eb.db', buffer_size_threshold=100,
@@ -830,7 +839,7 @@ class TestPendingSinceBatchIdentity:
                 await backend.get_task(veteran['id'], project_root=project_root)
             )['metadata']['pending_since']
             await backend.set_task_status(
-                str(veteran['id']), TaskStatus.BLOCKED, project_root=project_root
+                str(veteran['id']), TaskStatus.BLOCKED, project_root=project_root, actor=ActorClass.HUMAN
             )
             newcomer = await backend.add_task(
                 project_root=project_root, title='newcomer',
@@ -944,7 +953,7 @@ class TestPendingSinceIsMachineAuthored:
         )
 
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.PENDING, project_root=project_root
+            str(dto['id']), TaskStatus.PENDING, project_root=project_root, actor=ActorClass.HUMAN
         )
         one = await backend.get_task(dto['id'], project_root=project_root)
         _assert_machine_clock(one['metadata']['pending_since'], one['updatedAt'])
@@ -981,7 +990,7 @@ class TestPendingSinceIsMachineAuthored:
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             result = await backend.update_task(
                 str(dto['id']), project_root=project_root,
-                metadata=json.dumps({'pending_since': _ANCIENT, 'files': ['b.py']}),
+                metadata=json.dumps({'pending_since': _ANCIENT, 'files': ['b.py']}), metadata_mode='merge',
             )
         assert result['updated'] is True, 'ignoring the forged key must not fail the call'
 
@@ -1003,29 +1012,137 @@ class TestPendingSinceIsMachineAuthored:
         )
 
     @pytest.mark.asyncio
-    async def test_replace_mode_still_drops_the_anchor(self, backend, tmp_path):
-        """Case B, second half: design decision 8 must hold UNCHANGED.
+    async def test_replace_mode_carries_the_stored_anchor(self, backend, tmp_path):
+        """Case B, second half: a whole-blob replace keeps the machine's anchor.
 
-        ``metadata_mode='replace'`` deliberately wipes the blob, anchor
-        included — fail-safe, since the row then reads as anchorless (age 0)
-        rather than pre-aged. Stripping the INCOMING key must not accidentally
-        start preserving the stored one through replace: that would be an
-        unreviewed scope expansion, and it is asserted here so the sanitizer
-        cannot silently acquire it later.
+        Ordinary keys still go: ``source`` is absent after the replace.
         """
         project_root = str(tmp_path)
-        dto = await backend.add_task(project_root=project_root, title='replaced')
-        assert 'pending_since' in await self._metadata(backend, project_root, dto['id'])
+        dto = await backend.add_task(
+            project_root=project_root, title='replaced',
+            metadata=json.dumps({'source': 'agent-followup'}),
+        )
+        anchor = (await self._metadata(backend, project_root, dto['id']))['pending_since']
 
         await backend.update_task(
             str(dto['id']), project_root=project_root,
             metadata=json.dumps({'files': ['c.py']}), metadata_mode='replace',
         )
         replaced = await self._metadata(backend, project_root, dto['id'])
-        assert 'pending_since' not in replaced, (
-            "metadata_mode='replace' still wipes the anchor (D8) — fail-safe, "
-            'the row reads as anchorless rather than pre-aged'
+        assert replaced['pending_since'] == anchor
+        assert replaced['files'] == ['c.py']
+        assert 'source' not in replaced
+
+    @pytest.mark.asyncio
+    async def test_replace_echo_of_the_whole_blob_keeps_the_anchor(
+        self, backend, tmp_path, caplog
+    ):
+        """The read-modify-write replace that left task 12450 anchorless.
+
+        The unchanged echo still logs one strip WARNING. ``update_task`` strips
+        in a per-call floor that runs before the row is read, so it cannot tell
+        an echo from a forgery; ``rewrite_audit_trail`` strips after reading the
+        row, and logs nothing for an echo.
+        """
+        project_root = str(tmp_path)
+        dto = await backend.add_task(
+            project_root=project_root, title='echoed',
+            metadata=json.dumps({'source': 'prd-decomposition', 'files': ['a.py']}),
         )
+        stored = await self._metadata(backend, project_root, dto['id'])
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+            await backend.update_task(
+                str(dto['id']), project_root=project_root,
+                metadata=json.dumps({**stored, 'files': ['b.py']}),
+                metadata_mode='replace',
+            )
+
+        stripped = [
+            r.message for r in caplog.records
+            if 'task_metadata.machine_authored_key_stripped' in r.message
+        ]
+        assert len(stripped) == 1, f'expected one strip WARNING; got {stripped}'
+        replaced = await self._metadata(backend, project_root, dto['id'])
+        assert replaced['pending_since'] == stored['pending_since']
+        assert replaced['files'] == ['b.py']
+        assert replaced['source'] == 'prd-decomposition'
+
+    @pytest.mark.asyncio
+    async def test_replace_cannot_forge_the_anchor(self, backend, tmp_path):
+        project_root = str(tmp_path)
+        dto = await backend.add_task(project_root=project_root, title='forged replace')
+        anchor = (await self._metadata(backend, project_root, dto['id']))['pending_since']
+
+        await backend.update_task(
+            str(dto['id']), project_root=project_root,
+            metadata=json.dumps({'pending_since': _ANCIENT, 'files': ['c.py']}),
+            metadata_mode='replace',
+        )
+        assert (await self._metadata(backend, project_root, dto['id']))[
+            'pending_since'
+        ] == anchor
+
+    @pytest.mark.asyncio
+    async def test_replace_on_a_row_without_an_anchor_invents_none(
+        self, backend, tmp_path
+    ):
+        project_root = str(tmp_path)
+        dto = await backend.add_task(
+            project_root=project_root, title='finished', status=TaskStatus.DONE,
+        )
+        assert 'pending_since' not in await self._metadata(
+            backend, project_root, dto['id']
+        )
+
+        await backend.update_task(
+            str(dto['id']), project_root=project_root,
+            metadata=json.dumps({
+                'pending_since': _ANCIENT,
+                'pending_since_backfilled': True,
+                'files': ['c.py'],
+            }),
+            metadata_mode='replace',
+        )
+        replaced = await self._metadata(backend, project_root, dto['id'])
+        assert 'pending_since' not in replaced
+        assert 'pending_since_backfilled' not in replaced
+        assert replaced['files'] == ['c.py']
+
+    @pytest.mark.asyncio
+    async def test_replace_carries_the_backfilled_marker(self, tmp_path):
+        """The marker counts the back-filled population, so a replace keeps it too."""
+        project_root = tmp_path / 'proj'
+        full_store(
+            tasks_db(project_root),
+            user_version=6,
+            rows=[{
+                'tag': 'master',
+                'id': 1,
+                'title': 'back-filled',
+                'status': 'pending',
+                'metadata': json.dumps({
+                    'pending_since': _OLDER,
+                    'pending_since_backfilled': True,
+                    'source': 'prd-decomposition',
+                }),
+                'updated_at': _OLDER,
+            }],
+        )
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
+        await backend.start()
+        try:
+            await backend.update_task(
+                '1', project_root=str(project_root),
+                metadata=json.dumps({'files': ['c.py']}), metadata_mode='replace',
+            )
+            replaced = await self._metadata(backend, str(project_root), 1)
+        finally:
+            await backend.close()
+
+        assert replaced['pending_since'] == _OLDER
+        assert replaced['pending_since_backfilled'] is True
+        assert replaced['files'] == ['c.py']
 
     @pytest.mark.asyncio
     async def test_backfilled_marker_cannot_be_forged_by_a_caller(
@@ -1034,7 +1151,7 @@ class TestPendingSinceIsMachineAuthored:
         """Case C: the D4 census marker must identify exactly one population.
 
         MEASURED stored verbatim. ``pending_since_backfilled`` marks the rows
-        the one-shot v4 -> v5 migration anchored from ``updated_at``, so the
+        the schema back-fills (v4 -> v5, v6 -> v7) anchored from ``updated_at``, so the
         under-aging distortion D4 accepted stays countable. A caller able to
         set it makes that census meaningless.
         """
@@ -1078,7 +1195,7 @@ class TestPendingSinceIsMachineAuthored:
                 'reopen_reason': 'x',
                 'reopen_from': 'deferred',
                 'pending_since': _ANCIENT,
-            },
+            }, actor=ActorClass.HUMAN,
         )
 
         one = await backend.get_task(dto['id'], project_root=project_root)
@@ -1171,3 +1288,97 @@ class TestPendingSinceIsMachineAuthored:
             'mint an unknown_key census line on every write: '
             f'{sorted(_MACHINE_AUTHORED_METADATA_KEYS - _BLESSED_METADATA_KEYS)}'
         )
+
+
+class TestAnchorlessPendingRepair:
+    """The v6 -> v7 back-fill re-anchors the pending rows a replace left anchorless.
+
+    Before task 13268 a whole-blob ``update_task`` replace dropped the stored
+    anchor, and only a fresh ``* -> pending`` landing re-stamps one, so those
+    rows scored at age 0 for the rest of their wait. Each distinct
+    ``updated_at`` below catches a back-fill stamping one shared clock.
+    """
+
+    _ROWS = (
+        (1, 'pending', json.dumps({'source': 'prd-decomposition', 'files': ['a.py']}),
+         '2026-12-06T16:23:46.000Z'),
+        (2, 'pending', json.dumps({'pending_since': '2026-12-01T00:00:00.000Z'}),
+         '2026-12-07T00:00:00.000Z'),
+        (3, 'done', json.dumps({'source': 'agent-followup'}), '2026-12-08T00:00:00.000Z'),
+        (4, 'pending', 'NOT_JSON', '2026-12-09T00:00:00.000Z'),
+        (5, 'pending', None, '2026-12-10T00:00:00.000Z'),
+    )
+    _UPDATED_AT = {task_id: updated_at for task_id, _, _, updated_at in _ROWS}
+
+    def _seed(self, project_root) -> None:
+        full_store(
+            tasks_db(project_root),
+            user_version=6,
+            rows=[
+                {
+                    'tag': 'master', 'id': task_id, 'title': f'task {task_id}',
+                    'status': status, 'metadata': metadata, 'updated_at': updated_at,
+                }
+                for task_id, status, metadata, updated_at in self._ROWS
+            ],
+        )
+
+    @staticmethod
+    async def _open(tmp_path, project_root) -> None:
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
+        await backend.start()
+        try:
+            await backend.get_tasks(project_root=str(project_root))
+        finally:
+            await backend.close()
+
+    @staticmethod
+    def _read(project_root) -> tuple[dict[int, str | None], int]:
+        with contextlib.closing(sqlite3.connect(tasks_db(project_root))) as conn:
+            metadata = dict(conn.execute('SELECT id, metadata FROM tasks ORDER BY id'))
+            user_version = conn.execute('PRAGMA user_version').fetchone()[0]
+        return metadata, user_version
+
+    @staticmethod
+    def _v6_to_v7_lines(caplog) -> list[str]:
+        return [r.getMessage() for r in caplog.records if 'v6->v7' in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_anchorless_pending_rows_are_anchored_from_updated_at(
+        self, tmp_path, caplog
+    ):
+        project_root = tmp_path / 'proj'
+        self._seed(project_root)
+        before, _ = self._read(project_root)
+
+        with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+            await self._open(tmp_path, project_root)
+
+        after, user_version = self._read(project_root)
+        for task_id in (1, 5):
+            repaired = json.loads(after[task_id] or 'null')
+            assert repaired['pending_since'] == self._UPDATED_AT[task_id]
+            assert repaired['pending_since_backfilled'] is True
+        repaired_siblings = json.loads(after[1] or 'null')
+        assert repaired_siblings['source'] == 'prd-decomposition'
+        assert repaired_siblings['files'] == ['a.py']
+        for task_id in (2, 3, 4):
+            assert after[task_id] == before[task_id], f'row {task_id} must be untouched'
+        assert user_version == 8
+
+        lines = self._v6_to_v7_lines(caplog)
+        assert len(lines) == 1, f'expected exactly one v6->v7 line; got {lines}'
+        assert 'rows_backfilled=2' in lines[0]
+
+    @pytest.mark.asyncio
+    async def test_a_second_open_repairs_nothing(self, tmp_path, caplog):
+        project_root = tmp_path / 'proj'
+        self._seed(project_root)
+        await self._open(tmp_path, project_root)
+        after_first, _ = self._read(project_root)
+
+        with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+            await self._open(tmp_path, project_root)
+
+        assert self._read(project_root)[0] == after_first
+        assert self._v6_to_v7_lines(caplog) == []

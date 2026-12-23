@@ -1,0 +1,12 @@
+{
+  "task_id": "10465",
+  "reason": "workflow-internal seam reads: TaskWorkflow._resolve_and_resubmit, the seam the task acceptance names, and TaskWorkflow._invoke, the merger agent stand-in; each read once through a single local helper; no merge-lane private reads",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6238,
+      "current": 6240
+    }
+  ]
+}

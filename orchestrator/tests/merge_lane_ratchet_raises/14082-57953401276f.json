@@ -1,0 +1,12 @@
+{
+  "task_id": "14082",
+  "reason": "net-additive: new test_config_mcp_connect_limit.py cross-checks OrchestratorConfig.mcp_connect_limit_ms against the real TaskWorkflow._build_agent_env env layering (plan step-3) so the two resolutions cannot drift; there is no public seam for that env, so one private read is the cost of the drift guard",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6089,
+      "current": 6090
+    }
+  ]
+}

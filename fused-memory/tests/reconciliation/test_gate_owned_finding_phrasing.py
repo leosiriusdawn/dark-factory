@@ -3,8 +3,8 @@
 Stage 1 (``memory_consolidator``) sometimes writes a finding's
 ``suggested_action`` in words that read as authorizing Stage 2 to DECIDE
 ("Stage 2 or operator should decide", "enumerate", "extend") when the
-finding's cited task is a HUMAN GATE (``metadata.operational_mode == 'gate'``
-and/or ``metadata.always_escalates == true``).  Stage 2 holds
+finding's cited task is a HUMAN GATE (``metadata.task_kind == 'deterministic'``
+and ``metadata.always_escalates == true``).  Stage 2 holds
 ``update_task``/``set_task_status``, so that phrasing invites a stage to close
 a question only a human may answer.  Evidence: autopilot_video run 8b2d3371,
 Stage 1 findings 640d4ceb (task 645) and 66af9601 (task 652) — Stage 2 caught
@@ -28,6 +28,8 @@ Covers:
 from __future__ import annotations
 
 import copy
+
+import pytest
 
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
@@ -55,117 +57,92 @@ class TestExtractHumanGatedTaskIds:
     ``test_curator_gate_resolution_sweep.py`` — that suite is the live proof
     that ``task['metadata']`` is reachable as a dict on those dicts.
 
-    The predicate is ``operational_mode == 'gate'`` OR ``always_escalates is
-    True``, mirroring the strictness of the canonical gate predicate
-    ``TaskInterceptor._is_gate_metadata`` (which this module deliberately does
-    not import — see the module docstring).  Strictness errs fail-safe: a
-    strict predicate can only UNDER-select, so a non-gate finding is never
-    rewritten.
+    The predicate is the C6 rule
+    (``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``):
+    ``task_kind == 'deterministic'`` and ``always_escalates is True``, the
+    task dispatch hands to a human.  Either marker alone is not a gate.
+    Strictness errs fail-safe: a strict predicate can only UNDER-select, so a
+    non-gate finding is never rewritten.
 
     The traversal contract (malformed shapes, id coercion, sort/dedup, empty
     input) is pinned once in ``test_task_metadata_selection.py``; this class
     pins only the predicate.
     """
 
-    def test_selects_operational_mode_gate_task(self):
-        """metadata.operational_mode == 'gate' selects (the run-8b2d3371 task 645 shape)."""
-        tree = FilteredTaskTree(active_tasks=[
-            {'id': 645, 'status': 'blocked', 'metadata': {'operational_mode': 'gate'}},
-        ])
-
-        result = extract_human_gated_task_ids(tree.active_tasks)
-
-        assert result == ['645'], (
-            f'operational_mode == "gate" must select the task, got {result!r}'
-        )
-
-    def test_selects_always_escalates_task_without_operational_mode(self):
-        """always_escalates=True with NO operational_mode selects (the task 652 shape).
-
-        This is the population the shipped sibling ``extract_open_gate_task_ids``
-        provably misses — it filters on mode alone — which is why task 4814
-        needs its own selector rather than reusing that one.
-        """
-        tree = FilteredTaskTree(active_tasks=[
-            {'id': 652, 'status': 'blocked', 'metadata': {'always_escalates': True}},
-        ])
-
-        result = extract_human_gated_task_ids(tree.active_tasks)
-
-        assert result == ['652'], (
-            'always_escalates is True must select even with no operational_mode '
-            f'key — the operational-routing coercion produces exactly that shape; got {result!r}'
-        )
-
-    def test_task_carrying_both_markers_is_selected_exactly_once(self):
-        """A task with both gate markers contributes one id, not two (the return is deduped)."""
-        tree = FilteredTaskTree(active_tasks=[
+    @pytest.mark.parametrize(
+        'metadata',
+        [
+            {'task_kind': 'deterministic', 'always_escalates': True},
+            {'task_kind': 'deterministic', 'always_escalates': True, 'operational_mode': 'gate'},
+            {'task_kind': 'deterministic', 'always_escalates': True, 'operational_mode': 'llm'},
             {
-                'id': 645,
-                'status': 'blocked',
-                'metadata': {'operational_mode': 'gate', 'always_escalates': True},
+                'task_kind': 'deterministic',
+                'always_escalates': True,
+                'before_done': {'kind': 'deploy', 'script': 'scripts/deploy.sh'},
             },
+        ],
+        ids=['pure-gate', 'curator-gate', 'coerced-llm-mode-gate', 'act-then-ask'],
+    )
+    def test_selects_a_human_gate(self, metadata):
+        """Every deterministic always-escalating task is human-owned, whatever its mode or before_done."""
+        tree = FilteredTaskTree(active_tasks=[
+            {'id': 645, 'status': 'blocked', 'metadata': metadata},
         ])
 
         result = extract_human_gated_task_ids(tree.active_tasks)
 
-        assert result == ['645'], (
-            f'a task matching both clauses must appear exactly once, got {result!r}'
-        )
+        assert result == ['645'], f'a human gate must be selected, got {result!r}'
 
-    def test_non_gate_task_is_not_selected(self):
-        """operational_mode='llm' with no always_escalates is not a gate."""
+    @pytest.mark.parametrize(
+        'metadata',
+        [
+            {'operational_mode': 'gate'},
+            {'always_escalates': True},
+            # A stored operational normal task is agent work: the C6 rule reads
+            # the stored shape, and only the submit-time coercion makes an
+            # operational submission a gate, by writing the deterministic markers.
+            {'execution_class': 'operational'},
+            {'task_kind': 'normal', 'operational_mode': 'gate'},
+            {'operational_mode': 'llm'},
+            {'always_escalates': False},
+        ],
+        ids=[
+            'task-645-mode-only',
+            'task-652-flag-without-task-kind',
+            'reify-5376-operational-normal-task',
+            'dark-factory-2963-stray-gate-mode',
+            'llm-mode',
+            'flag-false',
+        ],
+    )
+    def test_a_task_dispatch_hands_an_agent_is_not_selected(self, metadata):
+        """Neither marker alone makes a human gate; over-selection would rewrite a finding no human owns."""
         tree = FilteredTaskTree(active_tasks=[
-            {'id': 4242, 'status': 'pending', 'metadata': {'operational_mode': 'llm'}},
-            {'id': 4243, 'status': 'pending', 'metadata': {'always_escalates': False}},
-            {'id': 4244, 'status': 'pending', 'metadata': {'execution_class': 'operational'}},
+            {'id': 4242, 'status': 'pending', 'metadata': metadata},
         ])
 
         result = extract_human_gated_task_ids(tree.active_tasks)
 
-        assert result == [], (
-            'a non-gate task must never be selected — over-selection would rewrite '
-            f'the suggested_action of a finding no human owns; got {result!r}'
-        )
-
-    def test_execution_class_operational_alone_is_not_a_gate(self):
-        """execution_class='operational' is the THIRD _is_gate_metadata clause, deliberately not adopted.
-
-        ``TaskInterceptor._is_gate_metadata`` answers True on that clause too.
-        Task 4814 asks only for ``operational_mode='gate'`` and/or
-        ``always_escalates=true``, so adopting it would over-select
-        operational-class tasks that are not human gates.
-        """
-        tree = FilteredTaskTree(active_tasks=[
-            {'id': 99, 'metadata': {'execution_class': 'operational'}},
-        ])
-
-        assert extract_human_gated_task_ids(tree.active_tasks) == [], (
-            'execution_class == "operational" must NOT select — that third '
-            '_is_gate_metadata clause is deliberately not adopted by task 4814'
-        )
+        assert result == [], f'a non-gate task must never be selected; got {result!r}'
 
     def test_matches_are_value_and_type_sensitive(self):
-        """'GATE' is not 'gate', and the string 'true' is not True.
+        """The string 'true' is not True: the rule tests ``always_escalates is True``.
 
-        Mirrors ``TaskInterceptor._is_gate_metadata``'s stated rationale:
         ``bool('false')`` is True, so a loose read would silently accept the
         opposite of the caller's intent.
         """
         tree = FilteredTaskTree(active_tasks=[
-            {'id': 1, 'metadata': {'operational_mode': 'GATE'}},
-            {'id': 2, 'metadata': {'operational_mode': None}},
-            {'id': 3, 'metadata': {'always_escalates': 'true'}},
-            {'id': 4, 'metadata': {'always_escalates': 'false'}},
-            {'id': 5, 'metadata': {'always_escalates': 1}},
+            {'id': 1, 'metadata': {'task_kind': 'deterministic', 'always_escalates': 'true'}},
+            {'id': 2, 'metadata': {'task_kind': 'deterministic', 'always_escalates': 'false'}},
+            {'id': 3, 'metadata': {'task_kind': 'deterministic', 'always_escalates': 1}},
+            {'id': 4, 'metadata': {'task_kind': 'DETERMINISTIC', 'always_escalates': True}},
         ])
 
         result = extract_human_gated_task_ids(tree.active_tasks)
 
         assert result == [], (
-            'the operational_mode match must be exact == "gate" and the '
-            'always_escalates match must be strict `is True`, so non-bool '
-            f'truthy values do not satisfy the gate; got {result!r}'
+            'the always_escalates match must be strict `is True` and the task_kind '
+            f'match exact, so non-bool truthy values do not satisfy the gate; got {result!r}'
         )
 
 
@@ -273,7 +250,7 @@ class TestCanonicalHumanGateAction:
         """The stage must be told which structured fact makes a task gate-owned."""
         section = render_gate_owned_action_norm()
 
-        for key in ('operational_mode', 'always_escalates'):
+        for key in ('task_kind', 'always_escalates'):
             assert key in section, (
                 f'the rendered norm must name metadata.{key} — those two keys '
                 'are the whole selection predicate, and a stage told only "a '
@@ -444,6 +421,20 @@ class TestNormalizeGateOwnedSuggestedActions:
             '— the finding still cites a human gate; got '
             f'{count!r}'
         )
+        assert result[0]['suggested_action'].startswith(CANONICAL_HUMAN_GATE_ACTION)
+
+    def test_matches_a_composite_same_project_citation(self):
+        """A cited_tasks entry's task_id is parsed like the top-level one."""
+        flag = _gate_owned_flag(
+            task_id=None,
+            cited_tasks=[{'project_id': 'dark_factory', 'task_id': '645,652', 'title': 'Gates'}],
+        )
+
+        result, count = normalize_gate_owned_suggested_actions(
+            [flag], ['652'], project_id='dark_factory',
+        )
+
+        assert count == 1, f'either component of a composite citation may be the gate; got {count!r}'
         assert result[0]['suggested_action'].startswith(CANONICAL_HUMAN_GATE_ACTION)
 
     def test_leaves_a_non_gate_finding_byte_identical(self):

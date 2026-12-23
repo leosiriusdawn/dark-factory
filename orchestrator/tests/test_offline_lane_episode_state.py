@@ -59,6 +59,7 @@ from orchestrator.offline_lane_episode_state import (
     PassEffect,
     PassObservation,
     apply_outage,
+    effect_records_debts,
     is_live_owner,
     recheck_due,
     unconfirmable_node,
@@ -330,6 +331,7 @@ def _full_effect() -> PassEffect:
         escalations_raised=('esc-1', 'esc-2'),
         debts_offered=(OfferedDebt(C, DebtTrigger.cleared, HEAD1), OfferedDebt('d', DebtTrigger.recovered, HEAD2)),
         debts_undecided=('g',),
+        debts_starved=('h',),
     )
 
 
@@ -348,6 +350,40 @@ def test_an_effect_written_before_the_debt_fields_reads_with_none_offered_or_und
 
     assert (effect.debts_offered, effect.debts_undecided) == ((), ())
     assert effect.tasks_filed == ('9001',)
+
+
+def test_the_pass_effect_names_the_debts_starvation_withheld():
+    effect = _effect(debts_starved=(A,))
+
+    payload = json.loads(json.dumps(effect.to_json()))
+
+    assert payload['debts_starved'] == [A]
+    assert PassEffect.from_json(payload) == effect
+    assert _effect().to_json()['debts_starved'] == []
+
+
+def test_an_effect_written_before_starvation_was_read_withholds_nothing():
+    payload = _full_effect().to_json()
+    del payload['debts_starved']
+
+    effect = PassEffect.from_json(payload)
+
+    assert effect.debts_starved == ()
+    assert effect.debts_undecided == ('g',)
+    assert effect_records_debts(payload)
+
+
+def test_only_an_effect_block_written_with_its_debt_fields_records_its_debts():
+    written = _full_effect().to_json()
+    before_the_debt_fields = _full_effect().to_json()
+    del before_the_debt_fields['debts_offered'], before_the_debt_fields['debts_undecided']
+
+    assert effect_records_debts(written)
+    assert effect_records_debts(json.loads(json.dumps(written)))
+    assert effect_records_debts(_effect().to_json())
+    assert not effect_records_debts(before_the_debt_fields)
+    assert not effect_records_debts(None)
+    assert not effect_records_debts([written])
 
 
 def _without_tasks_filed(payload: dict) -> object:

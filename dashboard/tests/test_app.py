@@ -14,16 +14,25 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
+from _task_units import measured_unit
+from shared.testing_fake_clock import FakeClock
 
 from dashboard.api.burndown import _BURNDOWN_WINDOWS
-from dashboard.api.window import ServedWindow, _parse_window, with_window
+from dashboard.api.window import ServedWindow, parse_window, with_window
 from dashboard.config import DashboardConfig
 from dashboard.data import redux_api
+from dashboard.data.ttl_cache import (
+    ESCALATION_CORPUS_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    install_caches,
+)
 
 # ---------------------------------------------------------------------------
-# _parse_window: the served-window record, for both vocabularies
+# parse_window: the served-window record, for both vocabularies
 # ---------------------------------------------------------------------------
 
 
@@ -38,7 +47,7 @@ from dashboard.data import redux_api
     ({'window': ''}, ServedWindow(requested='30d', served='30d', days=30)),
 ])
 def test_parse_window_standard_vocabulary(params, expected):
-    assert _parse_window(params) == expected
+    assert parse_window(params) == expected
 
 
 @pytest.mark.parametrize('params, expected', [
@@ -46,7 +55,7 @@ def test_parse_window_standard_vocabulary(params, expected):
     ({'window': '90d'}, ServedWindow(requested='90d', served='7d', days=7)),
 ])
 def test_parse_window_caller_default(params, expected):
-    assert _parse_window(params, default='7d') == expected
+    assert parse_window(params, default='7d') == expected
 
 
 @pytest.mark.parametrize('params, expected', [
@@ -54,12 +63,12 @@ def test_parse_window_caller_default(params, expected):
     ({'window': 'all'}, ServedWindow(requested='all', served='30d', days=30)),
 ])
 def test_parse_window_burndown_vocabulary(params, expected):
-    assert _parse_window(params, vocabulary=_BURNDOWN_WINDOWS) == expected
+    assert parse_window(params, vocabulary=_BURNDOWN_WINDOWS) == expected
 
 
 def test_parse_window_refuses_a_default_the_vocabulary_cannot_serve():
     with pytest.raises(ValueError, match='90d'):
-        _parse_window({'window': '7d'}, default='90d')
+        parse_window({'window': '7d'}, default='90d')
 
 
 def test_served_window_wire_shape_and_immutability():
@@ -170,16 +179,15 @@ def test_orchestrators_payload_is_stamped_and_carries_no_task_summary(client):
 def _snapshot(*, health='ok', done=0):
     """A ``TaskSnapshot`` in the state *health* names, as the collector emits one.
 
-    Built through the real ``Datum``/``build_census`` types rather than a mock,
+    Built through the real ``Datum``/``census_from_counts`` types rather than a mock,
     because the handler validates every emitted datum against the payload's own
     ``served_at`` — a mock would sail past exactly the contract these tests are
     about. Stamped at the live clock so a FRESH half is inside its own
     freshness bound at the instant the handler serves it.
     """
-    from datetime import UTC, datetime
-    from types import MappingProxyType
+    from datetime import UTC, datetime, timedelta
 
-    from dashboard.data.census import build_census
+    from dashboard.data.census import census_from_counts
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.task_snapshot import (
         FRESHNESS_BOUND_SECONDS,
@@ -188,37 +196,46 @@ def _snapshot(*, health='ok', done=0):
     )
 
     as_of = datetime.now(UTC)
-    status_map = {task_id: 'done' for task_id in range(1, done + 1)}
+    if health == 'ok':
+        return measured_unit(done=done, as_of=as_of)
+    stale_age = timedelta(seconds=60)
     fresh_rows = Datum([], as_of, DatumState.FRESH, None, FRESHNESS_BOUND_SECONDS)
-    fresh_census = Datum(
-        build_census(status_map), as_of, DatumState.FRESH, None,
-        FRESHNESS_BOUND_SECONDS,
+    stale_census = Datum(
+        census_from_counts({'done': done} if done else {}), as_of - stale_age, DatumState.STALE,
+        f'canned {health} root', FRESHNESS_BOUND_SECONDS,
     )
     unknown = Datum(
         None, None, DatumState.UNKNOWN, f'canned {health} root',
         FRESHNESS_BOUND_SECONDS,
     )
     failure, rows, census = {
-        'ok': (SnapshotFailure.NONE, fresh_rows, fresh_census),
         'offline': (SnapshotFailure.UNREACHABLE, unknown, unknown),
         'degraded': (SnapshotFailure.BUDGET, unknown, unknown),
         'count_unknown': (SnapshotFailure.NONE, fresh_rows, unknown),
+        'count_stale': (SnapshotFailure.NONE, fresh_rows, stale_census),
     }[health]
+    if unknown in (rows, census):
+        skew_seconds = None
+    else:
+        skew_seconds = int((rows.as_of - census.as_of).total_seconds())
     return TaskSnapshot(
         census=census, rows=rows,
         in_progress_live=None if rows is unknown else 0,
         in_progress_stranded=None if rows is unknown else 0,
-        skew_seconds=None if unknown in (rows, census) else 0,
-        status_map=MappingProxyType(status_map), failure=failure,
+        skew_seconds=skew_seconds,
+        referenced_statuses=None if rows is unknown else {}, failure=failure,
     )
 
 
-def _snapshots(labels, *, offline=(), degraded=(), count_unknown=(), done=None):
+def _snapshots(
+    labels, *, offline=(), degraded=(), count_unknown=(), count_stale=(), done=None,
+):
     """``{label: TaskSnapshot}`` for *labels*, in order, routed by membership."""
     counts = done or {}
     health = dict.fromkeys(offline, 'offline')
     health.update(dict.fromkeys(degraded, 'degraded'))
     health.update(dict.fromkeys(count_unknown, 'count_unknown'))
+    health.update(dict.fromkeys(count_stale, 'count_stale'))
     return {
         label: _snapshot(health=health.get(label, 'ok'), done=counts.get(label, 0))
         for label in labels
@@ -228,7 +245,7 @@ def _snapshots(labels, *, offline=(), degraded=(), count_unknown=(), done=None):
 _TASKS_KEYS = {
     'TASKS_SNAPSHOT', 'TASKS_OFFLINE', 'TASKS_OFFLINE_PROJECTS',
     'TASKS_DEGRADED_PROJECTS', 'TASKS_COUNT_UNKNOWN_PROJECTS',
-    'TASKS_PROJECT_COUNT', 'served_at',
+    'TASKS_COUNT_STALE_PROJECTS', 'TASKS_PROJECT_COUNT', 'served_at',
 }
 """The default render's whole payload. DONE_COUNTS and ACTIVE_TASKS are gone,
 and their ABSENCE is asserted rather than an empty value. Both were top-level
@@ -241,7 +258,7 @@ measured "no project has any done tasks". The rows travel only as
 def test_tasks_endpoint_carries_no_flat_row_list(client):
     with patch(
         'dashboard.api.tasks.collect_tasks_with_counts',
-        new=AsyncMock(return_value=([], {})),
+        new=AsyncMock(return_value={}),
     ):
         resp = client.get('/api/v2/dashboard/tasks')
     assert resp.status_code == 200
@@ -269,7 +286,7 @@ def test_tasks_endpoint_carries_a_validated_census_per_root(client):
 
     with patch(
         'dashboard.api.tasks.collect_tasks_with_counts',
-        new=AsyncMock(return_value=([], _snapshots(['dark-factory'], done={'dark-factory': 7}))),
+        new=AsyncMock(return_value=_snapshots(['dark-factory'], done={'dark-factory': 7})),
     ):
         resp = client.get('/api/v2/dashboard/tasks')
     assert resp.status_code == 200
@@ -316,6 +333,8 @@ def test_tasks_default_render_issues_no_terminal_fetch(client):
 
     async def _mcp(http_client, url, tool, args, **_kw):
         calls.append({'tool': tool, 'args': dict(args)})
+        if tool == 'get_status_counts':
+            return {'counts': {}, 'total': 0}
         if tool == 'get_statuses':
             return {'statuses': {}}
         return {'tasks': []}
@@ -395,6 +414,7 @@ def test_a_healthy_root_is_fresh_when_the_real_collector_measures_it(client, cap
     assert entry['rows']['state'] == 'fresh', entry['rows']
     # (b) A healthy tree is named in no banner.
     assert body['TASKS_COUNT_UNKNOWN_PROJECTS'] == []
+    assert body['TASKS_COUNT_STALE_PROJECTS'] == []
     assert body['TASKS_OFFLINE_PROJECTS'] == []
     # (c) Nothing on the payload claims to have been measured after it was served.
     served_at = datetime.fromisoformat(body['served_at'])
@@ -426,9 +446,10 @@ def test_a_unit_another_render_refreshed_later_is_not_a_contract_break(client, c
     from datetime import datetime, timedelta
 
     from _canned_mcp import CannedMCP, _raw_row
+    from _dt_helpers import installed_clock
 
     import dashboard.data.task_snapshot as snapshot_mod
-    from dashboard.data.utils import resolve_now
+    from dashboard.api.clock import live_clock
 
     config = client.app.state.config
     root = config.project_root
@@ -440,8 +461,8 @@ def test_a_unit_another_render_refreshed_later_is_not_a_contract_break(client, c
     )
     instants = iter(())
 
-    def b_clock(now):
-        return next(instants, None) or resolve_now(now)
+    def b_clock():
+        return next(instants, None) or live_clock()
 
     snapshot_mod.clear_snapshot_cache()
     try:
@@ -454,7 +475,7 @@ def test_a_unit_another_render_refreshed_later_is_not_a_contract_break(client, c
             render_b = a_as_of - timedelta(seconds=1)
             instants = iter([render_b])
             with (
-                patch('dashboard.api.tasks.resolve_now', new=b_clock),
+                installed_clock(client.app, b_clock),
                 caplog.at_level(logging.WARNING),
             ):
                 resp = client.get('/api/v2/dashboard/tasks')
@@ -522,7 +543,7 @@ def test_a_snapshot_that_breaks_the_envelope_borrows_no_last_good(client, caplog
         _install_roots(client, [Path('/proj') / label])
         with patch(
             'dashboard.api.tasks.collect_tasks_with_counts',
-            new=AsyncMock(return_value=([], {label: broken})),
+            new=AsyncMock(return_value={label: broken}),
         ), caplog.at_level(logging.WARNING):
             resp = client.get('/api/v2/dashboard/tasks')
     finally:
@@ -543,9 +564,11 @@ _TASK_ROW_KEYS = frozenset({
     'id', 'project', 'title', 'status', 'agent',
     'loops', 'attempts', 'lane', 'phase', 'lane_state', 'runtime_offline',
     'runtime_status', 'claimant_run_id', 'heartbeat_at', 'stranded',
-    'meta_files', 'train', 'external_deps', 'prd', 'started', 'deps',
+    'created_at', 'created_at_source',
+    'train', 'external_deps', 'prd', 'started', 'deps', 'queued_work',
 })
-"""One active ``TaskRow``'s keys: ``_build_task_row``'s plus ``started`` and ``deps``.
+"""One active wire ``TaskRow``'s keys: ``_build_task_row``'s, less the in-process-only
+``meta_files``, plus ``started`` and ``deps``.
 
 A literal rather than a derivation, so that adding a field to the wire is a
 deliberate edit here.
@@ -581,7 +604,7 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
     planning = record_to_json(PlanningDeferral(deferred_at=stamped, stamped_at=stamped))
     canned = CannedMCP(
         rows=[
-            _raw_row(task_id, status, metadata={
+            _raw_row(task_id, status, dependencies=['2'] if task_id == 1 else [], metadata={
                 'files': ['a.py'], 'prd': 'plans/x.md', 'deferral': planning,
             })
             for task_id, status in pairs
@@ -600,6 +623,10 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
         keys = _DEFERRED_TASK_ROW_KEYS if row['status'] == 'deferred' else _TASK_ROW_KEYS
         assert set(row) == keys, sorted(set(row) ^ keys)
         assert not set(row) & _RAW_ONLY_KEYS
+    wire_deps = [dep for row in wire_rows for dep in row['deps']]
+    assert wire_deps, 'no canned row carried a dependency, so the dep shape went unchecked'
+    for dep in wire_deps:
+        assert set(dep) == {'id', 'done'}, dep
 
 
 def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):
@@ -607,7 +634,7 @@ def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):
     _install_roots(client, _fake_roots(1))
     with patch(
         'dashboard.api.tasks.collect_tasks_with_counts',
-        new=AsyncMock(return_value=([], _snapshots(['dark-factory'], offline=['dark-factory']))),
+        new=AsyncMock(return_value=_snapshots(['dark-factory'], offline=['dark-factory'])),
     ):
         resp = client.get('/api/v2/dashboard/tasks')
     assert resp.status_code == 200
@@ -641,7 +668,7 @@ def test_tasks_endpoint_passes_resolve_external_true_and_forwards_external_deps(
         'external_deps': [{'id': 'dark_factory:13', 'status': 'done'}],
     }
     rows = Datum([mock_row], datetime.now(UTC), DatumState.FRESH, None, FRESHNESS_BOUND_SECONDS)
-    mock = AsyncMock(return_value=([mock_row], {label: replace(_snapshot(), rows=rows)}))
+    mock = AsyncMock(return_value={label: replace(_snapshot(), rows=rows)})
 
     with patch('dashboard.api.tasks.collect_tasks_with_counts', new=mock):
         resp = client.get('/api/v2/dashboard/tasks')
@@ -673,7 +700,7 @@ def test_tasks_endpoint_asks_for_no_terminal_cap(client):
     would be the handler re-imposing a server-side render policy on a request
     that no longer asks for terminal rows at all.
     """
-    mock = AsyncMock(return_value=([], {}))
+    mock = AsyncMock(return_value={})
 
     with patch('dashboard.api.tasks.collect_tasks_with_counts', new=mock):
         resp = client.get('/api/v2/dashboard/tasks')
@@ -724,28 +751,27 @@ def _install_roots(client, roots):
 
 def _tasks_body(
     client, *, offline_projects, degraded_projects=(),
-    count_unknown_projects=(), total_roots,
+    count_unknown_projects=(), count_stale_projects=(), total_roots,
 ):
     """GET /api/v2/dashboard/tasks with a canned collector result and N roots.
 
-    The three lists are no longer RETURNED by the collector — they are derived
+    The project lists are not RETURNED by the collector — they are derived
     from the per-root units — so the fixture builds the units that must yield
     them. A test that could only state the lists directly would be asserting
     the handler copies a list; this one asserts it reads a state machine.
     """
     labels = sorted(
-        {*offline_projects, *degraded_projects, *count_unknown_projects}
+        {*offline_projects, *degraded_projects, *count_unknown_projects,
+         *count_stale_projects}
         | {f'p{i}' for i in range(total_roots)}
     )
     collector = AsyncMock(
-        return_value=(
-            [],
-            _snapshots(
-                labels,
-                offline=offline_projects,
-                degraded=degraded_projects,
-                count_unknown=count_unknown_projects,
-            ),
+        return_value=_snapshots(
+            labels,
+            offline=offline_projects,
+            degraded=degraded_projects,
+            count_unknown=count_unknown_projects,
+            count_stale=count_stale_projects,
         )
     )
     _install_roots(client, _fake_roots(total_roots))
@@ -1046,14 +1072,14 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
     mocks['aggregate_account_events'] = AsyncMock(return_value=[])
 
     with (
-        patch('dashboard.app.aggregate_cost_summary', new=mocks['aggregate_cost_summary']),
-        patch('dashboard.app.aggregate_cost_by_project', new=mocks['aggregate_cost_by_project']),
-        patch('dashboard.app.aggregate_cost_by_account', new=mocks['aggregate_cost_by_account']),
-        patch('dashboard.app.aggregate_cost_by_role', new=mocks['aggregate_cost_by_role']),
-        patch('dashboard.app.aggregate_cost_trend', new=mocks['aggregate_cost_trend']),
-        patch('dashboard.app.aggregate_account_events', new=mocks['aggregate_account_events']),
+        patch('dashboard.api.costs.aggregate_cost_summary', new=mocks['aggregate_cost_summary']),
+        patch('dashboard.api.costs.aggregate_cost_by_project', new=mocks['aggregate_cost_by_project']),
+        patch('dashboard.api.costs.aggregate_cost_by_account', new=mocks['aggregate_cost_by_account']),
+        patch('dashboard.api.costs.aggregate_cost_by_role', new=mocks['aggregate_cost_by_role']),
+        patch('dashboard.api.costs.aggregate_cost_trend', new=mocks['aggregate_cost_trend']),
+        patch('dashboard.api.costs.aggregate_account_events', new=mocks['aggregate_account_events']),
         patch(
-            'dashboard.app.aggregate_model_role_rollup',
+            'dashboard.api.costs.aggregate_model_role_rollup',
             new=mocks['aggregate_model_role_rollup'],
         ),
     ):
@@ -1088,7 +1114,7 @@ def test_costs_route_includes_by_model_role(client):
         'turn_cap_saturation': {'simple_task': 0.5, 'architect': None},
     }
     with patch(
-        'dashboard.app.aggregate_model_role_rollup',
+        'dashboard.api.costs.aggregate_model_role_rollup',
         new=AsyncMock(return_value=fake_rollup),
     ):
         resp = client.get('/api/v2/dashboard/costs?window=7d')
@@ -1203,9 +1229,9 @@ def test_performance_route_threads_one_now_and_the_window_to_both_aggregates(cli
         'aggregate_performance_history': AsyncMock(return_value={}),
     }
     with (
-        patch('dashboard.app.aggregate_performance_cards', new=mocks['aggregate_performance_cards']),
+        patch('dashboard.api.performance.aggregate_performance_cards', new=mocks['aggregate_performance_cards']),
         patch(
-            'dashboard.app.aggregate_performance_history',
+            'dashboard.api.performance.aggregate_performance_history',
             new=mocks['aggregate_performance_history'],
         ),
     ):
@@ -1226,9 +1252,9 @@ def test_performance_route_threads_one_now_and_the_window_to_both_aggregates(cli
 def test_performance_route_serves_an_unknown_listing_when_cards_raise(client):
     """A cards read that raises is an unread listing naming the failure, never a silently empty one."""
     with (
-        patch('dashboard.app.aggregate_performance_cards',
+        patch('dashboard.api.performance.aggregate_performance_cards',
               new=AsyncMock(side_effect=RuntimeError('boom'))),
-        patch('dashboard.app.aggregate_performance_history', new=AsyncMock(return_value={})),
+        patch('dashboard.api.performance.aggregate_performance_history', new=AsyncMock(return_value={})),
     ):
         resp = client.get('/api/v2/dashboard/performance')
 
@@ -1410,10 +1436,13 @@ def _no_pins(monkeypatch) -> list[str]:
     calls: list[str] = []
 
     async def _pins(client, url, tool, args, **kwargs):
+        if tool != 'get_pending_escalations':
+            raise httpx.ConnectError(f'{tool} is not served here')
         calls.append(url)
         return []
 
-    monkeypatch.setattr('dashboard.data.escalations.mcp_tool_call', _pins)
+    # The escalation-URL probe's egress, called by module attribute.
+    monkeypatch.setattr('dashboard.data.mcp_client.mcp_tool_call', _pins)
     return calls
 
 
@@ -1467,7 +1496,6 @@ def test_sketch_10_one_walk_serves_both_views_at_one_instant(client, tmp_path, m
     "Pending in the live queue" and "open in history" are two views over the
     same walk, so they share its instant, and no TTL can change either number.
     """
-    import dashboard.data.escalation_corpus as escalation_corpus
 
     _no_pins(monkeypatch)
     config = _esc_config(tmp_path)
@@ -1478,10 +1506,19 @@ def test_sketch_10_one_walk_serves_both_views_at_one_instant(client, tmp_path, m
     _write_esc(config.escalations_dir, _esc_record('esc-1-6', status='resolved'))
     client.app.state.config = config
 
+    every_walk_new = FakeClock()
+
+    def a_ttl_later() -> float:
+        every_walk_new.advance(60.0)
+        return every_walk_new()
+
     readings = []
-    for ttl in (escalation_corpus.CORPUS_TTL_SECONDS, 600.0, 0.0):
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', ttl)
-        escalation_corpus._corpus_cache_clear()
+    for ttl, policy in (
+        ('production', ESCALATION_CORPUS_POLICY),
+        ('600 s', CachePolicy(ttl_seconds=600.0)),
+        ('every walk new', CachePolicy(ttl_seconds=60.0, clock=a_ttl_later)),
+    ):
+        install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
         escalations, analytics = _get_both(client, _canned_tasks((11, 'in-progress')))
         queue_pending = escalations['ESCALATIONS']['views']['queue_pending']
         (project,) = analytics['ESCALATION_ANALYTICS']['per_project']
@@ -1598,10 +1635,11 @@ def test_each_root_reads_its_own_cards(client, tmp_path, escalation_caches):
 
 
 def test_the_corpus_is_walked_once_per_ttl_across_both_routes(client, tmp_path, monkeypatch,
-                                                              escalation_caches):
+                                                              escalation_caches, fake_clock):
     """A file landing inside the TTL is unseen by BOTH routes until the next walk."""
-    import dashboard.data.escalation_corpus as escalation_corpus
-
+    corpus_ttl = 60.0
+    policy = CachePolicy(ttl_seconds=corpus_ttl, clock=fake_clock)
+    install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
     _no_pins(monkeypatch)
     config = _esc_config(tmp_path)
     _write_esc(config.escalations_dir, _esc_record('esc-1-1'))
@@ -1623,7 +1661,7 @@ def test_the_corpus_is_walked_once_per_ttl_across_both_routes(client, tmp_path, 
         == datetime.fromisoformat(walked['as_of'])
     )
 
-    monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+    fake_clock.advance(corpus_ttl)
     escalations, analytics = _get_both(client, canned)
     assert escalations['ESCALATIONS']['views']['queue_pending']['value'] == 2
     (project,) = analytics['ESCALATION_ANALYTICS']['per_project']
@@ -1796,24 +1834,56 @@ def _proj_raw(*roots: str) -> dict:
     """
     from datetime import UTC
 
+    from shared.chain_telemetry import ChainTelemetry
+
     from dashboard.data.datum import Datum, DatumState
+    from dashboard.data.merge_queue import MergeAttempts
 
     read_at = datetime.now(UTC)
     return {
         root: {
-            'depth_timeseries': {'labels': [], 'values': []},
-            'outcomes': {'labels': [], 'values': []},
-            'latency': {},
-            'recent': [],
-            'recent_total': Datum(0, read_at, DatumState.FRESH, None, 30),
-            'speculative': Datum(
-                {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None},
+            'depth_timeseries': Datum(
+                {'labels': [], 'values': []},
                 read_at, DatumState.FRESH, None, 30,
             ),
+            'attempts': Datum(MergeAttempts(), read_at, DatumState.FRESH, None, 30),
+            'train_throughput': Datum({}, read_at, DatumState.FRESH, None, 30),
+            'landing_rate': Datum(
+                {'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0},
+                read_at, DatumState.FRESH, None, 30,
+            ),
+            'recent': [],
+            'recent_total': Datum(0, read_at, DatumState.FRESH, None, 30),
+            'chains': Datum(ChainTelemetry(), read_at, DatumState.FRESH, None, 30),
             'train_events': [],
+            'runs_db_present': True,
         }
         for root in roots or (_PROJ_ROOT,)
     }
+
+
+def _idle_verifying_now(now: datetime):
+    """The live reading a reachable probe of an idle lane carries, stamped at *now*.
+
+    A live_map passes the function itself, unstamped: _merge_queue_body stamps
+    it at the instant the route hands its probe, as the real probe does, so the
+    reading's freshness never depends on how long the request took.
+    """
+    from dashboard.data.datum import Datum, DatumState
+    from dashboard.data.merge_chains import VerifyingNow
+
+    return Datum(VerifyingNow((), ()), now, DatumState.FRESH, None, 30)
+
+
+def _probe_stand_in(live_map: dict):
+    """fetch_live_merge_queues' stand-in: a callable verifying_now is stamped at the route's ``now=``."""
+    async def fetch(*_args, now: datetime, **_kwargs) -> dict:
+        return {
+            label: {**live, 'verifying_now': live['verifying_now'](now)}
+            if callable(live.get('verifying_now')) else live
+            for label, live in live_map.items()
+        }
+    return fetch
 
 
 def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
@@ -1822,7 +1892,7 @@ def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
               new=AsyncMock(return_value=raw or _proj_raw())),
         patch('dashboard.api.merge_queue.get_merge_halt_status', new=AsyncMock(return_value={})),
         patch('dashboard.api.merge_queue.fetch_live_merge_queues',
-              new=AsyncMock(return_value=live_map)),
+              new=AsyncMock(side_effect=_probe_stand_in(live_map))),
         patch('dashboard.api.merge_queue.lookup_tasks', new=AsyncMock(return_value={})),
     ):
         resp = client.get('/api/v2/dashboard/merge-queue')
@@ -1869,6 +1939,7 @@ def test_merge_queue_live_path_uses_live_entries(client):
         _PROJ_LABEL: {
             'reachable': True,
             'entries': [_LIVE_ENTRY_4H, _LIVE_ENTRY_RETRY],
+            'verifying_now': _idle_verifying_now,
         },
     }
 
@@ -1892,7 +1963,14 @@ def test_merge_queue_failed_probe_serves_the_last_sample_stale(client, sampled_q
     saying why — never an approximation from another source, and never an
     entry list the probe did not return.
     """
-    live_map = {_PROJ_LABEL: {'reachable': False, 'entries': [], 'error': 'connect refused'}}
+    from dashboard.data.datum import unknown_datum
+
+    live_map = {_PROJ_LABEL: {
+        'reachable': False, 'entries': [], 'error': 'connect refused',
+        'verifying_now': unknown_datum(
+            'the live get_merge_queue probe failed: connect refused', 30,
+        ),
+    }}
 
     body = _merge_queue_body(client, live_map)
 
@@ -1919,7 +1997,9 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     half). The probed project beside it reads exactly as it would alone.
     """
     raw = _proj_raw(_PROJ_ROOT, '/home/test/proj-b')
-    live_map = {_PROJ_LABEL: {'reachable': True, 'entries': [_LIVE_ENTRY_4H]}}
+    live_map = {_PROJ_LABEL: {
+        'reachable': True, 'entries': [_LIVE_ENTRY_4H], 'verifying_now': _idle_verifying_now,
+    }}
 
     body = _merge_queue_body(client, live_map, raw)
 
@@ -1930,13 +2010,54 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     assert unprobed['in_queue']['state'] == 'unknown'
     assert 'proj-b' in unprobed['in_queue']['reason']
     assert unprobed['active'] == []
+    assert probed['verifying_now']['state'] == 'fresh'
+    assert probed['verifying_now']['as_of'] == probed['in_queue']['as_of']
+    assert unprobed['verifying_now']['state'] == 'unknown'
+    assert 'proj-b' in unprobed['verifying_now']['reason']
+
+
+def test_merge_queue_tells_a_root_with_no_runs_db_from_one_it_cannot_read(client, tmp_path):
+    """A root with no runs.db file is absent; one whose runs.db does not read stays present.
+
+    Drives the real build over three roots. Absence is what keeps a project
+    out of the client's runs.db totals; an unreadable runs.db stays in them
+    as a hole the totals name.
+    """
+    from _project_runs_db import write_project_runs_db
+    from shared.project_layout import runs_db
+
+    measured, unreadable, never_ran = (tmp_path / name for name in ('measured', 'unreadable', 'never-ran'))
+    write_project_runs_db(measured)
+    runs_db(unreadable).parent.mkdir(parents=True)
+    runs_db(unreadable).write_bytes(b'this is not a sqlite database\n' * 64)
+    never_ran.mkdir()
+    client.app.state.config = dataclasses.replace(
+        client.app.state.config, project_root=measured, known_project_roots=[unreadable, never_ran],
+    )
+
+    with (
+        patch('dashboard.api.merge_queue.get_merge_halt_status', new=AsyncMock(return_value={})),
+        patch('dashboard.api.merge_queue.fetch_live_merge_queues', new=AsyncMock(return_value={})),
+        patch('dashboard.api.merge_queue.lookup_tasks', new=AsyncMock(return_value={})),
+    ):
+        resp = client.get('/api/v2/dashboard/merge-queue')
+
+    assert resp.status_code == 200, resp.text
+    mq = resp.json()['MERGE_QUEUE']
+    assert {label: block['runs_db_present'] for label, block in mq.items()} == {
+        'measured': True, 'unreadable': True, 'never-ran': False,
+    }
+    assert mq['measured']['attempts']['state'] == 'fresh'
+    assert mq['unreadable']['attempts']['state'] == 'unknown'
+    assert mq['never-ran']['attempts']['state'] == 'unknown'
+    assert 'no runs.db file' in mq['never-ran']['attempts']['reason']
 
 
 def test_tasks_offline_flag_survives_a_hang_that_degrades_most_roots(client):
     """No root produced rows + at least one demonstrably failed IS the outage.
 
     The handler's own budget caps how many roots can reach the offline state:
-    in a hang each root burns up to ``_TASKS_PER_PROJECT_BUDGET`` before
+    in a hang each root burns up to ``TASKS_PER_PROJECT_BUDGET`` before
     ``wait_for`` cuts it, and a cut root lands in ``degraded``, not
     ``offline``. A stricter ``len(offline) == total_roots`` test therefore
     made this flag unreachable on a nine-root config for the most likely total
@@ -1997,6 +2118,42 @@ def test_tasks_count_unknown_root_vetoes_the_outage_flag(client):
     assert body['TASKS_COUNT_UNKNOWN_PROJECTS'] == ['p1']
 
 
+def test_tasks_count_stale_root_vetoes_the_outage_flag(client):
+    """A count-stale root's row read succeeded, so like a count-unknown root it is no absence of data."""
+    body = _tasks_body(
+        client,
+        offline_projects=['p0'],
+        count_stale_projects=['p1'],
+        total_roots=2,
+    )
+
+    assert body['TASKS_OFFLINE'] is False, (
+        "p1's rows were read — only its done count is aged, "
+        'which is a different (and separately reported) fact from an outage'
+    )
+    assert body['TASKS_COUNT_STALE_PROJECTS'] == ['p1']
+    assert body['TASKS_COUNT_UNKNOWN_PROJECTS'] == []
+
+
+def test_tasks_count_stale_root_is_listed_apart_from_count_unknown(client):
+    """A stale census is named on its own list, not as an unknown count.
+
+    Its surfaces render the last measured value with an age badge, so a banner
+    calling its done count unknown would contradict them.
+    """
+    body = _tasks_body(
+        client,
+        offline_projects=['p0'],
+        count_unknown_projects=['p1'],
+        count_stale_projects=['p2'],
+        total_roots=3,
+    )
+
+    assert body['TASKS_OFFLINE_PROJECTS'] == ['p0']
+    assert body['TASKS_COUNT_UNKNOWN_PROJECTS'] == ['p1']
+    assert body['TASKS_COUNT_STALE_PROJECTS'] == ['p2']
+
+
 def test_last_good_rows_do_not_veto_the_outage_flag(client):
     """Rows served from a root's last good were not measured this render.
 
@@ -2020,7 +2177,7 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
     _install_roots(client, _fake_roots(1))
     with patch(
         'dashboard.api.tasks.collect_tasks_with_counts',
-        new=AsyncMock(return_value=([row], {'p0': offline})),
+        new=AsyncMock(return_value={'p0': offline}),
     ):
         resp = client.get('/api/v2/dashboard/tasks')
 

@@ -6,8 +6,9 @@ sidecar does not declare (task -> sidecar).
 
 READ-ONLY / REPORT-ONLY, in both directions: this module and its CLI never
 mutate a task record or a manifest file. Its one database connection, to the
-task store, goes through ``_task_db_scan.py::connect_ro``, a read-only SQLite
-URI (``mode=ro``), so the sweep is structurally incapable of writing to the live
+task store, goes through
+``shared/src/shared/tasks_db_readonly.py::connect_ro``, a read-only SQLite URI
+(``mode=ro``), so the sweep is structurally incapable of writing to the live
 WAL database the running orchestrator holds open. Manifest YAML on disk is only
 ever read. There is no ``--apply`` flag and no MCP client is ever constructed.
 RESYNCING A DRIFTED SIDECAR, OR FIXING AN UNBOUND LABEL, IS A SEPARATE,
@@ -77,24 +78,36 @@ THE SIGNAL-BINDING CHECK (task 6582). A sidecar's ``signal_leaves`` names the
 blocks whose task status the dashboard reads as the PRD's signal
 (plans/dashboard-prd-lanes-prd.md §4.7, §5.2). A STALE SIGNAL BINDING is a
 signal leaf whose locally bound task is missing from this store, or whose own
-``prd_path`` is not this sidecar's ``prd``. Every such row makes a run dirty;
-what one means and how it is fixed is stated once, in
-``_SIGNAL_BINDING_CAVEAT``. How many leaves were named and how many could be
-checked is in the coverage block, so a run with no signal leaves to check
-never reads as one whose leaves all agreed.
+PRD field does not name this sidecar's ``prd``. The task's field is read as
+the dashboard reads it, by
+``dashboard/src/dashboard/data/prd_attribution.py::coalesce_prd``; it and the
+sidecar's ``prd`` are each keyed by ``::normalise_prd_key`` against the
+absolute project root. The dashboard's own check
+(``dashboard/src/dashboard/data/prd_view.py::signal_of``) compares with the
+key of the PRD the sidecar sits beside instead of its ``prd``, so the two
+verdicts agree only while those name the same PRD. Every such row makes a run
+dirty; what one means and how it is
+fixed is stated once, in ``_SIGNAL_BINDING_CAVEAT``. How many leaves were
+named and how many could be checked is in the coverage block, so a run with no
+signal leaves to check never reads as one whose leaves all agreed.
 """
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
-import re
-import subprocess
+import os
 import sys
+from collections import Counter
+from enum import StrEnum, auto
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+import _checkout as _checkout
+from _exit_table import render_exit_table
+
 # Tier 1 (tasks.db discovery) and Tier 3 (audit-script CLI plumbing: the roots
-# loop, the warn-and-continue skip, the exit-code ladder and the two reporting
+# loop, the warn-and-continue skip, the AuditExit ladder and the two reporting
 # layout primitives), imported as a flat sibling and shared with
 # audit_combine_gate_marker_loss.py / audit_wiped_metadata_files.py. Tier 2 is
 # the LEAK-SCANNER skeleton and does not apply here — it sweeps db paths and
@@ -105,119 +118,45 @@ from typing import Literal, NamedTuple
 # tests shell out to the script path and resolve this import solely because a
 # DIRECTLY-EXECUTED script puts its own directory at sys.path[0].
 from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-    connect_ro,
+    AuditExit,
+    audit_exit_meanings,
     decode_metadata,
     format_coverage_block,
     format_kv_line,
     run_audit_cli,
     tasks_db_path,
 )
-
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute. An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy of this script running from a worktree would validate manifests using
-# the MAIN checkout's schema — and this script is EXPECTED to run from a
-# worktree (that is what --manifest-root is for). Same reasoning and same form
-# as audit_combine_gate_marker_loss.py (tasks 2881/2882/3329). The shared.*
-# imports below MUST stay after this insert.
-_SHARED_SRC = Path(__file__).resolve().parent.parent / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-# Same __file__-relative form, and for the same reason, as the `shared` bind
-# above: `resolve_project_id_for_root` must answer for the checkout this script
-# is sweeping, not whichever copy an editable install happens to put on
-# sys.path. Binding `fused_memory` from a scripts/ audit is an established
-# pattern here (scripts/check_consolidation_closure.py:78-96); the module
-# imported below pulls only yaml + pydantic + fused_memory.utils.validation,
-# no backend clients.
-_FUSED_MEMORY_SRC = Path(__file__).resolve().parent.parent / "fused-memory" / "src"
-if str(_FUSED_MEMORY_SRC) not in sys.path:
-    sys.path.insert(0, str(_FUSED_MEMORY_SRC))
-
-from fused_memory.models.scope import resolve_project_id_for_root  # noqa: E402
-from shared.capability_manifest import (  # noqa: E402
-    MECHANICAL_CHECK_KINDS,
+from dashboard.data.prd_attribution import PrdKey, coalesce_prd, normalise_prd_key
+from fused_memory.models.scope import resolve_project_id_for_root
+from shared.capability_manifest import (
     CapabilityManifestDoc,
-    DeliveredCheckMeta,
+    DeliveredCheck,
+    ManifestDiscoveryUnavailable,
+    ManifestTask,
     load_capability_manifest,
+    metadata_check_entry,
+    sidecar_for,
+    tracked_sidecar_paths,
 )
-from shared.task_metadata import ExternalDep  # noqa: E402
-from shared.task_statuses import TERMINAL  # noqa: E402
-
-# The sidecar filename suffix: what the stamper appends to a task's prd_path,
-# and what `git ls-files` matches.
-_MANIFEST_SUFFIX = ".capability-manifest.yaml"
-_MANIFEST_GLOB = f"*{_MANIFEST_SUFFIX}"
-
-_GIT_TIMEOUT_SECS = 30
-
-
-class ManifestDiscoveryUnavailable(RuntimeError):
-    """`git ls-files` could not enumerate the manifest corpus.
-
-    Raised rather than degraded to an empty list on purpose: an empty corpus
-    and a clean corpus are INDISTINGUISHABLE in the finding count, and only one
-    of them is good news. Swallowing this would let a non-checkout, a broken
-    git, or a permissions failure render as a confident zero
-    (docs/legibility/design-invariants.md, no-silent-fail-soft).
-    """
-
-
-def _tracked_manifest_paths(manifest_root: str) -> list[str]:
-    """Every TRACKED ``*.capability-manifest.yaml`` under *manifest_root*.
-
-    Returns sorted, unique, repo-relative paths — repo-relative because that is
-    what a reader can act on against a checkout, whereas an absolute path from
-    somebody else's worktree is noise in a report.
-
-    TRACKED rather than globbed, deliberately. The stamper only ever reads what
-    is committed, and an untracked scratch copy of a sidecar in a working tree
-    is not part of the corpus a re-decompose would re-stamp from. This also
-    makes the sweep agree with shared/tests/test_capability_manifest.py's
-    checked-in-corpus family, which is likewise git-driven.
-
-    Raises :class:`ManifestDiscoveryUnavailable` on any failure to run git or a
-    non-zero return — see that class for why this is never degraded to ``[]``.
-    """
-    try:
-        completed = subprocess.run(
-            ["git", "-C", str(manifest_root), "ls-files", "-z", "--", _MANIFEST_GLOB],
-            capture_output=True, text=True, timeout=_GIT_TIMEOUT_SECS,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ManifestDiscoveryUnavailable(
-            f"could not run `git ls-files` in {manifest_root}: {exc}"
-        ) from exc
-
-    if completed.returncode != 0:
-        raise ManifestDiscoveryUnavailable(
-            f"`git ls-files` failed in {manifest_root} (rc={completed.returncode}): "
-            f"{completed.stderr.strip() or 'no stderr'}"
-        )
-
-    return sorted({p for p in completed.stdout.split("\0") if p})
+from shared.delivered_check import MECHANICAL_CHECK_KINDS, DeliveredCheckMeta
+from shared.external_dep import ExternalDep
+from shared.task_statuses import TERMINAL
+from shared.tasks_db_readonly import connect_ro
 
 
 class ManifestBinding(NamedTuple):
     """A task the stamper would try to bind to a sidecar label.
 
-    ``label`` is the task's ``prd_task_label``, verbatim. ``manifest`` is the
-    sidecar path exactly as the stamper's step 1 DERIVES it from ``prd_path``
-    (see :func:`_manifest_binding`): never read from anywhere, and not yet
-    resolved against a project root, which is step 2
-    (:func:`_contained_sidecar_relpath`).
+    ``label`` is the task's ``prd_task_label`` and ``prd_path`` its
+    ``prd_path``, both verbatim (see :func:`_manifest_binding`). The sidecar is
+    ``shared.capability_manifest.sidecar_for(prd_path, project_root)``, which
+    the sweep applies: the scan is a pure tasks.db read and derives nothing.
     """
 
     task_id: int
     status: str
     label: str
-    manifest: str
+    prd_path: str
 
 
 class TaskStoreScan(NamedTuple):
@@ -240,15 +179,17 @@ class TaskStoreScan(NamedTuple):
     ``manifest_bindings`` feeds the label-binding direction: every task the
     stamper would admit, sorted by numeric task id.
 
-    ``prd_paths`` (each task's non-empty string ``prd_path``) feeds the
-    signal-binding check, taken in the same scan for the same no-straddle
-    reason.
+    ``task_prds`` feeds the signal-binding check, taken in the same scan for
+    the same no-straddle reason. It holds each task's PRD field as
+    ``dashboard/src/dashboard/data/prd_attribution.py::coalesce_prd`` reads it
+    (``prd_path``, else ``prd``, else ``prd_ref``, with any ``#`` or ``§``
+    suffix stripped); a task naming no PRD has no entry.
     """
 
     row_ids: frozenset[int]
     delivered_checks: dict[int, dict[str, dict]]
     manifest_bindings: tuple[ManifestBinding, ...]
-    prd_paths: dict[int, str]
+    task_prds: dict[int, str]
 
 
 def _delivered_check_entries(metadata: dict) -> dict[str, dict]:
@@ -268,26 +209,22 @@ def _delivered_check_entries(metadata: dict) -> dict[str, dict]:
 
 
 def _manifest_binding(task_id: int, status: str, metadata: dict) -> ManifestBinding | None:
-    """The stamper's admission gate and sidecar derivation, in one place.
+    """This audit's admission gate for the label-binding direction.
 
-    Mirrors
-    fused-memory/src/fused_memory/server/manifest_stamping.py::_stamp_capability_manifests_impl
-    step 1 exactly, so the label-binding direction's population IS the
-    stamper's. A task is admitted only when its metadata carries a non-empty
-    ``prd_path`` AND ``prd_task_label`` (the stamper's falsy gate), and its
-    sidecar is derived strictly as ``re.sub(r'\\.md$', '', prd_path)`` plus the
-    sidecar suffix. It is never read from ``metadata.capability_manifest``,
-    which the task-4590 investigation found pointing at the ``.md`` twin.
+    A task is admitted only when its metadata carries a non-empty ``prd_path``
+    AND ``prd_task_label``, both str: this audit's own policy (D6 of
+    ``plans/review-all-s25-scripts-instruments-prd.md``). The binding keeps
+    ``prd_path`` verbatim, and the sweep derives the sidecar from it with
+    ``shared.capability_manifest.sidecar_for``, the one home of that rule, which
+    the stamper calls too. The sidecar is never read from
+    ``metadata.capability_manifest``, which the task-4590 investigation found
+    pointing at the ``.md`` twin.
 
-    ONE DELIBERATE DIVERGENCE: a truthy NON-STRING in either key is not
-    admitted. The stamper would admit it, then fail to derive a path from a
-    non-string ``prd_path`` or never match a non-string label against the
-    sidecar's string labels — so such a row can be neither bound nor usefully
+    A non-str ``prd_path`` is refused by the stamper as well, through
+    ``sidecar_for``. A truthy non-str LABEL still diverges from the stamper's
+    admission: the stamper admits it but can never match it against the
+    sidecar's string labels, so such a row can be neither bound nor usefully
     reported. No live row has that shape.
-
-    Step 2 resolves the derived path against the project root, which this
-    function does not know; that is :func:`_contained_sidecar_relpath`, applied
-    by the sweep.
     """
     prd_path = metadata.get("prd_path")
     label = metadata.get("prd_task_label")
@@ -295,39 +232,7 @@ def _manifest_binding(task_id: int, status: str, metadata: dict) -> ManifestBind
         return None
     if not isinstance(prd_path, str) or not isinstance(label, str):
         return None
-    return ManifestBinding(
-        task_id=task_id,
-        status=status,
-        label=label,
-        manifest=re.sub(r"\.md$", "", prd_path) + _MANIFEST_SUFFIX,
-    )
-
-
-def _contained_sidecar_relpath(project_root: str, derived: str) -> str | None:
-    """The stamper's step 2 for one derived sidecar path: the root-relative
-    POSIX path it resolves to, or ``None`` when the stamper would open nothing
-    there.
-
-    Resolved and containment-checked as
-    fused-memory/src/fused_memory/server/manifest_stamping.py::_stamp_capability_manifests_impl
-    does it, so a ``./``-prefixed, ``..``-bearing or absolute in-root
-    ``prd_path`` reaches the sidecar the stamper would open, and one that
-    resolves outside the root is refused, as the stamper refuses it. The stamper
-    then checks that the file exists; the sweep instead looks the relpath up
-    among the TRACKED sidecars (see :func:`_tracked_manifest_paths`).
-
-    A path that cannot be resolved at all (an embedded NUL raises
-    ``ValueError``) is ``None`` too, never an abort: the stamper opens nothing
-    for it either, and one corrupt row must not end a sweep over thousands.
-    """
-    root = Path(project_root).resolve()
-    try:
-        resolved = (root / derived).resolve()
-    except ValueError:
-        return None
-    if not resolved.is_relative_to(root):
-        return None
-    return resolved.relative_to(root).as_posix()
+    return ManifestBinding(task_id=task_id, status=status, label=label, prd_path=prd_path)
 
 
 def load_task_store_scan(tasks_db_path: str) -> TaskStoreScan:
@@ -346,14 +251,14 @@ def load_task_store_scan(tasks_db_path: str) -> TaskStoreScan:
     no tag, so an unpinned query would let an unrelated same-id row from another
     tag masquerade as the producer.
 
-    Opens through ``_task_db_scan.py::connect_ro`` (read-only; see there for
-    refusals). Closed in a ``try/finally`` and never a ``with`` block — a
-    sqlite3 ``with`` is a TRANSACTION, not a close.
+    Opens through ``shared/src/shared/tasks_db_readonly.py::connect_ro``
+    (read-only; see there for refusals). Closed in a ``try/finally`` and never
+    a ``with`` block — a sqlite3 ``with`` is a TRANSACTION, not a close.
     """
     row_ids: set[int] = set()
     delivered_checks: dict[int, dict[str, dict]] = {}
     bindings: list[ManifestBinding] = []
-    prd_paths: dict[int, str] = {}
+    task_prds: dict[int, str] = {}
     conn = connect_ro(tasks_db_path)
     try:
         cursor = conn.execute("SELECT id, status, metadata FROM tasks WHERE tag = 'master'")
@@ -370,9 +275,9 @@ def load_task_store_scan(tasks_db_path: str) -> TaskStoreScan:
             binding = _manifest_binding(tid, status, decoded)
             if binding is not None:
                 bindings.append(binding)
-            prd_path = decoded.get("prd_path")
-            if isinstance(prd_path, str) and prd_path:
-                prd_paths[tid] = prd_path
+            task_prd = coalesce_prd(decoded)
+            if task_prd is not None:
+                task_prds[tid] = task_prd
     finally:
         conn.close()
     bindings.sort(key=lambda binding: binding.task_id)
@@ -380,7 +285,7 @@ def load_task_store_scan(tasks_db_path: str) -> TaskStoreScan:
         row_ids=frozenset(row_ids),
         delivered_checks=delivered_checks,
         manifest_bindings=tuple(bindings),
-        prd_paths=prd_paths,
+        task_prds=task_prds,
     )
 
 
@@ -405,20 +310,21 @@ class DescriptorDrift(NamedTuple):
     task_check: dict
 
 
-def _expected_meta(capability_name: str, check: object) -> dict:
+def _expected_meta(capability_name: str, check: DeliveredCheck) -> dict:
     """The normalized descriptor a re-decompose WOULD stamp for this capability.
 
-    Constructed field-for-field the way manifest_stamping.py step 5 constructs
-    it, so the comparison is against exactly what the stamper would write —
-    not against an approximation of it. Normalizing through
-    :class:`DeliveredCheckMeta` on this side and the task side both is what
+    Built by ``shared.capability_manifest::metadata_check_entry``, the one copy
+    rule manifest_stamping.py step 5 also calls, so the comparison is against
+    exactly what the stamper would write — not against an approximation of it.
+    Normalizing through :class:`DeliveredCheckMeta` on this side and the task
+    side both is what
     makes an ABBREVIATED task entry (one omitting the defaulted ``script`` /
     ``args`` / ``timeout_secs`` keys) compare equal to a full one, which is the
     difference between the 8 real drift rows and 22 absent-vs-default artifacts.
 
     MAY RAISE, and the caller GUARDS it symmetrically with the task-record
     side. Today it cannot: a validated sidecar mechanical ``DeliveredCheck``
-    shares ``_check_kind_conditional_fields`` with :class:`DeliveredCheckMeta`
+    shares ``check_kind_conditional_fields`` with :class:`DeliveredCheckMeta`
     and ``ManifestCapability.name`` carries ``min_length=1``, so every
     conversion succeeds. But that is an IMPLICIT coupling between two models
     that are free to diverge, and an unguarded ``ValidationError`` here would
@@ -429,16 +335,30 @@ def _expected_meta(capability_name: str, check: object) -> dict:
     ``git_discovery_failed`` handling was written to avoid, so this degrades to
     a coverage row instead.
     """
-    return DeliveredCheckMeta(
-        name=capability_name,
-        kind=check.kind,  # type: ignore[union-attr]
-        pattern=check.pattern,  # type: ignore[union-attr]
-        expect=check.expect,  # type: ignore[union-attr]
-        paths=check.paths,  # type: ignore[union-attr]
-        script=check.script,  # type: ignore[union-attr]
-        args=check.args,  # type: ignore[union-attr]
-        timeout_secs=check.timeout_secs,  # type: ignore[union-attr]
-    ).model_dump()
+    return metadata_check_entry(capability_name, check)
+
+
+class CoverageCount(StrEnum):
+    """Every counted coverage category, valued by its :class:`AuditCoverage`
+    field name."""
+
+    MANIFESTS_SWEPT = auto()
+    MECHANICAL_CAPABILITIES_COMPARED = auto()
+    CAPABILITIES_WITHOUT_TASK_ENTRY = auto()
+    MANIFEST_TASKS_WITHOUT_DB_ROW = auto()
+    MALFORMED_TASK_ENTRIES = auto()
+    MANIFEST_PARSE_FAILURES = auto()
+    MECHANICAL_CAPABILITIES_SEEN = auto()
+    UNCONVERTIBLE_SIDECAR_DESCRIPTORS = auto()
+    TASK_ENTRIES_WITH_NO_SIDECAR_CAPABILITY = auto()
+    EXTERNAL_REGISTRY_TASK_BLOCKS = auto()
+    SELF_BOUND_EXTERNAL_TASK_BLOCKS = auto()
+    MANIFEST_BEARING_TASKS = auto()
+    TASKS_BOUND_TO_A_DECLARED_LABEL = auto()
+    TASKS_WITHOUT_A_TRACKED_SIDECAR = auto()
+    TASKS_ON_AN_UNPARSEABLE_SIDECAR = auto()
+    SIGNAL_LEAVES_NAMED = auto()
+    SIGNAL_LEAVES_CHECKED = auto()
 
 
 class AuditCoverage(NamedTuple):
@@ -518,8 +438,8 @@ class AuditCoverage(NamedTuple):
 
     ``git_discovery_failed`` marks a run whose manifest corpus could not be
     enumerated at all — the one case where a zero finding count means nothing.
-    Every field after the counts is defaulted so it is purely additive to
-    positional construction.
+    AuditCoverage is built only by :meth:`CoverageTally.to_coverage` and has no
+    defaults, so a count field missing from :class:`CoverageCount` fails loudly.
 
     THE LABEL-BINDING DIRECTION CLOSES ITS OWN IDENTITY, for the same reason:
     ``ProjectAudit.unbound_labels`` must never read as the whole population it
@@ -553,20 +473,78 @@ class AuditCoverage(NamedTuple):
     manifest_tasks_without_db_row: int
     malformed_task_entries: int
     manifest_parse_failures: int
-    mechanical_capabilities_seen: int = 0
-    unconvertible_sidecar_descriptors: int = 0
-    task_entries_with_no_sidecar_capability: int = 0
-    external_registry_task_blocks: int = 0
-    self_bound_external_task_blocks: int = 0
-    manifest_parse_failure_details: tuple[str, ...] = ()
+    mechanical_capabilities_seen: int
+    unconvertible_sidecar_descriptors: int
+    task_entries_with_no_sidecar_capability: int
+    external_registry_task_blocks: int
+    self_bound_external_task_blocks: int
+    manifest_parse_failure_details: tuple[str, ...]
+    uncomparable_details: tuple[str, ...]
+    git_discovery_failed: bool
+    manifest_bearing_tasks: int
+    tasks_bound_to_a_declared_label: int
+    tasks_without_a_tracked_sidecar: int
+    tasks_on_an_unparseable_sidecar: int
+    signal_leaves_named: int
+    signal_leaves_checked: int
+
+
+@dataclasses.dataclass(frozen=True)
+class CoverageTally:
+    """A slice of an audit's coverage, combined with ``+`` and built into
+    :class:`AuditCoverage` only by :meth:`to_coverage`.
+
+    One idiom per pass shape. A helper reporting ONE item's outcome returns a
+    slice built with :meth:`of`, so a count and the details explaining it
+    travel together; a pass that combines such helpers folds their slices
+    with ``+``. A pass that counts inline keeps a local ``Counter`` (and a
+    local detail list) and builds ONE tally at its end.
+
+    The tally owns ``counts``: construction copies the Counter it is handed,
+    so a pass's working Counter is never aliased, and nothing mutates
+    ``counts`` after construction — ``+`` returns a new tally.
+    """
+
+    counts: Counter[CoverageCount] = dataclasses.field(default_factory=Counter)
+    parse_failure_details: tuple[str, ...] = ()
     uncomparable_details: tuple[str, ...] = ()
     git_discovery_failed: bool = False
-    manifest_bearing_tasks: int = 0
-    tasks_bound_to_a_declared_label: int = 0
-    tasks_without_a_tracked_sidecar: int = 0
-    tasks_on_an_unparseable_sidecar: int = 0
-    signal_leaves_named: int = 0
-    signal_leaves_checked: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "counts", Counter(self.counts))
+
+    @classmethod
+    def of(
+        cls, category: CoverageCount, count: int = 1, *,
+        uncomparable_details: tuple[str, ...] = (),
+        parse_failure_details: tuple[str, ...] = (),
+    ) -> CoverageTally:
+        """A slice counting *count* of one *category*, with its details."""
+        return cls(
+            counts=Counter({category: count}),
+            parse_failure_details=parse_failure_details,
+            uncomparable_details=uncomparable_details,
+        )
+
+    def __add__(self, other: CoverageTally) -> CoverageTally:
+        return CoverageTally(
+            counts=self.counts + other.counts,
+            parse_failure_details=(
+                self.parse_failure_details + other.parse_failure_details),
+            uncomparable_details=(
+                self.uncomparable_details + other.uncomparable_details),
+            git_discovery_failed=(
+                self.git_discovery_failed or other.git_discovery_failed),
+        )
+
+    def to_coverage(self) -> AuditCoverage:
+        """The one builder of :class:`AuditCoverage`."""
+        return AuditCoverage(
+            **{c.value: self.counts[c] for c in CoverageCount},
+            manifest_parse_failure_details=self.parse_failure_details,
+            uncomparable_details=self.uncomparable_details,
+            git_discovery_failed=self.git_discovery_failed,
+        )
 
 
 class UnboundLabel(NamedTuple):
@@ -611,12 +589,15 @@ class UnboundLabel(NamedTuple):
 
 class StaleSignalBinding(NamedTuple):
     """A signal leaf whose locally bound task is missing from this store or
-    carries another ``prd_path`` (plans/dashboard-prd-lanes-prd.md §5.2).
+    names another PRD (plans/dashboard-prd-lanes-prd.md §5.2).
 
     ``reason`` says which: ``'task_missing'`` (no row for ``task_id`` in this
-    store, so ``task_prd`` is None) or ``'prd_mismatch'`` (the task's own
-    ``prd_path``, None when it has none, is not the sidecar's ``prd``).
-    ``manifest`` is repo-relative. ``_asdict()`` feeds the JSON writer.
+    store, so ``task_prd`` is None) or ``'prd_mismatch'`` (the task's own PRD
+    field does not name the sidecar's ``prd``). ``task_prd`` is that field as
+    ``dashboard/src/dashboard/data/prd_attribution.py::coalesce_prd`` reads it
+    (``prd_path``, else ``prd``, else ``prd_ref``, with any ``#`` or ``§``
+    suffix stripped), or None when the task names none. ``manifest`` is
+    repo-relative. ``_asdict()`` feeds the JSON writer.
     """
 
     manifest: str
@@ -640,24 +621,36 @@ def _locally_bound_signal_leaves(doc: CapabilityManifestDoc) -> list[tuple[str, 
     ]
 
 
+def _names_sidecar_prd(task_prd: str | None, sidecar_prd: str, project_root: str) -> bool:
+    """Whether *task_prd* and *sidecar_prd* key to the same PRD under
+    *project_root*, by ``dashboard/src/dashboard/data/prd_attribution.py::normalise_prd_key``.
+    A task naming no PRD, or one outside the root, names no sidecar's PRD."""
+    if task_prd is None:
+        return False
+    task_key = normalise_prd_key(task_prd, project_root)
+    return isinstance(task_key, PrdKey) and task_key == normalise_prd_key(
+        sidecar_prd, project_root)
+
+
 def _stale_signal_bindings(
     relpath: str, sidecar_prd: str, bound_leaves: list[tuple[str, int]],
-    scan: TaskStoreScan,
+    scan: TaskStoreScan, *, project_root: str,
 ) -> list[StaleSignalBinding]:
     """Every one of *bound_leaves* whose task is missing from *scan* or whose
-    ``prd_path`` is not *sidecar_prd*, in the order given.
+    PRD field (``TaskStoreScan.task_prds``) does not name *sidecar_prd* under
+    *project_root*, in the order given.
 
-    The task's PRD is its raw ``prd_path`` compared by exact string: ``prd``
-    and ``prd_ref`` are not read, and no ``#anchor`` or ``§section`` suffix is
-    stripped.
+    *project_root* is the tasks.db owner made absolute, never a separate
+    manifest root: an absolute PRD path in a task names the primary checkout,
+    which is the root the dashboard keys a PRD against.
     """
     rows: list[StaleSignalBinding] = []
     for label, task_id in bound_leaves:
         if task_id not in scan.row_ids:
             reason, task_prd = "task_missing", None
         else:
-            task_prd = scan.prd_paths.get(task_id)
-            if task_prd == sidecar_prd:
+            task_prd = scan.task_prds.get(task_id)
+            if _names_sidecar_prd(task_prd, sidecar_prd, project_root):
                 continue
             reason = "prd_mismatch"
         rows.append(StaleSignalBinding(
@@ -728,33 +721,31 @@ def _unbound_sort_key(row: UnboundLabel) -> tuple[str, int]:
 class LabelBindingSweep(NamedTuple):
     """The label-binding direction's rows, and the population they came from.
 
-    The bound, no-tracked-sidecar and unparseable-sidecar counts, together with
-    ``len(unbound_labels)``, partition ``manifest_bearing_tasks`` — see
+    ``coverage`` carries ``manifest_bearing_tasks`` and the bound,
+    no-tracked-sidecar and unparseable-sidecar counts, which together with
+    ``len(unbound_labels)`` partition ``manifest_bearing_tasks`` — see
     :class:`AuditCoverage`.
     """
 
     unbound_labels: list[UnboundLabel]
-    manifest_bearing_tasks: int
-    tasks_bound_to_a_declared_label: int
-    tasks_without_a_tracked_sidecar: int
-    tasks_on_an_unparseable_sidecar: int
+    coverage: CoverageTally
 
 
 def _sweep_label_bindings(
     bindings: tuple[ManifestBinding, ...],
     project_root: str,
     declared_by_manifest: dict[str, tuple[str, ...]],
-    unparseable_manifests: set[str],
+    unparseable_manifests: frozenset[str],
 ) -> LabelBindingSweep:
     """Classify every binding, and list those whose tracked, parsed sidecar
     does not declare their label.
 
-    Mirrors the stamper's own matching in
-    fused-memory/src/fused_memory/server/manifest_stamping.py::_stamp_capability_manifests_impl.
-    Step 2 opens only a sidecar that resolves inside *project_root* and exists
-    (:func:`_contained_sidecar_relpath`), so a task whose sidecar is not among
-    the tracked ones is promised nothing and is never a row. Step 4 matches on
-    LABEL, by exact string equality, so a declared label is bound whatever its
+    Each binding's sidecar is ``shared.capability_manifest.sidecar_for(prd_path,
+    project_root)``, the one derivation and containment rule the stamper
+    applies too, and the stamper opens only a sidecar that exists, so a task
+    whose sidecar is refused or is not among the tracked ones is promised
+    nothing and is never a row. The stamper matches on LABEL, by exact string
+    equality, so a declared label is bound whatever its
     entry's ``task_id`` says. A task on a sidecar that failed to parse is never
     a row either: that sidecar declares nothing KNOWN, which is not the same as
     declaring nothing, and the parse failure is already named in the coverage
@@ -764,17 +755,18 @@ def _sweep_label_bindings(
     reviewed edits that fix one, are stated once, in ``_UNBOUND_CAVEAT``.
     """
     rows: list[UnboundLabel] = []
-    bound = without_tracked_sidecar = on_unparseable_sidecar = 0
+    counts: Counter[CoverageCount] = Counter(
+        {CoverageCount.MANIFEST_BEARING_TASKS: len(bindings)})
     for binding in bindings:
-        manifest = _contained_sidecar_relpath(project_root, binding.manifest)
+        manifest = sidecar_for(binding.prd_path, project_root)
         if manifest in unparseable_manifests:
-            on_unparseable_sidecar += 1
+            counts[CoverageCount.TASKS_ON_AN_UNPARSEABLE_SIDECAR] += 1
             continue
         declared = None if manifest is None else declared_by_manifest.get(manifest)
         if manifest is None or declared is None:
-            without_tracked_sidecar += 1
+            counts[CoverageCount.TASKS_WITHOUT_A_TRACKED_SIDECAR] += 1
         elif binding.label in declared:
-            bound += 1
+            counts[CoverageCount.TASKS_BOUND_TO_A_DECLARED_LABEL] += 1
         else:
             rows.append(UnboundLabel(
                 task_id=binding.task_id,
@@ -785,18 +777,287 @@ def _sweep_label_bindings(
             ))
     rows.sort(key=_unbound_sort_key)
     return LabelBindingSweep(
-        unbound_labels=rows,
-        manifest_bearing_tasks=len(bindings),
-        tasks_bound_to_a_declared_label=bound,
-        tasks_without_a_tracked_sidecar=without_tracked_sidecar,
-        tasks_on_an_unparseable_sidecar=on_unparseable_sidecar,
-    )
+        unbound_labels=rows, coverage=CoverageTally(counts=counts))
+
+
+def _resolve_audited_project_id(root: str) -> tuple[str | None, CoverageTally]:
+    """This root's own project_id, resolved ONCE per root, ahead of the sweep.
+
+    This is what makes "external" checkable rather than taken on the block's
+    word. Guarded and NAMED rather than defaulted silently — a root whose id
+    could not be resolved cannot run the self-binding check at all, and a
+    reader must be told that instead of reading a zero as "none found".
+    """
+    try:
+        return resolve_project_id_for_root(root), CoverageTally()
+    except Exception as exc:  # recorded, never swallowed
+        return None, CoverageTally(uncomparable_details=(
+            f"{root}: could not resolve this project's own project_id "
+            f"({exc}) — external_task_id bindings are counted as foreign "
+            f"WITHOUT the self-binding check",
+        ))
+
+
+class SidecarCorpus(NamedTuple):
+    """The tracked sidecars, parsed once for every direction.
+
+    ``parsed`` is in relpath (discovery) order; ``unparseable`` names the
+    sidecars that failed to load, each also named in ``coverage``'s
+    parse-failure details.
+    """
+
+    parsed: tuple[tuple[str, CapabilityManifestDoc], ...]
+    unparseable: frozenset[str]
+    coverage: CoverageTally
+
+    def declared_by_manifest(self) -> dict[str, tuple[str, ...]]:
+        """Each parsed sidecar's declared labels, in the sidecar's own order."""
+        return {relpath: tuple(task.label for task in doc.tasks)
+                for relpath, doc in self.parsed}
+
+
+def _load_sidecars(manifests_root: str, relpaths: list[str]) -> SidecarCorpus:
+    """Parse every tracked sidecar under *manifests_root*, recording failures.
+
+    Gathered once so no direction parses a sidecar twice.
+    """
+    parsed: list[tuple[str, CapabilityManifestDoc]] = []
+    unparseable: set[str] = set()
+    counts: Counter[CoverageCount] = Counter()
+    failure_details: list[str] = []
+    for relpath in relpaths:
+        try:
+            doc = load_capability_manifest(Path(manifests_root) / relpath)
+        except Exception as exc:  # recorded, never swallowed
+            # NAMED, not merely counted: a sweep that could not read half the
+            # corpus must never read as complete (no-silent-fail-soft).
+            counts[CoverageCount.MANIFEST_PARSE_FAILURES] += 1
+            failure_details.append(f"{relpath}: {exc}")
+            unparseable.add(relpath)
+            continue
+        counts[CoverageCount.MANIFESTS_SWEPT] += 1
+        parsed.append((relpath, doc))
+    return SidecarCorpus(tuple(parsed), frozenset(unparseable), CoverageTally(
+        counts=counts, parse_failure_details=tuple(failure_details)))
+
+
+def _check_signal_bindings(
+    corpus: SidecarCorpus, scan: TaskStoreScan, *, project_root: str,
+) -> tuple[list[StaleSignalBinding], CoverageTally]:
+    """The signal-binding check over every parsed sidecar, in corpus order,
+    with its named/checked denominator."""
+    rows: list[StaleSignalBinding] = []
+    counts: Counter[CoverageCount] = Counter()
+    for relpath, doc in corpus.parsed:
+        bound_signal_leaves = _locally_bound_signal_leaves(doc)
+        counts[CoverageCount.SIGNAL_LEAVES_NAMED] += len(doc.signal_leaves or ())
+        counts[CoverageCount.SIGNAL_LEAVES_CHECKED] += len(bound_signal_leaves)
+        rows.extend(_stale_signal_bindings(
+            relpath, doc.prd, bound_signal_leaves, scan, project_root=project_root))
+    return rows, CoverageTally(counts=counts)
+
+
+def _classify_block(
+    relpath: str, task: ManifestTask, audited_project_id: str | None,
+) -> tuple[int | None, CoverageTally]:
+    """The local producer id this block binds, or None when it binds none here.
+
+    None comes with the slice that explains it: an external-registry block, a
+    self-bound one (counted and NAMED), or an unstamped or unreadable id, which
+    counts nothing.
+    """
+    if task.external_task_id is not None:
+        # ANOTHER project's registry, so absent from THIS project's
+        # tasks.db by construction — an EXPLAINED absence, not the
+        # stale binding manifest_tasks_without_db_row means.
+        #
+        # But "another" is CHECKED, not taken on the block's word. The
+        # model can only validate the SHAPE of this value; it has no
+        # idea which project a given sidecar is being swept for, so
+        # `dark_factory:5613` in dark-factory's own corpus validates
+        # fine and would otherwise be excused here forever — local
+        # coverage vanishing under a row that reads as explained.
+        # That block is a mis-authoring, not an absence, and it is
+        # counted and NAMED separately. See AuditCoverage.
+        #
+        # Both branches classify here, before _compare_block's
+        # capability loop and its no-db-row whole-block skip, so
+        # neither block's capabilities enter the eligible population
+        # and the seen == compared + skips identity is arithmetically
+        # untouched.
+        external_project = _external_project_id(task.external_task_id)
+        if audited_project_id is not None and external_project == audited_project_id:
+            return None, CoverageTally.of(
+                CoverageCount.SELF_BOUND_EXTERNAL_TASK_BLOCKS,
+                uncomparable_details=(
+                    f"{relpath} label {task.label!r}: external_task_id "
+                    f"{task.external_task_id!r} names the project being "
+                    f"audited ({audited_project_id!r}), so it declares a "
+                    f"FOREIGN producer that is in fact LOCAL — the block "
+                    f"is excused from drift comparison on a binding that "
+                    f"is wrong; a local producer belongs in task_id",
+                ))
+        return None, CoverageTally.of(CoverageCount.EXTERNAL_REGISTRY_TASK_BLOCKS)
+    if task.task_id is None:
+        # Authoring time, before commit_planning stamps the id. It
+        # binds no producer, so there is nothing to compare against.
+        return None, CoverageTally()
+    try:
+        return int(task.task_id), CoverageTally()
+    except (TypeError, ValueError):
+        return None, CoverageTally()
+
+
+def _compare_capability(
+    relpath: str, task_id: int, *, block_label: str, capability_name: str,
+    check: DeliveredCheck, entry: dict | None,
+) -> tuple[DescriptorDrift | None, CoverageTally]:
+    """Compare one mechanical capability with its task-record entry.
+
+    The slice always counts it SEEN, not compared: it is merely ELIGIBLE for a
+    comparison. COMPARED is counted only once both sides have actually
+    normalized; every other outcome is one skip class. See AuditCoverage.
+
+    The parameters after *task_id* are keyword-only: the block label and the
+    capability name are both ``str``, so a positional swap would type-check
+    and mislabel every row.
+    """
+    seen = CoverageTally.of(CoverageCount.MECHANICAL_CAPABILITIES_SEEN)
+    if entry is None:
+        return None, seen + CoverageTally.of(CoverageCount.CAPABILITIES_WITHOUT_TASK_ENTRY)
+
+    try:
+        expected = _expected_meta(capability_name, check)
+    except Exception as exc:  # recorded, never swallowed
+        # SYMMETRIC with the task-record guard below, and for the
+        # same reason: an unconvertible descriptor is a coverage
+        # row, never a finding and never an abort. See
+        # _expected_meta for why this cannot fire today and why it
+        # is guarded anyway.
+        return None, seen + CoverageTally.of(
+            CoverageCount.UNCONVERTIBLE_SIDECAR_DESCRIPTORS,
+            uncomparable_details=(
+                f"{relpath} task {task_id} capability {capability_name!r}: "
+                f"unconvertible sidecar descriptor: {exc}",
+            ))
+
+    try:
+        actual = DeliveredCheckMeta(**entry).model_dump()
+    except Exception as exc:  # recorded, never swallowed
+        # NAMED, never silently dropped. A task-record entry
+        # that will not validate cannot be compared, and is a
+        # different defect from a drifted one — it goes to the
+        # coverage details, not the finding list.
+        return None, seen + CoverageTally.of(
+            CoverageCount.MALFORMED_TASK_ENTRIES,
+            uncomparable_details=(
+                f"task {task_id} capability {capability_name!r}: "
+                f"unvalidatable task-record entry: {exc}",
+            ))
+
+    compared = seen + CoverageTally.of(CoverageCount.MECHANICAL_CAPABILITIES_COMPARED)
+    if expected == actual:
+        return None, compared
+    differing = tuple(sorted(
+        k for k in expected.keys() | actual.keys()
+        if expected.get(k) != actual.get(k)
+    ))
+    return DescriptorDrift(
+        manifest=relpath,
+        task_id=task_id,
+        label=block_label,
+        capability=capability_name,
+        differing_fields=differing,
+        sidecar_check=expected,
+        task_check=actual,
+    ), compared
+
+
+def _orphaned_entries(
+    relpath: str, task_id: int, entries: dict[str, dict], mechanical_names: set[str],
+) -> CoverageTally:
+    """THE OTHER DIRECTION: task-record entries with no same-named mechanical
+    capability, in sorted name order.
+
+    The capability walk goes sidecar -> task, so such an entry is invisible to
+    it — and two real drift shapes live exactly there (a renamed capability,
+    and a grep->manual sidecar leaving a stale mechanical entry behind).
+    Reported as its OWN coverage class, not folded into
+    capabilities_without_task_entry: that bucket is attributed to a different
+    owner and explicitly never remediated from this report, so absorbing a
+    rename into it would misfile genuine drift as somebody else's problem.
+    Coverage rather than a finding because a finding here means two spellings
+    DISAGREE, and an orphaned entry is an absence, not a disagreement.
+    """
+    orphans = sorted(set(entries) - mechanical_names)
+    return CoverageTally.of(
+        CoverageCount.TASK_ENTRIES_WITH_NO_SIDECAR_CAPABILITY, len(orphans),
+        uncomparable_details=tuple(
+            f"task {task_id} capability {orphan!r}: task-record entry "
+            f"with no same-named mechanical capability in {relpath} "
+            f"(a renamed capability shows up here AND in the "
+            f"no-task-entry count, on the same task)"
+            for orphan in orphans
+        ))
+
+
+def _compare_block(
+    relpath: str, task: ManifestTask, task_id: int, scan: TaskStoreScan,
+) -> tuple[list[DescriptorDrift], CoverageTally]:
+    """Compare one locally bound block's mechanical capabilities, then collect
+    its orphaned task-record entries."""
+    if task_id not in scan.row_ids:
+        return [], CoverageTally.of(CoverageCount.MANIFEST_TASKS_WITHOUT_DB_ROW)
+    entries = scan.delivered_checks.get(task_id, {})
+
+    findings: list[DescriptorDrift] = []
+    coverage = CoverageTally()
+    mechanical_names: set[str] = set()
+    for capability in task.capabilities:
+        check = capability.delivered_check
+        if check is None or check.kind not in MECHANICAL_CHECK_KINDS:
+            continue
+        mechanical_names.add(capability.name)
+        drift, slice_ = _compare_capability(
+            relpath, task_id, block_label=task.label,
+            capability_name=capability.name, check=check,
+            entry=entries.get(capability.name))
+        coverage += slice_
+        if drift is not None:
+            findings.append(drift)
+    return findings, coverage + _orphaned_entries(relpath, task_id, entries, mechanical_names)
+
+
+def _compare_descriptors(
+    corpus: SidecarCorpus, scan: TaskStoreScan, audited_project_id: str | None,
+) -> tuple[list[DescriptorDrift], CoverageTally]:
+    """The drift direction (sidecar -> task), sorted by :func:`_drift_sort_key`.
+
+    Blocks are classified and compared one at a time in sidecar order, so the
+    uncomparable details of every class stay in walk order.
+    """
+    findings: list[DescriptorDrift] = []
+    coverage = CoverageTally()
+    for relpath, doc in corpus.parsed:
+        for task in doc.tasks:
+            task_id, classified = _classify_block(relpath, task, audited_project_id)
+            coverage += classified
+            if task_id is None:
+                continue
+            block_findings, compared = _compare_block(relpath, task, task_id, scan)
+            findings.extend(block_findings)
+            coverage += compared
+    findings.sort(key=_drift_sort_key)
+    return findings, coverage
 
 
 def audit_project(project_root: str, manifest_root: str | None = None) -> ProjectAudit:
     """Run both directions for one project: compare every mechanical sidecar
-    descriptor against its task-record twin, and list every task label its
-    tracked sidecar does not declare (:func:`_sweep_label_bindings`).
+    descriptor against its task-record twin (:func:`_compare_descriptors`),
+    list every task label its tracked sidecar does not declare
+    (:func:`_sweep_label_bindings`), and check every signal leaf
+    (:func:`_check_signal_bindings`). Each pass returns a coverage slice, and
+    the slices sum into the one :class:`AuditCoverage`.
 
     *manifest_root* defaults to *project_root*, so a single-checkout run and a
     multi-project sweep behave exactly as they would without the flag.
@@ -815,7 +1076,7 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
     scan = load_task_store_scan(str(tasks_db_path(root)))
 
     try:
-        relpaths = _tracked_manifest_paths(manifests_root)
+        relpaths = tracked_sidecar_paths(manifests_root)
     except ManifestDiscoveryUnavailable as exc:
         return ProjectAudit(
             project_root=root,
@@ -823,240 +1084,27 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
             findings=[],
             unbound_labels=[],
             stale_signal_bindings=[],
-            coverage=AuditCoverage(
-                manifests_swept=0,
-                mechanical_capabilities_compared=0,
-                capabilities_without_task_entry=0,
-                manifest_tasks_without_db_row=0,
-                malformed_task_entries=0,
-                manifest_parse_failures=0,
-                mechanical_capabilities_seen=0,
-                unconvertible_sidecar_descriptors=0,
-                task_entries_with_no_sidecar_capability=0,
-                external_registry_task_blocks=0,
-                self_bound_external_task_blocks=0,
-                uncomparable_details=(str(exc),),
-                git_discovery_failed=True,
-                manifest_bearing_tasks=0,
-                tasks_bound_to_a_declared_label=0,
-                tasks_without_a_tracked_sidecar=0,
-                tasks_on_an_unparseable_sidecar=0,
-            ),
+            coverage=CoverageTally(
+                uncomparable_details=(str(exc),), git_discovery_failed=True,
+            ).to_coverage(),
         )
 
-    findings: list[DescriptorDrift] = []
-    manifests_swept = 0
-    seen = 0
-    compared = 0
-    without_entry = 0
-    without_db_row = 0
-    malformed = 0
-    unconvertible = 0
-    orphaned_entries = 0
-    external_blocks = 0
-    self_bound_blocks = 0
-    parse_failure_details: list[str] = []
-    uncomparable_details: list[str] = []
-    # Gathered here so the label-binding direction parses no sidecar twice.
-    declared_by_manifest: dict[str, tuple[str, ...]] = {}
-    unparseable_manifests: set[str] = set()
-    stale_signal_bindings: list[StaleSignalBinding] = []
-    signal_leaves_named = 0
-    signal_leaves_checked = 0
-
-    # Resolved ONCE per root, ahead of the sweep: this is what makes
-    # "external" checkable rather than taken on the block's word. Guarded and
-    # NAMED rather than defaulted silently — a root whose id could not be
-    # resolved cannot run the self-binding check at all, and a reader must be
-    # told that instead of reading a zero as "none found".
-    try:
-        audited_project_id: str | None = resolve_project_id_for_root(root)
-    except Exception as exc:  # noqa: BLE001 — recorded, never swallowed
-        audited_project_id = None
-        uncomparable_details.append(
-            f"{root}: could not resolve this project's own project_id "
-            f"({exc}) — external_task_id bindings are counted as foreign "
-            f"WITHOUT the self-binding check"
-        )
-
-    for relpath in relpaths:
-        try:
-            doc = load_capability_manifest(Path(manifests_root) / relpath)
-        except Exception as exc:  # noqa: BLE001 — recorded, never swallowed
-            # NAMED, not merely counted: a sweep that could not read half the
-            # corpus must never read as complete (no-silent-fail-soft).
-            parse_failure_details.append(f"{relpath}: {exc}")
-            unparseable_manifests.add(relpath)
-            continue
-
-        manifests_swept += 1
-        declared_by_manifest[relpath] = tuple(task.label for task in doc.tasks)
-        bound_signal_leaves = _locally_bound_signal_leaves(doc)
-        signal_leaves_named += len(doc.signal_leaves or ())
-        signal_leaves_checked += len(bound_signal_leaves)
-        stale_signal_bindings.extend(
-            _stale_signal_bindings(relpath, doc.prd, bound_signal_leaves, scan))
-        for task in doc.tasks:
-            if task.external_task_id is not None:
-                # ANOTHER project's registry, so absent from THIS project's
-                # tasks.db by construction — an EXPLAINED absence, not the
-                # stale binding manifest_tasks_without_db_row means.
-                #
-                # But "another" is CHECKED, not taken on the block's word. The
-                # model can only validate the SHAPE of this value; it has no
-                # idea which project a given sidecar is being swept for, so
-                # `dark_factory:5613` in dark-factory's own corpus validates
-                # fine and would otherwise be excused here forever — local
-                # coverage vanishing under a row that reads as explained.
-                # That block is a mis-authoring, not an absence, and it is
-                # counted and NAMED separately. See AuditCoverage.
-                #
-                # Both branches classify HERE, above the capability loop and
-                # beside the other whole-block skips, so neither block's
-                # capabilities enter the eligible population and the
-                # seen == compared + skips identity is arithmetically
-                # untouched.
-                external_project = _external_project_id(task.external_task_id)
-                if (
-                    audited_project_id is not None
-                    and external_project == audited_project_id
-                ):
-                    self_bound_blocks += 1
-                    uncomparable_details.append(
-                        f"{relpath} label {task.label!r}: external_task_id "
-                        f"{task.external_task_id!r} names the project being "
-                        f"audited ({audited_project_id!r}), so it declares a "
-                        f"FOREIGN producer that is in fact LOCAL — the block "
-                        f"is excused from drift comparison on a binding that "
-                        f"is wrong; a local producer belongs in task_id"
-                    )
-                    continue
-                external_blocks += 1
-                continue
-            if task.task_id is None:
-                # Authoring time, before commit_planning stamps the id. It
-                # binds no producer, so there is nothing to compare against.
-                continue
-            try:
-                task_id = int(task.task_id)
-            except (TypeError, ValueError):
-                continue
-
-            if task_id not in scan.row_ids:
-                without_db_row += 1
-                continue
-            entries = scan.delivered_checks.get(task_id, {})
-
-            mechanical_names: set[str] = set()
-            for capability in task.capabilities:
-                check = capability.delivered_check
-                if check is None or check.kind not in MECHANICAL_CHECK_KINDS:
-                    continue
-                mechanical_names.add(capability.name)
-                # SEEN, not compared: this capability is merely ELIGIBLE for a
-                # comparison. `compared` is incremented below, only once both
-                # sides have actually normalized. See AuditCoverage.
-                seen += 1
-
-                entry = entries.get(capability.name)
-                if entry is None:
-                    without_entry += 1
-                    continue
-
-                try:
-                    expected = _expected_meta(capability.name, check)
-                except Exception as exc:  # noqa: BLE001 — recorded, never swallowed
-                    # SYMMETRIC with the task-record guard below, and for the
-                    # same reason: an unconvertible descriptor is a coverage
-                    # row, never a finding and never an abort. See
-                    # _expected_meta for why this cannot fire today and why it
-                    # is guarded anyway.
-                    unconvertible += 1
-                    uncomparable_details.append(
-                        f"{relpath} task {task_id} capability {capability.name!r}: "
-                        f"unconvertible sidecar descriptor: {exc}"
-                    )
-                    continue
-
-                try:
-                    actual = DeliveredCheckMeta(**entry).model_dump()
-                except Exception as exc:  # noqa: BLE001 — recorded, never swallowed
-                    # NAMED, never silently dropped. A task-record entry
-                    # that will not validate cannot be compared, and is a
-                    # different defect from a drifted one — it goes to the
-                    # coverage details, not the finding list.
-                    malformed += 1
-                    uncomparable_details.append(
-                        f"task {task_id} capability {capability.name!r}: "
-                        f"unvalidatable task-record entry: {exc}"
-                    )
-                    continue
-
-                compared += 1
-                if expected == actual:
-                    continue
-
-                differing = tuple(sorted(k for k in expected if expected[k] != actual[k]))
-                findings.append(DescriptorDrift(
-                    manifest=relpath,
-                    task_id=task_id,
-                    label=task.label,
-                    capability=capability.name,
-                    differing_fields=differing,
-                    sidecar_check=expected,
-                    task_check=actual,
-                ))
-
-            # THE OTHER DIRECTION. Everything above walks sidecar -> task, so a
-            # task-record entry with no same-named mechanical capability is
-            # invisible to it — and two real drift shapes live exactly there
-            # (a renamed capability, and a grep->manual sidecar leaving a stale
-            # mechanical entry behind). Reported as its OWN coverage class, not
-            # folded into capabilities_without_task_entry: that bucket is
-            # attributed to a different owner and explicitly never remediated
-            # from this report, so absorbing a rename into it would misfile
-            # genuine drift as somebody else's problem. Coverage rather than a
-            # finding because a finding here means two spellings DISAGREE, and
-            # an orphaned entry is an absence, not a disagreement.
-            for orphan in sorted(set(entries) - mechanical_names):
-                orphaned_entries += 1
-                uncomparable_details.append(
-                    f"task {task_id} capability {orphan!r}: task-record entry "
-                    f"with no same-named mechanical capability in {relpath} "
-                    f"(a renamed capability shows up here AND in the "
-                    f"no-task-entry count, on the same task)"
-                )
-
-    findings.sort(key=_drift_sort_key)
-    label_bindings = _sweep_label_bindings(
-        scan.manifest_bindings, root, declared_by_manifest, unparseable_manifests)
+    audited_project_id, identity = _resolve_audited_project_id(root)
+    corpus = _load_sidecars(manifests_root, relpaths)
+    findings, drift = _compare_descriptors(corpus, scan, audited_project_id)
+    stale_signal_bindings, signals = _check_signal_bindings(
+        corpus, scan, project_root=os.path.abspath(root))
+    labels = _sweep_label_bindings(
+        scan.manifest_bindings, root, corpus.declared_by_manifest(), corpus.unparseable)
+    # The identity slice precedes the drift slice: its detail is listed first.
+    coverage = corpus.coverage + identity + drift + signals + labels.coverage
     return ProjectAudit(
         project_root=root,
         manifest_root=manifests_root,
         findings=findings,
-        unbound_labels=label_bindings.unbound_labels,
+        unbound_labels=labels.unbound_labels,
         stale_signal_bindings=stale_signal_bindings,
-        coverage=AuditCoverage(
-            manifests_swept=manifests_swept,
-            mechanical_capabilities_compared=compared,
-            capabilities_without_task_entry=without_entry,
-            manifest_tasks_without_db_row=without_db_row,
-            malformed_task_entries=malformed,
-            manifest_parse_failures=len(parse_failure_details),
-            mechanical_capabilities_seen=seen,
-            unconvertible_sidecar_descriptors=unconvertible,
-            task_entries_with_no_sidecar_capability=orphaned_entries,
-            external_registry_task_blocks=external_blocks,
-            self_bound_external_task_blocks=self_bound_blocks,
-            manifest_parse_failure_details=tuple(parse_failure_details),
-            uncomparable_details=tuple(uncomparable_details),
-            manifest_bearing_tasks=label_bindings.manifest_bearing_tasks,
-            tasks_bound_to_a_declared_label=label_bindings.tasks_bound_to_a_declared_label,
-            tasks_without_a_tracked_sidecar=label_bindings.tasks_without_a_tracked_sidecar,
-            tasks_on_an_unparseable_sidecar=label_bindings.tasks_on_an_unparseable_sidecar,
-            signal_leaves_named=signal_leaves_named,
-            signal_leaves_checked=signal_leaves_checked,
-        ),
+        coverage=coverage.to_coverage(),
     )
 
 
@@ -1097,7 +1145,8 @@ _UNBOUND_CAVEAT = (
 _SIGNAL_BINDING_CAVEAT = (
     "  STALE SIGNAL BINDINGS (a row is a signal leaf, named in the sidecar's "
     "signal_leaves, whose locally bound task is missing from this store or "
-    "whose own prd_path is not this sidecar's prd. Unbound and "
+    "whose own PRD field (prd_path, else prd, else prd_ref, read as the "
+    "dashboard reads it) does not name this sidecar's prd. Unbound and "
     "external_task_id leaves are not checked. Fixing a row is a separate, "
     "reviewed edit: re-bind the block's task_id, set the task's prd_path, or "
     "drop the label from signal_leaves):"
@@ -1349,22 +1398,20 @@ def _is_dirty(audits: list[ProjectAudit]) -> bool:
     )
 
 
-# The per-script NAMES survive because this script's epilog wording is its own,
-# but the VALUES have ONE home: the returns live in _task_db_scan.run_audit_cli,
-# so a local re-spelling would drift from what actually gets returned. The
-# label-binding direction changed what makes a run dirty (_is_dirty), not these
-# values. test_exit_constants_alias_the_shared_tier_3_codes keeps them honest.
-EXIT_OK = AUDIT_EXIT_OK                            # swept; no drift, no LIVE
-                                                   # unbound label and no stale
-                                                   # signal binding
-EXIT_DRIFT = AUDIT_EXIT_FINDINGS                   # a drifted descriptor, a
-                                                   # LIVE unbound label, a stale
-                                                   # signal binding, or a
-                                                   # failed manifest discovery
-EXIT_NO_ROOT = AUDIT_EXIT_NO_ROOT                  # no project root resolved to
-                                                   # a readable tasks.db
-EXIT_NOTHING_AUDITED = AUDIT_EXIT_NOTHING_AUDITED  # roots resolved but EVERY
-                                                   # one failed to audit
+# This script's AuditExit meanings, rendered into --help.
+EXIT_MEANINGS = audit_exit_meanings(
+    ok=(
+        "swept, every compared descriptor agrees, no unbound label is live "
+        "and no signal binding is stale"
+    ),
+    findings=(
+        "at least one drifted descriptor, OR a LIVE unbound label (its task "
+        "not yet done or cancelled; a historical one is reported but does not "
+        "count), OR a stale signal binding, OR the manifest corpus could not "
+        "be enumerated (an empty corpus and a clean corpus are "
+        "indistinguishable in the finding count, and only one is good news)"
+    ),
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1387,16 +1434,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "separate, individually-reviewed edit."
         ),
         epilog=(
-            "exit codes: 0 = swept, every compared descriptor agrees, no "
-            "unbound label is live and no signal binding is stale; 1 = at "
-            "least one drifted descriptor, OR a LIVE unbound label (its task "
-            "not yet done or cancelled; a historical one is reported but does "
-            "not count), OR a stale signal binding, OR the manifest "
-            "corpus could not be enumerated (an empty corpus and a clean "
-            "corpus are indistinguishable in the finding count, and only one "
-            "is good news); 2 = no project root resolved to a readable "
-            "tasks.db; 3 = roots resolved but every one failed to audit, so "
-            "NOTHING was swept (never treat 3 as a clean run). A drift row "
+            f"{render_exit_table(EXIT_MEANINGS)} A drift row "
             "means the two spellings DISAGREE -- it is not a claim that either "
             "one passes. An unbound label is not by itself a defect -- a "
             "sidecar may deliberately omit one."
@@ -1468,24 +1506,14 @@ def _warn_manifest_root_across_roots(
         )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point: sweep both directions, descriptor drift (sidecar -> task)
     and label binding (task -> sidecar), for every resolved project root.
 
-    Exit codes: 0 = swept, every compared descriptor agrees, no unbound label
-    is live and no signal binding is stale; 1 = a drifted descriptor, a LIVE
-    unbound label, a stale signal binding, OR a manifest corpus that could not
-    be enumerated; 2 = no project root resolved
-    to a readable tasks.db; 3 = roots resolved but EVERY one failed to audit,
-    so NOTHING was swept. A historical unbound label (its task done or
-    cancelled) is reported but never makes the run dirty — see
-    :func:`_is_dirty`.
-
-    3 exists because 0 would otherwise be returned for two opposite outcomes —
-    "swept everything, found nothing" and "swept nothing at all" — and a
-    CI/cron consumer reading only the exit code would take a total failure for
-    a clean run. That is exactly the silent fail-soft this module refuses to do
-    (see the module docstring).
+    Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings
+    in :data:`EXIT_MEANINGS` (rendered into --help). A historical unbound label
+    (its task done or cancelled) is reported but never makes the run dirty —
+    see :func:`_is_dirty`.
 
     1 covers the failed-discovery case for the SAME reason, one level down: a
     root whose `git ls-files` failed produces zero findings, and zero findings

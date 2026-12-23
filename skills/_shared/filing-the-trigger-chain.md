@@ -112,8 +112,8 @@ is never committed bare.
 An earlier chain for this skill is still open (§1). This run supersedes it, in this order:
 
 1. For each old chain task, `get_task`, then `update_task(id, project_root,
-   metadata={"trigger_chain": {<its trigger_chain>, "superseded_by": "<run_id>"}})`.
-   Write the whole dict: metadata merge is shallow.
+   metadata={"trigger_chain": {<its trigger_chain>, "superseded_by": "<run_id>"}}, metadata_mode="merge")`.
+   Write the whole dict: `merge` is shallow.
 2. The old **human gate**:
    - `blocked` → `get_task_escalations` → `resolve_issue(<pending esc>,
      action="resume", resolution=...)`, where the resolution is
@@ -121,7 +121,9 @@ An earlier chain for this skill is still open (§1). This run supersedes it, in 
      run (the normal case: it is a `review_due` escalation and this run is
      its answer), else `"superseded by <run_id>"`. `resume` drives the old
      gate to `done`; nothing resolves it a second time.
-   - `pending` or `deferred` → `set_task_status("cancelled")`.
+   - `pending` or `deferred` → `set_task_status("cancelled",
+     cancel_reason={"kind": "moot", "note": "superseded gate of <run_id>"})`
+     (docs/task-authoring.md §9).
 3. The old **completion gate** (final form only):
    - `pending` → cancel it.
    - `blocked` → `resolve_issue(<pending esc>, action="abandon", resolution="superseded by <run_id>")`.
@@ -131,3 +133,8 @@ An earlier chain for this skill is still open (§1). This run supersedes it, in 
 
 Do the human gate before the completion gate. A cancelled completion gate satisfies the
 human gate's dependency and fires it.
+
+Done in this order, each old chain task is childless when it is cancelled, so neither cancel,
+nor the completion gate's abandon, carries `children`. A `cancel_children_undispositioned`
+refusal means something else came to depend on an old chain task: run
+`/cancel-with-children <id>`.

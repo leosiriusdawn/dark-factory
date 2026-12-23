@@ -27,6 +27,10 @@ symlinks are removed. The orchestrator module config
 """
 import pathlib
 
+import pytest
+
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 

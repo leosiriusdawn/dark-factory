@@ -3,7 +3,7 @@
 WHY this module exists (task 3503, incident behind task 3466):
 ``lifespan()`` (dashboard/src/dashboard/app.py) calls ``DashboardConfig.from_env()``
 and then opens **writable WAL** stores at ``config.burndown_db`` and
-``config.metrics_db``, while ``_metrics_loop`` read-only-opens
+``config.metrics_db``, while ``metrics_loop`` read-only-opens
 ``config.reconciliation_db`` and ``config.tickets_db`` through ``DbPool``.
 With ``DASHBOARD_PROJECT_ROOT`` unset, ``project_root`` resolved to the live
 checkout — so merely *running the dashboard test suite* created and wrote
@@ -26,8 +26,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _dashboard_helpers import apply_isolated_env
+from _dashboard_helpers import apply_isolated_env, enable_samplers
 from starlette.testclient import TestClient
+
+pytestmark = pytest.mark.medium
 
 # tests/ -> dashboard/ -> repo root
 _DASHBOARD_DIR = Path(__file__).resolve().parents[1]
@@ -94,13 +96,21 @@ def _assert_lifespan_config_is_isolated(basetemp: Path) -> None:
         assert db_path.is_relative_to(root), f'{label} {db_path} escapes project_root {root}'
 
     # project_root is not the only root the app opens databases under:
-    # _project_scoped_dbs / _cost_dbs / _performance_resources (app.py) and
+    # project_dbs.py::project_scoped_dbs / project_dbs.py::cost_dbs /
+    # api/performance.py::_performance_resources and
     # data/burndown.py fan out DbPool.get(root / 'data/orchestrator/runs.db')
     # over every known_project_roots entry too.  Any entry outside pytest's
     # basetemp is another live WAL database opened by the suite.
     assert all(r.is_relative_to(basetemp.resolve()) for r in cfg.known_project_roots), (
         f'known_project_roots escapes pytest basetemp {basetemp}: '
         f'{cfg.known_project_roots}'
+    )
+
+    assert cfg.samplers_enabled is False, (
+        'this lifespan starts burndown_loop/metrics_loop, whose root discovery '
+        '(dashboard/src/dashboard/data/orchestrator.py::find_running_orchestrators) '
+        'ps-scans the real host. The suite default lives in '
+        'dashboard/tests/_dashboard_helpers.py::apply_isolated_env'
     )
 
 
@@ -123,7 +133,7 @@ class TestApplyIsolatedEnvNeutralizesAmbientRuntimeDirs:
     ``tickets_db``, ``write_queue_db``, ``write_journal_db`` and
     ``reconciliation_escalations_dir``.  ``reconciliation_db`` and
     ``tickets_db`` are exactly the two read-only ``DbPool.get()`` opens in
-    ``_metrics_loop`` that produced the task-3466 ``SQLITE_READONLY_RECOVERY``,
+    ``metrics_loop`` that produced the task-3466 ``SQLITE_READONLY_RECOVERY``,
     so leaving them ambient would leave that incident's own trigger path
     un-isolated.
 
@@ -174,8 +184,8 @@ class TestApplyIsolatedEnvNeutralizesAmbientKnownRoots:
     """Redirecting ``project_root`` is not sufficient isolation either.
 
     ``from_env()`` reads ``DASHBOARD_KNOWN_PROJECT_ROOTS`` into
-    ``known_project_roots``, and ``_project_scoped_dbs`` / ``_cost_dbs`` /
-    ``_performance_resources`` (dashboard/src/dashboard/app.py) plus
+    ``known_project_roots``, and ``project_dbs.py::project_scoped_dbs`` /
+    ``project_dbs.py::cost_dbs`` / ``api/performance.py::_performance_resources`` plus
     ``data/burndown.py`` fan out ``DbPool.get(root / 'data/orchestrator/runs.db')``
     over EVERY entry — so an ambient value read-only-opens live WAL databases in
     whatever checkouts the operator registered, the same task-3466
@@ -214,7 +224,7 @@ class TestHermeticFusedMemoryUrls:
     contract the classes above pin on the filesystem axis.  Left unset it falls
     back to ``DEFAULT_FUSED_MEMORY_URLS = ('http://localhost:8002',)`` — the
     operator's live shared fused-memory instance — so every app lifespan in
-    this suite fans ``_burndown_loop`` and ``_metrics_loop`` out at production.
+    this suite fans ``burndown_loop`` and ``metrics_loop`` out at production.
 
     Measurement, not a comment, because this suite has already been burned by
     exactly that substitution: ``test_api_curator_cancel.py`` documented 8002
@@ -299,7 +309,7 @@ class TestHermeticFusedMemoryUrls:
             raise AssertionError(
                 f'{url} ACCEPTED a connection. Something is listening on port '
                 f'{port}, so this suite is not hermetic: every TestClient '
-                f'lifespan is fanning _burndown_loop and _metrics_loop out at '
+                f'lifespan is fanning burndown_loop and metrics_loop out at '
                 f'a real service. Pick another dead port in '
                 f'_dashboard_helpers.HERMETIC_FUSED_MEMORY_URLS rather than '
                 f'relaxing this check.'
@@ -311,8 +321,8 @@ class TestApplyIsolatedEnvNeutralizesAmbientFusedMemoryUrls:
 
     ``from_env()`` reads ``DASHBOARD_FUSED_MEMORY_URLS``; unset, it falls back
     to the operator's live fused-memory instance, which every lifespan then
-    dials through ``_burndown_loop`` -> ``collect_snapshot`` -> ``fetch_tasks``
-    and through ``_metrics_loop``.
+    dials through ``burndown_loop`` -> ``collect_snapshot`` -> ``fetch_tasks``
+    and through ``metrics_loop``.
 
     TWO halves, because either alone passes while the suite is still
     un-hermetic.  The helper contract alone would pass if nothing ever called
@@ -379,12 +389,14 @@ class TestApplyIsolatedEnvNeutralizesAmbientFusedMemoryUrls:
         )
 
 
-class TestFunctionScopedClientsRunWithoutSamplers:
+class TestEveryLifespanRunsWithoutSamplers:
     """The burndown/metrics samplers discover roots by a ``ps aux`` scan.
 
     That scan (dashboard/src/dashboard/data/orchestrator.py::find_running_orchestrators)
-    reaches the operator's real roots and no env var can isolate it, so the
-    function-scoped request clients do not run the samplers at all (task 5826).
+    reaches the operator's real roots and no env var can isolate it, so
+    ``apply_isolated_env`` turns the samplers off for every lifespan in the
+    suite.  ``enable_samplers`` opts a test back in; test_lifespan_samplers.py
+    states ``DASHBOARD_SAMPLERS`` itself, because the switch is its subject.
     """
 
     def test_client_fixture_lifespan_has_samplers_off(self, client):
@@ -393,7 +405,30 @@ class TestFunctionScopedClientsRunWithoutSamplers:
     def test_two_url_client_fixture_lifespan_has_samplers_off(self, two_url_client):
         assert two_url_client.app.state.config.samplers_enabled is False
 
-    def test_samplers_off_fixture_sets_the_switch(self, samplers_off):
+    def test_neither_an_ambient_on_nor_an_absent_value_survives(self, tmp_path):
         from dashboard.config import DashboardConfig
 
-        assert DashboardConfig.from_env().samplers_enabled is False
+        ambient_states = {
+            'on': lambda mp: mp.setenv('DASHBOARD_SAMPLERS', 'on'),
+            'absent': lambda mp: mp.delenv('DASHBOARD_SAMPLERS', raising=False),
+        }
+
+        for label, make_ambient in ambient_states.items():
+            with pytest.MonkeyPatch.context() as mp:
+                make_ambient(mp)
+
+                apply_isolated_env(mp, tmp_path / 'isolated')
+
+                assert DashboardConfig.from_env().samplers_enabled is False, (
+                    f'[{label}] apply_isolated_env must SET DASHBOARD_SAMPLERS '
+                    f'off: unset means the product default, on'
+                )
+
+    def test_enable_samplers_opts_one_test_back_in(self, tmp_path):
+        from dashboard.config import DashboardConfig
+
+        with pytest.MonkeyPatch.context() as mp:
+            apply_isolated_env(mp, tmp_path / 'isolated')
+            enable_samplers(mp)
+
+            assert DashboardConfig.from_env().samplers_enabled is True

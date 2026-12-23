@@ -8,13 +8,16 @@ regime-markers loader, and the pure-sync `build_escalation_analytics` core.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _work_count import instructions_to_run, per_item_growth
 from escalation.models import RESOLUTION_CLASSES
+from shared.runs_read.fixture import write_runs_db_fixture
 
 from dashboard.data.escalation_analytics import build_escalation_analytics, load_regime_markers
 from dashboard.data.escalation_corpus import (
@@ -24,65 +27,14 @@ from dashboard.data.escalation_corpus import (
     measure_corpus,
 )
 
-# ---------------------------------------------------------------------------
-# Schema (mirrors RUNS_SCHEMA in test_performance.py — task_results is the
-# only table _done_by_day reads).
-# ---------------------------------------------------------------------------
-
-RUNS_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS runs (
-    run_id         TEXT PRIMARY KEY,
-    project_id     TEXT NOT NULL,
-    prd_path       TEXT,
-    started_at     TEXT NOT NULL,
-    completed_at   TEXT,
-    total_tasks    INTEGER DEFAULT 0,
-    completed      INTEGER DEFAULT 0,
-    blocked        INTEGER DEFAULT 0,
-    escalated      INTEGER DEFAULT 0,
-    total_cost_usd REAL DEFAULT 0.0,
-    paused_for_cap INTEGER DEFAULT 0,
-    cap_pause_secs REAL DEFAULT 0.0
-);
-
-CREATE TABLE IF NOT EXISTS task_results (
-    run_id              TEXT NOT NULL REFERENCES runs(run_id),
-    task_id              TEXT NOT NULL,
-    project_id          TEXT NOT NULL,
-    title               TEXT,
-    outcome             TEXT NOT NULL,
-    cost_usd            REAL DEFAULT 0.0,
-    duration_ms         INTEGER DEFAULT 0,
-    agent_invocations   INTEGER DEFAULT 0,
-    execute_iterations  INTEGER DEFAULT 0,
-    verify_attempts     INTEGER DEFAULT 0,
-    review_cycles       INTEGER DEFAULT 0,
-    steward_cost_usd    REAL DEFAULT 0.0,
-    steward_invocations INTEGER DEFAULT 0,
-    completed_at        TEXT,
-    PRIMARY KEY (run_id, task_id)
-);
-"""
-
 
 def _make_runs_db(tmp_path: Path, rows: list[tuple[str, str, str | None]]) -> Path:
     """Create a runs.db with task_results rows: (task_id, outcome, completed_at)."""
-    db_path = tmp_path / 'runs.db'
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(RUNS_SCHEMA)
-    conn.execute(
-        "INSERT INTO runs (run_id, project_id, started_at) VALUES ('run-001', 'dark_factory', ?)",
-        (datetime.now(UTC).isoformat(),),
-    )
-    for task_id, outcome, completed_at in rows:
-        conn.execute(
-            'INSERT INTO task_results (run_id, task_id, project_id, outcome, completed_at) '
-            "VALUES ('run-001', ?, 'dark_factory', ?, ?)",
-            (task_id, outcome, completed_at),
-        )
-    conn.commit()
-    conn.close()
-    return db_path
+    return write_runs_db_fixture(tmp_path / 'runs.db', task_results=[
+        {'run_id': 'run-001', 'task_id': task_id, 'project_id': 'dark_factory',
+         'outcome': outcome, 'completed_at': completed_at}
+        for task_id, outcome, completed_at in rows
+    ])
 
 
 def _orchestrator_queue(label: str, esc_dir: Path, runs_db: Path) -> QueueRef:
@@ -117,27 +69,47 @@ def _aggregate(
 # step-1: load_regime_markers
 # ---------------------------------------------------------------------------
 
+COMMITTED_REGIME_MARKERS = [
+    {'date': '2026-07-15', 'label': 'Starvation threshold raised to 72h', 'tasks': [2631]},
+    {'date': '2026-07-15', 'label': 'Auto-watcher benign closes', 'tasks': [2630]},
+    {'date': '2026-07-15', 'label': 'Verify-scope flip', 'tasks': [2593]},
+]
+
 
 class TestLoadRegimeMarkers:
     """load_regime_markers(path) -> (markers, parse_failures_delta). Never raises."""
 
     def test_default_path_parses_committed_seed_file(self):
-        """The committed dashboard/regime-markers.yaml parses to exactly 3 markers."""
+        """The committed file's regime entries, unchanged; its quality artefact is not one of them."""
         markers, parse_failures_delta = load_regime_markers()
 
         assert parse_failures_delta == 0
-        assert len(markers) == 3
-        for m in markers:
-            assert set(m) == {'date', 'label', 'tasks'}
-            # Must be JSON-serializable: yaml.safe_load parses unquoted
-            # YYYY-MM-DD as a datetime.date, which is NOT JSON-serializable —
-            # the loader must normalize it to a str.
-            assert isinstance(m['date'], str)
-            assert isinstance(m['label'], str)
-            assert isinstance(m['tasks'], list)
+        assert markers == COMMITTED_REGIME_MARKERS
 
-        all_tasks = sorted(t for m in markers for t in m['tasks'])
-        assert all_tasks == [2593, 2630, 2631]
+    def test_only_regime_entries_are_escalation_regime_markers(self, tmp_path):
+        mixed = tmp_path / 'mixed.yaml'
+        mixed.write_text(
+            '- {date: 2026-07-15, label: a regime, tasks: [1]}\n'
+            '- {date: 2026-10-16, until: 2026-10-16, kind: artefact, label: an artefact}\n'
+            '- {date: 2026-11-01, kind: effort, label: an effort change}\n'
+        )
+
+        assert load_regime_markers(mixed) == ([{'date': '2026-07-15', 'label': 'a regime', 'tasks': [1]}], 0)
+
+    def test_a_rejected_entry_is_counted_in_the_delta(self, tmp_path):
+        partly_bad = tmp_path / 'partly-bad.yaml'
+        partly_bad.write_text('- {date: 2026-07-15, label: kept}\n- not a mapping\n')
+
+        assert load_regime_markers(partly_bad) == ([{'date': '2026-07-15', 'label': 'kept', 'tasks': []}], 1)
+
+    def test_the_payload_serves_the_committed_regime_markers(self, tmp_path):
+        now = golden_now()
+        esc_dir = tmp_path / 'escalations'
+        build_golden_archive(esc_dir, now)
+
+        result = _analytics([('dark_factory', esc_dir, _make_runs_db(tmp_path, []))], now=now)
+
+        assert result['regime_markers'] == COMMITTED_REGIME_MARKERS
 
     def test_malformed_yaml_returns_empty_and_one_failure(self, tmp_path):
         """Unparseable YAML syntax -> ([], 1), never raises."""
@@ -180,53 +152,77 @@ class TestLoadRegimeMarkers:
 
 
 # ---------------------------------------------------------------------------
-# step-3: _done_by_day
+# The workflow block's done counts, read through the shared read model
 # ---------------------------------------------------------------------------
 
 
-class TestDoneByDay:
-    """_done_by_day(runs_db) -> {date: count of outcome='done' rows}."""
+class TestDoneCounts:
+    """``workflow``'s done counts come from runs.db's task_results, through
+    shared/src/shared/runs_read/task_results.py::done_results_by_day."""
 
-    def test_counts_only_done_bucketed_by_completed_at_date(self, tmp_path):
-        from dashboard.data.escalation_analytics import _done_by_day
+    _ANALYTICS_LOGGER = 'dashboard.data.escalation_analytics'
 
-        db_path = _make_runs_db(tmp_path, [
-            # Two 'done' rows on day 1
+    def _workflow(self, tmp_path: Path, runs_db: Path) -> dict:
+        esc_dir = tmp_path / 'escalations'
+        build_golden_archive(esc_dir, golden_now())
+        entry, _ = _aggregate('dark_factory', esc_dir, runs_db, now=golden_now())
+        return entry['workflow']
+
+    def _warnings(self, caplog) -> list[logging.LogRecord]:
+        return [
+            record for record in caplog.records
+            if record.name == self._ANALYTICS_LOGGER and record.levelno >= logging.WARNING
+        ]
+
+    def test_done_counts_are_read_per_completion_date(self, tmp_path):
+        runs_db = _make_runs_db(tmp_path, [
             ('t1', 'done', '2026-07-10T09:00:00+00:00'),
             ('t2', 'done', '2026-07-10T15:30:00+00:00'),
-            # One 'done' row on day 2
             ('t3', 'done', '2026-07-11T08:00:00+00:00'),
-            # Non-done outcomes on day 1 — must be excluded
+            # Only done completions with a completion time count.
             ('t4', 'blocked', '2026-07-10T10:00:00+00:00'),
             ('t5', 'cancelled', '2026-07-10T11:00:00+00:00'),
-            # 'done' but NULL completed_at — must be excluded
             ('t6', 'done', None),
+            ('t7', 'done', ''),
         ])
 
-        result = _done_by_day(db_path)
+        workflow = self._workflow(tmp_path, runs_db)
 
-        assert result == {'2026-07-10': 2, '2026-07-11': 1}
+        assert workflow['done_counts_read'] is True
+        done = {row['date']: row['done'] for row in workflow['esc_per_done_daily']}
+        assert {day: n for day, n in done.items() if n} == {'2026-07-10': 2, '2026-07-11': 1}
 
-    def test_missing_db_is_unreadable(self, tmp_path):
-        """No runs.db is no reading — never {}, which would claim no task completed."""
-        from dashboard.data.escalation_analytics import _done_by_day
+    def test_a_missing_runs_db_is_unread_and_logs_no_warning(self, tmp_path, caplog):
+        caplog.set_level(logging.DEBUG, logger=self._ANALYTICS_LOGGER)
 
-        missing = tmp_path / 'does-not-exist' / 'runs.db'
+        workflow = self._workflow(tmp_path, tmp_path / 'absent' / 'runs.db')
 
-        assert _done_by_day(missing) is None
+        assert workflow['done_counts_read'] is False
+        assert workflow['esc_per_done_daily']
+        assert all(row['done'] is None and row['ratio'] is None for row in workflow['esc_per_done_daily'])
+        assert self._warnings(caplog) == []
 
-    def test_a_failing_query_is_unreadable(self, tmp_path):
-        from dashboard.data.escalation_analytics import _done_by_day
+    def test_a_runs_db_without_task_results_is_unread_with_one_warning_naming_it(self, tmp_path, caplog):
+        runs_db = _make_runs_db(tmp_path, [('t1', 'done', '2026-07-10T09:00:00+00:00')])
+        with sqlite3.connect(runs_db) as conn:
+            conn.execute('DROP TABLE task_results')
+        conn.close()
 
-        tableless = tmp_path / 'runs.db'
-        sqlite3.connect(str(tableless)).close()
+        workflow = self._workflow(tmp_path, runs_db)
 
-        assert _done_by_day(tableless) is None
+        assert workflow['done_counts_read'] is False
+        assert all(row['done'] is None and row['ratio'] is None for row in workflow['esc_per_done_daily'])
+        [warning] = self._warnings(caplog)
+        message = warning.getMessage()
+        for fragment in (str(runs_db.resolve()), 'OperationalError', 'no such table: task_results'):
+            assert fragment in message, (fragment, message)
 
-    def test_a_readable_empty_db_is_a_measured_empty_dict(self, tmp_path):
-        from dashboard.data.escalation_analytics import _done_by_day
+    def test_an_empty_task_results_is_read_as_no_completions(self, tmp_path):
+        workflow = self._workflow(tmp_path, _make_runs_db(tmp_path, []))
 
-        assert _done_by_day(_make_runs_db(tmp_path, [])) == {}
+        assert workflow['done_counts_read'] is True
+        assert workflow['esc_per_done_daily']
+        assert all(row['done'] == 0 and row['ratio'] is None for row in workflow['esc_per_done_daily'])
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +288,7 @@ def build_golden_archive(esc_dir: Path, now: datetime) -> dict:
         'status': 'resolved', 'level': 0,
         'resolved_at': _iso(now - timedelta(days=7)),
         'resolved_by': 'interactive',  # tier=human; unstamped -> actionable inferred
-        'resolution_action': 'fix_forward',
+        'resolution_action': 'resume',
         # row-10 field: 18h after filing (timestamp=-8d), 6h before
         # resolution (resolved_at=-7d) -> filed_to_triaged=64800s,
         # triaged_to_resolved=21600s.
@@ -337,7 +333,7 @@ def build_golden_archive(esc_dir: Path, now: datetime) -> dict:
         'status': 'resolved', 'level': 2,
         'resolved_at': _iso(now - timedelta(days=5) + timedelta(hours=3)),
         'resolved_by': 'interactive',  # tier=human; unstamped -> actionable inferred
-        'resolution_action': 'design_ruling',
+        'resolution_action': 'close_only',
         'members': ['esc-104-0'],
     }
     # L1->L2 cluster #2: esc-105-0 (pending L1 member) under esc-105-1 (L2).
@@ -554,18 +550,18 @@ class TestAggregateProjectLifespan:
         samples = {tuple(row) for row in lifespan['samples']}
         assert samples == {
             ((now - timedelta(days=9)).date().isoformat(), 'reaper-sweep', 0, 86400.0),
-            ((now - timedelta(days=7)).date().isoformat(), 'human', 0, 86400.0),
+            ((now - timedelta(days=7)).date().isoformat(), 'attended-seat', 0, 86400.0),
             (
                 (now - timedelta(days=6) + timedelta(hours=2)).date().isoformat(),
                 'auto-watcher', 1, 7200.0,
             ),
             (
                 (now - timedelta(days=5) + timedelta(hours=3)).date().isoformat(),
-                'human', 2, 10800.0,
+                'attended-seat', 2, 10800.0,
             ),
             (
                 (now - timedelta(days=4) + timedelta(hours=1)).date().isoformat(),
-                'human', 2, 3600.0,
+                'attended-seat', 2, 3600.0,
             ),
         }
 
@@ -638,6 +634,62 @@ class TestAggregateProjectLifespan:
 # ---------------------------------------------------------------------------
 
 
+class TestResolverTierFromTheRecord:
+    """Every block tiers a record through escalation.classify.resolver_tier
+    (plans/instruments-honesty-prd.md decision 10): a cascade first (S2 β1),
+    then the human-ruling flag."""
+
+    def _one_terminal(self, esc_dir: Path, now: datetime, **fields) -> None:
+        esc = {
+            'id': 'esc-77-1', 'task_id': '77', 'agent_role': 'implementer',
+            'severity': 'blocking', 'category': 'scope_violation', 'summary': 'tier fixture',
+            'timestamp': _iso(now - timedelta(days=3)), 'status': 'resolved', 'level': 2,
+            'resolved_at': _iso(now - timedelta(days=3) + timedelta(hours=1)),
+            'resolution_class': 'actionable',
+        }
+        esc.update(fields)
+        _write_escalation(esc_dir, esc, archived=True)
+
+    def _tiers(self, tmp_path: Path, **fields) -> tuple[set, set, set]:
+        now = golden_now()
+        esc_dir = tmp_path / 'escalations'
+        self._one_terminal(esc_dir, now, **fields)
+        entry, _ = _aggregate('dark_factory', esc_dir, tmp_path / 'runs.db', now=now)
+        samples = {row[1] for row in entry['lifespan']['samples']}
+        weekly = {tier for week in entry['workflow']['tier_weekly'].values() for tier in week}
+        flow = {row['tier'] for row in entry['workflow']['flow_daily']}
+        return samples, weekly, flow
+
+    def test_a_human_ruling_is_human_ruled_in_every_block(self, tmp_path):
+        tiers = self._tiers(tmp_path, resolved_by='interactive', ruled_by_human=True)
+        assert tiers == ({'human-ruled'},) * 3
+
+    def test_a_seat_close_without_a_ruling_is_attended_seat_in_every_block(self, tmp_path):
+        tiers = self._tiers(tmp_path, resolved_by='interactive')
+        assert tiers == ({'attended-seat'},) * 3
+
+    def test_a_cascade_close_keeps_its_tier(self, tmp_path):
+        tiers = self._tiers(
+            tmp_path, resolved_by='interactive:coordinator', cascade_parent_id='esc-76-1',
+        )
+        assert tiers == ({'cascade'},) * 3
+
+    @pytest.mark.parametrize('resolved_by', ['interactive:coordinator', 'l2-cascade:esc-76-1'])
+    def test_a_member_of_a_ruled_l2_is_cascade_in_every_block(self, tmp_path, resolved_by):
+        """Lead ruling S2/OQ-8: the cluster's ruling is scored once, on the L2."""
+        tiers = self._tiers(
+            tmp_path, resolved_by=resolved_by, cascade_parent_id='esc-76-1', ruled_by_human=True,
+        )
+        assert tiers == ({'cascade'},) * 3
+
+    def test_an_unstamped_legacy_resolve_still_infers_actionable(self, tmp_path):
+        now = golden_now()
+        esc_dir = tmp_path / 'escalations'
+        self._one_terminal(esc_dir, now, resolved_by='interactive', resolution_class=None)
+        entry, _ = _aggregate('dark_factory', esc_dir, tmp_path / 'runs.db', now=now)
+        assert {row['class'] for row in entry['workflow']['flow_daily']} == {'actionable'}
+
+
 class TestAggregateProjectWorkflow:
     """_aggregate(...)['workflow'] over the golden mini-archive."""
 
@@ -652,10 +704,10 @@ class TestAggregateProjectWorkflow:
         # week numbers.
         expected_tier_by_resolved = [
             (now - timedelta(days=9), 'reaper-sweep'),                        # 101-1
-            (now - timedelta(days=7), 'human'),                               # 102-1
+            (now - timedelta(days=7), 'attended-seat'),                               # 102-1
             (now - timedelta(days=6) + timedelta(hours=2), 'auto-watcher'),   # 103-1
-            (now - timedelta(days=5) + timedelta(hours=3), 'human'),          # 104-1
-            (now - timedelta(days=4) + timedelta(hours=1), 'human'),          # 105-1
+            (now - timedelta(days=5) + timedelta(hours=3), 'attended-seat'),          # 104-1
+            (now - timedelta(days=4) + timedelta(hours=1), 'attended-seat'),          # 105-1
         ]
         expected_tier_weekly: dict[str, dict[str, int]] = {}
         for dt, tier in expected_tier_by_resolved:
@@ -688,11 +740,11 @@ class TestAggregateProjectWorkflow:
 
         # action_mix: terminal resolution_action, None -> 'unspecified'.
         # 101-1 & 103-1 carry no resolution_action key -> unspecified;
-        # 102-1 -> fix_forward; 104-1 -> design_ruling; 105-1 -> restart.
+        # 102-1 -> resume; 104-1 -> close_only; 105-1 -> restart.
         assert workflow['action_mix'] == {
             'unspecified': 2,
-            'fix_forward': 1,
-            'design_ruling': 1,
+            'resume': 1,
+            'close_only': 1,
             'restart': 1,
         }
 
@@ -727,18 +779,18 @@ class TestAggregateProjectWorkflow:
         }
         assert flow_cells == {
             ((now - timedelta(days=9)).date().isoformat(), 'implementer', 0, 'reaper-sweep', 'benign'),
-            ((now - timedelta(days=7)).date().isoformat(), 'implementer', 0, 'human', 'actionable'),
+            ((now - timedelta(days=7)).date().isoformat(), 'implementer', 0, 'attended-seat', 'actionable'),
             (
                 (now - timedelta(days=6) + timedelta(hours=2)).date().isoformat(),
                 'architect', 1, 'auto-watcher', 'benign',
             ),
             (
                 (now - timedelta(days=5) + timedelta(hours=3)).date().isoformat(),
-                'architect', 2, 'human', 'actionable',
+                'architect', 2, 'attended-seat', 'actionable',
             ),
             (
                 (now - timedelta(days=4) + timedelta(hours=1)).date().isoformat(),
-                'implementer', 2, 'human', 'actionable',
+                'implementer', 2, 'attended-seat', 'actionable',
             ),
         }
         assert all(row['n'] == 1 for row in workflow['flow_daily'])
@@ -913,11 +965,11 @@ class TestSamplesDownsampling:
     # 3 tiers at a 3:2:1 ratio (60/40/20 of 120 total) so a threshold=40
     # downsample gives every tier a comfortably non-zero quota.
     _TIER_RESOLVERS = {
-        'human': 'interactive',
+        'attended-seat': 'interactive',
         'auto-watcher': 'escalation-watcher-auto',
         'reaper-sweep': 'auto-dismissed',
     }
-    _TIER_COUNTS = {'human': 60, 'auto-watcher': 40, 'reaper-sweep': 20}
+    _TIER_COUNTS = {'attended-seat': 60, 'auto-watcher': 40, 'reaper-sweep': 20}
 
     def _build_fixture(self, esc_dir: Path, now: datetime) -> int:
         """Write ``_TIER_COUNTS`` terminal records per tier; return the total count."""
@@ -1252,117 +1304,88 @@ class TestArchivesReached:
 
 
 # ---------------------------------------------------------------------------
-# step-16: row 7 — perf: cold ~10k-record build_escalation_analytics() < 5s
+# PRD boundary row 7: the corpus walk and analytics build stay linear in the corpus
 # ---------------------------------------------------------------------------
 
-_PERF_SOURCES = ('implementer', 'architect', 'orchestrator-merge-worker', 'harness-orphan-reaper')
-_PERF_RESOLVERS = (
+_CORPUS_SOURCES = ('implementer', 'architect', 'orchestrator-merge-worker', 'harness-orphan-reaper')
+_CORPUS_RESOLVERS = (
     'interactive', 'escalation-watcher-auto', 'auto-dismissed',
-    'harness-orphan-reaper', 'l2-cascade:esc-perf-anchor', 'claude-task-9-steward',
+    'harness-orphan-reaper', 'l2-cascade:esc-scale-2', 'claude-task-9-steward',
 )
+_CORPUS_TASKS = 4
 
 
-def _write_perf_archive(esc_dir: Path, now: datetime, n: int) -> int:
-    """Write *n* synthetic escalation records spread across dated subdirs.
+def _write_scaling_corpus(esc_dir: Path, now: datetime, n: int) -> int:
+    """Write *n* deterministic records, ~10% pending, and return the terminal count.
 
-    Deterministic (no RNG, for a reproducible perf run): mixed levels
-    (0/1/2), mixed ``agent_role`` sources, mixed ``resolved_by`` tiers,
-    ~90% terminal (resolved/dismissed, resolved_at spread across ~90
-    distinct ``archive/YYYY-MM-DD`` dirs) / ~10% pending (root-tier).
-    ``task_id`` repeats with a small period so the workflow block's
-    per-task churn scan sees realistic (bounded, not O(n) group size)
-    re-filing groups. Returns the terminal (resolved/dismissed) count.
+    Every record re-files one of ``_CORPUS_TASKS`` tasks and every level-2 record
+    folds its two predecessors, so per-task churn groups and member lookups grow
+    with *n* and a scan quadratic in either shows up as growth in work per record.
     """
     terminal_count = 0
     for i in range(n):
         is_pending = i % 10 == 9
         timestamp = now - timedelta(days=90 - (i % 90), hours=i % 24, minutes=i % 60)
         esc = {
-            'id': f'esc-perf-{i}', 'task_id': f'perf-{i % 4000}',
-            'agent_role': _PERF_SOURCES[i % len(_PERF_SOURCES)],
-            'severity': 'info', 'category': 'cleanup_needed', 'summary': 'perf fixture',
+            'id': f'esc-scale-{i}', 'task_id': f'scale-{i % _CORPUS_TASKS}',
+            'agent_role': _CORPUS_SOURCES[i % len(_CORPUS_SOURCES)],
+            'severity': 'info', 'category': 'cleanup_needed', 'summary': 'scaling fixture',
             'timestamp': _iso(timestamp),
             'status': 'pending' if is_pending else ('dismissed' if i % 2 == 0 else 'resolved'),
             'level': i % 3,
         }
+        if esc['level'] == 2:
+            esc['members'] = [f'esc-scale-{i - 1}', f'esc-scale-{i - 2}']
         if not is_pending:
             esc['resolved_at'] = _iso(timestamp + timedelta(hours=1 + i % 48))
-            esc['resolved_by'] = _PERF_RESOLVERS[i % len(_PERF_RESOLVERS)]
+            esc['resolved_by'] = _CORPUS_RESOLVERS[i % len(_CORPUS_RESOLVERS)]
             terminal_count += 1
         _write_escalation(esc_dir, esc, archived=not is_pending)
     return terminal_count
 
 
-class TestBuildEscalationAnalyticsPerf:
-    """PRD boundary row 7: a cold ~10k-record archive walk stays within a
-    CPU-time budget.
+class TestEscalationAnalyticsScaling:
+    """PRD row 7: the walk and build execute a constant amount of bytecode per added record."""
 
-    This is an O(n^2) archive-walk regression guard, not a wall-clock SLA
-    — see the in-body comment on the assertion for why the measure is
-    CPU time rather than wall-clock, and how the budget was derived.
-    """
-
-    def test_cold_10k_archive_cpu_budget(self, tmp_path):
-        import time
-
-
+    def test_work_per_added_record_does_not_grow_with_the_corpus(self, tmp_path):
         now = golden_now()
-        esc_dir = tmp_path / 'escalations'
-        terminal_count = _write_perf_archive(esc_dir, now, 10_000)
+        n = 100
+        corpora = {}
+        for size in (n, 2 * n, 4 * n):
+            corpora[size] = tmp_path / f'corpus-{size}' / 'escalations'
+            _write_scaling_corpus(corpora[size], now, size)
+        runs_db = _make_runs_db(tmp_path, [])
 
-        runs_db = _make_runs_db(tmp_path, [
-            ('perf-done-1', 'done', f'{(now - timedelta(days=1)).date().isoformat()}T09:00:00+00:00'),
-        ])
-
-        started = time.process_time()
-        result = _analytics([('dark_factory', esc_dir, runs_db)], now=now)
-        cpu_elapsed = time.process_time() - started
-
-        # The bound guards against an O(n^2) archive-walk regression, NOT a
-        # wall-clock SLA. A wall-clock (time.monotonic) budget here proved
-        # contention-sensitive twice: first to intra-process xdist worker
-        # contention (task 2702/2722, observed 8.32s/5.05s against a then-5s
-        # bound, widened to 15s and gated to single-worker-only), then to
-        # cross-worktree contention from concurrent orchestrator verifies on
-        # the same host (task 3344, observed 34.78s single-worker against
-        # the widened 15s bound; nproc=32 with loadavg 78-138 at the time).
-        # time.process_time() measures actual CPU seconds consumed by this
-        # process — it excludes time spent waiting for a CPU slot or for
-        # disk I/O while other processes (xdist workers, sibling worktree
-        # verifies) are scheduled, so it stays stable regardless of host
-        # contention while still catching a real O(n^2) blowup. No
-        # single-worker gate is needed: the measure itself is
-        # contention-insensitive. The correctness assertions below always
-        # run, including under xdist.
-        #
-        # Budget derivation (task 3344 amendment): observed 0.81-1.09s CPU
-        # across 4 repeated runs on this dev host, taken *while* it was
-        # itself under heavy contention (32 cores, loadavg 150+) — if
-        # anything an overestimate of a quiet-host baseline, since
-        # process_time is expected to be stable regardless of load. Budget
-        # is 5.0s, ~5x that observed baseline: enough slack for slower or
-        # differently-provisioned CI hardware, tight enough that a real
-        # O(n^2) blowup at 10k records — which would cost orders of
-        # magnitude more CPU, not a small multiple — still trips it.
-        assert cpu_elapsed < 5.0, (
-            f'cold build_escalation_analytics used {cpu_elapsed:.2f}s of CPU time '
-            '(budget 5.0s)'
+        growth = per_item_growth(
+            lambda size: instructions_to_run(
+                lambda: _analytics([('dark_factory', corpora[size], runs_db)], now=now)
+            ),
+            n,
         )
 
-        # Well-formed at scale: parse_failures==0 (every fixture record is
-        # valid), one per-project entry with non-empty samples.
-        assert result['parse_failures'] == 0
-        assert len(result['per_project']) == 1
-        project = result['per_project'][0]
-        assert project['project'] == 'dark_factory'
-        samples = project['lifespan']['samples']
-        assert len(samples) > 0
+        assert growth <= 1.1, (
+            f'work per added record grows {growth:.3f}x from {n}-{2 * n} to {2 * n}-{4 * n} records: '
+            'the corpus walk or analytics build has gone superlinear'
+        )
 
-        # terminal_count (9000) is below the default downsample_threshold
-        # (10_000) at this scale, so samples must carry every terminal
-        # record 1:1 — no downsampling triggered.
-        assert len(samples) == terminal_count
-        assert 'samples_downsampled' not in project['lifespan']
+    def test_the_scaling_corpus_is_read_whole_and_kept_at_the_threshold(self, tmp_path):
+        now = golden_now()
+        esc_dir = tmp_path / 'escalations'
+        terminal_count = _write_scaling_corpus(esc_dir, now, 100)
+        runs_db = _make_runs_db(tmp_path, [])
+
+        result = _analytics(
+            [('dark_factory', esc_dir, runs_db)], now=now, downsample_threshold=terminal_count,
+        )
+
+        assert result['parse_failures'] == 0
+        assert [p['project'] for p in result['per_project']] == ['dark_factory']
+        lifespan = result['per_project'][0]['lifespan']
+        assert len(lifespan['samples']) == terminal_count > 0
+        assert 'samples_downsampled' not in lifespan
+        assert 'samples_total' not in lifespan
+        assert lifespan['l1_to_l2_promotion']['count'] > 0
+        assert result['per_project'][0]['workflow']['churn_daily']
 
 
 # ---------------------------------------------------------------------------

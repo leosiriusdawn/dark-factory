@@ -1,4 +1,4 @@
-"""The link-heal CLI (tasks 6181, 6184; plans/write-triage-link-healing-prd.md H1, H2).
+"""The link-heal CLI (tasks 6181, 6184, 7159; plans/write-triage-link-healing-prd.md H1, H2).
 
 ``scripts/link_heal.py`` is driven through ``await run(argv, env)``. The env
 swaps in the in-process server from ``_link_heal_harness`` as the transport,
@@ -14,18 +14,29 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
+import shlex
+import sqlite3
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import pytest_asyncio
 import yaml
 from _fm_helpers import load_script_module
+from _invocation_ledger import invocation_rows
+from _invocation_tokens import agent_result_with_tokens
 from _link_heal_harness import (
     ALL_LINK_HEAL_PREFIXES,
     COMPLETION_META,
     DF,
+    FAKE_ADJUDICATOR_MODEL,
+    FAKE_PROMPT_SHA256,
     REIFY,
     WITHOUT_LINK_HEAL_PREFIX,
     Answer,
@@ -35,17 +46,30 @@ from _link_heal_harness import (
     assert_store_invariants,
     build_harness,
 )
+from escalation.queue import EscalationQueue
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.testing_reserve import fake_tokens, write_reserve_accounts_file
 
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
 from fused_memory.maintenance.link_heal import RunCounts, Verdict
+from fused_memory.maintenance.link_heal_calibration import load_soak_population
 from fused_memory.maintenance.link_heal_executor import (
     ADJUDICATOR_ANCHOR,
+    CALIBRATION_ANCHOR,
+    RUN_REPORT_ANCHOR,
     SHARE_STOP,
+    SOURCE_FLAGS,
     RunReport,
+    approve_command,
+    pending_plan_command,
+    plan_sha256,
+    render_plan_document,
+    undo_command,
 )
 from fused_memory.maintenance.link_heal_ledger import (
     LEDGER_FILENAME,
     LOCK_FILENAME,
+    ActionState,
     LinkHealLedger,
     RunLock,
     RunRow,
@@ -57,8 +81,10 @@ from fused_memory.maintenance.link_heal_store import (
     ToolCaller,
     text_sha256,
 )
+from fused_memory.memory_metadata import SIGHTING_KIND
+from fused_memory.models.invocation_ledger import LedgerRole, invocations_ledger_path
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.server.grouped_read import SIGHTING_KIND
+from fused_memory.server.main import _resolve_curator_cost_store_path
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'link_heal.py'
 
@@ -71,6 +97,7 @@ WRONG_SHA = 'deadbeef' * 8
 PENDING_NOW = 'pending now'
 STALE = 'stale (pending heals changed since; re-plan)'
 NOTHING_PENDING = 'nothing pending'
+POOL_ACCOUNTS = ('max-t',)
 
 
 @dataclasses.dataclass
@@ -99,17 +126,36 @@ class Workspace:
     def data_dir(self) -> Path:
         return self.root / 'reconciliation'
 
-    def write_config(self, *, max_actions_per_run: int = 25) -> None:
+    @property
+    def reports_dir(self) -> Path:
+        return self.root / 'reports'
+
+    @property
+    def metrics_root(self) -> Path:
+        return self.root / 'memory-evals'
+
+    def write_config(
+        self, *, max_actions_per_run: int = 25, link_heal: Mapping[str, Any] | None = None,
+    ) -> None:
+        roster = write_reserve_accounts_file(self.root, POOL_ACCOUNTS, block=None)
         self.config_path.write_text(yaml.safe_dump({
             'server': {'port': SERVER_PORT},
             'taskmaster': {'project_root': str(self.root / 'dark-factory')},
             'reconciliation': {'data_dir': str(self.data_dir)},
+            'usage_cap': {'accounts_file': str(roster)},
             'link_heal': {
                 'max_actions_per_run': max_actions_per_run,
                 'backlog_multiplier': 5,
                 'write_failure_streak': 3,
+                'projects': [DF, REIFY],
+                **(link_heal or {}),
             },
         }))
+
+    def pending_escalations(self, anchor: str) -> list[Any]:
+        """The home project's pending escalations filed under *anchor*."""
+        queue = EscalationQueue(self.home_root / 'data' / 'escalations')
+        return [record for record in queue.get_pending() if record.task_id == anchor]
 
     def runs(self) -> list[RunRow]:
         """Every run the ledger holds, newest first; none when it does not exist."""
@@ -121,10 +167,10 @@ class Workspace:
         finally:
             ledger.close()
 
-    def pending(self, source: RunSource) -> int:
+    def pending(self, source: RunSource, projects: Sequence[str] | None = None) -> int:
         ledger = LinkHealLedger(self.ledger_path)
         try:
-            return len(ledger.pending_actions(source))
+            return len(ledger.pending_actions(source, projects))
         finally:
             ledger.close()
 
@@ -135,6 +181,35 @@ class Workspace:
         finally:
             ledger.close()
 
+    def action_states(self, run_id: str) -> list[ActionState]:
+        """The states of the heals plan run *run_id* staged, oldest first."""
+        ledger = LinkHealLedger(self.ledger_path)
+        try:
+            return [row.state for row in ledger.run_actions(run_id)]
+        finally:
+            ledger.close()
+
+    def calibrate_fake_adjudicator(self, *, passed: bool) -> str:
+        """Ledger a calibration of the fake adjudicator's model and prompt; its run id."""
+        self.ledger_dir.mkdir(parents=True, exist_ok=True)
+        ledger = LinkHealLedger(self.ledger_path)
+        try:
+            run_id = ledger.start_run(RunSource.CALIBRATION, writes=False)
+            ledger.add_calibration(
+                run_id, model=FAKE_ADJUDICATOR_MODEL, prompt_sha256=FAKE_PROMPT_SHA256,
+                population_sha256='0' * 64, passed=passed, report={'passed': passed},
+            )
+            return run_id
+        finally:
+            ledger.close()
+
+
+@pytest.fixture(autouse=True)
+def pool_tokens(monkeypatch):
+    """The test roster's fake tokens: an adjudicating command opens the production pool over it."""
+    for name, token in fake_tokens(POOL_ACCOUNTS).items():
+        monkeypatch.setenv(name, token)
+
 
 @pytest.fixture
 def workspace(tmp_path) -> Workspace:
@@ -143,23 +218,25 @@ def workspace(tmp_path) -> Workspace:
     return made
 
 
-async def _harness(mock_config, tmp_path: Path, prefixes: list[str]):
-    built = await build_harness(mock_config, tmp_path, metadata_patch_prefixes=prefixes)
+async def _harness(build_memory_service, mock_config, tmp_path: Path, prefixes: list[str]):
+    built = await build_harness(
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=prefixes,
+    )
     yield built
     await built.journal.close()
     assert_store_invariants(built)
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
-    async for built in _harness(mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
+async def harness(build_memory_service, mock_config, tmp_path):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
         yield built
 
 
 @pytest_asyncio.fixture
-async def unadmitted(mock_config, tmp_path):
+async def unadmitted(build_memory_service, mock_config, tmp_path):
     """A server whose metadata allowlist does not admit ``link-heal-``."""
-    async for built in _harness(mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
         yield built
 
 
@@ -193,7 +270,7 @@ def env_for(
         census_for=lambda _config: contextlib.nullcontext(census or harness.mem0),
         ledger_dir_for=lambda _config: workspace.ledger_dir,
         home_root_for=lambda _config: str(workspace.home_root),
-        adjudicator_for=lambda _config: adjudicate,
+        adjudicator_for=lambda _config, _ledger, _gate: adjudicate,
     )
 
 
@@ -280,6 +357,79 @@ class TestStatus:
         assert not workspace.ledger_path.exists()
 
     @pytest.mark.asyncio
+    async def test_status_leaves_the_ledger_byte_identical(self, harness, workspace, capsys):
+        env = env_for(harness, workspace)
+        await plan_from(env, workspace, seed_corpus(harness, workspace, 2), capsys)
+        before = workspace.ledger_path.read_bytes()
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        assert workspace.ledger_path.read_bytes() == before
+
+    @pytest.mark.asyncio
+    async def test_an_outdated_ledger_is_refused_and_left_alone(self, harness, workspace, capsys):
+        env = env_for(harness, workspace)
+        await plan_from(env, workspace, seed_corpus(harness, workspace, 1), capsys)
+        conn = sqlite3.connect(workspace.ledger_path)
+        try:
+            conn.execute('ALTER TABLE runs DROP COLUMN dry_run')
+            conn.execute('ALTER TABLE runs DROP COLUMN projects_json')
+            conn.commit()
+        finally:
+            conn.close()
+        before = workspace.ledger_path.read_bytes()
+
+        code = await run_cli(env, workspace, 'status')
+
+        assert code == 2
+        assert 'runs.dry_run' in capsys.readouterr().err
+        assert workspace.ledger_path.read_bytes() == before
+
+    @pytest.mark.asyncio
+    async def test_a_file_that_is_not_a_ledger_is_refused(self, harness, workspace, capsys):
+        workspace.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        workspace.ledger_path.write_bytes(b'not a sqlite database, just bytes' * 4)
+
+        code = await run_cli(env_for(harness, workspace), workspace, 'status')
+
+        assert code == 2
+        assert 'link-heal status refused:' in capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_an_unwritable_pending_plan_path_is_refused(
+        self, harness, workspace, capsys, tmp_path,
+    ):
+        env = env_for(harness, workspace)
+        await plan_from(env, workspace, seed_corpus(harness, workspace, 1), capsys)
+        locked = tmp_path / 'locked'
+        locked.mkdir()
+        locked.chmod(0o500)
+        try:
+            code = await run_cli(
+                env, workspace, 'status', '--pending-plan', str(locked / 'plan.json'),
+            )
+        finally:
+            locked.chmod(0o700)
+
+        assert code == 2
+        assert 'link-heal status refused:' in capsys.readouterr().err
+        assert not (locked / 'plan.json').exists()
+
+    @pytest.mark.asyncio
+    async def test_a_scoped_plan_is_pending_now_while_another_project_holds_heals(
+        self, harness, workspace, capsys,
+    ):
+        seed_sightings_created(harness, range(100, 102))
+        seed_sightings_created(harness, range(200, 202), project=REIFY)
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', REIFY)
+        await sweep(env, workspace, capsys, '--project', DF)
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        assert PENDING_NOW in latest_plan_line(status_lines(capsys), RunSource.SWEEP)
+
+    @pytest.mark.asyncio
     async def test_a_plan_run_is_listed_as_non_writing(self, harness, workspace, capsys):
         env = env_for(harness, workspace)
         planned = await plan_from(env, workspace, seed_corpus(harness, workspace, 2), capsys)
@@ -289,6 +439,17 @@ class TestStatus:
         lines = status_lines(capsys)
         assert 'writes no' in run_line(lines, planned['run_id'])
         assert NO_WRITING_RUN in lines
+
+    @pytest.mark.asyncio
+    async def test_a_run_that_asked_no_adjudicator_names_no_invocations_run(
+        self, harness, workspace, capsys,
+    ):
+        env = env_for(harness, workspace)
+        planned = await plan_from(env, workspace, seed_corpus(harness, workspace, 1), capsys)
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        assert 'invocations none' in run_line(status_lines(capsys), planned['run_id'])
 
     @pytest.mark.asyncio
     async def test_a_zero_action_apply_is_a_writing_run(self, harness, workspace, capsys):
@@ -313,6 +474,20 @@ class TestStatus:
         assert await run_cli(env, workspace, 'status') == 0
 
         assert str(workspace.data_dir.resolve() / LEDGER_FILENAME) in capsys.readouterr().out
+
+    def test_adjudicator_rows_land_in_the_servers_invocations_ledger_from_any_cwd(
+        self, workspace, monkeypatch,
+    ):
+        workspace.config_path.write_text(yaml.safe_dump({
+            'reconciliation': {'data_dir': 'data/reconciliation'},
+        }))
+        monkeypatch.chdir(workspace.root)
+
+        config = cli.load_config(str(workspace.config_path))
+
+        assert invocations_ledger_path(cli.config_ledger_dir(config)) == (
+            _resolve_curator_cost_store_path(config)
+        )
 
 
 class TestPlan:
@@ -559,6 +734,18 @@ class TestApplyAndUndo:
         assert undone['outcome'] == 'complete'
 
     @pytest.mark.asyncio
+    async def test_commands_that_never_adjudicate_never_open_the_invocations_ledger(
+        self, harness, workspace, capsys,
+    ):
+        env = env_for(harness, workspace)
+        await plan_from(env, workspace, seed_corpus(harness, workspace, 2), capsys)
+        _code, applied = await apply(env, workspace, capsys)
+
+        assert await run_cli(env, workspace, 'undo', '--run', applied['run_id']) == 0
+
+        assert not invocations_ledger_path(workspace.ledger_dir).exists()
+
+    @pytest.mark.asyncio
     async def test_config_is_read_afresh_at_every_run(self, harness, workspace, capsys):
         env = env_for(harness, workspace)
         await plan_from(env, workspace, seed_corpus(harness, workspace, 4), capsys)
@@ -571,6 +758,43 @@ class TestApplyAndUndo:
         assert first['counts']['applied'] == 1
         assert second['counts']['applied'] == 2
         assert harness.mem0.write_count == 3
+
+
+class TestTheUndoCommandOperatorsAreShown:
+    RUN_ID = '0123456789abcdef0123456789abcdef'
+
+    def test_it_names_this_script_from_the_repo_root(self):
+        script, *_arguments = shlex.split(undo_command(self.RUN_ID))
+
+        assert Path(script).parts == SCRIPT_PATH.resolve().parts[-3:]
+
+    def test_this_script_parses_it_as_an_undo_of_that_run(self):
+        _script, *arguments = shlex.split(undo_command(self.RUN_ID))
+
+        args = cli.build_parser().parse_args(arguments)
+
+        assert (args.command, args.run) == ('undo', self.RUN_ID)
+
+
+class TestTheScopedCommandsOperatorsAreShown:
+    @pytest.mark.parametrize('source', list(SOURCE_FLAGS))
+    def test_the_pending_plan_command_parses_as_a_scoped_status(self, source):
+        _script, *arguments = shlex.split(pending_plan_command(source, (DF, REIFY)))
+
+        args = cli.build_parser().parse_args(arguments)
+
+        assert args.command == 'status'
+        assert args.pending_plan is not None
+        assert (args.source, args.projects) == (source, [DF, REIFY])
+
+    @pytest.mark.parametrize('source', list(SOURCE_FLAGS))
+    def test_the_approve_command_parses_as_a_scoped_approved_apply(self, source):
+        _script, *arguments = shlex.split(approve_command(source, (DF,), 'a' * 64))
+
+        args = cli.build_parser().parse_args(arguments)
+
+        assert args.command == 'apply'
+        assert (args.source, args.projects, args.approved_plan_sha) == (source, [DF], 'a' * 64)
 
 
 class TestExitCodes:
@@ -601,6 +825,7 @@ class TestExitCodes:
         (RunCounts(), 0),
         (RunCounts(skipped_cap=3, caps_bit=('max_actions_per_run',)), 0),
         (RunCounts(skipped_stale=2), 0),
+        (RunCounts(adjudication_capped=3), 0),
         (RunCounts(failed=1), 1),
         (RunCounts(read_failed=1), 1),
         (RunCounts(failed=3, not_attempted=4, stopped_by='write_failure_streak'), 1),
@@ -629,6 +854,20 @@ def always(answer: Answer) -> FakeAdjudicator:
 async def plan_adjudicated(env: Any, workspace: Workspace, capsys, *argv: str) -> tuple[int, dict[str, Any]]:
     code = await run_cli(env, workspace, 'plan', '--from-adjudicator', *argv)
     return code, printed_report(capsys)
+
+
+def ledgered_adjudicator(answer: Verdict):
+    """The production ``adjudicator_for``, over the run's ledger and pool gate, with only
+    the CLI subprocess replaced: every one-pair shard is answered *answer*."""
+    served = agent_result_with_tokens(
+        success=True,
+        structured_output={'verdicts': [{'id': 'p1', 'verdict': answer.value, 'reason': 'r'}]},
+        cost_usd=0.1,
+    )
+    return partial(
+        cli.config_adjudicator,
+        invoke=partial(invoke_with_cap_retry, invoke_fn=AsyncMock(return_value=served)),
+    )
 
 
 class TestPlanFromAdjudicator:
@@ -705,6 +944,53 @@ class TestPlanFromAdjudicator:
         assert sorted(pair.child_text for pair in fake.pairs) == ['cli sighting 100', 'cli sighting 200']
 
     @pytest.mark.asyncio
+    async def test_the_adjudicator_writes_to_the_run_invocation_ledger(
+        self, harness, workspace, capsys,
+    ):
+        seed_unrated_sightings(harness, 1)
+        fake = always(Verdict.EXTENDS)
+        ledgers = []
+
+        def adjudicator_for(_config, ledger, _gate):
+            ledgers.append(ledger)
+            return fake
+
+        env = dataclasses.replace(env_for(harness, workspace), adjudicator_for=adjudicator_for)
+        code, _report = await plan_adjudicated(env, workspace, capsys, '--project', DF)
+
+        assert code == 0
+        (ledger,) = ledgers
+        assert ledger.role is LedgerRole.LINK_ADJUDICATOR
+        assert ledger.project_id == resolve_project_id(str(workspace.home_root))
+        assert ledger.run_id
+        assert ledger.cost_store is not None
+        assert invocations_ledger_path(workspace.ledger_dir).exists()
+
+    @pytest.mark.asyncio
+    async def test_a_plan_runs_invocations_rows_are_reachable_from_its_ledger_run_id(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'shard_size': 1})
+        seed_unrated_sightings(harness, 2)
+        env = dataclasses.replace(
+            env_for(harness, workspace), adjudicator_for=ledgered_adjudicator(Verdict.EXTENDS),
+        )
+        code, report = await plan_adjudicated(env, workspace, capsys, '--project', DF)
+        assert code == 0
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        named = re.search(r'invocations (\S+)', run_line(status_lines(capsys), report['run_id']))
+        assert named is not None
+        invocation_id = named.group(1)
+        rows = await invocation_rows(invocations_ledger_path(workspace.ledger_dir))
+        assert len(rows) == 2
+        assert {row['run_id'] for row in rows} == {invocation_id}
+        assert {row['role'] for row in rows} == {LedgerRole.LINK_ADJUDICATOR.value}
+        assert {row['account_name'] for row in rows} == set(POOL_ACCOUNTS)
+        assert workspace.runs()[0].invocation_run_id == invocation_id
+
+    @pytest.mark.asyncio
     async def test_project_defaults_to_the_home_project(self, harness, workspace, capsys):
         home = resolve_project_id(str(workspace.home_root))
         seed_unrated_sightings(harness, 1, project=home, first=300)
@@ -755,6 +1041,28 @@ class TestPlanFromAdjudicator:
 
         assert code == 2
         assert DEFAULT_SERVER_URL in capsys.readouterr().err
+        assert fake.calls == []
+        assert workspace.runs() == []
+
+    @pytest.mark.asyncio
+    async def test_no_pool_account_is_refused_before_any_run(
+        self, harness, workspace, capsys, monkeypatch,
+    ):
+        """The adjudicator never falls back to the host login (task 10768)."""
+        seed_unrated_sightings(harness, 1)
+        fake = always(Verdict.EXTENDS)
+        for name in fake_tokens(POOL_ACCOUNTS):
+            monkeypatch.delenv(name)
+
+        code = await run_cli(
+            env_for(harness, workspace, adjudicator=fake), workspace,
+            'plan', '--from-adjudicator', '--project', DF,
+        )
+
+        err = capsys.readouterr().err
+        assert code == 2
+        assert 'link-heal plan refused' in err
+        assert 'max-t' in err
         assert fake.calls == []
         assert workspace.runs() == []
 
@@ -1038,3 +1346,639 @@ class TestStatusShowsWhatAPlanCameTo:
         assert report['plan_path'] == str(workspace.root / 'reviewed.json')
         assert await run_cli(env, workspace, 'status') == 0
         assert report['plan_path'] in latest_plan_line(status_lines(capsys), RunSource.CORPUS)
+
+
+SWEEP_NOW = datetime(2026, 11, 12, 2, 15, tzinfo=UTC)
+NEW = '2026-11-11T12:00:00+00:00'
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+RATINGS = FIXTURES / 'link_heal_calibration_ratings.jsonl'
+ITEMS = FIXTURES / 'link_heal_calibration_items.json'
+
+
+def sweep_env_for(harness: LinkHealHarness, workspace: Workspace, **kwargs: Any) -> Any:
+    """:func:`env_for`, with the reports and metrics under *workspace* and the clock at
+    :data:`SWEEP_NOW`."""
+    return dataclasses.replace(
+        env_for(harness, workspace, **kwargs),
+        reports_dir_for=lambda _config: workspace.reports_dir,
+        metrics_root=workspace.metrics_root,
+        now=lambda: SWEEP_NOW,
+    )
+
+
+def seed_sightings_created(
+    harness: LinkHealHarness, indices: range, *, created_at: str = NEW, project: str = DF,
+) -> None:
+    """Sightings ``cli sighting <n>`` for each n in *indices*, created at *created_at*."""
+    for index in indices:
+        child, parent = _sighting_ids(index)
+        harness.seed_link(
+            kind=SIGHTING_KIND, child=child, parent=parent, project=project,
+            child_text=f'cli sighting {index}', parent_text=f'cli parent {index}',
+            meta={'created_at': created_at},
+        )
+
+
+async def sweep(env: Any, workspace: Workspace, capsys, *argv: str) -> tuple[int, dict[str, Any]]:
+    code = await run_cli(env, workspace, 'sweep', *argv)
+    return code, printed_report(capsys)
+
+
+def asked_texts(fake: FakeAdjudicator) -> list[str]:
+    return sorted(pair.child_text for pair in fake.pairs)
+
+
+class TestSweep:
+    @pytest.mark.asyncio
+    async def test_a_dry_run_prints_its_runs_report_and_counts(self, harness, workspace, capsys):
+        env = sweep_env_for(harness, workspace)
+
+        code, report = await sweep(env, workspace, capsys, '--dry-run')
+
+        assert code == 0
+        assert report['apply_run_id'] is None
+        (run,) = workspace.runs()
+        assert (run.run_id, run.source, run.writes) == (report['plan_run_id'], RunSource.SWEEP, False)
+        assert Path(report['report_path']).is_file()
+        assert Path(report['report_path']).parent == workspace.reports_dir
+        assert report['counts']['plan']['examined'] == 0
+        assert report['counts']['apply'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_leaves_its_metrics_and_the_summary(self, harness, workspace, capsys):
+        code, report = await sweep(sweep_env_for(harness, workspace), workspace, capsys, '--dry-run')
+
+        assert code == 0
+        for key in ('metrics_json', 'summary_json'):
+            assert Path(report[key]).is_file()
+            assert Path(report[key]).parent == workspace.metrics_root / 'link-heal'
+        assert report['metrics_unwritten'] is None
+
+    @pytest.mark.asyncio
+    async def test_metrics_it_cannot_write_exit_1_and_say_why(self, harness, workspace, capsys):
+        blocker = workspace.root / 'a-regular-file'
+        blocker.write_text('')
+        env = dataclasses.replace(sweep_env_for(harness, workspace), metrics_root=blocker / 'm')
+
+        code, report = await sweep(env, workspace, capsys, '--dry-run')
+
+        assert code == 1
+        assert report['metrics_unwritten'].startswith('NotADirectoryError')
+        assert Path(report['report_path']).is_file()
+
+    @pytest.mark.asyncio
+    async def test_the_configured_cap_bounds_the_pairs_asked(self, harness, workspace, capsys):
+        workspace.write_config(link_heal={'max_adjudications_per_run': 1})
+        seed_sightings_created(harness, range(100, 102))
+        fake = always(Verdict.EXTENDS)
+
+        code, report = await sweep(
+            sweep_env_for(harness, workspace, adjudicator=fake), workspace, capsys,
+            '--dry-run', '--project', DF,
+        )
+
+        assert code == 0
+        assert len(fake.pairs) == 1
+        assert report['counts']['plan']['adjudication_capped'] == 1
+
+    @pytest.mark.asyncio
+    async def test_since_and_project_bound_what_is_examined(self, harness, workspace, capsys):
+        seed_sightings_created(harness, range(100, 101), created_at='2026-10-20T00:00:00+00:00')
+        seed_sightings_created(harness, range(101, 102), created_at='2026-10-01T00:00:00+00:00')
+        seed_sightings_created(
+            harness, range(200, 201), created_at='2026-10-20T00:00:00+00:00', project=REIFY,
+        )
+        fake = always(Verdict.EXTENDS)
+
+        code, report = await sweep(
+            sweep_env_for(harness, workspace, adjudicator=fake), workspace, capsys,
+            '--since', '2026-10-11T00:00:00+00:00', '--project', DF,
+        )
+
+        assert code == 0
+        assert asked_texts(fake) == ['cli sighting 100']
+        assert report['counts']['plan']['examined'] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_report_it_cannot_write_exits_1_and_says_why(self, harness, workspace, capsys):
+        blocker = workspace.root / 'a-regular-file'
+        blocker.write_text('')
+        env = dataclasses.replace(
+            sweep_env_for(harness, workspace), reports_dir_for=lambda _config: blocker / 'reports',
+        )
+
+        code, report = await sweep(env, workspace, capsys, '--dry-run')
+
+        assert code == 1
+        assert report['report_unwritten']
+        assert report['escalation_id'] is not None
+
+    @pytest.mark.asyncio
+    async def test_a_since_without_an_offset_is_refused_before_any_run(
+        self, harness, workspace, capsys,
+    ):
+        code = await run_cli(
+            sweep_env_for(harness, workspace), workspace, 'sweep', '--since', '2026-10-11',
+        )
+
+        assert code == 2
+        assert '--since' in capsys.readouterr().err
+        assert workspace.runs() == []
+
+    @pytest.mark.asyncio
+    async def test_without_a_project_it_sweeps_the_configured_projects(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'projects': [REIFY]})
+        seed_sightings_created(harness, range(100, 101))
+        seed_sightings_created(harness, range(200, 201), project=REIFY)
+        fake = always(Verdict.EXTENDS)
+
+        code, _report = await sweep(
+            sweep_env_for(harness, workspace, adjudicator=fake), workspace, capsys,
+        )
+
+        assert code == 0
+        assert asked_texts(fake) == ['cli sighting 200']
+
+    @pytest.mark.asyncio
+    async def test_with_no_project_configured_it_sweeps_the_home_project(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'projects': []})
+        home = resolve_project_id(str(workspace.home_root))
+        seed_sightings_created(harness, range(300, 301), project=home)
+        seed_sightings_created(harness, range(100, 101))
+        fake = always(Verdict.EXTENDS)
+
+        code, _report = await sweep(
+            sweep_env_for(harness, workspace, adjudicator=fake), workspace, capsys,
+        )
+
+        assert code == 0
+        assert [pair.key.split(':')[0] for pair in fake.pairs] == [home]
+
+    @pytest.mark.asyncio
+    async def test_a_sweep_with_adjudication_failures_exits_1(self, harness, workspace, capsys):
+        seed_sightings_created(harness, range(100, 102))
+        fake = FakeAdjudicator(
+            lambda text: AdjudicationFailure.PARSE_FAILURE if text.endswith('100') else Verdict.EXTENDS,
+        )
+
+        code, report = await sweep(
+            sweep_env_for(harness, workspace, adjudicator=fake), workspace, capsys, '--project', DF,
+        )
+
+        assert code == 1
+        assert report['counts']['plan']['adjudication_failed'] == 1
+        assert report['outcome'] == 'partial'
+
+    @pytest.mark.asyncio
+    async def test_its_report_is_filed_into_the_home_queue(self, harness, workspace, capsys):
+        code, report = await sweep(sweep_env_for(harness, workspace), workspace, capsys)
+
+        assert code == 0
+        (filed,) = workspace.pending_escalations(RUN_REPORT_ANCHOR)
+        assert report['report_path'] in filed.summary
+        assert filed.id == report['escalation_id']
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_sweep_action_is_refused_before_any_run(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'sweep_actions': ['detach', 'explode']})
+
+        code = await run_cli(sweep_env_for(harness, workspace), workspace, 'sweep')
+
+        assert code == 2
+        assert 'explode' in capsys.readouterr().err
+        assert workspace.runs() == []
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_server_is_refused_before_any_adjudication(
+        self, harness, workspace, capsys,
+    ):
+        seed_sightings_created(harness, range(100, 101))
+        fake = always(Verdict.EXTENDS)
+        env = sweep_env_for(harness, workspace, tool_caller=refusing_tool_caller(), adjudicator=fake)
+
+        code = await run_cli(env, workspace, 'sweep', '--project', DF)
+
+        assert code == 2
+        assert DEFAULT_SERVER_URL in capsys.readouterr().err
+        assert fake.calls == []
+        assert workspace.runs() == []
+
+
+def calibrated_answers(overrides: Mapping[str, Answer] | None = None) -> dict[str, Answer]:
+    """Each rated pair's final verdict, keyed by its child text."""
+    answers: dict[str, Answer] = {
+        item.child_text: item.final for item in load_soak_population(RATINGS, ITEMS)
+    }
+    answers.update(overrides or {})
+    return answers
+
+
+async def calibrate(env: Any, workspace: Workspace, capsys, *paths: Path) -> tuple[int, dict[str, Any]]:
+    ratings, items = paths or (RATINGS, ITEMS)
+    code = await run_cli(env, workspace, 'calibrate', '--ratings', str(ratings), '--items', str(items))
+    return code, printed_report(capsys)
+
+
+class TestCalibrate:
+    @pytest.mark.asyncio
+    async def test_a_passing_adjudicator_exits_0_naming_its_report(
+        self, harness, workspace, capsys,
+    ):
+        fake = FakeAdjudicator(calibrated_answers().__getitem__)
+
+        code, report = await calibrate(sweep_env_for(harness, workspace, adjudicator=fake), workspace, capsys)
+
+        assert code == 0
+        assert report['passed'] is True
+        assert Path(report['report_path']).is_file()
+        assert Path(report['report_path']).parent == workspace.reports_dir
+        (run,) = workspace.runs()
+        assert (run.run_id, run.source) == (report['run_id'], RunSource.CALIBRATION)
+        assert workspace.pending_escalations(CALIBRATION_ANCHOR) == []
+
+    @pytest.mark.asyncio
+    async def test_a_failing_adjudicator_exits_1_and_files_the_escape(
+        self, harness, workspace, capsys,
+    ):
+        fake = always(Verdict.UNCLEAR)
+
+        code, report = await calibrate(sweep_env_for(harness, workspace, adjudicator=fake), workspace, capsys)
+
+        assert code == 1
+        assert report['passed'] is False
+        (filed,) = workspace.pending_escalations(CALIBRATION_ANCHOR)
+        assert filed.id == report['escalation_id']
+
+    @pytest.mark.asyncio
+    async def test_a_missing_input_file_is_refused_before_any_run(self, harness, workspace, capsys):
+        missing = workspace.root / 'no-such-ratings.jsonl'
+
+        code = await run_cli(
+            sweep_env_for(harness, workspace), workspace,
+            'calibrate', '--ratings', str(missing), '--items', str(ITEMS),
+        )
+
+        assert code == 2
+        assert str(missing) in capsys.readouterr().err
+        assert workspace.runs() == []
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_input_file_is_refused_before_any_run(
+        self, harness, workspace, capsys,
+    ):
+        malformed = workspace.root / 'items.json'
+        malformed.write_text('not json')
+
+        code = await run_cli(
+            sweep_env_for(harness, workspace), workspace,
+            'calibrate', '--ratings', str(RATINGS), '--items', str(malformed),
+        )
+
+        assert code == 2
+        assert 'items.json' in capsys.readouterr().err
+        assert workspace.runs() == []
+
+    @pytest.mark.asyncio
+    async def test_a_passing_calibration_lets_a_writing_sweep_apply(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'writes': True})
+        seed_sightings_created(harness, range(100, 101))
+        fake = FakeAdjudicator(
+            calibrated_answers({'cli sighting 100': Verdict.EXTENDS}).__getitem__,
+        )
+        env = sweep_env_for(harness, workspace, adjudicator=fake)
+        withheld_code, withheld = await sweep(env, workspace, capsys, '--project', DF)
+        assert (withheld_code, withheld['apply_run_id']) == (0, None)
+        assert (await calibrate(env, workspace, capsys))[0] == 0
+
+        code, report = await sweep(
+            env, workspace, capsys, '--project', DF, '--since', '2026-11-01T00:00:00+00:00',
+        )
+
+        assert code == 0
+        assert report['apply_run_id'] is not None
+        assert report['undo_run_id'] == report['apply_run_id']
+        assert report['counts']['apply']['applied'] == 1
+
+
+class TestTheSweepThroughApplyAndStatus:
+    @pytest.mark.asyncio
+    async def test_apply_sweep_drains_the_sweeps_pending_heals(self, harness, workspace, capsys):
+        workspace.write_config(link_heal={'writes': True})
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--project', DF)
+        assert workspace.pending(RunSource.SWEEP) == 2
+        workspace.calibrate_fake_adjudicator(passed=True)
+
+        code, applied = await apply(env, workspace, capsys, '--sweep')
+
+        assert code == 0
+        assert applied['counts']['applied'] == 2
+        assert workspace.pending(RunSource.SWEEP) == 0
+
+    @pytest.mark.asyncio
+    async def test_status_lists_the_latest_sweep_plan(self, harness, workspace, capsys):
+        seed_sightings_created(harness, range(100, 101))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        _code, report = await sweep(env, workspace, capsys, '--project', DF)
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        lines = status_lines(capsys)
+        assert report['plan_run_id'][:8] in latest_plan_line(lines, RunSource.SWEEP)
+        assert 'sweep  writes no' in run_line(lines, report['plan_run_id'])
+
+
+class TestApplySweepNeedsWrites:
+    @pytest.mark.asyncio
+    async def test_apply_sweep_is_refused_while_writes_are_off(self, harness, workspace, capsys):
+        workspace.write_config(link_heal={'writes': False})
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', DF)
+        assert workspace.pending(RunSource.SWEEP) == 2
+
+        code = await run_cli(env, workspace, 'apply', '--sweep')
+
+        assert code == 2
+        assert 'link_heal.writes' in capsys.readouterr().err
+        assert [run for run in workspace.runs() if run.writes] == []
+        assert harness.mem0.write_count == 0
+        assert workspace.pending(RunSource.SWEEP) == 2
+
+    @pytest.mark.asyncio
+    async def test_apply_sweep_withholds_heals_of_an_uncalibrated_adjudicator(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'writes': True})
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        _code, planned = await sweep(env, workspace, capsys, '--project', DF)
+
+        code, applied = await apply(env, workspace, capsys, '--sweep')
+
+        assert code == 0
+        assert harness.mem0.write_count == 0
+        assert workspace.action_states(planned['plan_run_id']) == [
+            ActionState.WITHHELD_UNCALIBRATED, ActionState.WITHHELD_UNCALIBRATED,
+        ]
+        assert workspace.pending(RunSource.SWEEP) == 0
+        assert applied['counts']['withheld_uncalibrated'] == 2
+        assert applied['counts']['applied'] == 0
+
+    @pytest.mark.asyncio
+    async def test_an_unattended_apply_leaves_the_heals_of_a_dry_run_sweep(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'writes': True})
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', DF)
+        workspace.calibrate_fake_adjudicator(passed=True)
+
+        code, applied = await apply(env, workspace, capsys, '--sweep')
+
+        assert code == 0
+        assert applied['counts']['applied'] == 0
+        assert workspace.pending(RunSource.SWEEP) == 2
+        assert applied['counts']['left_dry_run_only'] == {DF: 2}
+        assert harness.mem0.write_count == 0
+
+    @pytest.mark.asyncio
+    async def test_the_writes_leaf_does_not_govern_an_attended_adjudicator_apply(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'writes': False})
+        seed_unrated_sightings(harness, 1)
+        env = env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await plan_adjudicated(env, workspace, capsys, '--project', DF)
+
+        code, applied = await apply(env, workspace, capsys, '--from-adjudicator')
+
+        assert code == 0
+        assert applied['counts']['applied'] == 1
+        assert harness.mem0.write_count == 1
+
+
+class TestTheNewCommandsHoldTheLock:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('argv', [
+        ('sweep', '--dry-run'),
+        ('calibrate', '--ratings', str(RATINGS), '--items', str(ITEMS)),
+    ])
+    async def test_a_held_lock_is_refused(self, harness, workspace, capsys, argv):
+        workspace.ledger_dir.mkdir(parents=True)
+
+        with RunLock(workspace.ledger_dir / LOCK_FILENAME):
+            code = await run_cli(sweep_env_for(harness, workspace), workspace, *argv)
+
+        assert code == 2
+        assert str(os.getpid()) in capsys.readouterr().err
+        assert workspace.runs() == []
+
+
+def pending_plan_sha(lines: list[str]) -> str:
+    (line,) = [line for line in lines if line.startswith('pending_plan_sha256 ')]
+    return line.split()[1]
+
+
+class TestTheScopedApply:
+    @pytest.mark.asyncio
+    async def test_an_approval_covers_only_the_named_projects(self, harness, workspace, capsys):
+        workspace.write_config(link_heal={'writes': True, 'projects': [DF]})
+        seed_sightings_created(harness, range(100, 102))
+        seed_sightings_created(harness, range(200, 202), project=REIFY)
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', DF, '--project', REIFY)
+        workspace.calibrate_fake_adjudicator(passed=True)
+        status = ('status', '--pending-plan', '--sweep', '--project', DF)
+        assert await run_cli(env, workspace, *status) == 0
+        scoped = pending_plan_sha(status_lines(capsys))
+        assert await run_cli(env, workspace, *status, '--project', REIFY) == 0
+        unscoped = pending_plan_sha(status_lines(capsys))
+        assert scoped != unscoped
+
+        code = await run_cli(
+            env, workspace, 'apply', '--sweep', '--project', DF, '--approved-plan-sha', unscoped,
+        )
+
+        assert code == 2
+        err = capsys.readouterr().err
+        assert unscoped in err
+        assert scoped in err
+        assert harness.mem0.write_count == 0
+
+        code, applied = await apply(
+            env, workspace, capsys, '--sweep', '--project', DF, '--approved-plan-sha', scoped,
+        )
+
+        assert code == 0
+        assert applied['counts']['applied'] == 2
+        assert applied['counts']['left_out_of_scope'] == {REIFY: 2}
+        assert workspace.pending(RunSource.SWEEP, [REIFY]) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_apply_with_no_project_drains_the_configured_projects(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'writes': True, 'projects': [DF]})
+        seed_sightings_created(harness, range(100, 102))
+        seed_sightings_created(harness, range(200, 202), project=REIFY)
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--project', DF, '--project', REIFY)
+        workspace.calibrate_fake_adjudicator(passed=True)
+
+        code, applied = await apply(env, workspace, capsys, '--sweep')
+
+        assert code == 0
+        assert applied['counts']['applied'] == 2
+        assert applied['counts']['left_out_of_scope'] == {REIFY: 2}
+        assert workspace.pending(RunSource.SWEEP, [DF]) == 0
+        assert workspace.pending(RunSource.SWEEP, [REIFY]) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:9606:e4fe63fcb26b')
+    async def test_a_plans_own_approve_command_approves_it_when_the_scopes_differ(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'projects': [DF, REIFY]})
+        seed_unrated_sightings(harness, 1)
+        seed_unrated_sightings(harness, 1, project=REIFY, first=200)
+        env = env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await plan_adjudicated(env, workspace, capsys, '--project', DF)
+        _code, planned = await plan_adjudicated(env, workspace, capsys, '--project', REIFY)
+        sha = planned['plan_sha256']
+
+        code = await run_cli(
+            env, workspace, 'apply', '--from-adjudicator', '--approved-plan-sha', sha,
+        )
+
+        assert code == 2
+        err = capsys.readouterr().err
+        assert f'in projects {DF}, {REIFY}' in err
+        assert pending_plan_command(RunSource.ADJUDICATOR, [DF, REIFY]) in err
+        assert harness.mem0.write_count == 0
+
+        _script, *approve = shlex.split(planned['approve_command'])
+        assert approve[0] == 'apply'
+        code, applied = await apply(env, workspace, capsys, *approve[1:])
+
+        assert code == 0
+        assert applied['counts']['applied'] == 1
+        assert workspace.pending(RunSource.ADJUDICATOR, [REIFY]) == 0
+        assert workspace.pending(RunSource.ADJUDICATOR, [DF]) == 1
+
+    @pytest.mark.asyncio
+    async def test_status_names_the_latest_plan_s_projects_and_the_apply_that_approves_it(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'projects': [DF, REIFY]})
+        seed_unrated_sightings(harness, 1, project=REIFY, first=200)
+        env = env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        _code, planned = await plan_adjudicated(env, workspace, capsys, '--project', REIFY)
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        line = latest_plan_line(status_lines(capsys), RunSource.ADJUDICATOR)
+        assert PENDING_NOW in line
+        assert f'projects {REIFY}' in line
+        assert line.endswith(f'approve: {planned["approve_command"]}')
+
+
+def scoped_pending(workspace: Workspace, source: RunSource, projects: list[str]):
+    ledger = LinkHealLedger(workspace.ledger_path)
+    try:
+        return ledger.pending_actions(source, projects)
+    finally:
+        ledger.close()
+
+
+class TestStatusPendingPlan:
+    @pytest.mark.asyncio
+    async def test_the_printed_sha_is_accepted_and_the_ledger_is_untouched(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(max_actions_per_run=1, link_heal={'writes': True})
+        seed_sightings_created(harness, range(100, 103))
+        workspace.calibrate_fake_adjudicator(passed=True)
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        _code, report = await sweep(env, workspace, capsys, '--project', DF)
+        assert workspace.pending(RunSource.SWEEP, [DF]) == 2
+        before = workspace.ledger_path.read_bytes()
+
+        code = await run_cli(env, workspace, 'status', '--pending-plan', '--sweep', '--project', DF)
+
+        assert code == 0
+        assert workspace.ledger_path.read_bytes() == before
+        lines = status_lines(capsys)
+        sha = pending_plan_sha(lines)
+        for heading in ('by project: ', 'by action: ', 'by basis source: ', 'dry_run_only: '):
+            assert len([line for line in lines if line.startswith(heading)]) == 1, heading
+        assert f'approve: {approve_command(RunSource.SWEEP, (DF,), sha)}' in lines
+
+        code, applied = await apply(
+            env, workspace, capsys, '--sweep', '--project', DF, '--approved-plan-sha', sha,
+        )
+
+        assert code == 0
+        assert applied['counts']['applied'] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_path_receives_the_pending_plan_document(self, harness, workspace, capsys):
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--project', DF)
+        out = workspace.root / 'pending-plan.json'
+
+        code = await run_cli(
+            env, workspace, 'status', '--pending-plan', str(out), '--sweep', '--project', DF,
+        )
+
+        assert code == 0
+        lines = status_lines(capsys)
+        written = out.read_bytes()
+        assert written == render_plan_document(scoped_pending(workspace, RunSource.SWEEP, [DF]))
+        assert pending_plan_sha(lines) == plan_sha256(written)
+        assert f'document: {out}' in lines
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_sweeps_heals_are_counted_as_dry_run_only(
+        self, harness, workspace, capsys,
+    ):
+        seed_sightings_created(harness, range(100, 102))
+        env = sweep_env_for(harness, workspace, adjudicator=always(Verdict.EXTENDS))
+        await sweep(env, workspace, capsys, '--dry-run', '--project', DF)
+
+        assert await run_cli(
+            env, workspace, 'status', '--pending-plan', '--sweep', '--project', DF,
+        ) == 0
+
+        (line,) = [line for line in status_lines(capsys) if line.startswith('dry_run_only: ')]
+        assert line.startswith('dry_run_only: 2')
+
+    @pytest.mark.asyncio
+    async def test_a_scope_without_pending_plan_is_refused(self, harness, workspace, capsys):
+        code = await run_cli(env_for(harness, workspace), workspace, 'status', '--project', DF)
+
+        assert code == 2
+        assert '--pending-plan' in capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_no_ledger_prints_that_nothing_has_written_and_creates_none(
+        self, harness, workspace, capsys,
+    ):
+        code = await run_cli(
+            env_for(harness, workspace), workspace, 'status', '--pending-plan', '--sweep',
+        )
+
+        assert code == 0
+        assert NO_WRITING_RUN in status_lines(capsys)
+        assert not workspace.ledger_path.exists()

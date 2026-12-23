@@ -58,8 +58,10 @@ from shared.project_layout import tasks_db
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _REF = mint_human_ref(datetime(2026, 10, 18, 12, 34, 56, tzinfo=UTC), 'Some summary')
 _OTHER_REF = mint_explore_ref('run-1', 4)
@@ -332,7 +334,7 @@ async def test_the_update_task_tool_refuses_the_defect_keys(stack: ToolStack) ->
     task_id = await stack.seed()
 
     reply = await stack.call(
-        'update_task', id=task_id, metadata={'defects': [_json(_declaration())]}
+        'update_task', id=task_id, metadata={'defects': [_json(_declaration())]}, metadata_mode='merge'
     )
 
     assert reply['error'] == 'defect_records_via_update_task'

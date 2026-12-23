@@ -8,9 +8,7 @@ non-hermetic and would self-invalidate within hours (plan decision 3).
 """
 from __future__ import annotations
 
-import argparse
 import json
-import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,95 +16,10 @@ from typing import Any
 
 import merge_lane_throughput as mlt
 import pytest
+from shared.merge_outcomes import OutcomeKind
 from shared.project_layout import default_project_root, runs_db
-
-# ---------------------------------------------------------------------------
-# parse_window — clock-free: ``now`` is always injected, never read inside.
-# ---------------------------------------------------------------------------
-
-NOW = datetime(2026, 9, 5, 12, 30, tzinfo=UTC)
-
-
-def test_parse_window_relative_14d_is_now_minus_14_days():
-    lo, hi = mlt.parse_window('14d', NOW)
-    assert hi == NOW
-    assert lo == NOW - timedelta(days=14)
-    assert lo.tzinfo is not None and hi.tzinfo is not None
-    assert lo.utcoffset() == timedelta(0)
-    assert hi.utcoffset() == timedelta(0)
-
-
-def test_parse_window_relative_30d_is_now_minus_30_days():
-    lo, hi = mlt.parse_window('30d', NOW)
-    assert (lo, hi) == (NOW - timedelta(days=30), NOW)
-
-
-def test_parse_window_dated_range_is_exactly_those_two_instants():
-    # The dated form is how a caller reproduces the PRD's dated baseline;
-    # `14d` resolves relative to NOW and therefore cannot (plan decision 3).
-    lo, hi = mlt.parse_window(
-        '2026-08-20T16:10:00+00:00..2026-09-03T16:10:00+00:00', NOW
-    )
-    assert lo == datetime(2026, 8, 20, 16, 10, tzinfo=UTC)
-    assert hi == datetime(2026, 9, 3, 16, 10, tzinfo=UTC)
-
-
-def test_parse_window_naive_iso_endpoint_is_interpreted_as_utc():
-    lo, hi = mlt.parse_window('2026-08-20T16:10:00..2026-09-03T16:10:00', NOW)
-    assert lo == datetime(2026, 8, 20, 16, 10, tzinfo=UTC)
-    assert hi == datetime(2026, 9, 3, 16, 10, tzinfo=UTC)
-    assert lo.utcoffset() == timedelta(0)
-
-
-def test_parse_window_mixed_naive_and_aware_endpoints_both_utc():
-    lo, hi = mlt.parse_window('2026-08-20T16:10:00..2026-09-03T16:10:00+00:00', NOW)
-    assert lo == datetime(2026, 8, 20, 16, 10, tzinfo=UTC)
-    assert hi == datetime(2026, 9, 3, 16, 10, tzinfo=UTC)
-
-
-def test_parse_window_date_only_endpoints_are_midnight_utc():
-    lo, hi = mlt.parse_window('2026-08-20..2026-09-03', NOW)
-    assert lo == datetime(2026, 8, 20, 0, 0, tzinfo=UTC)
-    assert hi == datetime(2026, 9, 3, 0, 0, tzinfo=UTC)
-
-
-@pytest.mark.parametrize('spec', ['', 'd', '14', '14x', 'a..b', '0d', '-3d'])
-def test_parse_window_rejects_malformed_specs_loudly(spec):
-    with pytest.raises(argparse.ArgumentTypeError) as exc:
-        mlt.parse_window(spec, NOW)
-    # The offending text must be echoed back — a bare "bad window" would make
-    # the operator guess which of several --window flags was wrong.
-    assert repr(spec) in str(exc.value)
-
-
-def test_parse_window_rejects_reversed_range():
-    spec = '2026-09-03T16:10:00+00:00..2026-08-20T16:10:00+00:00'
-    with pytest.raises(argparse.ArgumentTypeError) as exc:
-        mlt.parse_window(spec, NOW)
-    assert repr(spec) in str(exc.value)
-
-
-def test_parse_window_rejects_empty_range_lo_equals_hi():
-    spec = '2026-09-03T16:10:00+00:00..2026-09-03T16:10:00+00:00'
-    with pytest.raises(argparse.ArgumentTypeError) as exc:
-        mlt.parse_window(spec, NOW)
-    assert repr(spec) in str(exc.value)
-
-
-def test_parse_window_rejects_three_part_range():
-    spec = '2026-08-20..2026-08-25..2026-09-03'
-    with pytest.raises(argparse.ArgumentTypeError) as exc:
-        mlt.parse_window(spec, NOW)
-    assert repr(spec) in str(exc.value)
-
-
-def test_iso_formats_the_spelling_the_events_table_stores():
-    # Window bounds are used directly as SQL string comparands against the
-    # `timestamp` TEXT column, so the spelling must match byte-for-byte.
-    assert mlt._iso(datetime(2026, 8, 20, 16, 10, tzinfo=UTC)) == (
-        '2026-08-20T16:10:00+00:00'
-    )
-
+from shared.run_events import EventType
+from shared.runs_read.query import open_runs_db, producer_timestamp
 
 # runs.db is built in tmp_path by conftest's `make_runs_db`, never checked in
 # as a binary blob, so every asserted number's input stays legible in a diff.
@@ -316,29 +229,26 @@ def corpus_roots(tmp_path, make_runs_db):
 
 
 # ---------------------------------------------------------------------------
-# The I/O rim: _connect_ro + load_events.
+# The I/O rim: shared.runs_read's open_runs_db + load_events. The opener's
+# mode=ro and never-create properties are pinned by
+# shared/src/shared/tasks_db_readonly.py::connect_ro's own tests.
 # ---------------------------------------------------------------------------
 
 
-def test_connect_ro_opens_readable_and_refuses_writes(make_runs_db):
-    db = make_runs_db([{'event_type': 'merge_verify'}])
-    conn = mlt._connect_ro(db)
-    try:
-        assert conn.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 1
-        # The mode=ro pin. If this ever starts passing silently, the script has
-        # gained the ability to mutate a live orchestrator store.
-        with pytest.raises(sqlite3.OperationalError, match='readonly database'):
-            conn.execute(
-                "INSERT INTO events (timestamp, run_id, event_type) "
-                "VALUES ('x', 'y', 'z')"
-            )
-    finally:
-        conn.close()
+def test_collect_project_on_a_root_with_no_runs_db_creates_no_file(tmp_path):
+    root = tmp_path / 'empty_project'
+    (root / 'data' / 'orchestrator').mkdir(parents=True)
+    bundle = mlt.collect_project(root, CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bundle['error'] is not None
+    assert not runs_db(root).exists()
 
 
-def test_connect_ro_refuses_a_missing_database(tmp_path):
-    with pytest.raises(sqlite3.OperationalError):
-        mlt._connect_ro(tmp_path / 'nope.db')
+def test_the_bundle_window_is_labelled_in_the_producers_spelling(corpus_roots):
+    root_a, _ = corpus_roots
+    bundle = mlt.collect_project(root_a, CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bundle['window'] == (
+        producer_timestamp(CORPUS_LO_DT), producer_timestamp(CORPUS_HI_DT),
+    ) == (CORPUS_LO, CORPUS_HI)
 
 
 def test_load_events_returns_only_in_window_rows_of_the_requested_type(make_runs_db):
@@ -361,42 +271,62 @@ def test_load_events_returns_only_in_window_rows_of_the_requested_type(make_runs
         {'event_type': 'merge_finalized', 'task_id': 'other', 'timestamp': _ts(12, 4),
          'data': {'state': 'done'}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         rows = mlt.load_events(conn, 'merge_verify', CORPUS_LO_DT, CORPUS_HI_DT)
+        by_member = mlt.load_events(conn, EventType.merge_verify, CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
         conn.close()
     assert [r['task_id'] for r in rows] == ['at_lo', 'mid']
     assert rows[0] == {'timestamp': CORPUS_LO, 'task_id': 'at_lo',
                        'data': {'runner': 'local'}}
+    assert type(rows[0]['data']) is dict
+    # An EventType member names the same rows as its value.
+    assert by_member == rows
 
 
-def test_load_events_degrades_malformed_and_null_data_to_empty_dict(make_runs_db):
+def test_load_events_loads_null_data_as_an_empty_dict(make_runs_db):
     db = make_runs_db([
-        {'event_type': 'merge_verify', 'task_id': 'bad', 'timestamp': _ts(12, 1),
-         'data': '{not json'},
         {'event_type': 'merge_verify', 'task_id': 'null', 'timestamp': _ts(12, 2),
          'data': None},
-        {'event_type': 'merge_verify', 'task_id': 'scalar', 'timestamp': _ts(12, 3),
-         'data': '42'},
         {'event_type': 'merge_verify', 'task_id': 'ok', 'timestamp': _ts(12, 4),
          'data': {'runner': 'local'}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         rows = mlt.load_events(conn, 'merge_verify', CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
         conn.close()
-    # emit() is fire-and-forget, so a truncated row is possible and must not
-    # abort the read of every other row in the window.
-    assert [r['data'] for r in rows] == [{}, {}, {}, {'runner': 'local'}]
+    assert [r['data'] for r in rows] == [{}, {'runner': 'local'}]
+
+
+@pytest.mark.parametrize('payload', ['{not json', '42'])
+def test_a_malformed_payload_is_a_labelled_error_naming_the_row(
+    make_runs_db, tmp_path, corpus_roots, payload
+):
+    # No producer writes such a row (EventStore.emit stores json.dumps of a
+    # dict in one INSERT), so the read model names it rather than hiding it.
+    bad_root = _make_project_root(make_runs_db, tmp_path, 'bad', [
+        {'event_type': 'merge_verify', 'task_id': 'ok', 'timestamp': _ts(12, 1),
+         'data': {'runner': 'local'}},
+        {'event_type': 'merge_verify', 'task_id': 'bad', 'timestamp': _ts(12, 2),
+         'data': payload},
+    ])
+    root_a, _ = corpus_roots
+    bad, good = mlt.collect_projects([bad_root, root_a], CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bad['error'] is not None
+    assert str(runs_db(bad_root)) in bad['error']
+    assert 'events row 2' in bad['error']
+    assert bad['sections'] == {}
+    assert good['error'] is None
+    assert good['sections']['landings_per_day']['median'] == 2.0
 
 
 def test_load_events_returns_empty_list_when_nothing_matches(make_runs_db):
     db = make_runs_db([
         {'event_type': 'merge_verify', 'timestamp': _ts(12, 1), 'data': {}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         assert mlt.load_events(conn, 'verdict_voided', CORPUS_LO_DT, CORPUS_HI_DT) == []
     finally:
@@ -407,7 +337,7 @@ def test_corpus_roots_materialise_both_dbs_at_the_expected_path(corpus_roots):
     root_a, root_b = corpus_roots
     for root in (root_a, root_b):
         assert (root / 'data' / 'orchestrator' / 'runs.db').is_file()
-    conn = mlt._connect_ro(root_a / 'data' / 'orchestrator' / 'runs.db')
+    conn = open_runs_db(root_a / 'data' / 'orchestrator' / 'runs.db')
     try:
         fins = mlt.load_events(conn, 'merge_finalized', CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
@@ -416,20 +346,6 @@ def test_corpus_roots_materialise_both_dbs_at_the_expected_path(corpus_roots):
     # is out of window.
     assert len(fins) == 16
     assert sum(1 for f in fins if f['data']['state'] == 'done') == 13
-
-
-def test_percentile_returns_none_on_an_empty_series():
-    # NOT 0.0 — "no laptop verify in this window" must never render as a p50 of
-    # zero minutes.
-    assert mlt._percentile([], 50) is None
-
-
-def test_percentile_uses_linear_interpolation_between_order_statistics():
-    assert mlt._percentile([10.0], 50) == 10.0
-    assert mlt._percentile([0.0, 1.0, 3.0, 4.0], 50) == 2.0
-    assert mlt._percentile([0.0, 1.0, 2.0, 3.0], 90) == pytest.approx(2.7)
-    # Unsorted input must be sorted internally.
-    assert mlt._percentile([4.0, 0.0, 3.0, 1.0], 50) == 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -595,8 +511,8 @@ def test_landings_corpus_b_known_answer():
 
 
 # ---------------------------------------------------------------------------
-# compute_lead_time — the four-segment split
-#   merge_queued -> merge_dequeued -> sum(merge_verify.data.duration_ms)
+# compute_lead_time — the lead-time split
+#   merge_queued -> merge_dequeued+ -> sum(merge_verify.data.duration_ms)
 #                -> merge_finalized
 #
 # The join is on the LAST merge_queued STRICTLY BEFORE the landing, per task_id
@@ -614,8 +530,10 @@ def test_landings_corpus_b_known_answer():
 #   T6      -     -       -         -    finalized 'blocked' -> not a landing
 # lead     sorted [20,40,60,80] -> p50 50.0, p90 74.0
 # wait     sorted [5,10,15,20]  -> p50 12.5, p90 18.5
+# requeued [0,0,0,0]            -> every T-task has exactly one dispatch
 # verify   sorted [10,15,30]    -> p50 15.0, p90 27.0  (n=3: T2 has no rows)
 # residual sorted [5,20,35,35]  -> p50 27.5, p90 35.0
+# last_verify_to_land sorted [14,35,60] -> p50 35.0   (n=3: T2 has no rows)
 # ---------------------------------------------------------------------------
 
 
@@ -706,7 +624,7 @@ def test_lead_time_verify_sums_the_payload_duration_not_the_column():
     assert result['verify']['n'] == 3
 
 
-def test_lead_time_residual_is_lead_minus_wait_minus_verify():
+def test_lead_time_residual_is_lead_minus_the_other_segments():
     result = _lead_result()
     assert result['residual']['p50'] == 27.5
     assert result['residual']['p90'] == pytest.approx(35.0)
@@ -744,7 +662,8 @@ def test_lead_time_ignores_non_done_finalize_rows():
 
 def test_lead_time_is_empty_but_not_zero_on_an_empty_window():
     result = mlt.compute_lead_time([], [], [], [], CORPUS_LO_DT, CORPUS_HI_DT)
-    for series in ('lead', 'wait', 'verify', 'residual'):
+    for series in ('lead', 'wait', 'requeued', 'verify', 'residual',
+                   'last_verify_to_land'):
         assert result[series]['n'] == 0
         assert result[series]['p50'] is None
         assert result[series]['p90'] is None
@@ -844,6 +763,132 @@ def test_lead_time_counts_a_negative_residual_rather_than_hiding_it():
 
 def test_lead_time_reports_no_negative_residuals_on_the_main_fixture():
     assert _lead_result()['n_negative_residual'] == 0
+
+
+# ---------------------------------------------------------------------------
+# AN INTERNAL RE-QUEUE IS ITS OWN SEGMENT.
+#
+# The lane re-queues a request internally (merge_lane/worker.py::
+# SpeculativeMergeWorker._requeue_request) without emitting merge_queued, so
+# the re-queue shows only as a further merge_dequeued under the same joined
+# queue row. The landing splits at its in-span dispatches D:
+#   lead = wait (D[0]-queued) + requeued (D[-1]-D[0]) + verify + residual
+# and verify counts only the landing attempt, [D[-1], landing).
+#
+# RE-QUEUE FIXTURE, hand-computed (day 11, one task per case, so n=1):
+#   case  rows (hh:mm)                                lead wait  req verify resid v->land
+#   A1    q 00:00, d 00:05, d 01:30, v 02:10 30m,      135    5   85     30    15      5
+#         f 02:15 (the aborted attempt has NO verify row)
+#   A2    q 03:00, d 03:02, v 03:30 25m FAIL, d 03:40,  85    2   38     35    10      5
+#         v 04:20 35m, f 04:25
+#   A3    q 05:00, v 05:30 20m, f 05:35, d 05:35,       35    -    -     20     -      5
+#         d 05:36 (every dequeue is AT or AFTER the landing)
+#   A4    q 06:00, d 06:05, v 06:30 20m FAIL, d 06:40,  60    5   35      -    20      -
+#         f 07:00 (the landing attempt has NO verify row)
+# old first-dequeue-only split: A1 residual 100.0; A3 wait 35.0, residual -20.0
+# ---------------------------------------------------------------------------
+
+_REQUEUE_CASES = {
+    'A1': (
+        [_q('A1', 0, 0)],
+        [_q('A1', 0, 5), _q('A1', 1, 30)],
+        [_v('A1', 2, 10, 1_800_000)],
+        [_f('A1', 2, 15)],
+    ),
+    'A2': (
+        [_q('A2', 3, 0)],
+        [_q('A2', 3, 2), _q('A2', 3, 40)],
+        [_v('A2', 3, 30, 1_500_000, passed=False), _v('A2', 4, 20, 2_100_000)],
+        [_f('A2', 4, 25)],
+    ),
+    'A3': (
+        [_q('A3', 5, 0)],
+        [_q('A3', 5, 35), _q('A3', 5, 36)],
+        [_v('A3', 5, 30, 1_200_000)],
+        [_f('A3', 5, 35)],
+    ),
+    'A4': (
+        [_q('A4', 6, 0)],
+        [_q('A4', 6, 5), _q('A4', 6, 40)],
+        [_v('A4', 6, 30, 1_200_000, passed=False)],
+        [_f('A4', 7, 0)],
+    ),
+}
+
+
+def _requeue_result(case: str) -> dict[str, Any]:
+    q, d, v, f = _REQUEUE_CASES[case]
+    return mlt.compute_lead_time(q, d, v, f, CORPUS_LO_DT, CORPUS_HI_DT)
+
+
+def _only(result: dict[str, Any], series: str) -> float:
+    assert result[series]['n'] == 1
+    return result[series]['p50']
+
+
+def test_lead_time_reports_an_internal_requeue_as_its_own_segment():
+    result = _requeue_result('A1')
+    split = {key: _only(result, key) for key in (
+        'lead', 'wait', 'requeued', 'verify', 'residual', 'last_verify_to_land'
+    )}
+    # REGRESSION PIN: the first-dequeue-only split charged the aborted
+    # attempt's re-queue wait to finalize+CAS and gave residual 100.0 here.
+    assert split == {'lead': 135.0, 'wait': 5.0, 'requeued': 85.0,
+                     'verify': 30.0, 'residual': 15.0,
+                     'last_verify_to_land': 5.0}
+    assert split['lead'] == (
+        split['wait'] + split['requeued'] + split['verify'] + split['residual']
+    )
+
+
+def test_lead_time_verify_counts_only_the_landing_attempt_after_a_requeue():
+    result = _requeue_result('A2')
+    assert _only(result, 'lead') == 85.0
+    assert _only(result, 'wait') == 2.0
+    assert _only(result, 'requeued') == 38.0
+    # 35.0, not 60.0: the 03:30 row is the aborted attempt's, before the last
+    # dispatch. Counting it beside the re-queued interval gives residual -15.0.
+    assert _only(result, 'verify') == 35.0
+    assert _only(result, 'residual') == 10.0
+    assert _only(result, 'last_verify_to_land') == 5.0
+    assert result['n_negative_residual'] == 0
+
+
+def test_lead_time_ignores_a_dequeue_stamped_at_or_after_the_landing():
+    result = _requeue_result('A3')
+    assert _only(result, 'lead') == 35.0
+    # REGRESSION PIN: the unbounded first-at-or-after dequeue took 05:35 as the
+    # wait (35.0 = lead) and gave residual -20.0. The landing bound is
+    # half-open, so the dequeue stamped exactly at it is out of span too.
+    for series in ('wait', 'requeued', 'residual'):
+        assert result[series]['n'] == 0
+    # With no in-span dispatch the verify scope falls back to the joined row.
+    assert _only(result, 'verify') == 20.0
+    assert _only(result, 'last_verify_to_land') == 5.0
+    assert result['n_negative_residual'] == 0
+
+
+def test_lead_time_leaves_an_earlier_attempts_verify_in_requeued():
+    result = _requeue_result('A4')
+    # The 06:30 row is the aborted attempt's: it is before the last dispatch,
+    # so it stays inside re-queued rather than standing in for the landing
+    # attempt's missing verify.
+    for series in ('verify', 'last_verify_to_land'):
+        assert result[series]['n'] == 0
+    assert _only(result, 'lead') == 60.0
+    assert _only(result, 'wait') == 5.0
+    assert _only(result, 'requeued') == 35.0
+    assert _only(result, 'residual') == 20.0
+    assert result['n_negative_residual'] == 0
+
+
+def test_lead_time_main_fixture_has_no_requeue_and_times_verify_to_land():
+    result = _lead_result()
+    assert result['requeued']['p50'] == 0.0
+    assert result['requeued']['max'] == 0.0
+    assert result['requeued']['n'] == 4
+    assert result['last_verify_to_land']['n'] == 3
+    assert result['last_verify_to_land']['p50'] == 35.0
 
 
 # ---------------------------------------------------------------------------
@@ -1707,6 +1752,18 @@ def test_mixes_split_non_terminal_outcomes_from_terminal_ones():
     assert 'superseded' in outcomes['terminal']
 
 
+def test_mixes_split_follows_outcome_kind_is_terminal_for_every_member():
+    # One attempt per member: the script's split must agree with the enum's own
+    # classification, so a member that changes side moves in both at once.
+    attempts = [
+        {'timestamp': _ts(11, 2, i), 'task_id': f'm{i}', 'data': {'outcome': m.value}}
+        for i, m in enumerate(OutcomeKind)
+    ]
+    outcomes = mlt.compute_mixes(attempts, [])['attempt_outcomes']
+    assert set(outcomes['non_terminal']) == {m.value for m in OutcomeKind if not m.is_terminal}
+    assert set(outcomes['terminal']) == {m.value for m in OutcomeKind if m.is_terminal}
+
+
 def test_mixes_tally_finalize_states_including_unknown_ones():
     result = mlt.compute_mixes(*_mix_fixture())
     states = result['finalize_states']
@@ -2142,17 +2199,14 @@ _NA_WINDOW = (CORPUS_LO, CORPUS_HI)
 
 
 @pytest.mark.parametrize(
-    'render', [mlt._num, mlt._count, mlt._pct, mlt._rate],
-    ids=['_num', '_count', '_pct', '_rate'],
+    'render', [mlt._count, mlt._pct, mlt._rate],
+    ids=['_count', '_pct', '_rate'],
 )
 def test_every_renderer_turns_none_into_n_a_never_a_zero(render):
     assert render(None) == 'n/a'
 
 
 def test_the_renderers_still_format_a_real_value():
-    assert mlt._num(12.34) == '12.3'
-    assert mlt._num(12.34, 3) == '12.340'
-    assert mlt._num(0.0) == '0.0'
     assert mlt._count(27) == '27'
     assert mlt._count(0) == '0'
     assert mlt._pct(0.222) == '22.2%'
@@ -2162,9 +2216,30 @@ def test_the_renderers_still_format_a_real_value():
 def test_lead_time_renders_an_empty_series_as_n_a_never_zero():
     section = mlt.compute_lead_time([], [], [], [], CORPUS_LO_DT, CORPUS_HI_DT)
     body = '\n'.join(mlt._format_lead_time(section, _NA_WINDOW))
-    # Four segments x p50/p90/min/max, every one unmeasured.
-    assert body.count('n/a') == 16
+    # Six series rows x p50/p90/min/max, every one unmeasured.
+    assert body.count('n/a') == 24
     assert '0.0' not in body
+
+
+def test_lead_time_renders_the_requeue_and_verify_to_land_rows_in_order():
+    bundle = {
+        'project_root': '/nowhere',
+        'runs_db': '/nowhere/data/orchestrator/runs.db',
+        'window': _NA_WINDOW,
+        'error': None,
+        'sections': {'lead_time': _requeue_result('A1')},
+    }
+    lines = mlt.format_report([bundle]).splitlines()
+    labels = ['lead', 'queue wait', 're-queued', 'verify', 'finalize+CAS',
+              'verify->land']
+    positions = [
+        next(i for i, line in enumerate(lines) if line.startswith(f'    {label} '))
+        for label in labels
+    ]
+    assert positions == sorted(positions)
+    p50 = {label: lines[i].split()[-5] for label, i in zip(labels, positions, strict=True)}
+    assert p50['re-queued'] == '85.0'
+    assert p50['verify->land'] == '5.0'
 
 
 def test_queue_depth_renders_an_empty_series_as_n_a_never_zero():
@@ -2449,6 +2524,22 @@ def test_main_stamps_the_window_it_actually_resolved_not_the_spec(
     assert '--window' not in out
 
 
+def test_main_accepts_an_hours_window_resolved_against_the_injected_clock(
+    capsys, corpus_roots
+):
+    """The shared `<N>h | <N>d | <iso>..<iso>` grammar of scripts/_report_stats.py."""
+    root_a, _ = corpus_roots
+    now = datetime(2026, 8, 15, 12, 0, tzinfo=UTC)
+    code = mlt.main(
+        ['--project-root', str(root_a), '--window', '6h', '--json'], now=now,
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert json.loads(out)['window'] == [
+        producer_timestamp(now - timedelta(hours=6)), producer_timestamp(now),
+    ]
+
+
 def test_main_occupancy_prints_all_three_estimators(capsys, corpus_roots):
     _, out, _ = _run(capsys, *_both(corpus_roots))
     lowered = out.lower()
@@ -2562,3 +2653,318 @@ def test_main_defaults_to_the_main_checkout_when_no_project_root_is_given(capsys
     has_store = runs_db(main_checkout).is_file()
     assert code == (0 if has_store else 1)
     assert (payload['projects'][str(main_checkout)]['error'] is None) is has_store
+
+
+# ---------------------------------------------------------------------------
+# Lane policy signals (--policy) — merge-lane-policy PRD D10, task 8523.
+#
+# KNOWN ANSWERS for _policy_fixture():
+#   runner_reason  prefer_remote_free 2, remote_busy 1, (unknown) 1 (pre-α row)
+#   base_relation  main 1, stacked 1, (unknown) 2 (a null and a pre-α row)
+#   anchor_reason  no_tip 1, live_tip 1, (unknown) 2 (a null and a pre-11002 row)
+#   cancelled      n 4; cascade 2, shutdown 1, operator_halt 1;
+#                  elapsed (1.8M + 3.6M + 5.4M) ms = 3.0 h (one row has none);
+#                  fraction p50 over [0.5, 1.5] = 1.0 (two rows are null)
+#   voided         n 4, 2 with item_commit; head_failed 2, gate_rebased 1,
+#                  (unknown) 1 (pre-α row with no killer)
+#   queue_to_land  done rows [10, 30, 20] -> p50 20.0, p90 28.0, min 10, max 30;
+#                  1 done row without the key; a blocked row's 999 is excluded
+# ---------------------------------------------------------------------------
+
+
+def _vp(task_id, minute, **facts) -> dict[str, Any]:
+    return _v(task_id, 4, minute, 60_000, **facts)
+
+
+def _vc(task_id, minute, cause, elapsed_ms, fraction) -> dict[str, Any]:
+    return {'timestamp': _ts(11, 5, minute), 'task_id': task_id,
+            'data': {'cause': cause, 'elapsed_ms': elapsed_ms,
+                     'fraction': fraction, 'host': 'laptop'}}
+
+
+def _vk(task_id, minute, site, item_commit) -> dict[str, Any]:
+    void = _vv(task_id, minute, 'dispatch')
+    void['data'].update(
+        killer={'site': site, 'task_id': 'A'}, item_commit=item_commit,
+    )
+    return void
+
+
+def _fq(task_id, minute, state='done', **queue_to_land) -> dict[str, Any]:
+    finalized = _f(task_id, 6, minute, state)
+    finalized['data'].update(queue_to_land)
+    return finalized
+
+
+def _policy_fixture():
+    verify = [
+        _vp('T1', 0, runner_reason='prefer_remote_free', base_relation='main',
+            anchor_reason='no_tip'),
+        _vp('T2', 1, runner_reason='prefer_remote_free', base_relation='stacked',
+            anchor_reason='live_tip'),
+        _vp('T3', 2, runner_reason='remote_busy', base_relation=None, anchor_reason=None),
+        _vp('T4', 3),
+    ]
+    cancelled = [
+        _vc('T2', 0, 'cascade', 1_800_000, 0.5),
+        _vc('T3', 1, 'cascade', 3_600_000, None),
+        _vc('T4', 2, 'shutdown', 5_400_000, 1.5),
+        _vc('T5', 3, 'operator_halt', None, None),
+    ]
+    voided = [
+        _vk('T2', 0, 'head_failed', 'c2'),
+        _vk('T3', 1, 'head_failed', 'c3'),
+        _vk('T4', 2, 'gate_rebased', None),
+        _vv('T5', 3, 'adoption'),
+    ]
+    finalized = [
+        _fq('T1', 0, queue_to_land_secs=10.0),
+        _fq('T2', 1, queue_to_land_secs=30.0),
+        _fq('T3', 2, queue_to_land_secs=20.0),
+        _fq('T4', 3),
+        _fq('T5', 4, 'blocked', queue_to_land_secs=999.0),
+    ]
+    return verify, cancelled, voided, finalized
+
+
+def _policy_result():
+    return mlt.compute_policy_signals(*_policy_fixture())
+
+
+def test_policy_tallies_runner_reason_with_pre_alpha_rows_as_unknown():
+    tally = _policy_result()['runner_reason']
+    assert tally['counts'] == {
+        'prefer_remote_free': 2, 'remote_busy': 1, mlt.UNKNOWN: 1,
+    }
+    assert tally['total'] == 4
+
+
+def test_policy_tallies_base_relation_with_null_and_missing_as_unknown():
+    assert _policy_result()['base_relation']['counts'] == {
+        'main': 1, 'stacked': 1, mlt.UNKNOWN: 2,
+    }
+
+
+def test_policy_tallies_anchor_reason_with_null_and_missing_as_unknown():
+    assert _policy_result()['anchor_reason']['counts'] == {
+        'no_tip': 1, 'live_tip': 1, mlt.UNKNOWN: 2,
+    }
+
+
+def test_policy_summarises_cancelled_verifies():
+    cancelled = _policy_result()['cancelled']
+    assert cancelled['n'] == 4
+    assert cancelled['causes']['counts'] == {
+        'cascade': 2, 'shutdown': 1, 'operator_halt': 1,
+    }
+    assert cancelled['elapsed_hours'] == pytest.approx(3.0)
+    assert cancelled['fraction_p50'] == pytest.approx(1.0)
+
+
+def test_policy_summarises_void_provenance():
+    voided = _policy_result()['voided']
+    assert voided['n'] == 4
+    assert voided['n_with_item_commit'] == 2
+    assert voided['killer_sites']['counts'] == {
+        'head_failed': 2, 'gate_rebased': 1, mlt.UNKNOWN: 1,
+    }
+
+
+def test_policy_queue_to_land_is_over_done_rows_only_and_counts_missing():
+    queue_to_land = _policy_result()['queue_to_land']
+    assert queue_to_land['p50'] == pytest.approx(20.0)
+    assert queue_to_land['p90'] == pytest.approx(28.0)
+    assert (queue_to_land['min'], queue_to_land['max']) == (10.0, 30.0)
+    assert queue_to_land['n'] == 3
+    assert queue_to_land['n_missing'] == 1
+
+
+def test_policy_is_none_shaped_not_zero_on_an_empty_window():
+    empty = mlt.compute_policy_signals([], [], [], [])
+    assert empty['cancelled']['n'] == 0
+    assert empty['cancelled']['fraction_p50'] is None
+    assert empty['queue_to_land']['p50'] is None
+    assert empty['runner_reason']['total'] == 0
+
+
+def _policy_events() -> list[dict[str, Any]]:
+    verify, cancelled, voided, finalized = _policy_fixture()
+    typed = [
+        ('merge_verify', verify), ('merge_verify_cancelled', cancelled),
+        ('verdict_voided', voided), ('merge_finalized', finalized),
+    ]
+    return [
+        {'event_type': event_type, **event}
+        for event_type, events in typed
+        for event in events
+    ]
+
+
+@pytest.fixture
+def policy_root(tmp_path, make_runs_db) -> Path:
+    return _make_project_root(make_runs_db, tmp_path, 'policy', _policy_events())
+
+
+def test_collect_project_adds_policy_signals_only_when_asked(policy_root):
+    default = mlt.collect_project(policy_root, CORPUS_LO_DT, CORPUS_HI_DT)
+    assert 'policy_signals' not in default['sections']
+
+    policy = mlt.collect_project(
+        policy_root, CORPUS_LO_DT, CORPUS_HI_DT, policy=True,
+    )['sections']['policy_signals']
+    assert policy == _policy_result()
+    assert policy['cancelled']['n'] == 4
+
+
+def test_format_report_renders_the_policy_section_under_its_window(policy_root):
+    bundle = mlt.collect_project(policy_root, CORPUS_LO_DT, CORPUS_HI_DT, policy=True)
+    report = mlt.format_report([bundle])
+    [header] = [
+        line for line in report.splitlines()
+        if line.startswith('-- lane policy signals  [')
+    ]
+    assert CORPUS_WINDOW_LABEL in header
+    for rendered in (
+        'prefer_remote_free 2', 'stacked 1', 'cascade 2', 'head_failed 2',
+        'p50 20.0', 'p90 28.0', 'merge_verify anchor_reason (n=4):', 'live_tip 1',
+        'overlap-hour(s)', '% of overlap)',
+        "unstacked share of classified overlap: ", "(the share task 11002's signal reads)",
+    ):
+        assert rendered in report, rendered
+
+
+def test_main_policy_flag_prints_the_section_and_json_carries_it(capsys, policy_root):
+    argv = ['--policy', '--project-root', str(policy_root), '--window', CORPUS_WINDOW]
+    code, out, _ = _run(capsys, *argv)
+    assert code == 0
+    assert mlt.SECTION_TITLES['policy_signals'] in out
+
+    _, raw, _ = _run(capsys, *argv, '--json')
+    sections = json.loads(raw)['projects'][str(policy_root)]['sections']
+    assert sections['policy_signals']['voided']['n_with_item_commit'] == 2
+
+
+def test_main_policy_section_is_off_by_default(capsys, policy_root):
+    _, out, _ = _run(
+        capsys, '--project-root', str(policy_root), '--window', CORPUS_WINDOW,
+    )
+    assert 'lane policy signals' not in out
+
+
+# ---------------------------------------------------------------------------
+# Unstacked overlap (task 11002): of the time two verifies ran at once on
+# different hosts, how much had the later one built on main or a stale base.
+# ---------------------------------------------------------------------------
+
+
+def _ov(task_id, runner, start, minutes, **facts) -> dict[str, Any]:
+    """A merge_verify row on *runner* that started *start* minutes after 09:00."""
+    end = start + minutes
+    return {'timestamp': _ts(11, 9 + end // 60, end % 60), 'task_id': task_id,
+            'data': {'runner': runner, 'passed': True,
+                     'duration_ms': minutes * 60_000, **facts}}
+
+
+def _oc(task_id, host, start, minutes) -> dict[str, Any]:
+    """A merge_verify_cancelled row for a verify on *host* that ran from *start*."""
+    end = start + minutes
+    return {'timestamp': _ts(11, 9 + end // 60, end % 60), 'task_id': task_id,
+            'data': {'cause': 'cascade', 'elapsed_ms': minutes * 60_000,
+                     'fraction': None, 'host': host}}
+
+
+def test_a_stacked_later_verify_is_not_unstacked():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 60, base_relation='stacked', anchor_reason='live_tip'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] == pytest.approx(0.0)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {}
+
+
+def test_an_unstacked_later_verify_lands_under_its_anchor_reason():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 60, base_relation='main', anchor_reason='no_permit'),
+    ], [])
+    assert overlap['unstacked_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_share'] == pytest.approx(1.0)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(0.5)}
+
+
+def test_a_stale_later_verify_is_unstacked_and_a_missing_reason_is_unknown():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='stacked'),
+        _ov('B', 'local', 30, 60, base_relation='stale'),
+    ], [])
+    assert overlap['unstacked_hours_by_anchor_reason'] == {mlt.UNKNOWN: pytest.approx(0.5)}
+
+
+def test_verifies_that_do_not_overlap_have_no_overlap():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 30, base_relation='main'),
+        _ov('B', 'local', 30, 30, base_relation='main'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] is None
+
+
+def test_verifies_on_the_same_runner_are_never_paired():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main'),
+        _ov('B', 'local', 30, 60, base_relation='main', anchor_reason='no_permit'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+
+
+def test_a_three_way_overlap_counts_each_pair():
+    """(A, B) overlap 50 min with B on main; (A, C) 40 min and (B, C) 50 min
+    with C stacked, so 50 of 140 overlap-minutes are unstacked."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'laptop', 10, 60, base_relation='main', anchor_reason='no_permit'),
+        _ov('C', 'laptop2', 20, 60, base_relation='stacked', anchor_reason='live_tip'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(140 / 60)
+    assert overlap['unstacked_hours'] == pytest.approx(50 / 60)
+    assert overlap['unstacked_share'] == pytest.approx(50 / 140)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(50 / 60)}
+
+
+def test_a_cancelled_or_unrelated_later_verify_counts_as_unknown():
+    """(A, C) overlap 30 min with C cancelled; (A, B) and (C, B) 15 min each
+    with B carrying no base_relation."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main'),
+        _ov('B', 'laptop2', 45, 30),
+    ], [_oc('C', 'laptop', 30, 30)])
+    assert overlap['overlap_hours'] == pytest.approx(1.0)
+    assert overlap['unknown_hours'] == pytest.approx(1.0)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+    assert overlap['classified_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] is None
+
+
+def test_the_unstacked_share_leaves_unknown_overlap_out_of_its_denominator():
+    """(A, B) overlap 30 min with B on main; (A, C) and (B, C) 15 min each
+    with C cancelled. A cancelled verify records no base, so its 30 minutes
+    are unknown, not stacked: B's 30 minutes are all of the classified 30."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 30, base_relation='main', anchor_reason='no_permit'),
+    ], [_oc('C', 'laptop2', 45, 15)])
+    assert overlap['overlap_hours'] == pytest.approx(1.0)
+    assert overlap['unknown_hours'] == pytest.approx(0.5)
+    assert overlap['unknown_share'] == pytest.approx(0.5)
+    assert overlap['classified_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_share'] == pytest.approx(1.0)
+
+
+def test_policy_carries_the_unstacked_overlap_of_its_rows():
+    verify, cancelled, _, _ = _policy_fixture()
+    assert _policy_result()['unstacked_overlap'] == mlt.compute_unstacked_overlap(
+        verify, cancelled,
+    )

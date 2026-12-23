@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import json
 import logging
 import math
 from collections import Counter
@@ -12,8 +11,17 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _orch_helpers import HermeticMcpSession
+from _scheduler_candidate_fixture import (
+    fixture_as_tasks,
+    fixture_captured_at,
+    load_candidate_fixture,
+)
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.task_priorities import PRIORITY_TIERS
 
 import orchestrator
 from orchestrator.anchor_coverage_gate import (
@@ -24,7 +32,6 @@ from orchestrator.anchor_coverage_gate import (
     STREAK_SENTINEL,
 )
 from orchestrator.config import (
-    PRIORITY_TIERS,
     TIER_BASE,
     TIER_WIDTH,
     OrchestratorConfig,
@@ -35,28 +42,7 @@ from orchestrator.pending_age import read_pending_age
 from orchestrator.scheduler import Scheduler, TickContext
 
 REPO_ROOT = Path(orchestrator.__file__).resolve().parents[3]
-FIXTURE_DIR = REPO_ROOT / 'orchestrator' / 'tests' / 'fixtures' / 'scheduler_candidates'
 BASELINE_CSV = REPO_ROOT / 'plans' / 'evidence' / 'scheduler-scoring-2026-08-06' / 'candidates_scored.csv'
-
-
-def load_candidate_fixture() -> dict:
-    """The newest committed dump of scripts/dump_scheduler_candidate_fixture.py."""
-    dumps = sorted(FIXTURE_DIR.glob('*.json'))
-    assert dumps, f'no committed candidate fixture under {FIXTURE_DIR}'
-    return json.loads(dumps[-1].read_text())
-
-
-def fixture_captured_at(fixture: dict) -> datetime:
-    return datetime.fromisoformat(fixture['provenance']['captured_at'])
-
-
-def fixture_as_tasks(fixture: dict) -> list[dict]:
-    """The fixture's candidates as scheduler task dicts."""
-    return [
-        {'id': c['id'], 'status': 'pending', 'priority': c['tier'],
-         'metadata': {} if c['pending_since'] is None else {'pending_since': c['pending_since']}}
-        for c in fixture['candidates']
-    ]
 
 
 def load_baseline_rows() -> list[dict]:
@@ -103,8 +89,8 @@ HOUR = 3600.0
 
 
 @pytest.fixture
-def scheduler() -> Scheduler:
-    scheduler = Scheduler(OrchestratorConfig(max_per_module=1, scoring=ScoringConfig()))
+def scheduler(schedulers: Schedulers) -> Scheduler:
+    scheduler = schedulers.own(Scheduler(OrchestratorConfig(max_per_module=1, scoring=ScoringConfig())))
     scheduler.finish_startup()
     return scheduler
 
@@ -227,10 +213,10 @@ class TestRow4NonSaturation:
         return load_candidate_fixture()
 
     @pytest.fixture
-    def frozen(self, fixture) -> Scheduler:
+    def frozen(self, schedulers: Schedulers, fixture) -> Scheduler:
         captured_at = fixture_captured_at(fixture)
-        scheduler = Scheduler(OrchestratorConfig(max_per_module=1, scoring=ScoringConfig()),
-                              wall_time_source=lambda: captured_at)
+        scheduler = schedulers.own(Scheduler(OrchestratorConfig(max_per_module=1, scoring=ScoringConfig()),
+                              wall_time_source=lambda: captured_at))
         scheduler.finish_startup()
         return scheduler
 
@@ -295,15 +281,16 @@ def _task(task_id: str, *, priority: str = 'medium', pending_since: str | None =
             'dependencies': [], 'metadata': metadata}
 
 
-def _frozen_scheduler(event_store: EventStore | None = None) -> Scheduler:
-    scheduler = Scheduler(OrchestratorConfig(max_per_module=1, max_concurrent_tasks=50, scoring=ScoringConfig()),
-                          event_store=event_store, wall_time_source=lambda: NOW)
+def _frozen_scheduler(schedulers: Schedulers, event_store: EventStore | None = None) -> Scheduler:
+    scheduler = schedulers.own(Scheduler(OrchestratorConfig(max_per_module=1, max_concurrent_tasks=50, scoring=ScoringConfig()),
+                          event_store=event_store, wall_time_source=lambda: NOW,
+                          mcp_session=HermeticMcpSession()))
     scheduler.finish_startup()
     return scheduler
 
 
-async def _dispatch_order(tasks: list[dict]) -> list[str]:
-    scheduler = _frozen_scheduler()
+async def _dispatch_order(schedulers: Schedulers, tasks: list[dict]) -> list[str]:
+    scheduler = _frozen_scheduler(schedulers)
     scheduler.get_tasks = AsyncMock(return_value=tasks)
     order = []
     for _ in tasks:
@@ -317,28 +304,28 @@ class TestNumericTieBreak:
     """I-4 / D7: at equal scores, the older (numerically smaller) id dispatches first."""
 
     @pytest.mark.asyncio
-    async def test_equal_scores_dispatch_in_numeric_id_order(self):
-        assert await _dispatch_order([_task('30'), _task('4'), _task('200')]) == ['4', '30', '200']
+    async def test_equal_scores_dispatch_in_numeric_id_order(self, schedulers: Schedulers):
+        assert await _dispatch_order(schedulers, [_task('30'), _task('4'), _task('200')]) == ['4', '30', '200']
 
     @pytest.mark.asyncio
-    async def test_a_four_digit_id_dispatches_before_a_five_digit_one(self):
-        assert await _dispatch_order([_task('10000'), _task('9999')]) == ['9999', '10000']
+    async def test_a_four_digit_id_dispatches_before_a_five_digit_one(self, schedulers: Schedulers):
+        assert await _dispatch_order(schedulers, [_task('10000'), _task('9999')]) == ['9999', '10000']
 
     @pytest.mark.asyncio
-    async def test_non_numeric_ids_follow_every_numeric_id_in_string_order(self):
+    async def test_non_numeric_ids_follow_every_numeric_id_in_string_order(self, schedulers: Schedulers):
         tasks = [_task('zeta'), _task('12'), _task('alpha'), _task('3')]
 
-        assert await _dispatch_order(tasks) == ['3', '12', 'alpha', 'zeta']
+        assert await _dispatch_order(schedulers, tasks) == ['3', '12', 'alpha', 'zeta']
 
     @pytest.mark.asyncio
-    async def test_a_digit_that_int_cannot_parse_is_a_non_numeric_id(self):
-        assert await _dispatch_order([_task('\u00b2'), _task('7')]) == ['7', '\u00b2']
+    async def test_a_digit_that_int_cannot_parse_is_a_non_numeric_id(self, schedulers: Schedulers):
+        assert await _dispatch_order(schedulers, [_task('\u00b2'), _task('7')]) == ['7', '\u00b2']
 
     @pytest.mark.asyncio
-    async def test_score_still_dominates_the_tie_break(self):
+    async def test_score_still_dominates_the_tie_break(self, schedulers: Schedulers):
         tasks = [_task('5', priority='medium'), _task('500', priority='high')]
 
-        assert await _dispatch_order(tasks) == ['500', '5']
+        assert await _dispatch_order(schedulers, tasks) == ['500', '5']
 
 
 def _population(first_id: int, *, anchored: int, anchorless: int) -> list[dict]:
@@ -354,13 +341,13 @@ def _population(first_id: int, *, anchored: int, anchorless: int) -> list[dict]:
 def _gate_tick(scheduler: Scheduler, tasks: list[dict]) -> TickContext:
     """A tick over *tasks* whose legacy ages are non-zero, as acquire_next's preamble leaves them."""
     max_id = max(int(t['id']) for t in tasks)
-    scheduler._update_age_anchors(tasks, max_id)
+    scheduler.age_anchors.observe(tasks, max_id)
     return _tick(tasks, {t['id']: int(t['id']) % 4 for t in tasks}, max_id)
 
 
 def _legacy_scores(scheduler: Scheduler, ctx: TickContext) -> dict[str, float]:
     return {t['id']: scheduler._compute_score_legacy(
-        t['priority'], scheduler._compute_age(t['id'], ctx.max_id), ctx.transitive_counts[t['id']])
+        t['priority'], scheduler.age_anchors.age(t['id'], ctx.max_id), ctx.transitive_counts[t['id']])
         for t in ctx.candidates}
 
 
@@ -382,8 +369,8 @@ class TestRow9AnchorCoverageGate:
     def store(self, tmp_path) -> EventStore:
         return EventStore(tmp_path / 'runs.db', run_id='gate')
 
-    def test_half_coverage_scores_every_candidate_on_the_legacy_formula(self, store):
-        scheduler = _frozen_scheduler(store)
+    def test_half_coverage_scores_every_candidate_on_the_legacy_formula(self, schedulers: Schedulers, store):
+        scheduler = _frozen_scheduler(schedulers, store)
         ctx = _gate_tick(scheduler, _population(100, anchored=5, anchorless=5))
 
         scores = _scores_by_id(scheduler, ctx)
@@ -395,29 +382,29 @@ class TestRow9AnchorCoverageGate:
             'coverage': 0.5, 'threshold': 0.90, 'candidates': 10, 'with_anchor': 5, 'consecutive_ticks': 1,
         }]
 
-    def test_full_coverage_scores_on_c2_and_emits_nothing(self, store):
-        scheduler = _frozen_scheduler(store)
+    def test_full_coverage_scores_on_c2_and_emits_nothing(self, schedulers: Schedulers, store):
+        scheduler = _frozen_scheduler(schedulers, store)
         ctx = _gate_tick(scheduler, _population(100, anchored=10, anchorless=0))
 
         assert _scores_by_id(scheduler, ctx) == _c2_scores(scheduler, ctx)
         assert _low_coverage_events(store) == []
 
-    def test_coverage_exactly_at_the_threshold_arms(self, store):
-        scheduler = _frozen_scheduler(store)
+    def test_coverage_exactly_at_the_threshold_arms(self, schedulers: Schedulers, store):
+        scheduler = _frozen_scheduler(schedulers, store)
         ctx = _gate_tick(scheduler, _population(100, anchored=9, anchorless=1))
 
         assert _scores_by_id(scheduler, ctx) == _c2_scores(scheduler, ctx)
         assert _low_coverage_events(store) == []
 
-    def test_coverage_just_below_the_threshold_falls_back(self, store):
-        scheduler = _frozen_scheduler(store)
+    def test_coverage_just_below_the_threshold_falls_back(self, schedulers: Schedulers, store):
+        scheduler = _frozen_scheduler(schedulers, store)
         ctx = _gate_tick(scheduler, _population(100, anchored=8, anchorless=1))
 
         assert _scores_by_id(scheduler, ctx) == _legacy_scores(scheduler, ctx)
         assert len(_low_coverage_events(store)) == 1
 
-    def test_a_hot_retune_moves_the_gate_on_the_next_tick(self, store):
-        scheduler = _frozen_scheduler(store)
+    def test_a_hot_retune_moves_the_gate_on_the_next_tick(self, schedulers: Schedulers, store):
+        scheduler = _frozen_scheduler(schedulers, store)
         half = _gate_tick(scheduler, _population(100, anchored=5, anchorless=5))
         nine_of_ten = _gate_tick(scheduler, _population(200, anchored=9, anchorless=1))
 
@@ -428,8 +415,8 @@ class TestRow9AnchorCoverageGate:
         assert _scores_by_id(scheduler, nine_of_ten) == _legacy_scores(scheduler, nine_of_ten)
 
     @pytest.mark.asyncio
-    async def test_the_streak_counts_consecutive_unarmed_ticks(self, store):
-        scheduler = _frozen_scheduler(store)
+    async def test_the_streak_counts_consecutive_unarmed_ticks(self, schedulers: Schedulers, store):
+        scheduler = _frozen_scheduler(schedulers, store)
         next_id = iter(range(100, 10_000, 10))
 
         async def tick(tasks: list[dict]) -> None:
@@ -486,8 +473,8 @@ class TestStormEscapes:
         return EscalationQueue(tmp_path / 'esc')
 
     @pytest.fixture
-    def scheduler(self, queue) -> Scheduler:
-        scheduler = _frozen_scheduler()
+    def scheduler(self, schedulers: Schedulers, queue) -> Scheduler:
+        scheduler = _frozen_scheduler(schedulers)
         scheduler.escalation_queue = queue
         return scheduler
 
@@ -568,8 +555,8 @@ class TestStormEscapes:
 
         assert _filed(queue, ANCHORLESS_SENTINEL) == []
 
-    def test_without_a_queue_both_escapes_only_warn(self, caplog):
-        scheduler = _frozen_scheduler()
+    def test_without_a_queue_both_escapes_only_warn(self, schedulers: Schedulers, caplog):
+        scheduler = _frozen_scheduler(schedulers)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.sentinel_l1'):
             _run(scheduler, _mixed(anchored=2, absent=3), STREAK_ESCALATION_THRESHOLD + 1)
@@ -579,8 +566,8 @@ class TestStormEscapes:
         assert STREAK_SENTINEL in warned
         assert ANCHORLESS_SENTINEL in warned
 
-    def test_a_failing_submit_never_aborts_scoring(self, tmp_path):
-        scheduler = _frozen_scheduler()
+    def test_a_failing_submit_never_aborts_scoring(self, schedulers: Schedulers, tmp_path):
+        scheduler = _frozen_scheduler(schedulers)
         scheduler.escalation_queue = _DownQueue(tmp_path / 'esc')
 
         _run(scheduler, _mixed(anchored=2, absent=3), STREAK_ESCALATION_THRESHOLD + 1)

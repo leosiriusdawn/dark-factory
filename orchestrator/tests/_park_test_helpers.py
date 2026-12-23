@@ -1,4 +1,4 @@
-"""Shared scaffolding for the scheduler fairness-park tests (task 5308).
+"""Shared scaffolding for the scheduler park tests (task 5308).
 
 Lives in ``_park_test_helpers.py`` (not ``conftest.py``) to follow the
 ``_recording_event_store.py`` pattern: importable from any test file without
@@ -15,11 +15,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from _orch_helpers import HermeticMcpSession
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from shared.scheduler_overrides import OverrideStore, ParkEvictionRequestStore
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.overrides import OverrideStore
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.scheduler import Scheduler
 
 
@@ -31,6 +32,7 @@ class ParkWorld(NamedTuple):
 
 
 def park_world(
+    schedulers: Schedulers,
     tmp_path: Path,
     *,
     pinned: tuple[str, ...] = (),
@@ -39,7 +41,7 @@ def park_world(
     state_snapshot_path: Path | None = None,
     **config_overrides: Any,
 ) -> ParkWorld:
-    """A started Scheduler whose top parks on its first skip.
+    """A started Scheduler.
 
     One holder per module, ``lock_depth=2`` and ``project_root=tmp_path``,
     with *config_overrides* applied on top.  Each id in *pinned* is pinned in
@@ -54,20 +56,20 @@ def park_world(
         'project_root': tmp_path,
         **config_overrides,
     })
-    config.fairness.skip_threshold = 1
     root = str(config.project_root)
     overrides = OverrideStore(tmp_path / 'o.db')
     for tid in pinned:
         overrides.set_override(root, tid, pinned=True)
     store = _RecordingEventStore()
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config,
         event_store=store,  # type: ignore[arg-type]
         override_store=overrides,
         time_source=time_source,
         park_eviction_store=park_eviction_store,
         state_snapshot_path=state_snapshot_path,
-    )
+        mcp_session=HermeticMcpSession(),
+    ))
     scheduler.finish_startup()
     return ParkWorld(scheduler, store, overrides, root)
 

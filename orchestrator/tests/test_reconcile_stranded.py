@@ -1,4 +1,4 @@
-"""Tests for Harness._reconcile_stranded_in_progress and the _pid_alive helper."""
+"""Tests for Harness._reconcile_stranded_in_progress."""
 
 import asyncio
 import json
@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import time as _time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +15,10 @@ from typing import cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from _deterministic_task_rows import PURE_GATE_METADATA
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from _harness_store_paths import point_harness_stores_at
+from _landing_evidence_helpers import landing_reject_rows, stub_landing_commit_check
 from _orch_helpers import (
     mock_lock_table,
     pydantic_spec,
@@ -25,16 +29,20 @@ from _orch_helpers import (
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     DeliveredChecksVerdict,
 )
-from orchestrator.harness import Harness, _pid_alive
+from orchestrator.event_store import EventStore
+from orchestrator.harness import Harness
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.recovery_emission import RecoverySweepTally
+from orchestrator.startup_steps import EntryFailures
+from orchestrator.stranded_landing_git_error import CONSECUTIVE_GIT_ERRORS_TO_ESCALATE
 from orchestrator.warm_lane_pool import WarmLanePool
+
+pytestmark = pytest.mark.medium
 
 
 async def _reconcile_stranded(
@@ -49,6 +57,12 @@ async def _reconcile_stranded(
     return await harness._reconcile_one_stranded(
         tid, status, mid_run=mid_run, tally=tally,
     )
+
+
+def _stage_an_unreadable_row(harness: Harness, tid: str) -> None:
+    """Stage an in-progress *tid* whose row read raises an unexpected TypeError."""
+    harness.scheduler.get_statuses = AsyncMock(return_value=({tid: 'in-progress'}, None))
+    harness.scheduler.get_task = AsyncMock(side_effect=TypeError('unexpected'))
 
 
 def _bind_queue(harness: Harness, path: Path) -> EscalationQueue:
@@ -97,27 +111,6 @@ def _bind_landed_row(tmp_path: Path, *, task_id: str, advanced_sha: str) -> None
     MergeProvenance.bind(outbox)
 
 
-def _resolver_lock_dir(worktree: Path) -> Path:
-    """The directory the stranded sweep actually READS plan.lock from.
-
-    ``<worktree_base>/.task-meta/<worktree_name>`` — a SIBLING of the
-    worktree, derived through ``TaskArtifacts.meta_root_for`` (the single
-    owner of that path shape) rather than hand-joined, exactly as the sole
-    production writer does (``TaskWorkflow``, workflow.py) and as
-    ``TaskGroundTruth._resolve_live_claimant`` does on the read side (task
-    4028).  Mirrors ``_plan_lock_artifacts`` in test_task_ground_truth.py.
-
-    Every fixture whose lock CONTENT must be INTERPRETED — live vs dead
-    ``owner_pid``, fresh vs expired ``locked_at``, malformed JSON — must
-    stage it here.  A lock under ``<worktree>/.task`` is invisible to the
-    resolver, so such a test would pass vacuously: it would assert the
-    revert-to-pending that lock ABSENCE produces, never reaching
-    ``_pid_alive`` / ``_lock_fresh`` / the ``except (ValueError, OSError)``
-    degradation arm at all.
-    """
-    return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
-
-
 def _vestigial_lock_dir(worktree: Path) -> Path:
     """The LEGACY ``<worktree>/.task`` directory — deliberately NOT the
     resolver's address (task 4028).
@@ -143,69 +136,66 @@ def _vestigial_lock_dir(worktree: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# _pid_alive helper tests
-# ---------------------------------------------------------------------------
-
-class TestPidAlive:
-    def test_current_pid_is_alive(self):
-        assert _pid_alive(os.getpid()) is True
-
-    def test_impossible_pid_is_dead(self):
-        # PID well beyond the Linux kernel max (2^22 on 64-bit, 2^15 on 32-bit).
-        # 2**31-1 is always invalid on all Linux systems.
-        assert _pid_alive(2**31 - 1) is False
-
-    # ------------------------------------------------------------------
-    # Branch-mocked tests — each covers exactly one code path in _pid_alive
-    # ------------------------------------------------------------------
-
-    def test_pid_zero_returns_false_without_calling_os_kill(self, monkeypatch):
-        """pid=0 guard → returns False before os.kill is ever called."""
-        calls: list[tuple[int, int]] = []
-        monkeypatch.setattr(os, 'kill', lambda pid, sig: calls.append((pid, sig)))
-        assert _pid_alive(0) is False
-        assert calls == [], 'os.kill must not be called for pid=0'
-
-    def test_negative_pid_returns_false_without_calling_os_kill(self, monkeypatch):
-        """pid=-1 guard → returns False before os.kill is ever called."""
-        calls: list[tuple[int, int]] = []
-        monkeypatch.setattr(os, 'kill', lambda pid, sig: calls.append((pid, sig)))
-        assert _pid_alive(-1) is False
-        assert calls == [], 'os.kill must not be called for pid=-1'
-
-    def test_process_lookup_error_returns_false(self, monkeypatch):
-        """os.kill raises ProcessLookupError → process is dead → False."""
-        def _raise(pid: int, sig: int) -> None:
-            raise ProcessLookupError()
-        monkeypatch.setattr(os, 'kill', _raise)
-        assert _pid_alive(12345) is False
-
-    def test_permission_error_returns_true(self, monkeypatch):
-        """os.kill raises PermissionError → process exists (no permission to signal) → True."""
-        def _raise(pid: int, sig: int) -> None:
-            raise PermissionError()
-        monkeypatch.setattr(os, 'kill', _raise)
-        assert _pid_alive(12345) is True
-
-    def test_generic_oserror_returns_false(self, monkeypatch):
-        """os.kill raises generic OSError → treat as dead → False."""
-        def _raise(pid: int, sig: int) -> None:
-            raise OSError(5, 'io error')
-        monkeypatch.setattr(os, 'kill', _raise)
-        assert _pid_alive(12345) is False
-
-    def test_successful_signal_returns_true(self, monkeypatch):
-        """os.kill succeeds → process is alive → True."""
-        monkeypatch.setattr(os, 'kill', lambda pid, sig: None)
-        assert _pid_alive(12345) is True
-
-
-# ---------------------------------------------------------------------------
 # Harness fixture (mirrors test_crash_recovery.py)
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def harness(tmp_path: Path, mock_orch_config):
+def scheduler_double() -> MagicMock:
+    """The Scheduler stand-in the `harness` fixture installs, typed as the MagicMock it is."""
+    scheduler = MagicMock()
+    # Wire real (non-auto-mock) liveness-accessor behaviour (task 2235:
+    # harness.py now calls scheduler.is_dispatched/.is_actively_held/
+    # .workflow_cancel_recent/.note_workflow_cancelled/.clear_workflow_cancel
+    # instead of reaching into _dispatched/lock_table._held/_workflow_cancel_at
+    # directly) so the mid-run sweep and stranded-blocked gate tests below
+    # exercise real semantics instead of an auto-mocked (always-truthy) stub.
+    wire_scheduler_liveness_mock(scheduler)
+    wire_clear_claim_then_set_status(scheduler)
+    wire_live_status_from_get_task(scheduler)
+    scheduler.get_tasks = AsyncMock(return_value=[])
+    scheduler.get_statuses = AsyncMock(return_value=({}, None))
+    scheduler.set_task_status = AsyncMock()
+
+    # mark_done forwards to set_task_status so the existing assertions on
+    # set_task_status.call_args_list / set_task_status.assert_awaited_once_with
+    # still cover the recovery-done path after the harness was refactored to
+    # use Scheduler.mark_done as a thin wrapper.
+    async def _fake_mark_done(tid, *, kind, sha, note=None):
+        provenance = {'kind': kind, 'commit': sha}
+        if note is not None:
+            provenance['note'] = note
+        await scheduler.set_task_status(
+            tid, 'done', done_provenance=provenance,
+        )
+    scheduler.mark_done = AsyncMock(side_effect=_fake_mark_done)
+
+    # Default: get_task synthesizes {'status': ..., 'metadata': {}} from
+    # whatever get_statuses() is currently configured to return for that tid
+    # (task 2243, W10-θ2: TaskGroundTruth.derive_truth's db_status is sourced
+    # from get_task(tid)['status'] — a DIFFERENT accessor than the per-tid
+    # `status` string the sweep loop itself reads from get_statuses(). In
+    # production both reflect the same row; the fixture keeps them
+    # consistent by construction here rather than requiring every test to
+    # duplicate the status in two places). Falls back to None (no row) when
+    # get_statuses' return_value isn't a plain (dict, err) tuple or has no
+    # entry for tid — matching the old unconditional-None default for any
+    # test that doesn't care. Individual tests that need branch_base_sha (or
+    # any other task-row shape) override get_task explicitly and are
+    # responsible for including a matching 'status' key themselves.
+    def _default_get_task(tid: str) -> dict | None:
+        try:
+            statuses, _err = scheduler.get_statuses.return_value
+        except (TypeError, ValueError):
+            return None
+        status = statuses.get(tid) if isinstance(statuses, dict) else None
+        return None if status is None else {'status': status, 'metadata': {}}
+    scheduler.get_task = AsyncMock(side_effect=_default_get_task)
+
+    return scheduler
+
+
+@pytest.fixture
+def harness(tmp_path: Path, mock_orch_config, scheduler_double: MagicMock):
     """Create a Harness with mocked internals for unit testing reconciliation."""
     with patch('orchestrator.harness.McpLifecycle'), \
          patch('orchestrator.harness.Scheduler'), \
@@ -226,32 +216,7 @@ def harness(tmp_path: Path, mock_orch_config):
     h.config.convert_to_blocked_enforce = False
 
     # Replace scheduler with async mocks
-    h.scheduler = MagicMock()
-    # Wire real (non-auto-mock) liveness-accessor behaviour (task 2235:
-    # harness.py now calls scheduler.is_dispatched/.is_actively_held/
-    # .workflow_cancel_recent/.note_workflow_cancelled/.clear_workflow_cancel
-    # instead of reaching into _dispatched/lock_table._held/_workflow_cancel_at
-    # directly) so the mid-run sweep and stranded-blocked gate tests below
-    # exercise real semantics instead of an auto-mocked (always-truthy) stub.
-    wire_scheduler_liveness_mock(h.scheduler)
-    wire_clear_claim_then_set_status(h.scheduler)
-    wire_live_status_from_get_task(h.scheduler)
-    h.scheduler.get_tasks = AsyncMock(return_value=[])
-    h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
-    h.scheduler.set_task_status = AsyncMock()
-
-    # mark_done forwards to set_task_status so the existing assertions on
-    # set_task_status.call_args_list / set_task_status.assert_awaited_once_with
-    # still cover the recovery-done path after the harness was refactored to
-    # use Scheduler.mark_done as a thin wrapper.
-    async def _fake_mark_done(tid, *, kind, sha, note=None):
-        provenance = {'kind': kind, 'commit': sha}
-        if note is not None:
-            provenance['note'] = note
-        await h.scheduler.set_task_status(
-            tid, 'done', done_provenance=provenance,
-        )
-    h.scheduler.mark_done = AsyncMock(side_effect=_fake_mark_done)
+    h.scheduler = scheduler_double
 
     # Keep worktree_base real (under tmp_path) so we can create fake worktrees
     h.git_ops.worktree_base = (tmp_path / '.worktrees').resolve()
@@ -287,28 +252,6 @@ def harness(tmp_path: Path, mock_orch_config):
         return_value='deadbeef' + 'a' * 32,
     )
 
-    # Default: get_task synthesizes {'status': ..., 'metadata': {}} from
-    # whatever get_statuses() is currently configured to return for that tid
-    # (task 2243, W10-θ2: TaskGroundTruth.derive_truth's db_status is sourced
-    # from get_task(tid)['status'] — a DIFFERENT accessor than the per-tid
-    # `status` string the sweep loop itself reads from get_statuses(). In
-    # production both reflect the same row; the fixture keeps them
-    # consistent by construction here rather than requiring every test to
-    # duplicate the status in two places). Falls back to None (no row) when
-    # get_statuses' return_value isn't a plain (dict, err) tuple or has no
-    # entry for tid — matching the old unconditional-None default for any
-    # test that doesn't care. Individual tests that need branch_base_sha (or
-    # any other task-row shape) override get_task explicitly and are
-    # responsible for including a matching 'status' key themselves.
-    def _default_get_task(tid: str) -> dict | None:
-        try:
-            statuses, _err = cast(AsyncMock, h.scheduler.get_statuses).return_value
-        except (TypeError, ValueError):
-            return None
-        status = statuses.get(tid) if isinstance(statuses, dict) else None
-        return None if status is None else {'status': status, 'metadata': {}}
-    h.scheduler.get_task = AsyncMock(side_effect=_default_get_task)
-
     # Default: warm_lane_ref_is_degenerate returns False (task 2112 angle B) so
     # the metadata-independent fallback never fires for existing tests and the
     # suite stays deterministic (no real subprocess is ever invoked in unit
@@ -316,11 +259,11 @@ def harness(tmp_path: Path, mock_orch_config):
     # to exercise the primitive-degenerate fallback path.
     h.git_ops.warm_lane_ref_is_degenerate = AsyncMock(return_value=False)
 
-    # Default: commit_effect_present_in_main returns True (task 2500 FIX 1)
-    # so existing found_on_main mark-done tests reach the flip unchanged.
-    # Individual tests may override with AsyncMock(return_value=False) to
-    # exercise the post-hoc-revert blind-spot guard.
-    h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=True)
+    # Default: the patch-id commit check reads a healthy landing (a
+    # non-empty change, on main; task 12742) so found_on_main mark-done tests
+    # reach the flip.  Individual tests override net_diff_is_empty /
+    # is_ancestor_checked to exercise its rejects.
+    stub_landing_commit_check(h.git_ops, merge=False)
 
     return h
 
@@ -403,31 +346,36 @@ class TestReconcileOneStrandedGroundTruthMarkDone:
 
 
 # ---------------------------------------------------------------------------
-# task 2500 FIX 1 — the found_on_main post-hoc-revert blind spot.
-#
-# A cited ON_MAIN commit remains an ancestor of main forever (ancestry is
-# immutable history) even after a LATER commit on main reverts exactly the
-# paths it touched. TaskGroundTruth's resolver only ever sees is_ancestor,
-# so it still classifies MARK_DONE_WITH_PROVENANCE; the sweep-side
-# effect-present refinement (mirroring the existing degenerate-branch
-# refinement) is the only place this blind spot gets caught.
-#
-# task 2678 extends this refinement to the GONE_WITH_MERGE_MARKER sub-case
-# too (routed through validate_landing_evidence in CANDIDATE mode on
-# report.branch_state.sha, applied uniformly to both sub-cases): previously
-# the inline check here was gated on ``on_main``, so a branch-deleted merge
-# marker whose effect had been reverted at current main HEAD skipped the
-# guard entirely and was stamped done unconditionally — the task-1175
-# clobber shape, reproduced inside this sweep.
+# task 12742 — the MARK_DONE arm judges the ground-truth sha by the patch-id
+# commit check (validate_attributed_landing), applied uniformly to the ON_MAIN
+# and GONE_WITH_MERGE_MARKER sub-cases: the commit's own change must be
+# non-empty (an empty marker is the task-1175 shape) and the commit must be in
+# main's history.  Line survival at main HEAD is never asked.
 # ---------------------------------------------------------------------------
 
+def _marker_landing(
+    harness: Harness, tid: str, marker_sha: str, status: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stranded *status* task whose branch ref is gone and whose merge marker is *marker_sha*."""
+    monkeypatch.setattr(
+        harness.scheduler, 'get_statuses', AsyncMock(return_value=({tid: status}, None)),
+    )
+    monkeypatch.setattr(
+        harness.scheduler, 'get_task',
+        AsyncMock(return_value={'status': status, 'metadata': {}}),
+    )
+    monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=None))
+    monkeypatch.setattr(harness.git_ops, 'find_merge_marker', AsyncMock(return_value=marker_sha))
+
+
 @pytest.mark.asyncio
-class TestReconcileOneStrandedEffectPresentGuard:
-    async def test_on_main_effect_absent_reverts_instead_of_marking_done(
+class TestReconcileOneStrandedLandingCommitCheck:
+    async def test_on_main_empty_merge_commit_reverts_instead_of_marking_done(
         self, harness: Harness,
     ):
-        """Git-fallback ON_MAIN evidence (is_ancestor True) whose effect was
-        reverted at current main HEAD must NOT be marked done — it reverts
+        """Git-fallback ON_MAIN evidence (is_ancestor True) that is a MERGE
+        commit whose own change is empty must NOT be marked done — it reverts
         to pending like the degenerate-branch case, so the scheduler
         re-dispatches it."""
         tid = '9010'
@@ -436,44 +384,65 @@ class TestReconcileOneStrandedEffectPresentGuard:
         harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
             return_value={'status': 'in-progress', 'metadata': {}},
         )
-        # Git-fallback ON_MAIN: is_ancestor(branch, main) True, resolve_branch_sha
-        # returns the recovered sha (non-degenerate: no branch_base_sha in metadata).
         harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
         harness.git_ops.resolve_branch_sha = AsyncMock(return_value=recovered_sha)  # type: ignore[attr-defined]
-        # The cited commit's effect was reverted at current main HEAD.
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)  # type: ignore[attr-defined]
+        commit_check = stub_landing_commit_check(
+            harness.git_ops, merge=True, net_diff_empty=True,
+        )
 
         result = await harness._reconcile_stranded_in_progress()
 
         harness.scheduler.mark_done.assert_not_called()  # type: ignore[attr-defined]
-        harness.git_ops.commit_effect_present_in_main.assert_awaited_once_with(  # type: ignore[attr-defined]
-            recovered_sha, )
+        commit_check.net_diff_is_empty.assert_awaited_once_with(
+            f'{recovered_sha}^1', recovered_sha, probe=ANY,
+        )
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
             tid, 'pending',
         )
         assert result == 1
 
-    async def test_marker_effect_present_marks_done_and_effect_check_consulted(
-        self, harness: Harness,
+    async def test_on_main_empty_ordinary_commit_marks_done_on_that_sha(
+        self, harness: Harness, scheduler_double: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ):
-        """Branch-deleted merge-marker evidence (GONE_WITH_MERGE_MARKER)
-        whose effect IS present at current main HEAD still marks done —
-        exactly like before task 2678 — but now commit_effect_present_in_main
-        is actually CONSULTED for this sub-case (previously it was gated on
-        ``on_main`` and never reached the marker sha at all)."""
+        """review:12742:b3914d7fdabc — a worker-rebased solo landing whose
+        newest commit is an ``--allow-empty`` rationale commit: the ON_MAIN
+        sha is a single-parent commit with an empty change of its own, while
+        the branch's work sits below it.  It is marked done on that sha, never
+        reverted and re-dispatched."""
+        tid = '9014'
+        tip = 'deadbeef' + 'b' * 32
+        monkeypatch.setattr(
+            harness.scheduler, 'get_task',
+            AsyncMock(return_value={'status': 'in-progress', 'metadata': {}}),
+        )
+        monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
+        monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=tip))
+        monkeypatch.setattr(
+            harness.git_ops, 'find_task_citation_commit', AsyncMock(return_value=tip),
+        )
+        stub_landing_commit_check(harness.git_ops, merge=False, net_diff_empty=True)
+
+        await _reconcile_stranded(harness, tid, 'in-progress')
+
+        scheduler_double.set_task_status.assert_awaited_once_with(
+            tid, 'done',
+            done_provenance={'kind': 'found_on_main', 'commit': tip, 'note': ANY},
+        )
+
+    async def test_marker_landing_marks_done_whatever_survival_would_say(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A branch-deleted merge marker whose own change is non-empty and on
+        main is marked done on the marker sha, even when the survival check
+        would reject it: the check judges the marker itself, which a later
+        main edit cannot unland."""
         tid = '9011'
         marker_sha = 'c3' * 20
-        harness.scheduler.get_statuses.return_value = ({tid: 'in-progress'}, None)  # type: ignore[attr-defined]
-        harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
-            return_value={'status': 'in-progress', 'metadata': {}},
-        )
-        # Git-fallback marker sub-case: is_ancestor(branch, main) False
-        # (fixture default), resolve_branch_sha None (branch ref gone),
-        # find_merge_marker returns the marker sha.
-        harness.git_ops.resolve_branch_sha = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-        harness.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)  # type: ignore[attr-defined]
-        # commit_effect_present_in_main defaults True (fixture) — a healthy
-        # marker landing.
+        _marker_landing(harness, tid, marker_sha, 'in-progress', monkeypatch)
+        commit_check = stub_landing_commit_check(harness.git_ops, merge=True)
+        survival = AsyncMock(return_value=False)
+        monkeypatch.setattr(harness.git_ops, 'commit_effect_present_in_main', survival)
 
         result = await harness._reconcile_stranded_in_progress()
 
@@ -485,62 +454,290 @@ class TestReconcileOneStrandedEffectPresentGuard:
                 'note': ANY,
             },
         )
-        harness.git_ops.commit_effect_present_in_main.assert_awaited_once_with(  # type: ignore[attr-defined]
-            marker_sha, )
+        commit_check.net_diff_is_empty.assert_awaited_once_with(
+            f'{marker_sha}^1', marker_sha, probe=ANY,
+        )
+        survival.assert_not_awaited()
         assert result == 1
 
-    async def test_marker_effect_absent_in_progress_reverts_instead_of_marking_done(
-        self, harness: Harness,
+    async def test_empty_marker_in_progress_reverts_instead_of_marking_done(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch,
     ):
         """The task-1175 shape reproduced inside the sweep: a branch-deleted
-        merge marker on main whose effect was reverted at current main HEAD
-        (commit_effect_present_in_main False) must NOT be marked done. An
+        merge marker whose own change is empty must NOT be marked done.  An
         in-progress task with no live claimant reverts to pending instead —
-        symmetric with the ON_MAIN effect-absent case above."""
+        symmetric with the ON_MAIN case above."""
         tid = '9012'
-        marker_sha = 'c4' * 20
-        harness.scheduler.get_statuses.return_value = ({tid: 'in-progress'}, None)  # type: ignore[attr-defined]
-        harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
-            return_value={'status': 'in-progress', 'metadata': {}},
-        )
-        harness.git_ops.resolve_branch_sha = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-        harness.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)  # type: ignore[attr-defined]
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)  # type: ignore[attr-defined]
+        _marker_landing(harness, tid, 'c4' * 20, 'in-progress', monkeypatch)
+        stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
 
         harness.scheduler.mark_done.assert_not_called()  # type: ignore[attr-defined]
-        harness.git_ops.commit_effect_present_in_main.assert_awaited_once_with(  # type: ignore[attr-defined]
-            marker_sha, )
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
             tid, 'pending',
         )
         assert result == 1
 
-    async def test_marker_effect_absent_blocked_leaves_task_untouched(
-        self, harness: Harness,
+    async def test_empty_marker_blocked_leaves_task_untouched(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch,
     ):
         """Same task-1175 shape but for a stranded 'blocked' task reaching
         MARK_DONE_WITH_PROVENANCE via the R4 sweep-side upgrade: blocked
         discipline forbids a silent blocked->pending revert (mirrors
         TestReconcileOneStrandedDegenerateBranchParity's blocked-degenerate
-        case), so an effect-absent marker must resolve to no action at all
-        rather than a phantom mark_done."""
+        case), so an empty marker must resolve to no action at all rather
+        than a phantom mark_done."""
         tid = '9013'
-        marker_sha = 'c5' * 20
-        harness.scheduler.get_statuses.return_value = ({tid: 'blocked'}, None)  # type: ignore[attr-defined]
-        harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
-            return_value={'status': 'blocked', 'metadata': {}},
-        )
-        harness.git_ops.resolve_branch_sha = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-        harness.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)  # type: ignore[attr-defined]
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)  # type: ignore[attr-defined]
+        _marker_landing(harness, tid, 'c5' * 20, 'blocked', monkeypatch)
+        stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
 
         harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
         harness.scheduler.mark_done.assert_not_called()  # type: ignore[attr-defined]
         assert result == 0
+
+
+# ---------------------------------------------------------------------------
+# task 4496 — the MARK_DONE arm's landing-evidence reject is recorded as a
+# landing_evidence_rejected event, BEFORE any revert reaps the worktree.
+# Canonical WHY: orchestrator/src/orchestrator/landing_reject_emission.py.
+# ---------------------------------------------------------------------------
+
+
+def _bind_event_store(harness: Harness, tmp_path: Path) -> EventStore:
+    store = EventStore(tmp_path / 'runs.db', 'run-test')
+    harness.event_store = store
+    return store
+
+
+_RECOVERED_SHA = 'deadbeef' + 'a' * 32
+
+
+def _on_main_landing(
+    harness: Harness, tid: str, monkeypatch: pytest.MonkeyPatch,
+    *, net_diff_empty: bool | None = True,
+) -> None:
+    """An in-progress ON_MAIN task whose sha is a MERGE commit with an own change *net_diff_empty*.
+
+    A merge's empty change is a no-op landing; an empty ordinary commit is
+    not (see ``test_on_main_empty_ordinary_commit_marks_done_on_that_sha``).
+
+    ``commit_effect_present_in_main`` would ACCEPT, so a reject can only come
+    from the patch-id commit check.
+    """
+    scheduler = cast(MagicMock, harness.scheduler)
+    scheduler.get_statuses.return_value = ({tid: 'in-progress'}, None)
+    scheduler.get_task = AsyncMock(
+        return_value={'status': 'in-progress', 'metadata': {}},
+    )
+    monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=_RECOVERED_SHA),
+    )
+    monkeypatch.setattr(
+        harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=True),
+    )
+    stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=net_diff_empty)
+
+
+def _blocked_empty_marker(
+    harness: Harness, tid: str, marker_sha: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked task whose branch ref is gone and whose merge marker's own change is empty."""
+    _marker_landing(harness, tid, marker_sha, 'blocked', monkeypatch)
+    monkeypatch.setattr(
+        harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=True),
+    )
+    stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=True)
+
+
+@pytest.mark.asyncio
+class TestReconcileOneStrandedLandingRejectEmission:
+    async def test_on_main_empty_merge_reject_is_recorded_and_still_reverts(
+        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        tid = '9020'
+        store = _bind_event_store(harness, tmp_path)
+        _on_main_landing(harness, tid, monkeypatch)
+
+        await harness._reconcile_stranded_in_progress()
+
+        cast(AsyncMock, harness.scheduler.set_task_status).assert_awaited_once_with(
+            tid, 'pending',
+        )
+        [row] = landing_reject_rows(store)
+        assert row['task_id'] == tid
+        data = row['data']
+        assert data['site'] == 'reconcile_sweep'
+        assert data['task_status'] == 'in-progress'
+        assert data['reason'] == 'no_op_landing'
+        assert data['net_diff_is_empty'] is True
+        assert data['citation'] == _RECOVERED_SHA
+        assert data['effect_check_sha'] == _RECOVERED_SHA
+        assert data['branch_tip_sha'] == _RECOVERED_SHA
+
+    async def test_a_git_error_is_recorded_and_neither_marks_nor_reverts(
+        self, harness: Harness, scheduler_double: MagicMock, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Git failing to answer is no claim either way: the revert would
+        reap the worktree and re-dispatch landed work, so the task is left
+        for the next sweep, as an 'errored' delivered-checks block is."""
+        tid = '9027'
+        store = _bind_event_store(harness, tmp_path)
+        _on_main_landing(harness, tid, monkeypatch, net_diff_empty=None)
+
+        await _reconcile_stranded(harness, tid, 'in-progress')
+
+        scheduler_double.mark_done.assert_not_called()
+        scheduler_double.set_task_status.assert_not_awaited()
+        [row] = landing_reject_rows(store)
+        assert row['data']['reason'] == 'git_error'
+        assert row['data']['git_error_stage'] == 'net_diff_is_empty'
+
+    async def test_the_row_exists_before_the_revert_begins(
+        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        tid = '9021'
+        store = _bind_event_store(harness, tmp_path)
+        _on_main_landing(harness, tid, monkeypatch)
+        scheduler = cast(MagicMock, harness.scheduler)
+        rows_at_write: list[int] = []
+
+        async def _record(*_args, **_kwargs):
+            rows_at_write.append(len(landing_reject_rows(store)))
+
+        scheduler.set_task_claimant.side_effect = _record
+        scheduler.set_task_status.side_effect = _record
+
+        await harness._reconcile_stranded_in_progress()
+
+        assert rows_at_write == [1, 1]
+
+    async def test_blocked_empty_marker_reject_is_recorded(
+        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        tid = '9022'
+        marker_sha = 'c6' * 20
+        store = _bind_event_store(harness, tmp_path)
+        _blocked_empty_marker(harness, tid, marker_sha, monkeypatch)
+
+        await harness._reconcile_stranded_in_progress()
+
+        cast(AsyncMock, harness.scheduler.set_task_status).assert_not_called()
+        [row] = landing_reject_rows(store)
+        assert row['data']['task_status'] == 'blocked'
+        assert row['data']['citation'] == marker_sha
+        assert row['data']['branch_tip_sha'] is None
+
+    async def test_a_second_sweep_over_the_same_blocked_task_adds_no_row(
+        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        tid = '9023'
+        store = _bind_event_store(harness, tmp_path)
+        _blocked_empty_marker(harness, tid, 'c7' * 20, monkeypatch)
+
+        await harness._reconcile_stranded_in_progress()
+        await harness._reconcile_stranded_in_progress()
+
+        assert len(landing_reject_rows(store)) == 1
+
+
+_ArrangeLanding = Callable[[Harness, str, pytest.MonkeyPatch], None]
+
+_GIT_ERROR_MARKER_SHA = 'c9' * 20
+
+
+def _on_main_git_error(harness: Harness, tid: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    _on_main_landing(harness, tid, monkeypatch, net_diff_empty=None)
+
+
+def _blocked_marker_git_error(
+    harness: Harness, tid: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _marker_landing(harness, tid, _GIT_ERROR_MARKER_SHA, 'blocked', monkeypatch)
+    stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=None)
+
+
+@pytest.mark.asyncio
+class TestPersistentLandingGitErrorIsEscalated:
+    @pytest.mark.defect('explore:20261206T004203:1')
+    @pytest.mark.parametrize(('arrange', 'status', 'judged_sha'), [
+        pytest.param(_on_main_git_error, 'in-progress', _RECOVERED_SHA, id='in_progress_on_main'),
+        pytest.param(
+            _blocked_marker_git_error, 'blocked', _GIT_ERROR_MARKER_SHA,
+            id='blocked_merge_marker',
+        ),
+    ])
+    async def test_a_persistent_git_error_files_one_l1_and_neither_marks_nor_reverts(
+        self, harness: Harness, scheduler_double: MagicMock, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, arrange: _ArrangeLanding, status: str,
+        judged_sha: str,
+    ):
+        """A landing check that returned git_error on every sweep used to leave the task stuck forever with no escalation."""
+        tid = '9040'
+        queue = _bind_queue(harness, tmp_path / 'esc')
+        arrange(harness, tid, monkeypatch)
+
+        for _ in range(CONSECUTIVE_GIT_ERRORS_TO_ESCALATE - 1):
+            await _reconcile_stranded(harness, tid, status)
+        assert queue.get_by_task(tid, status='pending') == []
+
+        await _reconcile_stranded(harness, tid, status)
+
+        [filed] = queue.get_by_task(tid, status='pending')
+        assert filed.category == 'stranded_landing_git_error'
+        assert filed.level == 1
+        assert judged_sha in filed.detail
+        scheduler_double.mark_done.assert_not_called()
+        scheduler_double.set_task_status.assert_not_awaited()
+
+        await _reconcile_stranded(harness, tid, status)
+
+        assert len(queue.get_by_task(tid, status='pending')) == 1
+        assert cast(AsyncMock, harness.git_ops.net_diff_is_empty).await_count == (
+            CONSECUTIVE_GIT_ERRORS_TO_ESCALATE
+        ), 'the filed L1 must pin the task, so the next sweep never re-runs the landing check'
+
+
+@pytest.mark.asyncio
+class TestReconcileSweepDecidesByThePatchIdCommitCheck:
+    @pytest.mark.parametrize(('arrange', 'status'), [
+        pytest.param(_on_main_landing, 'in-progress', id='on_main_merge'),
+        pytest.param(
+            lambda harness, tid, monkeypatch: _blocked_empty_marker(
+                harness, tid, 'c8' * 20, monkeypatch,
+            ),
+            'blocked',
+            id='merge_marker',
+        ),
+    ])
+    async def test_the_reject_row_names_the_merge_marker_method(
+        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        arrange: _ArrangeLanding, status: str,
+    ):
+        """Both sub-cases judge their sha by ``validate_attributed_landing`` (task 12742).
+
+        The ground-truth report attributes the sha, so the verdict's method
+        is ``merge_marker``, never ``patch_id``, and line survival is never
+        asked.  The ruling and its reason are recorded in
+        ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
+        """
+        tid = '9030'
+        store = _bind_event_store(harness, tmp_path)
+        arrange(harness, tid, monkeypatch)
+        survival = AsyncMock(return_value=True)
+        monkeypatch.setattr(harness.git_ops, 'commit_effect_present_in_main', survival)
+
+        await _reconcile_stranded(harness, tid, status)
+
+        [row] = landing_reject_rows(store)
+        assert row['data']['site'] == 'reconcile_sweep'
+        assert row['data']['method'] == 'merge_marker'
+        assert row['data']['reason'] == 'no_op_landing'
+        survival.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -890,35 +1087,6 @@ class TestReconcileStrandedInProgress:
         assert calls[0].args[0] == '5'
         assert calls[0].args[1] == 'pending'
 
-    async def test_in_progress_with_live_owner_pid_left_alone(
-        self, harness: Harness, tmp_path: Path, caplog
-    ):
-        """In-progress task with plan.lock pointing to live PID → untouched, no revert logged."""
-        harness.scheduler.get_statuses.return_value = ({'7': 'in-progress'}, None)  # type: ignore[attr-defined]
-        # Create the worktree, plus a plan.lock containing our own (live) PID
-        # WHERE THE RESOLVER READS IT — the live-pid content is the whole
-        # premise here, so it must be visible (task 4028).
-        worktree_path = harness.git_ops.worktree_base / '7'
-        worktree_path.mkdir(parents=True)
-        lock_dir = _resolver_lock_dir(worktree_path)
-        lock_dir.mkdir(parents=True)
-        lock_path = lock_dir / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': '7-abcd1234',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-        }))
-
-        with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
-            await harness._reconcile_stranded_in_progress()
-
-        # Must NOT revert
-        harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-        # Lock file must still exist
-        assert lock_path.exists()
-        # No revert must have been logged ('reverted task' matches the stable log format)
-        assert not any('reverted task' in r.message for r in caplog.records)
-
     async def test_revert_unlinks_the_vestigial_worktree_lock(
         self, harness: Harness
     ):
@@ -931,9 +1099,7 @@ class TestReconcileStrandedInProgress:
         test_vestigial_worktree_lock_is_inert_and_unlinked).  What this pins
         is the physical side-effect: the applier's defensive
         `lock_path.unlink(missing_ok=True)` leaves no `<worktree>/.task/
-        plan.lock` behind.  No `_pid_alive` patch: `orchestrator.harness.
-        _pid_alive` is no longer called on this path (the resolver has its
-        own, in task_ground_truth), so patching it influenced no branch.
+        plan.lock` behind.
         """
         harness.scheduler.get_statuses.return_value = ({'8': 'in-progress'}, None)  # type: ignore[attr-defined]
 
@@ -957,45 +1123,21 @@ class TestReconcileStrandedInProgress:
         # The vestigial lock must be gone
         assert not lock_path.exists()
 
-    async def test_stale_plan_lock_but_live_db_claimant_left_alone(
-        self, harness: Harness, monkeypatch, caplog
+    async def test_fresh_row_claimant_left_alone(
+        self, harness: Harness, caplog
     ):
         """Task-2588 regression pin.
 
-        plan.lock/owner_pid forensics alone would call this task unclaimed
-        (dead owner_pid — same staging as test_stale_plan_lock_cleared_and_
-        reverted above) — the pre-2243 sweep's actual root cause for the
-        2588 un-claim (a live task reverted out from under its own live
-        claimant). But get_task returns a FRESH db claimant
-        (claimant_run_id + heartbeat within
-        shared.task_claimant.DEFAULT_CLAIMANT_HEARTBEAT_TTL), so
-        recovery_for's live_claimant resolution defers to the db signal and
-        classifies LEAVE: _revert_in_progress_if_no_live_claimant must
-        never be dispatched — no revert, no un-claim, lock preserved.
+        plan.lock/owner_pid forensics were the pre-2243 sweep's root cause for
+        the 2588 un-claim (a live task reverted out from under its own live
+        claimant). get_task returns a FRESH db claimant (claimant_run_id +
+        heartbeat within shared.task_claimant.CLAIMANT_LIVENESS.stranded_ttl),
+        so recovery_for classifies LEAVE:
+        _revert_in_progress_if_no_live_claimant must never be dispatched — no
+        revert, no un-claim.
         """
         harness.scheduler.get_statuses.return_value = ({'62': 'in-progress'}, None)  # type: ignore[attr-defined]
-        # Dead-PID staging: plan.lock/owner_pid forensics alone would read
-        # "stale".  Patched on the RESOLVER's copy (task_ground_truth), the
-        # only one still consulted — `orchestrator.harness._pid_alive` is no
-        # longer called on this path, so patching it there pinned nothing
-        # (task 4028).
-        monkeypatch.setattr('orchestrator.task_ground_truth._pid_alive', lambda pid: False)
-        # Staged where the resolver READS it (task 4028): "the db claimant
-        # PRECEDES the stale plan.lock" only means something if the lock is
-        # actually visible to the resolver that is supposed to skip it.
-        worktree_path = harness.git_ops.worktree_base / '62'
-        worktree_path.mkdir(parents=True)
-        lock_dir = _resolver_lock_dir(worktree_path)
-        lock_dir.mkdir(parents=True)
-        lock_path = lock_dir / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': '62-dead0001',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': 99999,
-        }))
-
-        # But the DB row carries a fresh claimant — the live cross-process
-        # signal task 2243 made primary over plan.lock/owner_pid forensics.
+        # The DB row carries a fresh claimant: the only liveness signal.
         harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
             return_value={
                 'status': 'in-progress',
@@ -1010,8 +1152,6 @@ class TestReconcileStrandedInProgress:
 
         # Must NOT revert or un-claim.
         harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-        # plan.lock must be preserved.
-        assert lock_path.exists()
         # Worktree must not be cleaned up.
         harness.git_ops.cleanup_worktree.assert_not_called()  # type: ignore[attr-defined]
         # No revert must have been logged ('reverted task' matches the
@@ -1126,26 +1266,12 @@ class TestReconcileStrandedInProgress:
     @pytest.mark.parametrize(
         'lock_contents,task_id',
         [
-            # A lock that WOULD read as a live claimant if it sat where the
-            # resolver reads: well-formed JSON, this process's own (alive)
-            # owner_pid, locked_at = now.  Staged at the vestigial worktree
-            # address instead it changes NOTHING — the task still reverts and
-            # the file is still gone afterwards.  That inertness IS the
-            # invariant this parametrization pins.
-            #
-            # This single case replaces six former ones (corrupt-json,
-            # missing-/null-/non-numeric-owner-pid, non-dict-json,
-            # live-pid-as-string; task 4028).  Each staged different CONTENT
-            # at an address the sweep never reads and asserted the identical
-            # outcome, making them indistinguishable duplicates of one
-            # another — while their comments still narrated resolver logic
-            # (``int('abc')`` raising ValueError, ``locked_at`` outside
-            # heartbeat_ttl) that nothing in this file reaches any more.
-            # Resolver-side format degradation is covered where the resolver
-            # actually reads, in test_task_ground_truth.py:
-            # TestDeriveTruthLiveClaimant's corrupt-JSON / non-UTF-8 /
-            # non-dict / malformed-owner_pid / stale-locked_at cases, plus the
-            # TestClaimantRunIdIsComposedOrNone family.
+            # A well-formed lock with this process's own (alive) owner_pid and
+            # locked_at = now, staged at the vestigial worktree address. It
+            # changes NOTHING — the task still reverts and the file is still
+            # gone afterwards.  That inertness IS the invariant this
+            # parametrization pins: liveness is read from the row alone
+            # (task 13140).
             pytest.param('LIVE_FRESH', 9, id='lock-present-any-content'),
             # No lock at all — the no-lock revert branch.  Kept as a PAIR
             # because int-vs-str task id is the one axis these two genuinely
@@ -1405,34 +1531,15 @@ class TestReconcileStrandedInProgress:
         assert not lock_path.exists()
         harness.scheduler.set_task_status.assert_called_once_with(str(tid), 'pending')  # type: ignore[attr-defined]
 
-    async def test_stale_lock_worktree_cleaned_when_not_recovered(
-        self, harness: Harness, monkeypatch
+    async def test_unclaimed_worktree_cleaned_when_not_recovered(
+        self, harness: Harness
     ):
-        """In-progress task with stale plan.lock (dead PID), not in _recovered_plans
+        """In-progress task with no live claimant, not in _recovered_plans
         → cleanup_worktree called (removing entire worktree dir), task reverted."""
         tid = 32
         harness.scheduler.get_statuses.return_value = ({str(tid): 'in-progress'}, None)  # type: ignore[attr-defined]
-        # Patched on the RESOLVER's copy (task_ground_truth), the only one
-        # still consulted — `orchestrator.harness._pid_alive` is no longer
-        # called on this path, so patching it there pinned nothing (task
-        # 4028).  Belt-and-braces here: the expired locked_at below already
-        # decides staleness on its own.
-        monkeypatch.setattr('orchestrator.task_ground_truth._pid_alive', lambda pid: False)
-
-        # Create the worktree, plus a plan.lock referencing a synthetic dead
-        # PID where the RESOLVER reads it (task 4028) — the expired
-        # locked_at is what makes _lock_fresh return False, which is the
-        # stale-lock premise this test names.
         worktree_path = harness.git_ops.worktree_base / str(tid)
         worktree_path.mkdir(parents=True)
-        lock_dir = _resolver_lock_dir(worktree_path)
-        lock_dir.mkdir(parents=True)
-        lock_path = lock_dir / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': f'{tid}-dead',
-            'locked_at': '2026-01-01T00:00:00+00:00',
-            'owner_pid': 99999,
-        }))
         # _recovered_plans is empty (default)
 
         await harness._reconcile_stranded_in_progress()
@@ -1552,41 +1659,27 @@ class TestReconcileStrandedInProgress:
     async def test_unexpected_exception_propagates_out_of_reconcile(
         self, harness: Harness
     ):
-        """TypeError from json.loads must propagate — not be silently swallowed.
+        """An unexpected per-task exception must propagate — not be silently swallowed into a revert."""
+        _stage_an_unreadable_row(harness, '15')
 
-        The plan.lock read now lives in ``TaskArtifacts.read_plan_lock``
-        (orchestrator/artifacts.py), reached from
-        ``TaskGroundTruth._resolve_live_claimant``.  Its degradation arm is
-        deliberately NARROW — ``except (ValueError, OSError)`` — so a
-        TypeError from ``json.loads`` is NOT absorbed as "lock unreadable,
-        treat as stale": it propagates out of the sweep, set_task_status is
-        never called, and the lock survives.  A blanket ``except Exception:``
-        there would swallow it and silently revert the task.
-
-        The patch targets ``orchestrator.artifacts.json.loads`` — the module
-        that actually performs the read (task 4028; it formerly named
-        ``orchestrator.harness``, which still bit only because both names
-        resolve to the one shared ``json`` module object).
-        """
-        from unittest.mock import patch as _patch
-
-        harness.scheduler.get_statuses.return_value = ({'15': 'in-progress'}, None)  # type: ignore[attr-defined]
-        # Staged where the resolver READS it (task 4028) — the whole point is
-        # that json.loads runs on THIS file.
-        worktree_path = harness.git_ops.worktree_base / '15'
-        worktree_path.mkdir(parents=True)
-        lock_dir = _resolver_lock_dir(worktree_path)
-        lock_dir.mkdir(parents=True)
-        lock_path = lock_dir / 'plan.lock'
-        lock_path.write_text('{"session_id": "15-xyz", "owner_pid": 1}')  # valid-looking
-
-        with _patch('orchestrator.artifacts.json.loads', side_effect=TypeError('unexpected')), pytest.raises(TypeError, match='unexpected'):
+        with pytest.raises(TypeError, match='unexpected'):
             await harness._reconcile_stranded_in_progress()
 
-        # No revert must have happened
         harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-        # Lock file must not have been deleted
-        assert lock_path.exists(), 'Lock file must survive when an unexpected exception propagates'
+
+    async def test_unexpected_exception_is_recorded_into_a_supplied_collector(
+        self, harness: Harness
+    ):
+        """With a collector (the startup caller) the same TypeError is an entry failure."""
+        _stage_an_unreadable_row(harness, '15')
+        set_status = AsyncMock()
+        harness.scheduler.set_task_status = set_status
+        failures = EntryFailures('Reconcile')
+
+        await harness._reconcile_stranded_in_progress(failures=failures)
+
+        assert [(f.entry, f.exception_type) for f in failures.failures] == [('15', 'TypeError')]
+        set_status.assert_not_called()
 
     async def test_already_merged_branch_marked_done_with_provenance(
         self, harness: Harness
@@ -2449,6 +2542,7 @@ class TestReconcileStrandedInProgress:
 # Harness.run() call-order test
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 @pytest.mark.asyncio
 async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     tmp_path: Path,
@@ -2471,12 +2565,11 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     config.review.enabled = False
     config.sandbox.backend = 'auto'
     config.max_concurrent_tasks = 2
+    # Harness.run builds RunSlots from this; a spec'd MagicMock raises TypeError in asyncio.Semaphore.
+    config.main_health_fix_reserved_slots = 1
     config.fused_memory.project_id = 'test'
     config.sandbox.backend = 'auto'
-    # Real Path so OverrideStore.from_config(config) can call .parent.mkdir()
-    # and sqlite3.connect(str(...)) without leaking MagicMock-named files —
-    # Harness.__init__ wires OverrideStore unconditionally (task 1313).
-    config.overrides_db_path = tmp_path / 'overrides.db'
+    point_harness_stores_at(config, tmp_path)
     # No-landings breaker (task 1918): ints are read at construction (deque
     # maxlen); enabled=False keeps run() from spinning up the breaker loop.
     config.no_landings_breaker_enabled = False
@@ -2487,6 +2580,7 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     # BackgroundService — this config is a bare spec_set MagicMock, so an
     # unset interval would be a MagicMock and crash asyncio.sleep().
     config.orphan_l0_reaper_enabled = False
+    config.stale_l0_surface_enabled = False
     config.terminal_status_watcher_enabled = False
     config.stranded_reconcile_enabled = False
     config.main_tip_sweep_enabled = False
@@ -2509,7 +2603,6 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     h._start_escalation_server = AsyncMock()
     h._start_merge_worker = AsyncMock()
     h._dismiss_stale_escalations = AsyncMock()
-    h._tag_task_modules = AsyncMock()
 
     # Provide one pending task so the "no pending tasks" check passes.
     # get_statuses is used by the startup block (post-step-16);
@@ -2522,21 +2615,25 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     h.scheduler.set_task_status = AsyncMock()
 
     # Track ordering: _recover_crashed_tasks
-    async def _fake_recover():
+    async def _fake_recover() -> EntryFailures:
         call_order.append('recover')
+        return EntryFailures('Recovery')
     h._recover_crashed_tasks = _fake_recover
 
     # Runs between recover and reconcile-stranded; not under test here.
     h._reconcile_lane_checkouts = AsyncMock()
 
     # Track ordering: _reconcile_stranded_in_progress
-    async def _fake_reconcile(*, mid_run: bool = False) -> int:
+    async def _fake_reconcile(
+        *, mid_run: bool = False, failures: EntryFailures | None = None,
+        on_abort: Callable[[], None] | None = None,
+    ) -> int:
         call_order.append('reconcile')
         return 0
     h._reconcile_stranded_in_progress = _fake_reconcile
 
     # Track ordering: acquire_next — append then raise to break the loop
-    async def _fake_acquire():
+    async def _fake_acquire(*_args, **_kwargs):
         call_order.append('acquire')
         raise RuntimeError('stop the loop')
     h.scheduler.acquire_next = _fake_acquire
@@ -2737,9 +2834,9 @@ async def test_rejection_escalates_immediately_no_counter_threshold(harness: Har
             return f'esc-{task_id}-{len(submissions)}'
         def submit(self, esc):
             submissions.append(esc)
-        def has_open_l1(self, task_id):  # noqa: ARG002
+        def has_open_l1(self, task_id):
             return False
-        def get_by_task(self, task_id, status=None):  # noqa: ARG002
+        def get_by_task(self, task_id, status=None):
             # TaskGroundTruth._resolve_open_escalations (task 2243, W10-θ2)
             # consults this to fold open escalations into the recovery
             # shape — no escalation is open for this test's task.
@@ -2764,7 +2861,7 @@ async def test_rejection_escalates_immediately_no_counter_threshold(harness: Har
     await harness._reconcile_stranded_in_progress()
 
     assert len(submissions) == 1, (
-        f'expected exactly one L1 submission after a single rejection, '
+        f'expected exactly one escalation submission after a single rejection, '
         f'got {len(submissions)}'
     )
     esc = submissions[0]
@@ -2777,7 +2874,7 @@ async def test_rejection_escalates_immediately_no_counter_threshold(harness: Har
     # dedup counter left to suppress it.
     await harness._reconcile_stranded_in_progress()
     assert len(submissions) == 2, (
-        f'expected a second L1 submission on the next rejection (no dedup '
+        f'expected a second escalation submission on the next rejection (no dedup '
         f'counter remains), got {len(submissions)}'
     )
 
@@ -2810,7 +2907,7 @@ async def test_rejection_escalates_immediately_no_counter_threshold(harness: Har
 
 # ---------------------------------------------------------------------------
 # task 2677 step-5/step-6 — done_evidence_stale must never be treated as
-# marked_done, must not file the generic L1 reconcile_persistent_rejection
+# marked_done, must not file the generic reconcile_persistent_rejection
 # (that path is for OTHER SetTaskStatusRejected subclasses), must not
 # release the warm lane (the task is NOT done), and must file exactly one
 # born-at-L2 provenance_conflict escalation via the shared
@@ -2826,7 +2923,7 @@ def _wire_stale_evidence_mark_done(harness: Harness, *, evidence_commit: str = '
     """
     from orchestrator.scheduler import StaleEvidenceRejection
 
-    async def _stale_reject(tid, *, kind, sha, note=None):  # noqa: ARG001
+    async def _stale_reject(tid, *, kind, sha, note=None):
         raise StaleEvidenceRejection(
             task_id=tid,
             evidence_commit=evidence_commit,
@@ -2877,7 +2974,7 @@ class TestReconcileOneStrandedStaleEvidenceConflict:
     ):
         """The full sweep (_reconcile_stranded_in_progress) must route a
         stale-evidence rejection to exactly one pending L2
-        provenance_conflict — never the generic L1
+        provenance_conflict — never the generic
         reconcile_persistent_rejection — and a second sweep at the same
         reopen_at must not create a second pending record (should_skip
         short-circuit or dedupe_count fold — either mechanism is
@@ -2926,75 +3023,8 @@ class TestReconcileOneStrandedStaleEvidenceConflict:
 
 
 # ---------------------------------------------------------------------------
-# R3: mid_run alive owner_pid (this run's harness PID) → fall through (Stage 3)
+# R3: mid_run cancel-window grace
 # ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_mid_run_alive_owner_pid_not_in_dispatch_recovers(
-    harness: Harness, tmp_path: Path,
-):
-    """R3 fix: in mid_run sweep, an alive owner_pid that isn't in the
-    dispatch table represents a workflow that exited without releasing the
-    lock — the sweep must fall through to recovery rather than skip.
-
-    Pre-fix: ``if owner_alive: continue`` skipped these tasks forever
-    because harness.pid (this PID) is alive throughout the run.
-    """
-    harness.scheduler._dispatched = set()  # type: ignore[attr-defined]
-    harness.scheduler.lock_table = mock_lock_table()  # type: ignore[attr-defined]
-
-    harness.scheduler.get_statuses.return_value = (  # type: ignore[attr-defined]
-        {'400': 'in-progress'}, None,
-    )
-
-    # Create a worktree, plus a plan.lock pointing to OUR pid (harness.pid)
-    # WHERE THE RESOLVER READS IT (task 4028).  Visibility is what makes this
-    # a live PLAN_LOCK-sourced claimant, and therefore what makes the R3
-    # mid-run exception (harness.py, plan_lock_mid_run_exception) the branch
-    # under test rather than the plain no-claimant revert.
-    worktree_path = harness.git_ops.worktree_base / '400'
-    worktree_path.mkdir(parents=True)
-    lock_dir = _resolver_lock_dir(worktree_path)
-    lock_dir.mkdir(parents=True)
-    (lock_dir / 'plan.lock').write_text(json.dumps({
-        'session_id': '400-x', 'locked_at': datetime.now(UTC).isoformat(),
-        'owner_pid': os.getpid(),
-    }))
-
-    changed = await harness._reconcile_stranded_in_progress(mid_run=True)
-
-    # Stage 3: must fall through to revert (was skipped pre-fix).
-    assert changed == 1
-    harness.scheduler.set_task_status.assert_called_once_with('400', 'pending')  # type: ignore[attr-defined]
-
-
-@pytest.mark.asyncio
-async def test_startup_alive_owner_pid_left_alone(harness: Harness):
-    """At startup (mid_run=False), an alive owner_pid still skips recovery.
-
-    R3 only changes mid_run behaviour — the startup path retains the
-    historical skip-on-alive contract.
-    """
-    harness.scheduler.get_statuses.return_value = (  # type: ignore[attr-defined]
-        {'401': 'in-progress'}, None,
-    )
-
-    # Staged where the resolver READS it (task 4028) — an alive owner_pid can
-    # only "skip recovery" if the lock carrying it is actually visible.
-    worktree_path = harness.git_ops.worktree_base / '401'
-    worktree_path.mkdir(parents=True)
-    lock_dir = _resolver_lock_dir(worktree_path)
-    lock_dir.mkdir(parents=True)
-    (lock_dir / 'plan.lock').write_text(json.dumps({
-        'session_id': '401-x', 'locked_at': datetime.now(UTC).isoformat(),
-        'owner_pid': os.getpid(),
-    }))
-
-    changed = await harness._reconcile_stranded_in_progress(mid_run=False)
-
-    assert changed == 0
-    harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-
 
 @pytest.mark.asyncio
 async def test_mid_run_cancel_window_grace(harness: Harness, tmp_path: Path):
@@ -3032,10 +3062,11 @@ async def test_mid_run_cancel_window_grace(harness: Harness, tmp_path: Path):
 # task 2243 (W10-θ2) step-11 — LEAVE parity + race-guard removal.
 #
 # _reconcile_stranded_in_progress's own `if mid_run and
-# self.scheduler.is_actively_held(tid): continue` guard duplicates what
-# recovery_for already derives (is_actively_held folds into
-# report.live_claimant, and ANY live claimant collapses every _RECOVERY row
-# to the LEAVE default). Step-12 deletes that driver-level guard together
+# self.scheduler.is_actively_held(tid): continue` guard duplicated a check
+# the applier makes itself: _reconcile_one_stranded leaves every in-memory
+# hold, in both modes, through Harness._holds_task (task 13140; recovery_for
+# reads liveness from the row alone, and ANY live row claimant collapses
+# every _RECOVERY row to the LEAVE default). Step-12 deletes that driver-level guard together
 # with _reconcile_one_stranded's own has_open_l1(tid) veto (L1-only; the
 # resolver's row (f) / LEAVE default already folds an open escalation at
 # ANY level). Both tests below are RED under the pre-step-12 code: the
@@ -3058,8 +3089,9 @@ async def test_mid_run_live_claimant_not_shortcut_by_driver_guard(harness: Harne
     invoked and the assertion fails.
 
     Review amendment (reviewer_comprehensive #1): _reconcile_one_stranded
-    itself now short-circuits on this same is_actively_held signal BEFORE
-    calling recovery_for (cheap, in-memory — avoids paying for
+    itself now short-circuits on an in-memory hold, in both modes, through
+    Harness._holds_task (task 13140), BEFORE calling recovery_for (cheap,
+    in-memory — avoids paying for
     derive_truth's git archaeology on every normally-running task), so
     recovery_for is no longer actually reached for this specific scenario.
     This test still pins the DRIVER-level contract (called unconditionally
@@ -3092,9 +3124,8 @@ async def test_mid_run_actively_held_short_circuits_before_recovery_for(
 ):
     """Review amendment (task 2243 W10-θ2, reviewer_comprehensive #1): a
     mid-run actively-held task must not pay for recovery_for's derive_truth
-    (MergeProvenance lookup + git archaeology fallback + get_task) — the
-    outcome is a guaranteed LEAVE (is_actively_held folds into
-    report.live_claimant, and no _RECOVERY row matches a live claimant), so
+    (MergeProvenance lookup + git archaeology fallback + get_task): the
+    applier's process-local hold veto (Harness._holds_task) leaves it, so
     _reconcile_one_stranded returns None before ever building the resolver
     or fetching the task row.
     """
@@ -3182,6 +3213,95 @@ async def test_blocked_with_branch_on_main_marked_done(harness: Harness):
             'note': 'reconcile: branch on main while task was blocked (out-of-band merge)',
         },
     )
+
+
+def _blocked_gate_on_main(
+    scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch, harness: Harness,
+) -> None:
+    """Wire the task as a blocked pure gate whose ``task/<id>`` branch is an ancestor of main."""
+    scheduler_double.get_task = AsyncMock(
+        return_value={'status': 'blocked', 'metadata': dict(PURE_GATE_METADATA)},
+    )
+    monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
+
+
+@pytest.mark.asyncio
+async def test_blocked_deterministic_gate_with_branch_on_main_is_not_marked_done(
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """The 11739 shape: a sitting landed a fix branch named task/11739 after
+    the gate's escalation was already closed.  A deterministic task completes
+    only through its runner or its gate's resolve, so no done-write happens
+    and the gate's dependents stay held."""
+    _blocked_gate_on_main(scheduler_double, monkeypatch, harness)
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+        result = await _reconcile_stranded(harness, '11739', 'blocked')
+
+    assert result is None
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_not_awaited()
+    assert any(
+        rec.name == 'orchestrator.harness' and rec.levelno == logging.WARNING
+        and '11739' in rec.getMessage() and 'task/11739' in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_blocked_deterministic_gate_on_main_keeps_its_relaxable_escalation(
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    """A 'stranded_blocked' pin is one the on-main clause relaxes, so without
+    the deterministic guard the gate would be marked done past it."""
+    _blocked_gate_on_main(scheduler_double, monkeypatch, harness)
+    queue = _bind_queue(harness, tmp_path / 'esc')
+    seeded = Escalation(
+        id=queue.make_id('11739'), task_id='11739', agent_role='steward',
+        severity='blocking', category='stranded_blocked',
+        summary='stranded blocked gate 11739', level=1, status='pending',
+    )
+    queue.submit(seeded)
+
+    await _reconcile_stranded(harness, '11739', 'blocked')
+
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_not_awaited()
+    assert [e.id for e in queue.get_by_task('11739', status='pending')] == [seeded.id]
+
+
+@pytest.mark.asyncio
+async def test_in_progress_deterministic_task_with_branch_on_main_is_reverted_not_marked_done(
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
+):
+    """The _RECOVERY table's IN_PROGRESS + ON_MAIN row reaches the same arm.
+    The landed branch is no evidence for a deterministic task, so the unclaimed
+    row takes the revert it would get with no branch at all, and the runner
+    re-dispatches it.  The landing stubs mirror
+    test_on_main_empty_ordinary_commit_marks_done_on_that_sha, so the
+    deterministic row is the only difference."""
+    tid = '11740'
+    tip = 'deadbeef' + 'b' * 32
+    monkeypatch.setattr(
+        harness.scheduler, 'get_task',
+        AsyncMock(return_value={
+            'status': 'in-progress', 'metadata': {'task_kind': 'deterministic'},
+        }),
+    )
+    monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
+    monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=tip))
+    monkeypatch.setattr(
+        harness.git_ops, 'find_task_citation_commit', AsyncMock(return_value=tip),
+    )
+    stub_landing_commit_check(harness.git_ops, merge=False, net_diff_empty=True)
+
+    result = await _reconcile_stranded(harness, tid, 'in-progress')
+
+    assert result == 'reverted'
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_awaited_once_with(tid, 'pending')
 
 
 @pytest.mark.asyncio
@@ -3286,12 +3406,7 @@ async def test_stranded_blocked_skips_when_active_workflow(
     harness.config.stranded_blocked_escalate_enabled = True
     harness.scheduler.get_statuses.return_value = ({'601': 'blocked'}, None)  # type: ignore[attr-defined]
     harness._escalation_events['601'] = asyncio.Event()
-    # Production dispatch ordering (task 2243, W10-θ2 design decision):
-    # acquire_next() adds the tid to scheduler._dispatched before
-    # _register_escalation_event runs, so is_actively_held is already True
-    # whenever _escalation_events holds an entry — mirror that here, since
-    # recovery_for's live_claimant (via is_actively_held) is now the signal
-    # that suppresses re-filing, not _escalation_events membership directly.
+    # The in-memory hold alone is what leaves the task.
     harness.scheduler._dispatched.add('601')  # type: ignore[attr-defined]
 
     await harness._reconcile_one_stranded('601', 'blocked', mid_run=False)
@@ -3308,6 +3423,7 @@ async def test_stranded_blocked_skips_when_recently_cancelled(
     harness._escalation_queue = EscalationQueue(tmp_path / 'esc')
     harness.config.stranded_blocked_escalate_enabled = True
     harness.scheduler.get_statuses.return_value = ({'601': 'blocked'}, None)  # type: ignore[attr-defined]
+    # The in-memory hold alone is what leaves the task.
     harness._workflow_cancel_at['601'] = _time.monotonic()
 
     await harness._reconcile_one_stranded('601', 'blocked', mid_run=False)
@@ -3455,76 +3571,24 @@ def _attach_reconcile_pool(harness: Harness, size: int = 2) -> WarmLanePool:
 
 
 @pytest.mark.asyncio
-async def test_reconcile_stale_lock_uses_lane_path(harness: Harness):
+async def test_reconcile_revert_cleans_the_lane_path(harness: Harness):
     """_reconcile_one_stranded resolves the worktree via the pool assignment.
 
-    When a WarmLanePool is attached and task '42' is assigned to '_lane-0',
-    the lock-state classification must inspect the LANE's lock — which lives
-    at base/'.task-meta'/'_lane-0'/plan.lock, the meta-root SIBLING of
-    base/'_lane-0' (task 4028) — and not the one derived from the cold
-    base/'42'.  After finding it stale, cleanup_worktree must be called with
-    (base/'_lane-0', '42').
-
-    The two addresses are made to DISCRIMINATE, so this is not settled by the
-    cleanup_worktree call args alone (those come from _resolve_task_worktree,
-    not from the lock read — a resolver that derived its meta root from the
-    cold base/'42' would still have produced the right cleanup path):
-
-      * the LANE lock is alive-but-EXPIRED (this process's own owner_pid,
-        locked_at far outside heartbeat_ttl) -> _lock_fresh False -> no live
-        claimant -> revert;
-      * the COLD lock is alive AND FRESH -> reading it would resolve a live
-        PLAN_LOCK claimant, classify LEAVE, and skip the revert entirely.
-
-    So a regression to the cold address turns the set_task_status assertion
-    below red, not just the cleanup-path one.  Neither _pid_alive is patched:
-    both locks carry os.getpid(), so liveness is genuinely true on both sides
-    and locked_at is the only discriminator (no synthetic pid, no PID-reuse
-    race to defend against).
-
-    Fails today because worktree_path = worktree_base / tid computes base/'42'.
+    When a WarmLanePool is attached and unclaimed task '42' is assigned to
+    '_lane-0', the revert must call cleanup_worktree with
+    (base/'_lane-0', '42'), never with the cold path base/'42'.
     """
     pool = _attach_reconcile_pool(harness, size=2)
     base = harness.git_ops.worktree_base
     lane_path = base / '_lane-0'
     cold_path = base / '42'
-
-    # The lane's lock, at the lane's RESOLVER address: live owner_pid, but
-    # locked_at is far outside heartbeat_ttl -> stale -> no live claimant.
     lane_path.mkdir(parents=True, exist_ok=True)
-    lock_dir = _resolver_lock_dir(lane_path)
-    lock_dir.mkdir(parents=True)
-    lock_path = lock_dir / 'plan.lock'
-    lock_path.write_text(json.dumps({
-        'session_id': '42-stale',
-        'locked_at': '2026-01-01T00:00:00+00:00',
-        'owner_pid': os.getpid(),
-    }))
-
-    # TRIPWIRE: the cold path's resolver address, holding a lock that is both
-    # live AND fresh.  Nothing must ever read this; if the resolver derives
-    # its meta root from base/'42', it resolves a live claimant here and the
-    # revert never happens.
-    cold_lock_dir = _resolver_lock_dir(cold_path)
-    cold_lock_dir.mkdir(parents=True)
-    (cold_lock_dir / 'plan.lock').write_text(json.dumps({
-        'session_id': '42-live',
-        'locked_at': datetime.now(UTC).isoformat(),
-        'owner_pid': os.getpid(),
-    }))
-
-    # Restore the assignment so the pool knows '42' lives in '_lane-0'
     pool.restore_assignment('42', lane_path)
-
-    # is_ancestor False → skip the found-on-main path, go to lock-state branch
     harness.git_ops.is_ancestor = AsyncMock(return_value=False)  # type: ignore[attr-defined]
 
     await harness._reconcile_one_stranded('42', 'in-progress', mid_run=False)
 
-    # Task must be reverted to pending — i.e. the STALE lane lock was the one
-    # read, not the fresh cold-path tripwire.
     harness.scheduler.set_task_status.assert_called_once_with('42', 'pending')  # type: ignore[attr-defined]
-    # cleanup_worktree must have been called with the LANE path, not base/'42'
     cleanup_calls = harness.git_ops.cleanup_worktree.call_args_list  # type: ignore[attr-defined]
     cleanup_paths = [c.args[0] for c in cleanup_calls]
     assert lane_path in cleanup_paths, (
@@ -4177,17 +4241,17 @@ class _RecordingScheduler:
         self.marked_done: list[str] = []
         self.clear_requeue_count = MagicMock()
 
-    async def get_statuses(self, ids):  # noqa: ANN001, ANN202
+    async def get_statuses(self, ids):
         return ({i: self.status for i in ids if i == self.mid}, None)
 
-    async def get_task(self, tid):  # noqa: ANN001, ANN202
+    async def get_task(self, tid):
         return {'id': tid, 'metadata': {'delivered_checks': [_WEDGE_CHECK]}}
 
-    async def mark_done(self, tid, **kwargs):  # noqa: ANN001, ANN003, ANN202
+    async def mark_done(self, tid, **kwargs):
         self.marked_done.append(tid)
         self.status = 'done'
 
-    async def set_task_status(self, tid, status, **kwargs):  # noqa: ANN001, ANN003, ANN202
+    async def set_task_status(self, tid, status, **kwargs):
         if tid == self.mid:
             self.status = status
 
@@ -4536,8 +4600,7 @@ class TestReconcileSweepSummaryAlwaysSpeaks:
 #
 # The surgical change is the PREDICATE only.  The rest of the tail STAYS, and
 # these tests pin why: the log-mode downgrade must still hold a pinned strand
-# (demand-1), and the R3 mid-run PLAN_LOCK exception is a fact `_shape`
-# structurally cannot express.
+# (demand-1).
 # ---------------------------------------------------------------------------
 
 
@@ -4664,100 +4727,6 @@ class TestInProgressApplierConsumesTheSharedPredicate:
             'the tail arm is belt-and-braces for a future refactor, not a '
             'second live emission path'
         )
-
-
-@pytest.mark.asyncio
-class TestMidRunPlanLockExceptionSurvives:
-    """R3: a fact `_shape` structurally cannot express, so the tail keeps it.
-
-    A plan.lock's `owner_pid` is usually the harness's OWN pid, so a live lock
-    proves nothing mid-run — while `_shape` sees only `live_claimant is not
-    None`.  Deleting the applier tail wholesale would drop this recovery path.
-    """
-
-    @staticmethod
-    def _stage_live_plan_lock(harness: Harness, tid: str) -> None:
-        worktree = harness.git_ops.worktree_base / tid
-        worktree.mkdir(parents=True, exist_ok=True)
-        lock_dir = _resolver_lock_dir(worktree)
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        (lock_dir / 'plan.lock').write_text(json.dumps({
-            'session_id': f'{tid}-x',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-        }))
-
-    async def test_mid_run_plan_lock_claimant_with_no_records_reverts(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        _bind_queue(harness, tmp_path / 'esc_r3_empty')
-        _off_main_in_progress(harness, '3545')
-        self._stage_live_plan_lock(harness, '3545')
-
-        result = await _reconcile_stranded(
-            harness, '3545', 'in-progress', mid_run=True,
-        )
-
-        assert result == 'reverted'
-        harness.scheduler.set_task_status.assert_awaited_once_with('3545', 'pending')  # type: ignore[attr-defined]
-
-    async def test_mid_run_plan_lock_claimant_with_a_pinning_record_holds(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        _off_main_in_progress(harness, '3546')
-        _submit_open(harness, tmp_path, '3546')
-        self._stage_live_plan_lock(harness, '3546')
-
-        result = await _reconcile_stranded(
-            harness, '3546', 'in-progress', mid_run=True,
-        )
-
-        assert result is None
-        harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-
-    async def test_mid_run_plan_lock_claimant_with_an_info_record_reverts(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        """THE reachable disposition the tail's predicate actually decides.
-
-        A live claimant sends the report to the table's LEAVE default, so this
-        shape reaches the guard tail with a non-empty `open_escalations` — the
-        one live route that does.  Today the tail's `bool(open_escalations)`
-        copy holds it, which pins a strand on an ANNOTATION and silently
-        overrides the R3 mid-run PLAN_LOCK recovery path.  With the shared
-        predicate the record does not pin, and R3 recovers the strand exactly
-        as it does when no record is open at all.
-        """
-        _off_main_in_progress(harness, '3547')
-        _submit_open(harness, tmp_path, '3547', severity='info', level=0)
-        self._stage_live_plan_lock(harness, '3547')
-
-        result = await _reconcile_stranded(
-            harness, '3547', 'in-progress', mid_run=True,
-        )
-
-        assert result == 'reverted'
-        harness.scheduler.set_task_status.assert_awaited_once_with('3547', 'pending')  # type: ignore[attr-defined]
-
-    async def test_mid_run_plan_lock_claimant_with_a_dead_l0_still_holds(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        """Fail-safe: a plan.lock with no run_id resolves an UNKNOWN identity.
-
-        `classify_pins` may only convert an L0 when it can PROVE the filing
-        incarnation dead.  It cannot here — neither side carries a composed
-        identity — so the record stays a QUEUE_HANDOFF and the hold survives.
-        """
-        _off_main_in_progress(harness, '3548')
-        _submit_open(harness, tmp_path, '3548', level=0)
-        self._stage_live_plan_lock(harness, '3548')
-
-        result = await _reconcile_stranded(
-            harness, '3548', 'in-progress', mid_run=True,
-        )
-
-        assert result is None
-        harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -4955,3 +4924,69 @@ class TestStaleClaimantBlockedStrandIsReFiled:
 
         set_task_status.assert_not_called()
         assert _pending(queue, '4623') == []
+
+
+@pytest.mark.asyncio
+class TestReconcileStrandedStartupIsolation:
+    """At startup a supplied collector isolates each task; mid-run callers pass none."""
+
+    @staticmethod
+    def _fail_revert_of(harness: Harness, failing_tid: str) -> AsyncMock:
+        async def set_task_status(tid, status, **kwargs):
+            if tid == failing_tid:
+                raise RuntimeError('boom')
+
+        set_status = AsyncMock(side_effect=set_task_status)
+        harness.scheduler.set_task_status = set_status
+        harness.scheduler.get_statuses = AsyncMock(
+            return_value=({'15': 'in-progress', '16': 'in-progress'}, None),
+        )
+        return set_status
+
+    async def test_one_failing_task_is_recorded_and_the_sweep_continues(
+        self, harness: Harness,
+    ):
+        set_status = self._fail_revert_of(harness, '15')
+        failures = EntryFailures('Reconcile')
+
+        await harness._reconcile_stranded_in_progress(failures=failures)
+
+        set_status.assert_any_await('16', 'pending')
+        assert [f.entry for f in failures.failures] == ['15']
+
+    async def test_rejection_with_collector_still_escalates_and_is_not_an_entry_failure(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        from orchestrator.scheduler import DoneGateRejection
+
+        queue = _bind_queue(harness, tmp_path / 'escalations')
+        harness.git_ops.is_ancestor = AsyncMock(return_value=True)
+        harness.scheduler.get_statuses = AsyncMock(
+            return_value=({'200': 'in-progress'}, None),
+        )
+
+        async def always_reject(tid, *, kind, sha, note=None):
+            raise DoneGateRejection(
+                task_id=tid, missing_files=['x.py'],
+                raw='done_gate_missing_files — metadata.files lists missing paths',
+            )
+
+        harness.scheduler.mark_done = AsyncMock(side_effect=always_reject)
+        failures = EntryFailures('Reconcile')
+
+        await harness._reconcile_stranded_in_progress(failures=failures)
+
+        [esc] = queue.get_by_task('200', status='pending')
+        assert esc.category == 'reconcile_persistent_rejection'
+        assert failures.failures == ()
+
+    async def test_startup_entry_point_returns_the_populated_collector(
+        self, harness: Harness,
+    ):
+        set_status = self._fail_revert_of(harness, '15')
+
+        failures = await harness._reconcile_stranded_at_startup()
+
+        assert isinstance(failures, EntryFailures)
+        assert [f.entry for f in failures.failures] == ['15']
+        set_status.assert_any_await('16', 'pending')

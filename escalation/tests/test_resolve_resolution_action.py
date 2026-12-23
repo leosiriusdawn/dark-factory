@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from _resolve_issue_call import call_resolve_issue
 
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent, ResolveAction
 from escalation.queue import EscalationQueue, blank_resolve_outcome
 from escalation.server import create_server
 
@@ -76,7 +76,7 @@ class TestQueueResolveStampsResolutionAction:
     ):
         queue = EscalationQueue(tmp_path / 'esc')
         esc_id = _seed_pending(queue)
-        seen: list[Escalation] = []
+        seen: list[ResolutionEvent] = []
         queue.set_resolve_callback(seen.append)
 
         esc = queue.resolve(esc_id, 'abandoning', dismiss=True, resolution_action='abandon')
@@ -86,8 +86,8 @@ class TestQueueResolveStampsResolutionAction:
         assert len(archived) == 1, f'expected exactly one archive copy: {archived}'
         assert json.loads(archived[0].read_text())['resolution_action'] == 'abandon'
         assert not (queue.queue_dir / f'{esc_id}.json').exists()
-        assert len(seen) == 1 and seen[0].resolution_action == 'abandon', (
-            'the harness reads the action off the resolve-callback argument'
+        assert len(seen) == 1 and seen[0].effective_action is ResolveAction.ABANDON, (
+            'the harness reads the action off the resolve-callback event'
         )
 
     def test_resolve_without_resolution_action_leaves_it_unset(self, tmp_path: Path):
@@ -132,7 +132,9 @@ class TestResolveIssueDoesNotRewriteAStaleSnapshot:
         queue = EscalationQueue(tmp_path / 'esc')
         esc_id = _seed_pending(queue)
         fired: list[tuple[str, str, str | None]] = []
-        queue.set_resolve_callback(lambda e: fired.append((e.id, e.status, e.resolved_by)))
+        queue.set_resolve_callback(
+            lambda e: fired.append((e.record.id, e.record.status, e.record.resolved_by)),
+        )
         _interleave_after_first_read(
             monkeypatch, queue, esc_id,
             lambda: queue.resolve(
@@ -184,6 +186,7 @@ class TestResolveIssueDoesNotRewriteAStaleSnapshot:
         await call_resolve_issue(
             create_server(queue), escalation_id=l2, resolution='closing the cluster',
             action='close_only',
+            resolution_class='benign',
         )
 
         stored_l2 = queue.get(l2)
@@ -198,4 +201,5 @@ class TestResolveIssueDoesNotRewriteAStaleSnapshot:
         stored_m2 = queue.get(m2)
         assert stored_m2 is not None
         assert stored_m2.status == 'dismissed'
-        assert stored_m2.resolved_by == f'l2-cascade:{l2}'
+        assert stored_m2.resolved_by == stored_l2.resolved_by
+        assert stored_m2.cascade_parent_id == l2

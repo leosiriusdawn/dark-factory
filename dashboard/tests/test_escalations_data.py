@@ -9,15 +9,17 @@ drives the ``fetch_pins_recovery`` escalation-URL fan-out over an
 
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
+from _dashboard_helpers import PerPortMcpHandler, escalation_urls
+from _escalation_rows import escalation_record
 from shared.testing_virtual_clock import virtual_clock_test
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -42,257 +44,6 @@ def _write_esc(directory: Path, filename: str, data: dict) -> Path:
     path = directory / filename
     path.write_text(json.dumps(data))
     return path
-
-
-# ---------------------------------------------------------------------------
-# Tests for load_queue_escalations
-# ---------------------------------------------------------------------------
-
-class TestLoadQueueEscalations:
-    """Tests for load_queue_escalations(esc_dir: Path) -> list[dict]."""
-
-    def test_missing_directory_returns_empty(self, tmp_path):
-        from dashboard.data.escalations import load_queue_escalations
-
-        result = load_queue_escalations(tmp_path / 'nonexistent')
-        assert result == []
-
-    def test_non_directory_path_returns_empty(self, tmp_path):
-        """A file (not a directory) at the given path returns []."""
-        from dashboard.data.escalations import load_queue_escalations
-
-        fake_dir = tmp_path / 'not_a_dir.json'
-        fake_dir.write_text('{}')
-
-        result = load_queue_escalations(fake_dir)
-        assert result == []
-
-    def test_empty_directory_returns_empty(self, tmp_path):
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        result = load_queue_escalations(esc_dir)
-        assert result == []
-
-    def test_root_level_json_files_are_loaded(self, tmp_path):
-        """*.json files at the root of esc_dir are returned as dicts."""
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        esc1 = _esc('esc-1-1', task_id='1', level=0, status='pending')
-        esc2 = _esc('esc-2-1', task_id='2', level=1, status='resolved')
-        _write_esc(esc_dir, 'esc-1-1.json', esc1)
-        _write_esc(esc_dir, 'esc-2-1.json', esc2)
-
-        result = load_queue_escalations(esc_dir)
-        assert len(result) == 2
-        result_ids = {r['id'] for r in result}
-        assert result_ids == {'esc-1-1', 'esc-2-1'}
-
-    def test_archive_subdir_files_are_excluded(self, tmp_path):
-        """Files in archive/YYYY-MM-DD/ subdirs are NOT included (root-only glob)."""
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        # Root-level file — should be included
-        esc_root = _esc('esc-root-1', task_id='10')
-        _write_esc(esc_dir, 'esc-root-1.json', esc_root)
-
-        # Archive subtree — must NOT be included
-        archive_day = esc_dir / 'archive' / '2026-05-27'
-        archive_day.mkdir(parents=True)
-        esc_archived = _esc('esc-archived-1', task_id='20')
-        _write_esc(archive_day, 'esc-archived-1.json', esc_archived)
-
-        result = load_queue_escalations(esc_dir)
-        ids = {r['id'] for r in result}
-        assert 'esc-root-1' in ids
-        assert 'esc-archived-1' not in ids
-
-    def test_malformed_json_is_skipped_and_warning_emitted(self, tmp_path, caplog):
-        """A file with bad JSON is skipped; valid files are still returned.
-
-        Verifies that logger.warning is called for the bad file.
-        """
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        # Valid file
-        esc_valid = _esc('esc-good-1', task_id='1')
-        _write_esc(esc_dir, 'esc-good-1.json', esc_valid)
-
-        # Malformed JSON
-        (esc_dir / 'esc-bad-1.json').write_text('this is not json {{{')
-
-        with caplog.at_level(logging.WARNING, logger='dashboard.data.escalations'):
-            result = load_queue_escalations(esc_dir)
-
-        assert len(result) == 1
-        assert result[0]['id'] == 'esc-good-1'
-        assert caplog.records, 'Expected a WARNING log for the bad JSON file'
-        assert any('esc-bad-1.json' in rec.message or 'esc-bad-1' in rec.message
-                   for rec in caplog.records), 'WARNING should reference the bad file'
-
-    def test_fields_intact(self, tmp_path):
-        """Loaded dict has all original fields intact — nothing stripped or transformed."""
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        esc = _esc('esc-3-1', task_id='3', level=2, status='dismissed',
-                   worktree='/home/leo/src/proj/.worktrees/3')
-        esc['extra_field'] = 'should-survive'
-        _write_esc(esc_dir, 'esc-3-1.json', esc)
-
-        result = load_queue_escalations(esc_dir)
-        assert len(result) == 1
-        loaded = result[0]
-        assert loaded['id'] == 'esc-3-1'
-        assert loaded['task_id'] == '3'
-        assert loaded['level'] == 2
-        assert loaded['status'] == 'dismissed'
-        assert loaded['worktree'] == '/home/leo/src/proj/.worktrees/3'
-        assert loaded['extra_field'] == 'should-survive'
-
-    def test_non_escalation_json_resident_is_not_read(self, tmp_path):
-        """A well-formed non-``esc-*`` JSON file in the queue root is not an escalation.
-
-        The queue directory has a second writer:
-        ``orchestrator/src/orchestrator/b3_gate.py::STATE_FILENAME`` keeps
-        ``b3-state.json`` there.  Read as an escalation it becomes a row with
-        no ``id``.  It is a permanent resident, not a read failure, so it is
-        not reported in *skipped* either.
-        """
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-        good = _esc('esc-good-1', task_id='1', level=1, status='pending')
-        _write_esc(esc_dir, 'esc-good-1.json', good)
-        _write_esc(esc_dir, 'b3-state.json', {
-            'launches': [],
-            'charges': [{'task_id': '1615', 'charged_at': '2026-09-20T00:00:00+00:00'}],
-        })
-
-        skipped: list = []
-        result = load_queue_escalations(esc_dir, skipped=skipped)
-
-        assert result == [good]
-        assert skipped == []
-
-    # -- the opt-in ``skipped`` out-parameter -------------------------------
-    #
-    # Skipping an unparseable file is correct — one corrupt escalation must not
-    # crash a queue scan.  Doing it with no channel back to the caller is not:
-    # the reader holds both the path and the exception at the failure point and
-    # threw both away into a log line no payload consumer can read (INV-2,
-    # ``structured-facts-at-failure``).  ``skipped`` is that channel.
-
-    def test_skipped_out_parameter_records_unparseable_files(self, tmp_path):
-        """An opted-in caller learns WHICH file was dropped and WHY."""
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-        _write_esc(esc_dir, 'esc-good-1.json', _esc('esc-good-1', task_id='1'))
-        bad = esc_dir / 'esc-bad-1.json'
-        bad.write_text('this is not json {{{')
-
-        skipped: list = []
-        result = load_queue_escalations(esc_dir, skipped=skipped)
-
-        # The return value is untouched — this is a second channel, not a
-        # change to what the reader yields.
-        assert len(result) == 1
-        assert result[0]['id'] == 'esc-good-1'
-        assert len(skipped) == 1
-        assert skipped[0]['path'] == bad
-        assert isinstance(skipped[0]['error'], str) and skipped[0]['error']
-
-    def test_skipped_records_os_errors_not_just_decode_errors(self, tmp_path):
-        """BOTH arms of ``except (JSONDecodeError, OSError)`` report, not just JSON.
-
-        ``Path.glob('esc-*.json')`` yields directories too, so a directory named
-        ``esc-weird.json`` makes ``read_text()`` raise ``IsADirectoryError`` — a
-        deterministic OSError needing no permission games or monkeypatching.
-        A reader that only reported the decode arm would still lose every
-        unreadable/permission-denied file silently, which is the more likely
-        production failure of the two.
-        """
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-        _write_esc(esc_dir, 'esc-good-1.json', _esc('esc-good-1', task_id='1'))
-        weird = esc_dir / 'esc-weird.json'
-        weird.mkdir()
-
-        skipped: list = []
-        result = load_queue_escalations(esc_dir, skipped=skipped)
-
-        assert [r['id'] for r in result] == ['esc-good-1']
-        assert len(skipped) == 1
-        assert skipped[0]['path'] == weird
-        assert isinstance(skipped[0]['error'], str) and skipped[0]['error']
-
-    def test_skipped_accumulator_is_appended_not_replaced(self, tmp_path):
-        """Entries are APPENDED, so one list can span several queue dirs.
-
-        ``build_escalation_queues`` calls this reader once per orchestrator
-        root; a caller that wants the whole fleet's skips in one list must be
-        able to reuse the accumulator rather than merge N of them.
-        """
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-        bad = esc_dir / 'esc-bad-1.json'
-        bad.write_text('this is not json {{{')
-
-        sentinel = {'path': tmp_path / 'from-an-earlier-dir.json', 'error': 'earlier'}
-        skipped: list = [sentinel]
-        load_queue_escalations(esc_dir, skipped=skipped)
-
-        assert len(skipped) == 2
-        assert skipped[0] is sentinel
-        assert skipped[1]['path'] == bad
-
-    def test_omitting_skipped_leaves_behaviour_unchanged(self, tmp_path, caplog):
-        """The default path is byte-identical to today — the back-compat pin.
-
-        Neither of the two ``build_escalation_queues`` call sites opts in, so
-        for the escalation views the WARNING log stays the only signal.  (Named
-        by function, not by line: a line-number citation in this file is stale
-        the moment anything above it moves — the diff that added this test
-        pushed those very calls down ~28 lines.)
-
-        This asserts the un-opted-in call still returns only the valid record,
-        still does not raise, and still logs — i.e. that the new keyword is
-        additive and no existing caller had to change.
-        """
-        from dashboard.data.escalations import load_queue_escalations
-
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-        _write_esc(esc_dir, 'esc-good-1.json', _esc('esc-good-1', task_id='1'))
-        (esc_dir / 'esc-bad-1.json').write_text('this is not json {{{')
-
-        with caplog.at_level(logging.WARNING, logger='dashboard.data.escalations'):
-            result = load_queue_escalations(esc_dir)
-
-        assert len(result) == 1
-        assert result[0]['id'] == 'esc-good-1'
-        assert any('esc-bad-1' in rec.message for rec in caplog.records), \
-            'the WARNING must survive for callers that do not opt in'
 
 
 # ---------------------------------------------------------------------------
@@ -484,14 +235,10 @@ NOW = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
 def _record(esc_id: str, task_id: str = '1', level: int = 0, status: str = 'pending',
             worktree: str | None = None) -> dict:
     """One escalation as the server writes it — parseable by the corpus walk."""
-    from escalation.models import Escalation
-
-    return Escalation(
-        id=esc_id, task_id=task_id, agent_role='implementer', severity='blocking',
-        category='design_concern', summary=f'summary of {esc_id}',
-        timestamp='2026-09-01T00:00:00+00:00', status=status, level=level,
-        worktree=worktree,
-    ).to_dict()
+    return escalation_record(
+        esc_id, task_id=task_id, timestamp='2026-09-01T00:00:00+00:00', status=status,
+        level=level, worktree=worktree,
+    )
 
 
 def _put(directory: Path, record: dict, *, archived: bool = False) -> Path:
@@ -668,8 +415,7 @@ class TestBuildEscalationQueuesSubsections:
 
         A directory named like a queue file makes ``read_text()`` raise
         ``IsADirectoryError``. It is named ``esc-*.json`` because the corpus
-        walks ``iter_all_escalation_paths``' ``esc-*.json`` glob — the
-        documented population change from ``load_queue_escalations``' ``*.json``.
+        walks ``iter_all_escalation_paths``' ``esc-*.json`` glob.
         """
         primary = tmp_path / 'primary'
         config = _config(primary)
@@ -764,6 +510,70 @@ class TestDeliveredCheckOwnerReachesTheWire:
 
         assert 'delivered_check_owner' in row
         assert row['delivered_check_owner'] is None
+
+
+class TestRowsShipOnlyWhatTheTabRenders:
+    """Task 13886: an ``/escalations`` row carries only what tab_escalations.jsx reads.
+
+    The sidebar reads ``detail`` on demand from the escalation-record route,
+    and ``dedupe_count`` stands in for the ``dedupe_children`` id list.
+    """
+
+    SERVED_KEYS = frozenset({
+        'id', 'task_id', 'level', 'status', 'severity', 'summary', 'timestamp',
+        'category', 'agent_role', 'worktree', 'workflow_state', 'suggested_action',
+        'resolution', 'delivered_check_owner', 'dedupe_count', 'project', 'task',
+    })
+
+    def _heavy_record(self) -> dict:
+        return escalation_record(
+            'esc-7700-1', task_id='7700', summary='needs a ruling',
+            timestamp='2026-09-01T00:00:00+00:00', detail='x' * 3000,
+            suggested_action='expand_scope', worktree='/w/7700', workflow_state='execute',
+            dedupe_count=5, dedupe_children=['esc-a-1', 'esc-b-1'],
+            triage_note='verified on main', options=['A: shrink', 'B: raise'],
+            evidence=[{'observation': 'red', 'measured_at': 'HEAD=abc', 'ref': 'rerun#1'}],
+            root_cause='the list ships the record',
+        )
+
+    def test_a_row_holds_exactly_the_rendered_fields(self, tmp_path):
+        primary = tmp_path / 'primary'
+        config = _config(primary)
+        record = self._heavy_record()
+        _put(_queues_dir(primary), record)
+
+        (row,) = _served_rows(config)
+
+        assert set(row) == self.SERVED_KEYS
+        assert {'detail', 'dedupe_children', 'triage_note'}.isdisjoint(row)
+        assert row['dedupe_count'] == 5
+        for key in self.SERVED_KEYS - {'project', 'task'}:
+            assert row[key] == record[key], key
+
+    def test_a_row_lacking_a_rendered_field_names_its_row(self):
+        from dashboard.data import redux_api
+        from dashboard.data.datum import DatumContractError, DatumInvariant, unknown_datum
+        from dashboard.data.escalation_corpus import EscalationView
+
+        row = {**self._heavy_record(), 'project': 'projA', 'project_root': '/p/projA'}
+        del row['severity']
+        views = {view: unknown_datum('not measured', 120) for view in EscalationView}
+        queues = {
+            'subsections': [{
+                'id': '/p/projA', 'label': 'projA', 'kind': 'orchestrator',
+                'escalations': [row], 'skipped': [], 'summary': {}, 'views': views,
+            }],
+            'summary': {},
+            'views': views,
+        }
+        cards = {('/p/projA', 'esc-7700-1'): unknown_datum('no task', 120)}
+
+        with pytest.raises(DatumContractError) as raised:
+            redux_api.shape_escalations(queues, cards, served_at=NOW)
+
+        assert raised.value.invariant is DatumInvariant.VALUE_CONTRACT
+        assert 'ESCALATIONS projA esc-7700-1' in str(raised.value)
+        assert 'severity' in str(raised.value)
 
 
 class TestOwnerAttribution:
@@ -979,17 +789,31 @@ class TestBuildEscalationQueuesSummary:
         assert top['by_level'] == {0: 1, 1: 1, 2: 1}
         assert top['by_status'] == {'pending': 1, 'resolved': 1, 'dismissed': 1}
 
-    def test_unknown_level_and_status_excluded_from_buckets_but_in_list(self, tmp_path):
+    def test_unknown_level_excluded_from_buckets_but_in_list(self, tmp_path):
         primary = tmp_path / 'primary'
         config = _config(primary)
         _put(_queues_dir(primary), _record('esc-1-1', level=0, status='pending'))
-        _put(_queues_dir(primary), _record('esc-1-2', level=3, status='weird'))
+        _put(_queues_dir(primary), _record('esc-1-2', level=3, status='pending'))
 
         sub = _sub(_build(config), str(primary.resolve()))
 
         assert {e['id'] for e in sub['escalations']} == {'esc-1-1', 'esc-1-2'}
         assert sum(sub['summary']['by_level'].values()) == 1
+        assert sum(sub['summary']['by_status'].values()) == 2
+
+    def test_unknown_status_record_is_skipped_not_listed(self, tmp_path):
+        """A status outside the vocabulary makes the record unparseable (task
+        9687), so the corpus walk counts it as skipped instead of listing it."""
+        primary = tmp_path / 'primary'
+        config = _config(primary)
+        _put(_queues_dir(primary), _record('esc-1-1', level=0, status='pending'))
+        _put(_queues_dir(primary), {**_record('esc-1-2', level=0), 'status': 'weird'})
+
+        sub = _sub(_build(config), str(primary.resolve()))
+
+        assert {e['id'] for e in sub['escalations']} == {'esc-1-1'}
         assert sum(sub['summary']['by_status'].values()) == 1
+        assert sub['summary']['skipped_count'] == 1
 
     def test_skipped_count_sits_beside_the_counts_without_inflating_them(self, tmp_path):
         primary = tmp_path / 'primary'
@@ -1137,90 +961,45 @@ class TestResolveOwningProjectPrefixRegression:
 # a non-None map is unknown, never "does not pin".
 
 
-def _init_response(request_id: int = 1) -> httpx.Response:
-    """Minimal MCP `initialize` reply so McpSession completes its handshake."""
-    return httpx.Response(
-        200,
-        json={
-            'jsonrpc': '2.0',
-            'id': request_id,
-            'result': {
-                'protocolVersion': '2025-03-26',
-                'capabilities': {'tools': {}},
-                'serverInfo': {'name': 'test', 'version': '0.1'},
-            },
-        },
-        headers={'mcp-session-id': 'test-session-id'},
-    )
-
-
 def _tool_response(inner, request_id: int = 1) -> httpx.Response:
-    """Encode *inner* the way FastMCP encodes a list-returning tool's result.
+    """Encode *inner* the way fastmcp 3.2.2 answers ``get_pending_escalations``.
 
-    Verified against the installed fastmcp 3.2.2
-    (``fastmcp/tools/base.py::_convert_to_content``): a non-empty ``list`` of
-    plain dicts is aggregated into a SINGLE TextContent block holding the
+    That tool's return annotation is ``list[dict] | dict``, not a plain object,
+    so fastmcp wraps whatever it returns as ``structuredContent {'result':
+    inner}`` and flags it with ``_meta.fastmcp.wrap_result``. Its content
+    blocks follow ``fastmcp/tools/base.py::_convert_to_content``: a non-empty
+    ``list`` of plain dicts becomes a SINGLE TextContent block holding the
     JSON-serialised list, while an EMPTY list short-circuits to an empty
     ``content`` array (the ``all(isinstance(...))`` guard is vacuously true for
     ``[]``, so the list itself is returned as the content blocks).
 
-    That asymmetry is load-bearing for this fan-out: the dashboard's
-    ``_extract_tool_result`` maps empty content to ``{}``, so an authoritative
-    "no pending escalations" arrives as a dict, not as a list.  A fixture that
-    always emitted a text block would test a wire shape the real server never
-    produces and would leave that branch unexercised.
+    So an authoritative "no pending escalations" carries no text at all: only
+    ``shared.mcp_envelope.tool_payload``'s wrap_result read recovers it as
+    ``[]``. A fixture without ``structuredContent`` would test a wire shape the
+    real server never produces.
     """
     if isinstance(inner, list) and not inner:
         content = []
     else:
         content = [{'type': 'text', 'text': json.dumps(inner)}]
+    result = {
+        '_meta': {'fastmcp': {'wrap_result': True}},
+        'content': content,
+        'structuredContent': {'result': inner},
+        'isError': False,
+    }
     return httpx.Response(
         200,
-        json={'jsonrpc': '2.0', 'id': request_id, 'result': {'content': content}},
+        json={'jsonrpc': '2.0', 'id': request_id, 'result': result},
         headers={'mcp-session-id': 'test-session-id'},
     )
 
 
-class _PinsHandler:
-    """MockTransport handler dispatching per-port `get_pending_escalations`.
-
-    ``responses`` maps port → the value that port's escalation server returns
-    (normally a ``list[dict]``).  ``fail_ports`` raise ``httpx.ConnectError``;
-    ``slow_ports`` sleep first so the per-call timeout path can be driven.
-    Every tools/call is recorded in ``tool_calls`` as ``(port, name, args)``.
-    """
-
-    def __init__(
-        self,
-        responses: dict[int, object] | None = None,
-        *,
-        fail_ports: set[int] | None = None,
-        slow_ports: dict[int, float] | None = None,
-    ):
-        self.responses: dict[int, object] = responses or {}
-        self.fail_ports = fail_ports or set()
-        self.slow_ports = slow_ports or {}
-        self.tool_calls: list[tuple[int, str, dict]] = []
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        port = request.url.port
-        assert port is not None
-        if port in self.fail_ports:
-            raise httpx.ConnectError('refused')
-        if port in self.slow_ports:
-            await asyncio.sleep(self.slow_ports[port])
-        body = json.loads(request.content)
-        method = body.get('method', '')
-        request_id = body.get('id', 1)
-        if method == 'initialize':
-            return _init_response(request_id)
-        if method.startswith('notifications/'):
-            return httpx.Response(202, headers={'mcp-session-id': 'test-session-id'})
-        params = body.get('params') or {}
-        self.tool_calls.append(
-            (port, params.get('name', ''), params.get('arguments') or {}),
-        )
-        return _tool_response(self.responses.get(port, []), request_id)
+def _pins_handler(responses: dict[int, object] | None = None, **knobs) -> PerPortMcpHandler:
+    """Escalation servers answering ``get_pending_escalations`` with fastmcp's framing."""
+    return PerPortMcpHandler(
+        replies=responses, default_reply=[], envelope=_tool_response, **knobs,
+    )
 
 
 class _ExplodingHandler:
@@ -1232,10 +1011,6 @@ class _ExplodingHandler:
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         self.called = True
         raise AssertionError(f'unexpected HTTP request to {request.url}')
-
-
-def _pins_urls(*ports: int) -> dict[str, str]:
-    return {f'proj{p}': f'http://127.0.0.1:{p}/mcp' for p in ports}
 
 
 def _rec(esc_id: str, **extra) -> dict:
@@ -1250,7 +1025,7 @@ class TestFetchPinsRecovery:
 
     @pytest.fixture(autouse=True)
     def _clean_sessions(self):
-        from dashboard.data.memory import reset_sessions
+        from dashboard.data.mcp_client import reset_sessions
         reset_sessions()
         yield
         reset_sessions()
@@ -1270,7 +1045,7 @@ class TestFetchPinsRecovery:
         """A successful read returns `{esc_id: pins_recovery}` per project."""
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({
+        handler = _pins_handler({
             8100: [
                 _rec('esc-a', pins_recovery=['3543']),
                 _rec('esc-b', pins_recovery=[]),
@@ -1279,7 +1054,7 @@ class TestFetchPinsRecovery:
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100, 8105))
+            result = await fetch_pins_recovery(client, escalation_urls(8100, 8105))
 
         assert set(result) == {'proj8100', 'proj8105'}
         assert result['proj8100'] == {'esc-a': ['3543'], 'esc-b': []}
@@ -1296,58 +1071,15 @@ class TestFetchPinsRecovery:
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({8100: [_rec('esc-a', pins_recovery=['3543'])]})
+        handler = _pins_handler({8100: [_rec('esc-a', pins_recovery=['3543'])]})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            await fetch_pins_recovery(client, _pins_urls(8100))
+            await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert len(handler.tool_calls) == 1, handler.tool_calls
         _port, name, args = handler.tool_calls[0]
         assert name == 'get_pending_escalations'
         assert args.get('compact') is True
-
-    async def test_per_call_budget_reaches_the_request_timeout_too(self):
-        """The probe's budget is threaded into `mcp_tool_call`, not only
-        into the surrounding `asyncio.wait_for`.
-
-        The two layers are complementary, not redundant — `mcp_tool_call`'s
-        docstring (dashboard/data/memory.py) is explicit: the per-request
-        value is handed to `client.post`, so it bounds connect/read/write
-        **and pool acquisition**.  That last one is why threading it matters.
-        With only the outer `wait_for`, a probe working to a 2.0s budget still
-        leaves the inner call on httpx's 10s default while it waits for a free
-        connection slot, so a saturated pool blows the poll cycle's budget by
-        5x before the outer timeout can even be observed by the transport.
-
-        The sibling this probe is modelled on, `task_runtime._probe_one`
-        (dashboard/data/task_runtime.py:53-58), passes BOTH; this is the seam
-        where the two must read identically.
-        """
-        from unittest.mock import AsyncMock, patch
-
-        from dashboard.data.escalations import fetch_pins_recovery
-
-        handler = _ExplodingHandler()  # every call is intercepted below
-        transport = httpx.MockTransport(handler)
-        stub = AsyncMock(return_value=[])
-        async with httpx.AsyncClient(transport=transport) as client:
-            with patch('dashboard.data.escalations.mcp_tool_call', stub):
-                await fetch_pins_recovery(
-                    client, _pins_urls(8100), per_call_timeout=2.0,
-                )
-
-        assert stub.await_count == 1, stub.await_args_list
-        call = stub.await_args
-        assert call is not None, 'mcp_tool_call was never awaited'
-        # Assert on the kwarg SPECIFICALLY.  Pinning the whole call signature
-        # would churn on any unrelated argument change without adding signal.
-        assert call.kwargs.get('timeout') == 2.0, (
-            'the per-call budget must reach mcp_tool_call so it bounds pool '
-            f'acquisition too; got kwargs={call.kwargs!r}'
-        )
-        # ...and the existing request shape is carried through unchanged.
-        assert call.args[2] == 'get_pending_escalations'
-        assert call.args[3] == {'compact': True}
 
     async def test_record_without_the_key_is_omitted_not_defaulted(self):
         """An older escalation server omits `pins_recovery` → omit the id.
@@ -1360,7 +1092,7 @@ class TestFetchPinsRecovery:
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({
+        handler = _pins_handler({
             8100: [
                 _rec('esc-old'),                            # pre-3543 server
                 _rec('esc-new', pins_recovery=['3543']),
@@ -1368,7 +1100,7 @@ class TestFetchPinsRecovery:
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         annotated = result['proj8100']
         assert annotated is not None  # a successful read, not the UNKNOWN state
@@ -1379,7 +1111,7 @@ class TestFetchPinsRecovery:
         """A malformed `pins_recovery` (not a list) is dropped, not coerced."""
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({
+        handler = _pins_handler({
             8100: [
                 _rec('esc-bad', pins_recovery='3543'),
                 _rec('esc-null', pins_recovery=None),
@@ -1388,24 +1120,24 @@ class TestFetchPinsRecovery:
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert result['proj8100'] == {'esc-ok': ['3543']}
 
     async def test_authoritative_empty_queue_maps_to_empty_dict(self):
         """Zero pending escalations is a SUCCESSFUL read → `{}`, never None.
 
-        FastMCP encodes an empty list as empty `content`, which the shared
-        `_extract_tool_result` collapses to `{}` — so this arrives as a dict
-        even though the tool returns a list.  It must still be distinguishable
-        from an unreachable project.
+        FastMCP encodes an empty list as empty `content` plus the wrap_result
+        `structuredContent {'result': []}`, which `shared.mcp_envelope.tool_payload`
+        reads back as `[]`.  It must still be distinguishable from an
+        unreachable project.
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({8100: []})
+        handler = _pins_handler({8100: []})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert result['proj8100'] is not None
         assert result['proj8100'] == {}
@@ -1414,10 +1146,10 @@ class TestFetchPinsRecovery:
         """An unreachable project is UNKNOWN (None), not "nothing pins" (`{}`)."""
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler(fail_ports={8102})
+        handler = _pins_handler(fail_ports={8102})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8102))
+            result = await fetch_pins_recovery(client, escalation_urls(8102))
 
         assert 'proj8102' in result
         assert result['proj8102'] is None
@@ -1433,14 +1165,14 @@ class TestFetchPinsRecovery:
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler(
+        handler = _pins_handler(
             {8100: [_rec('esc-a', pins_recovery=['3543'])], 8105: []},
             slow_ports={8105: 0.5},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await fetch_pins_recovery(
-                client, _pins_urls(8100, 8105), per_call_timeout=0.05,
+                client, escalation_urls(8100, 8105), per_call_timeout=0.05,
             )
 
         assert result['proj8100'] == {'esc-a': ['3543']}
@@ -1450,16 +1182,15 @@ class TestFetchPinsRecovery:
         """A tool result that is a dict (error envelope) is UNKNOWN, not empty.
 
         The tool's contract is `list[dict]`; anything else means the call did
-        not deliver the annotation.  The one exception — an EMPTY dict, which
-        is how FastMCP+`_extract_tool_result` render an authoritative empty
-        list — is covered by its own test above.
+        not deliver the annotation.  An authoritative empty list arrives as
+        `[]`, not as a dict, and is covered by its own test above.
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({8100: {'error': 'no escalation queue wired'}})
+        handler = _pins_handler({8100: {'error': 'no escalation queue wired'}})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert result['proj8100'] is None
 
@@ -1467,7 +1198,7 @@ class TestFetchPinsRecovery:
         """Per-project isolation: every configured label is always present."""
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler(
+        handler = _pins_handler(
             {
                 8100: [_rec('esc-a', pins_recovery=['3543'])],
                 8107: [],
@@ -1476,7 +1207,7 @@ class TestFetchPinsRecovery:
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100, 8102, 8107))
+            result = await fetch_pins_recovery(client, escalation_urls(8100, 8102, 8107))
 
         assert set(result) == {'proj8100', 'proj8102', 'proj8107'}
         assert result['proj8100'] == {'esc-a': ['3543']}
@@ -1484,51 +1215,29 @@ class TestFetchPinsRecovery:
         assert result['proj8107'] == {}
 
     async def test_unanticipated_exception_sinks_only_its_own_project(self):
-        """An exception class the probe does NOT catch degrades one project.
+        """An exception outside the fan-out failure family degrades one project.
 
-        ``_fetch_pins_one`` catches the transport family it can anticipate
-        ((TimeoutError, httpx.HTTPError, OSError, ValueError)), but
         ``mcp_tool_call`` reaches ``McpSession.call_tool``, whose failure modes
-        are not contractually narrowed to those.  If such an escape propagated
-        out of the gather, app.py's outer ``except Exception`` would blank the
-        annotation for EVERY project at once — the fleet-wide collapse this
-        per-project fan-out exists to prevent.  A RuntimeError stands in for
-        the whole unanticipated class.
+        are not contractually narrowed. Had such an escape propagated, app.py's
+        outer ``except Exception`` would blank the annotation for EVERY project
+        at once. A RuntimeError stands in for the whole unanticipated class.
         """
-        from unittest.mock import patch
-
         from dashboard.data.escalations import fetch_pins_recovery
 
-        async def _mcp(_client, base_url, _tool, _args, **_kwargs):
-            # **_kwargs absorbs the per-request `timeout=` the probe threads
-            # through; this test is about exception isolation, not the call
-            # shape (which test_per_call_budget_reaches_the_request_timeout_too
-            # pins).
-            if '8102' in base_url:
-                raise RuntimeError('session state went sideways')
-            return [_rec('esc-a', pins_recovery=['3543'])]
-
-        handler = _ExplodingHandler()  # every call is intercepted below
+        records = [_rec('esc-a', pins_recovery=['3543'])]
+        handler = _pins_handler(
+            {8100: records, 8107: records},
+            raise_ports={8102: RuntimeError('session state went sideways')},
+        )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            with patch(
-                'dashboard.data.escalations.mcp_tool_call', side_effect=_mcp,
-            ):
-                result = await fetch_pins_recovery(
-                    client, _pins_urls(8100, 8102, 8107),
-                )
+            result = await fetch_pins_recovery(client, escalation_urls(8100, 8102, 8107))
 
-        assert set(result) == {'proj8100', 'proj8102', 'proj8107'}, (
-            'every configured label must still be present; got '
-            f'{sorted(result)!r}'
-        )
+        assert set(result) == {'proj8100', 'proj8102', 'proj8107'}
         assert result['proj8102'] is None, (
             'the raising project degrades to UNKNOWN, not to an empty map'
         )
-        assert result['proj8100'] == {'esc-a': ['3543']}, (
-            "a sibling's unanticipated exception must not blank this "
-            f"project's annotation; got {result['proj8100']!r}"
-        )
+        assert result['proj8100'] == {'esc-a': ['3543']}
         assert result['proj8107'] == {'esc-a': ['3543']}
 
     async def test_records_that_are_not_dicts_do_not_raise(self):
@@ -1539,11 +1248,44 @@ class TestFetchPinsRecovery:
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({
+        handler = _pins_handler({
             8100: ['not-a-record', None, _rec('esc-ok', pins_recovery=['3543']), {}],
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert result['proj8100'] == {'esc-ok': ['3543']}
+
+
+class TestProjectPinsRecovery:
+    """``project_pins_recovery(reply)``: one reply's ``{esc_id: [task_ids]}``."""
+
+    def test_compact_records_map_id_to_task_ids(self):
+        from dashboard.data.escalations import project_pins_recovery
+
+        assert project_pins_recovery([
+            _rec('esc-a', pins_recovery=['3543']),
+            _rec('esc-b', pins_recovery=[]),
+        ]) == {'esc-a': ['3543'], 'esc-b': []}
+
+    def test_unreadable_records_are_dropped_never_defaulted(self):
+        from dashboard.data.escalations import project_pins_recovery
+
+        assert project_pins_recovery([
+            _rec('esc-old'),
+            _rec('esc-bad', pins_recovery='3543'),
+            'not-a-record',
+            _rec('esc-ok', pins_recovery=['3543']),
+        ]) == {'esc-ok': ['3543']}
+
+    def test_an_empty_list_is_an_authoritative_empty_map(self):
+        from dashboard.data.escalations import project_pins_recovery
+
+        assert project_pins_recovery([]) == {}
+
+    def test_an_error_envelope_is_refused(self):
+        from dashboard.data.escalations import project_pins_recovery
+
+        with pytest.raises(ValueError, match='dict'):
+            project_pins_recovery({'error': 'no escalation queue wired'})

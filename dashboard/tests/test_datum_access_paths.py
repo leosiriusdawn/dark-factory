@@ -2,11 +2,14 @@
 
 ``plans/dashboard-one-datum-one-path-prd.md`` decision 17(b) replaces token
 greps with one executed check: ``fetch_tasks``, ``fetch_task_page``,
-``fetch_statuses`` and ``fetch_task`` are used only where an
-:class:`AccessGrant` below says so, and the one named exemption is
-``app.py::_fanout_probe_completion``. The apparatus — a finder, fixture tests
+``fetch_statuses``, ``fetch_status_counts``, ``fetch_task`` and
+``fetch_metadata_projection`` are used
+only where an :class:`AccessGrant` below says so, and the one named exemption
+is ``api/health.py::traverse_task_read``. The apparatus — a finder, fixture tests
 of its matcher, then acceptance tests over a scan set that fails loudly — is
-``test_clock_discipline.py``'s.
+``test_clock_discipline.py``'s. A second vocabulary, runs.db's per-landing quality
+sources named in SQL text plus the shared producer's reads, is guarded the same way
+under :data:`_QUALITY_GRANTS` (``plans/quality-dashboard-prd.md`` decisions 14 and 15).
 
 The old-path census (sketch #14) follows in the same shape: :data:`_RETIRED`
 is one typed table of the paths PRD decision 16 deleted, each kind checked by
@@ -17,7 +20,9 @@ every served script for window exports, or calling the route.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
+import re
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -27,13 +32,23 @@ from typing import Any, TypeVar
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
-from _dashboard_helpers import ScriptTagCollector, node_path
+import pytest
+import shared.runs_read.flake
+import shared.runs_read.merge_lane
+import shared.runs_read.quality
+from _dashboard_helpers import node_path
+from _jsx_source_helpers import ScriptTagCollector
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # The finder
 # ---------------------------------------------------------------------------
 
-GUARDED = frozenset({'fetch_tasks', 'fetch_task_page', 'fetch_statuses', 'fetch_task'})
+GUARDED = frozenset({
+    'fetch_tasks', 'fetch_task_page', 'fetch_statuses', 'fetch_status_counts',
+    'fetch_task', 'fetch_metadata_projection',
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,9 +295,19 @@ _MIN_SCANNED_MODULES = 40
 _GRANTS: tuple[AccessGrant, ...] = (
     AccessGrant(
         'data/task_snapshot.py', None,
-        frozenset({'fetch_tasks', 'fetch_statuses', 'fetch_task_page'}),
+        frozenset({'fetch_tasks', 'fetch_status_counts', 'fetch_statuses', 'fetch_task_page'}),
         'the snapshot unit and its on-demand terminal window ARE the census '
         'and row access implementation',
+    ),
+    AccessGrant(
+        'data/prd_population.py', None, frozenset({'fetch_statuses'}),
+        "the PRD population's one confirmation read, of the open ids lineage "
+        'recorded that the snapshot unit does not carry (task 9310 ruling esc-9310-2)',
+    ),
+    AccessGrant(
+        'data/task_lineage.py', None, frozenset({'fetch_metadata_projection'}),
+        'the lineage index is the one access implementation of the projected '
+        'task read (PRD dashboard-prd-lanes §4.12, INV-12)',
     ),
     AccessGrant(
         'data/task_lookup.py', None, frozenset({'fetch_task'}),
@@ -290,7 +315,7 @@ _GRANTS: tuple[AccessGrant, ...] = (
         'decision 12)',
     ),
     AccessGrant(
-        'app.py', '_fanout_probe_completion', frozenset({'fetch_task_page'}),
+        'api/health.py', 'traverse_task_read', frozenset({'fetch_task_page'}),
         'the /healthz MCP fan-out liveness probe reads raw and uncached by '
         'design: a stored value would mask the wedge it detects (PRD '
         'decision 17). It reads one row of the snapshot unit\'s row query '
@@ -314,7 +339,7 @@ def _scanned_modules() -> dict[str, Path]:
         f'only {len(modules)} modules found under {_PACKAGE_DIR} — fewer than '
         f'the {_MIN_SCANNED_MODULES} this guard was written against'
     )
-    missing = sorted({grant.module for grant in _GRANTS} - set(modules))
+    missing = sorted({grant.module for grant in (*_GRANTS, *_QUALITY_GRANTS)} - set(modules))
     assert not missing, f'granted module(s) missing from the scan: {missing}'
     return modules
 
@@ -356,11 +381,13 @@ def test_every_task_read_has_one_access_path():
     )
 
 
-def test_every_grant_is_exercised():
-    uses = _real_uses()
-    stale = [
+def _stale_grants(
+    grants: Iterable[AccessGrant], uses: Mapping[str, Sequence[AccessUse]],
+) -> list[str]:
+    """Each granted name no real use exercises, as ``module::scope name``."""
+    return [
         f'{grant.module}::{grant.scope or "<whole module>"} {name}'
-        for grant in _GRANTS
+        for grant in grants
         for name in sorted(grant.names)
         if not any(
             use.name == name and grant.excuses(module, use)
@@ -369,9 +396,406 @@ def test_every_grant_is_exercised():
         )
     ]
 
+
+def test_every_grant_is_exercised():
+    stale = _stale_grants(_GRANTS, _real_uses())
+
     assert not stale, (
         'grant(s) that excuse no real use — a stale grant silently widens the '
         'allowlist for whatever arrives next, so narrow or delete it:\n  '
+        + '\n  '.join(stale)
+    )
+
+
+# ---------------------------------------------------------------------------
+# The second vocabulary: runs.db's per-landing quality sources
+# ---------------------------------------------------------------------------
+
+GUARDED_QUALITY_SOURCES = frozenset({
+    'merge_finalized', 'train_merged', 'merge_blocked', 'review_completed', 'merge_verify',
+    'workflow_verify', 'flake_occurrence', 'flake_debt', 'flake_debt_due',
+})
+_READ_MODEL_MODULES = (shared.runs_read.quality, shared.runs_read.flake)
+"""The runs_read leaves whose constructors read per-landing quality sources (S22 D3)."""
+
+
+def _read_model_constructors() -> frozenset[str]:
+    """Every public function each read-model leaf defines, so a new constructor is guarded."""
+    return frozenset(
+        name
+        for module in _READ_MODEL_MODULES
+        for name, obj in vars(module).items()
+        if inspect.isfunction(obj) and obj.__module__ == module.__name__
+        and not name.startswith('_')
+    )
+
+
+_MERGE_LANE_QUALITY_READS = frozenset({
+    'train_lifecycle_events', 'train_throughput_counts', 'chain_telemetry_in_window',
+})
+"""The shared/src/shared/runs_read/merge_lane.py constructors that read train_merged,
+merge_verify or merge_finalized. Its other constructors read only merge_attempt, which is
+no quality source, so the module is not a whole read-model leaf."""
+
+
+GUARDED_QUALITY_READS = frozenset({
+    'landings', 'rows_for', 'recorded_landing_keys', 'recorded_landing_instants',
+}) | _read_model_constructors() | _MERGE_LANE_QUALITY_READS
+
+
+def test_every_guarded_merge_lane_read_is_a_public_function_of_that_module():
+    """A rename in merge_lane.py cannot silently unguard its quality reads."""
+    module = shared.runs_read.merge_lane
+    public = {
+        name for name, obj in vars(module).items()
+        if inspect.isfunction(obj) and obj.__module__ == module.__name__ and not name.startswith('_')
+    }
+    assert not _MERGE_LANE_QUALITY_READS - public, sorted(_MERGE_LANE_QUALITY_READS - public)
+
+
+_QUALITY_SOURCE_WORD = re.compile(r'\b(' + '|'.join(sorted(GUARDED_QUALITY_SOURCES)) + r')\b')
+_PRODUCER_PACKAGE = 'shared.quality_series'
+
+
+_PRODUCER_DIR = Path(__file__).resolve().parents[2] / 'shared' / 'src' / 'shared' / 'quality_series'
+
+
+def _producer_modules() -> frozenset[str]:
+    """The producer package, every module in it, the read-model leaves and merge_lane, as an import names them."""
+    stems = {path.stem for path in _PRODUCER_DIR.glob('*.py')} - {'__init__'}
+    assert {'landings', 'rows'} <= stems, f'the producer modules are not under {_PRODUCER_DIR}'
+    return frozenset({
+        _PRODUCER_PACKAGE,
+        *(f'{_PRODUCER_PACKAGE}.{stem}' for stem in stems),
+        *(module.__name__ for module in _READ_MODEL_MODULES),
+        shared.runs_read.merge_lane.__name__,
+    })
+
+
+_PRODUCER_MODULES = _producer_modules()
+
+
+def _dotted(node: ast.expr) -> str | None:
+    """``a.b.c`` for a chain of attributes on a name; None for anything else."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value)
+        return None if base is None else f'{base}.{node.attr}'
+    return None
+
+
+class _QualityUseFinder(_UseFinder):
+    """Collects each quality source a non-docstring string names, and Loads of imported reads,
+    whether imported by name or reached as an attribute of a producer module an import binds."""
+
+    def __init__(
+        self, aliases: Mapping[str, str], bindings: Mapping[str, str], docstrings: frozenset[int],
+    ) -> None:
+        super().__init__(aliases)
+        self._bindings = bindings
+        self._docstrings = docstrings
+
+    def _module_of(self, node: ast.expr) -> str | None:
+        dotted = _dotted(node)
+        if dotted is None:
+            return None
+        head, _, rest = dotted.partition('.')
+        bound = self._bindings.get(head)
+        if bound is None:
+            return None
+        return f'{bound}.{rest}' if rest else bound
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if (isinstance(node.ctx, ast.Load) and node.attr in GUARDED_QUALITY_READS
+                and self._module_of(node.value) in _PRODUCER_MODULES):
+            self._record(node, node.attr)
+            return
+        self.generic_visit(node)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str) and id(node) not in self._docstrings:
+            for name in sorted(set(_QUALITY_SOURCE_WORD.findall(node.value))):
+                self._record(node, name)
+
+
+def _docstring_ids(tree: ast.Module) -> frozenset[int]:
+    owners = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    return frozenset(
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, owners) and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+    )
+
+
+def _import_bindings(tree: ast.Module) -> dict[str, str]:
+    """Each name an import binds, mapped to the dotted path it names (``import a.b`` binds ``a``)."""
+    bindings: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname is None:
+                    head = alias.name.partition('.')[0]
+                    bindings[head] = head
+                else:
+                    bindings[alias.asname] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module is not None and not node.level:
+            for alias in node.names:
+                bindings[alias.asname or alias.name] = f'{node.module}.{alias.name}'
+    return bindings
+
+
+def find_quality_source_uses(source: str) -> list[AccessUse]:
+    """Every quality source named in a string constant that is not a docstring (one use per
+    source per constant, whole words only), and every Load of a read the shared producer
+    exports: imported by name (reported under its imported name) or reached as an attribute of
+    a producer module (the package, its modules, or a read-model leaf) that an import binds."""
+    tree = ast.parse(source)
+    aliases = {
+        alias.asname or alias.name: alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module is not None
+        and node.module in _PRODUCER_MODULES
+        for alias in node.names
+        if alias.name in GUARDED_QUALITY_READS
+    }
+    finder = _QualityUseFinder(aliases, _import_bindings(tree), _docstring_ids(tree))
+    finder.visit(tree)
+    return finder.uses
+
+
+_MERGE_QUEUE_TRAINS = (
+    "the merge-queue tab's train listing and train throughput over its look-back window: "
+    'a merge-queue fact, not a per-landing quality fact'
+)
+
+_MERGE_QUEUE_CHAINS = (
+    "the Merge tab's Deep chains card summarises the window's merge_verify and merge_finalized "
+    'payloads through shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window; '
+    'that is deep-chain telemetry, a merge-queue fact and not a per-landing quality fact '
+    '(task 10621)'
+)
+
+_QUALITY_GRANTS: tuple[AccessGrant, ...] = (
+    AccessGrant(
+        'data/quality_series.py', None,
+        frozenset({'merge_blocked', 'merge_verify', 'review_completed', 'flake_occurrence',
+                   'recorded_landing_keys'}),
+        'the one access implementation of per-landing quality facts: its rules name their '
+        'sources and it counts recorded landings not yet sampled (plans/quality-dashboard-prd.md '
+        'decisions 14, 15, 22)',
+    ),
+    AccessGrant(
+        'data/quality_sampler.py', '_measure_root', frozenset({'landings', 'rows_for'}),
+        'the producer that turns runs.db and git into quality.db rows (decision 14)',
+    ),
+    AccessGrant('data/merge_queue.py', 'recent_train_events',
+                frozenset({'train_lifecycle_events'}), _MERGE_QUEUE_TRAINS),
+    AccessGrant('data/merge_queue.py', 'train_throughput_stats',
+                frozenset({'train_throughput_counts'}), _MERGE_QUEUE_TRAINS),
+    AccessGrant(
+        'data/merge_queue.py', '_landing_instants', frozenset({'recorded_landing_instants'}),
+        "the Merge tab's landing-throughput rate counts the landings recorded in its window "
+        'through the shared landing read, the one landing definition (task 10620)',
+    ),
+    AccessGrant('data/merge_queue.py', 'chains_in_window',
+                frozenset({'chain_telemetry_in_window'}), _MERGE_QUEUE_CHAINS),
+)
+
+
+def test_a_sql_constant_naming_a_quality_source_is_a_use():
+    source = (
+        'def recent(conn):\n'
+        "    return conn.execute(\"SELECT data FROM events WHERE event_type = 'train_merged'\")\n"
+    )
+    assert find_quality_source_uses(source) == [AccessUse(2, 'recent', 'train_merged')]
+
+
+def test_an_implicitly_concatenated_sql_string_is_one_use_per_named_source():
+    source = (
+        'class Q:\n'
+        '    def q(self):\n'
+        '        return (\n'
+        "            \"SELECT 1 FROM events WHERE event_type IN ('merge_finalized',\"\n"
+        "            \" 'train_merged') AND kind != 'merge_finalized'\"\n"
+        '        )\n'
+    )
+    assert find_quality_source_uses(source) == [
+        AccessUse(4, 'Q.q', 'merge_finalized'),
+        AccessUse(4, 'Q.q', 'train_merged'),
+    ]
+
+
+def test_docstrings_and_comments_naming_a_source_are_not_uses():
+    source = (
+        '"""Module docstring naming merge_finalized."""\n'
+        '# a comment naming train_merged\n'
+        'class C:\n'
+        '    """Reads review_completed, says the docstring."""\n'
+        '    def m(self):\n'
+        '        """And flake_occurrence."""\n'
+        '        return 1\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
+def test_a_source_is_matched_as_a_whole_word():
+    source = (
+        "DUE = 'flake_debt_due'\n"
+        "COLUMNS = 'SELECT flake_confirmed FROM t WHERE category = \"post_merge_verify\"'\n"
+    )
+    assert find_quality_source_uses(source) == [AccessUse(1, '<module>', 'flake_debt_due')]
+
+
+def test_a_read_imported_from_the_shared_producer_is_a_use_under_its_name():
+    source = (
+        'from shared.quality_series.landings import landings as L\n'
+        'from shared.quality_series.rows import rows_for\n'
+        'def tick(conn, root):\n'
+        '    return rows_for(L(conn, root, None), conn, root, 1.0)\n'
+    )
+    assert find_quality_source_uses(source) == [
+        AccessUse(4, 'tick', 'rows_for'),
+        AccessUse(4, 'tick', 'landings'),
+    ]
+
+
+def test_a_read_reached_through_an_aliased_producer_module_is_a_use():
+    source = (
+        'import shared.quality_series.landings as ql\n'
+        'from shared.quality_series import rows as qr\n'
+        'def tick(c, root):\n'
+        '    keys = ql.recorded_landing_keys(c, recorded_after=None)\n'
+        '    return qr.rows_for(keys, c, root, 1.0)\n'
+    )
+    assert find_quality_source_uses(source) == [
+        AccessUse(4, 'tick', 'recorded_landing_keys'),
+        AccessUse(5, 'tick', 'rows_for'),
+    ]
+
+
+def test_a_read_reached_through_a_dotted_producer_module_path_is_one_use():
+    source = (
+        'import shared.quality_series.landings\n'
+        'from shared import quality_series\n'
+        'def tick(c, root):\n'
+        '    shared.quality_series.landings.recorded_landing_keys(c, recorded_after=None)\n'
+        '    return quality_series.landings.landings(c, root, None)\n'
+    )
+    assert find_quality_source_uses(source) == [
+        AccessUse(4, 'tick', 'recorded_landing_keys'),
+        AccessUse(5, 'tick', 'landings'),
+    ]
+
+
+def test_a_read_named_attribute_of_another_module_is_not_a_use():
+    source = (
+        'import elsewhere.landings as el\n'
+        'from shared.quality_series.landings import GitCrossCheck\n'
+        'def f(c):\n'
+        '    return el.recorded_landing_keys(c), GitCrossCheck.landings\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
+def test_a_local_or_attribute_named_like_a_read_is_not_a_use():
+    source = (
+        'from elsewhere import rows_for\n'
+        'def f(batch):\n'
+        '    landings = batch.landings\n'
+        '    return rows_for(landings)\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
+def test_a_read_model_quality_constructor_imported_by_name_is_a_use():
+    source = (
+        'from shared.runs_read.quality import done_merge_landings\n'
+        'def tick(conn):\n'
+        '    return done_merge_landings()\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'done_merge_landings')]
+
+
+def test_a_read_model_flake_constructor_reached_through_an_aliased_module_is_a_use():
+    source = (
+        'from shared.runs_read import flake as rf\n'
+        'def tick(ids):\n'
+        '    return rf.flake_verdicts(ids)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'flake_verdicts')]
+
+
+def test_a_read_model_constructor_reached_through_its_dotted_module_path_is_one_use():
+    source = (
+        'import shared.runs_read.quality\n'
+        'def tick(ids):\n'
+        '    return shared.runs_read.quality.review_results(ids)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'review_results')]
+
+
+def test_a_merge_lane_quality_constructor_imported_by_name_is_a_use():
+    source = (
+        'from shared.runs_read.merge_lane import train_lifecycle_events\n'
+        'def recent(store):\n'
+        '    return train_lifecycle_events(since=store.since)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'recent', 'train_lifecycle_events')]
+
+
+def test_a_merge_lane_read_of_merge_attempts_only_is_not_a_use():
+    source = (
+        'from shared.runs_read.merge_lane import merge_attempts_in_window\n'
+        'def attempts(store):\n'
+        '    return merge_attempts_in_window(since=store.since)\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
+def test_a_read_model_name_from_another_module_is_not_a_use():
+    source = (
+        'from shared.runs_read.events import done_merge_landings\n'
+        'from elsewhere import flake_verdicts\n'
+        'import shared.runs_read.events as ev\n'
+        'def f(ids):\n'
+        '    return done_merge_landings(), flake_verdicts(ids), ev.review_results(ids)\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
+def _real_quality_uses() -> dict[str, list[AccessUse]]:
+    return {
+        module: find_quality_source_uses(path.read_text())
+        for module, path in _scanned_modules().items()
+    }
+
+
+def test_every_quality_source_has_one_access_path():
+    found = violations(_real_quality_uses(), _QUALITY_GRANTS)
+
+    assert not found, (
+        'A per-landing quality source is read outside its access path. Per-landing quality '
+        'facts are served by data/quality_series.py and produced by data/quality_sampler.py '
+        '(plans/quality-dashboard-prd.md decisions 14, 15 and 22); read through them, or '
+        'record why this is a different datum in a grant:\n'
+        + '\n'.join(
+            f'  {module}:{use.line} {use.qualname} {use.name} — would need '
+            f'AccessGrant({module!r}, {use.qualname!r}, '
+            f'frozenset({{{use.name!r}}}), reason=...)'
+            for module, use in found
+        )
+    )
+
+
+def test_every_quality_grant_is_exercised():
+    stale = _stale_grants(_QUALITY_GRANTS, _real_quality_uses())
+
+    assert not stale, (
+        'quality grant(s) that excuse no real use — narrow or delete them:\n  '
         + '\n  '.join(stale)
     )
 
@@ -452,6 +876,7 @@ def client_bindings(sources: Mapping[str, str]) -> dict[str, list[str]]:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.large
 def test_client_bindings_reports_only_top_level_names():
     source = (
         'function TopFn() {\n'
@@ -496,6 +921,14 @@ _RETIRED: tuple[RetiredServedAsset | RetiredClientBinding | RetiredWireKey, ...]
         'DF_TASK_STATUS_COUNTS',
         "PRD decision 16: task_status_counts.js's export",
     ),
+    *(
+        RetiredClientBinding(
+            name,
+            'task 10621: the speculative hit rate measured adjacent speculation, '
+            'not chains; the Deep chains card replaces it',
+        )
+        for name in ('speculativeOver', 'projectSpeculative', 'hitRateText')
+    ),
     RetiredWireKey(
         '/api/v2/dashboard/orchestrators', 'summary',
         'PRD decision 16: discovery measures no task count, so it claims none',
@@ -525,6 +958,7 @@ def test_no_retired_asset_is_served_or_loaded(client):
     assert not found, 'a retired asset is still served or loaded:\n' + '\n'.join(found)
 
 
+@pytest.mark.large
 def test_no_served_script_binds_a_retired_client_name(client):
     served = {}
     for path in local_script_paths(client.get('/static/redux/index.html').text):

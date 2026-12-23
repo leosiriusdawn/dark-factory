@@ -8,14 +8,16 @@ scheduler-override state. When a task's override is consumed (task dispatched
 out of the live override table but its "task N has boost/TTL/pin override"
 edge silently persists as a stale valid_at edge until a human catches it
 (this required TWO one-time manual backfills — run 2d59c7de, finding
-3852bd07). This module adds a small deterministic post-processor mirroring
-task 2613's stale_status_snapshot_edge_sweep: enumerate valid edges,
+3852bd07). This module adds a small deterministic post-processor in the
+shape task 2613's sweep set: enumerate valid edges,
 lexically extract each edge's single subject task_id, read LIVE override
 state directly from scheduler_overrides.db (the full table, not
 get_pin_queue's pinned=1 projection), and invalidate any edge whose task is
 absent from the live table OR whose (TTL) edge's live ttl_until has elapsed.
 
 Covers:
+- flatten_dedup_edges: pure flatten + dedup of the backend's per-entity
+  edge grouping.
 - extract_priority_override_task_id: pure lexical extractor — returns the
   single subject task_id a priority-override edge asserts, gated on the
   "priority override" phrase; None when the gate fails or the fact has no
@@ -23,6 +25,9 @@ Covers:
 - is_ttl_override_fact: pure classifier — True iff BOTH the "priority
   override" phrase AND a "TTL" token are present (either order,
   separator-tolerant).
+- asserts_override_absence: pure classifier — True iff the fact reports that
+  an override was cleared, ended or is absent; such a fact is never a sweep
+  candidate.
 - select_stale_priority_override_edges: pure decision core — selects edges
   whose task is absent from the live override map, or whose TTL edge's live
   ttl_until has elapsed.
@@ -35,13 +40,14 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import complete_paged_read, incomplete_paged_read
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_CENSUS_UNAVAILABLE,
@@ -52,83 +58,106 @@ from fused_memory.backends.graphiti_client import (
 from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
+    asserts_override_absence,
     extract_priority_override_task_id,
+    flatten_dedup_edges,
     is_ttl_override_fact,
     read_live_override_state,
     select_stale_priority_override_edges,
     sweep_stale_priority_override_edges,
 )
 
+pytestmark = pytest.mark.medium
+
+
+# --------------------------------------------------------------------------- #
+# flatten_dedup_edges
+# --------------------------------------------------------------------------- #
+
+
+class TestFlattenDedupEdges:
+    """flatten_dedup_edges(grouped) flattens get_all_valid_edges' dict[entity_uuid,
+    list[EdgeDict]] shape into a flat list, deduped by edge['uuid'] — the backend
+    double-attributes each directed edge under both its source and target entity.
+    """
+
+    def test_double_attributed_edge_yields_once(self):
+        """An edge uuid appearing under two entity uuids (double-attribution) is
+        returned exactly once."""
+        edge = {'uuid': 'edge-1', 'fact': 'Task 142 is an active pending task', 'name': ''}
+        grouped = {
+            'entity-a': [edge],
+            'entity-b': [edge],
+        }
+
+        result = flatten_dedup_edges(grouped)
+
+        assert result == [edge], f'Expected the double-attributed edge exactly once, got {result!r}'
+
+    def test_multiple_distinct_edges_all_preserved(self):
+        """Distinct edge uuids across entities are all preserved."""
+        edge1 = {'uuid': 'edge-1', 'fact': 'Task 142 is an active pending task', 'name': ''}
+        edge2 = {'uuid': 'edge-2', 'fact': 'Task 148 is in-progress', 'name': ''}
+        grouped = {
+            'entity-a': [edge1],
+            'entity-b': [edge2],
+        }
+
+        result = flatten_dedup_edges(grouped)
+
+        assert result == [edge1, edge2], f'Expected both distinct edges preserved, got {result!r}'
+
+    def test_empty_dict_yields_empty_list(self):
+        """An empty grouped dict yields []."""
+        assert flatten_dedup_edges({}) == []
+
+    def test_result_elements_retain_uuid_fact_name_keys(self):
+        """Flattened elements retain their original uuid/fact/name keys unmodified."""
+        edge = {'uuid': 'edge-1', 'fact': 'Task 142 is an active pending task', 'name': 'orchestrator'}
+        grouped = {'entity-a': [edge]}
+
+        result = flatten_dedup_edges(grouped)
+
+        assert result[0]['uuid'] == 'edge-1'
+        assert result[0]['fact'] == 'Task 142 is an active pending task'
+        assert result[0]['name'] == 'orchestrator'
+
 
 def _make_memory_service() -> MagicMock:
     """MagicMock memory_service with an AsyncMock
-    .graphiti.enumerate_all_valid_edges and .update_edge (mirrors
-    test_stale_status_snapshot_edge_sweep.py's _make_memory_service)."""
+    .enumerate_valid_edges and .update_edge."""
     memory_service = MagicMock()
-    memory_service.graphiti = MagicMock()
-    memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory_service.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     memory_service.update_edge = AsyncMock()
     return memory_service
 
-# Full scheduler_overrides.db schema (mirrors server/tools.py::_OVERRIDE_SCHEMA)
-# so the real-DB reader test exercises read_live_override_state against a
-# faithful table, not a trimmed stand-in.
-_OVERRIDE_SCHEMA_DDL = """
-CREATE TABLE overrides (
-    project_root  TEXT NOT NULL,
-    task_id       TEXT NOT NULL,
-    boost_tier    TEXT,
-    pinned        INTEGER NOT NULL DEFAULT 0,
-    pin_order     INTEGER,
-    reserve_now   INTEGER NOT NULL DEFAULT 0,
-    ttl_until     TEXT,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
-    PRIMARY KEY (project_root, task_id)
-);
-"""
-
-
 def _seed_overrides_db(project_root: Path, rows: list[dict]) -> None:
-    """Create data/orchestrator/scheduler_overrides.db under *project_root*
-    and INSERT *rows* via raw sqlite (each dict supplies the override
-    columns; project_root/created_at/updated_at are filled in).
+    """Write *rows* into the scheduler_overrides.db under *project_root* through
+    the real ``OverrideStore`` (each dict supplies the override columns).
 
-    The project_root COLUMN is stored under the RESOLVED path
-    (``str(Path(project_root).resolve())``), mirroring the production write
-    path — ``set_task_priority_override`` funnels project_root through
-    ``resolve_main_checkout`` before persisting each row. This keeps the seed
-    key aligned with ``read_live_override_state``'s matching normalization
-    regardless of how the root is spelled (trailing slash, ``..`` segment) or
-    whether the temp root sits under a symlinked ``/tmp``."""
-    db_path = project_root / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    Rows are keyed under the RESOLVED path (``str(Path(project_root).resolve())``),
+    mirroring the production write path — ``set_task_priority_override``
+    funnels project_root through ``resolve_main_checkout`` before persisting
+    each row. This keeps the seed key aligned with ``read_live_override_state``'s
+    matching normalization regardless of how the root is spelled (trailing
+    slash, ``..`` segment) or whether the temp root sits under a symlinked
+    ``/tmp``."""
+    store = OverrideStore(scheduler_overrides_db(project_root))
     resolved_root = str(Path(project_root).resolve())
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.executescript(_OVERRIDE_SCHEMA_DDL)
-        for r in rows:
-            conn.execute(
-                'INSERT INTO overrides (project_root, task_id, boost_tier, pinned, '
-                'pin_order, reserve_now, ttl_until, created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (
-                    resolved_root,
-                    r['task_id'],
-                    r.get('boost_tier'),
-                    r.get('pinned', 0),
-                    r.get('pin_order'),
-                    r.get('reserve_now', 0),
-                    r.get('ttl_until'),
-                    '2026-07-19T00:00:00+00:00',
-                    '2026-07-19T00:00:00+00:00',
-                ),
-            )
-        conn.commit()
-    finally:
-        conn.close()
+    for r in rows:
+        ttl = r.get('ttl_until')
+        store.set_override(
+            resolved_root,
+            r['task_id'],
+            boost_tier=r.get('boost_tier'),
+            pinned=True if r.get('pinned') else None,
+            pin_order=r.get('pin_order'),
+            reserve_now=bool(r['reserve_now']) if 'reserve_now' in r else None,
+            ttl_until=datetime.fromisoformat(ttl) if ttl else None,
+        )
+
 
 _NOW = datetime(2026, 7, 19, 12, 0, tzinfo=UTC)
 _PAST = _NOW - timedelta(hours=1)
@@ -149,6 +178,48 @@ def _ttl_edge(uuid: str = 'edge-ttl-4940') -> dict:
         'fact': 'Task 4940 priority override with a TTL of 3600s',
         'name': '',
     }
+
+
+# The exact phrasings the pre-task-3853 override audit wrote on a clear, then
+# LLM paraphrases of the same event as Graphiti extraction renders them.
+_OVERRIDE_ABSENCE_FACTS = (
+    'Cleared all priority override(s) for task 4880',
+    'Cleared boost_tier priority override(s) for task 4880',
+    'The priority override for task 4880 was cleared.',
+    'Task 4880 no longer has a priority override.',
+    "Task 4880's priority override expired.",
+    'The priority override for task 4880 was removed.',
+    'Task 4880 is not pinned; its priority override is absent.',
+)
+
+# Live reify specimen: edge 0d3eb1e7, from episode 'Cleared all priority
+# override(s) for task 4880'; the over-match was filed as task 4074.
+_REIFY_CLEARED_SPECIMEN = 'All priority overrides for task 4880 have been cleared.'
+
+_OVERRIDE_STATE_FACTS = (
+    "Set priority override for task 5166: {'boost_tier': 'high'}",
+    'Task 4079 priority override pin order 3',
+    'Task 4940 priority override with a TTL of 3600s',
+)
+
+
+class TestAssertsOverrideAbsence:
+    """asserts_override_absence(fact) is True iff *fact* reports that an
+    override was cleared, ended or is absent. Such a fact stays true once the
+    task leaves the live overrides table, so the sweep's absence arm would
+    retire a correct record if it were ever a candidate.
+    """
+
+    @pytest.mark.parametrize('fact', (*_OVERRIDE_ABSENCE_FACTS, _REIFY_CLEARED_SPECIMEN))
+    def test_clear_and_absence_phrasings_are_recognised(self, fact):
+        assert asserts_override_absence(fact) is True
+
+    @pytest.mark.parametrize('fact', _OVERRIDE_STATE_FACTS)
+    def test_state_asserting_facts_are_not_absence(self, fact):
+        assert asserts_override_absence(fact) is False
+
+    def test_empty_fact_is_not_absence(self):
+        assert asserts_override_absence('') is False
 
 
 class TestExtractPriorityOverrideTaskId:
@@ -266,6 +337,15 @@ class TestExtractPriorityOverrideTaskId:
             == 5166
         )
 
+    @pytest.mark.parametrize(
+        'fact', (*_OVERRIDE_ABSENCE_FACTS, _REIFY_CLEARED_SPECIMEN),
+    )
+    def test_override_absence_fact_has_no_subject(self, fact):
+        """A fact reporting the override is gone asserts no override, so it
+        has no subject and is never a candidate. The plural reify specimen
+        stays None even if the gate is ever widened to 'overrides'."""
+        assert extract_priority_override_task_id(fact) is None
+
 
 # --------------------------------------------------------------------------- #
 # is_ttl_override_fact
@@ -275,7 +355,7 @@ class TestExtractPriorityOverrideTaskId:
 class TestIsTtlOverrideFact:
     """is_ttl_override_fact(fact) is True iff BOTH the "priority override"
     phrase AND a "TTL" token are present (either order, separator-tolerant),
-    mirroring memory_service._PRIORITY_OVERRIDE_TTL_FACT_RE. Requiring both
+    mirroring episode_identity._PRIORITY_OVERRIDE_TTL_FACT_RE. Requiring both
     tokens keeps this classifier scoped to the genuinely single-valued TTL
     scalar (never a boost/pin edge, never a bare-TTL non-override fact).
     """
@@ -390,6 +470,20 @@ class TestSelectStalePriorityOverrideEdges:
         result = select_stale_priority_override_edges([edge], {}, now=_NOW)
         assert len(result) == 1
         assert result[0]['uuid'] == 'edge-carries-uuid'
+
+    def test_absence_retires_the_state_fact_but_never_the_clear_fact(self):
+        """With task 5166 absent from the live map, its 'Set' edge is stale,
+        while the edge reporting the clear is exactly what absence confirms."""
+        set_edge = _boost_edge()
+        cleared_edge = {
+            'uuid': 'edge-cleared-5166',
+            'fact': 'Cleared all priority override(s) for task 5166',
+            'name': '',
+        }
+        result = select_stale_priority_override_edges(
+            [cleared_edge, set_edge], {}, now=_NOW,
+        )
+        assert result == [set_edge]
 
 
 # --------------------------------------------------------------------------- #
@@ -513,7 +607,7 @@ class TestReadLiveOverrideState:
 
 class TestSweepStalePriorityOverrideEdgesCore:
     """sweep_stale_priority_override_edges enumerates valid edges via
-    memory_service.graphiti.enumerate_all_valid_edges, reads live override state
+    memory_service.enumerate_valid_edges, reads live override state
     via
     the injected read_live, and invalidates only the edges
     select_stale_priority_override_edges identifies as stale.
@@ -538,7 +632,7 @@ class TestSweepStalePriorityOverrideEdgesCore:
             'fact': "Set priority override for task 999: {'boost_tier': 'high'}",
             'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [stale_edge, healthy_edge]},
                 complete_paged_read(rows_seen=2),
@@ -584,6 +678,43 @@ class TestSweepStalePriorityOverrideEdgesCore:
             f'the one stale edge selected+invalidated, got stats={stats!r}'
         )
 
+    @pytest.mark.asyncio
+    async def test_clear_facts_are_neither_candidates_nor_invalidated(self):
+        """A Set edge, a verbatim Cleared edge and a paraphrased cleared edge,
+        all for task 5166, with no live overrides: only the Set edge is a
+        candidate, and only it is invalidated."""
+        memory_service = _make_memory_service()
+        set_edge = _boost_edge(uuid='edge-set')
+        verbatim_cleared = {
+            'uuid': 'edge-cleared-verbatim',
+            'fact': 'Cleared all priority override(s) for task 5166',
+            'name': '',
+        }
+        paraphrased_cleared = {
+            'uuid': 'edge-cleared-paraphrase',
+            'fact': 'The priority override for task 5166 was cleared.',
+            'name': '',
+        }
+        memory_service.enumerate_valid_edges = AsyncMock(
+            return_value=(
+                {'entity-a': [set_edge, verbatim_cleared, paraphrased_cleared]},
+                complete_paged_read(rows_seen=3),
+            ),
+        )
+        read_live = AsyncMock(return_value={})
+
+        stats = await sweep_stale_priority_override_edges(
+            memory_service, 'test_project', '/tmp/reify',
+            run_id='run-1', read_live=read_live, now=_NOW,
+        )
+
+        memory_service.update_edge.assert_awaited_once()
+        assert memory_service.update_edge.await_args.args[0] == 'edge-set'
+        assert stats['scanned'] == 3
+        assert stats['candidate_edges'] == 1
+        assert stats['stale_selected'] == 1
+        assert stats['invalidated'] == 1
+
 
 def _boost_fact_edge(uuid: str, task_id: int) -> dict:
     return {
@@ -623,7 +754,7 @@ class TestSweepStalePriorityOverrideEdgesGuards:
             'enumeration_complete': None,
             'enumeration_incomplete_kind': None,
         }
-        memory_service.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        memory_service.enumerate_valid_edges.assert_not_awaited()
         read_live.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -633,7 +764,7 @@ class TestSweepStalePriorityOverrideEdgesGuards:
         """enumerate_all_valid_edges raises -> all-zero stats except errors=1, no
         raise, read_live/update_edge not awaited."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             side_effect=RuntimeError('transient read timeout'),
         )
         read_live = AsyncMock()
@@ -662,7 +793,7 @@ class TestSweepStalePriorityOverrideEdgesGuards:
         read_live never awaited and invalidated == 0."""
         memory_service = _make_memory_service()
         non_candidate = {'uuid': 'edge-x', 'fact': 'Task 5 is done', 'name': ''}
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [non_candidate]},
                 complete_paged_read(rows_seen=1),
@@ -693,7 +824,7 @@ class TestSweepStalePriorityOverrideEdgesBestEffort:
         """read_live raises -> best-effort no-op: errors tallied, no
         update_edge attempted, no raise."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [_boost_fact_edge('edge-c', 5166)]},
                 complete_paged_read(rows_seen=1),
@@ -726,7 +857,7 @@ class TestSweepStalePriorityOverrideEdgesBestEffort:
         still attempted. Only the successful one counts as invalidated, the
         failure counts as an error."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {
                     'entity-a': [
@@ -765,7 +896,7 @@ class TestSweepStalePriorityOverrideEdgesBestEffort:
         """asyncio.CancelledError raised from update_edge must propagate — it
         is never swallowed as a best-effort error."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [_boost_fact_edge('edge-stale', 5166)]},
                 complete_paged_read(rows_seen=1),
@@ -789,9 +920,8 @@ class TestSweepStalePriorityOverrideEdgesBestEffort:
 class TestEnumerationStatKeyValues:
     """Pin the SHIPPED spelling of this sweep's exported report.stats keys.
 
-    Same argument as the status sweep's identical class: every other
-    reference now goes through the symbol, so the literal needs pinning in
-    exactly one place or a rename of the wire format passes with all the
+    Every other reference goes through the symbol, so the literal needs
+    pinning in exactly one place or a rename of the wire format passes with all the
     wiring tests green. (amendment, reviewer_comprehensive
     pattern-consistency finding)
     """
@@ -806,43 +936,34 @@ class TestEnumerationStatKeyValues:
             'stale_priority_override_edges_enumeration_incomplete_kind'
         )
 
-    def test_the_keys_are_disjoint_from_the_status_sweeps(self):
-        """The two sweeps' key sets are INDEPENDENT by design — a truncated
-        corpus for one never marks the other — so their prefixes must not
-        collide, and this sweep's keys must carry its OWN."""
+    def test_the_keys_carry_this_sweeps_own_prefix(self):
         for key in (
             PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
             PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
         ):
             assert key.startswith('stale_priority_override_edges_'), key
-            assert not key.startswith('stale_status_snapshot_edges_'), key
 
 
 class TestSweepStalePriorityOverrideEdgesEnumerationCompleteness:
     """This sweep reports whether the corpus it swept was the WHOLE corpus.
 
-    Same tri-state contract as the status-snapshot sweep — ``True`` proven
-    complete, ``False`` observed-and-incomplete, ``None`` no-corpus-observed,
-    and ``is True`` the only admissible gate — deliberately identical so a
-    consumer reading both sweeps' stats applies ONE rule, not two.
+    A tri-state contract — ``True`` proven complete, ``False``
+    observed-and-incomplete, ``None`` no-corpus-observed — with ``is True``
+    the only admissible gate.
 
-    What is NOT shared is the funnel these keys sit beside. This sweep counts
-    ``scanned`` -> ``candidate_edges`` (the PRE-selection pool) ->
-    ``stale_selected`` (post-selection) -> ``invalidated``, which is the
-    opposite sense from the status sweep's ``candidate_edges``, and it has no
-    supersede counters at all. The two new keys describe the READ that
+    The funnel these keys sit beside counts ``scanned`` ->
+    ``candidate_edges`` (the PRE-selection pool) -> ``stale_selected``
+    (post-selection) -> ``invalidated``. The two keys describe the READ that
     produced ``scanned``, not a stage of that funnel, so they narrow nothing.
 
-    This sweep also short-circuits on a falsy ``project_root`` rather than on
-    a falsy ``taskmaster``, so the no-corpus path is reached differently even
-    though it reports the same ``None``.
+    A falsy ``project_root`` short-circuits to the no-corpus ``None``.
     """
 
     @staticmethod
     def _memory_reading(paged) -> MagicMock:
         """A memory service whose enumeration returns one stale edge + *paged*."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=({'entity-a': [_boost_fact_edge('edge-stale', 5166)]}, paged),
         )
         return memory_service
@@ -966,13 +1087,13 @@ class TestSweepStalePriorityOverrideEdgesEnumerationCompleteness:
             f'The short-circuit is not an error — that is what distinguishes it '
             f'from a failed read, got {stats!r}'
         )
-        memory_service.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        memory_service.enumerate_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_transport_failure_observes_no_corpus(self):
         """The read itself raised -> also UNKNOWN, distinguished by ``errors``."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             side_effect=RuntimeError('transient read timeout'),
         )
 

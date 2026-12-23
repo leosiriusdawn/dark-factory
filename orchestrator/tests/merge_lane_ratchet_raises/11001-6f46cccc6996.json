@@ -1,0 +1,36 @@
+{
+  "task_id": "11001",
+  "reason": "Task 11001 net-additive behaviour: the owed drift check is sampled from a remote verdict on main (drift.py DriftCheck, vouching_verdict.resting_verdict), its legs claim the next free host slot through HostAllocator with halts honoured and state persisted, each landed chain link notes the drift check so the tip link's landing samples the green tip (_land_chain_prefix), and a remote re-run that loses its host benches it inside _DriftLegProbe.rerun (moved from the deleted _run_remote, whose 3 points left with it).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py",
+      "baseline": 42,
+      "current": 55
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py::_DriftLegProbe::rerun",
+      "baseline": 2,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/vouching_verdict.py",
+      "baseline": 8,
+      "current": 9
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_land_chain_prefix",
+      "baseline": 36,
+      "current": 39
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6026,
+      "current": 6064
+    }
+  ]
+}

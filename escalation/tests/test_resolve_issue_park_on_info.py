@@ -17,17 +17,13 @@ from typing import Any
 import pytest
 from _escalation_http import escalation_http_call
 from _escalation_seed import seed_escalation
+from _resolve_issue_call import call_resolve_issue
 
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
-pytestmark = pytest.mark.asyncio
-
-
-async def _resolve_issue(server, **kwargs: Any) -> dict[str, Any]:
-    tool = await server.get_tool('resolve_issue')
-    return tool.fn(**kwargs)
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 def _seed(queue: EscalationQueue, *, level: int, task_id: str, **kw: Any) -> Escalation:
@@ -48,14 +44,17 @@ def server(queue: EscalationQueue):
 
 
 @pytest.fixture
-def fired(queue: EscalationQueue) -> list[Escalation]:
-    calls: list[Escalation] = []
+def fired(queue: EscalationQueue) -> list[ResolutionEvent]:
+    calls: list[ResolutionEvent] = []
     queue.set_resolve_callback(calls.append)
     return calls
 
 
 def _assert_park_on_info_refusal(result: dict[str, Any], rec: Escalation) -> None:
     assert result.get('code') == 'park_on_info', result
+    assert result['gate'] == 'action_preconditions'
+    assert result['precondition'] == 'not_info_severity'
+    assert result['action'] == 'park'
     assert 'error' in result
     assert 'hint' in result
     assert result['escalation_id'] == rec.id
@@ -68,7 +67,7 @@ class TestParkOnInfoRefused:
     async def test_info_l2_park_is_refused_with_structured_ids(self, queue, server, fired):
         rec = _seed(queue, level=2, task_id='6578-a', severity='info')
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=rec.id, resolution='hold it', action='park',
         )
 
@@ -76,22 +75,10 @@ class TestParkOnInfoRefused:
         assert 'deferred' in result['hint']
         assert 'close_only' in result['hint']
 
-    @pytest.mark.parametrize('severity', ['INFO', ' Info '])
-    async def test_unnormalised_info_severity_is_refused(
-        self, queue, server, fired, severity,
-    ):
-        rec = _seed(queue, level=2, task_id='6578-b', severity=severity)
-
-        result = await _resolve_issue(
-            server, escalation_id=rec.id, resolution='hold it', action='park',
-        )
-
-        _assert_park_on_info_refusal(result, rec)
-
     async def test_info_l1_park_is_refused_and_not_promoted(self, queue, server, fired):
         rec = _seed(queue, level=1, task_id='6578-c', severity='info')
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=rec.id, resolution='hold it', action='park',
         )
 
@@ -106,7 +93,7 @@ class TestParkOnInfoRefused:
         assert before is not None
         snapshot = before.to_dict()
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=rec.id, resolution='hold it', action='park',
         )
 
@@ -128,7 +115,7 @@ class TestParkOnInfoRefused:
             queue, level=2, task_id='6578-e', severity='info', members=[member.id],
         )
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=head.id, resolution='hold it', action='park',
         )
 
@@ -146,7 +133,7 @@ class TestParkOnInfoRefused:
         snapshot = parked.to_dict()
         fired.clear()
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=rec.id, resolution='hold it again', action='park',
         )
 
@@ -158,15 +145,11 @@ class TestParkOnInfoRefused:
 
 
 class TestGateDoesNotOverReach:
-    @pytest.mark.parametrize(
-        'severity', ['blocking', 'critical', 'urgent', 'not-a-severity'],
-    )
+    @pytest.mark.parametrize('severity', ['blocking', 'critical', 'urgent'])
     async def test_non_info_l2_still_parks(self, queue, server, fired, severity):
-        """'not-a-severity' pins the predicate as ``== 'info'``: pins.py link 2
-        fails an unknown severity safe to pinning, so that park does hold."""
         rec = _seed(queue, level=2, task_id='6578-g', severity=severity)
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=rec.id, resolution='hold it', action='park',
         )
 
@@ -174,12 +157,12 @@ class TestGateDoesNotOverReach:
         assert result['status'] == 'pending'
         assert result['resolution_action'] == 'park'
         assert result['level'] == 2
-        assert [e.id for e in fired] == [rec.id]
+        assert [e.record.id for e in fired] == [rec.id]
 
     async def test_blocking_l1_park_still_promotes(self, queue, server, fired):
         rec = _seed(queue, level=1, task_id='6578-h', severity='blocking')
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=rec.id, resolution='hold it', action='park',
         )
 
@@ -204,38 +187,40 @@ class TestGateDoesNotOverReach:
             members=[blocking_member.id, info_member.id],
         )
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=head.id, resolution='hold it', action='park',
         )
 
         assert 'code' not in result, result
         assert result['status'] == 'pending'
         assert result['resolution_action'] == 'park'
-        fired_ids = {e.id for e in fired}
+        fired_ids = {e.record.id for e in fired}
         assert {head.id, blocking_member.id, info_member.id} <= fired_ids
 
     async def test_info_l2_close_only_still_dismisses(self, queue, server, fired):
         rec = _seed(queue, level=2, task_id='6578-j1', severity='info')
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=rec.id, resolution='closing', action='close_only',
+            resolution_class='benign',
         )
 
         assert 'code' not in result, result
         assert result['status'] == 'dismissed'
         assert not (queue.queue_dir / f'{rec.id}.json').exists()
-        assert [e.id for e in fired] == [rec.id]
+        assert [e.record.id for e in fired] == [rec.id]
 
     async def test_info_l2_resume_still_resolves(self, queue, server, fired):
         rec = _seed(queue, level=2, task_id='6578-j2', severity='info')
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=rec.id, resolution='go on', action='resume',
+            resolution_class='actionable',
         )
 
         assert 'code' not in result, result
         assert result['status'] == 'resolved'
-        assert [e.id for e in fired] == [rec.id]
+        assert [e.record.id for e in fired] == [rec.id]
 
 
 class TestCapabilityGatePrecedence:

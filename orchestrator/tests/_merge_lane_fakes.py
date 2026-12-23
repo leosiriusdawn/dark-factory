@@ -3,21 +3,51 @@
 Injected in place of the production adapters through
 ``MergeLane(..., verifier=FakeVerifier(...), clock=FakeClock(...))``.
 ``FakeVerifier`` scripts the verify outcome per task id or in call order,
-and records each scoped verify as a ``ScopedVerifyCall``; ``FakeClock`` is a
+or hands a call to a delegate that does real work at verify time, and
+records each scoped verify as a ``ScopedVerifyCall``;
+``FakeRemoteRunner`` is a remote verify host handed to the lane through
+``remote_runners=``; ``FakeClock`` is a
 hand-advanced clock whose ``sleep`` advances it and waits at most
 ``sleep_cap`` of real time, and ``healthy_verify_clock`` one on which an
-in-flight verify keeps writing;
+in-flight verify keeps writing, ``make_lane``'s default clock, and
+``real_paced_verify_clock`` that clock with sleeps and polls taking their full
+period;
+``VerifyTasks`` builds a verify-frontier entry's ``verify_task`` in each
+state it can be in (pending, finished, raised, cancelled), and its
+``verifies`` fixture cancels the pending ones at teardown -- re-export it
+into a test module as ``from _merge_lane_fakes import verifies as verifies``;
 ``RecordingEscalations`` stands in for the escalation queue and keeps what
 the lane filed; ``lane_state``/``lane_entry`` read an item's state back off
-the lane's public ``snapshot()`` census. ``make_lane`` builds a lane on all three at once, so a test
+the lane's public ``snapshot()`` census, and ``slot_states`` each verify
+host's slot state. ``make_lane`` builds a lane on all three at once, so a test
 that owns its worker never falls back to a production adapter by omission;
 ``running_lane`` runs such a lane for the body of a block and
-``merge_through_lane`` until it resolves one request; ``drive_merge`` plays
+``merge_through_lane`` until it resolves one request; the ``LaneRun`` that
+``running_lane`` yields waits, with no clock, for a barrier the lane must
+reach (``LaneRun.reaches``) or, given ``timeout=None``, for the outcome of
+a request (``LaneRun.outcome``), and, re-checking with no deadline, until a
+condition on lane state holds (``LaneRun.until``); ``drive_merge`` plays
 the merger for a caller that enqueues onto a queue
 nothing is draining. ``main_health_probe_spawned`` reads off a red
 ``MergeOutcome`` whether it left a detached main-health probe running, and
 ``lane_scene_config`` builds a scene's ``OrchestratorConfig`` with that probe
-off.
+off. ``branch_merge_request`` commits one root-level file on a fresh task
+branch and returns the ``MergeRequest`` that merges it.
+``TreeKeyedVerifier`` and ``TreeKeyedRemote`` answer a verify by the
+verified tree's content -- the ``*.txt`` names at its root, read by
+``worktree_tree`` and ``commit_tree`` -- through an injected ``TreeVerdict``,
+so a red is caused by a file and not by a call's position; ``TreeTest``
+selects trees (``no_tree`` selects none). A passing verify reports the tree
+its unscoped type gate passed on only when a test opts in: ``FakeRemoteRunner``
+through *gate_tree_repo*, and the local host through ``TreeReportingVerifier``.
+``GatedAdvanceGitOps`` is the real ``GitOps`` with ``advance_main`` held on an
+Event, which keeps a finalize head at FINALIZING with its verify done.
+``HeldMainReadGitOps`` is the real ``GitOps`` with its next ``get_main_sha``,
+once armed, held on an Event, which holds the merger inside an acquire pass.
+``TreeScanRunner`` is the lane's ``ScanRunner`` (task 11052): it answers each
+tree of a culprit scan through an injected ``ScanAnswer`` by the tree's name
+and, given a repo, by the ``*.txt`` names in it, runs member trees only on
+the live checks as ``run_scan`` does, and can hold a run on an Event or die.
 
 Since task 5037 every merge-lane module, and ``suffix_graph``, logs under
 exactly ``'orchestrator.merge_lane'``; filter caplog by that name. A
@@ -33,17 +63,77 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
-from collections.abc import AsyncIterator, Collection, Coroutine, Iterable, Mapping
+import math
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Iterable,
+    Mapping,
+)
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Protocol
+
+import pytest_asyncio
+from _merge_worker_drive import make_merge_request
+from shared.merge_evidence import Check
 
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore
+from orchestrator.git_ops import AdvanceOutcome, GitOps
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.culprit_scan import (
+    CheckStatus,
+    FailureEvidence,
+    ScanInput,
+    ScanMember,
+    TreeProblem,
+    TreeRun,
+    live_checks,
+)
 from orchestrator.merge_lane.gates import PostMergePyrightResult
-from orchestrator.merge_lane.ports import ClockPort
-from orchestrator.merge_lane.types import DiskGuardOutcome, MergeOutcome
-from orchestrator.merge_lane.worker import MAIN_HEALTH_PROBE_PENDING_NOTE
+from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.ports import ClockPort, VerifyPort
+from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.reverify_gate_decision import GateClearance
+from orchestrator.merge_lane.tip_relation import select_recovery_winner
+from orchestrator.merge_lane.types import (
+    DiskGuardOutcome,
+    InflightEntry,
+    InflightVerifyResult,
+    LaneTimingBudgets,
+    MergeOutcome,
+    MergeRequest,
+    RemergeBase,
+    RemergeReason,
+    SpeculativeItem,
+    package_default_lane_timing,
+)
+from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
+from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache import tree_objects
+from orchestrator.verify_cache.replay import CacheAccess
+from orchestrator.verify_categories import FailureCategory
+from orchestrator.verify_runner import RunnerUnavailable
+
+
+async def remerge_on_main(
+    worker: SpeculativeMergeWorker, req: MergeRequest, started_monotonic: float | None = None,
+) -> SpeculativeItem:
+    """Re-merge *req* under the claim a site makes with no frontier tip:
+    onto main, holding no permit."""
+    claim = RemergeClaim(RemergeBase(None, RemergeReason.NO_TIP), None)
+    return await worker._remerge(req, started_monotonic, claim=claim)
+
+#: A scoped verify a script hands its call to, called with ``run_scoped``'s own arguments.
+ScopedVerify = Callable[..., Awaitable[VerifyResult]]
 
 
 def lane_entry(lane: MergeLane, request_id: str) -> dict[str, Any] | None:
@@ -69,6 +159,12 @@ def lane_state(lane: MergeLane, request_id: str) -> str | None:
     return None if entry is None else entry['state']
 
 
+def slot_states(lane: MergeLane) -> dict[str, str]:
+    """Each verify host's slot state, keyed by host name, as the lane's
+    public ``snapshot()['hosts']`` census reports it."""
+    return {host['name']: host['slot_state'] for host in lane.snapshot()['hosts']}
+
+
 def lane_finalizing(lane: MergeLane) -> list[dict[str, Any]]:
     """Census entries in the post-verify ``finalizing`` window.
 
@@ -82,7 +178,7 @@ def main_health_probe_spawned(outcome: MergeOutcome) -> bool:
     """Whether a red *outcome* left a detached main-health probe in flight.
 
     Reads ``merge_queue.py::MAIN_HEALTH_PROBE_PENDING_NOTE``, which
-    ``_run_post_merge_verify`` appends to a red outcome's reason whenever
+    ``run_post_merge_verify`` appends to a red outcome's reason whenever
     ``_spawn_main_health_probe`` put a probe in flight -- the only trace the
     probe leaves on the outcome.
 
@@ -97,35 +193,106 @@ def main_health_probe_spawned(outcome: MergeOutcome) -> bool:
     return MAIN_HEALTH_PROBE_PENDING_NOTE in outcome.reason
 
 
+def pinned_batch_size(size: int, **leaves: Any) -> MergeEvidenceConfig:
+    """Merge-evidence settings under which every batch the rule plans has up to *size* members.
+
+    plans/merge-pool-batches-prd.md 6.5 B2: with both start defect rates 0 and
+    ``fit_rates`` false the batch is as large as the caps and the waiting
+    requests allow, before and after a red batch, so ``max_fresh`` and
+    ``max_total`` of *size* pin it. *leaves* are any further
+    ``MergeEvidenceConfig`` fields the scene needs.
+    """
+    return MergeEvidenceConfig(
+        start_defect_rate=0, start_cleared_defect_rate=0, fit_rates=False,
+        max_fresh=size, max_total=size, **leaves,
+    )
+
+
+def lane_timing(**overrides: float) -> LaneTimingBudgets:
+    """A bare lane's timing budgets with *overrides*, e.g. a sub-second no-progress budget.
+
+    Direct construction checks no INV-16 ordering, so a scene can pin small or equal values.
+    """
+    return dataclasses.replace(package_default_lane_timing(), **overrides)
+
+
+def lane_scene_pins() -> dict[str, Any]:
+    """The ``OrchestratorConfig`` fields every lane scene holds at their code defaults.
+
+    The suite reads the operational ``dark-factory-orchestrator.yaml``, which
+    switches these knobs on: culprit scans (``merge_evidence``), the
+    rotating merge test schedule in mode log (``merge_test_schedule``) and
+    the known-red path in mode log (``merge_known_red``). A
+    scene that builds ``OrchestratorConfig`` itself splats these in, so the
+    next knob that yaml switches on gets its pin here, once. Each call returns
+    fresh config objects.
+    """
+    return {
+        'merge_evidence': MergeEvidenceConfig(),
+        'merge_test_schedule': MergeTestScheduleConfig(),
+        'merge_known_red': MergeKnownRedConfig(),
+    }
+
+
 def lane_scene_config(
     project_root: Path, git: GitConfig, **overrides: Any,
 ) -> OrchestratorConfig:
-    """The ``OrchestratorConfig`` for a lane scene over a real tmp repo.
+    """The ``OrchestratorConfig`` for a merge-lane test scene.
 
     The main-health probe is off (``escalate_preexisting_main_break=False``);
-    ``main_health_probe_spawned`` says why. *overrides* are any further
-    ``OrchestratorConfig`` fields the scene needs.
+    ``main_health_probe_spawned`` says why. Every ``lane_scene_pins`` knob is at
+    its code default unless *overrides* name it. *overrides* are any further
+    ``OrchestratorConfig`` fields the scene needs. A scene that exercises the
+    probe builds ``OrchestratorConfig`` itself with
+    ``escalate_preexisting_main_break`` named, and
+    ``test_lane_scene_config_guard.py`` holds every worker-constructing module
+    to that.
     """
     return OrchestratorConfig(
         project_root=project_root, git=git,
-        escalate_preexisting_main_break=False, **overrides,
+        escalate_preexisting_main_break=False,
+        **{**lane_scene_pins(), **overrides},
     )
+
+
+async def branch_merge_request(
+    git_ops: GitOps, config: OrchestratorConfig, task_id: str, *, filename: str,
+) -> MergeRequest:
+    """The request merging task *task_id*'s new branch, one commit adding root-level *filename*.
+
+    A root-level file lies outside every service-restart watched prefix, so
+    landing it restarts nothing.
+    """
+    worktree = (await git_ops.create_worktree(task_id)).path
+    (worktree / filename).write_text(f'# {task_id}\n')
+    await git_ops.commit(worktree, f'Add {filename}')
+    return make_merge_request(task_id, f'{config.git.branch_prefix}{task_id}', worktree, config)
 
 
 @dataclasses.dataclass(frozen=True)
 class VerifyScript:
     """What one ``FakeVerifier.run_scoped`` call does.
 
-    Exactly one of the shapes below applies: return ``result``, raise
-    ``error``, or wait for ``release`` first and then return ``result``.
-    *entered*, when given, is set the moment a call reaches this script,
-    before any release wait; it is the arrival half of a release gate.
+    A call that reaches this script sets *entered*, when given (the arrival
+    half of a release gate), then waits for *release*, when given. It then
+    ends in exactly one way: it raises *error*, or returns what *delegate*
+    returns, or returns *result*. *error* and *delegate* each end the call,
+    so construction rejects a script carrying both. A call that raises or
+    delegates never returns *result*.
     """
 
     result: VerifyResult
     error: BaseException | None = None
     release: asyncio.Event | None = None
     entered: asyncio.Event | None = None
+    delegate: ScopedVerify | None = None
+
+    def __post_init__(self) -> None:
+        if self.error is not None and self.delegate is not None:
+            raise ValueError(
+                f'a VerifyScript cannot both raise {self.error!r} and '
+                f'delegate to {self.delegate!r}: each one ends the call',
+            )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -135,6 +302,7 @@ class ScopedVerifyCall:
     task_id: str | None
     worktree: Path
     module_configs: tuple[Any, ...]
+    task_files: tuple[str, ...] | None = None
 
 
 def passes(summary: str = 'fake verify passed') -> VerifyScript:
@@ -152,6 +320,16 @@ def fails(*, category: str, summary: str) -> VerifyScript:
 
 def raises(error: BaseException) -> VerifyScript:
     return VerifyScript(result=passes().result, error=error)
+
+
+def delegates_to(delegate: ScopedVerify) -> VerifyScript:
+    return VerifyScript(result=passes().result, delegate=delegate)
+
+
+def raises_after(
+    release: asyncio.Event, error: BaseException, *, entered: asyncio.Event | None = None,
+) -> VerifyScript:
+    return VerifyScript(result=passes().result, error=error, release=release, entered=entered)
 
 
 def hangs_until(
@@ -172,23 +350,56 @@ class FakeVerifier:
 
     Each ``run_scoped`` call follows the next of the ordered ``sequence``
     scripts while any remain, then ``scripts[task_id]``, then ``default``.
+    A call whose behaviour is more than a verdict (a side effect at verify
+    time, a span recorder, production's own ``run_scoped_verification``) is
+    scripted with ``delegates_to(fn)``, and is recorded like any other call.
     It records every task id it was asked about in ``verified`` and what each
     call was handed in ``verify_calls``, one ``ScopedVerifyCall`` per entry
-    into the BASE ``run_scoped`` (an override that does not delegate records
-    only ``verified``/``entered_count``, through ``_note_entry``).
+    into the BASE ``run_scoped`` (an override that does not call
+    ``super().run_scoped`` records only ``verified``/``entered_count``,
+    through ``_note_entry``).
     ``await_entry(n)`` waits for the *n*-th entry into ``run_scoped``, which
     is how a test waits for a scripted hang to be genuinely under way before
     it probes the lane -- per CALL, so a test that drives two verifies can
     wait for the SECOND one instead of being let through early by the first.
-    The gates a merge passes through after a green scoped verify all report
-    clean, the disk guard reports *disk_reason* (``None``, the default, being
-    "proceed"), and dry-run investigations are recorded in ``investigations``
-    rather than run.
+    Its post-verify methods report clean, the disk guard reports
+    *disk_reason* (``None``, the default, being "proceed"), and dry-run
+    investigations are recorded in ``investigations`` rather than run.
 
     Script a per-CALL sequence with ``sequence=``; a subclass that must vary
     the selection further overrides ``next_script``. A legacy subclass that
     overrides ``run_scoped`` itself must still call ``_note_entry``.
+
+    WHAT INJECTING IT DOES AND DOES NOT STUB of the post-merge gate chain.
+    Measured by counting ``verifier.<method>`` call sites under
+    ``orchestrator/src/orchestrator/``, because the answer is narrower than
+    the port's method list suggests:
+
+    * ``check_post_merge_pyright`` and ``check_post_merge_equivalence`` have
+      ZERO lane call sites.
+      ``orchestrator/src/orchestrator/merge_lane/gates.py::_run_pyright_gate``
+      and ``::_run_equivalence_gate`` call ``::_check_post_merge_pyright`` and
+      ``::_check_post_merge_equivalence`` directly, so both gates run
+      PRODUCTION code under an injected verifier.
+    * ``run_unscoped_typechecks`` IS injected
+      (``run_unscoped=verifier.run_unscoped_typechecks`` in the lane's
+      ``worker.py``, ``drift.py`` and ``shadow.py``). Production
+      ``orchestrator/src/orchestrator/merge_lane/gates.py::_run_unscoped_typechecks``
+      returns a clean ``PostMergePyrightResult()`` when no module config
+      carries a ``type_check_command``, which is what this fake returns for a
+      request built with ``module_configs=[]``.
+    * ``ensure_disk_space`` IS injected, and is the one real narrowing.
+      Production
+      ``orchestrator/src/orchestrator/merge_lane/worker.py::_ensure_verify_disk_space``
+      proceeds whenever free bytes are at or above the threshold; its other
+      branch prunes stale ``_merge-*`` worktrees and is unit-covered by
+      ``orchestrator/tests/test_merge_queue.py::TestEnsureVerifyDiskSpace``.
+      Injecting the port also makes a test independent of the host's free
+      disk.
     """
+
+    #: The class default lets a subclass whose ``__init__`` skips super still satisfy ``VerifyPort``.
+    verify_cache: CacheAccess | None = None
 
     def __init__(
         self,
@@ -197,7 +408,9 @@ class FakeVerifier:
         *,
         sequence: Iterable[VerifyScript] = (),
         disk_reason: str | None = None,
+        verify_cache: CacheAccess | None = None,
     ) -> None:
+        self.verify_cache = verify_cache
         self.default = passes() if default is None else default
         self.scripts: dict[str | None, VerifyScript] = dict(scripts or {})
         self._ordered = collections.deque(sequence)
@@ -227,6 +440,14 @@ class FakeVerifier:
             self._entry_bell.clear()
             await self._entry_bell.wait()
 
+    def then(self, *scripts: VerifyScript) -> None:
+        """Queue *scripts* to run next, in order, ahead of the per-task and default scripts."""
+        self._ordered.extend(scripts)
+
+    def worktree_of(self, task_id: str) -> Path:
+        """The worktree *task_id*'s latest recorded verify was handed."""
+        return [call.worktree for call in self.verify_calls if call.task_id == task_id][-1]
+
     def next_script(self, task_id: str | None) -> VerifyScript:
         """The script the current ``run_scoped`` call for *task_id* follows.
 
@@ -249,6 +470,7 @@ class FakeVerifier:
         task_id = options.get('task_id')
         self.verify_calls.append(ScopedVerifyCall(
             task_id=task_id, worktree=worktree, module_configs=tuple(module_configs),
+            task_files=tuple(task_files) if task_files is not None else None,
         ))
         self._note_entry(task_id)
         script = self.next_script(task_id)
@@ -258,6 +480,10 @@ class FakeVerifier:
             await script.release.wait()
         if script.error is not None:
             raise script.error
+        if script.delegate is not None:
+            return await script.delegate(
+                worktree, config, module_configs, task_files, **options,
+            )
         return script.result
 
     async def run_unscoped_typechecks(
@@ -301,6 +527,257 @@ async def _nothing() -> None:
     return None
 
 
+class TreeReportingVerifier(FakeVerifier):
+    """A ``FakeVerifier`` whose unscoped type gate is production's, over no module.
+
+    The production gate then runs no command, yet reports the tree of the
+    worktree it was handed, so a passing local verify carries the tree its
+    type gate passed on, as a production verify does.
+    """
+
+    async def run_unscoped_typechecks(
+        self, worktree: Path, config: Any, module_configs: list[Any], **options: Any,
+    ) -> PostMergePyrightResult:
+        return await PRODUCTION_VERIFIER.run_unscoped_typechecks(worktree, config, [], **options)
+
+
+class FakeRemoteRunner:
+    """A remote verify host, duck-typed to ``verify_runner.py::VerifyRunner``.
+
+    Not a ``RemoteRunner``, so ``VerifyRunnerPool.dispatch`` calls it with
+    ``(merge_sha, spec)`` alone and skips the INV-2 code sync. ``calls`` keeps
+    every merge SHA it was asked to verify. A verify waits for *release* when
+    one is given, setting *entered* first. An *unreachable* host raises
+    ``RunnerUnavailable`` and never probes healthy or clean, so the reprobe
+    sweep cannot re-admit it during a test. ``cancel_verify`` answers
+    *cancel_rc*. ``live`` is set while a verify runs, as ``RemoteRunner``'s
+    in-flight id is; ``cancels`` records whether each remote cancel found a
+    verify still live to abort, and ``clean_probes`` counts clean-probes.
+    ``launch_remote_reapers`` is the no-op a running lane's reprobe loop calls on
+    every remote. With *gate_tree_repo* a passing verify reports the tree of
+    the merge commit it verified, resolved in that repository, as the tree
+    its type gate passed on; without one it reports none.
+
+    It exposes no ``dispatch_in_flight``, which the lane reads as a live
+    dispatch (``orchestrator/merge_lane/types.py::remote_dispatch_live``), so
+    a verify held on it is never no-progress-aborted.
+    """
+
+    is_local: ClassVar[bool] = False
+
+    def __init__(
+        self,
+        name: str = 'laptop',
+        *,
+        release: asyncio.Event | None = None,
+        entered: asyncio.Event | None = None,
+        unreachable: bool = False,
+        cancel_rc: int = 0,
+        gate_tree_repo: Path | None = None,
+    ) -> None:
+        self.name = name
+        self.release = release
+        self.entered = entered
+        self.unreachable = unreachable
+        self.cancel_rc = cancel_rc
+        self.gate_tree_repo = gate_tree_repo
+        self.calls: list[str] = []
+        self.live = False
+        self.cancels: list[bool] = []
+        self.clean_probes = 0
+
+    async def health(self) -> bool:
+        return not self.unreachable
+
+    async def probe_clean(self) -> bool:
+        self.clean_probes += 1
+        return not self.unreachable
+
+    async def cancel_verify(self) -> int:
+        self.cancels.append(self.live)
+        return self.cancel_rc
+
+    async def launch_remote_reapers(self) -> None:
+        return None
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        self.calls.append(merge_sha)
+        if self.unreachable:
+            raise RunnerUnavailable(f'{self.name} is unreachable')
+        self.live = True
+        try:
+            if self.entered is not None:
+                self.entered.set()
+            if self.release is not None:
+                await self.release.wait()
+            gate_tree = (
+                None if self.gate_tree_repo is None
+                else await tree_objects.tree_of(self.gate_tree_repo, merge_sha)
+            )
+            return VerifyResult(
+                passed=True, test_output='', lint_output='', type_output='',
+                summary=f'green on {self.name}', typecheck_gate_passed_tree=gate_tree,
+            )
+        finally:
+            self.live = False
+
+
+#: Selects verified trees by their ``*.txt`` names.
+TreeTest = Callable[[frozenset[str]], bool]
+#: The verdict for a verified tree, by its ``*.txt`` names.
+TreeVerdict = Callable[[frozenset[str]], VerifyResult]
+
+
+def no_tree(files: frozenset[str]) -> bool:
+    """The ``TreeTest`` that selects no tree."""
+    return False
+
+
+def worktree_tree(worktree: Path) -> frozenset[str]:
+    """The ``*.txt`` names at *worktree*'s root."""
+    return frozenset(p.name for p in Path(worktree).glob('*.txt'))
+
+
+async def commit_tree(repo: Path, rev: str) -> frozenset[str]:
+    """The ``*.txt`` names at the root of *rev*'s tree in *repo*."""
+    proc = await asyncio.create_subprocess_exec(
+        'git', 'ls-tree', '--name-only', rev, cwd=repo,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f'git ls-tree {rev} failed: {err.decode().strip()}')
+    return frozenset(name for name in out.decode().split() if name.endswith('.txt'))
+
+
+class TreeKeyedVerifier(FakeVerifier):
+    """The local host, answering each verify with *verdict* of the worktree's tree.
+
+    *raising* selects the trees whose verify raises instead; a test may swap
+    it between rounds. Each call records ``(task_id, tree, observe())`` in
+    ``calls``; a test sets ``observe`` to read lane state while the verify runs.
+    """
+
+    def __init__(
+        self,
+        verdict: TreeVerdict,
+        *,
+        raising: TreeTest = no_tree,
+        observe: Callable[[], object] = lambda: None,
+    ) -> None:
+        super().__init__()
+        self.verdict = verdict
+        self.raising = raising
+        self.observe = observe
+        self.calls: list[tuple[str | None, frozenset[str], object]] = []
+
+    async def run_scoped(
+        self, worktree: Path, config: Any, module_configs: list[Any],
+        task_files: list[str] | None = None, **options: Any,
+    ) -> VerifyResult:
+        task_id = options.get('task_id')
+        self._note_entry(task_id)
+        files = worktree_tree(worktree)
+        self.calls.append((task_id, files, self.observe()))
+        if self.raising(files):
+            raise RuntimeError(f'verify infra exploded on {sorted(files)}')
+        return self.verdict(files)
+
+
+class TreeKeyedRemote(FakeRemoteRunner):
+    """A remote host, answering each verify with *verdict* of the merge commit's tree.
+
+    A verify whose tree *hold* selects waits for *release* first.
+    """
+
+    def __init__(
+        self, name: str, repo: Path, *, verdict: TreeVerdict, hold: TreeTest,
+        release: asyncio.Event, entered: asyncio.Event,
+    ) -> None:
+        super().__init__(name, release=release, entered=entered)
+        self.repo = repo
+        self.verdict = verdict
+        self.hold = hold
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        self.calls.append(merge_sha)
+        files = await commit_tree(self.repo, merge_sha)
+        if self.hold(files) and self.release is not None:
+            self.live = True
+            try:
+                if self.entered is not None:
+                    self.entered.set()
+                await self.release.wait()
+            finally:
+                self.live = False
+        return self.verdict(files)
+
+
+class GatedAdvanceGitOps(GitOps):
+    """The real GitOps with ``advance_main`` gated on *advance_gate*.
+
+    Injected through ``SpeculativeMergeWorker``'s existing ``git_ops``
+    constructor argument. ``advance_main`` is what ``_journal_landed_then_advance``
+    calls from inside ``_finalize_inflight``'s CAS loop, so gating it there
+    holds the finalize head at FINALIZING (verify already done) without
+    patching a module-level function.
+    """
+
+    def __init__(self, config: GitConfig, project_root: Path, *, advance_gate: asyncio.Event) -> None:
+        super().__init__(config, project_root)
+        self.advance_gate = advance_gate
+
+    async def advance_main(
+        self,
+        merge_sha: str,
+        merge_worktree: Path | None = None,
+        branch: str | None = None,
+        max_attempts: int = 3,
+        expected_main: str | None = None,
+        reverify_on_rebase: bool = False,
+    ) -> AdvanceOutcome:
+        await self.advance_gate.wait()
+        return await super().advance_main(
+            merge_sha, merge_worktree=merge_worktree, branch=branch, max_attempts=max_attempts,
+            expected_main=expected_main, reverify_on_rebase=reverify_on_rebase,
+        )
+
+
+class HeldMainReadGitOps(GitOps):
+    """The real GitOps whose next ``get_main_sha`` can be held on *release*.
+
+    ``hold_next_main_read()`` arms a one-shot hold: the next ``get_main_sha``
+    disarms it, sets *entered*, and waits for *release* before it reads main.
+    Every other read passes straight through. ``main_reads`` counts the reads
+    that have returned. suffix_graph.py::SuffixConflictTracker.recompute
+    reads main on every pass of the merger's acquire loop, so a hold armed
+    while the merger is idle holds it inside the pass that next wakes it.
+    """
+
+    def __init__(
+        self, config: GitConfig, project_root: Path, *,
+        release: asyncio.Event, entered: asyncio.Event,
+    ) -> None:
+        super().__init__(config, project_root)
+        self.release = release
+        self.entered = entered
+        self.main_reads = 0
+        self._hold_armed = False
+
+    def hold_next_main_read(self) -> None:
+        """Hold the next ``get_main_sha`` until *release* is set."""
+        self._hold_armed = True
+
+    async def get_main_sha(self) -> str:
+        if self._hold_armed:
+            self._hold_armed = False
+            self.entered.set()
+            await self.release.wait()
+        sha = await super().get_main_sha()
+        self.main_reads += 1
+        return sha
+
+
 class FakeClock:
     """``ClockPort`` that moves only when told to.
 
@@ -328,9 +805,10 @@ class FakeClock:
     interval per ``wait_cap``, so at the defaults a parked verify's
     no-progress budget runs out in under a second of real time. Load
     only lengthens that, but it is still no load-safe slack: a scene that must not call a verify dead shows the
-    content progress a healthy verify makes -- ``healthy_verify_clock`` --
-    and only a scene exercising the dead-verify abort leaves
-    ``content_mtime`` frozen.
+    content progress a healthy verify makes -- ``healthy_verify_clock``,
+    ``make_lane``'s default -- and a scene exercising the dead-verify abort
+    opts into a frozen ``content_mtime`` by passing ``FakeClock(...)``
+    explicitly.
 
     ``tick`` additionally advances ``mono`` on every ``monotonic()`` read,
     for a lane loop that measures elapsed time off this clock but waits on
@@ -346,6 +824,14 @@ class FakeClock:
     advances it by ``content_tick`` per probe, so a ``content_tick`` above
     zero is a verify that keeps writing. Every probed root is kept in
     ``content_probes``, the way ``sleeps`` keeps every requested sleep.
+    ``verify_cpu_ticks`` mirrors it for the verify process tree's CPU time:
+    ``cpu_ticks`` advanced by ``cpu_tick`` per probe, roots in ``cpu_probes``.
+    Both are awaitable like the port's, but answer in-loop and never yield,
+    so a scene's counters move deterministically.
+
+    A ``deadline`` moves only when told to, like the rest of the fake: it is
+    never scheduled, every requested duration lands in ``deadlines``, and
+    ``expire_deadline`` lands the most recent one as ``TimeoutError``.
     """
 
     def __init__(
@@ -355,6 +841,8 @@ class FakeClock:
         tick: float = 0.0,
         content_mtime: float | None = None,
         content_tick: float = 0.0,
+        cpu_ticks: int | None = None,
+        cpu_tick: int = 0,
         wait_cap: float = 0.02,
         sleep_cap: float = 0.02,
     ) -> None:
@@ -363,11 +851,16 @@ class FakeClock:
         self.tick = tick
         self.content_mtime = content_mtime
         self.content_tick = content_tick
+        self.cpu_ticks = cpu_ticks
+        self.cpu_tick = cpu_tick
         self.wait_cap = wait_cap
         self.sleep_cap = sleep_cap
         self.sleeps: list[float] = []
         self.waits: list[float] = []
         self.content_probes: list[Path] = []
+        self.cpu_probes: list[Path] = []
+        self.deadlines: list[float] = []
+        self._latest_deadline: asyncio.Timeout | None = None
 
     def now(self) -> float:
         return self.time
@@ -377,11 +870,18 @@ class FakeClock:
         self.mono += self.tick
         return reading
 
-    def newest_content_mtime(self, root: Path) -> float | None:
+    async def newest_content_mtime(self, root: Path) -> float | None:
         self.content_probes.append(root)
         reading = self.content_mtime
         if reading is not None:
             self.content_mtime = reading + self.content_tick
+        return reading
+
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
+        self.cpu_probes.append(root)
+        reading = self.cpu_ticks
+        if reading is not None:
+            self.cpu_ticks = reading + self.cpu_tick
         return reading
 
     async def sleep(self, secs: float) -> None:
@@ -402,6 +902,16 @@ class FakeClock:
         self.mono += timeout
         return done
 
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        self.deadlines.append(secs)
+        self._latest_deadline = asyncio.timeout(None)
+        return self._latest_deadline
+
+    def expire_deadline(self) -> None:
+        if self._latest_deadline is None:
+            raise RuntimeError('expire_deadline: this FakeClock has handed out no deadline')
+        self._latest_deadline.reschedule(asyncio.get_running_loop().time())
+
 
 _FAKE_CLOCK_IS_A_CLOCK_PORT: ClockPort = FakeClock()
 
@@ -413,6 +923,123 @@ def healthy_verify_clock() -> FakeClock:
     return FakeClock(content_mtime=1.0, content_tick=1.0)
 
 
+def real_paced_verify_clock() -> FakeClock:
+    """A ``healthy_verify_clock`` whose sleeps and ``wait_for_any`` polls really
+    wait their full requested period, so a started lane's heartbeat and reprobe
+    loops and an in-flight verify's abort poll run at production cadence
+    instead of pumping the clock. A poll still returns as soon as what it polls
+    finishes. Each waiter still charges its full period per wait, so
+    ``monotonic()`` runs ahead of real time by about one period per waiter and
+    advances about as many times faster as there are waiters at once. For a
+    scene that exercises no lane timer."""
+    clock = healthy_verify_clock()
+    clock.sleep_cap = math.inf
+    clock.wait_cap = math.inf
+    return clock
+
+
+VerifyTask = asyncio.Task[InflightVerifyResult]
+GateTask = asyncio.Task[MergeOutcome | GateClearance]
+
+
+class VerifyTasks:
+    """Builds verify tasks in each state a frontier owner's verify can be in,
+    and cancels whichever are still pending when the test ends."""
+
+    def __init__(self) -> None:
+        self._made: list[VerifyTask | GateTask] = []
+
+    def pending(self) -> VerifyTask:
+        """A verify that never completes."""
+        task = asyncio.create_task(_never_verifies())
+        self._made.append(task)
+        return task
+
+    def held(self, release: asyncio.Event, result: InflightVerifyResult) -> VerifyTask:
+        """A verify still running until *release* is set, then returning *result*."""
+        task = asyncio.create_task(_verdict_after(release, result))
+        self._made.append(task)
+        return task
+
+    def pending_gate(self) -> GateTask:
+        task = asyncio.create_task(_never_clears())
+        self._made.append(task)
+        return task
+
+    async def settled(
+        self, coro: Coroutine[Any, Any, InflightVerifyResult],
+    ) -> VerifyTask:
+        task = asyncio.create_task(coro)
+        await asyncio.wait([task])
+        return task
+
+    async def finished(self, result: InflightVerifyResult) -> VerifyTask:
+        return await self.settled(_returns(result))
+
+    async def raised(self) -> VerifyTask:
+        return await self.settled(_raises())
+
+    async def cancelled(self) -> VerifyTask:
+        task = self.pending()
+        task.cancel()
+        await asyncio.wait([task])
+        return task
+
+    async def close(self) -> None:
+        for task in self._made:
+            task.cancel()
+        if self._made:
+            await asyncio.wait(self._made)
+
+
+async def _never_verifies() -> InflightVerifyResult:
+    await asyncio.Event().wait()
+    raise AssertionError('a pending verify never completes')
+
+
+async def _verdict_after(release: asyncio.Event, result: InflightVerifyResult) -> InflightVerifyResult:
+    await release.wait()
+    return result
+
+
+async def _never_clears() -> MergeOutcome | GateClearance:
+    await asyncio.Event().wait()
+    raise AssertionError('a pending gate never clears')
+
+
+async def _returns(result: InflightVerifyResult) -> InflightVerifyResult:
+    return result
+
+
+async def _raises() -> InflightVerifyResult:
+    raise RuntimeError('verify blew up')
+
+
+@pytest_asyncio.fixture
+async def verifies() -> AsyncIterator[VerifyTasks]:
+    made = VerifyTasks()
+    yield made
+    await made.close()
+
+
+def inflight_entry(item: SpeculativeItem, *, verify_task: VerifyTask | None) -> InflightEntry:
+    """An in-flight entry for *item*, holding no lease or merge worktree.
+
+    verify_task=verifies.pending() → a verify that never completes, so the
+        entry is frozen and its verify is alive; the ``verifies`` fixture
+        cancels it at teardown.
+    verify_task=None → a passthrough entry, excluded from the frozen prefix by
+        §5.3 definition.
+    """
+    return InflightEntry(
+        item=item,
+        lease=None,
+        verify_task=verify_task,
+        merge_wt=None,
+        was_speculative=False,
+    )
+
+
 class RecordingEscalations:
     """The escalation queue a lane files through, recording instead of filing.
 
@@ -420,15 +1047,19 @@ class RecordingEscalations:
     injected ``escalation_queue`` -- ``make_id`` and ``submit`` -- plus the
     ``has_open_l1`` dedup probe the lane asks before filing. Every submitted
     ``Escalation`` lands in ``filed`` in order; ``open_it`` makes the next
-    probe report a prior open L1.
+    probe report a prior open L1. With *open_once_filed* the probe also
+    reports an L1 this queue has filed under the task id as still open.
     """
 
-    def __init__(self, *, open_l1: bool = False) -> None:
+    def __init__(self, *, open_l1: bool = False, open_once_filed: bool = False) -> None:
         self.open_l1 = open_l1
+        self.open_once_filed = open_once_filed
         self.filed: list[Any] = []
 
     def has_open_l1(self, task_id: str, *, category: str | None = None) -> bool:
-        return self.open_l1
+        return self.open_l1 or (
+            self.open_once_filed and any(e.task_id == task_id and e.level == 1 for e in self.filed)
+        )
 
     def make_id(self, task_id: str) -> str:
         return f'esc-{task_id}-{len(self.filed) + 1}'
@@ -444,8 +1075,8 @@ def make_lane(
     git_ops: Any,
     queue: asyncio.Queue[Any] | None = None,
     *,
-    verifier: Any = None,
-    clock: Any = None,
+    verifier: VerifyPort | None = None,
+    clock: ClockPort | None = None,
     escalation_queue: Any = None,
     **kwargs: Any,
 ) -> MergeLane:
@@ -453,7 +1084,11 @@ def make_lane(
 
     The verifier and clock default to fresh fakes rather than to the
     production adapters, so a test that forgets to pass one still gets a
-    lane that neither shells out nor waits out a production-sized sleep.
+    lane that never shells out. The clock defaults to
+    ``healthy_verify_clock()``: it waits out no production-sized sleep, and
+    an in-flight verify on it keeps writing, so a slow but healthy verify
+    is never called dead however loaded the host. A scene exercising the
+    dead-verify abort passes a frozen ``FakeClock(...)`` itself.
     *queue* defaults to a fresh ``asyncio.Queue`` on the running loop.
     Anything else ``MergeLane`` accepts passes through in *kwargs*.
     """
@@ -462,22 +1097,80 @@ def make_lane(
         asyncio.Queue() if queue is None else queue,
         escalation_queue=escalation_queue,
         verifier=FakeVerifier() if verifier is None else verifier,
-        clock=FakeClock() if clock is None else clock,
+        clock=healthy_verify_clock() if clock is None else clock,
         **kwargs,
     )
 
 
+class PendingRequest(Protocol):
+    """A submitted request as ``LaneRun`` watches it; ``MergeRequest`` is one."""
+
+    @property
+    def task_id(self) -> str: ...
+
+    @property
+    def result(self) -> asyncio.Future[Any]: ...
+
+
+class LaneStoppedBeforeBarrier(AssertionError):
+    """The task driving the lane ended before it reached the barrier named *label*."""
+
+    def __init__(self, label: str) -> None:
+        super().__init__(f'{label}: the lane stopped before reaching the barrier')
+        self.label = label
+
+
+class LaneStoppedBeforeResolving(AssertionError):
+    """The task driving the lane ended before it resolved request *task_id*."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f'the lane stopped before resolving request {task_id!r}')
+        self.task_id = task_id
+
+
+class RequestResolvedBeforeBarrier(AssertionError):
+    """Request *task_id* was resolved with *outcome* before the barrier named *label*."""
+
+    def __init__(self, label: str, task_id: str, outcome: object) -> None:
+        super().__init__(
+            f'{label}: request {task_id!r} was resolved before the barrier, with {outcome!r}',
+        )
+        self.label = label
+        self.task_id = task_id
+        self.outcome = outcome
+
+
+def _resolution(future: asyncio.Future[Any]) -> object:
+    """What a done *future* holds: its result, or the exception it ended with."""
+    if future.cancelled():
+        return asyncio.CancelledError()
+    error = future.exception()
+    return future.result() if error is None else error
+
+
+# How often ``LaneRun.until`` re-checks its condition; nothing gives up on it.
+_CONDITION_RECHECK_SECS = 0.05
+
+
 @dataclasses.dataclass(frozen=True)
 class LaneRun:
-    """A lane's ``run()`` task, as ``running_lane`` yields it."""
+    """The task driving a lane: its ``run()`` as ``running_lane`` yields it, or a harness drive.
 
-    task: asyncio.Task[None]
+    A harness drive is lane work a test runs directly, such as
+    ``_merge_queue_harness.py::drive_verify_and_advance``.
+    """
 
-    async def outcome(self, request: Any, *, timeout: float = 120.0) -> MergeOutcome:
+    task: asyncio.Task[object]
+
+    async def outcome(
+        self, request: PendingRequest, *, timeout: float | None = 120.0,
+    ) -> MergeOutcome:
         """The outcome the lane resolves *request* with.
 
-        Watches the ``run()`` task while waiting, so a lane that crashes or
-        returns first raises that, instead of surfacing as a timeout.
+        Watches the task driving the lane while waiting, so a lane that stops
+        first fails at once instead of surfacing as a timeout. With
+        ``timeout=None`` it reads no clock, and a lane that stays alive without
+        resolving *request* is a real hang, left to the per-test timeout.
         """
         done, _ = await asyncio.wait(
             {self.task, request.result}, timeout=timeout,
@@ -485,10 +1178,72 @@ class LaneRun:
         )
         if request.result in done:
             return request.result.result()
-        if self.task in done:
-            self.task.result()
-            raise AssertionError('the lane stopped before resolving the request')
+        self._raise_if_stopped(LaneStoppedBeforeResolving(request.task_id))
         raise TimeoutError(f'the lane did not resolve the request within {timeout}s')
+
+    async def reaches(
+        self,
+        barrier: asyncio.Event,
+        *,
+        label: str,
+        unresolved: Iterable[PendingRequest] = (),
+    ) -> None:
+        """Return once *barrier* is set, reading no clock.
+
+        Fails at once if the task driving the lane ends first, or if a request
+        in *unresolved* is resolved first. A lane that stays alive without
+        reaching the barrier is a real hang, left to the per-test timeout.
+        """
+        watched = tuple(unresolved)
+        waiting = asyncio.create_task(barrier.wait())
+        try:
+            await asyncio.wait(
+                {waiting, self.task, *(request.result for request in watched)},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if waiting.done() or barrier.is_set():
+                return
+            self._raise_if_unreachable(label, watched)
+        finally:
+            waiting.cancel()
+            await asyncio.wait({waiting})
+
+    async def until(
+        self,
+        condition: Callable[[], bool],
+        *,
+        label: str,
+        unresolved: Iterable[PendingRequest] = (),
+    ) -> None:
+        """Return once *condition* holds, reading no deadline.
+
+        Re-checks every ``_CONDITION_RECHECK_SECS``, and at once when the task
+        driving the lane ends or a request in *unresolved* is resolved; like
+        ``reaches``, it fails at once if either happens while the condition is
+        false. It is for lane state no Event marks, a state the lane holds
+        until the test moves it on. A lane that stays alive without the
+        condition ever holding is a real hang, left to the per-test timeout.
+        """
+        watched = tuple(unresolved)
+        while not condition():
+            self._raise_if_unreachable(label, watched)
+            await asyncio.wait(
+                {self.task, *(request.result for request in watched)},
+                timeout=_CONDITION_RECHECK_SECS, return_when=asyncio.FIRST_COMPLETED,
+            )
+
+    def _raise_if_unreachable(self, label: str, watched: tuple[PendingRequest, ...]) -> None:
+        """Raise if the lane stopped or a request in *watched* was resolved; else return."""
+        self._raise_if_stopped(LaneStoppedBeforeBarrier(label))
+        resolved = next((request for request in watched if request.result.done()), None)
+        if resolved is not None:
+            raise RequestResolvedBeforeBarrier(label, resolved.task_id, _resolution(resolved.result))
+
+    def _raise_if_stopped(self, stopped: AssertionError) -> None:
+        """Once ``self.task`` has ended, raise its own exception, or else *stopped*."""
+        if self.task.done():
+            self.task.result()
+            raise stopped
 
 
 @contextlib.asynccontextmanager
@@ -591,3 +1346,162 @@ async def drive_merge(
             # one propagating out of the try block.
             with contextlib.suppress(BaseException):
                 await task
+
+
+async def killed(lane: MergeLane, run: asyncio.Task[None]) -> None:
+    """The process dies: ``run()`` is cancelled and nothing is resolved."""
+    run.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await run
+
+
+async def stopped(lane: MergeLane, run: asyncio.Task[None]) -> None:
+    """The process restarts gracefully: ``stop()`` resolves every live request."""
+    await lane.stop()
+    await run
+
+
+ProcessEnd = Callable[[MergeLane, asyncio.Task[None]], Awaitable[None]]
+
+
+@dataclasses.dataclass(frozen=True)
+class RestartScene:
+    """Lanes over one repo, one events db and one merge journal, as successive orchestrator processes.
+
+    ``lane`` is a first process: it journals every request it buffers.
+    ``restarted`` is a later one, in the harness's startup order
+    (``Harness._recover_pending_merges`` before ``_launch_merge_worker_loop``):
+    the real journal recovery re-enqueues what survived into a fresh queue,
+    and the lane is built over that queue and the same journal.
+    """
+
+    git_ops: GitOps
+    config: OrchestratorConfig
+    events_db: Path
+    journal: Path
+
+    def events(self, run_id: str) -> EventStore:
+        return EventStore(self.events_db, run_id)
+
+    def lane(self, queue: asyncio.Queue[Any], *, run_id: str, **kwargs: Any) -> MergeLane:
+        """A lane over the scene, scanning as the scene's config says unless *kwargs* name ``merge_evidence``."""
+        return make_lane(
+            self.git_ops, queue, event_store=self.events(run_id), merge_store=MergeQueueStore(self.journal),
+            **{'merge_evidence': self.config.merge_evidence, **kwargs},
+        )
+
+    async def restarted(
+        self, *, run_id: str, **kwargs: Any,
+    ) -> tuple[MergeLane, asyncio.Queue[Any], list[MergeRequest]]:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        report = await recover_pending_merges(
+            MergeQueueStore(self.journal), queue, self.git_ops, self.config, self.events(run_id),
+            main_branch=self.config.git.main_branch, branch_prefix=self.config.git.branch_prefix,
+            enqueue_merge_request=enqueue_merge_request, select_recovery_winner=select_recovery_winner,
+        )
+        return self.lane(queue, run_id=run_id, **kwargs), queue, list(report.get('requests', []))
+
+
+# ---------------------------------------------------------------------------
+# The culprit scan's runner (task 11052)
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class TreeAnswer:
+    """What one scanned tree reports: the first run's statuses, the confirm run's, and a problem.
+
+    ``confirm`` None repeats ``statuses``; ``evidence`` False leaves a failing tree with no FailureEvidence.
+    """
+
+    statuses: Mapping[Check, CheckStatus]
+    confirm: Mapping[Check, CheckStatus] | None = None
+    problem: TreeProblem | None = None
+    evidence: bool = True
+
+
+#: ``(tree name, its *.txt names or None with no repo, the checks asked) -> TreeAnswer``.
+ScanAnswer = Callable[[str, 'frozenset[str] | None', tuple[Check, ...]], TreeAnswer]
+
+
+class TreeScanRunner:
+    """A ``ScanRunner`` answering each tree of a scan by name, or by its files when given *repo*.
+
+    Runs the root, the base when it differs, the tip, then -- only on the live
+    checks ``culprit_scan.live_checks`` names from those runs, as ``run_scan``
+    does -- each member: a member's files are its own tree's, or the root's
+    plus its tip's, and a member with neither tree gets the NO_TREE run
+    ``run_scan`` gives it, asking the answer nothing. A failing tree's
+    evidence carries a red verify's ``FailureCategory``. Records each run's
+    ``(scan, tree_budget_secs, concurrency)`` in ``runs`` and every call in
+    ``calls`` (``'reclaim'`` or ``'run:<observation id>'``). ``running`` is
+    the asyncio task of the run in progress; ``entered`` is set when a run
+    starts. A run waits on ``hold`` when set, then raises ``die`` when set.
+    """
+
+    def __init__(self, answer: ScanAnswer, *, repo: Path | None = None) -> None:
+        self.answer = answer
+        self.repo = repo
+        self.hold: asyncio.Event | None = None
+        self.die: BaseException | None = None
+        self.runs: list[tuple[ScanInput, float, int]] = []
+        self.calls: list[str] = []
+        self.running: asyncio.Task[Any] | None = None
+        self.entered = asyncio.Event()
+
+    async def reclaim_leaked(self) -> None:
+        self.calls.append('reclaim')
+
+    async def run(self, scan: ScanInput, *, tree_budget_secs: float, concurrency: int) -> tuple[TreeRun, ...]:
+        self.calls.append(f'run:{scan.observation_id}')
+        self.runs.append((scan, tree_budget_secs, concurrency))
+        self.running = asyncio.current_task()
+        self.entered.set()
+        if self.hold is not None:
+            await self.hold.wait()
+        if self.die is not None:
+            raise self.die
+        names = ('root', 'tip') if scan.base_commit == scan.root_commit else ('root', 'base', 'tip')
+        controls = [await self._tree(name, await self._control_files(scan, name), scan.checks) for name in names]
+        live = live_checks(scan, controls)
+        if not live:
+            return tuple(controls)
+        members = [await self._member(scan, m, live) for m in scan.members]
+        return (*controls, *members)
+
+    async def _member(self, scan: ScanInput, member: ScanMember, live: tuple[Check, ...]) -> TreeRun:
+        if member.own_tree is None and member.tip is None:
+            return TreeRun(
+                tree=member.request_id, statuses={}, confirm={}, failure=None, secs=0.0, problem=TreeProblem.NO_TREE,
+            )
+        return await self._tree(member.request_id, await self._member_files(scan, member), live)
+
+    async def _control_files(self, scan: ScanInput, name: str) -> frozenset[str] | None:
+        if self.repo is None:
+            return None
+        commit = {'root': scan.root_commit, 'base': scan.base_commit, 'tip': scan.tip_commit}[name]
+        return await commit_tree(self.repo, commit)
+
+    async def _member_files(self, scan: ScanInput, member: ScanMember) -> frozenset[str] | None:
+        if self.repo is None:
+            return None
+        if member.own_tree is not None:
+            return await commit_tree(self.repo, member.own_tree)
+        assert member.tip is not None, 'a member with neither tree gets its NO_TREE run before any file lookup'
+        return await commit_tree(self.repo, scan.root_commit) | await commit_tree(self.repo, member.tip)
+
+    async def _tree(self, name: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeRun:
+        said = self.answer(name, files, checks)
+        statuses = {c: said.statuses.get(c, CheckStatus.PASS) for c in checks}
+        confirm_from = statuses if said.confirm is None else said.confirm
+        failed = [c for c in checks if statuses[c] is CheckStatus.FAIL]
+        confirm = {c: confirm_from.get(c, CheckStatus.PASS) for c in failed}
+        labels = ', '.join(str(c.test_id or c.module) for c in failed)
+        failure = (
+            FailureEvidence(
+                category=FailureCategory.TEST_FAILURE, cause_hint=f'{name}: {labels}', report=f'{name} failed {labels}',
+            )
+            if failed and said.evidence else None
+        )
+        return TreeRun(tree=name, statuses=statuses, confirm=confirm, failure=failure, secs=1.0,
+                       problem=said.problem)

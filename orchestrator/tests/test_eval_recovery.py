@@ -23,7 +23,8 @@ import pytest
 from _eval_diff_repo import repo_with_commit
 
 from orchestrator.evals import runner
-from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
+from orchestrator.evals.fixture_gate import fixture_final_gate
+from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest
 from orchestrator.evals.results import EvalResult
 from orchestrator.evals.runner import collect_metrics
 from orchestrator.evals.scoring import (
@@ -37,6 +38,8 @@ from orchestrator.evals.task_sampler import (
     audit_fixture_corpus,
     stratification_counts,
 )
+
+pytestmark = pytest.mark.medium
 
 TASKS_DIR = Path(runner.__file__).parent / 'tasks'
 
@@ -334,6 +337,11 @@ def _wf_metrics() -> MagicMock:
     wm.judge_invocations = 0
     wm.judge_cost_usd = 0.0
     wm.judge_early_exits = 0
+    wm.bridge_settings = None
+    wm.failed_invocations = ()
+    wm.review_rounds = ()
+    wm.amendment_rounds = 0
+    wm.invocation_usages = ()
     return wm
 
 
@@ -347,6 +355,7 @@ def _workflow(plan: dict, blocking_issues: list[dict]) -> MagicMock:
     reviews.blocking_issues = blocking_issues
     reviews.suggestions = []
     wf.artifacts.aggregate_reviews.return_value = reviews
+    wf.git_ops.get_head_tree_hash = AsyncMock(return_value='final-tree')
     return wf
 
 
@@ -367,7 +376,9 @@ async def _collect_recovered(tmp_path: Path, task: dict, wf: MagicMock) -> EvalM
     ):
         return await collect_metrics(
             wf, worktree, {**task, 'pre_task_commit': base},
-            role=RoleUnderTest.IMPLEMENTER,
+            role=RoleUnderTest.IMPLEMENTER, sandbox_backend='none',
+            endpoint_kind=EndpointKind.NATIVE_ANTHROPIC, outcome='done',
+            final_gate=fixture_final_gate,
         )
 
 
@@ -633,7 +644,7 @@ def _failed_adv_result() -> EvalResult:
 
 class TestRecoveryReport:
     def test_build_recovery_report_rows(self):
-        from orchestrator.evals.report import build_recovery_report
+        from orchestrator.evals.plan_quality_report import build_recovery_report
 
         report = build_recovery_report([_adv_result(), _ordinary_result()])
         rows = report['rows']
@@ -649,7 +660,7 @@ class TestRecoveryReport:
         assert ordinary['adversarial'] is False
 
     def test_format_recovery_table_renders_column(self):
-        from orchestrator.evals.report import (
+        from orchestrator.evals.plan_quality_report import (
             build_recovery_report,
             format_recovery_table,
         )
@@ -674,7 +685,7 @@ class TestRecoveryReport:
         # but explicit adversarial flag True) must remain adversarial=True — NOT
         # be silently downgraded to a non-adversarial row. This is the crux of
         # keying the flag on the explicit task-record signal, not the score.
-        from orchestrator.evals.report import build_recovery_report
+        from orchestrator.evals.plan_quality_report import build_recovery_report
 
         report = build_recovery_report([_failed_adv_result()])
         row = report['rows'][0]
@@ -686,7 +697,7 @@ class TestRecoveryReport:
         # score marker '-' as an ordinary row, but its adversarial column reads
         # 'yes' vs the ordinary row's 'no' — so a scoring failure on an
         # adversarial fixture is visibly distinct, not hidden.
-        from orchestrator.evals.report import (
+        from orchestrator.evals.plan_quality_report import (
             build_recovery_report,
             format_recovery_table,
         )
@@ -712,7 +723,7 @@ class TestRecoveryReport:
     def test_explicit_adversarial_flag_overrides_score_inference(self):
         # An adversarial fixture that legitimately scored 0.0 (not a failure —
         # the model recovered on none of its criteria) is still adversarial.
-        from orchestrator.evals.report import build_recovery_report
+        from orchestrator.evals.plan_quality_report import build_recovery_report
 
         scored_zero = EvalResult(
             task_id='df_task_2284_adv_regression',

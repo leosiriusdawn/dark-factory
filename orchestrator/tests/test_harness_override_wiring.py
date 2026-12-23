@@ -13,10 +13,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
-from orchestrator.overrides import OverrideStore
+
+pytestmark = pytest.mark.medium
 
 
 @pytest.fixture

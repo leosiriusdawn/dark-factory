@@ -6,7 +6,10 @@ member so the member carries only its own delta.  The train's anchor is
 un-stacked too, before anything is stacked onto it (task 6133).
 stack_train_branches also reports each member's tip from just before
 stacking, and
-GitOps.restore_pre_stack_tip puts a member back on it (task 4953).
+GitOps.restore_pre_stack_tip puts a member back on it (task 4953).  A
+requeued member resumed through GitOps._reuse_warm_lane is un-stacked first
+(task 6219).  GitOps.own_delta_upstream names where a still-stacked branch's
+own delta starts without moving the branch or its record (task 6300).
 
 Real temp git repositories throughout.  Members live at
 ``git_ops.worktree_base / <id>`` on branch ``task/<id>``, the layout
@@ -17,6 +20,9 @@ Base fixture (``repo`` fixture):
   main: shared.txt ('v0'), other.txt ('v0')
   task/P: from main, edits shared.txt to 'p' and adds p_only.txt
   task/M: from main, adds m.txt
+
+The member and stacked states tests start from are run-shared scene
+templates (``*_SCENE``), copied per test through the ``scene_repo`` fixture.
 """
 
 from __future__ import annotations
@@ -24,12 +30,16 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-import pytest_asyncio
+from _git_fault_shim import fail_git
+from _git_fixtures import GitScene, RepoSeed, build_repo, copy_scene, seed_repo
+from _seed_script_stubs import seed_default_warm_base
 
+from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import (
     STACKED_ON_UNLANDED_BASE_REASON_PREFIX,
     PreStackTip,
@@ -39,7 +49,9 @@ from orchestrator.branch_stack import (
     UnstackResult,
 )
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers (copied locally from test_git_ops_train_solo.py, per-file convention)
@@ -72,14 +84,17 @@ async def _rev_parse(cwd: Path, ref: str) -> str:
     return (await _git(cwd, 'rev-parse', '--verify', ref)).strip()
 
 
-def _make_git_ops(repo: Path) -> GitOps:
+def _make_git_ops(repo: Path, *, warm_lane_pool: bool = False) -> GitOps:
     cfg = GitConfig(
         main_branch='main',
         branch_prefix='task/',
         remote='origin',
         worktree_dir='.worktrees',
         push_after_advance=False,
+        warm_lane_pool=warm_lane_pool,
     )
+    if warm_lane_pool:
+        return GitOps(cfg, repo, warm_lane_pool_size=1)
     return GitOps(cfg, repo)
 
 
@@ -139,9 +154,24 @@ def _fail_git(
 
 
 @dataclass(frozen=True)
+class UnstackFacts:
+    warm_lane_pool: bool
+    m_pre_stack_sha: str | None
+    m_stacked_sha: str | None
+
+
+@dataclass(frozen=True)
 class Repo:
     root: Path
     git_ops: GitOps
+    facts: UnstackFacts | None = None
+
+    def pre_stack_tip(self) -> PreStackTip:
+        """The tip task/M had before its scene stacked it, and the one stacking gave it."""
+        facts = self.facts
+        assert facts is not None and facts.m_pre_stack_sha is not None, 'this scene stacked no M'
+        assert facts.m_stacked_sha is not None
+        return PreStackTip(member_id='M', sha=facts.m_pre_stack_sha, stacked_sha=facts.m_stacked_sha)
 
     @property
     def ledger(self) -> StackBaseLedger:
@@ -157,13 +187,32 @@ class Repo:
         return await _commit_files(self.root, writes, 'main advances')
 
 
-@pytest_asyncio.fixture
-async def repo(tmp_path: Path) -> Repo:
-    root = tmp_path / 'repo'
-    root.mkdir()
-    await _init_repo(root)
-    await _commit_files(root, {'shared.txt': 'v0\n', 'other.txt': 'v0\n'}, 'initial')
+BASE_SEED = RepoSeed(files=(('shared.txt', 'v0\n'), ('other.txt', 'v0\n')), message='initial')
+
+
+@pytest.fixture
+def repo_root(tmp_path: Path) -> Path:
+    return tmp_path / 'repo'
+
+
+@pytest.fixture
+def repo(repo_root: Path) -> Repo:
+    root = seed_repo(repo_root, BASE_SEED)
     return Repo(root=root, git_ops=_make_git_ops(root))
+
+
+SceneRepo = Callable[[GitScene[UnstackFacts]], Repo]
+
+
+@pytest.fixture
+def scene_repo(repo_root: Path) -> SceneRepo:
+    """Make the test's repo a private copy of a scene, with a fresh GitOps on it."""
+    def copy(scene: GitScene[UnstackFacts]) -> Repo:
+        copied = copy_scene(repo_root, scene)
+        git_ops = _make_git_ops(copied.root, warm_lane_pool=copied.facts.warm_lane_pool)
+        return Repo(root=copied.root, git_ops=git_ops, facts=copied.facts)
+
+    return copy
 
 
 async def _add_p_and_m(repo: Repo, *, m_writes: dict[str, str] | None = None) -> None:
@@ -173,10 +222,15 @@ async def _add_p_and_m(repo: Repo, *, m_writes: dict[str, str] | None = None) ->
     await _add_member(repo.git_ops, 'M', 'main', m_writes or {'m.txt': 'm\n'})
 
 
-async def _stack_p_and_m(repo: Repo, *, m_writes: dict[str, str] | None = None) -> None:
+async def _stack_p_and_m(
+    repo: Repo, *, m_writes: dict[str, str] | None = None,
+) -> PreStackTip:
+    """task/M stacked onto task/P; the tip M had before stacking."""
     await _add_p_and_m(repo, m_writes=m_writes)
     result = await repo.git_ops.stack_train_branches(['P', 'M'])
     assert result.survivors == ['P', 'M']
+    (tip,) = result.pre_stack_tips
+    return tip
 
 
 # ---------------------------------------------------------------------------
@@ -187,10 +241,9 @@ async def _stack_p_and_m(repo: Repo, *, m_writes: dict[str, str] | None = None) 
 @pytest.mark.asyncio
 class TestStackRecordsBase:
     async def test_each_non_anchor_member_records_its_predecessor_tip(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        for name in ('A', 'B', 'C'):
-            await _add_member(repo.git_ops, name, 'main', {f'{name}.txt': f'{name}\n'})
+        repo = scene_repo(ABC_SCENE)
 
         result = await repo.git_ops.stack_train_branches(['A', 'B', 'C'])
 
@@ -199,17 +252,16 @@ class TestStackRecordsBase:
         assert await repo.ledger.base_of('task/C') == await repo.sha('task/B')
         assert await repo.ledger.base_of('task/A') is None
 
-    async def test_member_ejected_for_conflict_has_no_record(self, repo: Repo) -> None:
-        await _add_member(repo.git_ops, 'A', 'main', {'foo.txt': 'alpha\n'})
-        await _add_member(repo.git_ops, 'B', 'main', {'foo.txt': 'beta\n'})
+    async def test_member_ejected_for_conflict_has_no_record(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(AB_CONFLICTING_SCENE)
 
         result = await repo.git_ops.stack_train_branches(['A', 'B'])
 
         assert result.ejected == ['B']
         assert await repo.ledger.base_of('task/B') is None
 
-    async def test_stacking_prunes_records_of_deleted_branches(self, repo: Repo) -> None:
-        await _stack_p_and_m(repo)
+    async def test_stacking_prunes_records_of_deleted_branches(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
         await _git(repo.root, 'worktree', 'remove', '--force', str(repo.wt('M')))
         await _git(repo.root, 'branch', '-D', 'task/M')
         for name in ('A', 'B'):
@@ -222,10 +274,9 @@ class TestStackRecordsBase:
         assert await repo.ledger.base_of('task/B') == await repo.sha('task/A')
 
     async def test_forget_stack_bases_clears_each_members_record(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        for name in ('A', 'B', 'C'):
-            await _add_member(repo.git_ops, name, 'main', {f'{name}.txt': f'{name}\n'})
+        repo = scene_repo(ABC_SCENE)
         await repo.git_ops.stack_train_branches(['A', 'B', 'C'])
 
         await repo.git_ops.forget_stack_bases(['A', 'B', 'C'])
@@ -255,9 +306,9 @@ class TestStackRecordsBase:
 @pytest.mark.asyncio
 class TestStackUnstacksTheAnchor:
     async def test_anchor_stacked_on_an_unlanded_base_is_stacked_from_its_own_delta(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        await _stack_p_and_m(repo)
+        repo = scene_repo(STACKED_SCENE)
         await _add_member(repo.git_ops, 'X', 'main', {'x.txt': 'x\n'})
 
         result = await repo.git_ops.stack_train_branches(['M', 'X'])
@@ -269,9 +320,9 @@ class TestStackUnstacksTheAnchor:
         assert await repo.ledger.base_of('task/X') == await repo.sha('task/M')
 
     async def test_anchor_that_cannot_be_unstacked_abandons_the_train(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        await _stack_p_and_m(repo)
+        repo = scene_repo(STACKED_SCENE)
         await _add_member(repo.git_ops, 'X', 'main', {'x.txt': 'x\n'})
         (repo.wt('M') / 'm.txt').write_text('uncommitted edit\n')
         m_before = await repo.sha('task/M')
@@ -289,9 +340,9 @@ class TestStackUnstacksTheAnchor:
         assert (repo.wt('M') / 'm.txt').read_text() == 'uncommitted edit\n'
 
     async def test_anchor_whose_own_delta_conflicts_abandons_the_train(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        await _stack_p_and_m(repo, m_writes={'m.txt': 'm\n', 'other.txt': 'm\n'})
+        repo = scene_repo(STACKED_M_EDITS_OTHER_SCENE)
         await repo.advance_main({'shared.txt': 'main\n', 'other.txt': 'main\n'})
         await _add_member(repo.git_ops, 'X', 'main', {'x.txt': 'x\n'})
         m_before = await repo.sha('task/M')
@@ -313,8 +364,8 @@ class TestStackUnstacksTheAnchor:
 
 @pytest.mark.asyncio
 class TestUnstackFromUnlandedBase:
-    async def test_branch_without_record_is_not_stacked(self, repo: Repo) -> None:
-        await _add_p_and_m(repo)
+    async def test_branch_without_record_is_not_stacked(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(MEMBERS_SCENE)
         tip_before = await repo.sha('task/M')
 
         result = await repo.git_ops.unstack_from_unlanded_base('task/M')
@@ -322,8 +373,8 @@ class TestUnstackFromUnlandedBase:
         assert result.outcome is UnstackOutcome.NOT_STACKED
         assert await repo.sha('task/M') == tip_before
 
-    async def test_unlanded_predecessor_is_stripped(self, repo: Repo) -> None:
-        await _stack_p_and_m(repo)
+    async def test_unlanded_predecessor_is_stripped(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
         p_tip = await repo.sha('task/P')
 
         result = await repo.git_ops.unstack_from_unlanded_base('task/M')
@@ -340,9 +391,9 @@ class TestUnstackFromUnlandedBase:
         assert result.base_owners == ('task/P',)
 
     async def test_landed_predecessor_is_not_stacked_and_clears_record(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        await _stack_p_and_m(repo)
+        repo = scene_repo(STACKED_SCENE)
         await _git(repo.root, 'merge', '--no-ff', '-m', 'land P', 'task/P')
         tip_before = await repo.sha('task/M')
 
@@ -352,8 +403,8 @@ class TestUnstackFromUnlandedBase:
         assert await repo.sha('task/M') == tip_before
         assert await repo.ledger.base_of('task/M') is None
 
-    async def test_replayed_stack_is_stripped(self, repo: Repo) -> None:
-        await _stack_p_and_m(repo)
+    async def test_replayed_stack_is_stripped(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
         await repo.advance_main({'unrelated.txt': 'main moved\n'})
         await _git(repo.wt('M'), 'rebase', 'main')
 
@@ -364,8 +415,8 @@ class TestUnstackFromUnlandedBase:
         count = await _git(repo.root, 'rev-list', '--count', 'main..task/M')
         assert count.strip() == '1'
 
-    async def test_own_conflict_is_reported_with_attribution(self, repo: Repo) -> None:
-        await _stack_p_and_m(repo, m_writes={'m.txt': 'm\n', 'other.txt': 'm\n'})
+    async def test_own_conflict_is_reported_with_attribution(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_M_EDITS_OTHER_SCENE)
         await repo.advance_main({'shared.txt': 'main\n', 'other.txt': 'main\n'})
         tip_before = await repo.sha('task/M')
 
@@ -384,8 +435,8 @@ class TestUnstackFromUnlandedBase:
         assert f'git rebase --onto main {result.cut} task/M' in reason
         assert 'shared.txt' not in reason
 
-    async def test_rebase_failure_without_a_conflict_blocks(self, repo: Repo) -> None:
-        await _stack_p_and_m(repo)
+    async def test_rebase_failure_without_a_conflict_blocks(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
         tip_before = await repo.sha('task/M')
         (await _git_path(repo.wt('M'), 'index.lock')).touch()
 
@@ -400,8 +451,8 @@ class TestUnstackFromUnlandedBase:
         assert 'index.lock' in reason
         assert 'conflicts in' not in reason
 
-    async def test_dirty_worktree_blocks(self, repo: Repo) -> None:
-        await _stack_p_and_m(repo)
+    async def test_dirty_worktree_blocks(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
         tip_before = await repo.sha('task/M')
         (repo.wt('M') / 'm.txt').write_text('uncommitted edit\n')
 
@@ -412,8 +463,8 @@ class TestUnstackFromUnlandedBase:
         assert await repo.ledger.base_of('task/M') is not None
         assert (repo.wt('M') / 'm.txt').read_text() == 'uncommitted edit\n'
 
-    async def test_branch_held_by_no_worktree_blocks(self, repo: Repo) -> None:
-        await _stack_p_and_m(repo)
+    async def test_branch_held_by_no_worktree_blocks(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
         tip_before = await repo.sha('task/M')
         await _git(repo.root, 'worktree', 'remove', '--force', str(repo.wt('M')))
 
@@ -424,6 +475,95 @@ class TestUnstackFromUnlandedBase:
 
 
 # ---------------------------------------------------------------------------
+# GitOps.own_delta_upstream: a still-stacked anchor's own delta (task 6300)
+# ---------------------------------------------------------------------------
+
+
+async def _stack_x_on_still_stacked_m(repo: Repo) -> None:
+    """A train [M, X] formed before task 6133: X stacked onto task/M while
+    task/M still carries the commits of its never-landed base task/P."""
+    await _stack_p_and_m(repo)
+    await _add_member(repo.git_ops, 'X', 'main', {'x.txt': 'x\n'})
+    await _git(repo.wt('X'), 'rebase', 'task/M')
+    await repo.ledger.record('task/X', await repo.sha('task/M'))
+
+
+@pytest.mark.asyncio
+class TestOwnDeltaUpstream:
+    async def test_a_still_stacked_anchors_solo_carries_only_its_own_delta(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        repo = scene_repo(X_ON_STILL_STACKED_M_SCENE)
+
+        upstream = await repo.git_ops.own_delta_upstream('task/M')
+
+        assert upstream is not None and upstream != 'main'
+        solo = await repo.git_ops.materialize_member_solo('M', upstream)
+        assert solo is not None
+        try:
+            assert await _diff_vs_main(repo.root, '_solo-M') == {'m.txt'}
+        finally:
+            await repo.git_ops.cleanup_merge_worktree(solo.path)
+
+    async def test_reading_it_moves_neither_the_anchor_nor_its_record(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        repo = scene_repo(X_ON_STILL_STACKED_M_SCENE)
+        m_before = await repo.sha('task/M')
+
+        await repo.git_ops.own_delta_upstream('task/M')
+
+        assert await repo.sha('task/M') == m_before
+        assert await repo.ledger.base_of('task/M') == await repo.sha('task/P')
+        solo = await repo.git_ops.materialize_member_solo('X', 'task/M')
+        assert solo is not None
+        try:
+            assert await _diff_vs_main(repo.root, '_solo-X') == {'x.txt'}
+        finally:
+            await repo.git_ops.cleanup_merge_worktree(solo.path)
+
+    async def test_a_branch_with_no_record_starts_at_main(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(MEMBERS_SCENE)
+
+        assert await repo.git_ops.own_delta_upstream('task/M') == 'main'
+
+    async def test_a_branch_whose_base_landed_starts_at_main(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        await _git(repo.root, 'merge', '--no-ff', '-m', 'land P', 'task/P')
+
+        assert await repo.git_ops.own_delta_upstream('task/M') == 'main'
+
+    async def test_a_stack_replayed_onto_main_starts_above_the_replayed_base(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        await repo.advance_main({'unrelated.txt': 'main moved\n'})
+        await _git(repo.wt('M'), 'rebase', 'main')
+
+        upstream = await repo.git_ops.own_delta_upstream('task/M')
+
+        assert upstream is not None and upstream != 'main'
+        solo = await repo.git_ops.materialize_member_solo('M', upstream)
+        assert solo is not None
+        try:
+            assert await _diff_vs_main(repo.root, '_solo-M') == {'m.txt'}
+        finally:
+            await repo.git_ops.cleanup_merge_worktree(solo.path)
+
+    async def test_a_failed_git_read_answers_none(
+        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        m_before = await repo.sha('task/M')
+        shim = tmp_path / 'shim'
+        _fail_git(monkeypatch, shim, 'cherry')
+
+        assert await repo.git_ops.own_delta_upstream('task/M') is None
+        assert (shim / 'matched').exists()
+        assert await repo.sha('task/M') == m_before
+
+
+# ---------------------------------------------------------------------------
 # stack_train_branches reports each member's pre-stack tip (task 4953)
 # ---------------------------------------------------------------------------
 
@@ -431,9 +571,9 @@ class TestUnstackFromUnlandedBase:
 @pytest.mark.asyncio
 class TestStackReportsPreStackTips:
     async def test_each_stacked_member_reports_its_tip_from_before_stacking(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        await _add_p_and_m(repo)
+        repo = scene_repo(MEMBERS_SCENE)
         m_before = await repo.sha('task/M')
 
         result = await repo.git_ops.stack_train_branches(['P', 'M'])
@@ -444,9 +584,9 @@ class TestStackReportsPreStackTips:
         )
 
     async def test_member_whose_tip_does_not_resolve_is_ejected_unmoved(
-        self, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        await _add_p_and_m(repo)
+        repo = scene_repo(MEMBERS_SCENE)
         m_before = await repo.sha('task/M')
         _fail_git(monkeypatch, tmp_path / 'shim', 'rev-parse --verify refs/heads/task/M')
 
@@ -456,9 +596,9 @@ class TestStackReportsPreStackTips:
         assert await repo.sha('task/M') == m_before
 
     async def test_member_whose_stacked_tip_does_not_resolve_is_ejected_with_its_base(
-        self, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        await _add_p_and_m(repo)
+        repo = scene_repo(MEMBERS_SCENE)
         _fail_git(
             monkeypatch, tmp_path / 'shim', 'rev-parse --verify refs/heads/task/M', after=1,
         )
@@ -468,9 +608,8 @@ class TestStackReportsPreStackTips:
         assert (result.survivors, result.ejected, result.pre_stack_tips) == (['P'], ['M'], ())
         assert await repo.ledger.base_of('task/M') == await repo.sha('task/P')
 
-    async def test_member_ejected_for_conflict_reports_no_tip(self, repo: Repo) -> None:
-        await _add_member(repo.git_ops, 'A', 'main', {'foo.txt': 'alpha\n'})
-        await _add_member(repo.git_ops, 'B', 'main', {'foo.txt': 'beta\n'})
+    async def test_member_ejected_for_conflict_reports_no_tip(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(AB_CONFLICTING_SCENE)
 
         result = await repo.git_ops.stack_train_branches(['A', 'B'])
 
@@ -483,20 +622,13 @@ class TestStackReportsPreStackTips:
 # ---------------------------------------------------------------------------
 
 
-async def _stacked_m(repo: Repo) -> PreStackTip:
-    """task/M stacked onto task/P; the tip M had before stacking."""
-    await _add_p_and_m(repo)
-    result = await repo.git_ops.stack_train_branches(['P', 'M'])
-    (tip,) = result.pre_stack_tips
-    return tip
-
-
 @pytest.mark.asyncio
 class TestRestorePreStackTip:
     async def test_a_stacked_member_is_put_back_on_its_pre_stack_tip(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        tip = await _stacked_m(repo)
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         stacked = await repo.sha('task/M')
 
         restore = await repo.git_ops.restore_pre_stack_tip(tip)
@@ -514,9 +646,9 @@ class TestRestorePreStackTip:
         assert await repo.ledger.base_of('task/M') is None
 
     async def test_a_member_already_on_its_pre_stack_tip_is_unchanged(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        await _add_p_and_m(repo)
+        repo = scene_repo(MEMBERS_SCENE)
         m_tip = await repo.sha('task/M')
         tip = PreStackTip(member_id='M', sha=m_tip, stacked_sha=m_tip)
 
@@ -525,8 +657,9 @@ class TestRestorePreStackTip:
         assert restore.outcome is TipRestoreOutcome.UNCHANGED
         assert await repo.sha('task/M') == tip.sha
 
-    async def test_a_dirty_worktree_is_left_alone(self, repo: Repo) -> None:
-        tip = await _stacked_m(repo)
+    async def test_a_dirty_worktree_is_left_alone(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         stacked = await repo.sha('task/M')
         (repo.wt('M') / 'm.txt').write_text('uncommitted edit\n')
 
@@ -536,8 +669,9 @@ class TestRestorePreStackTip:
         assert await repo.sha('task/M') == stacked
         assert (repo.wt('M') / 'm.txt').read_text() == 'uncommitted edit\n'
 
-    async def test_a_stacked_tip_already_on_main_is_left_alone(self, repo: Repo) -> None:
-        tip = await _stacked_m(repo)
+    async def test_a_stacked_tip_already_on_main_is_left_alone(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         stacked = await repo.sha('task/M')
         await _git(repo.root, 'merge', '--no-ff', '-m', 'land M', 'task/M')
 
@@ -546,8 +680,9 @@ class TestRestorePreStackTip:
         assert restore.outcome is TipRestoreOutcome.LANDED
         assert await repo.sha('task/M') == stacked
 
-    async def test_a_deleted_branch_is_missing(self, repo: Repo) -> None:
-        tip = await _stacked_m(repo)
+    async def test_a_deleted_branch_is_missing(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         await _git(repo.root, 'worktree', 'remove', '--force', str(repo.wt('M')))
         await _git(repo.root, 'branch', '-D', 'task/M')
 
@@ -557,9 +692,10 @@ class TestRestorePreStackTip:
         assert restore.found_sha is None
 
     async def test_a_branch_no_worktree_holds_is_restored_by_its_ref(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        tip = await _stacked_m(repo)
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         await _git(repo.root, 'worktree', 'remove', '--force', str(repo.wt('M')))
 
         restore = await repo.git_ops.restore_pre_stack_tip(tip)
@@ -569,9 +705,10 @@ class TestRestorePreStackTip:
         assert await repo.sha('task/M') == tip.sha
 
     async def test_a_stacked_tip_the_lane_rebased_onto_main_is_restored(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        tip = await _stacked_m(repo)
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         await repo.advance_main({'other.txt': 'main moved\n'})
         await _git(repo.wt('M'), 'rebase', 'main')
 
@@ -581,9 +718,10 @@ class TestRestorePreStackTip:
         assert await repo.sha('task/M') == tip.sha
 
     async def test_a_commit_its_train_did_not_stack_is_never_discarded(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        tip = await _stacked_m(repo)
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         await repo.advance_main({'other.txt': 'main moved\n'})
         await _git(repo.wt('M'), 'rebase', 'main')
         agent_commit = await _commit_files(repo.wt('M'), {'agent.txt': 'agent\n'}, 'agent')
@@ -596,9 +734,10 @@ class TestRestorePreStackTip:
         assert await repo.ledger.base_of('task/M') == await repo.sha('task/P')
 
     async def test_a_branch_moved_while_restoring_is_left_where_it_is(
-        self, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        tip = await _stacked_m(repo)
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         stacked = await repo.sha('task/M')
         _fail_git(monkeypatch, tmp_path / 'shim', 'update-ref refs/heads/task/M ')
 
@@ -610,9 +749,10 @@ class TestRestorePreStackTip:
         assert await repo.ledger.base_of('task/M') == await repo.sha('task/P')
 
     async def test_a_worktree_deleted_under_the_restore_leaves_the_branch(
-        self, repo: Repo,
+        self, scene_repo: SceneRepo,
     ) -> None:
-        tip = await _stacked_m(repo)
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         stacked = await repo.sha('task/M')
         shutil.rmtree(repo.wt('M'))
 
@@ -622,9 +762,10 @@ class TestRestorePreStackTip:
         assert await repo.sha('task/M') == stacked
 
     async def test_a_failed_worktree_reset_puts_the_branch_back_on_its_stacked_tip(
-        self, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        tip = await _stacked_m(repo)
+        repo = scene_repo(STACKED_SCENE)
+        tip = repo.pre_stack_tip()
         stacked = await repo.sha('task/M')
         _fail_git(monkeypatch, tmp_path / 'shim', 'reset --hard')
 
@@ -636,6 +777,262 @@ class TestRestorePreStackTip:
         assert await _rev_parse(repo.wt('M'), 'HEAD') == stacked
         assert (await _git(repo.wt('M'), 'status', '--porcelain')).strip() == ''
         assert await repo.ledger.base_of('task/M') == await repo.sha('task/P')
+
+
+# ---------------------------------------------------------------------------
+# A requeue through GitOps._reuse_warm_lane is un-stacked first (task 6219)
+# ---------------------------------------------------------------------------
+
+
+async def _commit_warm_lane_scripts(root: Path) -> None:
+    """Commit the seed-warm-lane.sh stub test_git_ops.py::_add_warm_lane_scripts
+    uses, plus a .gitignore that keeps the seeded target/ out of every commit."""
+    seed = root / 'scripts' / 'seed-warm-lane.sh'
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text(
+        '#!/usr/bin/env bash\nmkdir -p "$2/target"\necho seeded > "$2/target/seeded.bin"\n'
+    )
+    seed.chmod(0o755)
+    (root / '.gitignore').write_text('target/\n')
+    await _git(root, 'add', '--', 'scripts/seed-warm-lane.sh', '.gitignore')
+    await _git(root, 'commit', '-m', 'add warm-lane seed stub')
+
+
+async def _add_abc(repo: Repo) -> None:
+    for name in ('A', 'B', 'C'):
+        await _add_member(repo.git_ops, name, 'main', {f'{name}.txt': f'{name}\n'})
+
+
+async def _add_conflicting_a_and_b(repo: Repo) -> None:
+    await _add_member(repo.git_ops, 'A', 'main', {'foo.txt': 'alpha\n'})
+    await _add_member(repo.git_ops, 'B', 'main', {'foo.txt': 'beta\n'})
+
+
+async def _stack_p_and_m_editing_other(repo: Repo) -> PreStackTip:
+    return await _stack_p_and_m(repo, m_writes={'m.txt': 'm\n', 'other.txt': 'm\n'})
+
+
+def _unstack_scene(
+    name: str, prepare: Callable[[Repo], Awaitable[PreStackTip | None]], *, warm: bool = False,
+) -> GitScene[UnstackFacts]:
+    """BASE_SEED (plus, when *warm*, the committed warm-lane stub and warm base), then *prepare*."""
+    async def build(root: Path) -> UnstackFacts:
+        build_repo(root, BASE_SEED)
+        if warm:
+            await _commit_warm_lane_scripts(root)
+            seed_default_warm_base(root)
+        tip = await prepare(Repo(root=root, git_ops=_make_git_ops(root, warm_lane_pool=warm)))
+        return UnstackFacts(
+            warm_lane_pool=warm,
+            m_pre_stack_sha=tip.sha if tip else None,
+            m_stacked_sha=tip.stacked_sha if tip else None,
+        )
+
+    return GitScene(name=f'unstack-{name}', build=build, facts=UnstackFacts)
+
+
+MEMBERS_SCENE = _unstack_scene('p-and-m-added', _add_p_and_m)
+STACKED_SCENE = _unstack_scene('p-and-m-stacked', _stack_p_and_m)
+STACKED_M_EDITS_OTHER_SCENE = _unstack_scene(
+    'p-and-m-stacked-m-edits-other', _stack_p_and_m_editing_other,
+)
+X_ON_STILL_STACKED_M_SCENE = _unstack_scene(
+    'x-on-still-stacked-m', _stack_x_on_still_stacked_m,
+)
+ABC_SCENE = _unstack_scene('abc-added', _add_abc)
+AB_CONFLICTING_SCENE = _unstack_scene('ab-conflicting-added', _add_conflicting_a_and_b)
+WARM_STACKED_SCENE = _unstack_scene('warm-p-and-m-stacked', _stack_p_and_m, warm=True)
+
+
+def _lane(repo: Repo) -> Path:
+    pool = repo.git_ops.warm_lane_pool
+    assert pool is not None
+    return pool.lane_paths()[0]
+
+
+async def _release_into_lane(repo: Repo, name: str) -> Path:
+    """Move member *name*'s worktree into the pool lane and release it there,
+    leaving the shape the disk-backstop route sees: a detached lane whose HEAD
+    is the branch tip and whose metadata.json names the task."""
+    lane = _lane(repo)
+    await _git(repo.root, 'worktree', 'move', str(repo.wt(name)), str(lane))
+    TaskArtifacts.for_task(lane, name).init(name, name, '')
+    await repo.git_ops.release_warm_lane(lane, name)
+    assert (await _git(lane, 'rev-parse', '--abbrev-ref', 'HEAD')).strip() == 'HEAD'
+    return lane
+
+
+async def _assert_resumed_on_own_delta(repo: Repo) -> None:
+    assert await _diff_vs_main(repo.root, 'task/M') == {'m.txt'}
+    assert await repo.git_ops.is_ancestor('main', 'task/M')
+    assert await repo.ledger.base_of('task/M') is None
+
+
+async def _assert_attached_to_m(wt: Path, repo: Repo) -> None:
+    assert (await _git(wt, 'symbolic-ref', 'HEAD')).strip() == 'refs/heads/task/M'
+    assert await _rev_parse(wt, 'HEAD') == await repo.sha('task/M')
+
+
+@pytest.mark.asyncio
+class TestRequeueReuseUnstacks:
+    async def test_detached_lane_requeue_resumes_on_own_delta(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        warm_repo = scene_repo(WARM_STACKED_SCENE)
+        lane = await _release_into_lane(warm_repo, 'M')
+        main_sha = await warm_repo.advance_main({'unrelated.txt': 'main moved\n'})
+
+        info = await warm_repo.git_ops.acquire_warm_lane('M', main_sha)
+
+        assert isinstance(info, WorktreeInfo)
+        assert info.path == lane
+        await _assert_attached_to_m(lane, warm_repo)
+        await _assert_resumed_on_own_delta(warm_repo)
+
+    async def test_reattached_lane_requeue_resumes_on_own_delta(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        warm_repo = scene_repo(WARM_STACKED_SCENE)
+        await _git(warm_repo.root, 'worktree', 'remove', '--force', str(warm_repo.wt('M')))
+        main_sha = await warm_repo.advance_main({'unrelated.txt': 'main moved\n'})
+
+        info = await warm_repo.git_ops.acquire_warm_lane('M', main_sha)
+
+        assert isinstance(info, WorktreeInfo)
+        assert info.path == _lane(warm_repo)
+        await _assert_attached_to_m(info.path, warm_repo)
+        await _assert_resumed_on_own_delta(warm_repo)
+
+    async def test_cold_reattach_resumes_on_own_delta(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        await _git(repo.root, 'worktree', 'remove', '--force', str(repo.wt('M')))
+        await repo.advance_main({'unrelated.txt': 'main moved\n'})
+
+        info = await repo.git_ops.create_worktree('M')
+
+        assert info.path == repo.wt('M')
+        await _assert_resumed_on_own_delta(repo)
+
+    async def test_conflicting_unstack_leaves_the_lane_on_its_old_base(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        warm_repo = scene_repo(WARM_STACKED_SCENE)
+        await _commit_files(warm_repo.wt('M'), {'shared.txt': 'm on p\n'}, 'M builds on P')
+        tip_before = await warm_repo.sha('task/M')
+        p_tip = await warm_repo.sha('task/P')
+        lane = await _release_into_lane(warm_repo, 'M')
+        main_sha = await warm_repo.advance_main({'unrelated.txt': 'main moved\n'})
+
+        info = await warm_repo.git_ops.acquire_warm_lane('M', main_sha)
+
+        assert isinstance(info, WorktreeInfo)
+        assert info.path == lane
+        assert await warm_repo.sha('task/M') == tip_before
+        assert (await _git(lane, 'symbolic-ref', 'HEAD')).strip() == 'refs/heads/task/M'
+        await _assert_clean_and_not_rebasing(lane)
+        assert await warm_repo.ledger.base_of('task/M') == p_tip
+
+    async def test_failed_rebind_leaves_the_detached_lane_on_its_old_base(
+        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        warm_repo = scene_repo(WARM_STACKED_SCENE)
+        tip_before = await warm_repo.sha('task/M')
+        p_tip = await warm_repo.sha('task/P')
+        lane = await _release_into_lane(warm_repo, 'M')
+        main_sha = await warm_repo.advance_main({'unrelated.txt': 'main moved\n'})
+        shim = tmp_path / 'shim'
+        _fail_git(monkeypatch, shim, 'checkout -B task/M')
+
+        info = await warm_repo.git_ops.acquire_warm_lane('M', main_sha)
+
+        assert (shim / 'matched').exists()
+        assert isinstance(info, WorktreeInfo)
+        assert info.path == lane
+        assert await warm_repo.sha('task/M') == tip_before
+        assert await _rev_parse(lane, 'HEAD') == tip_before
+        await _assert_clean_and_not_rebasing(lane)
+        assert await warm_repo.ledger.base_of('task/M') == p_tip
+
+    async def test_registered_cold_worktree_requeue_resumes_on_own_delta(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        await repo.advance_main({'unrelated.txt': 'main moved\n'})
+
+        info = await repo.git_ops.create_worktree('M')
+
+        assert info.path == repo.wt('M')
+        await _assert_resumed_on_own_delta(repo)
+
+    async def test_registered_cold_worktree_with_an_unreadable_record_stays_on_its_old_base(
+        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        tip_before = await repo.sha('task/M')
+        p_tip = await repo.sha('task/P')
+        main_sha = await repo.advance_main({'unrelated.txt': 'main moved\n'})
+        fail_git(
+            monkeypatch, tmp_path / 'shim' / 'bin',
+            'for-each-ref*refs/dark-factory/stack-base/*',
+        )
+
+        info = await repo.git_ops.create_worktree('M')
+
+        monkeypatch.undo()
+        assert info.path == repo.wt('M')
+        assert await repo.sha('task/M') == tip_before
+        assert not await repo.git_ops.is_ancestor(main_sha, 'task/M')
+        await _assert_clean_and_not_rebasing(repo.wt('M'))
+        assert await repo.ledger.base_of('task/M') == p_tip
+
+    async def test_registered_cold_train_successor_is_rebased_onto_its_predecessor_and_recorded(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        await repo.git_ops.forget_stack_bases(['M'])
+        p_tip = await _commit_files(repo.wt('P'), {'p_more.txt': 'p\n'}, 'P moves on')
+
+        info = await repo.git_ops.create_worktree(
+            'M', train={'id': 'T', 'order': 1, 'members': ['P', 'M']},
+        )
+
+        assert info.path == repo.wt('M')
+        assert await repo.git_ops.is_ancestor(p_tip, 'task/M')
+        assert await _diff_vs_main(repo.root, 'task/M') == {
+            'shared.txt', 'p_only.txt', 'p_more.txt', 'm.txt',
+        }
+        assert await repo.ledger.base_of('task/M') == p_tip
+
+    async def test_cold_reattach_of_a_train_successor_keeps_its_stack(
+        self, scene_repo: SceneRepo,
+    ) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        p_tip = await repo.sha('task/P')
+        await _git(repo.root, 'worktree', 'remove', '--force', str(repo.wt('M')))
+        await repo.advance_main({'unrelated.txt': 'main moved\n'})
+
+        info = await repo.git_ops.create_worktree(
+            'M', train={'id': 'T', 'order': 1, 'members': ['P', 'M']},
+        )
+
+        assert info.path == repo.wt('M')
+        assert await repo.ledger.base_of('task/M') == p_tip
+        assert await _diff_vs_main(repo.root, 'task/M') == {
+            'shared.txt', 'p_only.txt', 'm.txt',
+        }
+
+    async def test_cold_reattach_of_a_train_anchor_is_unstacked(self, scene_repo: SceneRepo) -> None:
+        repo = scene_repo(STACKED_SCENE)
+        await _git(repo.root, 'worktree', 'remove', '--force', str(repo.wt('M')))
+        await repo.advance_main({'unrelated.txt': 'main moved\n'})
+
+        info = await repo.git_ops.create_worktree(
+            'M', train={'id': 'T', 'order': 0, 'members': ['M']},
+        )
+
+        assert info.path == repo.wt('M')
+        assert await _diff_vs_main(repo.root, 'task/M') == {'m.txt'}
+        assert await repo.ledger.base_of('task/M') is None
 
 
 class TestUnstackResultInvariant:

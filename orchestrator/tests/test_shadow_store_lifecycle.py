@@ -16,6 +16,7 @@ from orchestrator.run_store import (
     CellChange,
     RunStore,
     ShadowCell,
+    ShadowCellInputs,
     ShadowCellQuery,
     ShadowStormRecord,
 )
@@ -44,6 +45,7 @@ def _cell(**overrides) -> ShadowCell:
         'base_sha': 'a' * 40,
         'state': _S.OPENED,
         'cost_basis': CostBasis.METERED,
+        'configured_model': 'glm-5.3',
         'opened_at': _OPENED_AT,
         'settle_deadline': _OPENED_AT + timedelta(hours=168),
     }
@@ -165,7 +167,7 @@ class TestAdvanceShadowCell:
         'stored,change',
         [
             (_S.SAMPLED, CellChange(state=_S.FAILED, at=_AT, reason='runner_raised:OSError')),
-            (_S.OPENED, CellChange(state=_S.FAILED, at=_AT, reason='cancelled_at_shutdown')),
+            (_S.OPENED, CellChange(state=_S.FAILED, at=_AT, reason='lost_to_restarts')),
             (_S.RUNNING, CellChange(state=_S.AWAITING_REFERENCE, at=_AT)),
             (_S.RUNNING, CellChange(state=_S.CAP_EXCLUDED, at=_AT, reason='credits_exhausted')),
         ],
@@ -179,6 +181,30 @@ class TestAdvanceShadowCell:
         assert updated is not None
         assert updated.run_ended_at == _AT
         assert store.get_shadow_cell(_CELL_ID) == updated
+
+    def test_a_first_attempt_lost_to_restarts_records_its_spend_unmeasured(self, store):
+        store.insert_shadow_cell(_cell(state=_S.RUNNING))
+
+        updated = store.advance_shadow_cell(
+            _CELL_ID, expected=_S.RUNNING,
+            change=CellChange(state=_S.FAILED, at=_AT, reason='lost_to_restarts'),
+        )
+
+        assert updated is not None
+        assert updated.attempts == 1
+        assert (updated.abandoned_cost_usd, updated.abandoned_cost_credits) == (None, None)
+        assert store.get_shadow_cell(_CELL_ID) == updated
+
+    def test_any_other_failure_abandons_nothing(self, store):
+        store.insert_shadow_cell(_cell(state=_S.RUNNING))
+
+        updated = store.advance_shadow_cell(
+            _CELL_ID, expected=_S.RUNNING,
+            change=CellChange(state=_S.FAILED, at=_AT, reason='runner_raised:OSError'),
+        )
+
+        assert updated is not None
+        assert (updated.abandoned_cost_usd, updated.abandoned_cost_credits) == (0.0, 0.0)
 
     @pytest.mark.parametrize(
         'stored,change',
@@ -441,6 +467,61 @@ class TestFindShadowCells:
         with pytest.raises(ValueError, match='states'):
             ShadowCellQuery(project_id='dark_factory', states=frozenset())
 
+    def _seed_reasons(self, store) -> None:
+        ended = {'run_ended_at': _OPENED_AT + timedelta(hours=1)}
+        rows = [
+            ('01JR0LOST', _S.FAILED, 'lost_to_restarts'),
+            ('01JR1RAISED', _S.FAILED, 'runner_raised:RuntimeError'),
+            ('01JR2AWAIT', _S.AWAITING_REFERENCE, None),
+            ('01JR3EXPIRED', _S.EXPIRED, 'settle_deadline'),
+        ]
+        for i, (cell_id, state, reason) in enumerate(rows):
+            store.insert_shadow_cell(_cell(
+                cell_id=cell_id, task_id=f'r{i}', state=state, reason=reason,
+                opened_at=_OPENED_AT + timedelta(minutes=i),
+                settle_deadline=_OPENED_AT + timedelta(minutes=i, hours=2),
+                **ended,
+            ))
+
+    def test_excluding_reasons_keeps_every_other_cell_and_a_null_reason(self, store):
+        self._seed_reasons(store)
+
+        found = store.find_shadow_cells(ShadowCellQuery(
+            project_id='dark_factory', excluding_reasons=frozenset({'lost_to_restarts'}),
+        ))
+
+        assert _ids(found) == ['01JR1RAISED', '01JR2AWAIT', '01JR3EXPIRED']
+
+    def test_excluding_reasons_composes_with_states(self, store):
+        self._seed_reasons(store)
+
+        found = store.find_shadow_cells(ShadowCellQuery(
+            project_id='dark_factory',
+            states=frozenset({_S.FAILED}),
+            excluding_reasons=frozenset({'lost_to_restarts'}),
+        ))
+
+        assert _ids(found) == ['01JR1RAISED']
+
+    def test_exclusion_happens_before_the_limit(self, store):
+        self._seed_reasons(store)
+        store.insert_shadow_cell(_cell(
+            cell_id='01JR4LOST', task_id='r4', state=_S.FAILED, reason='lost_to_restarts',
+            opened_at=_OPENED_AT + timedelta(minutes=4),
+            settle_deadline=_OPENED_AT + timedelta(minutes=4, hours=2),
+        ))
+
+        found = store.find_shadow_cells(ShadowCellQuery(
+            project_id='dark_factory', excluding_reasons=frozenset({'lost_to_restarts'}),
+            newest_first=True, limit=2,
+        ))
+
+        assert _ids(found) == ['01JR3EXPIRED', '01JR2AWAIT']
+
+    def test_an_empty_excluding_reasons_filter_is_refused(self):
+        with pytest.raises(ValueError, match='excluding_reasons'):
+            ShadowCellQuery(project_id='dark_factory', excluding_reasons=frozenset())
+
 
 class TestRunEndedAt:
     """``run_ended_at``: when the cell's run ended, added to an already-deployed table."""
@@ -468,6 +549,270 @@ class TestRunEndedAt:
         )
         assert ended is not None
         assert ended.run_ended_at == _AT
+
+
+_PLAN = {'task_id': '5387', 'steps': [{'id': 'step-1', 'status': 'pending'}], 'prerequisites': []}
+_TASK = {'id': '5387', 'title': 'Re-run', 'description': 'frozen', 'metadata': {}}
+_HELD_ROWS = {
+    'sampled': {'state': _S.SAMPLED},
+    'opened': {'state': _S.OPENED, 'worktree_path': Path('/tmp/eval/shadow_5387_a/attempt-1')},
+    'running': {
+        'state': _S.RUNNING,
+        'worktree_path': Path('/tmp/eval/shadow_5387_a/attempt-1'),
+        'running_at': _OPENED_AT + timedelta(minutes=3),
+    },
+}
+
+
+def _held(state: str, **overrides) -> ShadowCell:
+    return _cell(
+        **{
+            **_HELD_ROWS[state],
+            'run_id': 'run-dead',
+            'parent_cell_id': None,
+            'stratum': ('df', 'bugfix', 'targeted'),
+            **overrides,
+        },
+    )
+
+
+class TestReopenShadowCell:
+    """The one backward edge: a held cell of a gone run re-opened in place (task 11773)."""
+
+    @pytest.mark.parametrize('state', sorted(_HELD_ROWS))
+    def test_a_held_cell_of_a_gone_run_reopens_as_a_fresh_attempt(self, store, state):
+        stored = _held(state)
+        inputs = ShadowCellInputs(task=_TASK, plan=_PLAN)
+        store.insert_shadow_cell(stored, inputs=inputs)
+
+        reopened = store.reopen_shadow_cell(
+            _CELL_ID, expected=stored.state, expected_run_id='run-dead', run_id='run-new',
+        )
+
+        assert reopened is not None
+        assert store.get_shadow_cell(_CELL_ID) == reopened
+        assert reopened.state is _S.SAMPLED
+        assert reopened.run_id == 'run-new'
+        assert reopened.attempts == stored.attempts + 1
+        assert (reopened.worktree_path, reopened.running_at) == (None, None)
+        assert (reopened.cost_usd, reopened.cost_credits) == (0.0, 0.0)
+        assert (reopened.abandoned_cost_usd, reopened.abandoned_cost_credits) == (None, None)
+        for name in (
+            'cell_id', 'opened_at', 'settle_deadline', 'base_sha', 'parent_cell_id',
+            'configured_model', 'stratum',
+        ):
+            assert getattr(reopened, name) == getattr(stored, name), name
+        assert store.shadow_cell_inputs(_CELL_ID) == inputs
+
+    def test_a_second_reopen_counts_on_from_the_stored_attempts(self, store):
+        store.insert_shadow_cell(
+            _held('running', attempts=2, abandoned_cost_usd=None, abandoned_cost_credits=None),
+        )
+        reopened = store.reopen_shadow_cell(
+            _CELL_ID, expected=_S.RUNNING, expected_run_id='run-dead', run_id='run-new',
+        )
+        assert reopened is not None
+        assert reopened.attempts == 3
+
+    @pytest.mark.parametrize(
+        'expected,expected_run_id',
+        [(_S.OPENED, 'run-dead'), (_S.RUNNING, 'run-other')],
+        ids=['state-moved', 'run-differs'],
+    )
+    def test_a_lost_compare_and_set_writes_nothing(self, store, db_path, expected, expected_run_id):
+        stored = _held('running')
+        store.insert_shadow_cell(stored)
+        before = _raw_row(db_path, _CELL_ID)
+
+        result = store.reopen_shadow_cell(
+            _CELL_ID, expected=expected, expected_run_id=expected_run_id, run_id='run-new',
+        )
+
+        assert result is None
+        assert _raw_row(db_path, _CELL_ID) == before
+
+    @pytest.mark.parametrize('state', [_S.AWAITING_REFERENCE, _S.SETTLED, _S.FAILED])
+    def test_a_state_no_run_holds_is_refused(self, store, state):
+        store.insert_shadow_cell(_held('running'))
+        with pytest.raises(ValueError) as excinfo:
+            store.reopen_shadow_cell(
+                _CELL_ID, expected=state, expected_run_id='run-dead', run_id='run-new',
+            )
+        assert _CELL_ID in str(excinfo.value)
+        assert state.value in str(excinfo.value)
+
+    def test_a_run_reopens_only_another_runs_cell(self, store):
+        store.insert_shadow_cell(_held('running'))
+        with pytest.raises(ValueError, match='run-dead'):
+            store.reopen_shadow_cell(
+                _CELL_ID, expected=_S.RUNNING, expected_run_id='run-dead', run_id='run-dead',
+            )
+
+    def test_an_unknown_cell_raises_key_error(self, store):
+        with pytest.raises(KeyError, match='01JNOSUCH'):
+            store.reopen_shadow_cell(
+                '01JNOSUCH', expected=_S.RUNNING, expected_run_id='run-dead', run_id='run-new',
+            )
+
+    def test_a_row_without_a_run_id_reopens_against_none(self, store):
+        store.insert_shadow_cell(_held('opened', run_id=None))
+        reopened = store.reopen_shadow_cell(
+            _CELL_ID, expected=_S.OPENED, expected_run_id=None, run_id='run-new',
+        )
+        assert reopened is not None
+        assert reopened.run_id == 'run-new'
+
+
+_ATTEMPT_COLUMNS = ('attempts', 'abandoned_cost_usd', 'abandoned_cost_credits')
+
+
+class TestAttemptColumnsMigration:
+    """``attempts`` and the abandoned spend, added to an already-deployed table (task 11773)."""
+
+    def _pre_11773_table(self, store, db_path) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            for column in _ATTEMPT_COLUMNS:
+                conn.execute(f'ALTER TABLE shadow_cells DROP COLUMN {column}')
+            conn.execute(
+                'INSERT INTO shadow_cells (cell_id, project_id, task_id, shape, candidate, '
+                'incumbent, stratum, base_sha, state, cost_basis, configured_model, opened_at, '
+                'settle_deadline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    _CELL_ID, 'dark_factory', '5387', 'implementer', 'glm-5.3-endpoint',
+                    'claude-opus-high', 'df×feature×full', 'a' * 40, 'running', 'metered',
+                    'glm-5.3', _OPENED_AT.isoformat(),
+                    (_OPENED_AT + timedelta(hours=168)).isoformat(),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_a_table_without_the_columns_gains_them_and_old_rows_read_one_attempt(
+        self, store, db_path,
+    ):
+        self._pre_11773_table(store, db_path)
+        assert not set(_ATTEMPT_COLUMNS) & _column_names(db_path)
+
+        reopened = RunStore(db_path)
+
+        assert set(_ATTEMPT_COLUMNS) <= _column_names(db_path)
+        stored = reopened.get_shadow_cell(_CELL_ID)
+        assert stored is not None
+        assert stored.attempts == 1
+        assert (stored.abandoned_cost_usd, stored.abandoned_cost_credits) == (0.0, 0.0)
+
+    def test_the_migrated_table_keeps_the_attempts_check(self, store, db_path):
+        self._pre_11773_table(store, db_path)
+        RunStore(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute('UPDATE shadow_cells SET attempts = 0 WHERE cell_id = ?', (_CELL_ID,))
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    'UPDATE shadow_cells SET abandoned_cost_usd = -1 WHERE cell_id = ?', (_CELL_ID,),
+                )
+        finally:
+            conn.close()
+
+
+def _column_names(db_path: Path) -> set[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return {row[1] for row in conn.execute('PRAGMA table_info(shadow_cells)')}
+    finally:
+        conn.close()
+
+
+def _drop_model_columns(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute('ALTER TABLE shadow_cells DROP COLUMN served_model')
+        conn.execute('ALTER TABLE shadow_cells DROP COLUMN configured_model')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestModelColumns:
+    """``configured_model`` and ``served_model``: the model a cell asked for and the one it got."""
+
+    def test_a_table_without_the_columns_gains_them_and_refuses_its_old_rows(self, store, db_path):
+        store.insert_shadow_cell(_cell())
+        _drop_model_columns(db_path)
+        assert not {'configured_model', 'served_model'} & _column_names(db_path)
+
+        reopened = RunStore(db_path)
+
+        assert {'configured_model', 'served_model'} <= _column_names(db_path)
+        with pytest.raises(ValueError, match='configured_model'):
+            reopened.get_shadow_cell(_CELL_ID)
+
+    @pytest.mark.parametrize(
+        ('column', 'blank'),
+        [('configured_model', ''), ('configured_model', ' \t'), ('served_model', ''), ('served_model', '\n')],
+    )
+    def test_a_migrated_table_refuses_a_blank_model(self, store, db_path, column, blank):
+        store.insert_shadow_cell(_cell())
+        _drop_model_columns(db_path)
+        RunStore(db_path)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(f'UPDATE shadow_cells SET {column} = ? WHERE cell_id = ?', (blank, _CELL_ID))
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        'change',
+        [
+            CellChange(state=_S.AWAITING_REFERENCE, at=_AT, served_model='glm-5.3'),
+            CellChange(
+                state=_S.CAP_EXCLUDED, at=_AT, reason='credits_exhausted', served_model='glm-5.3',
+            ),
+        ],
+        ids=lambda change: change.state.value,
+    )
+    def test_a_run_ending_change_records_the_served_model(self, store, change):
+        store.insert_shadow_cell(_cell(state=_S.RUNNING, running_at=_OPENED_AT + timedelta(minutes=1)))
+
+        updated = store.advance_shadow_cell(_CELL_ID, expected=_S.RUNNING, change=change)
+
+        assert updated is not None
+        assert (updated.configured_model, updated.served_model) == ('glm-5.3', 'glm-5.3')
+        assert store.get_shadow_cell(_CELL_ID) == updated
+
+    @pytest.mark.parametrize(
+        'fields',
+        [
+            {'state': _S.OPENED},
+            {'state': _S.SETTLED, 'reference_kind': ReferenceKind.NONE},
+        ],
+        ids=lambda fields: fields['state'].value,
+    )
+    def test_a_served_model_is_learned_only_when_a_run_ends(self, fields):
+        with pytest.raises(ValueError, match='served_model'):
+            CellChange(at=_AT, served_model='x', **fields)
+
+    @pytest.mark.parametrize('never_ran', [_S.SAMPLED, _S.OPENED], ids=lambda state: state.value)
+    def test_failing_a_cell_that_never_ran_records_no_served_model(self, store, never_ran):
+        store.insert_shadow_cell(_cell(state=never_ran))
+        change = CellChange(
+            state=_S.FAILED, at=_AT, reason='runner_raised:OSError', served_model='glm-5.3',
+        )
+
+        with pytest.raises(ValueError, match='served_model'):
+            store.advance_shadow_cell(_CELL_ID, expected=never_ran, change=change)
+
+        assert store.get_shadow_cell(_CELL_ID) == _cell(state=never_ran)
+
+    @pytest.mark.parametrize('served_model', ['', '  '])
+    def test_a_blank_served_model_is_refused(self, served_model):
+        with pytest.raises(ValueError, match='served_model'):
+            CellChange(state=_S.AWAITING_REFERENCE, at=_AT, served_model=served_model)
 
 
 class TestTripleUniqueness:

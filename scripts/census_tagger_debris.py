@@ -4,26 +4,27 @@
 READ-ONLY / REPORT-ONLY: this module and its CLI never mutate a task record,
 an event record, or a plan artifact. Every corpus connection it opens is a
 read-only SQLite URI: the task store goes through
-``_task_db_scan.py::connect_ro``, the same open
+``shared/src/shared/tasks_db_readonly.py::connect_ro``, the same open
 ``audit_wiped_metadata_files.load_task_records`` uses, and the runs.db event log
 through :func:`_connect_readonly`
 (``sqlite3.connect(f"file:{path}?mode=ro", uri=True)``), so the sweep is
 structurally incapable of writing to the live WAL databases the six running
-orchestrators hold open. REMEDIATION IS A SEPARATE, REVIEWED
-FOLLOW-UP — nothing here repairs, backfills or clears a stamp.
+orchestrators hold open. Nothing here repairs, backfills or clears a stamp;
+whether repair is needed is decided in the PRD's "Debris repair disposition".
 
 WHAT THIS IS FOR. PRD task epsilon of ``plans/module-tagger-retirement-prd.md``
 (decision 3). The retired module tagger stamped ``metadata.files_tagged_at``
 onto task records alongside a GUESSED file scope. This census enumerates every
 surviving stamp across all six project corpora and classifies each on three
-axes, so its two consumers can join a machine-readable candidate set instead of
-re-deriving one from prose:
+axes. Its consumer, DF 7271, used it to decide no dedicated tagger-debris repair
+is needed: DF 3113's heal
+(``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._heal_metadata_files_if_diverged``)
+restores metadata.files from plan.files at the plan boundary. The measured
+basis, and the simple-task residual, is the PRD's "Debris repair disposition".
 
-  * DF 3113 P4a — the forward fix for the DONE-path ``metadata.files`` wipe.
-  * DF 3427 — the debris repair pipeline.
-
-Both already speak the audit's ``merge_finalized`` wipe-signature vocabulary,
-so every census row carries that verdict too, keyed to the same task ids.
+Every census row also carries the audit's ``merge_finalized`` wipe-signature
+verdict, keyed to the same task ids, so a consumer can join it to the audit's
+candidate sets.
 
 CORPUS ACCESS — WHY tasks.db, READ-ONLY (task 4525, esc-4525-1).
 Task 4525's text asks for "the fused-memory read path or each project's own
@@ -53,9 +54,9 @@ This module MUST stay a flat sibling in ``scripts/``, and must NEVER be invoked
 via ``python -m``. Its CLI tests drive ``main()`` by shelling out
 (``subprocess.run([sys.executable, <script path>, ...])``), and
 ``tests/scripts/conftest.py``'s sys.path insertion does not reach those child
-processes: they resolve ``import audit_wiped_metadata_files`` and
-``import _task_db_scan`` solely because a DIRECTLY-EXECUTED script places its
-own directory at ``sys.path[0]``. Either change breaks every CLI test at once.
+processes: they resolve ``import audit_wiped_metadata_files``,
+``import _plan_scope`` and ``import _task_db_scan`` solely because a
+DIRECTLY-EXECUTED script places its own directory at ``sys.path[0]``. Either change breaks every CLI test at once.
 Same contract, same reasons, as the "IMPORT-RESOLUTION CONTRACT" section of
 ``scripts/_task_db_scan.py``'s module docstring.
 """
@@ -74,52 +75,53 @@ from typing import NamedTuple
 
 import _checkout as _checkout
 
-# Tier 1 — the ONE tasks.db and runs.db locators. Tier 3 — the warn-and-continue per-root
+# The defensive JSON decoders and the event lens live in ``_plan_scope``,
+# which the audit and the repair also read. They are imported rather than
+# re-implemented so the census's notion of "this record's current scope" is
+# BYTE-IDENTICAL to the audit's and the repair's — the three scripts can then
+# never disagree about the same record (INV-5).
+from _plan_scope import (
+    EVENT_PLAN_SOURCES,
+    FIDELITY_LOCK_LEVEL,
+    coerce_file_list,
+    decode_files,
+)
+
+# Tier 1 — the ONE tasks.db and runs.db locators, and the guard that turns an
+# underivable default root into the no-root exit. Tier 3 — the warn-and-continue per-root
 # loop and the shared no-root message. run_audit_cli is deliberately NOT
 # adopted; the exit-ladder block near main() records why.
-# discover_project_roots comes second-hand through the audit's documented
-# re-export, the same route repair_wiped_metadata_files.py takes.
 from _task_db_scan import (
     NO_PROJECT_ROOT_RESOLVED_MESSAGE,
-    connect_ro,
+    discover_or_report_no_default_root,
+    discover_project_roots,
     runs_db_path,
     sweep_project_roots,
     tasks_db_path,
 )
 
-# The audit owns the defensive JSON decoders. ``_coerce_file_list`` is
-# imported rather than re-implemented so the census's notion of "this
-# record's current scope" is BYTE-IDENTICAL to the audit's and the repair's
-# — the three scripts can then never disagree about the same record (INV-5).
-# Precedent for importing audit internals including underscore names:
-# ``scripts/repair_wiped_metadata_files.py``'s module-level
-# ``from audit_wiped_metadata_files import`` block.
+# The audit's merge_finalized wipe-signature reader, so every census row carries
+# the same verdict the audit would give that task.
 from audit_wiped_metadata_files import (
-    _EVENT_PLAN_SOURCES,
     EVENT_LOG_UNREAD,
-    FIDELITY_LOCK_LEVEL,
-    _coerce_file_list,
-    _decode_files,
     classify_wipe_signature,
-    discover_project_roots,
     load_merge_signatures,
 )
-
-# The terminal allowlist is IMPORTED, never re-spelled. The census exists to
-# tell the repair which non-terminal records it is currently blind to (the
-# repair skips them via SKIP_NOT_TERMINAL), so the two notions of "terminal"
-# must be the same object or the census would be answering a question the
-# repair is not asking.
-from repair_wiped_metadata_files import TERMINAL_STATUSES
 
 # The artifact keys on the id spelling its consumers already use: the one
 # project-id rule, never the directory name.
 from shared.project_id import project_id_for_root
 
+# The census and the repair both read shared.task_statuses.TERMINAL, so their
+# notions of "terminal" are the same object without the read-only census
+# importing the write script.
+from shared.task_statuses import TERMINAL
+from shared.tasks_db_readonly import connect_ro
+
 # ---------------------------------------------------------------------------
 # The classification vocabulary.
 #
-# These six strings are the artifact's PUBLIC contract: DF 3113 P4a and DF 3427
+# These six strings are the artifact's PUBLIC contract: the artifact's consumers
 # read them out of the committed JSON, where they cannot see this module's
 # constants. tests/scripts/test_census_tagger_debris.py pins each literal so a
 # rename fails CI rather than silently producing an unjoinable artifact.
@@ -160,11 +162,12 @@ STATUS_NON_TERMINAL = "non_terminal"
 # ``_lock_echoes_guess`` — and the whole never_reconciled class — treats a
 # stamped record's ``metadata.files`` as the tagger's guess. For a large
 # sub-population that is FALSE.
-# ``orchestrator/src/orchestrator/harness.py::Harness._tag_task_modules`` stamps
-# ``files_tagged_at`` onto EVERY task in the untagged batch, but writes the
+# The retired ``Harness._tag_task_modules`` (deleted by task 4523; read it with
+# ``git show d64af395f0:orchestrator/src/orchestrator/harness.py``) stamped
+# ``files_tagged_at`` onto EVERY task in the untagged batch, but wrote the
 # ``files`` key only when
-# the prediction sanitizes to a non-empty file-level list; otherwise the
-# sentinel goes in alone and ``update_task``'s default merge mode "preserves
+# the prediction sanitized to a non-empty file-level list; otherwise the
+# sentinel went in alone and ``update_task``'s default merge mode "preserves
 # any pre-existing real files rather than clobbering them". Such a record
 # carries a GENUINE plan-derived scope, so a post-stamp lock derived from it is
 # correctly an echo — of a real scope, not of a guess — and the census reports
@@ -195,9 +198,10 @@ NO_PRIOR_SCOPE = "no_prior_scope"
 # ---------------------------------------------------------------------------
 # The scope-event lens.
 #
-# DERIVED from the audit's table, never re-spelled (INV-5). The LENS DEFINITION
-# — which event types carry a scope, under which payload key, at what fidelity
-# — is the audit's to own, so a future edit there is inherited here
+# DERIVED from ``_plan_scope.EVENT_PLAN_SOURCES``, never re-spelled (INV-5). The
+# LENS DEFINITION — which event types carry a scope, under which payload key, at
+# what fidelity — lives in ``_plan_scope``, the same table the audit reads, so a
+# future edit there is inherited here
 # AUTOMATICALLY. tests/scripts/test_census_tagger_debris.py holds that line by
 # OBJECT IDENTITY on each shared entry: a copied literal would build a distinct
 # tuple and fail, where a derived table shares the very objects.
@@ -206,9 +210,9 @@ NO_PRIOR_SCOPE = "no_prior_scope"
 # set_to_plan/phase_skipped{plan_files} event or real lock set" as the
 # reconciliation signal, and a lock_acquired payload is
 # {"modules": [...], "priority": ...} — module paths, so LOCK_LEVEL fidelity,
-# the audit's own label for "this is a module set, never a plan.files list".
+# the shared label for "this is a module set, never a plan.files list".
 _LOCK_ACQUIRED_SOURCE = ("modules", "lock_acquired_event", FIDELITY_LOCK_LEVEL)
-SCOPE_EVENT_SOURCES = {**_EVENT_PLAN_SOURCES, "lock_acquired": _LOCK_ACQUIRED_SOURCE}
+SCOPE_EVENT_SOURCES = {**EVENT_PLAN_SOURCES, "lock_acquired": _LOCK_ACQUIRED_SOURCE}
 
 # The conflict-with-nothing FALLBACK lock renders its module set as this single
 # sentinel. Measured in the live event log: tasks 4514 and 4521 hold
@@ -222,8 +226,8 @@ _SYNTHETIC_LOCK_PREFIX = "task-"
 class ScopeEvent(NamedTuple):
     """One timestamped event asserting a real file/module scope for a task.
 
-    ``fidelity`` carries the audit's own FIDELITY_* label, which stays
-    load-bearing here for the same reason it is there: a lock-level scope is a
+    ``fidelity`` carries the shared _plan_scope FIDELITY_* label, which stays
+    load-bearing here for the same reason it is in the audit: a lock-level scope is a
     MODULE set, not a plan.files list, and the two must never be conflated by a
     downstream repair.
 
@@ -310,9 +314,9 @@ class CensusRecord(NamedTuple):
 
     ``merge_signature`` is the audit's OWN ``classify_wipe_signature`` verdict
     over this task's ``merge_finalized`` history — a second, independently
-    derived piece of evidence in a vocabulary DF 3113 P4a and DF 3427 already
-    consume, so they can join this artifact to their existing candidate sets
-    without a translation layer. When the event log could not be read it is
+    derived piece of evidence in a vocabulary audit_wiped_metadata_files.py and
+    repair_wiped_metadata_files.py already speak, so a consumer can join this
+    artifact to the audit's candidate sets without a translation layer. When the event log could not be read it is
     the audit's ``EVENT_LOG_UNREAD``, never a verdict over a log nobody read.
     It is deliberately NOT the same field as ``wipe_signature``, which is this
     census's own axis-3 label.
@@ -409,7 +413,8 @@ def _files_match_prior_plan(
     tagger's guess". The tagger stamped ``files_tagged_at`` on every task in
     its batch but wrote ``files`` only when its prediction sanitized to a
     non-empty file-level list
-    (``orchestrator/src/orchestrator/harness.py::Harness._tag_task_modules``),
+    (the retired ``Harness._tag_task_modules``, deleted by task 4523; read it
+    with ``git show d64af395f0:orchestrator/src/orchestrator/harness.py``),
     and ``update_task``'s default merge preserves pre-existing real files. So a
     stamped record may be carrying a genuine pre-tagger scope that was never
     damaged, and a repair acting on the strict live-victim cell could "fix" it.
@@ -420,7 +425,7 @@ def _files_match_prior_plan(
 
     THE TEST IS DELIBERATELY NARROW, in both directions:
 
-      * Only PLAN sources count (the audit's own ``_EVENT_PLAN_SOURCES``:
+      * Only PLAN sources count (``_plan_scope.EVENT_PLAN_SOURCES``:
         set_to_plan.files / phase_skipped.plan_files). Those payloads are FILE
         paths, so the comparison is exact set containment. ``lock_acquired``
         modules are scheduler-derived TRUNCATIONS of a file list, coarse enough
@@ -438,7 +443,7 @@ def _files_match_prior_plan(
         return False
     current = set(metadata_files)
     return any(
-        event.event_type in _EVENT_PLAN_SOURCES and current <= set(event.files)
+        event.event_type in EVENT_PLAN_SOURCES and current <= set(event.files)
         for event in before
     )
 
@@ -472,7 +477,7 @@ def classify_record(
     compare is total and correct.
 
     AXIS 2 IS PARTITIONED, NOT MERELY ORDERED. Post-stamp events split into
-    PLAN-level (the audit's own ``_EVENT_PLAN_SOURCES`` — set_to_plan and
+    PLAN-level (``_plan_scope.EVENT_PLAN_SOURCES`` — set_to_plan and
     phase_skipped{plan_files}) and LOCK-level (lock_acquired). A plan event is
     a genuine plan-derived assertion and always wins, EVEN IF a lock postdates
     the stamp earlier: the stronger signal must never be masked by the weaker
@@ -490,16 +495,16 @@ def classify_record(
     scope AND later reconciled. Collapsing them would lose exactly the
     distinction the repair pipeline needs.
     """
-    status_class = STATUS_TERMINAL if status in TERMINAL_STATUSES else STATUS_NON_TERMINAL
+    status_class = STATUS_TERMINAL if status in TERMINAL else STATUS_NON_TERMINAL
 
     after = [event for event in scope_events if event.timestamp > files_tagged_at]
     before = [event for event in scope_events if event.timestamp < files_tagged_at]
 
-    plan_after = [event for event in after if event.event_type in _EVENT_PLAN_SOURCES]
+    plan_after = [event for event in after if event.event_type in EVENT_PLAN_SOURCES]
     lock_after = [
         event
         for event in after
-        if event.event_type not in _EVENT_PLAN_SOURCES
+        if event.event_type not in EVENT_PLAN_SOURCES
         and not _lock_echoes_guess(event, metadata_files)
     ]
 
@@ -521,8 +526,9 @@ def classify_record(
     #
     # THAT REASONING ASSUMES A RECORD IS STAMPED ONCE, and under the tagger's
     # DEFAULT path it is:
-    # ``orchestrator/src/orchestrator/harness.py::Harness._tag_task_modules``
-    # skips any task already carrying ``files`` or ``files_tagged_at``. A
+    # the retired ``Harness._tag_task_modules`` (deleted by task 4523; read it
+    # with ``git show d64af395f0:orchestrator/src/orchestrator/harness.py``)
+    # skipped any task already carrying ``files`` or ``files_tagged_at``. A
     # FORCE-RETAG (that same function's ``force=True`` path) breaks
     # the assumption — ``files_tagged_at`` is a single mutable field overwritten
     # in place, so a lock derived from the FIRST guess predates the SECOND stamp
@@ -550,7 +556,8 @@ def classify_record(
 
 # ---------------------------------------------------------------------------
 # Corpus readers. Every connection below is mode=ro: tasks.db through
-# _task_db_scan.connect_ro, runs.db through _connect_readonly.
+# shared/src/shared/tasks_db_readonly.py::connect_ro, runs.db through
+# _connect_readonly.
 # ---------------------------------------------------------------------------
 
 
@@ -558,10 +565,10 @@ def _connect_readonly(path: str) -> sqlite3.Connection:
     """Open the runs.db event log at *path* through a read-only SQLite URI.
 
     The event-log opener only. The task store goes through
-    ``_task_db_scan.py::connect_ro`` instead, whose refusals speak of tasks.db
-    and would mislead about runs.db. Kept as a named helper so the "cannot
-    write" property is testable against the opener itself rather than
-    re-asserted per call site.
+    ``shared/src/shared/tasks_db_readonly.py::connect_ro`` instead, whose
+    refusals speak of tasks.db and would mislead about runs.db. Kept as a named
+    helper so the "cannot write" property is testable against the opener itself
+    rather than re-asserted per call site.
     """
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
@@ -586,10 +593,10 @@ def load_stamped_records(tasks_db_path: str) -> dict[tuple[str, int], StampedRec
     A row whose ``metadata`` is NULL, malformed JSON, a non-dict payload, or
     carries no/empty ``files_tagged_at`` is SKIPPED rather than raising: one
     corrupt row must never abort a sweep over 12,000+ records. That is the same
-    defensive posture ``_decode_files`` takes on the audit side.
+    defensive posture ``_plan_scope.decode_files`` takes.
 
     Only the stamp itself is decoded here, not the scope — the scope goes
-    through the audit's imported ``_coerce_file_list`` so a wrong-typed or
+    through the shared ``_plan_scope.coerce_file_list`` so a wrong-typed or
     empty ``files`` degrades to an empty tuple exactly as it does for the audit
     and the repair.
     """
@@ -614,7 +621,7 @@ def load_stamped_records(tasks_db_path: str) -> dict[tuple[str, int], StampedRec
                 task_id=task_id,
                 status=status,
                 files_tagged_at=stamp,
-                metadata_files=_coerce_file_list(payload.get("files")),
+                metadata_files=coerce_file_list(payload.get("files")),
             )
     finally:
         conn.close()
@@ -678,7 +685,7 @@ def load_scope_events(
             if not task_id or not timestamp:
                 continue
             key, _source, fidelity = SCOPE_EVENT_SOURCES[event_type]
-            files = _decode_files(data, key)
+            files = decode_files(data, key)
             if event_type == "lock_acquired":
                 files = _real_lock_modules(files, str(task_id))
             if not files:
@@ -893,7 +900,8 @@ def census_project(project_root: str) -> ProjectCensus:
 #      that is false: the tagger stamped every task in its batch but wrote the
 #      ``files`` key only when its prediction sanitized to a non-empty
 #      file-level list
-#      (``orchestrator/src/orchestrator/harness.py::Harness._tag_task_modules``),
+#      (the retired ``Harness._tag_task_modules``, deleted by task 4523; read
+#      it with ``git show d64af395f0:orchestrator/src/orchestrator/harness.py``),
 #      so a record can carry a GENUINE pre-tagger scope the sentinel-only write
 #      preserved. Such a record can
 #      land in the strict live-victim cell without ever having been damaged.
@@ -910,6 +918,9 @@ def census_project(project_root: str) -> ProjectCensus:
 # ---------------------------------------------------------------------------
 
 SCHEMA_VERSION = 3
+
+# Why 7271 and no repair owner: plans/module-tagger-retirement-prd.md "Debris repair disposition".
+ARTIFACT_CONSUMERS: tuple[str, ...] = ("dark_factory 7271",)
 
 # The vocabulary, ordered. Iterating THIS rather than the observed data is what
 # makes a zero-valued cell present rather than absent — a missing key must
@@ -1034,7 +1045,7 @@ def build_report(
                     "true is evidence, false proves nothing either way."
                 ),
             },
-            "consumers": ["dark_factory 3113 P4a", "dark_factory 3427"],
+            "consumers": list(ARTIFACT_CONSUMERS),
             "regen_command": " ".join(
                 [_REGEN_COMMAND_HEAD, *(f"--project-root {root}" for root in roots)]
             ),
@@ -1058,8 +1069,8 @@ def build_report(
 #
 # Resolved __file__-relatively, never as a hardcoded absolute path, so a copy
 # of this script running from a task worktree writes into ITS OWN tree rather
-# than the main checkout. Same reasoning and same form as
-# ``scripts/repair_wiped_metadata_files.py::_SHARED_SRC`` (tasks 2881/2882).
+# than the main checkout. Same reasoning as ``scripts/_checkout.py::ROOT``,
+# which binds a script's workspace members to its own checkout (tasks 2881/2882).
 # ---------------------------------------------------------------------------
 
 _PLANS_DIR = Path(__file__).resolve().parent.parent / "plans"
@@ -1127,7 +1138,8 @@ def render_markdown(report: dict) -> str:
         f"  the `{NEVER_RECONCILED}` caveat below.",
         "- **merge_signature** — the audit's own `merge_finalized` verdict",
         "  (`audit_wiped_metadata_files.classify_wipe_signature`), carried as correlating",
-        "  evidence in the vocabulary both consumers already speak.",
+        "  evidence in the vocabulary `audit_wiped_metadata_files.py` and",
+        "  `repair_wiped_metadata_files.py` already speak.",
         "",
         f"### Why `{LOCK_RECONCILED}` is a weaker signal than `{RECONCILED}`",
         "",
@@ -1316,14 +1328,15 @@ def write_artifacts(report: dict, json_path: Path, md_path: Path) -> tuple[Path,
 # WHY THIS SCRIPT KEEPS ITS OWN EXIT LADDER instead of routing through
 # _task_db_scan.run_audit_cli, whose Tier-3 skeleton it otherwise adopts.
 #
-# run_audit_cli returns AUDIT_EXIT_FINDINGS=1 whenever its is_dirty predicate
+# run_audit_cli returns AuditExit.FINDINGS (1) whenever its is_dirty predicate
 # fires, meaning "the read-only sweep found something dirty". THE CENSUS ALWAYS
 # FINDS RECORDS — 507 measured across the six corpora at plan time — so routing
 # through it would make task 4525's mandated user-observable signal,
 # "re-running the script reproduces the counts (exit 0)", structurally
-# unreachable. That is the identical exit-1 SEMANTIC collision
-# ``scripts/_task_db_scan.py``'s module docstring (reason 3) already records as
-# one of the four reasons repair_wiped_metadata_files.py keeps its own ladder.
+# unreachable. That is the identical exit-1 SEMANTIC collision task 3817's
+# record (plans/review-all-s25-scripts-instruments-prd.md D12, blocker 3)
+# names as one of the four reasons repair_wiped_metadata_files.py keeps its own
+# ladder.
 # run_audit_cli additionally prints its rendered report unconditionally and has
 # nowhere to write artifacts.
 #
@@ -1331,8 +1344,8 @@ def write_artifacts(report: dict, json_path: Path, md_path: Path) -> tuple[Path,
 # synchronous warn-and-continue loop whose one-result-per-root-or-raise
 # contract census_project satisfies exactly.
 #
-# 0/2/3 stay in NUMERIC LOCKSTEP with AUDIT_EXIT_*, enforced by a test that
-# imports those constants, so renumbering either copy fails CI instead of
+# 0/2/3 stay in NUMERIC LOCKSTEP with _task_db_scan.AuditExit, enforced by a
+# test that imports that enum, so renumbering either copy fails CI instead of
 # drifting silently. 1 deliberately diverges in MEANING, as described above.
 #
 # ONE CODE IS SHARED WITH argparse, KNOWINGLY: a usage error (an unknown flag,
@@ -1429,7 +1442,7 @@ def main(argv: list[str] | None = None) -> int:
     """Sweep the roots, classify every stamp, and publish the artifact pair."""
     args = _build_parser().parse_args(argv)
 
-    roots = discover_project_roots(args.project_roots)
+    roots = discover_or_report_no_default_root(lambda: discover_project_roots(args.project_roots))
     if not roots:
         print(NO_PROJECT_ROOT_RESOLVED_MESSAGE, file=sys.stderr)
         return EXIT_NO_ROOT

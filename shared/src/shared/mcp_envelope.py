@@ -1,23 +1,45 @@
-"""Loud-and-safe MCP envelope parser.
+"""Loud-and-safe MCP envelope parser, plus the quiet envelope readers.
 
-Provides a single shared primitive that replaces the silent ``parse_guard_fallthrough``
-family (family A in the remediation doc).  Every abnormal envelope shape produces a
-distinct ``logger.warning`` and a non-``None`` ``EnvelopeParseError`` — guaranteeing
-that callers can always distinguish "got a value" from "something went wrong".
+``parse_tool_result`` replaces the silent ``parse_guard_fallthrough`` family
+(family A in the remediation doc).  Every abnormal envelope shape it meets
+produces a distinct ``logger.warning`` and a non-``None`` ``EnvelopeParseError``,
+so its callers can always distinguish "got a value" from "something went wrong".
+It builds on ``tool_payload``, the shared locator of a ``tools/call`` body's
+value, which reads fastmcp's ``wrap_result`` wrapper and accepts any JSON type.
+
+``tool_text_blocks`` and ``tool_error_text`` are quiet readers: they never log.
+They take one level less than ``parse_tool_result`` does: the CallToolResult,
+which is the JSON-RPC body's ``result`` member, never the whole body. They find
+its text blocks by the same locator ``parse_tool_result`` applies to
+``result['result']``, so the readers and the parser cannot disagree on which
+blocks hold text.
+
+``McpErrorType`` declares the wire ``error_type`` codes that MCP replies carry
+for exceptions, so a code is never derived from a Python class name a refactor
+may rename (PRD ``plans/review-all-s14-shared-leaves-prd.md`` decision 9).
+``wire_error_type`` resolves an exception's code and ``error_envelope`` renders
+the ``{error, error_type}`` reply every MCP boundary answers with.
 
 Public API::
 
     from shared.mcp_envelope import (
+        error_envelope,
         parse_tool_result,
         resolver_failed,
+        tool_error_text,
+        tool_payload,
+        tool_text_blocks,
+        tool_write_failure,
+        wire_error_type,
         write_failure_reason,
         EnvelopeParseError,
         EnvelopeShape,
+        McpErrorType,
     )
 
 The module is intentionally NOT re-exported from ``shared/__init__.py``.
 Consumers import via the fully-qualified path (see above), consistent with the
-``proc_group``/``config_dir``/``pytest_jobserver`` sub-module convention.
+``proc_group``/``config_dir`` sub-module convention.
 """
 
 from __future__ import annotations
@@ -25,14 +47,22 @@ from __future__ import annotations
 import enum
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 __all__ = [
+    'error_envelope',
     'parse_tool_result',
     'resolver_failed',
+    'tool_error_text',
+    'tool_payload',
+    'tool_text_blocks',
+    'tool_write_failure',
+    'wire_error_type',
     'write_failure_reason',
     'EnvelopeParseError',
     'EnvelopeShape',
+    'McpErrorType',
 ]
 
 logger = logging.getLogger(__name__)
@@ -71,6 +101,83 @@ class EnvelopeShape(enum.StrEnum):
 
     JSON_RPC_ERROR = 'JSON_RPC_ERROR'
     """The JSON-RPC body carries an ``error`` member, so there is no tool result."""
+
+
+# ---------------------------------------------------------------------------
+# McpErrorType — declared wire error codes
+# ---------------------------------------------------------------------------
+
+
+class McpErrorType(enum.StrEnum):
+    """Closed set of the wire ``error_type`` codes an exception class declares.
+
+    A class declares its code as ``error_type: ClassVar[McpErrorType]``, and
+    ``wire_error_type`` reads it. Each value is the string already on the wire,
+    which clients route on, so a value is never renamed: a renamed or
+    subclassed exception keeps its code (PRD review-all-s14 I6, B8).
+    """
+
+    TASKMASTER = 'TaskmasterError'
+    TASK_NOT_FOUND = 'TaskNotFoundError'
+    DUPLICATE_CANDIDATE_KEY = 'DuplicateCandidateKeyError'
+    LEAKED_ENVELOPE_MARKUP = 'LeakedEnvelopeMarkupError'
+    STATUS_WRITE_AUTHORITY = 'StatusWriteAuthorityError'
+    DONE_PROVENANCE_WRITE_AUTHORITY = 'DoneProvenanceWriteAuthorityError'
+    DEFECT_RECORDS_WRITE_AUTHORITY = 'DefectRecordsWriteAuthorityError'
+    DEFERRAL_WRITE_AUTHORITY = 'DeferralWriteAuthorityError'
+    CANCEL_REASON_WRITE_AUTHORITY = 'CancelReasonWriteAuthorityError'
+    LEGACY_CANCEL_REASON_REFUSED = 'LegacyCancelReasonRefusedError'
+    DECLARED_SCOPE_WRITE_AUTHORITY = 'DeclaredScopeWriteAuthorityError'
+    PINNED_PRIORITY_REFUSED = 'PinnedPriorityRefusedError'
+    FOLLOWUP_ITEMS_REFUSED = 'FollowupItemsRefusedError'
+    DEPENDENCY_CYCLE = 'DependencyCycle'
+    METADATA_NOT_AN_OBJECT = 'MetadataNotAnObjectError'
+    METADATA_TOO_DEEP = 'MetadataTooDeepError'
+    APPEND_UNSUPPORTED_FIELD = 'AppendUnsupportedFieldError'
+    NO_FIELDS_TO_UPDATE = 'NoFieldsToUpdateError'
+    DEFECT_WRITE_REFUSED = 'DefectWriteRefused'
+    DEFECT_EVENT_INVALID = 'DefectEventInvalid'
+    DEFECT_REF_MISMATCH = 'DefectRefMismatch'
+    DEFECT_TRANSITION_REFUSED = 'DefectTransitionRefused'
+    DEFECT_REFS_NOT_UNIQUE = 'DefectRefsNotUnique'
+    STORED_DEFECT_RECORDS_MALFORMED = 'StoredDefectRecordsMalformed'
+    DEFECT_TASK_TERMINAL = 'DefectTaskTerminal'
+    DEFECT_REF_NOT_LIVE = 'DefectRefNotLive'
+    DEFECT_CREATION_REFUSED = 'DefectCreationRefused'
+    DUPLICATE_FOLLOWUP_HOLDER = 'DuplicateFollowupHolderError'
+    HOLDER_EDGE_STRIP_REFUSED = 'HolderEdgeStripRefusedError'
+    FOLLOWUP_HOLDER_PROTECTED = 'FollowupHolderProtectedError'
+    HOLDER_PROTECTED = 'HolderProtectedError'
+    PROMOTION_DEFERRED = 'PromotionDeferredError'
+    WRITE_MODE = 'WriteModeError'
+    PATH_HOLD_UNAVAILABLE = 'PathHoldUnavailableError'
+    FILES_TO_MODIFY_RETIRED = 'FilesToModifyRetiredError'
+    ILLEGAL_TRANSITION = 'IllegalTransitionError'
+    STATUS_CENSUS_UNAVAILABLE = 'StatusCensusUnavailable'
+
+
+def wire_error_type(exc: BaseException) -> str:
+    """The wire ``error_type`` code of *exc*.
+
+    The code is the ``McpErrorType`` member that ``type(exc)`` declares as its
+    ``error_type`` class attribute, found by normal inheritance, so a subclass
+    with no declaration of its own keeps its parent's code. Anything else (no
+    attribute, a plain ``str``, a property, an instance attribute) falls back
+    to the class name. That fallback is an open set no client may route on.
+    """
+    declared = getattr(type(exc), 'error_type', None)
+    if isinstance(declared, McpErrorType):
+        return declared.value
+    return type(exc).__name__
+
+
+def error_envelope(exc: BaseException) -> dict[str, str]:
+    """The ``{error, error_type}`` reply an MCP boundary answers for *exc*; both values are plain ``str``.
+
+    ``error`` is never empty: a message-less exception renders its class name,
+    so ``write_failure_reason`` can never read a rendered refusal as a success.
+    """
+    return {'error': str(exc) or type(exc).__name__, 'error_type': wire_error_type(exc)}
 
 
 # ---------------------------------------------------------------------------
@@ -118,41 +225,115 @@ def _fail(
 
 
 # ---------------------------------------------------------------------------
+# Text blocks of a tool result — the quiet readers
+# ---------------------------------------------------------------------------
+
+
+def _text_content_blocks(reply: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    """The ``type=='text'`` blocks of a CallToolResult, in order; none when ``content`` is missing, null or not a list."""
+    content = reply.get('content')
+    if not isinstance(content, list):
+        return ()
+    return tuple(b for b in content if isinstance(b, dict) and b.get('type') == 'text')
+
+
+def tool_text_blocks(reply: Mapping[str, Any]) -> tuple[str, ...]:
+    """The text of each ``text`` content block of the CallToolResult *reply*, in order.
+
+    *reply* is the JSON-RPC body's ``result`` member. A *reply* whose ``content``
+    is missing, null or not a list carries no text, so the whole body yields ().
+    """
+    return tuple(str(block.get('text', '')) for block in _text_content_blocks(reply))
+
+
+def tool_error_text(reply: Mapping[str, Any]) -> str | None:
+    """The error prose of a tool-level failure, or None if the tool succeeded.
+
+    An MCP tool reports its own failure in the response body, as a
+    well-formed envelope carrying ``isError``, not by breaking the transport.
+    Nothing about that envelope's shape says it failed, so a reader that
+    checks only the shape would take the error prose for a result.
+
+    *reply* is the CallToolResult, the JSON-RPC body's ``result`` member,
+    which is where ``isError`` lives. The whole body has no ``isError``, so
+    passing it yields None and a failure would read as success.
+    """
+    if not reply.get('isError'):
+        return None
+    texts = tool_text_blocks(reply)
+    return texts[0] if texts else ''
+
+
+# ---------------------------------------------------------------------------
 # parse_tool_result
 # ---------------------------------------------------------------------------
 
 
-def _first_text_block(content: Any) -> dict | None:
-    if not isinstance(content, list):
-        return None
-    for block in content:
-        if isinstance(block, dict) and block.get('type') == 'text':
-            return block
-    return None
+def _wraps_result(reply: Mapping[str, Any]) -> bool:
+    """Whether fastmcp flagged *reply*'s ``structuredContent`` as a ``{'result': value}`` wrapper."""
+    meta = reply.get('_meta')
+    fastmcp_meta = meta.get('fastmcp') if isinstance(meta, dict) else None
+    return isinstance(fastmcp_meta, dict) and bool(fastmcp_meta.get('wrap_result'))
 
 
-def _payload_of(result: dict, key: str | None) -> tuple[Any, EnvelopeParseError | None]:
-    """The tool's decoded payload: a dict ``structuredContent``, else the first text block."""
-    if result.get('error') is not None:
-        return _fail(EnvelopeShape.JSON_RPC_ERROR, key, result)
-    inner_result = result.get('result')
-    if not isinstance(inner_result, dict):
-        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, result)
-    if inner_result.get('isError'):
-        return _fail(EnvelopeShape.IS_ERROR, key, inner_result)
+def _tool_payload(body: Any, key: str | None) -> tuple[Any, EnvelopeParseError | None]:
+    """``tool_payload``, naming *key* in any failure it reports."""
+    if not isinstance(body, dict):
+        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, body)
+    if body.get('error') is not None:
+        return _fail(EnvelopeShape.JSON_RPC_ERROR, key, body)
+    reply = body.get('result')
+    if not isinstance(reply, dict):
+        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, body)
+    if reply.get('isError'):
+        return _fail(EnvelopeShape.IS_ERROR, key, reply)
 
-    structured = inner_result.get('structuredContent')
+    structured = reply.get('structuredContent')
     if isinstance(structured, dict):
+        if 'result' in structured and _wraps_result(reply):
+            return structured['result'], None
         return structured, None
 
-    text_block = _first_text_block(inner_result.get('content', []))
-    if text_block is None:
-        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, result)
-    raw_text = text_block.get('text', '')
+    blocks = _text_content_blocks(reply)
+    if not blocks:
+        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, body)
+    raw_text = blocks[0].get('text', '')
     try:
         return json.loads(raw_text), None
     except (ValueError, TypeError):
         return _fail(EnvelopeShape.JSON_DECODE_ERROR, key, raw_text)
+
+
+def tool_payload(body: Any) -> tuple[Any, EnvelopeParseError | None]:
+    """The tool's value in the JSON-RPC *body* of a ``tools/call``, of any JSON type.
+
+    This is the shared locator of that value; ``parse_tool_result`` builds on it.
+    It is not yet the only one: ``orchestrator/src/orchestrator/tool_rejection.py::_decoded_payload``
+    and ``orchestrator/src/orchestrator/t3_mcp_client.py::_tool_result`` still
+    restate an older rule that ignores ``wrap_result``.
+    In order:
+
+    1. a *body* that is not a dict fails ``NO_TEXT_BLOCK``;
+    2. a JSON-RPC ``error`` member fails ``JSON_RPC_ERROR``;
+    3. a ``result`` member that is not a dict fails ``NO_TEXT_BLOCK``;
+    4. ``result.isError`` fails ``IS_ERROR``, whatever the reply's text says;
+    5. a dict ``result.structuredContent`` is the value. When fastmcp flags it
+       with ``result._meta.fastmcp.wrap_result``, as it does for a tool whose
+       return annotation is not a plain object, the value is its ``'result'``
+       member; a list, an empty one included, arrives that way;
+    6. otherwise the value is ``json.loads`` of the first ``type=='text'``
+       block: ``NO_TEXT_BLOCK`` when there is none, ``JSON_DECODE_ERROR`` when
+       it does not parse.
+
+    Unlike ``parse_tool_result``, it does not unwrap a top-level
+    ``{data: {...}}`` and does not require a dict.
+
+    Each failure logs exactly one WARNING and returns
+    ``(None, EnvelopeParseError)``. A JSON ``null`` value returns
+    ``(None, None)``, so the ``value is None`` iff ``err is not None``
+    invariant of ``parse_tool_result`` does NOT hold here: branch on *err*.
+    """
+    return _tool_payload(body, None)
 
 
 def parse_tool_result(
@@ -165,11 +346,13 @@ def parse_tool_result(
     **Standard mode** (``key`` is a non-``None`` string):
 
     Returns ``(value, None)`` **only** when:
-    - *result* is a dict with no JSON-RPC ``error`` member (``JSON_RPC_ERROR``)
-      and whose ``result.isError`` is not set (``IS_ERROR``) — both are
-      checked before anything else, so an error reply is never a value,
-    - the payload is ``result.structuredContent`` when that is a dict, or
-      otherwise ``json.loads`` of the first ``type=='text'`` block's ``text``,
+    - ``tool_payload(result)`` locates the payload: *result* is a dict with no
+      JSON-RPC ``error`` member (``JSON_RPC_ERROR``) and whose
+      ``result.isError`` is not set (``IS_ERROR``) — both are checked before
+      anything else, so an error reply is never a value — and the payload is
+      ``result.structuredContent`` when that is a dict (its ``'result'``
+      member when fastmcp flags ``_meta.fastmcp.wrap_result``), or otherwise
+      ``json.loads`` of the first ``type=='text'`` block's ``text``,
     - the payload (after optional ``{data:{…}}`` unwrap) is a dict,
     - *key* is present in that dict, and
     - ``isinstance(inner[key], expected_type)`` holds.
@@ -195,10 +378,7 @@ def parse_tool_result(
     block is read.
     """
     try:
-        if not isinstance(result, dict):
-            return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, result)
-
-        data, err = _payload_of(result, key)
+        data, err = _tool_payload(result, key)
         if err is not None:
             return None, err
 
@@ -233,7 +413,7 @@ def parse_tool_result(
 
         return value, None
 
-    except Exception as exc:  # noqa: BLE001 — catch-all for unexpected exceptions
+    except Exception as exc:  # catch-all for unexpected exceptions
         prefix = repr(exc)[:200]
         logger.warning(
             'MCP envelope parse raised unexpected exception (shape=%s, key=%r): %s',
@@ -304,3 +484,16 @@ def write_failure_reason(reply: object) -> str | None:
         detail = reply.get('error_type') or reply.get('message') or _clip(reply)
         return f'server reported failure: {detail}'
     return None
+
+
+def tool_write_failure(body: object) -> str | None:
+    """Return why the JSON-RPC *body* of a write tool call is not a successful write, or ``None`` iff it is one.
+
+    *body* is the whole JSON-RPC body, as ``Scheduler.dispatch_tool`` returns it.
+    A body that carries no tool reply is a failure; otherwise the tool's reply
+    is judged by ``write_failure_reason``.
+    """
+    reply, envelope_error = parse_tool_result(body, None, dict)
+    if envelope_error is not None:
+        return f'reply was not a tool result: {envelope_error}'
+    return write_failure_reason(reply)

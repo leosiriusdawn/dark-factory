@@ -14,7 +14,7 @@ reaches into the other's internals.
 Harness patterns are taken wholesale from the existing suite rather than
 hand-rolled — ``call_merge_request`` from ``_merge_tool_calls``, the
 ``captured_req`` background worker from ``test_server_chokepoint.py``, and the
-``scheduler.get_task`` AsyncMock (including its ``scheduler_raises`` fault arm)
+``scheduler.read_task`` AsyncMock (including its ``scheduler_raises`` fault arm)
 from ``test_merge_status_git_authority.py``.  The AsyncMock is also what makes
 the COST contract executable: ``await_count`` / ``assert_not_awaited`` pin that
 the lane fallback never adds a second Taskmaster round-trip to the submit path.
@@ -22,13 +22,17 @@ the lane fallback never adds a second Taskmaster round-trip to the submit path.
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import sqlite3
 import types
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from _merge_tool_calls import call_merge_request
+from _merge_tool_calls import call_merge_request, call_merge_status
+from shared.task_read import TaskFound
 
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
@@ -38,10 +42,14 @@ from escalation.server import create_server
 # ---------------------------------------------------------------------------
 try:
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
+    from orchestrator.event_store import EventStore
+    from orchestrator.git_ops import GitOps
+    from orchestrator.merge_lane import MergeLane
     from orchestrator.merge_lane.types import MergeOutcome
     from orchestrator.merge_lane.worker import (
         InFlightMergeRegistry,
     )
+    from orchestrator.scheduler import Scheduler
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
     _ORCHESTRATOR_AVAILABLE = False
@@ -55,6 +63,7 @@ pytestmark = [
     pytest.mark.skipif(
         not _ORCHESTRATOR_AVAILABLE, reason='orchestrator package not installed'
     ),
+    pytest.mark.medium,
 ]
 
 
@@ -88,25 +97,28 @@ def _make_harness(
     scheduler_raises: bool = False,
     no_scheduler: bool = False,
 ) -> types.SimpleNamespace:
-    """Harness with a ``scheduler.get_task`` AsyncMock the tests can interrogate."""
+    """Harness with a ``scheduler.read_task`` AsyncMock the tests can interrogate."""
     harness = types.SimpleNamespace(git_ops=git_ops or _stub_git_ops())
     if not no_scheduler:
         harness.scheduler = types.SimpleNamespace(
-            get_task=(
+            read_task=(
                 AsyncMock(side_effect=RuntimeError('scheduler unreachable'))
                 if scheduler_raises
-                else AsyncMock(return_value={'metadata': metadata or {}})
+                else AsyncMock(return_value=TaskFound({'metadata': metadata or {}}))
             ),
         )
     return harness
 
 
-def _make_server(tmp_path: Path, harness, mq: asyncio.Queue, registry=None):
+def _make_server(
+    tmp_path: Path, harness, mq: asyncio.Queue, registry=None,
+    event_store: EventStore | None = None,
+):
     """``registry`` is only passed when a test needs it PRE-SEEDED.
 
     A pre-seeded entry is what makes a submission coalesce instead of
     dispatching, which is the only way to reach the ``'attached'`` response
-    shape.
+    shape. ``event_store`` is passed when a test reads the rows it writes.
     """
     return create_server(
         EscalationQueue(tmp_path / 'esc'),
@@ -114,6 +126,7 @@ def _make_server(tmp_path: Path, harness, mq: asyncio.Queue, registry=None):
         orch_config=OrchestratorConfig(project_root=tmp_path / 'repo'),
         harness=harness,
         merge_inflight_registry=registry if registry is not None else InFlightMergeRegistry(),
+        event_store=event_store,
     )
 
 
@@ -155,16 +168,18 @@ async def _submit(tmp_path: Path, harness, **kwargs) -> tuple[dict[str, Any], li
 
 
 async def _submit_nonblocking(
-    tmp_path: Path, harness, *, registry=None, **kwargs
+    tmp_path: Path, harness, *, registry=None, event_store: EventStore | None = None,
+    mq: asyncio.Queue | None = None, **kwargs,
 ) -> dict[str, Any]:
     """Submit with ``wait_secs=0`` and return the immediate non-blocking shape.
 
-    Deliberately runs with NO worker.  The non-blocking path answers before
-    anything dequeues, so this response is the whole of what the submitter
-    learns at submit time — which is what makes it the audit surface.
+    Deliberately runs with NO running worker.  The non-blocking path answers
+    before anything dequeues, so this response is the whole of what the
+    submitter learns at submit time — which is what makes it the audit
+    surface. ``mq`` is passed when the test built an idle worker over it.
     """
-    mq: asyncio.Queue = asyncio.Queue()
-    server = _make_server(tmp_path, harness, mq, registry=registry)
+    queue: asyncio.Queue = mq if mq is not None else asyncio.Queue()
+    server = _make_server(tmp_path, harness, queue, registry=registry, event_store=event_store)
     return await asyncio.wait_for(
         call_merge_request(
             server,
@@ -256,8 +271,60 @@ class TestInvalidLaneIsRejectedLoudly:
             lane='higgh',
         )
 
-        harness.scheduler.get_task.assert_not_awaited()
+        harness.scheduler.read_task.assert_not_awaited()
         git_ops.resolve_branch_sha.assert_not_awaited()
+
+
+class TestTheQueueAssignedDocsLane:
+    """'docs' is a real lane, but only the queue assigns it (task 10996)."""
+
+    async def test_a_docs_lane_argument_is_refused_with_its_own_code(self, tmp_path: Path):
+        mq: asyncio.Queue = asyncio.Queue()
+        server = _make_server(tmp_path, _make_harness(), mq)
+
+        result = await call_merge_request(
+            server, task_id='4888', branch='4888', worktree=str(tmp_path / 'wt'),
+            wait_secs=5, lane='docs',
+        )
+
+        assert result.get('code') == 'queue_assigned_lane', result
+        assert 'docs' in result['hint'] and 'normal' in result['hint'], result
+        assert 'status' not in result, result
+        assert mq.empty(), 'a refused lane must leave nothing on the queue'
+
+    async def test_the_queued_response_reports_the_lane_the_queue_assigned(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        from orchestrator.merge_lane.lane_assignment import LaneAssignment
+
+        async def docs_only(_req: Any) -> LaneAssignment:
+            return LaneAssignment(submitted='normal', docs_only=True)
+
+        monkeypatch.setattr('orchestrator.merge_lane.intake.assign_queue_lane', docs_only)
+
+        result = await _submit_nonblocking(tmp_path, _make_harness(metadata={}))
+
+        assert result.get('status') == 'queued', result
+        assert (result['lane'], result['lane_assigned_by'], result['lane_source']) == (
+            'docs', 'queue', 'default',
+        ), result
+
+    async def test_a_submitter_lane_is_reported_as_the_submitter_s(self, tmp_path: Path):
+        result = await _submit_nonblocking(tmp_path, _make_harness(), lane='high')
+
+        assert (result['lane'], result['lane_assigned_by']) == ('high', 'submitter'), result
+
+    async def test_merge_status_reports_a_queued_docs_request_s_lane(self, tmp_path: Path):
+        harness = _make_harness()
+        harness._merge_worker = types.SimpleNamespace(snapshot=lambda: {'entries': [{
+            'request_id': 'mr-docs', 'branch': '4888', 'task_id': '4888', 'state': 'queued',
+            'position': 0, 'enqueued_at': 1_700_000_100.0, 'waiter_alive': True, 'lane': 'docs',
+        }]})
+        server = _make_server(tmp_path, harness, asyncio.Queue())
+
+        result = await call_merge_status(server, branch='4888')
+
+        assert (result['source'], result['state'], result.get('lane')) == ('live', 'queued', 'docs'), result
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +400,7 @@ class TestMetadataReadIsPaidAtMostOnce:
     """The COST contract, made executable (design decision 5).
 
     ``git_authority.task_metadata`` is uncached: every call is a fresh
-    ``scheduler.get_task`` → Taskmaster MCP dispatch with an internal
+    ``scheduler.read_task`` → Taskmaster MCP dispatch with an internal
     ``timeout=15``.  Without these two tests the memoization is unpinned and a
     later edit can silently reintroduce a second round-trip on the submit path.
     """
@@ -362,7 +429,7 @@ class TestMetadataReadIsPaidAtMostOnce:
             project_root=repo,
         )
 
-    async def test_at_most_one_get_task_when_both_consumers_are_live(
+    async def test_at_most_one_read_task_when_both_consumers_are_live(
         self, tmp_path: Path
     ):
         tip = 'b' * 40
@@ -374,9 +441,9 @@ class TestMetadataReadIsPaidAtMostOnce:
 
         assert captured, 'the degenerate branch should fall through to the queue'
         assert captured[0].lane == 'high'
-        assert harness.scheduler.get_task.await_count <= 1, (
+        assert harness.scheduler.read_task.await_count <= 1, (
             'the degeneracy probe and the lane fallback must share ONE metadata '
-            f'read; got {harness.scheduler.get_task.await_count} awaits'
+            f'read; got {harness.scheduler.read_task.await_count} awaits'
         )
 
     async def test_explicit_lane_pays_no_metadata_read_at_all(self, tmp_path: Path):
@@ -385,7 +452,7 @@ class TestMetadataReadIsPaidAtMostOnce:
         _, captured = await _submit(tmp_path, harness, lane='high')
 
         assert captured and captured[0].lane == 'high'
-        harness.scheduler.get_task.assert_not_awaited()
+        harness.scheduler.read_task.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -496,3 +563,140 @@ class TestSubmitResponseEchoesTheResolvedLane:
         assert result.get('lane') == 'high', result
         assert result.get('lane_source') == 'argument', result
         assert result.get('lane_applied') is False, result
+
+
+# ---------------------------------------------------------------------------
+# The real orchestrator Scheduler — a fused-memory fault is not "no such task"
+# ---------------------------------------------------------------------------
+
+
+class _GetTaskReplySession:
+    """An ``mcp_session`` double that answers ``get_task`` with one payload.
+
+    Any other tool raises, so a read this composition does not expect fails
+    loudly instead of being answered.
+    """
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._payload = payload
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], timeout: float = 30,
+    ) -> dict[str, Any]:
+        if name != 'get_task':
+            raise NotImplementedError(f'unexpected tool call: {name}')
+        return {
+            'jsonrpc': '2.0',
+            'id': 1,
+            'result': {'content': [{'type': 'text', 'text': json.dumps(self._payload)}]},
+        }
+
+
+def _real_scheduler_harness(tmp_path: Path, payload: dict[str, Any]) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        git_ops=_stub_git_ops(),
+        scheduler=Scheduler(
+            OrchestratorConfig(project_root=tmp_path / 'repo'),
+            mcp_session=_GetTaskReplySession(payload),
+        ),
+    )
+
+
+class TestRealSchedulerReadFeedsLaneSource:
+    """Task 8336: drive the production ``Scheduler`` itself, not a stub of it.
+
+    The real ``Scheduler.get_task`` never raises: it answers ``None`` for a
+    fused-memory fault and for absence alike.  So an AsyncMock that raises
+    kept the "could not read" arm looking tested while, in production, every
+    fault read as "no such task" and reported ``lane_source='default'``.
+    """
+
+    async def test_a_fused_memory_error_reply_reports_unavailable(self, tmp_path: Path):
+        harness = _real_scheduler_harness(
+            tmp_path,
+            {'error': 'fused-memory backend unreachable', 'error_type': 'TaskmasterError'},
+        )
+        result = await _submit_nonblocking(tmp_path, harness)
+        assert result.get('status') == 'queued', result
+        assert result.get('lane') == 'normal', result
+        assert result.get('lane_source') == 'unavailable', result
+
+    async def test_a_fused_memory_error_reply_logs_its_reason_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.WARNING)
+        harness = _real_scheduler_harness(
+            tmp_path,
+            {'error': 'fused-memory backend unreachable', 'error_type': 'TaskmasterError'},
+        )
+        await _submit_nonblocking(tmp_path, harness)
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len([m for m in warnings if 'TaskmasterError' in m]) == 1, warnings
+        assert any('merge_request' in m and '4888' in m for m in warnings), warnings
+
+    async def test_no_such_task_reports_the_default(self, tmp_path: Path):
+        harness = _real_scheduler_harness(
+            tmp_path,
+            {'error': 'No tasks found for ID(s): 4888', 'error_type': 'TaskNotFoundError'},
+        )
+        result = await _submit_nonblocking(tmp_path, harness)
+        assert result.get('status') == 'queued', result
+        assert result.get('lane') == 'normal', result
+        assert result.get('lane_source') == 'default', result
+
+    async def test_a_task_row_lane_is_honoured(self, tmp_path: Path):
+        harness = _real_scheduler_harness(
+            tmp_path, {'id': '4888', 'status': 'pending', 'metadata': {'merge_lane': 'high'}},
+        )
+        result = await _submit_nonblocking(tmp_path, harness)
+        assert result.get('status') == 'queued', result
+        assert result.get('lane') == 'high', result
+        assert result.get('lane_source') == 'task_metadata', result
+
+
+# ---------------------------------------------------------------------------
+# merge_queued records the worker's pipeline depth (task 5622)
+# ---------------------------------------------------------------------------
+
+
+class TestMergeQueuedRecordsTheWorkersDepth:
+    """The merge_queued row and the submit response read one count: the
+    worker's pipeline depth, which is ``snapshot()['depth']``."""
+
+    @staticmethod
+    async def _submit(
+        tmp_path: Path, *, with_worker: bool,
+    ) -> tuple[dict[str, Any], list[dict], MergeLane | None]:
+        mq: asyncio.Queue = asyncio.Queue()
+        harness = _make_harness()
+        worker = None
+        if with_worker:
+            git = OrchestratorConfig(project_root=tmp_path / 'repo').git
+            worker = MergeLane(GitOps(git, tmp_path / 'repo'), mq)
+            harness._merge_worker = worker
+        db_path = tmp_path / 'events.db'
+        result = await _submit_nonblocking(
+            tmp_path, harness, event_store=EventStore(db_path, 'run-5622'), mq=mq,
+        )
+        conn = sqlite3.connect(str(db_path))
+        try:
+            rows = conn.execute(
+                "SELECT data FROM events WHERE event_type = 'merge_queued' ORDER BY id",
+            ).fetchall()
+        finally:
+            conn.close()
+        return result, [json.loads(data) for (data,) in rows], worker
+
+    async def test_the_row_and_the_response_read_the_worker_s_depth(self, tmp_path: Path) -> None:
+        result, rows, worker = await self._submit(tmp_path, with_worker=True)
+        assert worker is not None
+
+        [queued] = rows
+        assert queued['queue_depth'] == result['queue_depth'] == worker.snapshot()['depth'] == 1
+
+    async def test_without_a_worker_the_row_omits_the_depth(self, tmp_path: Path) -> None:
+        _, rows, _ = await self._submit(tmp_path, with_worker=False)
+
+        [queued] = rows
+        assert 'queue_depth' not in queued

@@ -29,9 +29,12 @@ class GateStatus(enum.StrEnum):
     FAILED = "failed"
     DID_NOT_RUN = "did-not-run"
     HEAD_MOVED = "head-moved"
+    MERGE_QUEUE = "merge-queue"
+    """Not run here: the landing goes through the target's merge queue, whose
+    own merge gate verifies it (legibility.yaml ``landing: merge_queue``)."""
 
 
-_LANDING_STATUSES = frozenset({GateStatus.UNGATED, GateStatus.PASSED})
+_LANDING_STATUSES = frozenset({GateStatus.UNGATED, GateStatus.PASSED, GateStatus.MERGE_QUEUE})
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,8 @@ class GateVerdict:
     def describe(self) -> str:
         if self.status is GateStatus.UNGATED:
             return "no landing gate configured"
+        if self.status is GateStatus.MERGE_QUEUE:
+            return "landing gate not run here: the target's merge gate verifies the landing"
         gate = f"landing gate `{shlex.join(self.argv)}`"
         if self.status is GateStatus.PASSED:
             return f"{gate} passed"

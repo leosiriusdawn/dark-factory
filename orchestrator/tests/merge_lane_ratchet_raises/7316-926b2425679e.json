@@ -1,0 +1,30 @@
+{
+  "task_id": "7316",
+  "reason": "Amendment pass on task 7316 (review suggestion 5): the drift-check starvation WARN now tells a leg that is verifying apart from one waiting for its slot. DriftCheck::_report_if_starved +1 for the comprehension naming the hosts whose slot a drift leg holds (self._held); _starved_waits_on +1 for the running-vs-waiting branch. Net-additive diagnostic content; extracting either into a new function moves the measure but leaves the file and cluster totals where they are.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py",
+      "baseline": 69,
+      "current": 71
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py::DriftCheck::_report_if_starved",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py::_starved_waits_on",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6074,
+      "current": 6076
+    }
+  ]
+}

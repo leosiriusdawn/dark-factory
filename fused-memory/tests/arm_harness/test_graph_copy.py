@@ -1,16 +1,24 @@
 """An arm's re-embedded copy of the frozen reference graph (arm_harness/graph_copy.py)."""
 
 import copy
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
+from _embedding_parity import graphiti_bulk_fact_inputs, graphiti_bulk_name_inputs, inputs_sent_by
+from _mock_openai_server import mock_openai_server
 from redis.exceptions import ResponseError
 
-from arm_harness._fakes import PROTECTED_GRAPHS
+from arm_harness._fakes import PROTECTED_GRAPHS, FakeForkServer, embedding_spec
 from fused_memory.arm_harness import graph_copy
-from fused_memory.arm_harness.arm_embedder import DocumentEmbeddings
+from fused_memory.arm_harness.arm_embedder import (
+    DocumentEmbeddings,
+    EmbedSettings,
+    build_arm_embedder,
+)
+from fused_memory.arm_harness.fork_slot import ForkHolder, ForkSlotUnreadable
 from fused_memory.arm_harness.graph_copy import (
     GraphReembed,
     ReembedCensusError,
@@ -20,10 +28,13 @@ from fused_memory.arm_harness.graph_copy import (
 )
 from fused_memory.arm_harness.normalization import NormStats
 from fused_memory.arm_harness.scratch_guard import GuardCheckpoint, ScratchGuardError
+from fused_memory.config.schema import OpenAIProviderConfig
+from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 
 REFERENCE = 'evalmem_lme_ref_incumbent_a'
 TARGET = 'evalmem_lme_emb_granite'
 INCUMBENT_VECTOR = (0.5,) * 4
+FAKE_EMBED_WIDTH = 3
 
 
 def _result(*rows: Sequence[Any]) -> SimpleNamespace:
@@ -107,6 +118,9 @@ class FakeGraph:
 
     async def copy(self, clone: str) -> None:
         self.client.calls.append(('copy', self.name, clone))
+        self.client.copy_times.append(self.client.connection.now)
+        if self.client.connection.holders():
+            raise _fork_refusal()
         if self.copy_errors:
             raise self.copy_errors.pop(0)
         self.client.graphs[clone] = FakeGraph(
@@ -116,9 +130,11 @@ class FakeGraph:
 
 
 class FakeGraphClient:
-    def __init__(self) -> None:
+    def __init__(self, server: FakeForkServer | None = None) -> None:
         self.graphs: dict[str, FakeGraph] = {}
         self.calls: list[tuple[str, ...]] = []
+        self.connection = FakeForkServer() if server is None else server
+        self.copy_times: list[float] = []
 
     async def list_graphs(self) -> list[str]:
         self.calls.append(('list_graphs',))
@@ -127,6 +143,15 @@ class FakeGraphClient:
     def select_graph(self, name: str) -> FakeGraph:
         self.calls.append(('select_graph', name))
         return self.graphs[name]
+
+
+class FlaglessForkServer(FakeForkServer):
+    """A server whose INFO persistence reply omits the module-fork flag."""
+
+    async def info(self, section: str, /) -> dict[str, int]:
+        reply = await super().info(section)
+        del reply[ForkHolder.MODULE_FORK.value]
+        return reply
 
 
 def _reference_graph(
@@ -276,7 +301,7 @@ async def test_copy_reference_graph_retries_a_fork_refusal_until_the_copy_lands(
     assert client.graphs[TARGET].nodes == reference.nodes
     assert client.graphs[TARGET].edges == reference.edges
     assert _copy_calls(client) == [('copy', REFERENCE, TARGET)] * 3
-    assert sleep.waits == [graph_copy.COPY_RETRY_INTERVAL_S] * 2
+    assert sleep.waits == [graph_copy.FORK_POLL_INTERVAL_S] * 2
 
 
 @pytest.mark.asyncio
@@ -290,7 +315,7 @@ async def test_copy_reference_graph_retries_a_fork_refusal_that_carries_a_reason
 
     assert client.graphs[TARGET].nodes == reference.nodes
     assert _copy_calls(client) == [('copy', REFERENCE, TARGET)] * 2
-    assert sleep.waits == [graph_copy.COPY_RETRY_INTERVAL_S]
+    assert sleep.waits == [graph_copy.FORK_POLL_INTERVAL_S]
 
 
 @pytest.mark.asyncio
@@ -322,8 +347,9 @@ async def test_copy_reference_graph_gives_up_after_its_attempts_naming_the_refus
     refused = caught.value
     assert (refused.reference, refused.target, refused.attempts) == (
         REFERENCE, TARGET, graph_copy.COPY_ATTEMPTS)
-    assert refused.waited_s == (graph_copy.COPY_ATTEMPTS - 1) * graph_copy.COPY_RETRY_INTERVAL_S
+    assert refused.waited_s == (graph_copy.COPY_ATTEMPTS - 1) * graph_copy.FORK_POLL_INTERVAL_S
     assert refused.reply == graph_copy.COPY_FORK_REFUSAL
+    assert refused.holders == frozenset()
     message = str(refused)
     assert REFERENCE in message
     assert TARGET in message
@@ -331,8 +357,101 @@ async def test_copy_reference_graph_gives_up_after_its_attempts_naming_the_refus
     assert graph_copy.COPY_FORK_REFUSAL in message
     assert refused.__cause__ is refusals[-1]
     assert len(_copy_calls(client)) == graph_copy.COPY_ATTEMPTS
-    assert sleep.waits == [graph_copy.COPY_RETRY_INTERVAL_S] * (graph_copy.COPY_ATTEMPTS - 1)
+    assert sleep.waits == [graph_copy.FORK_POLL_INTERVAL_S] * (graph_copy.COPY_ATTEMPTS - 1)
     assert TARGET not in client.graphs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('holder', list(ForkHolder))
+@pytest.mark.parametrize('lifetime_intervals', [3, 2 * graph_copy.COPY_ATTEMPTS])
+async def test_a_copy_refused_while_a_child_holds_the_fork_is_reissued_once_the_child_exits(
+    holder, lifetime_intervals
+):
+    lifetime = lifetime_intervals * graph_copy.FORK_POLL_INTERVAL_S
+    server = FakeForkServer([(holder, 0.0, lifetime)])
+    client = FakeGraphClient(server)
+    reference = _reference_graph(client)
+
+    await copy_reference_graph(client, REFERENCE, TARGET, sleep=server.sleep)
+
+    assert client.graphs[TARGET].nodes == reference.nodes
+    assert client.graphs[TARGET].edges == reference.edges
+    assert len(_copy_calls(client)) == 2
+    assert lifetime <= client.copy_times[-1] < lifetime + graph_copy.FORK_POLL_INTERVAL_S
+
+
+@pytest.mark.asyncio
+async def test_a_copy_waits_out_each_child_it_meets_in_turn():
+    server = FakeForkServer([(ForkHolder.RDB_SAVE, 0.0, 50.0), (ForkHolder.AOF_REWRITE, 50.0, 90.0)])
+    client = FakeGraphClient(server)
+    _reference_graph(client)
+
+    await copy_reference_graph(client, REFERENCE, TARGET, sleep=server.sleep)
+
+    assert len(_copy_calls(client)) == 2
+    assert 90.0 <= client.copy_times[-1] < 90.0 + graph_copy.FORK_POLL_INTERVAL_S
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_gives_up_names_the_children_it_waited_out_and_the_time_slept():
+    server = FakeForkServer([(ForkHolder.MODULE_FORK, 0.0, 5.0)])
+    client = FakeGraphClient(server)
+    refusals = [_fork_refusal() for _ in range(graph_copy.COPY_ATTEMPTS)]
+    _reference_graph(client, copy_errors=refusals)
+
+    with pytest.raises(graph_copy.GraphCopyRefused) as caught:
+        await copy_reference_graph(client, REFERENCE, TARGET, sleep=server.sleep)
+
+    refused = caught.value
+    assert refused.holders == frozenset({ForkHolder.MODULE_FORK})
+    assert refused.attempts == graph_copy.COPY_ATTEMPTS
+    assert refused.waited_s == sum(server.waits)
+    assert TARGET not in client.graphs
+
+
+@pytest.mark.asyncio
+async def test_a_refused_copy_on_a_server_whose_fork_slot_is_unreadable_is_not_retried():
+    server = FlaglessForkServer()
+    client = FakeGraphClient(server)
+    _reference_graph(client, copy_errors=[_fork_refusal()])
+
+    with pytest.raises(ForkSlotUnreadable) as caught:
+        await copy_reference_graph(client, REFERENCE, TARGET, sleep=server.sleep)
+
+    assert caught.value.missing == (ForkHolder.MODULE_FORK.value,)
+    assert len(_copy_calls(client)) == 1
+    assert TARGET not in client.graphs
+
+
+@pytest.mark.asyncio
+async def test_a_long_wait_is_logged_when_its_holders_change_and_at_a_coarse_cadence(caplog):
+    every = graph_copy.FORK_WAIT_REPORT_EVERY_POLLS
+    interval = graph_copy.FORK_POLL_INTERVAL_S
+    save_ends = (2 * every + 5) * interval
+    rewrite_ends = save_ends + 5 * interval
+    server = FakeForkServer(
+        [(ForkHolder.RDB_SAVE, 0.0, save_ends), (ForkHolder.AOF_REWRITE, save_ends, rewrite_ends)]
+    )
+    client = FakeGraphClient(server)
+    _reference_graph(client)
+    caplog.set_level(logging.INFO, logger=graph_copy.__name__)
+
+    await copy_reference_graph(client, REFERENCE, TARGET, sleep=server.sleep)
+
+    messages = [
+        record.getMessage() for record in caplog.records if record.name == graph_copy.__name__
+    ]
+    expected = [
+        (ForkHolder.RDB_SAVE, interval),
+        (ForkHolder.RDB_SAVE, every * interval),
+        (ForkHolder.RDB_SAVE, 2 * every * interval),
+        (ForkHolder.AOF_REWRITE, save_ends),
+    ]
+    assert len(messages) == len(expected)
+    for message, (holder, waited_s) in zip(messages, expected, strict=True):
+        assert holder.value in message
+        assert f'waited {waited_s:.0f}s' in message
+    assert len(_copy_calls(client)) == 2
 
 
 # --- group id ---------------------------------------------------------------------------
@@ -371,7 +490,7 @@ async def test_reembed_embeds_exactly_what_graphiti_embeds():
     graph = _scratch_graph()
     embedder = FakeEmbedder()
 
-    await reembed_graph(graph, TARGET, embedder, write_batch_size=2)
+    await reembed_graph(graph, TARGET, embedder, write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     assert embedder.calls == [
         [(f'n{i}', f'entity\n{i}') for i in range(5)],
@@ -385,7 +504,7 @@ async def test_reembed_embeds_exactly_what_graphiti_embeds():
 async def test_reembed_nulls_every_incumbent_vector_before_writing_any():
     graph = _scratch_graph()
 
-    await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2)
+    await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     texts = [text for _, text, _ in graph.queries]
     first_write = min(
@@ -400,7 +519,7 @@ async def test_reembed_nulls_every_incumbent_vector_before_writing_any():
 async def test_reembed_writes_unit_vectors_in_batches_through_vecf32():
     graph = _scratch_graph()
 
-    await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2)
+    await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     name_writes = _writes(graph, graph_copy.WRITE_NAME_EMBEDDINGS_CYPHER)
     fact_writes = _writes(graph, graph_copy.WRITE_FACT_EMBEDDINGS_CYPHER)
@@ -418,7 +537,7 @@ async def test_reembed_leaves_a_failed_item_null_not_incumbent():
     graph = _scratch_graph()
 
     reembed = await reembed_graph(
-        graph, TARGET, FakeEmbedder(failing=frozenset({'n3', 'r1'})), write_batch_size=2
+        graph, TARGET, FakeEmbedder(failing=frozenset({'n3', 'r1'})), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH
     )
 
     assert graph.nodes['n3']['name_embedding'] is None
@@ -432,7 +551,7 @@ async def test_reembed_reports_counts_norms_and_timings():
     graph = _scratch_graph()
 
     reembed = await reembed_graph(
-        graph, TARGET, FakeEmbedder(seconds=0.5), write_batch_size=2, clock=StepClock(0.25)
+        graph, TARGET, FakeEmbedder(seconds=0.5), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH, clock=StepClock(0.25)
     )
 
     assert isinstance(reembed, GraphReembed)
@@ -445,7 +564,7 @@ async def test_reembed_reports_counts_norms_and_timings():
 
 @pytest.mark.asyncio
 async def test_reembed_result_is_frozen():
-    reembed = await reembed_graph(_scratch_graph(), TARGET, FakeEmbedder(), write_batch_size=2)
+    reembed = await reembed_graph(_scratch_graph(), TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     with pytest.raises(ValueError):
         reembed.written = 0  # type: ignore[misc]
@@ -457,7 +576,7 @@ async def test_a_census_short_of_the_written_count_is_refused_naming_both_counts
     graph.lossy = frozenset({'n2'})
 
     with pytest.raises(ReembedCensusError) as caught:
-        await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2)
+        await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     message = str(caught.value)
     assert 'name_embedding' in message
@@ -472,8 +591,76 @@ async def test_reembed_refuses_a_live_graph_before_any_query(protected):
     embedder = FakeEmbedder()
 
     with pytest.raises(ScratchGuardError) as caught:
-        await reembed_graph(graph, protected, embedder, write_batch_size=2)
+        await reembed_graph(graph, protected, embedder, write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     assert caught.value.checkpoint is GuardCheckpoint.REEMBED
     assert graph.queries == []
     assert embedder.calls == []
+
+
+@pytest.mark.asyncio
+async def test_reembed_refuses_vectors_of_another_width_before_writing_any():
+    graph = _scratch_graph()
+
+    with pytest.raises(EmbedderWidthMismatch) as caught:
+        await reembed_graph(
+            graph, TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH + 1,
+        )
+
+    assert (caught.value.family, caught.value.container, caught.value.configured, caught.value.live) == (
+        ContainerFamily.GRAPH, TARGET, FAKE_EMBED_WIDTH + 1, FAKE_EMBED_WIDTH,
+    )
+    assert _writes(graph, graph_copy.WRITE_NAME_EMBEDDINGS_CYPHER) == []
+    assert _writes(graph, graph_copy.WRITE_FACT_EMBEDDINGS_CYPHER) == []
+
+
+# --- parity with Graphiti's bulk embedding path (B1/B2, graph_copy half) ----------------
+
+_PARITY_WIDTH = 8
+_PARITY_NAMES = ('Leo Example', 'The dark factory')
+_PARITY_FACTS = ('Leo maintains the dark factory.', 'The factory runs agents.')
+
+
+def _parity_graph() -> FakeGraph:
+    client = FakeGraphClient()
+    nodes = {
+        f'n{i}': {'labels': ['Entity'], 'name': name, 'group_id': TARGET,
+                  'name_embedding': INCUMBENT_VECTOR}
+        for i, name in enumerate(_PARITY_NAMES)
+    }
+    edges = {
+        f'r{i}': {'type': 'RELATES_TO', 'fact': fact, 'group_id': TARGET,
+                  'fact_embedding': INCUMBENT_VECTOR, 'episodes': []}
+        for i, fact in enumerate(_PARITY_FACTS)
+    }
+    graph = FakeGraph(TARGET, client=client, nodes=nodes, edges=edges)
+    client.graphs[TARGET] = graph
+    return graph
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+async def test_reembed_sends_the_inputs_graphitis_bulk_path_sends(mock_config):
+    with mock_openai_server() as server:
+        server.embedding_len = _PARITY_WIDTH
+        config = mock_config.model_copy(deep=True)
+        config.embedder.dimensions = _PARITY_WIDTH
+        config.embedder.providers.openai = OpenAIProviderConfig(
+            api_key='test-key', api_url=server.base_url,
+        )
+        graphiti = [
+            *await graphiti_bulk_name_inputs(config, server, _PARITY_NAMES),
+            *await graphiti_bulk_fact_inputs(config, server, _PARITY_FACTS),
+        ]
+        arm = build_arm_embedder(
+            embedding_spec(base_url=server.base_url, embedding_dim=_PARITY_WIDTH),
+            mock_config,
+            settings=EmbedSettings(batch_size=16, concurrency=1),
+        )
+
+        arm_inputs = await inputs_sent_by(
+            server,
+            reembed_graph(_parity_graph(), TARGET, arm, expected_width=_PARITY_WIDTH),
+        )
+
+    assert arm_inputs == graphiti == [*_PARITY_NAMES, *_PARITY_FACTS]

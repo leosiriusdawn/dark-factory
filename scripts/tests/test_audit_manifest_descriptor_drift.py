@@ -39,6 +39,8 @@ from manifest_drift_fixtures import (
     task_row,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # audit_project — the comparison core.
 # ---------------------------------------------------------------------------
@@ -167,6 +169,50 @@ def test_differing_paths_on_a_path_check_is_a_finding(tmp_path, make_tasks_db):
     assert [d.differing_fields for d in audit.findings] == [("paths",)]
 
 
+_PREMISE = {"stated": "scripts/x.sh is still in the tree", "as_of": "2026-08-24"}
+_DATED_ABSENT_CHECK = {**PATH_CHECK, "expect": "absent", "premise": _PREMISE}
+
+
+def test_an_identical_premise_on_both_sides_is_not_drift(tmp_path, make_tasks_db):
+    """The sidecar's premise is what the stamper copies, so matching ones agree (task 4700)."""
+    root = one_project(tmp_path, make_tasks_db,
+                        sidecar_check=_DATED_ABSENT_CHECK,
+                        task_entry=check_entry("gate", _DATED_ABSENT_CHECK))
+
+    audit = audit_project(str(root))
+
+    assert audit.findings == []
+    assert audit.coverage.mechanical_capabilities_compared == 1
+
+
+def test_a_re_dated_premise_on_one_side_is_premise_drift(tmp_path, make_tasks_db):
+    """Re-dating the task record but not the sidecar is the drift a re-decompose would undo."""
+    re_dated = {**_DATED_ABSENT_CHECK, "premise": {**_PREMISE, "as_of": "2026-11-30"}}
+    root = one_project(tmp_path, make_tasks_db,
+                        sidecar_check=_DATED_ABSENT_CHECK,
+                        task_entry=check_entry("gate", re_dated))
+
+    audit = audit_project(str(root))
+
+    assert len(audit.findings) == 1
+    assert "premise" in audit.findings[0].differing_fields
+
+
+@pytest.mark.parametrize("side", ["sidecar", "task"])
+def test_a_premise_on_one_side_only_is_premise_drift(tmp_path, make_tasks_db, side):
+    """An absent premise is omitted from a dump, so the field is on one side only."""
+    undated = {**PATH_CHECK, "expect": "absent"}
+    sidecar_check, task_check = (
+        (_DATED_ABSENT_CHECK, undated) if side == "sidecar" else (undated, _DATED_ABSENT_CHECK))
+    root = one_project(tmp_path, make_tasks_db,
+                        sidecar_check=sidecar_check,
+                        task_entry=check_entry("gate", task_check))
+
+    audit = audit_project(str(root))
+
+    assert [d.differing_fields for d in audit.findings] == [("premise",)]
+
+
 def test_abbreviated_task_entry_omitting_defaults_is_NOT_a_finding(
         tmp_path, make_tasks_db):
     """THE NORMALIZATION PROPERTY — what keeps the live count at 8, not 22.
@@ -199,7 +245,7 @@ def test_manual_kind_capability_is_skipped_entirely(tmp_path, make_tasks_db):
     """A manual check is never copied to metadata, so it can never drift.
 
     manifest_stamping.py step 5 copies only
-    ``shared.capability_manifest.MECHANICAL_CHECK_KINDS``, of which manual is
+    ``shared.delivered_check.MECHANICAL_CHECK_KINDS``, of which manual is
     never one, so comparing a manual capability would report a permanent false
     positive on every manual-checked capability in the corpus.
     """
@@ -474,7 +520,7 @@ def test_an_unconvertible_sidecar_descriptor_degrades_to_coverage(
 
     FAULT-INJECTED on purpose: today the conversion cannot fail, because a
     validated sidecar grep/script DeliveredCheck shares
-    _check_kind_conditional_fields with DeliveredCheckMeta. The guard exists
+    check_kind_conditional_fields with DeliveredCheckMeta. The guard exists
     because that coupling is IMPLICIT — if the two models ever diverge, an
     unguarded raise escapes audit_project into _task_db_scan.sweep_project_roots,
     which catches only UNREADABLE_STORE_ERRORS, aborting every remaining
@@ -578,18 +624,6 @@ def test_external_registry_task_block_is_its_own_coverage_class(
     assert audit.coverage.mechanical_capabilities_compared == 0
 
 
-def _declare_project_id(root: Path, project_id: str) -> None:
-    """Give a synthetic root the manifest that names its project_id.
-
-    ``resolve_project_id_for_root`` reads the declared id from
-    ``dark-factory-orchestrator.yaml`` first and falls back to the
-    basename derivation. Declaring it makes the tests below say WHICH id
-    they mean instead of depending on tmp_path's directory naming.
-    """
-    (root / "dark-factory-orchestrator.yaml").write_text(
-        f"project_id: {project_id}\n", encoding="utf-8")
-
-
 def test_external_task_id_naming_the_audited_project_is_not_excused(
         tmp_path, make_tasks_db):
     """A block cannot excuse ITSELF from comparison by claiming to be foreign.
@@ -605,13 +639,12 @@ def test_external_task_id_naming_the_audited_project_is_not_excused(
     exists to prevent, pointed at the side this audit is responsible for.
     """
     root = make_project(
-        tmp_path, make_tasks_db,
+        tmp_path, make_tasks_db, name="home-proj",
         tasks=[task_row(5613, [check_entry("gate", GREP_CHECK)])],
         manifests=[("plans/a-prd.capability-manifest.yaml",
                     manifest_doc(None, label="η",
                                   external_task_id="home_proj:5613"))],
     )
-    _declare_project_id(root, "home_proj")
 
     coverage = audit_project(str(root)).coverage
 
@@ -632,13 +665,12 @@ def test_a_self_bound_external_block_is_NAMED_not_merely_counted(
     failure at exactly the reporting boundary no-silent-fail-soft is about.
     """
     root = make_project(
-        tmp_path, make_tasks_db,
+        tmp_path, make_tasks_db, name="home-proj",
         tasks=[task_row(5613, [check_entry("gate", GREP_CHECK)])],
         manifests=[("plans/a-prd.capability-manifest.yaml",
                     manifest_doc(None, label="η",
                                   external_task_id="home_proj:5613"))],
     )
-    _declare_project_id(root, "home_proj")
 
     details = audit_project(str(root)).coverage.uncomparable_details
 
@@ -646,6 +678,41 @@ def test_a_self_bound_external_block_is_NAMED_not_merely_counted(
     assert "plans/a-prd.capability-manifest.yaml" in detail
     assert "η" in detail
     assert "home_proj:5613" in detail
+
+
+def test_uncomparable_details_follow_the_sidecar_walk_order_whatever_their_class(
+        tmp_path, make_tasks_db):
+    """Details are emitted block by block in sidecar order, and within a block
+    the capability details come before the orphans, whatever class each is,
+    because the JSON and text reports carry them in that order."""
+    blocks = [
+        manifest_doc(100, label="α")["tasks"][0],
+        manifest_doc(None, label="η", external_task_id="home_proj:5613")["tasks"][0],
+        manifest_doc(101, label="β")["tasks"][0],
+    ]
+    root = make_project(
+        tmp_path, make_tasks_db, name="home-proj",
+        tasks=[
+            task_row(100, [check_entry("gate", GREP_CHECK),
+                           check_entry("orphan", GREP_CHECK)]),
+            task_row(101, [{"name": "gate", "kind": "grep", "pattern": "p"},  # no expect
+                           check_entry("stale", GREP_CHECK)]),
+        ],
+        manifests=[("plans/a-prd.capability-manifest.yaml",
+                    {"prd": "plans/a-prd.md", "schema_version": 1, "tasks": blocks})],
+    )
+
+    details = audit_project(str(root)).coverage.uncomparable_details
+
+    expected_starts = [
+        "task 100 capability 'orphan': task-record entry with no same-named mechanical capability",
+        "plans/a-prd.capability-manifest.yaml label 'η': external_task_id",
+        "task 101 capability 'gate': unvalidatable task-record entry",
+        "task 101 capability 'stale': task-record entry with no same-named mechanical capability",
+    ]
+    assert len(details) == len(expected_starts), details
+    for detail, start in zip(details, expected_starts, strict=True):
+        assert detail.startswith(start), (detail, start)
 
 
 def test_a_foreign_block_whose_number_collides_with_a_local_row_stays_foreign(
@@ -661,13 +728,12 @@ def test_a_foreign_block_whose_number_collides_with_a_local_row_stays_foreign(
     by task numbering. This test pins that it does not.
     """
     root = make_project(
-        tmp_path, make_tasks_db,
+        tmp_path, make_tasks_db, name="home-proj",
         tasks=[task_row(5613, [check_entry("gate", GREP_CHECK)])],
         manifests=[("plans/a-prd.capability-manifest.yaml",
                     manifest_doc(None, label="η",
                                   external_task_id="reify:5613"))],
     )
-    _declare_project_id(root, "home_proj")
 
     coverage = audit_project(str(root)).coverage
 
@@ -676,16 +742,17 @@ def test_a_foreign_block_whose_number_collides_with_a_local_row_stays_foreign(
     assert coverage.uncomparable_details == ()
 
 
-def test_self_binding_check_uses_the_declared_id_not_the_directory_name(
+def test_self_binding_check_uses_the_directory_name_not_a_declared_id(
         tmp_path, make_tasks_db):
-    """Resolution goes through the repo's own rename-stable resolver.
+    """Resolution goes through the registry's one root-to-id rule.
 
-    ``resolve_project_id_for_root`` prefers the id declared in
-    ``dark-factory-orchestrator.yaml`` over the directory basename, so a
-    checkout whose directory was renamed still self-identifies. Re-deriving
-    that rule locally would give this audit a second, drifting answer to
-    "which project is this" — the same single-authority argument that keeps
-    the wire-form check in ``ExternalDep.parse``.
+    ``resolve_project_id_for_root`` keys a root by its basename and ignores a
+    project_id declared in ``dark-factory-orchestrator.yaml``, so a checkout
+    named ``renamed-checkout`` is ``renamed_checkout`` whatever its manifest
+    claims, and a ``home_proj`` binding is foreign to it. Re-deriving that rule
+    locally would give this audit a second, drifting answer to "which project
+    is this" — the same single-authority argument that keeps the wire-form
+    check in ``ExternalDep.parse``.
     """
     root = make_project(
         tmp_path, make_tasks_db, name="renamed-checkout",
@@ -694,13 +761,13 @@ def test_self_binding_check_uses_the_declared_id_not_the_directory_name(
                     manifest_doc(None, label="η",
                                   external_task_id="home_proj:5613"))],
     )
-    _declare_project_id(root, "home_proj")
+    (root / "dark-factory-orchestrator.yaml").write_text(
+        "project_id: home_proj\n", encoding="utf-8")
 
     coverage = audit_project(str(root)).coverage
 
-    # Caught on the DECLARED id, though the directory is named otherwise.
-    assert coverage.self_bound_external_task_blocks == 1
-    assert coverage.external_registry_task_blocks == 0
+    assert coverage.external_registry_task_blocks == 1
+    assert coverage.self_bound_external_task_blocks == 0
 
 
 def test_seen_arithmetic_is_untouched_by_a_self_bound_block(
@@ -712,7 +779,7 @@ def test_seen_arithmetic_is_untouched_by_a_self_bound_block(
     the arithmetic from the two tests above does not have to relearn it.
     """
     root = make_project(
-        tmp_path, make_tasks_db,
+        tmp_path, make_tasks_db, name="home-proj",
         tasks=[task_row(100, [check_entry("paired", GREP_CHECK)])],
         manifests=[
             ("plans/a-prd.capability-manifest.yaml",
@@ -722,7 +789,6 @@ def test_seen_arithmetic_is_untouched_by_a_self_bound_block(
                            checks=(("self-bound-gate", GREP_CHECK),))),
         ],
     )
-    _declare_project_id(root, "home_proj")
 
     c = audit_project(str(root)).coverage
 

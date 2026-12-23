@@ -40,6 +40,8 @@ import pytest
 # as test_usage_gate.py's `from test_config_dir import ...`.
 from test_pure_stdlib_leaves import run_python_child
 
+pytestmark = pytest.mark.medium
+
 #: The submodules the pre-lazy eager block bound as package attributes. A frozen
 #: HISTORICAL constant — do not extend it when a new exporting submodule is
 #: added. Before task 3896 `import shared; shared.usage_gate` worked (as a side
@@ -118,7 +120,7 @@ import json
 import sys
 
 import shared  # deliberately the ONLY import, so the measurement below sees a
-               # cold package: any `import shared.usage_gate` here would bind
+               # cold package: any `import shared.account_state` here would bind
                # the submodule eagerly and make the laziness check vacuous.
 
 cold = sorted(name for name in sys.modules if name.startswith('shared.'))
@@ -126,13 +128,13 @@ mapped_to = shared._SYMBOL_MODULE.get('ProbeSpawnError')
 
 from shared import ProbeSpawnError
 
-import shared.usage_gate as usage_gate
+import shared.account_state as account_state
 print(json.dumps({
     'cold_submodules': cold,
     'mapped_to': mapped_to,
     'in_all': 'ProbeSpawnError' in shared.__all__,
     'in_dir': 'ProbeSpawnError' in dir(shared),
-    'identity': ProbeSpawnError is usage_gate.ProbeSpawnError,
+    'identity': ProbeSpawnError is account_state.ProbeSpawnError,
 }))
 """
 
@@ -158,14 +160,14 @@ def test_probe_spawn_error_resolves_lazily_from_the_package():
         'a bare `import shared` now eagerly binds submodules '
         f'{out["cold_submodules"]} — the package is no longer lazy.'
     )
-    assert out['mapped_to'] == 'usage_gate', (
+    assert out['mapped_to'] == 'account_state', (
         "ProbeSpawnError must be registered in shared._SYMBOL_MODULE as owned "
-        f'by usage_gate, got {out["mapped_to"]!r}'
+        f'by account_state (S20 ε), got {out["mapped_to"]!r}'
     )
     assert out['in_all'] is True, 'ProbeSpawnError missing from shared.__all__'
     assert out['in_dir'] is True, 'ProbeSpawnError missing from dir(shared)'
     assert out['identity'] is True, (
-        'shared.ProbeSpawnError is not the object exported by shared.usage_gate'
+        'shared.ProbeSpawnError is not the object exported by shared.account_state'
     )
 
 

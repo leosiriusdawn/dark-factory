@@ -13,6 +13,7 @@ callbacks.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -22,7 +23,13 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _live_merge_worker import running_merge_worker
-from _workflow_helpers import FakeScheduler
+from _merge_lane_fakes import lane_scene_config
+from _parked_task_store import (
+    ParkedScheduler,
+    abandoned_records,
+    single_request,
+    submit_single,
+)
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from test_git_ops_unstack import _commit_files, _init_repo, _make_git_ops, _rev_parse
@@ -48,12 +55,11 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MemberRedriveOutcome,
     MergeOutcome,
-    MergeRequest,
-    QueuedBranch,
 )
-from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.scheduler import train_order_key
+
+pytestmark = pytest.mark.medium
 
 NOW = datetime(2026, 10, 14, 12, 0, tzinfo=UTC)
 TTL = timedelta(seconds=300)
@@ -79,38 +85,13 @@ def _peer(tid: str, train_id: str, order: int, status: str = 'merge-deferred') -
     return TrainPeer(task_id=tid, status=status, train=DeclaredTrainRef(train_id, (0, order)))
 
 
-def single_request(config: OrchestratorConfig, tid: str) -> MergeRequest:
-    """A single (not a train) merge request for *tid*'s branch."""
-    prefix = config.git.branch_prefix
-    return MergeRequest(
-        task_id=tid,
-        branch=QueuedBranch.parse(f'{prefix}{tid}', prefix),
-        worktree=config.project_root / '.worktrees' / tid,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-    )
-
-
-async def submit_single(
-    registry: InFlightMergeRegistry, req: MergeRequest, intake: asyncio.Queue | None = None,
-) -> None:
-    """Submit *req* the way the ``merge_request`` MCP tool does; nothing drains a
-    fresh *intake*, so the request stays queued."""
-    dispatch = await coalesce_or_enqueue_merge_request(
-        asyncio.Queue() if intake is None else intake, req, None, registry,
-    )
-    assert dispatch.dispatched
-
-
 def _view(
     *,
     custody: Iterable[str] = (),
     singles: Iterable[str] = (),
     workflow: Iterable[str] = (),
     external: Iterable[str] = (),
+    carrier: Iterable[str] = (),
     peers: Iterable[TrainPeer] = (),
 ) -> OwnershipView:
     trains: dict[str, list[TrainPeer]] = {}
@@ -121,6 +102,7 @@ def _view(
         single_requests=frozenset(singles),
         workflow_held=frozenset(workflow),
         externally_held=frozenset(external),
+        carrier_held=frozenset(carrier),
         declared_trains={tid: tuple(members) for tid, members in trains.items()},
     )
 
@@ -175,6 +157,22 @@ class TestParkedMemberFromTask:
     def test_a_row_without_an_id_is_skipped(self, tid: Any) -> None:
         assert _parse(_row(tid)) is None
 
+    def test_a_literal_true_carrier_hold_holds_the_member(self) -> None:
+        member = _parse(_row('a', metadata={'merge_carrier_hold': True}))
+        assert member is not None
+        assert member.carrier_held
+
+    @pytest.mark.parametrize('metadata', [
+        {}, {'merge_carrier_hold': False}, {'merge_carrier_hold': 'yes'},
+        {'merge_carrier_hold': 1}, {'merge_carrier_hold': None},
+    ])
+    def test_anything_but_a_literal_true_carrier_hold_does_not(
+        self, metadata: dict[str, Any],
+    ) -> None:
+        member = _parse(_row('a', metadata=metadata))
+        assert member is not None
+        assert not member.carrier_held
+
 
 class TestTrainPeerFromTask:
     def test_a_train_row_is_a_peer_carrying_the_shared_order_key(self) -> None:
@@ -204,12 +202,20 @@ class TestOwnerOf:
     def test_external_hold(self) -> None:
         assert owner_of(_member('a'), _view(external=['a'])) is ParkedOwner.EXTERNAL_HOLD
 
+    def test_a_carrier_hold_owns_its_member(self) -> None:
+        held = ParkedMember(task_id='a', declared_train=None, claimant_live=False, carrier_held=True)
+        assert owner_of(held, _view(carrier=['a'])) is ParkedOwner.CARRIER_HOLD
+
+    def test_an_external_hold_wins_over_a_carrier_hold(self) -> None:
+        view = _view(external=['a'], carrier=['a'])
+        assert owner_of(_member('a'), view) is ParkedOwner.EXTERNAL_HOLD
+
     @pytest.mark.parametrize('status', ['pending', 'in-progress', 'blocked'])
     def test_an_unparked_peer_keeps_the_train_active(self, status: str) -> None:
         view = _view(peers=[_peer('d0', 'T', 0, status), _peer('d1', 'T', 1)])
         assert owner_of(_member('d1', 'T', 1), view) is ParkedOwner.TRAIN_PEER_ACTIVE
 
-    @pytest.mark.parametrize('holder', ['custody', 'workflow', 'external'])
+    @pytest.mark.parametrize('holder', ['custody', 'workflow', 'external', 'carrier'])
     def test_an_owned_parked_peer_keeps_the_train_active(self, holder: str) -> None:
         view = _view(peers=[_peer('d0', 'T', 0), _peer('d1', 'T', 1)], **{holder: ['d0']})
         assert owner_of(_member('d1', 'T', 1), view) is ParkedOwner.TRAIN_PEER_ACTIVE
@@ -317,6 +323,18 @@ class _FakeTasks:
 
     def is_actively_held(self, tid: str) -> bool:
         return tid in self.held
+
+
+class _ThreadRecordingQueue(EscalationQueue):
+    """A real queue that records the thread each submit ran on."""
+
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self.submit_threads: list[int] = []
+
+    def submit(self, escalation: Escalation) -> str:
+        self.submit_threads.append(threading.get_ident())
+        return super().submit(escalation)
 
 
 class _UnreadableQueue(EscalationQueue):
@@ -537,6 +555,30 @@ class TestEscalation:
         assert [esc.severity for esc in sweep.filed('b')] == ['blocking']
         assert [esc.severity for esc in sweep.filed('c')] == ['info']
 
+    @pytest.mark.parametrize(('outcome', 'filed'), [
+        (MemberRedriveOutcome.NOT_ON_MAIN, (0, 'info', 'close_only')),
+        (MemberRedriveOutcome.ERRORED, (1, 'blocking', 'investigate_stranded_merge_deferred')),
+    ])
+    async def test_the_filing_is_written_off_the_event_loop_thread_unchanged(
+        self, tmp_path: Path, outcome: MemberRedriveOutcome, filed: tuple[int, str, str],
+    ) -> None:
+        loop_thread = threading.get_ident()
+        queue = _ThreadRecordingQueue(tmp_path / 'esc')
+        sweep = _Sweep(
+            lane=_FakeLane(outcomes={'a': outcome}), tasks=_FakeTasks(rows=[_row('a')]),
+            queue=queue, config=OrchestratorConfig(project_root=tmp_path),
+        )
+        await sweep.run()
+        await sweep.run()
+
+        (esc,) = sweep.filed('a')
+        assert (esc.level, esc.severity, esc.suggested_action) == filed
+        assert (esc.category, esc.agent_role, esc.task_id) == (
+            MERGE_DEFERRED_ABANDONED_CATEGORY, 'harness-merge-deferred-recovery', 'a',
+        )
+        assert len(queue.submit_threads) == 1
+        assert queue.submit_threads[0] != loop_thread
+
     async def test_no_queue_still_recovers(self, sweep: _Sweep) -> None:
         sweep.queue = None
         await sweep.run()
@@ -645,6 +687,42 @@ class TestOwnership:
 
 
 @pytest.mark.asyncio
+class TestCarrierHold:
+    """A carrier parked by hand with ``metadata.merge_carrier_hold: true`` (task 13019)."""
+
+    async def test_a_held_carrier_is_never_a_suspect_while_its_unheld_twin_is_redriven(
+        self, sweep: _Sweep,
+    ) -> None:
+        sweep.tasks.rows = [
+            _row('h', claimant_run_id='run-dead', metadata={'merge_carrier_hold': True}),
+            _row('a'),
+        ]
+
+        reports = [await sweep.run() for _ in range(3)]
+
+        for report in reports:
+            assert 'h' not in report.suspects
+            assert 'h' not in report.outcomes
+            assert report.owners[ParkedOwner.CARRIER_HOLD] == 1
+        assert reports[1].outcomes == {'a': MemberRedriveOutcome.NOT_ON_MAIN}
+        assert {tuple(members) for members, _strip in sweep.redriven()} == {('a',)}
+        assert sweep.filed('h') == []
+        assert [row['status'] for row in sweep.tasks.rows or () if row['id'] == 'h'] == [
+            'merge-deferred',
+        ]
+
+    async def test_a_held_carrier_alone_is_left_parked_and_unfiled(self, sweep: _Sweep) -> None:
+        sweep.tasks.rows = [_row('h', metadata={'merge_carrier_hold': True})]
+
+        reports = [await sweep.run() for _ in range(3)]
+
+        assert [report.outcomes for report in reports] == [{}, {}, {}]
+        assert [report.suspects for report in reports] == [frozenset()] * 3
+        assert sweep.redriven() == []
+        assert sweep.filed('h') == []
+
+
+@pytest.mark.asyncio
 class TestLiveSingleRequest:
     """A merge-deferred task whose single merge request is live (task 7022)."""
 
@@ -708,39 +786,6 @@ class TestLiveSingleRequest:
 # ---------------------------------------------------------------------------
 
 
-class ParkedScheduler(FakeScheduler):
-    """FakeScheduler plus the two reads the abandoned-member sweep makes."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.held: set[str] = set()
-
-    async def get_tasks(
-        self, *, statuses: Iterable[str] | None = None, distinguish_failure: bool = False,
-    ) -> list[dict]:
-        wanted = None if statuses is None else set(statuses)
-        return [
-            {
-                'id': tid,
-                'status': history[-1],
-                'metadata': dict((self.task_data.get(tid) or {}).get('metadata') or {}),
-            }
-            for tid, history in self.statuses.items()
-            if history and (wanted is None or history[-1] in wanted)
-        ]
-
-    def is_actively_held(self, tid: str) -> bool:
-        return tid in self.held
-
-    async def park(self, *tids: str, train_id: str | None = None) -> None:
-        for order, tid in enumerate(tids):
-            if train_id is not None:
-                self.task_data[tid] = {
-                    'id': tid, 'metadata': {'train': {'id': train_id, 'order': order}},
-                }
-            await self.set_task_status(tid, 'merge-deferred')
-
-
 @pytest_asyncio.fixture
 async def git_ops(tmp_path: Path) -> GitOps:
     root = tmp_path / 'repo'
@@ -748,13 +793,6 @@ async def git_ops(tmp_path: Path) -> GitOps:
     await _init_repo(root)
     await _commit_files(root, {'shared.txt': 'v0\n'}, 'initial')
     return _make_git_ops(root)
-
-
-def _abandoned_records(queue: EscalationQueue, tid: str) -> list[tuple[int, str]]:
-    return [
-        (esc.level, esc.severity) for esc in queue.get_by_task(tid, status='pending')
-        if esc.category == MERGE_DEFERRED_ABANDONED_CATEGORY
-    ]
 
 
 @pytest.mark.asyncio
@@ -791,7 +829,7 @@ class TestRecoveryAfterARestart:
 
         worker.halt_for_wip('test')
         await intake.put(held_train_request(git_ops, sched, 'train-live-4737', ['live1', 'live2']))
-        config = OrchestratorConfig(project_root=root, git=git_ops.config)
+        config = lane_scene_config(root, git_ops.config)
         await submit_single(registry, single_request(config, 'carrier'), intake)
         parked = {tid: list(history) for tid, history in sched.statuses.items()}
         async with running_merge_worker(worker):
@@ -815,7 +853,7 @@ class TestRecoveryAfterARestart:
             for tid in ('live1', 'live2', 'd0', 'carrier'):
                 assert sched.statuses[tid] == parked[tid]
             for tid in ('landed', 'unlanded', 'stacked', 'd1'):
-                assert _abandoned_records(queue, tid) == [(0, 'info')]
+                assert abandoned_records(queue, tid) == [(0, 'info')]
             for tid in ('d0', 'live1', 'live2', 'carrier'):
                 assert queue.get_by_task(tid, status='pending') == []
 

@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 import aiosqlite
 from shared.async_sqlite_base import (
@@ -36,10 +37,24 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
+from fused_memory.memory_metadata import PARENT_ID_KEY
+from fused_memory.services import related_note_index
 from fused_memory.services.read_rollup import (
     COUNT_READ_SQL,
+    NON_PER_ROW_OPERATION_READ_PREDICATE,
+    PER_ROW_OPERATION_READ_PREDICATE,
     READ_OP_COUNTS_SCHEMA_SQL,
     keeps_read_row,
+)
+from fused_memory.services.rejected_writes import (
+    INSERT_REJECTED_WRITE_SQL,
+    REJECTED_WRITES_SCHEMA_SQL,
+    RejectedWrite,
+    RejectingGate,
+    count_rejected_writes_by_gate_query,
+    decode_rejected_write,
+    encode_rejected_write,
+    select_rejected_writes_query,
 )
 
 logger = logging.getLogger(__name__)
@@ -236,7 +251,8 @@ CREATE INDEX IF NOT EXISTS idx_bo_created ON backend_ops(created_at);
 -- terminal completed/failed rows are aged out by WriteJournal.prune_mem0_intents
 -- (run at startup after recovery); 'dead' rows are preserved for manual replay.
 -- 'retrying' rows (task 7397: a transient provider failure, re-issued at
--- next_attempt_at) keep resolved_at NULL and so are never pruned.
+-- next_attempt_at) keep resolved_at NULL and so are never pruned. A re-issue
+-- calls the Mem0Backend method write_method names (task 7401).
 CREATE TABLE IF NOT EXISTS mem0_intents (
     id TEXT PRIMARY KEY,
     write_op_id TEXT,
@@ -253,16 +269,22 @@ CREATE TABLE IF NOT EXISTS mem0_intents (
     created_at TEXT NOT NULL,
     resolved_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TEXT
+    next_attempt_at TEXT,
+    write_method TEXT NOT NULL DEFAULT 'add'
 );
 CREATE INDEX IF NOT EXISTS idx_mi_status ON mem0_intents(status);
 CREATE INDEX IF NOT EXISTS idx_mi_write_op ON mem0_intents(write_op_id);
 
--- idempotent_ops: client-supplied idempotency keys for mutating task writes
--- (task 2712). client_op_id PRIMARY KEY IS the required unique index, so a
--- retry with the same key records once (INSERT OR IGNORE, first-write-wins)
--- and replays the recorded outcome. CREATE TABLE IF NOT EXISTS runs on every
--- initialize(), so existing DBs gain the table with no ALTER migration.
+-- idempotent_ops: idempotency keys and the outcome each one recorded. Two
+-- writers: mutating task writes under their client-supplied key (task 2712),
+-- and add_memory replay acks keyed 'add_memory:<write key>'
+-- (server/add_memory_replay.py, task 4872). client_op_id PRIMARY KEY IS the
+-- required unique index, so a retry with the same key records once (INSERT OR
+-- IGNORE, first-write-wins; add_memory replay replaces a row older than its
+-- window, because rows are only pruned at startup after
+-- idempotent_ops_retention_days) and replays the recorded outcome. CREATE
+-- TABLE IF NOT EXISTS runs on every initialize(), so existing DBs gain the
+-- table with no ALTER migration.
 CREATE TABLE IF NOT EXISTS idempotent_ops (
     client_op_id TEXT PRIMARY KEY,
     operation TEXT NOT NULL,
@@ -271,9 +293,9 @@ CREATE TABLE IF NOT EXISTS idempotent_ops (
 );
 
 -- referent_findings: the durable half of leaf zeta's diagnosis (task 4984).
--- `_verify_episode_referents` returns its findings in-process and they are then
--- gone, so an episode whose edges were fully diagnosed with no path to repair
--- left nothing a later pass could act on.
+-- `EpisodeIdentityReconciler._verify_episode_referents` returns its findings
+-- in-process and they are then gone, so an episode whose edges were fully
+-- diagnosed with no path to repair left nothing a later pass could act on.
 --
 -- A DIAGNOSIS LOG, NOT A WORK QUEUE. There is deliberately no status/claimed
 -- column: a row records what was TRUE of the graph at one moment, not an
@@ -310,10 +332,42 @@ CREATE INDEX IF NOT EXISTS idx_rf_group_time ON referent_findings(group_id, crea
 """
 
 
-def _prune_batch_sql(horizon_rows: str) -> str:
+KIND_TIME_INDEX = 'idx_wo_kind_time'
+
+#: The read horizon's partial index. ``WriteJournal._migrate`` creates it, not
+#: ``SCHEMA_SQL``, because its WHERE needs the ``kind`` column.
+READ_HORIZON_INDEX = 'idx_wo_read_horizon_time'
+READ_HORIZON_INDEX_SQL = (
+    f'CREATE INDEX {READ_HORIZON_INDEX} ON write_ops(created_at) '
+    f'WHERE {NON_PER_ROW_OPERATION_READ_PREDICATE}'
+)
+
+
+async def _ensure_read_horizon_index(db: aiosqlite.Connection) -> None:
+    """Build ``READ_HORIZON_INDEX`` exactly as ``READ_HORIZON_INDEX_SQL``: its WHERE
+    must equal the read horizon's predicate, or INDEXED BY has no query solution."""
+    rows = list(await db.execute_fetchall(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (READ_HORIZON_INDEX,),
+    ))
+    if rows:
+        built_sql = rows[0][0]
+        if built_sql == READ_HORIZON_INDEX_SQL:
+            return
+        logger.warning(
+            'Migration: rebuilding %s, built as %r instead of %r',
+            READ_HORIZON_INDEX, built_sql, READ_HORIZON_INDEX_SQL,
+        )
+        await db.execute(f'DROP INDEX {READ_HORIZON_INDEX}')
+    started = _monotonic()
+    await db.execute(READ_HORIZON_INDEX_SQL)
+    logger.info('Migration: built %s in %.1f s', READ_HORIZON_INDEX, _monotonic() - started)
+
+
+def _prune_batch_sql(horizon_rows: str, index: str) -> str:
     return (
         'DELETE FROM write_ops WHERE id IN ('
-        'SELECT id FROM write_ops INDEXED BY idx_wo_kind_time '
+        f'SELECT id FROM write_ops INDEXED BY {index} '
         f'WHERE {horizon_rows} AND created_at >= ? AND created_at < ? '
         'ORDER BY created_at LIMIT ?) RETURNING created_at'
     )
@@ -322,12 +376,13 @@ def _prune_batch_sql(horizon_rows: str) -> str:
 #: One batch of ``WriteJournal.prune_write_ops`` per retention horizon, in the
 #: order it drains them: delete the oldest ``LIMIT`` rows of the horizon created
 #: in ``[resume_from, cutoff)`` and return their ``created_at``. Parameters:
-#: ``(resume_from, cutoff, limit)``. Each range-seeks idx_wo_kind_time, and
-#: INDEXED BY pins it, so a missing index errors instead of scanning.
+#: ``(resume_from, cutoff, limit)``. Each range-seeks the index its INDEXED BY
+#: names, so a missing index errors instead of scanning. The read horizon's
+#: partial index holds only that horizon's rows.
 WRITE_OPS_PRUNE_BATCH_SQL: Mapping[str, str] = MappingProxyType({
-    'read': _prune_batch_sql("kind = 'read' AND operation <> 'search'"),
-    'search': _prune_batch_sql("kind = 'read' AND operation = 'search'"),
-    'write': _prune_batch_sql("kind = 'write'"),
+    'read': _prune_batch_sql(NON_PER_ROW_OPERATION_READ_PREDICATE, READ_HORIZON_INDEX),
+    'search': _prune_batch_sql(PER_ROW_OPERATION_READ_PREDICATE, KIND_TIME_INDEX),
+    'write': _prune_batch_sql("kind = 'write'", KIND_TIME_INDEX),
 })
 
 #: One batch of ``WriteJournal.prune_backend_ops``. It takes the same
@@ -374,17 +429,25 @@ LIMIT ?
 
 
 def _backend_result_summary(
-    result_summary: dict | str | None, llm_tokens: LlmTokenUsage | None
+    result_summary: dict | str | None,
+    llm_tokens: LlmTokenUsage | None,
+    llm_tokens_by_model: Mapping[str, LlmTokenUsage] | None = None,
 ) -> dict | str | None:
     """The persisted ``result_summary``: nested under ``result`` beside the
-    ``tokens`` block ``OPERATOR_TELEMETRY_QUERY`` reads, when tokens were measured."""
+    ``tokens`` block ``OPERATOR_TELEMETRY_QUERY`` reads, when tokens were measured.
+    A non-empty per-model split rides in that block as ``by_model``."""
     if llm_tokens is None:
         return result_summary
     if not isinstance(llm_tokens, LlmTokenUsage):
         raise TypeError(
             f'llm_tokens must be an LlmTokenUsage or None, got {type(llm_tokens).__name__}'
         )
-    return {'result': result_summary, 'tokens': llm_tokens.as_journal_dict()}
+    tokens: dict[str, Any] = llm_tokens.as_journal_dict()
+    if llm_tokens_by_model:
+        tokens['by_model'] = {
+            model: usage.as_journal_dict() for model, usage in llm_tokens_by_model.items()
+        }
+    return {'result': result_summary, 'tokens': tokens}
 
 
 @dataclass(frozen=True)
@@ -446,25 +509,147 @@ class Mem0IntentStatus(StrEnum):
     DEAD = 'dead'
 
 
+class Mem0WriteMethod(StrEnum):
+    """Which ``Mem0Backend`` method an intent's write goes through, so a re-issue calls the same one."""
+
+    ADD = 'add'
+    ADD_SYSTEM_RECORD = 'add_system_record'
+
+
 def _schedule_timestamp(moment: datetime) -> str:
     return moment.isoformat(timespec='microseconds')
+
+
+def decode_mem0_intent_metadata(intent: Mapping[str, Any]) -> dict[str, Any]:
+    """The metadata a ``mem0_intents`` row journaled: the one decoder of that column."""
+    return json.loads(intent.get('metadata') or '{}')
+
+
+def decode_mem0_intent_write_method(intent: Mapping[str, Any]) -> Mem0WriteMethod:
+    """The method a ``mem0_intents`` row writes through: the one decoder of that column.
+
+    Raises ``ValueError`` naming an unknown or missing value.
+    """
+    return Mem0WriteMethod(intent.get('write_method'))
+
+
+@dataclass(frozen=True, slots=True)
+class JournaledIntent:
+    """One ``mem0_intents`` row as a receipt reads it: ids, never text.
+
+    ``memory_ids`` is ``None`` when the row named none: not yet landed, or a
+    COMPLETED stamp that could not say what it stored (a backend_op-confirmed
+    reconcile, or a row from before the column existed).
+    """
+
+    status: Mem0IntentStatus
+    memory_ids: tuple[str, ...] | None
+    parent_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Mem0WriteReceipt:
+    """What the journal holds for one write_op_id: every Mem0 intent and its write_ops row."""
+
+    write_op_id: str
+    intents: tuple[JournaledIntent, ...]
+    write_op_logged: bool
+    #: ``None`` when no write_ops row exists.
+    write_op_success: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournaledAdd:
+    """One add intent, as :meth:`WriteJournal.scan_mcp_and_interrupted_adds` reads it.
+
+    The scan returns MCP explicit-category ``add_memory`` adds plus
+    interrupted adds of any source: intents whose write_ops row never landed.
+    """
+
+    rowid: int
+    write_op_id: str
+    project_id: str | None
+    category: str | None
+    created_at: datetime
+    #: Whether the write's write_ops row exists; False marks an interrupted add.
+    write_op_logged: bool
+
+
+#: The receipt read is bounded: a write_op_id carries one intent, or two on
+#: an attach's fallback; more than this is itself a finding the caller sees.
+_RECEIPT_INTENT_CAP = 16
+
+
+class UndecodableJournalRow(ValueError):
+    """A ``mem0_intents`` row a receipt read cannot decode: that row's own fault, not an outage.
+
+    Raised by :meth:`WriteJournal.mem0_receipt` for one row whose status,
+    ``memory_ids`` or metadata does not decode, so a caller can skip that
+    write rather than stop as it would on an unreadable journal. Carries the
+    write_op_id and the decoder's error class name, never the row's text.
+    """
+
+    def __init__(self, write_op_id: str, cause: str) -> None:
+        super().__init__(f'mem0 intent of write_op_id={write_op_id} does not decode ({cause})')
+        self.write_op_id = write_op_id
+        self.cause = cause
+
+
+def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledIntent:
+    try:
+        raw_ids = row['memory_ids']
+        parent = decode_mem0_intent_metadata(row).get(PARENT_ID_KEY)
+        ids = None if raw_ids is None else json.loads(raw_ids)
+        if ids is not None and (
+            not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
+        ):
+            raise TypeError('memory_ids is not a list of str')
+        return JournaledIntent(
+            status=Mem0IntentStatus(row['status']),
+            memory_ids=None if ids is None else tuple(ids),
+            parent_id=parent if isinstance(parent, str) else None,
+        )
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise UndecodableJournalRow(write_op_id, type(exc).__name__) from exc
+
+
+@dataclass(frozen=True)
+class Mem0RetryBacklog:
+    """One project's ``retrying`` Mem0 intents, as ``WriteJournal.get_mem0_retry_backlog`` reads them."""
+
+    project_id: str | None
+    count: int
+    oldest_created_at: datetime
+    max_attempts: int
+
+    def age(self, now: datetime) -> timedelta:
+        return now - self.oldest_created_at
 
 
 class WriteJournal:
     """Two-layer write journal backed by SQLite (WAL mode)."""
 
-    def __init__(self, data_dir: Path | str):
+    def __init__(
+        self,
+        data_dir: Path | str,
+        *,
+        index_clock: related_note_index.IndexClock = related_note_index.index_clock,
+    ):
+        """*index_clock* stamps the related-note index store's rows and incidents (:meth:`related_note_index_store`)."""
         self.data_dir = Path(data_dir)
         self._access: AtomicConnection | None = None
         self._dropped: collections.Counter[str] = collections.Counter()
         self._pruned_below: dict[str, str] = {}
+        self._related_note_index_store = related_note_index.RelatedNoteIndexStore(
+            self._require_access, clock=index_clock,
+        )
 
     @property
     def db_path(self) -> Path:
         return self.data_dir / 'write_journal.db'
 
     async def initialize(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self.data_dir.mkdir, parents=True, exist_ok=True)
         db_path = self.db_path
         conn = await connect_daemon(str(db_path))
         conn.row_factory = aiosqlite.Row
@@ -473,6 +658,8 @@ class WriteJournal:
         async with self._access.write() as db:
             await db.executescript(SCHEMA_SQL)
             await db.executescript(READ_OP_COUNTS_SCHEMA_SQL)
+            await db.executescript(REJECTED_WRITES_SCHEMA_SQL)
+            await db.executescript(related_note_index.RELATED_NOTE_INDEX_SCHEMA_SQL)
         await self._migrate()
         logger.info(f'Write journal initialized at {db_path}')
 
@@ -534,6 +721,10 @@ class WriteJournal:
             raise RuntimeError('WriteJournal not initialized — call initialize() first')
         return self._access
 
+    def related_note_index_store(self) -> related_note_index.RelatedNoteIndexStore:
+        """The related-note index over this journal's connection (``services/related_note_index.py``)."""
+        return self._related_note_index_store
+
     async def _migrate(self) -> None:
         """Add columns introduced after initial schema (idempotent)."""
         async with self._require_access().write() as db:
@@ -578,13 +769,25 @@ class WriteJournal:
             if await add_column_if_missing(db, 'mem0_intents', 'next_attempt_at', 'TEXT'):
                 logger.info('Migration: added next_attempt_at column to mem0_intents')
 
+            if await add_column_if_missing(
+                db, 'mem0_intents', 'write_method', "TEXT NOT NULL DEFAULT 'add'"
+            ):
+                logger.info('Migration: added write_method column to mem0_intents')
+
+            # The ids a COMPLETED stamp landed (task 14596), as a JSON list.
+            # Same O(1), no-backfill stance as terminal_*: an older row's ids
+            # are unknown and stay NULL.
+            if await add_column_if_missing(db, 'mem0_intents', 'memory_ids', 'TEXT'):
+                logger.info('Migration: added memory_ids column to mem0_intents')
+
             # Indexes on new columns (safe after migration ensures columns exist)
             await db.execute(
-                'CREATE INDEX IF NOT EXISTS idx_wo_kind_time ON write_ops(kind, created_at)'
+                f'CREATE INDEX IF NOT EXISTS {KIND_TIME_INDEX} ON write_ops(kind, created_at)'
             )
             await db.execute(
                 'CREATE INDEX IF NOT EXISTS idx_wo_agent_time ON write_ops(agent_id, created_at)'
             )
+            await _ensure_read_horizon_index(db)
 
     async def log_write_op(
         self,
@@ -687,10 +890,11 @@ class WriteJournal:
         error: str | None = None,
         duration_ms: float | None = None,
         llm_tokens: LlmTokenUsage | None = None,
+        llm_tokens_by_model: Mapping[str, LlmTokenUsage] | None = None,
     ) -> None:
         """Log a Layer 2 backend dispatch. Fire-and-forget — never raises."""
         try:
-            summary = _backend_result_summary(result_summary, llm_tokens)
+            summary = _backend_result_summary(result_summary, llm_tokens, llm_tokens_by_model)
             async with self._require_access().write() as db:
                 await db.execute(
                     """INSERT INTO backend_ops
@@ -945,23 +1149,28 @@ class WriteJournal:
         return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
-    # idempotent_ops: client-supplied idempotency keys for mutating task
-    # writes (task 2712 / survey finding D5)
+    # idempotent_ops: idempotency keys for mutating task writes (task 2712 /
+    # survey finding D5) and add_memory replay acks (task 4872)
     # ------------------------------------------------------------------
 
-    async def get_idempotent_result(self, client_op_id: str) -> dict | None:
+    async def get_idempotent_result(
+        self, client_op_id: str, *, recorded_since: datetime | None = None
+    ) -> dict | None:
         """Replay a previously-recorded result for ``client_op_id``.
 
-        Returns the recorded outcome dict on a hit, or ``None`` on a miss.
+        Returns the recorded outcome dict on a hit, or ``None`` on a miss. With
+        ``recorded_since``, a row recorded before that instant is a miss.
         Fails OPEN: any read error logs a warning and returns ``None`` (so a
         rare DB hiccup lets the write proceed rather than wedging it) — the
         journal's never-block discipline.
         """
+        query = 'SELECT result FROM idempotent_ops WHERE client_op_id = ?'
+        params: tuple[str, ...] = (client_op_id,)
+        if recorded_since is not None:
+            query += ' AND created_at >= ?'
+            params += (recorded_since.isoformat(),)
         try:
-            row = await self._require_access().read_one(
-                'SELECT result FROM idempotent_ops WHERE client_op_id = ?',
-                (client_op_id,),
-            )
+            row = await self._require_access().read_one(query, params)
             if row is None:
                 return None
             return json.loads(row[0])
@@ -970,44 +1179,67 @@ class WriteJournal:
             return None
 
     async def record_idempotent_result(
-        self, client_op_id: str, operation: str, result: dict
+        self,
+        client_op_id: str,
+        operation: str,
+        result: dict,
+        *,
+        recorded_at: datetime | None = None,
+        replace_recorded_before: datetime | None = None,
     ) -> None:
         """Record the outcome of a mutating write under ``client_op_id``.
 
-        ``INSERT OR IGNORE`` on the ``client_op_id`` PRIMARY KEY makes the
-        first write win: a duplicate key (a rare concurrent double) is a no-op,
-        never a corruption or an overwrite. Fire-and-forget — logs on failure
-        but never raises (mirrors ``log_write_op``).
+        The row's ``created_at`` is ``recorded_at`` (default: now, UTC). The
+        first write wins on the ``client_op_id`` PRIMARY KEY: a duplicate key
+        (a rare concurrent double) is a no-op, never a corruption or an
+        overwrite — except that a row recorded before
+        ``replace_recorded_before`` is replaced. That expired row is an
+        add_memory replay record whose window has passed
+        (server/add_memory_replay.py). Fire-and-forget — logs on failure but
+        never raises (mirrors ``log_write_op``).
         """
         try:
+            stamp = (recorded_at or datetime.now(UTC)).isoformat()
+            row = (client_op_id, operation, json.dumps(result, default=str), stamp)
             async with self._require_access().write() as db:
-                await db.execute(
-                    """INSERT OR IGNORE INTO idempotent_ops
+                if replace_recorded_before is None:
+                    await db.execute(
+                        """INSERT OR IGNORE INTO idempotent_ops
                        (client_op_id, operation, result, created_at)
                        VALUES (?, ?, ?, ?)""",
-                    (
-                        client_op_id,
-                        operation,
-                        json.dumps(result, default=str),
-                        datetime.now(UTC).isoformat(),
-                    ),
-                )
+                        row,
+                    )
+                else:
+                    await db.execute(
+                        """INSERT INTO idempotent_ops
+                           (client_op_id, operation, result, created_at)
+                           VALUES (?, ?, ?, ?)
+                           ON CONFLICT(client_op_id) DO UPDATE SET
+                               operation = excluded.operation,
+                               result = excluded.result,
+                               created_at = excluded.created_at
+                           WHERE idempotent_ops.created_at < ?""",
+                        (*row, replace_recorded_before.isoformat()),
+                    )
         except Exception as e:
             logger.warning(
                 f'Failed to record idempotent_ops for {client_op_id}: {e}'
             )
 
-    async def prune_idempotent_ops(self, *, older_than_days: float = 7.0) -> int:
+    async def prune_idempotent_ops(self, *, older_than_days: float) -> int:
         """Age out old ``idempotent_ops`` rows past a retention window.
 
         One row accrues per mutating task write (update_task / set_task_status /
-        add_dependency / remove_dependency), so — like ``mem0_intents`` — this
-        table grows without bound if never swept. A client idempotency key only
-        needs to outlive the ambiguous-transport-failure retry window it guards
-        (seconds to minutes; a higher-level retry at most hours), so an
+        add_dependency / remove_dependency) and per add_memory that reached a
+        store (server/add_memory_replay.py), so — like ``mem0_intents`` — this
+        table grows without bound if never swept. A key only needs to outlive
+        the retry window it guards (seconds to minutes for a transport retry;
+        ``WriteJournalConfig.add_memory_replay_window_seconds`` for add_memory,
+        which that config validates to fit inside this horizon), so an
         aggressive TTL is safe: rows whose ``created_at`` is older than
         ``older_than_days`` are deleted and the count returned. Intended to run
-        at startup alongside ``prune_mem0_intents``.
+        at startup alongside ``prune_mem0_intents``. The horizon's home is
+        ``config/schema.py::WriteJournalConfig.idempotent_ops_retention_days``.
 
         Fire-and-forget — logs loudly on failure but never raises, so a prune
         hiccup cannot crash startup (mirrors ``prune_mem0_intents``).
@@ -1050,6 +1282,7 @@ class WriteJournal:
         content: str,
         metadata: dict | None = None,
         payload_digest: str | None,
+        write_method: Mem0WriteMethod,
     ) -> None:
         """Write-ahead a Mem0 write intent.
 
@@ -1069,8 +1302,8 @@ class WriteJournal:
                     """INSERT INTO mem0_intents
                        (id, write_op_id, causation_id, project_id, agent_id,
                         session_id, category, payload_digest, content, metadata,
-                        status, reason, created_at, resolved_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)""",
+                        write_method, status, reason, created_at, resolved_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)""",
                     (
                         intent_id,
                         write_op_id,
@@ -1082,6 +1315,7 @@ class WriteJournal:
                         payload_digest,
                         content,
                         json.dumps(metadata) if metadata else '{}',
+                        write_method.value,
                         datetime.now(UTC).isoformat(),
                     ),
                 )
@@ -1095,34 +1329,101 @@ class WriteJournal:
         reason: str | None = None,
         *,
         expected_status: str | None = None,
+        memory_ids: Sequence[str] | None = None,
     ) -> bool:
         """Stamp a mem0_intent terminal (``completed``|``failed``|``dead``).
 
         With ``expected_status`` the stamp is a compare-and-set: it applies only
         to a row currently in that status. Returns whether a row was updated.
+        ``memory_ids`` records the ids a landing stored (task 14596); ``None``
+        leaves the column NULL, meaning "not named".
+
+        A COMPLETED stamp naming exactly one stored id also indexes the intent's
+        related-note reference (``memory_metadata.RELATED_NOTE``) under that
+        id, in the same transaction, when the reference is scoped to the
+        intent's project (``services/related_note_index.py``). Every landing,
+        a retried one included, resolves here, so the index is keyed on the
+        actual standalone id. The index step runs under a savepoint: a fault in
+        it is rolled back to the savepoint, counted in :meth:`journal_drop_stats`
+        as ``related_note_index`` and logged, and never un-stamps the landing.
 
         Fire-and-forget — logs loudly on failure and returns ``False``, never
         raises.
         """
-        sql = 'UPDATE mem0_intents SET status = ?, reason = ?, resolved_at = ? WHERE id = ?'
+        sql = (
+            'UPDATE mem0_intents SET status = ?, reason = ?, resolved_at = ?, memory_ids = ? '
+            'WHERE id = ?'
+        )
         params: tuple[str | None, ...] = (
             status,
             reason,
             datetime.now(UTC).isoformat(),
+            None if memory_ids is None else json.dumps(list(memory_ids)),
             intent_id,
         )
         if expected_status is not None:
             sql += ' AND status = ?'
             params = (*params, expected_status)
+        index_source_id = (
+            memory_ids[0]
+            if status == Mem0IntentStatus.COMPLETED
+            and memory_ids is not None
+            and len(memory_ids) == 1
+            else None
+        )
         try:
             async with self._require_access().write() as db:
                 cursor = await db.execute(sql, params)
-                return cursor.rowcount == 1
+                resolved = cursor.rowcount == 1
+                if resolved and index_source_id is not None:
+                    await self._index_related_note(db, intent_id, source_id=index_source_id)
+                return resolved
         except Exception as e:
             logger.error(
                 f'Failed to resolve mem0_intent {intent_id} -> {status}: {e}'
             )
             return False
+
+    async def _index_related_note(self, db: aiosqlite.Connection, intent_id: str, *, source_id: str) -> None:
+        """Index the reference a just-completed intent carries, under a savepoint of the resolving transaction.
+
+        A fault in the step is rolled back to the savepoint, counted as a lost
+        ``related_note_index`` row and logged, so the COMPLETED stamp still
+        commits. A failure of the savepoint statements themselves propagates.
+        """
+        await db.execute('SAVEPOINT related_note_index')
+        try:
+            await self._read_and_index_related_note(db, intent_id, source_id=source_id)
+        except Exception as exc:
+            await db.execute('ROLLBACK TO related_note_index')
+            self._dropped['related_note_index'] += 1
+            # Class name only: a message could carry record text.
+            logger.error(
+                'related-note reference not indexed (index fault %s): intent=%s source=%s',
+                type(exc).__name__, intent_id, source_id,
+            )
+        await db.execute('RELEASE related_note_index')
+
+    async def _read_and_index_related_note(
+        self, db: aiosqlite.Connection, intent_id: str, *, source_id: str,
+    ) -> None:
+        cursor = await db.execute(
+            'SELECT metadata, project_id FROM mem0_intents WHERE id = ?', (intent_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return
+        try:
+            metadata = decode_mem0_intent_metadata(dict(row))
+        except ValueError:
+            logger.warning(
+                'related-note reference not indexed (intent metadata does not decode): '
+                'intent=%s source=%s', intent_id, source_id,
+            )
+            return
+        await self._related_note_index_store.index_reference(
+            db, metadata, intent_id=intent_id, source_id=source_id, project_id=row['project_id'],
+        )
 
     async def schedule_mem0_retry(
         self, intent_id: str, *, reason: str, retry_at: datetime
@@ -1165,6 +1466,27 @@ class WriteJournal:
         )
         return [dict(row) for row in rows]
 
+    async def get_mem0_retry_backlog(self) -> list[Mem0RetryBacklog]:
+        """Summarise the ``retrying`` intents per project, ordered by project.
+
+        Raises on a read error: the caller chooses the fallback.
+        """
+        rows = await self._require_access().read_all(
+            'SELECT project_id, COUNT(*), MIN(created_at), MAX(attempts) '
+            'FROM mem0_intents WHERE status = ? '
+            'GROUP BY project_id ORDER BY project_id',
+            (Mem0IntentStatus.RETRYING,),
+        )
+        return [
+            Mem0RetryBacklog(
+                project_id=row[0],
+                count=row[1],
+                oldest_created_at=datetime.fromisoformat(row[2]),
+                max_attempts=row[3],
+            )
+            for row in rows
+        ]
+
     async def count_mem0_intents_by_status(self, *, since: datetime) -> dict[str, int]:
         """Count intents created at or after ``since``, keyed by status in sorted order.
 
@@ -1175,6 +1497,43 @@ class WriteJournal:
             'GROUP BY status ORDER BY status',
             (_schedule_timestamp(since),),
         )
+        return {row[0]: row[1] for row in rows}
+
+    # ------------------------------------------------------------------
+    # rejected_writes: add_memory writes a gate refused (task 4870)
+    # ------------------------------------------------------------------
+
+    async def log_rejected_write(self, rejected: RejectedWrite) -> None:
+        """Record one refused add_memory write, with its full content, metadata and scope.
+
+        Fire-and-forget, like :meth:`log_mem0_intent`: logs at ERROR, naming the
+        gate, and never raises.
+        """
+        try:
+            row = encode_rejected_write(rejected, recorded_at=datetime.now(UTC))
+            async with self._require_access().write() as db:
+                await db.execute(INSERT_REJECTED_WRITE_SQL, row)
+        except Exception as e:
+            logger.error(f'Failed to log rejected_write from gate {rejected.gate.value}: {e}')
+
+    async def get_rejected_writes(
+        self,
+        *,
+        since: datetime,
+        until: datetime | None = None,
+        gate: RejectingGate | None = None,
+    ) -> list[dict]:
+        """Return the refused writes recorded in ``[since, until)``, oldest first, JSON columns decoded."""
+        sql, params = select_rejected_writes_query(since=since, until=until, gate=gate)
+        rows = await self._require_access().read_all(sql, params)
+        return [decode_rejected_write(row) for row in rows]
+
+    async def count_rejected_writes_by_gate(
+        self, *, since: datetime, until: datetime | None = None
+    ) -> dict[str, int]:
+        """Count the refused writes recorded in ``[since, until)``, keyed by gate in sorted order."""
+        sql, params = count_rejected_writes_by_gate_query(since=since, until=until)
+        rows = await self._require_access().read_all(sql, params)
         return {row[0]: row[1] for row in rows}
 
     async def record_terminal_outcome(
@@ -1276,10 +1635,80 @@ class WriteJournal:
             rows = await access.read_all('SELECT * FROM mem0_intents ORDER BY created_at')
         return [dict(row) for row in rows]
 
+    async def mem0_receipt(self, write_op_id: str) -> Mem0WriteReceipt:
+        """Every Mem0 intent journaled under *write_op_id*, and its write_ops row.
+
+        Two bounded reads. Unlike the fire-and-forget writers this RAISES on a
+        read error, so a caller can tell "unknown" from "absent", and raises
+        :class:`UndecodableJournalRow` when one of the rows does not decode.
+        """
+        access = self._require_access()
+        rows = await access.read_all(
+            'SELECT status, memory_ids, metadata FROM mem0_intents '
+            'WHERE write_op_id = ? ORDER BY rowid LIMIT ?',
+            (write_op_id, _RECEIPT_INTENT_CAP),
+        )
+        write_op = await access.read_one(
+            'SELECT success FROM write_ops WHERE id = ?', (write_op_id,),
+        )
+        return Mem0WriteReceipt(
+            write_op_id=write_op_id,
+            intents=tuple(_journaled_intent(write_op_id, dict(row)) for row in rows),
+            write_op_logged=write_op is not None,
+            write_op_success=None if write_op is None else bool(write_op[0]),
+        )
+
+    async def scan_mcp_and_interrupted_adds(
+        self, *, after_rowid: int, created_before: datetime, limit: int,
+    ) -> list[JournaledAdd]:
+        """Up to *limit* MCP explicit-category adds and interrupted adds after *after_rowid*, in rowid order.
+
+        Only ``add``-method intents created before *created_before* whose
+        write_ops row is ``add_memory`` from ``mcp_tool`` with
+        ``category_source`` explicit, or whose write_ops row is absent while
+        the intent names its own project and category. ``journaled_op`` logs
+        the write_ops row only on exit, and neither startup recovery nor the
+        Mem0 retry worker logs one, so a write a process death interrupted
+        has its intent and nothing else; read by its own scope it stays
+        visible to the journal audit as an interrupted write (PRD
+        ``plans/write-triage-shadow-prd.md`` §1: process death is a visible
+        gap). Such an intent cannot show it came from the MCP tool, so a
+        non-MCP add interrupted the same way is read too; its row carries
+        ``write_op_logged`` False. One bounded left join on write_ops by id.
+        Raises on a read error.
+        """
+        rows = await self._require_access().read_all(
+            'SELECT mi.rowid AS rowid, mi.write_op_id, mi.project_id, mi.category, '
+            'mi.created_at, wo.id IS NOT NULL AS write_op_logged '
+            'FROM mem0_intents mi LEFT JOIN write_ops wo ON wo.id = mi.write_op_id '
+            'WHERE mi.rowid > ? AND mi.created_at < ? AND mi.write_method = ? '
+            "AND ((wo.id IS NULL AND mi.project_id IS NOT NULL AND mi.category IS NOT NULL) "
+            "OR (wo.operation = 'add_memory' AND wo.source = 'mcp_tool' "
+            "AND json_extract(wo.params, '$.category_source') = 'explicit')) "
+            'ORDER BY mi.rowid LIMIT ?',
+            (
+                after_rowid,
+                created_before.astimezone(UTC).isoformat(),
+                Mem0WriteMethod.ADD.value,
+                limit,
+            ),
+        )
+        return [
+            JournaledAdd(
+                rowid=row['rowid'],
+                write_op_id=row['write_op_id'],
+                project_id=row['project_id'],
+                category=row['category'],
+                created_at=datetime.fromisoformat(row['created_at']),
+                write_op_logged=bool(row['write_op_logged']),
+            )
+            for row in rows
+        ]
+
     async def prune_mem0_intents(
         self,
         *,
-        older_than_days: float = 30.0,
+        older_than_days: float,
         statuses: tuple[str, ...] = ('completed', 'failed'),
     ) -> int:
         """Age out terminal ``mem0_intents`` past a retention window.
@@ -1291,7 +1720,8 @@ class WriteJournal:
         ``resolved_at`` is older than ``older_than_days``, returning the count
         deleted. Intended to run once at startup (after
         ``MemoryService.recover_mem0_intents``) or from a periodic
-        maintenance task.
+        maintenance task. The horizon's home is
+        ``config/schema.py::WriteJournalConfig.mem0_intents_retention_days``.
 
         ``dead`` is deliberately EXCLUDED from the default ``statuses``: a
         dead-lettered intent carries the full content needed for manual replay
@@ -1393,18 +1823,12 @@ class WriteJournal:
         warmth and on six index b-trees per delete. The deadline is checked
         BETWEEN batches, never mid-batch.
 
-        EACH HORIZON RESUMES WHERE ITS LAST BATCH STOPPED. ``operation`` is not
-        in idx_wo_kind_time, so the read horizon tests ``operation <> 'search'``
-        with a table-row lookup per index entry, and its range holds every kept
-        search row older than the oldest expired read. A batch started from the
-        bottom walks all of them before deleting anything: measured 2026-10-12 on
-        the live journal, 430,040 rows took 9.4 s cold and 0.4-0.6 s warm in one
-        statement the deadline cannot interrupt, against 2 ms from a resume
-        point. ``_pruned_below`` keeps, per horizon, the ``created_at`` below
-        which every matching row is already deleted. It stays true because every
-        ``write_ops`` writer stamps ``created_at`` with the current time, so no
-        row lands behind it. It lives as long as the process, so only the first
-        batch after a start pays the walk, and that runs before READY.
+        EACH HORIZON RESUMES WHERE ITS LAST BATCH STOPPED. The read horizon
+        seeks its own partial index (``READ_HORIZON_INDEX``), so no batch visits a
+        kept search row. ``_pruned_below`` still bounds every batch below: it
+        keeps, per horizon, the ``created_at`` below which every matching row is
+        already deleted. It stays true because every ``write_ops`` writer stamps
+        ``created_at`` with the current time, so no row lands behind it.
 
         WHAT NET PROGRESS REQUIRES, stated so the claim is checkable rather than
         hopeful: rows removed per day (passes per day x rows per pass) must

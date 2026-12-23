@@ -28,6 +28,8 @@ from _fused_memory_tool_surface import (
     denied_fused_memory_tool_names,
     fused_memory_tool_names_mentioned,
 )
+from df_pytest_child_env import workspace_child_env
+from shared import gate_declaration
 from shared.task_metadata import HUMAN_CURATOR_ADJUDICATED_AT_KEY, HUMAN_CURATOR_GATE_KEY
 
 from fused_memory import memory_metadata
@@ -49,6 +51,8 @@ from fused_memory.reconciliation.consolidation_gate import (
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
 )
+
+pytestmark = pytest.mark.medium
 
 
 class TestRenderEndStateBrief:
@@ -84,10 +88,10 @@ class TestRenderEndStateBrief:
         assert 'render_end_state_brief' in consolidation_gate.__all__
         assert 'GATE_METADATA_KEY' in consolidation_gate.__all__
 
-    def test_gate_key_is_composed_from_the_shared_experimental_prefix(self):
-        """Composed, never re-spelled — the CONTESTED_METADATA_KEY precedent."""
-        assert GATE_METADATA_KEY.startswith(memory_metadata.EXPERIMENTAL_KEY_PREFIX)
-        assert GATE_METADATA_KEY != memory_metadata.EXPERIMENTAL_KEY_PREFIX
+    def test_gate_key_is_the_shared_key_under_the_experimental_prefix(self):
+        """shared re-spells the ``x_`` prefix (it cannot import fused_memory); this pins the two."""
+        composed = f'{memory_metadata.EXPERIMENTAL_KEY_PREFIX}recon_consolidation_gate'
+        assert composed == GATE_METADATA_KEY == gate_declaration.CONSOLIDATION_GATE_METADATA_KEY
 
 
 # --------------------------------------------------------------------------- #
@@ -1249,7 +1253,7 @@ class TestUnstampedProbeBudget:
         """A partial probe that said nothing would read as \'no strays\'.  The
         WARNING is the disclosure, and it is emitted HERE — in the one shared
         derivation — so the CLI and the seam cannot disclose differently."""
-        import logging  # noqa: PLC0415
+        import logging
 
         limit = consolidation_gate._UNSTAMPED_PROBE_LIMIT
         strays = self._strays(limit + 1)
@@ -1274,7 +1278,7 @@ class TestUnstampedProbeBudget:
     async def test_under_the_cap_says_nothing(self, caplog):
         """The measured corpus is 2-6 observed members: the common path must
         not emit an operational warning."""
-        import logging  # noqa: PLC0415
+        import logging
 
         with caplog.at_level(logging.WARNING, logger=consolidation_gate.__name__):
             await consolidation_gate.resolve_unstamped_live_ids(
@@ -1375,21 +1379,30 @@ class TestClosureExistsProbe:
         assert 'closure_exists_probe' in consolidation_gate.__all__
 
 
+# The stored curator-gate shape build_consolidation_gate_task writes, without its block:
+# GateDeclaration.is_curator_gate (shared/src/shared/gate_declaration.py) is what arms
+# the closure readers.
+_CURATOR_GATE = {
+    'execution_class': 'operational',
+    'operational_mode': 'gate',
+    'task_kind': 'deterministic',
+    'always_escalates': True,
+}
+
+
 class TestHandrolledMemberEnumeration:
     """The SECOND gap: a gate filed with no `x_recon_consolidation_gate` block
     at all, for which the seam is fully dormant and `set_task_status(done)`
     closes it untouched (task 4747 was filed exactly that way).
 
-    A refusal is NOT available here — `operational_mode == 'gate'` is a
-    GENERIC human-gate marker — so the detector exists to FLAG, and its
+    A refusal is NOT available here — a curator gate without a block is not
+    necessarily a consolidation gate — so the detector exists to FLAG, and its
     precision only has to be good enough for a log line.
     """
 
     @staticmethod
     def _meta(**extra):
-        meta = {'execution_class': 'operational', 'operational_mode': 'gate'}
-        meta.update(extra)
-        return meta
+        return {**_CURATOR_GATE, **extra}
 
     def test_fires_for_the_memory_ids_spelling(self):
         """Gate 3036 — the very gate this module\'s docstring already indicts
@@ -1438,6 +1451,18 @@ class TestHandrolledMemberEnumeration:
     def test_silent_for_non_dict_or_absent_metadata(self, metadata):
         assert consolidation_gate.handrolled_member_enumeration(metadata) is None
 
+    @pytest.mark.parametrize(
+        'metadata',
+        [
+            {'task_kind': 'normal', 'operational_mode': 'gate', 'memory_ids': [_uuid(1)]},
+            {'task_kind': 'deterministic', 'always_escalates': True, 'memory_ids': [_uuid(1)]},
+        ],
+        ids=['dark-factory-2963-stray-gate-mode', 'human-gate-without-gate-mode'],
+    )
+    def test_silent_for_a_task_that_is_not_a_curator_gate(self, metadata):
+        """The mode alone, or the rule alone, is not a curator gate."""
+        assert consolidation_gate.handrolled_member_enumeration(metadata) is None
+
     def test_key_selection_is_deterministic_when_both_are_present(self):
         """Sorted-first, so the warning text is stable across runs."""
         hit = consolidation_gate.handrolled_member_enumeration(
@@ -1471,12 +1496,7 @@ class TestDeclaredGateTopic:
 
     @classmethod
     def _meta(cls, **extra):
-        meta = {
-            'operational_mode': 'gate',
-            GATE_METADATA_KEY: {'topic': cls._GATE_TOPIC},
-        }
-        meta.update(extra)
-        return meta
+        return {**_CURATOR_GATE, GATE_METADATA_KEY: {'topic': cls._GATE_TOPIC}, **extra}
 
     def test_recognises_the_builders_own_output(self):
         spec = build_consolidation_gate_task(topic=self._GATE_TOPIC, rationale='x')
@@ -1490,22 +1510,28 @@ class TestDeclaredGateTopic:
             None,
             ['operational_mode', 'gate'],
             'operational_mode=gate',
-            {GATE_METADATA_KEY: {'topic': _GATE_TOPIC}},
-            {'operational_mode': 'normal', GATE_METADATA_KEY: {'topic': _GATE_TOPIC}},
-            {'operational_mode': 'gate'},
-            {'operational_mode': 'gate', GATE_METADATA_KEY: [_GATE_TOPIC]},
-            {'operational_mode': 'gate', GATE_METADATA_KEY: _GATE_TOPIC},
-            {'operational_mode': 'gate', GATE_METADATA_KEY: {}},
-            {'operational_mode': 'gate', GATE_METADATA_KEY: {'topic': 5}},
-            {'operational_mode': 'gate', GATE_METADATA_KEY: {'topic': 'Not A Slug'}},
-            {'operational_mode': 'gate', GATE_METADATA_KEY: {'topic': ''}},
+            {'task_kind': 'deterministic', 'always_escalates': True,
+             GATE_METADATA_KEY: {'topic': _GATE_TOPIC}},
+            {**_CURATOR_GATE, 'operational_mode': 'normal', GATE_METADATA_KEY: {'topic': _GATE_TOPIC}},
+            {'task_kind': 'normal', 'operational_mode': 'gate',
+             GATE_METADATA_KEY: {'topic': _GATE_TOPIC}},
+            {'operational_mode': 'gate', GATE_METADATA_KEY: {'topic': _GATE_TOPIC}},
+            dict(_CURATOR_GATE),
+            {**_CURATOR_GATE, GATE_METADATA_KEY: [_GATE_TOPIC]},
+            {**_CURATOR_GATE, GATE_METADATA_KEY: _GATE_TOPIC},
+            {**_CURATOR_GATE, GATE_METADATA_KEY: {}},
+            {**_CURATOR_GATE, GATE_METADATA_KEY: {'topic': 5}},
+            {**_CURATOR_GATE, GATE_METADATA_KEY: {'topic': 'Not A Slug'}},
+            {**_CURATOR_GATE, GATE_METADATA_KEY: {'topic': ''}},
         ],
         ids=[
             'none',
             'list',
             'str',
-            'operational-mode-missing',
+            'human-gate-without-gate-mode',
             'operational-mode-not-gate',
+            'dark-factory-2963-stray-gate-mode',
+            'gate-mode-without-the-rule',
             'block-absent',
             'block-is-list',
             'block-is-str',
@@ -1561,7 +1587,8 @@ class TestImportLeafAndSingleHomes:
     @staticmethod
     def _probe(body: str):
         return subprocess.run(
-            [sys.executable, '-c', body], capture_output=True, text=True, timeout=300
+            [sys.executable, '-c', body],
+            capture_output=True, text=True, timeout=300, env=workspace_child_env(),
         )
 
     def test_imports_with_the_interceptor_first(self):

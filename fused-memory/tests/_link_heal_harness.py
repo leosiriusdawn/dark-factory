@@ -15,6 +15,7 @@ in ``FakeMem0.writes`` under its own name, where a test can see it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections import Counter
@@ -45,24 +46,24 @@ from fused_memory.maintenance.link_heal_executor import (
 from fused_memory.maintenance.link_heal_ledger import LinkHealLedger, RunSource
 from fused_memory.maintenance.link_heal_store import (
     CensusFailed,
+    CreatedWindow,
     LinkHealStore,
     ToolCaller,
     text_sha256,
 )
 from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
     ORCHESTRATOR_COMPLETION_SOURCE,
+    PARENT_ID_KEY,
     TRIAGE_CONTESTED_METADATA_KEY,
 )
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.models.scope import Scope
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService, SearchResults
+from fused_memory.services.memory_reads import SearchResults
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 ALL_LINK_HEAL_PREFIXES = ['recon-stage-', 'curator-', 'link-heal-']
@@ -183,11 +184,15 @@ class FakeMem0:
         ]
         return rows[:limit]
 
-    async def linked_ids(self, project_id: str) -> list[str]:
+    async def linked_ids(
+        self, project_id: str, created_in: CreatedWindow | None = None,
+    ) -> list[str]:
         return [
             memory_id
             for (project, memory_id), payload in self.points.items()
-            if project == project_id and payload.get(PARENT_ID_KEY) not in (None, [])
+            if project == project_id
+            and payload.get(PARENT_ID_KEY) not in (None, [])
+            and (created_in is None or created_in.admits(payload))
         ]
 
     def search_results(self, query: str, project_id: str, limit: int) -> SearchResults:
@@ -206,7 +211,9 @@ class FailingCensus:
 
     DETAIL = 'qdrant is down'
 
-    async def linked_ids(self, project_id: str) -> list[str]:
+    async def linked_ids(
+        self, project_id: str, created_in: CreatedWindow | None = None,
+    ) -> list[str]:
         raise CensusFailed(project_id, 'ResponseHandlingException', self.DETAIL)
 
 
@@ -324,7 +331,11 @@ def _mock_graphiti() -> MagicMock:
 
 
 async def build_harness(
-    mock_config: Any, tmp_path: Path, *, metadata_patch_prefixes: list[str],
+    build_memory_service: Any,
+    mock_config: Any,
+    tmp_path: Path,
+    *,
+    metadata_patch_prefixes: list[str],
 ) -> LinkHealHarness:
     """A real MemoryService and MCP server over a fresh :class:`FakeMem0`.
 
@@ -333,19 +344,18 @@ async def build_harness(
     mock_config.mem0_update = Mem0UpdateConfig(
         enabled=True, metadata_patch_allowed_agent_prefixes=list(metadata_patch_prefixes),
     )
-    service = MemoryService(mock_config)
     mem0 = FakeMem0()
-    service.mem0 = mem0  # type: ignore[assignment]
-    service.graphiti = _mock_graphiti()
+    journal_dir = tmp_path / 'journal'
+    journal = WriteJournal(journal_dir)
+    await journal.initialize()
+    service = build_memory_service(
+        mock_config, graphiti=_mock_graphiti(), mem0=mem0, write_journal=journal,
+    )
 
     async def search(query: str, project_id: str, limit: int = 10, **_ignored: Any):
         return mem0.search_results(query, project_id, limit)
 
     service.search = search  # type: ignore[method-assign]
-    journal_dir = tmp_path / 'journal'
-    journal = WriteJournal(journal_dir)
-    await journal.initialize()
-    service.set_write_journal(journal)
     return LinkHealHarness(
         service=service,
         mem0=mem0,
@@ -412,14 +422,16 @@ async def run_corpus_apply(
     limits: RunLimits = DEFAULT_LIMITS,
     filer: EscapeFiler | None = None,
     approved_plan_sha256: str | None = None,
+    projects: Sequence[str] = PROJECTS,
 ) -> RunReport:
-    """``run_apply`` of the corpus-planned heals over the harness's store."""
+    """``run_apply`` of the corpus-planned heals in *projects* over the harness's store."""
     return await run_apply(
         store=harness.store(),
         ledger=ledger,
         limits=limits,
         filer=filer or RecordingFiler(),
         source=RunSource.CORPUS,
+        projects=projects,
         approved_plan_sha256=approved_plan_sha256,
     )
 
@@ -430,14 +442,17 @@ async def run_deterministic_apply(
     *,
     filer: EscapeFiler | None = None,
     approved_plan_sha256: str | None = None,
+    projects: Sequence[str] = PROJECTS,
 ) -> RunReport:
-    """``run_apply`` of the deterministically planned heals over the harness's store."""
+    """``run_apply`` of the deterministically planned heals in *projects* over the
+    harness's store."""
     return await run_apply(
         store=harness.store(),
         ledger=ledger,
         limits=DEFAULT_LIMITS,
         filer=filer or RecordingFiler(),
         source=RunSource.DETERMINISTIC,
+        projects=projects,
         approved_plan_sha256=approved_plan_sha256,
     )
 
@@ -445,6 +460,7 @@ async def run_deterministic_apply(
 Answer = Verdict | AdjudicationFailure
 
 FAKE_ADJUDICATOR_MODEL = 'fake-model'
+FAKE_PROMPT_SHA256 = hashlib.sha256(b'the fake adjudicator prompt').hexdigest()
 
 
 class FakeAdjudicator:
@@ -458,7 +474,12 @@ class FakeAdjudicator:
         answer_for: Callable[[str], Answer],
         *,
         storm: Mapping[str, Any] | None = None,
+        prompt_sha256: str = FAKE_PROMPT_SHA256,
+        invocation_run_id: str | None = None,
     ) -> None:
+        self.model = FAKE_ADJUDICATOR_MODEL
+        self.prompt_sha256 = prompt_sha256
+        self.invocation_run_id = invocation_run_id
         self.calls: list[list[LinkPair]] = []
         self._answer_for = answer_for
         self._storm = storm

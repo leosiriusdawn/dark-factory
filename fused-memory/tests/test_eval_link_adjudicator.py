@@ -9,11 +9,13 @@ fixtures, and feed its report to the readiness gate Γ_A runs.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -24,12 +26,18 @@ from _link_heal_harness import (
     LinkHealHarness,
     build_harness,
 )
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.config_models import UsageCapConfig
+from shared.testing_reserve import fake_tokens, write_reserve_accounts_file
 
-from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.config.schema import FusedMemoryConfig, LinkHealConfig
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure, LinkVerdict
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.server.grouped_read import SIGHTING_KIND
+from fused_memory.memory_metadata import SIGHTING_KIND
+
+pytestmark = pytest.mark.medium
 
 FUSED_MEMORY = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = FUSED_MEMORY / 'scripts' / 'eval_link_adjudicator.py'
@@ -49,6 +57,7 @@ GAMMA_A_REQUIRES = (
 )
 
 ev = load_script_module(SCRIPT_PATH, mod_name='eval_link_adjudicator')
+stats = load_script_module(FUSED_MEMORY / 'scripts' / 'write_triage_stats.py', mod_name='write_triage_stats')
 
 FIGURES = (
     'misfile_recall',
@@ -135,6 +144,13 @@ class TestScoreArm:
             low, high = scored[f'{name}_ci95']
             assert 0.0 <= low <= scored[name] <= high <= 1.0
 
+    def test_each_interval_is_the_unrounded_wilson_bounds_of_its_counts(self):
+        scored = self._scored()
+
+        for name in FIGURES:
+            num, den = scored[f'{name}_num'], scored[f'{name}_den']
+            assert scored[f'{name}_ci95'] == list(stats.wilson_bounds(num / den, den)), name
+
     def test_a_zero_denominator_gives_none_not_zero(self):
         scored = ev.score_arm([_item('a1', T.AGREEING)], [_said('a1', Verdict.SAME)])
 
@@ -145,15 +161,30 @@ class TestScoreArm:
         assert scored['false_detach_rate'] == 0.0
 
 
-class TestWilson95:
-    def test_nine_of_fifteen(self):
-        low, high = ev.wilson95(9, 15)
+def _intervals(node):
+    """Every ``(key, num, den, ci95)`` figure of a report, at any depth."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key.endswith('_ci95'):
+                figure = key.removesuffix('_ci95')
+                yield key, node[f'{figure}_num'], node[f'{figure}_den'], value
+            yield from _intervals(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _intervals(value)
 
-        assert low == pytest.approx(0.357, abs=1e-3)
-        assert high == pytest.approx(0.802, abs=1e-3)
 
-    def test_no_trials_is_none(self):
-        assert ev.wilson95(0, 0) is None
+class TestCommittedReports:
+    @pytest.mark.parametrize(
+        'report', ['link_adjudicator_report.json', 'link_adjudicator_report_triage.json'],
+    )
+    def test_every_interval_is_the_wilson_bounds_of_its_own_counts(self, report):
+        figures = list(_intervals(json.loads((FUSED_MEMORY / 'calibration' / report).read_text())))
+
+        assert figures
+        for key, num, den, ci95 in figures:
+            expected = None if den == 0 else list(stats.wilson_bounds(num / den, den))
+            assert ci95 == expected, (key, num, den)
 
 
 class TestKindAgreement:
@@ -323,9 +354,9 @@ class TestBuildReport:
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
+async def harness(build_memory_service, mock_config, tmp_path):
     built = await build_harness(
-        mock_config, tmp_path, metadata_patch_prefixes=ALL_LINK_HEAL_PREFIXES,
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=ALL_LINK_HEAL_PREFIXES,
     )
     yield built
     await built.journal.close()
@@ -486,6 +517,91 @@ class TestTriageModeRefusesMalformedInput:
         assert code == 2
         assert named in capsys.readouterr().err
         assert not out.exists()
+
+
+POOL_ACCOUNTS = ('max-t',)
+
+
+def _pool_config(tmp_path: Path) -> FusedMemoryConfig:
+    """A config whose usage_cap is a one-account test roster, its shards one pair each."""
+    roster = write_reserve_accounts_file(tmp_path, POOL_ACCOUNTS, block=None)
+    return FusedMemoryConfig().model_copy(update={
+        'usage_cap': UsageCapConfig(accounts_file=str(roster)),
+        'link_heal': LinkHealConfig(shard_size=1),
+    })
+
+
+def _triage_argv(arms: str, out: Path) -> list[str]:
+    return [
+        '--corpus', str(TRIAGE_VERDICTS), '--pairs', str(TRIAGE_PAIRS),
+        '--arms', arms, '--out', str(out),
+    ]
+
+
+class TestTheAccountPool:
+    """A real arm is scored on the fleet account pool, never the host login (task 10768)."""
+
+    @pytest.mark.asyncio
+    async def test_a_real_arm_is_scored_on_the_pool(self, monkeypatch, tmp_path, capsys):
+        for name, token in fake_tokens(POOL_ACCOUNTS).items():
+            monkeypatch.setenv(name, token)
+        mock = AsyncMock(return_value=AgentResult(success=True, output='', structured_output={
+            'verdicts': [{'id': 'p1', 'verdict': 'SAME', 'reason': 'r'}],
+        }))
+        config = _pool_config(tmp_path)
+        out = tmp_path / 'report.json'
+
+        code = await ev.run(_triage_argv('sonnet', out), ev.EvalEnv(
+            config_loader=lambda _path: config,
+            # The production ask_for, with only the CLI subprocess replaced.
+            ask_for=functools.partial(
+                ev.default_ask_for, invoke=functools.partial(invoke_with_cap_retry, invoke_fn=mock),
+            ),
+        ))
+
+        assert code == 0
+        capsys.readouterr()
+        assert [row['arm'] for row in json.loads(out.read_text())['arms']] == ['sonnet']
+        assert mock.await_args_list
+        assert {call.kwargs.get('oauth_token') for call in mock.await_args_list} == {
+            'fake-token-max-t',
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_fake_only_run_opens_no_pool(self, monkeypatch, tmp_path, capsys):
+        for name in fake_tokens(POOL_ACCOUNTS):
+            monkeypatch.delenv(name, raising=False)
+        config = _pool_config(tmp_path)
+        out = tmp_path / 'report.json'
+
+        code = await ev.run(_triage_argv('fake', out), ev.EvalEnv(config_loader=lambda _path: config))
+
+        assert code == 0
+        capsys.readouterr()
+        assert out.exists()
+
+    @pytest.mark.asyncio
+    async def test_no_pool_account_refuses_a_real_arm(self, monkeypatch, tmp_path, capsys):
+        for name in fake_tokens(POOL_ACCOUNTS):
+            monkeypatch.delenv(name, raising=False)
+        config = _pool_config(tmp_path)
+        out = tmp_path / 'report.json'
+        asked: list[str] = []
+
+        def ask_for(arm, _gate):
+            asked.append(arm)
+            raise AssertionError(f'arm {arm} was asked for an asker without a pool')
+
+        code = await ev.run(
+            _triage_argv('sonnet', out), ev.EvalEnv(config_loader=lambda _path: config, ask_for=ask_for),
+        )
+
+        err = capsys.readouterr().err
+        assert code == 2
+        assert 'eval_link_adjudicator refused' in err
+        assert 'max-t' in err
+        assert not out.exists()
+        assert asked == []
 
 
 class TestArmsArgument:

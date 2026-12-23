@@ -11,11 +11,24 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _filing_tools import call_info
+from _resolve_issue_call import call_resolve_issue
+from _submit_callers import record_submit_callers
+from fastmcp import FastMCP
+from shared.escalation_layout import archive_dir_for_date
 
-from escalation.action_effects import WORKFLOW_NONE, TaskEffect, effect_for
-from escalation.archive import archive_dir_for_date
-from escalation.models import KNOWN_SEVERITIES, NOTE_TO_FILE_CLASS, Escalation
-from escalation.queue import EscalationQueue, ResolveOutcome, iter_all_escalation_paths
+from escalation.action_effects import WORKFLOW_NONE, effect_for
+from escalation.categories import EscalationCategory
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingPolicy,
+    NotedToFile,
+    TaskSubject,
+)
+from escalation.models import KNOWN_SEVERITIES, NOTE_TO_FILE_CLASS, Escalation, ResolutionEvent
+from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
+from escalation.queue import EscalationQueue, ResolveOutcome
+from escalation.scan import iter_all_escalation_paths
 from escalation.server import create_server
 
 CLAIMANT = 'run-1/sess-1/pid=7'
@@ -92,7 +105,7 @@ class TestFlagAndClassArePaired:
     def test_a_mismatched_pair_is_refused_before_writing(
         self, queue: EscalationQueue, note_to_file: bool, resolution_class: str | None,
     ):
-        resolved: list[Escalation] = []
+        resolved: list[ResolutionEvent] = []
         queue.set_resolve_callback(resolved.append)
         record = _note(note_to_file=note_to_file)
 
@@ -107,7 +120,7 @@ class TestFlagAndClassArePaired:
         assert resolved == []
 
 
-def _server(queue: EscalationQueue, *, status: str | None = 'in-progress') -> tuple[object, AsyncMock]:
+def _server(queue: EscalationQueue, *, status: str | None = 'in-progress') -> tuple[FastMCP, AsyncMock]:
     status_lookup = AsyncMock(return_value=status)
     server = create_server(
         queue,
@@ -121,12 +134,6 @@ def _server(queue: EscalationQueue, *, status: str | None = 'in-progress') -> tu
 async def _file_note(queue: EscalationQueue, **overrides: Any) -> dict[str, Any]:
     server, _ = _server(queue)
     return await call_info(server, **{**_NOTE_FILING, **overrides})
-
-
-async def _resolve_issue(server, escalation_id: str, **kw: Any) -> dict[str, Any]:
-    """``resolve_issue`` is a SYNC tool, so ``tool.fn`` returns directly."""
-    tool = await server.get_tool('resolve_issue')
-    return tool.fn(escalation_id, **kw)
 
 
 def _stored_bytes(queue: EscalationQueue, esc_id: str) -> bytes:
@@ -147,7 +154,7 @@ class TestEveryStampSiteRefusesAnUnpairedClass:
     before anything is written."""
 
     def test_resolve_refuses_the_class_on_a_pending_ordinary_record(self, queue):
-        resolved: list[Escalation] = []
+        resolved: list[ResolutionEvent] = []
         queue.set_resolve_callback(resolved.append)
         queue.submit(_note(note_to_file=False))
         before = _stored_bytes(queue, 'esc-5751-1')
@@ -199,13 +206,13 @@ class TestEveryStampSiteRefusesAnUnpairedClass:
     @pytest.mark.asyncio
     async def test_resolve_issue_refuses_the_class_on_an_ordinary_record(self, queue):
         server, _ = _server(queue)
-        resolved: list[Escalation] = []
+        resolved: list[ResolutionEvent] = []
         queue.set_resolve_callback(resolved.append)
         queue.submit(_note(note_to_file=False))
         before = _stored_bytes(queue, 'esc-5751-1')
 
-        result = await _resolve_issue(
-            server, 'esc-5751-1', resolution='r', action='close_only',
+        result = await call_resolve_issue(
+            server, escalation_id='esc-5751-1', resolution='r', action='close_only',
             resolved_by='interactive', resolution_class=NOTE_TO_FILE_CLASS,
         )
 
@@ -221,8 +228,8 @@ class TestEveryStampSiteRefusesAnUnpairedClass:
         before = _stored_bytes(queue, note['id'])
         server, _ = _server(queue)
 
-        result = await _resolve_issue(
-            server, note['id'], resolution='r', action='close_only', resolution_class='actionable',
+        result = await call_resolve_issue(
+            server, escalation_id=note['id'], resolution='r', action='close_only', resolution_class='actionable',
         )
 
         assert result['code'] == 'invalid_resolution_class'
@@ -273,15 +280,19 @@ class TestNeverPending:
 class TestNoTaskEffect:
     @pytest.mark.asyncio
     async def test_resolve_callback_sees_a_no_effect_action(self, queue):
-        seen: list[Escalation] = []
+        seen: list[ResolutionEvent] = []
         queue.set_resolve_callback(seen.append)
 
         await _file_note(queue)
 
         assert len(seen) == 1
-        (rec,) = seen
+        (event,) = seen
+        rec = event.record
         assert rec.resolution_action == 'close_only'
-        assert effect_for(rec.resolution_action, rec.level, rec.category) == TaskEffect(None, WORKFLOW_NONE)
+        effect = effect_for(rec.resolution_action, rec.level, rec.category)
+        assert effect is not None
+        assert effect.target_status is None
+        assert effect.workflow_disposition == WORKFLOW_NONE
 
 
 class TestIdentityKept:
@@ -384,3 +395,48 @@ class TestEvalLaneStillWins:
         assert record.resolved_by == 'escalation-eval-lane-containment'
         assert record.resolution_class == NOTE_TO_FILE_CLASS
         assert queue.get_pending() == []
+
+
+def _note_draft(*, severity: str = 'info') -> EscalationDraft:
+    return EscalationDraft(
+        subject=TaskSubject('5751'),
+        agent_role='implementer',
+        severity=severity,
+        category=EscalationCategory.DESIGN_CONCERN,
+        summary='deviated from step-4: kept the helper private',
+        note_to_file=True,
+    )
+
+
+class TestInProcessNoteFiler:
+    """An in-process note to file goes through the one filing door (S1 beta)."""
+
+    def test_the_filer_writes_the_note_archived_resolved_close_only(self, queue, monkeypatch):
+        callers = record_submit_callers(monkeypatch)
+
+        outcome = EscalationFiler(queue).file_blocking(_note_draft(), FilingPolicy.none(level=0))
+
+        assert isinstance(outcome, NotedToFile)
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.status == 'resolved'
+        assert record.resolution_class == NOTE_TO_FILE_CLASS
+        assert record.resolution == NOTE_TO_FILE_RESOLUTION
+        assert record.resolved_by == NOTE_TO_FILE_RESOLVER
+        assert record.resolution_action == 'close_only'
+        assert record.resolved_at is not None
+        archived = archive_dir_for_date(queue.queue_dir, record.resolved_at) / f'{record.id}.json'
+        assert archived.is_file()
+        assert queue.get_pending() == []
+        assert callers == ['escalation.filing']
+
+    @pytest.mark.parametrize('severity', sorted(KNOWN_SEVERITIES - {'info'}))
+    def test_a_non_info_note_is_refused_and_writes_nothing(self, queue, monkeypatch, severity):
+        callers = record_submit_callers(monkeypatch)
+        before = sorted(queue.queue_dir.rglob('*'))
+
+        with pytest.raises(ValueError, match='note_to_file=True requires severity=info'):
+            EscalationFiler(queue).file_blocking(_note_draft(severity=severity), FilingPolicy.none(level=0))
+
+        assert callers == []
+        assert sorted(queue.queue_dir.rglob('*')) == before

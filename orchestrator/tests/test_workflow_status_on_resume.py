@@ -19,12 +19,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
     FakeScheduler,
     _make_resolving_steward,
     _make_status_setting_steward,
+    built_prompt,
     fixed_prompt,
     same_module_siblings,
 )
@@ -32,10 +34,17 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.scheduler import BlastRadiusResult, TaskAssignment, files_to_modules
+from orchestrator.scope_drift import (
+    ScopeBoundary,
+    ScopeDriftReason,
+    ScopeRequest,
+    build_scope_drift_report,
+)
 from orchestrator.workflow import (
     IMPLEMENTER,
     TaskWorkflow,
@@ -43,7 +52,9 @@ from orchestrator.workflow import (
     WorkflowState,
     _PriorImplStatus,
 )
-from orchestrator.workflow_types import StewardResolved
+from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures (kept local — these tests don't share runtime with test_workflow_e2e)
@@ -52,19 +63,7 @@ from orchestrator.workflow_types import StewardResolved
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
-    return repo
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'lib.py').write_text('def greet(name): return name\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+    return seed_repo(tmp_path / 'repo', LIB_FUNCTION_SEED)
 
 
 @pytest.fixture
@@ -151,6 +150,7 @@ def _build_workflow(
     *,
     scheduler: FakeScheduler | None = None,
     steward_factory: type | None = None,
+    escalation_event: asyncio.Event | None = None,
 ) -> tuple[TaskWorkflow, FakeScheduler]:
     """Wire a TaskWorkflow with all fakes for these tests.
 
@@ -168,6 +168,7 @@ def _build_workflow(
         escalation_queue=queue,
         initial_plan=dict(PLAN),
         steward_factory=steward_factory,
+        escalation_event=escalation_event,
     )
     # Pre-set worktree so run() goes through the eval-mode external path.
     # _worktree_external is then set to True inside run() — MERGE block is
@@ -209,8 +210,41 @@ def _make_evrl_returner(returns: list[WorkflowOutcome]):
     return mock, state
 
 
+def _stub_resume_loop(workflow: TaskWorkflow, evrl_mock: AsyncMock) -> AsyncMock:
+    """Drive *workflow*'s verify/review loop with *evrl_mock*; return the succeeding invoke mock."""
+    workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
+    invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
+    workflow._invoke = invoke_mock  # type: ignore[method-assign]
+    return invoke_mock
+
+
+class _EntryScanSignallingQueue(EscalationQueue):
+    """An EscalationQueue that reports its next scan of resolved records, which a wait makes at entry."""
+
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self._resolved_scan_waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+
+    def next_resolved_scan(self) -> asyncio.Event:
+        scanned = asyncio.Event()
+        self._resolved_scan_waiter = (asyncio.get_running_loop(), scanned)
+        return scanned
+
+    def get_by_task(
+        self, task_id: str, status: str | None = None, level: int | None = None,
+        agent_role: str | None = None,
+    ) -> list[Escalation]:
+        found = super().get_by_task(task_id, status, level, agent_role)
+        waiter = self._resolved_scan_waiter
+        if status == 'resolved' and waiter is not None:
+            self._resolved_scan_waiter = None
+            loop, scanned = waiter
+            loop.call_soon_threadsafe(scanned.set)
+        return found
+
+
 def _make_granting_steward(
-    queue: EscalationQueue, task_id: str, granted_files: list[str],
+    queue: EscalationQueue, task_id: str, granted_files: list[str], *, during_the_wait: bool = False,
 ) -> type:
     """Return a steward class that resolves pending L0s with a structured
     ``granted_files`` scope-expansion grant (task 2505).
@@ -219,12 +253,18 @@ def _make_granting_steward(
     grant through ``queue.resolve(..., granted_files=granted_files)`` so the
     resume loop's ``_collect_granted_files``/``_set_task_scope`` consumption
     can be exercised end-to-end via ``workflow.run()``.
+
+    By default it resolves inside ``start()``, before the wait records which
+    rulings are this round's. *during_the_wait* resolves once the wait's entry
+    scan of resolved records has run, as a live steward does, so the grant
+    answers this round; it needs an ``_EntryScanSignallingQueue``.
     """
 
     class _FakeSteward:
-        def __init__(self, wt_path, cfg_dir):  # noqa: ARG002
+        def __init__(self, wt_path, cfg_dir):
             self._outcome_channel = None
             self._wip_probe = None
+            self._resolving: asyncio.Task | None = None
 
         def set_outcome_channel(self, channel) -> None:
             self._outcome_channel = channel
@@ -233,6 +273,18 @@ def _make_granting_steward(
             self._wip_probe = probe
 
         async def start(self) -> None:
+            if during_the_wait:
+                assert isinstance(queue, _EntryScanSignallingQueue), 'during_the_wait needs an _EntryScanSignallingQueue'
+                entry_scanned = queue.next_resolved_scan()
+                self._resolving = asyncio.create_task(self._resolve_after(entry_scanned))
+            else:
+                self._resolve()
+
+        async def _resolve_after(self, entry_scanned: asyncio.Event) -> None:
+            await entry_scanned.wait()
+            self._resolve()
+
+        def _resolve(self) -> None:
             pending = queue.get_by_task(task_id, status='pending', level=0)
             assert pending, 'expected at least one pending L0 escalation to resolve'
             for esc in pending:
@@ -240,13 +292,15 @@ def _make_granting_steward(
                     esc.id, 'Granted scope expansion',
                     resolved_by='fake-steward', granted_files=granted_files,
                 )
-            if self._outcome_channel is not None:
-                self._outcome_channel.put_nowait(
-                    StewardResolved(resolution_text='Granted scope expansion'),
-                )
+                if self._outcome_channel is not None:
+                    self._outcome_channel.put_nowait(PublishedStewardOutcome(
+                        esc.id,
+                        StewardResolved(resolution_text='Granted scope expansion'),
+                    ))
 
         async def stop(self) -> None:
-            pass
+            if self._resolving is not None:
+                self._resolving.cancel()
 
     return _FakeSteward
 
@@ -283,9 +337,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -327,9 +379,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -359,9 +409,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -397,9 +445,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -441,7 +487,9 @@ class TestStatusPreservationOnResume:
         workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
         rendered: list[str] = []
 
-        async def build_resume_prompt(task, plan, escalation_summary, resolution, worktree=None):
+        async def build_resume_prompt(
+            task, plan, escalation_summary, resolution, worktree=None, scope_drift=None,
+        ):
             rendered.append(plan.get('analysis'))
             return 'Resume'
 
@@ -496,9 +544,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -542,9 +588,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -568,6 +612,154 @@ class TestStatusPreservationOnResume:
         assert getattr(role, 'name', '') == 'implementer', (
             f'Resume invocation must use IMPLEMENTER role; got {role!r}'
         )
+
+    async def test_scope_violation_resume_does_not_fold_back_a_dropped_grant(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """A file an OLDER resolved record granted and the plan has since dropped stays dropped (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        older = _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        queue.resolve(older, 'Granted', resolved_by='steward', granted_files=['gone.py'])
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['new.py']),
+        )
+        workflow.initial_plan = {
+            **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],
+        }
+        evrl_mock, _state = _make_evrl_returner([WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE])
+        _stub_resume_loop(workflow, evrl_mock)
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert 'new.py' in workflow.plan['files']
+        assert 'gone.py' not in workflow.plan['files']
+        assert not any(
+            'gone.py' in (persist_files or [])
+            for _current, _needed, persist_files in scheduler.blast_radius_calls
+        ), scheduler.blast_radius_calls
+
+    async def test_scope_violation_resume_regrant_of_a_dropped_file_lands(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """This round's ruling is newer than any drop on disk, so its re-grant of a dropped file lands (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = _EntryScanSignallingQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        resolved = asyncio.Event()
+        queue.set_resolve_callback(lambda _esc: resolved.set())
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(
+                queue, task_assignment.task_id, ['gone.py'], during_the_wait=True,
+            ),
+            escalation_event=resolved,
+        )
+        workflow.initial_plan = {
+            **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],
+        }
+        evrl_mock, _state = _make_evrl_returner([WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE])
+        _stub_resume_loop(workflow, evrl_mock)
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert 'gone.py' in workflow.plan['files']
+        assert workflow.artifacts is not None
+        on_disk = workflow.artifacts.read_plan()
+        assert 'gone.py' in on_disk['files']
+        assert 'gone.py' not in [entry.get('path') for entry in on_disk.get('dropped_files') or []]
+
+    async def test_regrant_of_a_dropped_file_lands_when_resolved_before_the_wait(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """The record that ended the round answers it even when resolved before the wait's entry scan (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['gone.py']),
+        )
+        workflow.initial_plan = {
+            **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],
+        }
+        evrl_mock, _state = _make_evrl_returner([WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE])
+        _stub_resume_loop(workflow, evrl_mock)
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert workflow.artifacts is not None
+        on_disk = workflow.artifacts.read_plan()
+        assert 'gone.py' in on_disk['files']
+        assert 'gone.py' in workflow.plan['files']
+
+    async def test_resume_implementer_sees_a_grant_already_folded_on_disk(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """A grant the harness already wrote to plan.json reaches the resumed turn's files though no widen is due (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['new.py']),
+        )
+        outcomes = [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE]
+
+        async def harness_folds_on_disk_then_escalate() -> WorkflowOutcome:
+            if outcomes[0] is WorkflowOutcome.ESCALATED:
+                assert workflow.artifacts is not None
+                on_disk = workflow.artifacts.read_plan()
+                on_disk['files'] = [*on_disk['files'], 'new.py']
+                workflow.artifacts.write_plan(on_disk)
+            return outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+
+        invoke_mock = _stub_resume_loop(workflow, AsyncMock(side_effect=harness_folds_on_disk_then_escalate))
+        files_at_resume: list[list[str]] = []
+        invoke_mock.side_effect = lambda *_a, **_k: (
+            files_at_resume.append(list(workflow.plan['files'])) or AgentResult(success=True, output='')
+        )
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert files_at_resume and 'new.py' in files_at_resume[0]
+
+    async def test_scope_violation_resume_does_not_write_back_a_stale_in_memory_file(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """The fold widens plan.json as it is on disk, not a stale in-memory copy (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['new.py']),
+        )
+        workflow.initial_plan = {**dict(PLAN), 'files': [*PLAN['files'], 'gone.py']}
+        drop = {'path': 'gone.py', 'reason': 'dropped during the last implementer turn'}
+        outcomes = [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE]
+
+        async def drop_on_disk_then_escalate() -> WorkflowOutcome:
+            if outcomes[0] is WorkflowOutcome.ESCALATED:
+                assert workflow.artifacts is not None
+                on_disk = workflow.artifacts.read_plan()
+                on_disk['files'] = [path for path in on_disk['files'] if path != 'gone.py']
+                on_disk['dropped_files'] = [drop]
+                workflow.artifacts.write_plan(on_disk)
+                assert 'gone.py' in workflow.plan['files']
+            return outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+
+        _stub_resume_loop(workflow, AsyncMock(side_effect=drop_on_disk_then_escalate))
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert workflow.artifacts is not None
+        on_disk = workflow.artifacts.read_plan()
+        assert 'new.py' in on_disk['files']
+        assert 'gone.py' not in on_disk['files']
+        assert on_disk['dropped_files'] == [drop]
 
     async def test_resume_consumes_same_module_grant(
         self, config, git_ops, task_assignment, tmp_path,
@@ -613,9 +805,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -680,9 +870,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         report = await workflow.run()
 
@@ -698,6 +886,109 @@ class TestStatusPreservationOnResume:
             'Implementer must NOT be resumed while the granted file lock '
             'is held by a sibling task.'
         )
+
+    async def test_a_scope_request_filed_by_the_resumed_implementer_is_applied(
+        self, config, git_ops, task_assignment, tmp_path, monkeypatch,
+    ):
+        """The escalation resume is an implementer session, so it ends at a
+        scope-request boundary like an execute iteration does (task 3090).
+
+        Without it, a request the resumed implementer files is left in
+        scope_requests.json and the reported file is edited unlocked.
+        """
+        wt_info = await git_ops.create_worktree(task_assignment.task_id)
+        wt = wt_info.path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_resolving_steward(
+                queue, task_assignment.task_id,
+            ),
+        )
+        evrl_mock, _state = _make_evrl_returner(
+            [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
+        )
+        monkeypatch.setattr(workflow, '_execute_verify_review_loop', evrl_mock)
+        invocations = 0
+
+        async def resumed_implementer(*_args, **_kwargs) -> AgentResult:
+            nonlocal invocations
+            invocations += 1
+            if invocations == 1:
+                assert workflow.artifacts is not None
+                workflow.artifacts.write_scope_request(
+                    ScopeRequest('new.py', 'plan omitted it'),
+                )
+            return AgentResult(success=True, output='')
+
+        invoke_mock = AsyncMock(side_effect=resumed_implementer)
+        monkeypatch.setattr(workflow, '_invoke', invoke_mock)
+
+        outcome = (await workflow.run()).outcome
+
+        assert outcome == WorkflowOutcome.DONE
+        role = invoke_mock.await_args_list[0].args[0]
+        assert getattr(role, 'name', '') == 'implementer'
+        assert workflow.artifacts is not None
+        assert 'new.py' in workflow.artifacts.read_plan()['files']
+        assert len(scheduler.acquire_uncontested_calls) == 1
+        assert scheduler.acquire_uncontested_calls[0][2] == ScopeDriftReason.IMPLEMENT_SCOPE_EXPANDED
+        assert workflow.artifacts.read_scope_requests() == ()
+
+    async def test_a_brief_a_prior_dispatch_left_waiting_reaches_the_resumed_implementer(
+        self, config, git_ops, task_assignment, tmp_path, monkeypatch,
+    ):
+        """A contested scope-drift report no writer received outlives its dispatch (task 3090).
+
+        It waits in the task root, so this dispatch's first writer session is
+        briefed with it, and having taken a turn, consumes it.
+        """
+        wt = await _make_advanced_worktree(git_ops, task_assignment.task_id)
+        left_waiting = build_scope_drift_report(
+            ['held.py'], [Blocker('held.py', '777', BlockerKind.HELD)],
+            lock_depth=config.lock_depth, boundary=ScopeBoundary.EXECUTE,
+            role='implementer', iteration=1, task_id=task_assignment.task_id,
+        )
+        # This harness runs the eval-mode external-worktree path, whose task
+        # root is its lane root (workflow.py::TaskWorkflow._artifact_roots).
+        lane_root = TaskArtifacts.for_task(wt, task_assignment.task_id).lane_root
+        prior_dispatch = TaskArtifacts(wt, meta_root=lane_root, task_root=lane_root)
+        lane_root.mkdir(parents=True, exist_ok=True)
+        prior_dispatch.write_scope_drift_brief(left_waiting)
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id)
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_resolving_steward(
+                queue, task_assignment.task_id,
+            ),
+        )
+        evrl_mock, _state = _make_evrl_returner(
+            [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
+        )
+        monkeypatch.setattr(workflow, '_execute_verify_review_loop', evrl_mock)
+        briefed: list[object] = []
+
+        async def build_resume_prompt(
+            task, plan, escalation_summary, resolution, worktree=None, scope_drift=None,
+        ):
+            briefed.append(scope_drift)
+            return 'Resume'
+
+        monkeypatch.setattr(workflow.briefing, 'build_resume_prompt', build_resume_prompt)
+
+        async def invoke_taking_a_turn(role, build_prompt, cwd, output_schema=None):
+            await build_prompt()
+            return AgentResult(success=True, output='', turns=2)
+
+        monkeypatch.setattr(workflow, '_invoke', invoke_taking_a_turn)
+
+        outcome = (await workflow.run()).outcome
+
+        assert outcome == WorkflowOutcome.DONE
+        assert briefed == [left_waiting]
+        assert prior_dispatch.read_scope_drift_brief() is None
 
     async def test_already_on_main_short_circuit_runs_before_status_check(
         self, config, git_ops, task_assignment, tmp_path,
@@ -742,16 +1033,16 @@ class TestStatusPreservationOnResume:
         workflow._has_prior_implementation = MagicMock(  # type: ignore[method-assign]
             return_value=_PriorImplStatus(
                 has_work=True,
-                entries=[{'agent': 'implementer', 'steps_completed': ['step-1']}],
+                entries=[ImplementerIteration(
+                    iteration=1, steps_completed=('step-1',), summary='step-1',
+                )],
                 base_commit='base',
             ),
         )
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -794,6 +1085,7 @@ class TestSetTaskScope:
         plan = dict(PLAN)
         plan['files'] = ['lib.py']
         workflow.artifacts.write_plan(plan)
+        workflow.artifacts.confirm_injected_plan()
         workflow.artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = workflow.artifacts.read_plan()
         return workflow, scheduler
@@ -884,6 +1176,7 @@ class TestSetTaskScope:
         plan = dict(PLAN)
         plan['files'] = [f1]
         workflow.artifacts.write_plan(plan)
+        workflow.artifacts.confirm_injected_plan()
         workflow.artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = workflow.artifacts.read_plan()
         workflow.modules = files_to_modules([f1], config.lock_depth)
@@ -1185,42 +1478,6 @@ class TestCheckScopeInvariant:
         assert esc.severity == 'blocking', 'PRD D11 keeps the gate'
         assert esc.category == 'infra_issue', 'PRD D11 keeps the gate'
 
-    async def test_divergence_escalation_still_matches_orphan_reaper_predicate(
-        self, config, git_ops, task_assignment, tmp_path,
-    ):
-        """Coupling pin (guards step-4's edit of the submission site): the
-        record filed by the unsafe-direction path must still match
-        ``harness._is_scope_divergence_orphan``, which discriminates the
-        whole plan.files/metadata.files divergence class on the summary
-        substring 'plan.files/metadata.files divergence detected'
-        (harness.py:696-722, documented there as the unique robust
-        discriminator). Without this pin a future summary re-word would
-        silently break the orphan-L0 reaper's handling of this class. This
-        test passes on the base branch by construction — a deliberate
-        characterization guard added while the submission site is in flux —
-        and must stay green through step-4.
-        """
-        from orchestrator.harness import _is_scope_divergence_orphan
-
-        plan_files = ['a.py', 'b.py']
-        metadata_files = ['a.py']
-        workflow, scheduler, queue = self._arrange(
-            config, git_ops, task_assignment, tmp_path, plan_files, metadata_files,
-        )
-
-        await workflow._check_scope_invariant()
-
-        pending = queue.get_by_task(task_assignment.task_id, status='pending')
-        infra_issues = [e for e in pending if e.category == 'infra_issue']
-        assert infra_issues, (
-            f'expected an infra_issue escalation; pending={pending!r}'
-        )
-        assert _is_scope_divergence_orphan(infra_issues[0]), (
-            'the escalation filed by the unsafe-direction path must still '
-            'match the orphan-L0 reaper predicate — a future summary '
-            're-word would silently break its divergence-class handling'
-        )
-
     async def test_empty_plan_files_with_nonempty_metadata_escalates(
         self, config, git_ops, task_assignment, tmp_path,
     ):
@@ -1319,14 +1576,17 @@ class TestRealPromptPassedToCliInvokeOnResume:
     Before the fix, workflow.py:3753 overwrote invoke_prompt = 'continue' and
     passed that as prompt= to invoke_with_cap_retry.  cli_invoke then captured
     original_prompt = 'continue', so on fresh-fallback the agent started with
-    zero context.  After the fix, workflow always passes the real prompt and
-    cli_invoke owns the substitution.
+    zero context.  After the fix, workflow hands down a builder of the real
+    prompt (since task 6657 its only prompt source) and cli_invoke owns the
+    substitution.
     """
 
     async def test_invoke_passes_real_prompt_when_resuming_via_sidecar(
         self, config, git_ops, task_assignment,
     ):
-        """_invoke forwards the real task prompt to invoke_with_cap_retry alongside resume_session_id."""
+        """_invoke hands invoke_with_cap_retry the real task prompt's builder alongside
+        resume_session_id, so a fresh fallback is briefed with the real prompt, not the
+        continuation string (task 6657: the builder is the only prompt source)."""
         wt_info = await git_ops.create_worktree(task_assignment.task_id)
         cwd = wt_info.path
 
@@ -1352,9 +1612,10 @@ class TestRealPromptPassedToCliInvokeOnResume:
         assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
         assert mock_cap_retry.await_args is not None, 'await_args must not be None'
         call_kwargs = mock_cap_retry.await_args.kwargs
-        assert call_kwargs.get('prompt') == 'REAL TASK PROMPT', (
-            f"Expected prompt='REAL TASK PROMPT' but got {call_kwargs.get('prompt')!r}. "
-            'workflow._invoke must pass the real task prompt, not the continuation string.'
+        assert 'prompt' not in call_kwargs
+        assert await built_prompt(call_kwargs) == 'REAL TASK PROMPT', (
+            'workflow._invoke must hand down a builder of the real task prompt, '
+            'not the continuation string.'
         )
         assert call_kwargs.get('resume_session_id') == 'sid-1', (
             f"Expected resume_session_id='sid-1' but got {call_kwargs.get('resume_session_id')!r}."

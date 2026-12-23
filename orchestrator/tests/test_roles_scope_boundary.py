@@ -47,10 +47,10 @@ of those constants, never a string literal or regex against prompt prose.
 Two tests reference IMPLEMENTER/DEBUGGER/SIMPLE_TASK BY IDENTITY (imported
 objects) to pin WHICH variant each of those three known roles carries. A
 third test (task 4370 review, suggestion 2) instead derives its role set
-from the ``sandboxed`` invariant on ``ROLES``: for every role with
-``sandboxed=True``, at least one of the two constants must appear in its
-``system_prompt``. The by-identity tests alone would let a future sandboxed
-role ship with no Scope Boundary section at all and stay silently green --
+from ``_role_splice_contract.is_sandboxed_writer`` over ``ROLES``: for every
+sandboxed role that may edit files, at least one of the two constants must
+appear in its ``system_prompt``. The by-identity tests alone would let a future
+sandboxed writer role ship with no Scope Boundary section at all and stay silently green --
 the same silent-pass shape this module's deleted ``'scope_violation'`` check
 had -- so the invariant-based test closes that gap without pinning prose or
 literals, while the by-identity tests keep guarding which variant the three
@@ -59,11 +59,15 @@ known roles get.
 
 from __future__ import annotations
 
+from _role_splice_contract import is_sandboxed_writer
+
 from orchestrator.agents.roles import (
     DEBUGGER,
     IMPLEMENTER,
+    LEAF_OWNER,
     ROLES,
     SCOPE_BOUNDARY_GUIDANCE,
+    SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER,
     SCOPE_BOUNDARY_GUIDANCE_SIMPLE,
     SIMPLE_TASK,
 )
@@ -99,24 +103,41 @@ def test_simple_task_carries_the_simple_variant() -> None:
     )
 
 
-def test_every_sandboxed_role_carries_scope_boundary_guidance() -> None:
-    """Every ``sandboxed=True`` role in ROLES carries a Scope Boundary variant.
+def test_leaf_owner_carries_its_own_variant() -> None:
+    """LEAF_OWNER owns its plan, so it widens the plan's files itself (task 5372)."""
+    assert SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER in LEAF_OWNER.system_prompt, (
+        'LEAF_OWNER is missing SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER from its '
+        'system_prompt. It holds no report_missing_plan_file and has no architect '
+        'to hand back to, so neither shared variant fits it.'
+    )
 
-    Derived from the ``sandboxed`` invariant on ``ROLES`` (task 4370 review,
+
+_SCOPE_BOUNDARY_VARIANTS = (
+    SCOPE_BOUNDARY_GUIDANCE,
+    SCOPE_BOUNDARY_GUIDANCE_SIMPLE,
+    SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER,
+)
+
+
+def test_every_sandboxed_role_carries_scope_boundary_guidance() -> None:
+    """Every sandboxed writer role in ROLES carries a Scope Boundary variant.
+
+    Derived from ``is_sandboxed_writer`` over ``ROLES`` (task 4370 review,
     suggestion 2) rather than a hand-written tuple, so a future role that
-    sets ``sandboxed=True`` without adding a Scope Boundary splice fails
-    here instead of passing silently. The two tests above keep pinning
-    WHICH variant IMPLEMENTER/DEBUGGER/SIMPLE_TASK each carry by identity;
-    this one only guards that every sandboxed role carries *a* variant.
+    is sandboxed and may edit files without adding a Scope Boundary splice
+    fails here instead of passing silently. The sandboxed read-only roles
+    (task 3262) write no file, so the scope rules have nothing to govern
+    there. The two tests above keep pinning WHICH variant
+    IMPLEMENTER/DEBUGGER/SIMPLE_TASK each carry by identity; this one only
+    guards that every sandboxed writer role carries *a* variant.
     """
     offenders = [
         role.name for role in ROLES.values()
-        if role.sandboxed
-        and SCOPE_BOUNDARY_GUIDANCE not in role.system_prompt
-        and SCOPE_BOUNDARY_GUIDANCE_SIMPLE not in role.system_prompt
+        if is_sandboxed_writer(role)
+        and not any(variant in role.system_prompt for variant in _SCOPE_BOUNDARY_VARIANTS)
     ]
     assert offenders == [], (
-        f'Sandboxed role(s) missing both Scope Boundary variants from '
+        f'Sandboxed role(s) missing every Scope Boundary variant from '
         f'system_prompt: {offenders}. Splice SCOPE_BOUNDARY_GUIDANCE (or '
         'SCOPE_BOUNDARY_GUIDANCE_SIMPLE for an architect-handback role like '
         'SIMPLE_TASK) into this role rather than leaving a sandboxed role '

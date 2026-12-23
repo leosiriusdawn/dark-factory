@@ -31,6 +31,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import extract_cypher, extract_params
+from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, NodeNotFoundError
 
@@ -55,8 +57,10 @@ _EPISODE_UUID = 'd12b0eb4-f027-4d0c-a26c-096ccd0e75c2'
 _GROUP_ID = 'dark_factory'
 
 
-def _wire_graph(backend, *, rows):
-    """Route the backend's direct-Cypher graph object.
+def _wired_backend(
+    make_backend, config, *, rows,
+) -> tuple[GraphitiBackend, MagicMock, FakeGraphAccess]:
+    """A backend whose ``_GROUP_ID`` graph is a direct-Cypher double, that graph, and its provider.
 
     ``ro_query`` returns *rows* (the before-content read); ``query`` is a
     plain AsyncMock so the write can be asserted on — or asserted absent.
@@ -66,8 +70,8 @@ def _wire_graph(backend, *, rows):
     ro_result.result_set = rows
     graph.ro_query = AsyncMock(return_value=ro_result)
     graph.query = AsyncMock(return_value=MagicMock(result_set=[]))
-    backend._driver._get_graph = MagicMock(return_value=graph)
-    return graph
+    access = FakeGraphAccess({_GROUP_ID: graph})
+    return make_backend(config, graph_access=access), graph, access
 
 
 # ---------------------------------------------------------------------------
@@ -83,8 +87,7 @@ class TestRedactEpisodeContentBackendWrite:
     async def test_sets_only_content_scoped_by_uuid_and_group(
         self, mock_config, make_backend,
     ):
-        backend = make_backend(mock_config)
-        graph = _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, graph, _ = _wired_backend(make_backend, mock_config, rows=[[_DIRTY_CONTENT]])
 
         await backend.redact_episode_content(
             _EPISODE_UUID, group_id=_GROUP_ID, new_content=_CLEAN_CONTENT,
@@ -113,8 +116,7 @@ class TestRedactEpisodeContentBackendWrite:
     ):
         """The before-content read is uuid + group scoped too, so a uuid
         belonging to another project cannot be read or redacted from here."""
-        backend = make_backend(mock_config)
-        graph = _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, graph, _ = _wired_backend(make_backend, mock_config, rows=[[_DIRTY_CONTENT]])
 
         await backend.redact_episode_content(
             _EPISODE_UUID, group_id=_GROUP_ID, new_content=_CLEAN_CONTENT,
@@ -130,8 +132,7 @@ class TestRedactEpisodeContentBackendWrite:
     @pytest.mark.asyncio
     async def test_returns_before_and_after_content(self, mock_config, make_backend):
         """The caller must be able to audit exactly what was neutralised."""
-        backend = make_backend(mock_config)
-        _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, _, _ = _wired_backend(make_backend, mock_config, rows=[[_DIRTY_CONTENT]])
 
         result = await backend.redact_episode_content(
             _EPISODE_UUID, group_id=_GROUP_ID, new_content=_CLEAN_CONTENT,
@@ -145,8 +146,9 @@ class TestRedactEpisodeContentBackendWrite:
     @pytest.mark.asyncio
     async def test_canonicalizes_group_id(self, mock_config, make_backend):
         """Carries the @_canonicalize_group_args contract like its siblings."""
-        backend = make_backend(mock_config)
-        graph = _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, graph, access = _wired_backend(
+            make_backend, mock_config, rows=[[_DIRTY_CONTENT]],
+        )
 
         result = await backend.redact_episode_content(
             _EPISODE_UUID, group_id='dark-factory', new_content=_CLEAN_CONTENT,
@@ -154,7 +156,7 @@ class TestRedactEpisodeContentBackendWrite:
 
         assert result['group_id'] == _GROUP_ID
         assert extract_params(graph.query.call_args)['group_id'] == _GROUP_ID
-        backend._driver._get_graph.assert_called_with(_GROUP_ID)
+        assert access.requested_group_ids[-1] == _GROUP_ID
 
     @pytest.mark.asyncio
     async def test_raises_when_not_initialized(self, mock_config):
@@ -172,8 +174,7 @@ class TestRedactEpisodeContentPreservesCollateral:
 
     @pytest.mark.asyncio
     async def test_never_calls_any_removal_path(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
-        _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, _, _ = _wired_backend(make_backend, mock_config, rows=[[_DIRTY_CONTENT]])
         backend.remove_episode = AsyncMock()
         backend.remove_edge = AsyncMock()
         backend.bulk_remove_edges = AsyncMock()
@@ -189,8 +190,7 @@ class TestRedactEpisodeContentPreservesCollateral:
     @pytest.mark.asyncio
     async def test_issues_no_delete_or_detach_cypher(self, mock_config, make_backend):
         """Belt and braces: no issued query may contain a destructive clause."""
-        backend = make_backend(mock_config)
-        graph = _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, graph, _ = _wired_backend(make_backend, mock_config, rows=[[_DIRTY_CONTENT]])
 
         await backend.redact_episode_content(
             _EPISODE_UUID, group_id=_GROUP_ID, new_content=_CLEAN_CONTENT,
@@ -217,8 +217,7 @@ class TestRedactEpisodeContentRefusals:
         self, mock_config, make_backend,
     ):
         """An absent uuid raises rather than silently matching zero rows."""
-        backend = make_backend(mock_config)
-        graph = _wire_graph(backend, rows=[])
+        backend, graph, _ = _wired_backend(make_backend, mock_config, rows=[])
 
         with pytest.raises(NodeNotFoundError, match=_EPISODE_UUID):
             await backend.redact_episode_content(
@@ -232,8 +231,7 @@ class TestRedactEpisodeContentRefusals:
     ):
         """A redaction that re-introduces the fragment is rejected — the
         shared detector is the sole oracle, here as everywhere."""
-        backend = make_backend(mock_config)
-        graph = _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, graph, _ = _wired_backend(make_backend, mock_config, rows=[[_DIRTY_CONTENT]])
         still_dirty = 'Partially cleaned.' + _CLOSE_DESCRIPTION + '\n' + _OPEN_PRIORITY + 'low'
 
         with pytest.raises(ValueError, match='leak'):
@@ -247,8 +245,7 @@ class TestRedactEpisodeContentRefusals:
     async def test_refuses_empty_new_content(self, mock_config, make_backend):
         """Redaction is content-PRESERVING: emptying the episode would be a
         second silent destruction layered on the first."""
-        backend = make_backend(mock_config)
-        graph = _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, graph, _ = _wired_backend(make_backend, mock_config, rows=[[_DIRTY_CONTENT]])
 
         with pytest.raises(ValueError, match='new_content'):
             await backend.redact_episode_content(
@@ -262,8 +259,7 @@ class TestRedactEpisodeContentRefusals:
     ):
         """The tasks 2938/2939 false-positive shape is NOT a leak — a
         redaction may legitimately describe the fragment it removed."""
-        backend = make_backend(mock_config)
-        graph = _wire_graph(backend, rows=[[_DIRTY_CONTENT]])
+        backend, graph, _ = _wired_backend(make_backend, mock_config, rows=[[_DIRTY_CONTENT]])
         quoted = (
             'Redacted a fragment that looked like `'
             + _CLOSE_DESCRIPTION + '\\n' + _OPEN_PRIORITY + 'low`.'
@@ -287,17 +283,14 @@ class TestMemoryServiceRedactEpisodeContent:
     delete_episode/update_edge."""
 
     @pytest.fixture
-    def service(self, mock_config):
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.graphiti.redact_episode_content = AsyncMock(return_value={
+    def service(self, mock_config, build_memory_service):
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
+        injected_backends(svc).graphiti.redact_episode_content = AsyncMock(return_value={
             'uuid': _EPISODE_UUID,
             'group_id': _GROUP_ID,
             'old_content': _DIRTY_CONTENT,
             'new_content': _CLEAN_CONTENT,
         })
-        svc.mem0 = MagicMock()
         return svc
 
     @pytest.mark.asyncio
@@ -308,7 +301,7 @@ class TestMemoryServiceRedactEpisodeContent:
             project_id=_GROUP_ID,
         )
 
-        service.graphiti.redact_episode_content.assert_awaited_once_with(
+        injected_backends(service).graphiti.redact_episode_content.assert_awaited_once_with(
             _EPISODE_UUID, group_id=_GROUP_ID, new_content=_CLEAN_CONTENT,
         )
         assert result['status'] == 'redacted'
@@ -319,20 +312,17 @@ class TestMemoryServiceRedactEpisodeContent:
     @pytest.mark.asyncio
     async def test_does_not_delete_the_episode(self, service):
         """The service layer must not reach for delete_episode either."""
-        service.graphiti.remove_episode = AsyncMock()
+        injected_backends(service).graphiti.remove_episode = AsyncMock()
         await service.redact_episode_content(
             episode_uuid=_EPISODE_UUID,
             new_content=_CLEAN_CONTENT,
             project_id=_GROUP_ID,
         )
-        service.graphiti.remove_episode.assert_not_awaited()
+        injected_backends(service).graphiti.remove_episode.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_logs_via_write_journal_when_present(self, service):
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        mock_journal.log_backend_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+    async def test_logs_via_write_journal(self, service):
+        mock_journal = service.write_journal
 
         await service.redact_episode_content(
             episode_uuid=_EPISODE_UUID,
@@ -347,17 +337,8 @@ class TestMemoryServiceRedactEpisodeContent:
         assert kwargs['params']['episode_uuid'] == _EPISODE_UUID
 
     @pytest.mark.asyncio
-    async def test_works_without_journal(self, service):
-        result = await service.redact_episode_content(
-            episode_uuid=_EPISODE_UUID,
-            new_content=_CLEAN_CONTENT,
-            project_id=_GROUP_ID,
-        )
-        assert result['status'] == 'redacted'
-
-    @pytest.mark.asyncio
     async def test_backend_failure_propagates(self, service):
-        service.graphiti.redact_episode_content = AsyncMock(
+        injected_backends(service).graphiti.redact_episode_content = AsyncMock(
             side_effect=NodeNotFoundError('Episodic node not found: nope')
         )
         with pytest.raises(NodeNotFoundError):

@@ -3,32 +3,31 @@
 An ``AsyncOpenAI`` / ``AsyncAnthropic`` that is dropped without ``close()`` is
 finalised at an arbitrary later point, where it can resurrect an ``aclose()``
 task onto an unrelated event loop (the mechanism is documented once, at
-tests/_fm_helpers.py::reap_leaked_async_httpx_clients). These tests drive each
+tests/_fm_httpx_leaks.py::reap_leaked_async_httpx_clients). These tests drive each
 owner through its public ``close()`` and assert that nothing it built is left
 open.
 """
 
 import logging
 import types
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from _fm_helpers import (
+from _fm_httpx_leaks import (
     _leaked_async_httpx_clients,
     reap_leaked_async_httpx_clients,
     track_async_httpx_clients,
 )
 from _mock_openai_server import mock_openai_server
+from _offline_graphiti import run_graphiti_offline
 from _sdk_client_stubs import completion_client
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
-from graphiti_core.driver.falkordb_driver import FalkorDriver
 from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
 from graphiti_core.llm_client import LLMConfig, OpenAIClient
 from graphiti_core.llm_client.anthropic_client import AnthropicClient
 
-import fused_memory.backends.graphiti_client as graphiti_client_module
 from fused_memory.backends.graphiti_client import (
     GraphitiBackend,
     build_embedder,
@@ -36,10 +35,12 @@ from fused_memory.backends.graphiti_client import (
 )
 from fused_memory.backends.llm_clients import TokenRecordingOpenAIGenericClient
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
-from fused_memory.maintenance.reindex import ReindexResult, run_reindex
+from fused_memory.maintenance.reembed.spec import EmbedderSpec, SpecClient
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.routing.router import ReadRouter
+
+pytestmark = pytest.mark.medium
 
 _LIFECYCLE_LOGGER = 'fused_memory.backends.sdk_client_lifecycle'
 
@@ -148,15 +149,8 @@ def async_httpx_clients_built(monkeypatch) -> list:
 
 @pytest.fixture
 def offline_graphiti(monkeypatch):
-    """A real Graphiti over a spec'd driver double: no FalkorDB, no preflight, no extraction."""
-    def driver_factory(**_kwargs):
-        driver = MagicMock(spec=FalkorDriver)
-        driver.clone.return_value = MagicMock(spec=FalkorDriver)
-        return driver
-
-    monkeypatch.setattr(graphiti_client_module, '_MultiTenantFalkorDriver', driver_factory)
-    monkeypatch.setattr(graphiti_client_module, 'check_openai_responses_api', lambda: None)
-    monkeypatch.setattr(Graphiti, 'add_episode', AsyncMock())
+    """A real Graphiti over an offline FalkorDB connection: no preflight, no extraction."""
+    run_graphiti_offline(monkeypatch, add_episode=AsyncMock())
 
 
 async def _write_one_episode(backend: GraphitiBackend, group_id: str) -> None:
@@ -172,7 +166,7 @@ class TestGraphitiBackendCloseReleasesSdkClients:
     ):
         await _start_census()
         backend = GraphitiBackend(mock_config)
-        await backend.initialize(skip_maintenance=True)
+        await backend.initialize()
         await _write_one_episode(backend, 'g1')
 
         built = _leaked_async_httpx_clients()
@@ -191,7 +185,7 @@ class TestGraphitiBackendCloseReleasesSdkClients:
         monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
         await _start_census()
         backend = GraphitiBackend(mock_config)
-        await backend.initialize(skip_maintenance=True)
+        await backend.initialize()
         await _write_one_episode(backend, 'g1')
 
         built = _leaked_async_httpx_clients()
@@ -211,7 +205,7 @@ class TestGraphitiBackendCloseReleasesSdkClients:
         assert isinstance(llm, OpenAIClient)
         assert emb is not None
         backend = GraphitiBackend(mock_config)
-        await backend.initialize(skip_maintenance=True, llm_client=llm, embedder=emb)
+        await backend.initialize(llm_client=llm, embedder=emb)
         await _write_one_episode(backend, 'g1')
 
         built = _leaked_async_httpx_clients()
@@ -281,7 +275,9 @@ class TestRoutingClientsClose:
         mock_config.routing.llm_fallback = True
         owner = owner_cls(mock_config)
         with mock_openai_server() as server:
-            monkeypatch.setenv('OPENAI_BASE_URL', server.base_url)
+            monkeypatch.delenv('OPENAI_BASE_URL', raising=False)
+            monkeypatch.delenv('OPENAI_API_BASE', raising=False)
+            mock_config.routing.openai_api_url = server.base_url
             server.chat_content = answer
             await _start_census()
             await ask(owner)
@@ -316,46 +312,26 @@ class TestRoutingClientsClose:
         client.close.assert_awaited_once()
 
 
-@pytest.fixture
-def reindex_manager_cls(mock_config, make_fake_maintenance_service):
-    """``run_reindex`` over a fake service and manager; its OpenAIEmbedder stays real."""
-    service = AsyncMock()
-    service.durable_queue = MagicMock()
-    service.graphiti = MagicMock()
-    with (
-        patch(
-            'fused_memory.maintenance.reindex.maintenance_service',
-            side_effect=make_fake_maintenance_service(mock_config, service),
-        ),
-        patch('fused_memory.maintenance.reindex.ReindexManager') as manager_cls,
-    ):
-        yield manager_cls
+_UNREACHED_SPEC = EmbedderSpec(model='spec-model', base_url='http://127.0.0.1:9/v1', dims=4)
 
 
-class TestRunReindexClosesEmbedder:
+class TestSpecClientReleasesItsClient:
     @pytest.mark.asyncio
-    async def test_the_embedder_is_released_after_the_run(self, reindex_manager_cls):
-        reindex_manager_cls.return_value.reindex_and_replay = AsyncMock(
-            return_value={'reindex_result': ReindexResult(), 'replay_count': 0},
-        )
+    async def test_the_client_is_released_when_the_block_exits(self):
         await _start_census()
 
-        await run_reindex()
+        async with SpecClient(_UNREACHED_SPEC, api_key='spec-key'):
+            assert len(_leaked_async_httpx_clients()) == 1
 
-        embedder = reindex_manager_cls.call_args.kwargs['embedder']
-        assert embedder.client.is_closed() is True
         assert _leaked_async_httpx_clients() == []
 
     @pytest.mark.asyncio
-    async def test_the_embedder_is_released_when_the_run_fails(self, reindex_manager_cls):
-        reindex_manager_cls.return_value.reindex_and_replay = AsyncMock(
-            side_effect=RuntimeError('boom'),
-        )
+    async def test_the_client_is_released_when_the_block_raises(self):
         await _start_census()
 
         with pytest.raises(RuntimeError, match='boom'):
-            await run_reindex()
+            async with SpecClient(_UNREACHED_SPEC, api_key='spec-key'):
+                assert len(_leaked_async_httpx_clients()) == 1
+                raise RuntimeError('boom')
 
-        embedder = reindex_manager_cls.call_args.kwargs['embedder']
-        assert embedder.client.is_closed() is True
         assert _leaked_async_httpx_clients() == []

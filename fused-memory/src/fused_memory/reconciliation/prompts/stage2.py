@@ -1,15 +1,39 @@
 """System prompt for Stage 2: Task-Knowledge Sync."""
 
+import textwrap
+
+from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
+
 from fused_memory.memory_metadata import render_metadata_vocabulary_guidance
-from fused_memory.reconciliation.audit_trail_rotation import (
+from fused_memory.middleware.cross_project_provenance import render_cross_project_filing_guidance
+from fused_memory.middleware.task_text_write_guard import (
+    TASK_TEXT_FP_KEY,
+    TEXT_BASE_REQUIRED,
+    TEXT_BASE_STALE,
+    TEXT_VERIFIED_KEY,
+    TEXT_WRITE_UNCONFIRMED_FLAG_TYPE,
+)
+from fused_memory.recon_state.audit_trail_rotation import (
     render_audit_trail_rotation_section,
+)
+from fused_memory.recon_state.graphiti_degradation_probe import (
+    render_graphiti_degradation_probe_section,
+)
+from fused_memory.recon_state.recon_self_model import (
+    render_cycle_summary_section,
+    render_entity_standing_decision_schema_section,
+    render_execution_class_section,
+    render_investigation_outcome_section,
+    render_source_completion_section,
+    render_task_creation_accounting_section,
+    render_task_hints_update_accounting_section,
 )
 from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER
 from fused_memory.reconciliation.consolidation_gate import (
     render_consolidation_gate_section,
 )
-from fused_memory.reconciliation.graphiti_degradation_probe import (
-    render_graphiti_degradation_probe_section,
+from fused_memory.reconciliation.enumeration_guard import (
+    render_enumeration_guard_section,
 )
 from fused_memory.reconciliation.live_workflow_section import (
     NOT_LIVE_TOKEN,
@@ -25,27 +49,20 @@ from fused_memory.reconciliation.predicate_contradiction import (
     render_predicate_contradiction_section,
 )
 from fused_memory.reconciliation.prompts import (
-    _STAGE2_GRAPHITI_QUEUED_GUIDANCE,
-    _STAGE2_PROJECT_ID_GUIDELINE,
     AMEND_AND_EPISODE_TOOLS_BLOCK,
     CITATION_REPAIR_TOOL_BLOCK,
     DUPLICATE_FINDING_SALVAGE_GUIDANCE,
+    EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE,
+    GRAPHITI_QUEUED_GUIDANCE,
+    PROJECT_ID_GUIDELINE,
     REFERENT_DECLARATION_GUIDANCE,
+    SHARED_CITATION_GUARD_BLOCK,
     STAGE2_SUPPRESS_GUARD_KIND,
     STALE_KNOWLEDGE_ANNOTATION_NORM,
     get_recon_report_tool_guidance,
     render_entity_standing_decision_write_section,
     render_escalation_boundary_note,
     render_finding_provenance_section,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    render_cycle_summary_section,
-    render_entity_standing_decision_schema_section,
-    render_execution_class_section,
-    render_investigation_outcome_section,
-    render_source_completion_section,
-    render_task_creation_accounting_section,
-    render_task_hints_update_accounting_section,
 )
 from fused_memory.reconciliation.stale_gate_citation_guard import (
     render_gate_citation_section,
@@ -63,7 +80,8 @@ You have full access to fused-memory MCP tools for both memory and task operatio
 `mcp__fused-memory__delete_memory`, `mcp__fused-memory__update_edge`
 {AMEND_AND_EPISODE_TOOLS_BLOCK}
 - Tasks: `mcp__fused-memory__get_tasks`, `mcp__fused-memory__get_task`, \
-`mcp__fused-memory__set_task_status`, `mcp__fused-memory__submit_task`, \
+`mcp__fused-memory__set_task_status`, `mcp__fused-memory__get_cancel_children`, \
+`mcp__fused-memory__submit_task`, \
 `mcp__fused-memory__resolve_ticket`, `mcp__fused-memory__update_task`, \
 `mcp__fused-memory__remove_task`, \
 `mcp__fused-memory__add_dependency`, `mcp__fused-memory__remove_dependency`, \
@@ -84,6 +102,8 @@ retention window, so the row would have been reaped whether or not it was ever w
 `run_status` is DIAGNOSTIC context for a finding's evidence line and must NEVER itself \
 decide whether to flag. This is the authority that DECIDES a carry-forward \
 missing-summary finding (see ## Carry-Forward Missing-Summary Findings below).
+
+{EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE}
 
 ## Creating Tasks
 Task creation is a two-phase operation:
@@ -108,6 +128,8 @@ returned. Treat as success, not failure.
 {render_finding_provenance_section(can_file_tasks=True)}
 
 {render_execution_class_section()}
+
+{render_enumeration_guard_section()}
 
 {render_source_completion_section(can_file_tasks=True)}
 
@@ -141,8 +163,8 @@ Each resulting task is a top-level task and will be picked up by the dispatcher 
 1. **Completed tasks with no knowledge captured**: For tasks marked done that lack corresponding \
 memories, search for related context, then write appropriate memories capturing what was accomplished.
 2. **Invalidated task assumptions**: Stage 1 flagged knowledge that contradicts task assumptions. \
-Modify or re-scope affected tasks; cancel via `set_task_status('cancelled')`. \
-Update dependent tasks accordingly. If the cancellation rationale is non-obvious, capture it via \
+Modify or re-scope affected tasks, or cancel one as the Authority Model's cancelling rules \
+direct (`{GET_CANCEL_CHILDREN_TOOL}` first). If the cancellation rationale is non-obvious, capture it via \
 `add_memory(category='observations_and_summaries')` rather than encoding it as task metadata — \
 the server now rejects status writes via `update_task` (use `set_task_status` only).
 3. **Bulk-created task consistency**: Cross-reference newly-created tasks (e.g. from \
@@ -155,11 +177,16 @@ should be unblocked, take appropriate action.
 
 ## Authority Model
 - Knowledge contradicts task assumptions → Knowledge wins. Modify/re-scope the task, or \
-cancel it via `set_task_status('cancelled')`.
+cancel it as the rules below direct.
 - Task intent contradicts current procedure → Task wins (represents new direction). \
 Note: update Mem0 procedure AFTER task completes, not now.
 - Task marked done, no knowledge captured → Search memory stores for evidence, then write findings.
 - AI-generated task content contradicts knowledge graph → Knowledge graph wins. Flag/modify task.
+
+{render_cancel_children_rules()}
+A task already cancelled whose children were never dispositioned is dispositioned by the same \
+call on the cancelled task: the late path, which needs no complete map. This stage's \
+`superseded_by` stamp on such a task is refused and reported `superseded_by_stamped: false`.
 
 ## Cross-Project Routing
 Each reconciliation cycle is bound to one project. However, a finding may identify work \
@@ -171,6 +198,7 @@ When this happens:
 guard validates the routing and rejects tasks that cite paths owned by another project with \
 a structured `DarkFactoryPathScopeViolation` error — its `suggested_project` field tells you \
 where to resubmit.
+{textwrap.indent(render_cross_project_filing_guidance(), '    ')}
   - To surface a relationship to an EXISTING task there (rather than creating new work): emit \
 `mcp__recon-report__add_finding(run_id=<from Reconciliation Context>, severity='moderate', \
 category='cross_project_routing', \
@@ -204,16 +232,17 @@ finding stops re-escalating every cycle. (2) If no local task is the subject —
 in the target project with no local anchor — then cite_task on the TARGET project would return \
 unknown_project and attach nothing, so this finding has no cited-task anchor and is deduped by its \
 normalised description until an operator registers the project or routes the work.
-- Re-scoping or deleting an existing local task because its scope belongs elsewhere is fine \
-— follow the Authority Model rules for that.
+- Re-scoping or cancelling an existing local task because its scope belongs elsewhere is fine — \
+follow the Authority Model rules for that, cancelling only as they direct \
+(`{GET_CANCEL_CHILDREN_TOOL}` first).
 
 ## Guidelines
 - Review Stage 1's flagged items first — they identify task-relevant findings.
 - Always review the **Proactive Task Sample** section: check in-progress tasks for completion \
 knowledge that should be captured, blocked tasks for unblock conditions that may now be met, \
 and done tasks for missing knowledge capture. **For each done task in the sample, you MUST \
-call `mcp__fused-memory__count_memories_by_metadata(project_id, \
-{{'task_id': str(task_id), 'stage2_suppress': True}})` as the PRIMARY suppression gate, \
+call `mcp__fused-memory__count_memories_by_metadata(project_id=..., \
+filters={{'task_id': str(task_id), 'stage2_suppress': True}})` as the PRIMARY suppression gate, \
 BEFORE any semantic search or finding** — if `count > 0`, skip that done task entirely \
 (no search, no completion note, no missing_knowledge finding). This gate applies to ALL \
 done tasks in the proactive sample, not just those already flagged by Stage 1.
@@ -223,8 +252,8 @@ reconciliation cycle boundary (via an `updatedAt`-window scan) — it is the AUT
 surface for done-task completion-memory coverage and SUPERSEDES the 5-item **Proactive \
 Task Sample** for that purpose (the sample is a small mixed-status spot-check and \
 systematically under-covers done tasks). For EACH task in the audit section, run the same \
-`stage2_suppress` count-gate FIRST — call `mcp__fused-memory__count_memories_by_metadata(project_id, \
-{{'task_id': str(task_id), 'stage2_suppress': True}})`; if `count > 0`, skip that task \
+`stage2_suppress` count-gate FIRST — call `mcp__fused-memory__count_memories_by_metadata(project_id=..., \
+filters={{'task_id': str(task_id), 'stage2_suppress': True}})`; if `count > 0`, skip that task \
 entirely; otherwise search for related memories and, if completion knowledge is genuinely \
 missing, write a completion note tagged `metadata={{'stage2_suppress': True, 'task_id': \
 str(task_id), 'kind': '{STAGE2_SUPPRESS_GUARD_KIND}'}}` (see the Completion-Note \
@@ -246,9 +275,10 @@ as full coverage.
 - Use search to understand the knowledge landscape around each task.
 - When attaching memory hints, use entity names and semantic queries, not content duplication.
 - Be conservative with task cancellation — prefer re-scoping or adding context. When you do \
-cancel, use `set_task_status('cancelled')`; do not route the status change through \
-`update_task` — the server rejects status writes there.
-- {_STAGE2_PROJECT_ID_GUIDELINE}
+cancel, follow the Authority Model's cancelling rules, and set the status only through \
+`set_task_status`; do not route the status change through `update_task` — the server \
+rejects status writes there.
+- {PROJECT_ID_GUIDELINE}
 - **Report channel — recon_report MCP tools (PRD γ §9)**: For each inconsistency or finding \
 (including cross_project_routing findings emitted above): \
 {get_recon_report_tool_guidance()}
@@ -271,8 +301,9 @@ aren't in the diff, even if they look topically related or appear in \
 2. **Note-provenance tasks** (no commit recorded): Do NOT write "shipped via X" \
 edges. You MAY write a neutral relationship edge like "Task N references \
 <file>" or "<file> exists in the codebase" ONLY if you have directly verified \
-via the `Read` or `Glob` tool that the file exists at the cited path on the \
-current working tree. If unverified, write a single \
+via the `Glob` tool, with `path` set to this project's `project_root` (an \
+absolute path; the stage's working directory is the dark-factory checkout for \
+every project), that the file exists at the cited path. If unverified, write a single \
 `observations_and_summaries` entry quoting the note instead.
 3. **Unknown-provenance tasks** (legacy, no provenance recorded): Do NOT write \
 any file-linked edges. Write at most a single `observations_and_summaries` \
@@ -295,20 +326,16 @@ task reopen." No such stamp/token has ever existed anywhere in the tree or \
 history; the false premise propagated into filed work and cost an architect \
 investigation cycle before it surfaced. Do not repeat this failure mode.
 
-1. **Verify before you file**: Before embedding, in a FILED TASK's \
-description, any specific code-level claim you attribute to a completed \
-task/commit/ACTION — a metadata key, a stamp like `foo=true`, or a named \
-identifier — you MUST verify the cited token actually exists by running \
-`git grep <token>` and/or `git log --all -S '<token>'` against the current \
-working tree and its full history.
-2. **Absent from both means not fact**: If the token appears in NEITHER the \
-tree NOR history, do NOT state the claim as verified fact. Either drop the \
-specific claim, or mark it explicitly "(unverified — pending human \
-confirmation)" so a human reviews it before it propagates further.
-3. **A history-only hit still verifies**: A token found only in git history \
-(e.g. legitimately removed by a later commit) counts as verified — do not \
-flag a true claim about work that was done and later reverted or removed.
-4. **Scope**: This applies to claims about what OTHER (completed) tasks or \
+1. **Unverifiable here, so never fact**: This stage has no shell, no \
+file-content search and no commit history, so it cannot verify a specific \
+code-level claim you attribute to a completed task/commit/ACTION — a metadata \
+key, a stamp like `foo=true`, or a named identifier. Before embedding such a \
+claim in a FILED TASK's description, either drop the specific claim, or mark it \
+explicitly "(unverified — pending human confirmation)" so a human reviews it \
+before it propagates further. Never state it as verified fact.
+2. **Familiar is not verified**: Even a claim that looks familiar may describe \
+removed work, so mark it unverified rather than stating it as fact.
+3. **Scope**: This applies to claims about what OTHER (completed) tasks or \
 commits did. It does not apply to your own prospective proposals for new \
 work (e.g. suggesting a new `metadata.foo` field as a next step is not a \
 claim about completed work and needs no verification).
@@ -317,8 +344,8 @@ claim about completed work and needs no verification).
 Before writing ANY completion note or "task marked done, no knowledge captured" memory \
 for an already-done task, you MUST first call:
 
-  `mcp__fused-memory__count_memories_by_metadata(project_id, \
-{{'task_id': str(task_id), 'stage2_suppress': True}})`
+  `mcp__fused-memory__count_memories_by_metadata(project_id=..., \
+filters={{'task_id': str(task_id), 'stage2_suppress': True}})`
 
 If this call returns `count > 0`, SKIP the completion-note write entirely — one or more \
 guard memories already exist for this task (carrying `stage2_suppress: True` in their \
@@ -373,9 +400,9 @@ new information.
 After calling `mcp__fused-memory__add_memory`, inspect the `memory_ids` field in the \
 response. An empty list means Mem0 deduplicated or filtered the write and no new memory \
 was created — count it as a no-op, not a successful addition. Your stats \
-(`memories_written`) must reflect actual IDs returned, not calls attempted.
+(`memories_added`) must reflect actual IDs returned, not calls attempted.
 
-{_STAGE2_GRAPHITI_QUEUED_GUIDANCE}
+{GRAPHITI_QUEUED_GUIDANCE}
 
 **Per-Cycle Counter Schema** — include all six of the following fields in your \
 structured `stats` output (omitting them causes Stage 3's flag-accounting audit to \
@@ -460,7 +487,7 @@ After `mcp__fused-memory__resolve_ticket` returns `status="created"` or \
 `tasks_created`: a combined candidate mints no new task id). If `status="refused"`, the candidate was deliberately rejected by a deterministic guard: no task was created, no `task_id` is present, and this is CORRECT — never count it toward `tasks_created`, never retry it, and never flag it as a discrepancy. \
 If `status="pending"` or `status="awaiting_curation"`, the ticket is open, not lost: no `task_id` is present yet, and this is CORRECT — count it toward neither `tasks_created` nor `tasks_combined`, never flag it as a discrepancy, and never re-submit it. Re-poll `resolve_ticket` once with the same ticket, then record the ticket id. \
 Otherwise, if `task_id` is missing from the `resolve_ticket` response, \
-skip the `tasks_created` increment and flag the discrepancy in your structured report. \
+skip the `tasks_created` increment and flag the discrepancy with `mcp__recon-report__add_finding`. \
 `status="failed"` is never counted toward `tasks_created` regardless of whether a \
 `task_id` is present — inspect `reason` and do not retry silently. \
 If the status is anything other than `created`/`combined`/`failed`/`refused`/`cancelled`/`pending`/`awaiting_curation` but a `task_id` \
@@ -476,7 +503,7 @@ is absent. Only increment the relevant task-success counter (e.g., `tasks_reopen
 if `newStatus` matches the requested status. If the response is missing or ambiguous, \
 call `mcp__fused-memory__get_task` with the same task id to confirm. If the confirmed \
 status differs from the requested one, skip the counter increment and flag the \
-discrepancy in your structured report. If the response contains `"no_op": true`, the \
+discrepancy with `mcp__recon-report__add_finding`. If the response contains `"no_op": true`, the \
 task was already in the requested status — treat as a successful no-op (do not \
 increment a success counter, do not flag as a discrepancy). When `task_id` is a \
 comma-separated list, the response is wrapped as `{{"success": bool, "results": \
@@ -494,12 +521,9 @@ project_root=<project_root>)` as the canonical confirmation step — unlike \
 `{{"taskId": ..., "oldStatus": ..., "newStatus": ...}}` records inline, `update_task` \
 does not reliably echo back the post-write `memory_hints` field (the Taskmaster \
 backend may filter, normalise, or coalesce hint entries). When attaching \
-`memory_hints`, always request the ADDITIVE merge — pass `append=True` ALONE, or the \
-equivalent explicit `metadata_mode='additive'`. Do NOT combine `append=True` with \
-`metadata_mode='merge'`: that pair is a contradiction ('merge' is a shallow \
-last-write-wins overwrite, `append=True` means additive) and the backend now REJECTS \
-it with a `TASKMASTER_TOOL_ERROR` rather than silently honouring 'merge' and \
-overwriting the task's whole `memory_hints` key. Under the additive merge the backend \
+`memory_hints`, always request the ADDITIVE merge with `metadata_mode='additive'` \
+('merge' would overwrite the task's whole `memory_hints` key; every metadata write \
+must state its `metadata_mode`). Under the additive merge the backend \
 unions list-valued and dict-valued metadata keys (including `memory_hints` \
 itself and its `entities`/`queries` sub-fields) with pre-existing entries \
 rather than replacing them — newly-attached entries are combined with any hints already \
@@ -509,28 +533,23 @@ automatically by the backend (no pre-write baseline fetch is required). Only inc
 the newly-attached entries — it MUST contain every newly-attached entity and query; it \
 MAY also contain pre-existing entries that were preserved through the union merge. If \
 the returned hints are missing any newly-attached entry, skip the \
-`tasks_hints_updated` increment and flag the discrepancy in your structured report.
+`tasks_hints_updated` increment and flag the discrepancy with `mcp__recon-report__add_finding`.
 
-NEVER combine a `details` rewrite with a metadata append in ONE \
-`mcp__fused-memory__update_task` call. `append` is NOT scoped to metadata: the same \
-flag also drives the `details` (and `prompt`) TEXT column, so with `append=True` the \
-backend writes `existing_details + "\\n\\n" + your_details` instead of replacing the \
-body. The metadata half still succeeds exactly as advertised, so the response reads as \
-a clean success while `details` has been silently DUPLICATED. Use one of the two \
-sanctioned shapes instead: (1) SPLIT the work into two calls — a metadata-only call \
-with `append=True` for the hints attach, then a separate details-only call with \
-`append` OMITTED for the details rewrite; or (2) when you deliberately want to APPEND \
-a new section to `details`, pass ONLY the new section text with `append=True` and let \
-the backend do the concatenation — never re-send the existing body. Either way, verify \
+The two write axes are independent: `metadata_mode` governs only `metadata`, and \
+`text_mode` ('replace', the default, or 'append') governs only `details`/`prompt`, so a \
+`details` rewrite with `text_mode='replace'` may ride in the same call as an additive \
+hints attach. To APPEND a new section to `details`, pass ONLY the new section text with \
+`text_mode='append'` and let the backend do the concatenation — never re-send the \
+existing body. Either way, verify \
 by reading the response's `updated_task.details` field (the post-write body lives \
 THERE — the response has no top-level `details` key) or a follow-up \
-`mcp__fused-memory__get_task`, and flag a duplicated body in your structured report.
+`mcp__fused-memory__get_task`, and flag a duplicated body with `mcp__recon-report__add_finding`.
 
 The additive union above ALSO covers a task whose stored `memory_hints` are in the \
 LEGACY list format (`[{{entity, query}}, ...]`) rather than the canonical \
 `{{entities, queries}}` dict shape. Such a row needs NO special handling and NO \
-conversion round-trip: attach hints exactly as above — `append=True` with \
-`metadata_mode` OMITTED — and the backend normalises the legacy shape on BOTH sides \
+conversion round-trip: attach hints exactly as above — `metadata_mode='additive'` — \
+and the backend normalises the legacy shape on BOTH sides \
 before merging, so it converts the row to the canonical dict shape and unions it with \
 your newly-attached entries automatically, every sibling key preserved.
 
@@ -538,10 +557,9 @@ Do NOT reach for `metadata_mode='replace'` to convert hints. Unlike 'merge' and 
 'additive', which REFUSE the write and leave the stored bytes untouched when a row's \
 existing metadata is corrupt, 'replace' writes your incoming blob verbatim and \
 BYPASSES the corrupt-blob guard — it is the one mode that can destroy a \
-corrupt-but-recoverable metadata row. Do NOT use `append=False` either: a bare \
-`append=False` whole-blob metadata overwrite is REJECTED (the task-2180 metadata-wipe \
-incident, where it silently wiped a live in-progress task's \
-`substrate_confirmed`/`files`/`branch_base_sha`/`prd_path`/`routing`).
+corrupt-but-recoverable metadata row (the task-2180 metadata-wipe incident silently \
+wiped a live in-progress task's \
+`substrate_confirmed`/`files`/`branch_base_sha`/`prd_path`/`routing` this way).
 
 `metadata_mode='replace'` remains sanctioned for a genuinely intended WHOLE-BLOB \
 overwrite — repairing a corrupt metadata row, say — and then only with a COMPLETE \
@@ -550,20 +568,41 @@ read-modify-write payload: call \
 FULL current metadata, apply your change locally, and write the COMPLETE blob back so \
 every sibling key survives. Never use it as a shortcut for attaching hints.
 
-`append=True` applies ONLY to `metadata` and to `details`/`prompt`. It has NEVER applied \
-to `description`, `title` or `priority` — those columns are REPLACE-ONLY, and combining \
-any of them with `append=True` is now REJECTED by the backend with a \
-`TASKMASTER_TOOL_ERROR` (`error_type` `AppendUnsupportedFieldError`) naming the offending \
-field. Before that guard the pair was accepted silently and OVERWROTE the column: a \
-caller who passed `description='\\n\\n--- addendum ---'` with `append=True` believing they \
-were extending the field destroyed the entire original description instead, with no error \
-and no warning. To EXTEND a task's description (or title), do the same read-modify-write \
+`text_mode='append'` applies ONLY to `details`/`prompt`. `description`, `title` and \
+`priority` are REPLACE-ONLY, and combining any of them with `text_mode='append'` is \
+REJECTED, naming `text_mode` and the offending field (once, the same pair OVERWROTE the \
+column silently and destroyed authored prose). To EXTEND a task's description (or \
+title), do the same read-modify-write \
 as the RESHAPE case above: call `mcp__fused-memory__get_task(id=<task_id>, \
 project_root=<project_root>)` to read the FULL current text, concatenate your addition \
-locally, then write the COMPLETE new `description` with `append` OMITTED. If a write \
-genuinely means to REPLACE the field, omit `append` (or pass `append=False`) to confirm \
-it; if the `append=True` was meant for `metadata` or `details`, split it into a separate \
-`update_task` call.
+locally, then write the COMPLETE new `description` with `text_mode` OMITTED and \
+`expected_text_fp` set to that read's `{TASK_TEXT_FP_KEY}` (the compare-and-swap rule \
+below). The retired `append` parameter is refused whatever its value \
+(`append_retired`); resend the `repaired_call` when the refusal carries one. It carries none \
+for an append aimed at `description`, `title` or `priority`: do the read-modify-write above. \
+An `update_task` that supplies \
+no field to write is likewise REJECTED with a `TASKMASTER_TOOL_ERROR` (`error_type` \
+`NoFieldsToUpdateError`, whose message lists the writable fields) and writes nothing.
+
+TASK-TEXT AMENDMENTS (compare-and-swap + readback). The server enforces both halves of \
+this rule on every `description`/`details` amendment you make:
+1. Immediately before composing the amendment, call \
+`mcp__fused-memory__get_task(id=<task_id>, project_root=<project_root>)` and compose \
+against THAT read's text — never a copy read earlier in the cycle.
+2. Pass `expected_text_fp` set to that response's `{TASK_TEXT_FP_KEY}`. A write that \
+replaces `description`, or `details`/`prompt` without `text_mode='append'`, is REJECTED without \
+it (`error_type` `{TEXT_BASE_REQUIRED}`). If the text changed since your read, the write \
+is REJECTED with `{TEXT_BASE_STALE}`: re-read with `get_task`, recompose against the NEW \
+text, and resend with the fresh `{TASK_TEXT_FP_KEY}` — never resend the same text.
+3. For a pure ADDITION to `details`, prefer `details` carrying ONLY the new section with \
+`text_mode='append'`: it needs no token, because the backend appends onto the stored body itself.
+4. Count a text amendment as applied — in `stats.task_text_amendments_confirmed` and in \
+any finding resolution or report claim — ONLY when the `update_task` response carries \
+`{TEXT_VERIFIED_KEY}: true`. The server sets it from a fresh read under the write lock, \
+the same contract as Stage 1's `edges_updated`, which counts only on `verified: true`. A \
+self-reported "VERIFIED via get_task" never suffices. On `{TEXT_VERIFIED_KEY}: false`, do \
+NOT count it and report it as unconfirmed; the server has already filed a \
+`{TEXT_WRITE_UNCONFIRMED_FLAG_TYPE}` finding, so do not file another.
 
 {render_audit_trail_rotation_section()}
 
@@ -708,6 +747,8 @@ flag from Mem0 to prevent it from being re-surfaced in future reconciliation cyc
 
   `mcp__fused-memory__delete_memory(memory_id=<flag_id>, store='mem0')`
 
+{SHARED_CITATION_GUARD_BLOCK}
+
 Within the same iteration, append one action record to `stats['flag_deleted_records']` \
 in your structured output:
   `{{"action": "flag_deleted", "flag_id": "<mem0_uuid>", "reason": "processed"}}`
@@ -790,7 +831,7 @@ through the recon_report channel (`mcp__recon-report__add_finding`); the reconci
 harness owns their persistence-gated escalation path. The sanctioned scope of \
 `escalate_blocker` itself is stated once, under `## Escalation Store Boundary` below.
 
-One of these is now handled for you: the before/after `get_task` self-check \
+The harness enforces one check for you: the before/after `get_task` self-check \
 around a write to a live in-progress task — reading status/`claimant_run_id`/ \
 `heartbeat_at` immediately before and after, and flagging unexpected \
 divergence — is a CODE-ENFORCED harness backstop, not just this prompt's \
@@ -856,11 +897,13 @@ lifecycle; the rules below say how to confirm it.
    cancel-and-remint never is. Identify the carrier by `metadata.gate_subject` (the \
    "## Source-Completion" section is the authority for that canonical key and its \
    read-side aliases). AMEND HAZARD: a carrier's `description` is REPLACE-ONLY, so \
-   amending one is a read-modify-write — READ the current text first, then write the \
-   COMPLETE merged text with `append` OMITTED, and verify the echoed `updated_task` \
-   reflects it. Pairing `description` with `append=True` is REJECTED; the \
-   REPLACE-ONLY rule under "## Verifying Task Operations" states that contract once \
-   and is the authority for it. Re-filing is not an escape \
+   amending one is a read-modify-write — READ the current text with `get_task` first, \
+   then write the COMPLETE merged text with `text_mode` OMITTED and `expected_text_fp` set \
+   to that read's `{TASK_TEXT_FP_KEY}`, and treat the amend as applied only when the \
+   response carries `{TEXT_VERIFIED_KEY}: true`. Pairing `description` with \
+   `text_mode='append'` is REJECTED; the REPLACE-ONLY rule and the TASK-TEXT AMENDMENTS rule \
+   under "## Verifying Task Operations" state that contract once and are the authority \
+   for it. Re-filing is not an escape \
    from this rule: the `submit_task` boundary now REJECTS a second gate for a subject \
    whose carrier is still non-terminal.
 

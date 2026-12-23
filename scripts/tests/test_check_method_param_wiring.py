@@ -17,8 +17,11 @@ from pathlib import Path
 import check_method_param_wiring as cmpw
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # scripts/tests -> scripts -> repo root. Same idiom as
-# shared/tests/capability_manifest_corpus.py; correct inside a worktree too.
+# shared/tests/cross_suite_helpers/capability_manifest_corpus.py; correct
+# inside a worktree too.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / 'scripts' / 'check_method_param_wiring.py'
 MEM0_CLIENT = 'fused-memory/src/fused_memory/backends/mem0_client.py'
@@ -591,7 +594,7 @@ class TestManifestScriptCoherence:
     """A manifest naming a script that cannot be exec'd is ERRORED forever.
 
     Complements rather than duplicates the corpus guards in
-    `shared/tests/test_capability_manifest.py`: `TestCheckedInManifestCorpus`
+    `tests/repo_guards/test_checked_in_capability_manifests.py`: `TestCheckedInManifestCorpus`
     sweeps manifest SHAPE and `TestCheckedInScriptCheckTargets` sweeps script
     LIFECYCLE (exists + executable + committed 100755) for every checked-in
     `kind: script` capability; this class pins what only THIS capability's
@@ -605,7 +608,7 @@ class TestManifestScriptCoherence:
     `scripts/gc_agent_transcripts.py`, was committed at mode 100644 and had
     been ERRORing forever. Task 3649 (ticket `tkt_0RS3PJJZFSJRJERYB11FNNKF5W`,
     escalation `esc-3364-2`) fixed that mode and generalized the assertion into
-    `shared/tests/test_capability_manifest.py::TestCheckedInScriptCheckTargets`,
+    `tests/repo_guards/test_checked_in_capability_manifests.py::TestCheckedInScriptCheckTargets`,
     which now sweeps every checked-in `kind: script` capability for both the
     working-tree executable bit and the committed index mode — and pins
     `scripts/check_method_param_wiring.py` there BY NAME via its
@@ -627,7 +630,7 @@ class TestManifestScriptCoherence:
         assert delivered_check['timeout_secs'] > 0
 
     def test_grep_only_fields_are_absent(self, delivered_check):
-        """`_check_kind_conditional_fields` FORBIDS these for kind: script."""
+        """`check_kind_conditional_fields` FORBIDS these for kind: script."""
         assert not delivered_check.get('pattern')
         assert not delivered_check.get('expect')
         assert not delivered_check.get('paths')

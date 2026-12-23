@@ -30,9 +30,17 @@ import json
 from pathlib import Path
 
 import pytest
+from _npm_error_fixtures import (
+    NPM10_ERROR_REPORT,
+    PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS,
+)
 from _pyright_import_fixtures import (
     PARTIALLY_PROVISIONED_TYPE_OUTPUT,
     unresolved_import_lines,
+)
+from _uv_index_failure_fixtures import (
+    INCIDENT_TYPE_LEG_OUTPUT,
+    UV_INDEX_FETCH_FAILURE_SPECIMENS,
 )
 
 from orchestrator import verify_classify
@@ -50,7 +58,7 @@ ALL_TOOL_KINDS = list(ToolKind)
 
 
 def _classify(tool: ToolKind, output: str, rc: int, timed_out: bool) -> FailureCategory:
-    from orchestrator.verify_classify import classify_failure  # noqa: PLC0415
+    from orchestrator.verify_classify import classify_failure
 
     return classify_failure(tool, rc, output, timed_out)
 
@@ -668,6 +676,50 @@ class TestNpxTableIsolationC1:
         )
 
 
+class TestNpmErrorIsLineAnchored:
+    """npm writes its own error report at column 0. npm text inside a pytest
+    node id names the condition a test checks; it is not an npm failure
+    (task 10905: a PASSED ``[npm ERR! oops]`` parametrize id classified a
+    setup-error run as npm_error).
+    """
+
+    @pytest.mark.parametrize(
+        'tool', [ToolKind.OPAQUE, ToolKind.NPX, ToolKind.PYRIGHT, ToolKind.RUFF],
+    )
+    def test_npm_text_inside_a_passed_node_id_is_not_npm_error(self, tool):
+        result = _classify(tool, PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS, 1, False)
+        assert result == FailureCategory.UNKNOWN_TEST_FAILURE
+
+    @pytest.mark.parametrize('tool', [ToolKind.NPX, ToolKind.OPAQUE])
+    def test_lowercase_npm_error_inside_a_node_id_is_not_npm_error(self, tool):
+        output = PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS.replace(
+            '[npm ERR! oops]', '[npm error oops]',
+        )
+        assert _classify(tool, output, 1, False) == FailureCategory.UNKNOWN_TEST_FAILURE
+
+    def test_npm_and_error_tokens_on_separate_lines_are_not_npm_error(self):
+        output = 'installing with npm\nerror: x\n'
+        assert _classify(ToolKind.OPAQUE, output, 1, False) == FailureCategory.UNKNOWN_TEST_FAILURE
+
+    @pytest.mark.parametrize('tool', [ToolKind.OPAQUE, ToolKind.NPX])
+    def test_npm10_report_is_npm_error(self, tool):
+        assert _classify(tool, NPM10_ERROR_REPORT, 1, False) == FailureCategory.NPM_ERROR
+
+    def test_npm10_report_is_found_among_node_id_noise(self):
+        output = PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS + NPM10_ERROR_REPORT
+        assert _classify(ToolKind.NPX, output, 1, False) == FailureCategory.NPM_ERROR
+
+    @pytest.mark.parametrize('tool', [ToolKind.OPAQUE, ToolKind.NPX])
+    def test_bare_npm10_error_line_alone_is_npm_error(self, tool):
+        assert _classify(tool, 'npm error\n', 1, False) == FailureCategory.NPM_ERROR
+
+    @pytest.mark.parametrize(
+        'output', ['npm errors found in lockfile\n', 'npm ERR!x\n'],
+    )
+    def test_npm_word_glued_to_more_text_is_not_npm_error(self, output):
+        assert _classify(ToolKind.OPAQUE, output, 1, False) == FailureCategory.UNKNOWN_TEST_FAILURE
+
+
 class TestHeadlineC1ReverseSignal:
     """The PRD's headline C1 example: a cargo token embedded in PYTEST
     output can no longer swallow a pytest FAILED line, because
@@ -1250,8 +1302,8 @@ class TestGroundedSlotTimeoutMarkersAreDetected:
 #
 # The two incidental tokens come from the verify PLAN PREAMBLE, not from the
 # fault at all: `lock` matches inside `package-lock.json`, and the bare NOUN
-# `timeout` in `timeout --kill-after=60` matches `\btimed?\s*out\b` (reify
-# scripts/verify.sh:2165). A deterministic red thereby classified
+# `timeout` in `timeout --kill-after=60` matches `\btimed?\s*out\b` (the
+# reify verify plan's node-lane line). A deterministic red thereby classified
 # SEMAPHORE_TIMEOUT — an INFRA_TRANSIENT_CATEGORIES member — and was routed
 # into the bounded infra-retry loop instead of to the debugger, twice, each
 # time holding the lane ~5h before terminating in a blocking human escalation.
@@ -1260,8 +1312,15 @@ class TestGroundedSlotTimeoutMarkersAreDetected:
 # all three fixtures below classify `semaphore_timeout`.
 # ---------------------------------------------------------------------------
 
-# reify scripts/verify.sh:2165 — the plan-preamble line that carries BOTH
-# incidental tokens. Present in essentially every reify verify log.
+# The plan-preamble line that carries BOTH incidental tokens, as captured from
+# reify's pre-cutover verify.sh plan. Present in essentially every reify verify
+# log. Today the gui/sidecar NodeProject of reify's
+# scripts/reify_verify/build.py::NodeLane.compose renders it through the
+# NodeProject arm of scripts/reify_verify/render.py::render_command: that arm
+# wraps the `if test -f gui/sidecar/package-lock.json` guard around
+# render.py::_subshell, which adds render.py::KILL_AFTER
+# (`timeout --kill-after=60`). Its current text still carries both incidental
+# tokens, `package-lock.json` and the bare noun `timeout`.
 _REIFY_VERIFY_PLAN_PREAMBLE = (
     "+ timeout --kill-after=60 45m bash -c 'if test -f gui/sidecar/package-lock.json; "
     "then cd gui/sidecar && npm ci; fi'\n"
@@ -2851,7 +2910,7 @@ def _summarize(*args, **kwargs):
     going through this harness.  Widening every old call site instead would
     have been fourteen edits that assert nothing.
     """
-    from orchestrator.verify import _summarize_checks  # noqa: PLC0415
+    from orchestrator.verify import _summarize_checks
 
     return _summarize_checks(*args, **kwargs)[:4]
 
@@ -3080,6 +3139,214 @@ class TestInterpreterMisresolutionClassifiesEnvTransient:
         member is introduced; ENV_TRANSIENT already carries precisely this policy.
         """
         assert FailureCategory.ENV_TRANSIENT in INFRA_TRANSIENT_CATEGORIES
+
+
+class TestUvIndexFetchFailureIsEnvTransient:
+    """uv failing to reach its package index classifies ENV_TRANSIENT, tool-blind.
+
+    Task 13904 / esc-460-5: the failure happens before the leg's tool runs,
+    so it says nothing about the branch. Every grounded uv 0.11.6 rendering
+    (miette inline URL, miette wrapped URL, anyhow ``Caused by:``) is crossed
+    with every ToolKind, because guard 3 runs before per-tool dispatch.
+    """
+
+    @pytest.mark.parametrize('tool', ALL_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        'text',
+        [pytest.param(text, id=name) for name, text in UV_INDEX_FETCH_FAILURE_SPECIMENS],
+    )
+    def test_uv_index_fetch_failure_is_env_transient(self, tool: ToolKind, text: str):
+        assert (
+            verify_classify.classify_failure(tool, 1, text, False)
+            == FailureCategory.ENV_TRANSIENT
+        )
+
+
+def _break_chain_after_fetch_url(text: str, separator: str) -> str:
+    """*text* with *separator* inserted after the first line carrying a
+    backticked http(s) URL, which in every specimen is the fetch link's URL."""
+    lines = text.splitlines(keepends=True)
+    url_line = next(i for i, line in enumerate(lines) if '`http' in line)
+    return ''.join([*lines[: url_line + 1], separator, *lines[url_line + 1 :]])
+
+
+_FAILED_PYTEST_LINE = 'FAILED tests/test_x.py::test_y - assert 1 == 2\n'
+
+# A failing pytest run whose test printed uv's chain at column 0 in pytest's
+# unindented Captured-stdout section.
+_PYTEST_RUN_CAPTURING_UV_CHAIN = (
+    '=================================== FAILURES ===================================\n'
+    '____________________________________ test_y ____________________________________\n'
+    '\n'
+    '    def test_y():\n'
+    '        print(UV_OUTPUT)\n'
+    '>       assert 1 == 2\n'
+    'E       assert 1 == 2\n'
+    '\n'
+    'tests/test_x.py:5: AssertionError\n'
+    '----------------------------- Captured stdout call -----------------------------\n'
+    + INCIDENT_TYPE_LEG_OUTPUT
+    + '=========================== short test summary info ============================\n'
+    + _FAILED_PYTEST_LINE
+    + '============================== 1 failed in 0.01s ===============================\n'
+)
+
+
+class TestUvIndexFetchFailureNegatives:
+    """The uv arm fires only on uv's own contiguous chain, only where guard 3
+    may read, never over DISK_FULL, and never on a leg that reached a test
+    verdict (task 13904)."""
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    def test_chain_quoted_mid_line_is_not_env_transient(self, tool: ToolKind):
+        quoted = 'E       AssertionError: ' + repr(INCIDENT_TYPE_LEG_OUTPUT) + '\n'
+        assert _classify(tool, quoted, 1, False) != FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        ('fetch_link', 'cause_link'),
+        [
+            pytest.param(
+                '├─▶ Failed to fetch: `https://pypi.org/simple/x/`\n',
+                '  ╰─▶ operation timed out\n',
+                id='miette',
+            ),
+            pytest.param(
+                'Caused by: Failed to fetch: `https://pypi.org/simple/x/`\n',
+                '  Caused by: operation timed out\n',
+                id='anyhow',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ('fetch_line_prefix', 'expected_env_transient'),
+        [
+            pytest.param('  ', True, id='uv_indent_control'),
+            pytest.param('INFO uv: ', False, id='text_before_the_fetch_link'),
+        ],
+    )
+    def test_fetch_link_must_start_its_physical_line(
+        self,
+        tool: ToolKind,
+        fetch_link: str,
+        cause_link: str,
+        fetch_line_prefix: str,
+        expected_env_transient: bool,
+    ):
+        """Constructed: a fetch link after other text on its own line is a
+        quote, even when genuine chain links follow it."""
+        output = fetch_line_prefix + fetch_link + cause_link
+        category = _classify(tool, output, 1, False)
+        assert (category == FailureCategory.ENV_TRANSIENT) is expected_env_transient
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param(
+                ''.join(
+                    line
+                    for line in INCIDENT_TYPE_LEG_OUTPUT.splitlines(keepends=True)
+                    if 'Failed to fetch' not in line
+                ),
+                id='incident_without_fetch_link',
+            ),
+            pytest.param('  ╰─▶ operation timed out\n', id='bare_cause_link'),
+        ],
+    )
+    def test_cause_without_fetch_link_is_not_env_transient(self, tool: ToolKind, text: str):
+        assert _classify(tool, text, 1, False) != FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    def test_fetch_link_with_a_status_error_is_not_env_transient(self, tool: ToolKind):
+        """Constructed, not measured: an auth or index-URL failure the branch
+        can cause."""
+        constructed = (
+            '  Caused by: Failed to fetch: `https://pypi.example/simple/six/`\n'
+            '  Caused by: HTTP status client error (401 Unauthorized) for url '
+            '(https://pypi.example/simple/six/)\n'
+        )
+        assert _classify(tool, constructed, 1, False) != FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        'separator',
+        [
+            pytest.param('\n', id='blank_line'),
+            pytest.param(
+                'tests/test_x.py ....                                     [ 50%]\n',
+                id='pytest_progress_line',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        'text',
+        [pytest.param(text, id=name) for name, text in UV_INDEX_FETCH_FAILURE_SPECIMENS],
+    )
+    def test_broken_chain_is_not_env_transient(
+        self, tool: ToolKind, separator: str, text: str,
+    ):
+        broken = _break_chain_after_fetch_url(text, separator)
+        assert _classify(tool, broken, 1, False) != FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        ('close', 'expected_env_transient'),
+        [
+            pytest.param(_PASS_CLOSE, False, id='passed_suite_is_scoped_away'),
+            pytest.param(_FAIL_CLOSE, True, id='failed_suite_control'),
+        ],
+    )
+    def test_chain_inside_a_run_all_suite_block(
+        self, tool: ToolKind, close: str, expected_env_transient: bool,
+    ):
+        framed = '\n'.join([_OPEN, *INCIDENT_TYPE_LEG_OUTPUT.splitlines(), close]) + '\n'
+        category = _classify(tool, framed, 1, False)
+        assert (category == FailureCategory.ENV_TRANSIENT) is expected_env_transient
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    def test_disk_full_wins_over_the_uv_chain(self, tool: ToolKind):
+        output = INCIDENT_TYPE_LEG_OUTPUT + 'error: No space left on device (os error 28)\n'
+        assert _classify(tool, output, 1, False) == FailureCategory.DISK_FULL
+
+    @pytest.mark.parametrize('tool', [ToolKind.PYTEST, ToolKind.OPAQUE])
+    def test_failed_verdict_after_the_chain_is_test_failure(self, tool: ToolKind):
+        output = INCIDENT_TYPE_LEG_OUTPUT + _FAILED_PYTEST_LINE
+        assert _classify(tool, output, 1, False) == FailureCategory.TEST_FAILURE
+
+    def test_chain_in_captured_stdout_of_a_failing_test_is_test_failure(self):
+        assert (
+            _classify(ToolKind.PYTEST, _PYTEST_RUN_CAPTURING_UV_CHAIN, 1, False)
+            == FailureCategory.TEST_FAILURE
+        )
+
+    def test_cargo_failed_verdict_after_the_chain_is_test_failure(self):
+        output = INCIDENT_TYPE_LEG_OUTPUT + 'test tests::foo ... FAILED\n'
+        assert _classify(ToolKind.CARGO_TEST, output, 1, False) == FailureCategory.TEST_FAILURE
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        ('passed_block_interior', 'expected_env_transient'),
+        [
+            pytest.param([], True, id='no_verdict_control'),
+            pytest.param(
+                [_FAILED_PYTEST_LINE.rstrip('\n')], False, id='failed_line_in_passed_block',
+            ),
+        ],
+    )
+    def test_verdict_veto_reads_the_full_unscoped_output(
+        self, tool: ToolKind, passed_block_interior: list[str], expected_env_transient: bool,
+    ):
+        """The veto reads the FULL output, not guard 3's scoped text: the
+        asymmetry the task-4492 note in `_classify_environmental` calls the
+        safety property. Scoping blanks the PASSED block's FAILED line, so a
+        veto reading `scoped` would let the chain after the block fire."""
+        output = (
+            '\n'.join([_OPEN, *passed_block_interior, _PASS_CLOSE]) + '\n'
+            + INCIDENT_TYPE_LEG_OUTPUT
+        )
+        category = _classify(tool, output, 1, False)
+        assert (category == FailureCategory.ENV_TRANSIENT) is expected_env_transient
 
 
 # ---------------------------------------------------------------------------

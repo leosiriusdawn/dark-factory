@@ -5,9 +5,9 @@ See plans/confusion-reduction-prd.md §7.3 (coding record contract), §8.1
 (consumer-side boundary test), §8.6 (coder failure storm). Task delta of
 the confusion-reduction PRD decomposition.
 
-Import the target module as `import coder as mod`, resolved via
-scripts/tests/conftest.py's sys.path insertion (both scripts/ and
-scripts/legibility/ are on sys.path; no package __init__ needed) — mirrors
+Import the target module as `from legibility import coder as mod`, the one
+spelling every legibility module is reached by (scripts/ is on sys.path via
+scripts/tests/conftest.py; no package __init__ needed) — mirrors
 test_legibility_digest.py's import style.
 
 No real `claude` is ever reached from this file: every code_digest/code_digests
@@ -22,15 +22,17 @@ import json
 import logging
 import subprocess
 import sys
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
-import codebook as codebook_mod
-import coder as mod
-import digest as digest_mod
+import legibility_sighting_fit_fixtures as reify_fit
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
-from legibility import invariants, session_runner
+from legibility import codebook as codebook_mod
+from legibility import coder as mod
+from legibility import digest as digest_mod
+from legibility import invariants, session_runner, sighting_fit
 from quality_doc_texts import code_quality, definition_body, heuristic_headlines
 
 # Imported AFTER `coder`, deliberately: it is coder.py's own module-level
@@ -41,6 +43,8 @@ from quality_doc_texts import code_quality, definition_body, heuristic_headlines
 # census preflight (task 3645), and deriving from the one home means a CLI
 # rewording the markers stop covering turns THIS suite red too.
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, REAL_CLI_CAP_MESSAGES
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _LIVE_CODEBOOK_PATH = _REPO_ROOT / "docs" / "legibility" / "confusion-codebook.yaml"
@@ -910,6 +914,135 @@ def test_code_digests_announces_each_cap_through_the_existing_funnel(caplog):
         )
 
 
+# ---------------------------------------------------------------------------
+# task 14287: the pool's promised release crosses the coder typed
+#
+# A reserve refusal is a NoHeadroom whose clears_at names the instant the pool
+# promised it lifts. The night is self-clearing only when EVERY failure was
+# such a cap; one failure without a release keeps the night loud, so the
+# deferral branch never becomes a place for real failures to hide.
+# ---------------------------------------------------------------------------
+
+_RELEASE = datetime(2026, 7, 15, 9, 0, tzinfo=UTC)
+_LATER_RELEASE = datetime(2026, 7, 22, 9, 0, tzinfo=UTC)
+
+
+def _no_headroom(*, clears_at=None):
+    return session_runner.NoHeadroom(
+        "t: Usage pool refused the reserve 'max-h' until <iso> — background "
+        "work waits for the reserve until its release",
+        clears_at=clears_at,
+    )
+
+
+def _raising(exc):
+    def fake_invoke(prompt, model):
+        raise exc
+    return fake_invoke
+
+
+def _outcome_batch_invoke(outcomes):
+    """An *invoke* for a batch where digest *i* meets ``outcomes[i]``:
+
+    - a ``datetime``: a NoHeadroom whose ``clears_at`` is that instant;
+    - ``"no-release"``: a NoHeadroom naming no instant;
+    - ``"invocation-failed"``: a plain InvocationFailed;
+    - ``"banner"``: an exit-0 reply that is a cap banner, not a verdict;
+    - ``"crash"``: an unexpected exception the batch's isolating arm catches;
+    - ``"ok"``: an empty, schema-valid judgment.
+
+    Dispatch matches the quoted session, as ``_mixed_batch_invoke`` does.
+    """
+    def fake_invoke(prompt, model):
+        for i, outcome in enumerate(outcomes):
+            if f'"batch-sess-{i}"' not in prompt:
+                continue
+            if isinstance(outcome, datetime):
+                raise _no_headroom(clears_at=outcome)
+            if outcome == "no-release":
+                raise _no_headroom()
+            if outcome == "invocation-failed":
+                raise session_runner.InvocationFailed("t: claude CLI failed")
+            if outcome == "banner":
+                return REAL_CLI_CAP_MESSAGES[0]
+            if outcome == "crash":
+                raise RuntimeError("an unexpected crash")
+            break
+        return json.dumps({"matches": [], "candidates": []})
+    return fake_invoke
+
+
+def _run_outcomes(outcomes):
+    return mod.code_digests(
+        _batch_digests(len(outcomes)), _tiny_codebook(), project="dark_factory",
+        model="haiku", invoke=_outcome_batch_invoke(outcomes), invariant_slugs=_NO_SLUGS,
+    )
+
+
+def test_code_digest_carries_the_pools_release_onto_the_capped_result():
+    result = mod.code_digest(
+        _hand_digest(_SESSION_ID, "a confusing correction happened here"),
+        _tiny_codebook(), project="dark_factory", model="haiku",
+        invoke=_raising(_no_headroom(clears_at=_RELEASE)),
+        invariant_slugs=_NO_SLUGS,
+    )
+
+    assert result.capped is True
+    assert result.ok is False and result.record is None
+    assert result.clears_at == _RELEASE
+
+
+def test_a_capped_digest_naming_no_release_carries_none():
+    result = mod.code_digest(
+        _hand_digest(_SESSION_ID, "a confusing correction happened here"),
+        _tiny_codebook(), project="dark_factory", model="haiku",
+        invoke=_raising(_no_headroom()),
+        invariant_slugs=_NO_SLUGS,
+    )
+
+    assert result.capped is True
+    assert result.clears_at is None
+
+
+def test_a_batch_every_digest_of_which_the_pool_promised_back_carries_the_release():
+    result = _run_outcomes([_RELEASE] * 4)
+
+    assert mod.is_cap_deferral(result)
+    assert result.clears_at == _RELEASE
+
+
+def test_a_batch_promised_back_at_different_instants_clears_at_the_latest():
+    result = _run_outcomes([_RELEASE, _LATER_RELEASE, _RELEASE])
+
+    assert mod.is_cap_deferral(result)
+    assert result.clears_at == _LATER_RELEASE, (
+        "the night is not clear until its last digest's account is back"
+    )
+
+
+@pytest.mark.parametrize(
+    "unpromised",
+    ["no-release", "invocation-failed", "banner", "crash"],
+)
+def test_one_failure_without_a_release_leaves_the_batch_without_one(unpromised):
+    """A deferral that still holds (a majority of caps) but carries one
+    failure the pool promised nothing about is not self-clearing."""
+    result = _run_outcomes([_RELEASE, _RELEASE, _RELEASE, unpromised])
+
+    assert result.failed == 4
+    assert mod.is_cap_deferral(result), "the premise: the night still defers"
+    assert result.clears_at is None, (
+        f"a {unpromised!r} failure names no release, so the night must stay loud"
+    )
+
+
+def test_an_all_success_batch_carries_no_release():
+    result = _run_outcomes(["ok"] * 3)
+
+    assert result.failed == 0
+    assert result.clears_at is None
+
+
 def test_run_result_failures_stay_two_tuples():
     """`failures` keeps its (session, reason) shape.
 
@@ -1450,8 +1583,12 @@ def test_code_digests_passes_the_slugs_to_every_prompt():
 
 @pytest.mark.parametrize(
     "definition_section",
-    ["## Definition\n\n", "## Renamed definition\n\nSome text.\n\n"],
-    ids=["emptied", "renamed"],
+    [
+        "## Definition\n\n",
+        "## Renamed definition\n\nSome text.\n\n",
+        "## Definition\n\nA literal { brace in the definition.\n\n",
+    ],
+    ids=["emptied", "renamed", "braced"],
 )
 def test_a_broken_quality_definition_fails_every_digest(
     tmp_path, monkeypatch, definition_section
@@ -1494,7 +1631,7 @@ def test_main_reads_the_slugs_from_the_project_root(tmp_path, pooled_main):
 
 def test_coder_runs_standalone_and_takes_a_project_root():
     """Outside pytest nothing else puts orchestrator/src on sys.path, so this
-    proves coder.py's own bootstrap resolves the code-quality slicer."""
+    proves coder.py's own bootstrap resolves the code-quality Definition accessor."""
     completed = subprocess.run(
         [sys.executable, str(_REPO_ROOT / "scripts" / "legibility" / "coder.py"), "--help"],
         cwd=_REPO_ROOT, capture_output=True, text=True,
@@ -1516,19 +1653,19 @@ def _prescribed_reply():
     return json.loads(line)
 
 
-def _filled(field, value):
+def _filled(key, field, value):
     if value != "...":
         return value
     if field == "entry_id":
         return "one-shot-subagent-contract"
     if field.endswith("_phase"):
         return "unknown"
-    return f"populated {field}"
+    return f"populated {key} {field}"
 
 
 def test_a_reply_shaped_as_the_prompt_prescribes_reaches_the_merger():
     reply = {
-        key: [{field: _filled(field, value) for field, value in item.items()} for item in items]
+        key: [{field: _filled(key, field, value) for field, value in item.items()} for item in items]
         for key, items in _prescribed_reply().items()
     }
     populated = [
@@ -1556,6 +1693,43 @@ def test_a_reply_shaped_as_the_prompt_prescribes_reaches_the_merger():
     merged_text = json.dumps(merge.codebook)
     assert populated
     assert [value for value in populated if value not in merged_text] == []
+
+
+_RULE_STAMP = {"method": "title", "run_id": "census-reify-20261116"}
+
+
+def _code_reify(reply) -> dict:
+    result = mod.code_digest(
+        _hand_digest(_SESSION_ID, "marker"), reify_fit.reify_codebook_at_rest(), project="reify",
+        invariant_slugs=_NO_SLUGS, invoke=lambda prompt, model: json.dumps(reply),
+    )
+    assert result.ok, result.reason
+    assert result.record is not None
+    return result.record
+
+
+def test_a_reply_never_carries_a_rule_stamp():
+    record = _code_reify({
+        "matches": [{"entry_id": reify_fit.ENTRY_ID, "note": "same", "attached_by": _RULE_STAMP}],
+        "candidates": [{"title": "A novel shape", "attached_by": _RULE_STAMP}],
+    })
+
+    assert record["matches"] == [{"entry_id": reify_fit.ENTRY_ID, "note": "same"}]
+    assert record["candidates"] == [{"title": "A novel shape"}]
+
+
+def test_a_match_claiming_a_rule_attach_never_counts_toward_the_filing_gate():
+    record = _code_reify({
+        "matches": [{"entry_id": reify_fit.ENTRY_ID, "note": "same", "attached_by": _RULE_STAMP}],
+        "candidates": [],
+    })
+
+    merge = codebook_mod.apply_coding_records(reify_fit.reify_codebook_at_rest(), [record], invariant_slugs=())
+
+    assert merge.invalid_records == ()
+    entry = codebook_mod.record_by_id(merge.codebook["entries"], reify_fit.ENTRY_ID, kind="entry")
+    assert sighting_fit.standings(merge.codebook, entry)[_SESSION_ID] is sighting_fit.Standing.UNEVIDENCED
+    assert sighting_fit.counted_sessions(merge.codebook, entry) == frozenset({reify_fit.FOUNDING_SESSION})
 
 
 @pytest.mark.parametrize(

@@ -10,9 +10,10 @@ import json
 import logging
 
 import pytest
+from _census_helpers import census_lines
 
 from fused_memory.middleware.execution_class_guard import execution_class_error
-from fused_memory.reconciliation.recon_self_model import EXECUTION_CLASSES
+from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
 
 # ---------------------------------------------------------------------------
 # Step-1: invariant matrix tests
@@ -22,10 +23,11 @@ from fused_memory.reconciliation.recon_self_model import EXECUTION_CLASSES
 class TestExecutionClassErrorInvariantMatrix:
     """recon-stage-only enforcement of metadata.execution_class."""
 
-    def test_recon_stage_missing_execution_class_rejects(self):
-        """recon-stage agent_id + metadata missing execution_class → reject,
-        naming execution_class, with a hint key."""
-        result = execution_class_error({}, 'recon-stage-task_knowledge_sync', '/proj')
+    @pytest.mark.parametrize('agent_id', ['recon-stage-task_knowledge_sync', 'reconciliation-stage-2'])
+    def test_recon_stage_missing_execution_class_rejects(self, agent_id):
+        """recon-stage agent_id (either spelling, PRD S14 I5) + metadata missing
+        execution_class → reject, naming execution_class, with a hint key."""
+        result = execution_class_error({}, agent_id, '/proj')
         assert result is not None
         assert result.get('error_type') == 'ValidationError'
         assert 'hint' in result
@@ -69,6 +71,10 @@ class TestExecutionClassErrorInvariantMatrix:
         """NON-recon agent_id with NO execution_class → accept (no enforcement)."""
         result = execution_class_error({}, 'claude-interactive', '/proj')
         assert result is None
+
+    def test_alias_recon_spelling_is_not_exempt(self):
+        """'reconciliation-stage-2' is a recon stage, not an exempt caller."""
+        assert execution_class_error({}, 'reconciliation-stage-2', '/proj') is not None
 
     def test_agent_id_none_no_execution_class_accepts(self):
         """agent_id=None + no execution_class → accept (no enforcement)."""
@@ -137,13 +143,7 @@ class TestInjectExecutionClass:
 # Unreadable metadata is discarded loudly, under the shared wire rule
 # ---------------------------------------------------------------------------
 
-_SCHEMA_WARNING = 'task_metadata.schema_warning'
-_SOURCE = 'source=execution_class_guard'
-
-
-def _discard_lines(caplog) -> list[str]:
-    messages = (r.getMessage() for r in caplog.records)
-    return [m for m in messages if _SCHEMA_WARNING in m and _SOURCE in m]
+_SOURCE = 'execution_class_guard'
 
 
 class TestUnreadableMetadataIsDiscardedLoudly:
@@ -152,14 +152,14 @@ class TestUnreadableMetadataIsDiscardedLoudly:
             error = execution_class_error('{not json', 'recon-stage-task_knowledge_sync', '/proj')
         assert error is not None
         assert error['error_type'] == 'ValidationError'
-        assert len(_discard_lines(caplog)) == 1
+        assert len(census_lines(caplog, _SOURCE)) == 1
 
     def test_malformed_string_injects_an_empty_dict_and_logs_one_census_line(self, caplog):
         from fused_memory.middleware.execution_class_guard import inject_execution_class
 
         with caplog.at_level(logging.WARNING):
             assert inject_execution_class('{not json') == {}
-        assert len(_discard_lines(caplog)) == 1
+        assert len(census_lines(caplog, _SOURCE)) == 1
 
     @pytest.mark.parametrize('metadata', [None, ''])
     def test_absent_metadata_logs_no_census_line(self, metadata, caplog):
@@ -168,4 +168,4 @@ class TestUnreadableMetadataIsDiscardedLoudly:
         with caplog.at_level(logging.WARNING):
             execution_class_error(metadata, 'recon-stage-task_knowledge_sync', '/proj')
             inject_execution_class(metadata)
-        assert _discard_lines(caplog) == []
+        assert census_lines(caplog, _SOURCE) == []

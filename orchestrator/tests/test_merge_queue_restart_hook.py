@@ -19,23 +19,29 @@ import asyncio
 import contextlib
 import dataclasses
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import (
     FakeVerifier,
+    GatedAdvanceGitOps,
     fails,
     hangs_until,
     lane_scene_config,
     main_health_probe_spawned,
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, make_placeholder_future, wait_responsive
+from _poll_responsive import poll_responsive
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
@@ -45,26 +51,16 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — mirror test_merge_queue.py
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -99,28 +95,6 @@ async def _make_branch_with_file(
     (worktree / filename).write_text(content)
     await git_ops.commit(worktree, f'Add {filename}')
     return worktree
-
-
-class _GatedAdvanceGitOps:
-    """The real GitOps with ``advance_main`` gated on an Event.
-
-    Injected through ``SpeculativeMergeWorker``'s existing ``git_ops``
-    constructor argument. ``advance_main`` is what ``_journal_landed_then_advance``
-    calls from inside ``_finalize_inflight``'s CAS loop, so gating it there
-    holds the finalize head at FINALIZING (verify already done) without
-    patching a module-level function.
-    """
-
-    def __init__(self, inner: GitOps, gate: asyncio.Event) -> None:
-        self._inner = inner
-        self._gate = gate
-
-    def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
-        return getattr(self._inner, name)
-
-    async def advance_main(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        await self._gate.wait()
-        return await self._inner.advance_main(*args, **kwargs)
 
 
 def _make_request(
@@ -240,6 +214,12 @@ async def _wait_for_finalizing_head_mid_advance(
         f'{req.request_id} never reached the finalize-head FINALIZING '
         f'(mid-advance) state'
     )
+
+
+def _pending_tasks() -> set[asyncio.Task[Any]]:
+    """Every not-done task on the running loop other than the caller's own."""
+    current = asyncio.current_task()
+    return {t for t in asyncio.all_tasks() if t is not current and not t.done()}
 
 
 # ---------------------------------------------------------------------------
@@ -498,6 +478,85 @@ async def test_restart_recovery_integration(
 
 
 # ---------------------------------------------------------------------------
+# task 6310 — a worker stop suspends its requests; each finalizes once, after
+# recovery lands it
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_worker_stop_suspends_queued_requests_and_recovery_finalizes_each_once(
+    git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+) -> None:
+    store = MergeQueueStore(tmp_path / 'data' / 'orchestrator' / 'merge_queue.json')
+    db_path = tmp_path / 'runs.db'
+
+    reqs = []
+    for name in ('suspend-one', 'suspend-two'):
+        wt = await _make_branch_with_file(git_ops, name, f'{name.replace("-", "_")}.py', 'x = 1\n')
+        reqs.append(_make_request(name, name, wt, config))
+    request_ids = {req.request_id for req in reqs}
+
+    # --- Run A: verify never finishes, so a stop suspends both requests ---
+    es_a = EventStore(db_path=db_path, run_id='run-a')
+    queue_a: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    worker_a = SpeculativeMergeWorker(
+        git_ops, queue_a, merge_store=store,
+        verifier=FakeVerifier(default=hangs_until(asyncio.Event())),
+    )
+    async with running_merge_worker(worker_a):
+        for req in reqs:
+            await enqueue_merge_request(queue_a, req, es_a)
+        await poll_responsive(
+            lambda: request_ids <= {r.request_id for r in store.load()},
+            label='worker A journals both requests',
+        )
+
+    assert all(resolved_with_shutdown(req.result) for req in reqs)
+    assert request_ids <= {r.request_id for r in store.load()}
+    suspended = es_a.fetch_events_by_type(EventType.merge_suspended)
+    assert sorted(row['data']['request_id'] for row in suspended) == sorted(request_ids)
+    assert es_a.fetch_events_by_type(EventType.merge_finalized) == []
+
+    # --- Run B: recovery re-enqueues both under their request_ids and lands them ---
+    es_b = EventStore(db_path=db_path, run_id='run-b')
+    queue_b: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    report = await recover_pending_merges(
+        store,
+        queue_b,
+        git_ops,
+        config,
+        event_store=es_b,
+        main_branch=config.git.main_branch,
+        branch_prefix=config.git.branch_prefix,
+        enqueue_merge_request=enqueue_merge_request,
+        select_recovery_winner=select_recovery_winner,
+    )
+    assert report['recovered'] == 2, f'Expected 2 recovered; got {report}'
+    recovered: list[MergeRequest] = report['requests']
+    assert {req.request_id for req in recovered} == request_ids
+
+    worker_b = SpeculativeMergeWorker(
+        git_ops, queue_b, merge_store=store, verifier=FakeVerifier(),
+    )
+    async with running_merge_worker(worker_b):
+        for req in recovered:
+            outcome = await wait_responsive(
+                req.result,
+                timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
+                label=f'recovered {req.task_id} outcome on fresh worker B',
+            )
+            assert outcome.status == 'done', outcome
+
+    await poll_responsive(
+        lambda: len(es_b.fetch_events_by_type_all_runs(EventType.merge_finalized)) >= 2,
+        label='both recovered requests finalize',
+    )
+    finalized = es_b.fetch_events_by_type_all_runs(EventType.merge_finalized)
+    assert sorted(row['data']['request_id'] for row in finalized) == sorted(request_ids)
+    assert [row['data']['state'] for row in finalized] == ['done', 'done']
+
+
+# ---------------------------------------------------------------------------
 # step-17 (task 1772) — idempotency: already-landed branch is dropped
 # ---------------------------------------------------------------------------
 
@@ -587,20 +646,23 @@ async def test_idempotency_already_landed_branch_dropped(
 
 
 # ---------------------------------------------------------------------------
-# step-21 (task 1772) — a CANCELLED owned request stays in the durable journal
+# step-21 (task 1772) — a CANCELLED owned request leaves the durable journal
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_cancelled_owned_request_is_kept_in_the_journal(
+async def test_a_cancelled_owned_request_is_removed_from_the_journal(
     git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
 ) -> None:
-    """A cancelled result Future must be KEPT, so the next boot re-enqueues it.
+    """A cancelled result Future is REMOVED, so the next boot does not replay it.
 
-    The owned-request done-callback discriminates by MergeOutcome.reason, not
-    by status. Its other three cases are each covered end-to-end elsewhere in
-    this module, so only the cancelled one is driven here:
+    No shutdown cancels a merge future: the worker's stop() resolves it with
+    the shutdown outcome instead (task 6267), so every cancel abandons the
+    merge. The owned-request done-callback keeps only that shutdown outcome.
+    Its other three cases are each covered end-to-end elsewhere in this
+    module, so only the cancelled one is driven here:
 
+      cancelled                    -> REMOVED
       blocked / reason != shutdown -> REMOVED
         test_anti_retry_deterministic_failure_not_requeued
       blocked / reason == shutdown -> KEPT
@@ -609,38 +671,44 @@ async def test_cancelled_owned_request_is_kept_in_the_journal(
         test_worker_merge_store_record_and_clear
 
     A cancellation carries no MergeOutcome at all, so it is the one case with
-    no outcome-carrying end-to-end driver; it is reached here by cancelling a
-    real enqueued request while its verify hangs.
+    no outcome-carrying end-to-end driver. It is reached here by cancelling a
+    real enqueued request while its verify hangs. The worker is then stopped
+    gracefully, so nothing it started outlives the test.
     """
     store = MergeQueueStore(tmp_path / 'data' / 'orchestrator' / 'merge_queue.json')
     wt = await _make_branch_with_file(
-        git_ops, 'cancelled-kept', 'cancelled_kept.py', 'e = 5\n',
+        git_ops, 'cancelled-removed', 'cancelled_removed.py', 'e = 5\n',
     )
-    req = _make_request('cancelled-kept', 'cancelled-kept', wt, config)
+    req = _make_request('cancelled-removed', 'cancelled-removed', wt, config)
 
     block_event = asyncio.Event()  # never set: the verify hangs so the worker keeps ownership
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    verifier = FakeVerifier(default=hangs_until(block_event))
     worker = SpeculativeMergeWorker(
-        git_ops, queue, merge_store=store,
-        verifier=FakeVerifier(default=hangs_until(block_event)),
+        git_ops, queue, merge_store=store, verifier=verifier,
     )
-    worker_task = asyncio.create_task(worker.run())
-    try:
+    async with running_merge_worker(worker):
         await queue.put(req)
         await _wait_for_finalizing_head(worker, store, req)
+        await wait_responsive(
+            verifier.await_entry(),
+            timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
+            label='cancelled-removed verify to hang inside the fake verifier',
+        )
 
         req.result.cancel()
         await asyncio.sleep(0)
 
         ids = {r.request_id for r in store.load()}
-        assert req.request_id in ids, (
-            f'a cancelled request must be KEPT so the next boot can re-enqueue '
-            f'it; ids={ids}'
+        assert req.request_id not in ids, (
+            f'a cancelled request must be REMOVED so the next boot does not '
+            f'replay an abandoned merge; ids={ids}'
         )
-    finally:
-        worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
+
+    leftover = _pending_tasks()
+    assert not leftover, (
+        f'tasks outlived the stopped worker: {sorted(map(repr, leftover))}'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -821,6 +889,10 @@ async def test_stop_releases_finalizing_head_worktree_host_slot_and_speculation_
     The head was merged speculatively onto the request ahead of it, so it
     carries a permit, and it verifies at _inflight[0] (task 5303).
     """
+    # Deep chains off (task 8527): under the operational yaml's chain_cap the
+    # first request, alone in the verify frontier, would chain the second into
+    # one tip verify, and this scene needs each verifying on its own.
+    config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
     store = MergeQueueStore(tmp_path / 'data' / 'orchestrator' / 'merge_queue.json')
 
     ahead_wt = await _make_branch_with_file(
@@ -846,38 +918,40 @@ async def test_stop_releases_finalizing_head_worktree_host_slot_and_speculation_
     await queue.put(head)
 
     try:
-        await _wait_for_speculative_head(worker, head)
+        try:
+            await _wait_for_speculative_head(worker, head)
 
-        gate_ahead.set()
-        outcome = await wait_responsive(
-            ahead.result, timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
-            label='the request ahead of the speculative head to land',
-        )
-        assert outcome.status == 'done', f'Expected the ahead request to land; got {outcome!r}'
+            gate_ahead.set()
+            outcome = await wait_responsive(
+                ahead.result, timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
+                label='the request ahead of the speculative head to land',
+            )
+            assert outcome.status == 'done', f'Expected the ahead request to land; got {outcome!r}'
 
-        await asyncio.wait_for(
-            verifier.await_entry(2), timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
-        )
-        await _wait_for_finalizing_head(worker, store, head)
+            await asyncio.wait_for(
+                verifier.await_entry(2), timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
+            )
+            await _wait_for_finalizing_head(worker, store, head)
 
-        head_entry = next(
-            (e for e in worker.snapshot()['entries'] if e['task_id'] == head.task_id),
-            None,
-        )
-        assert head_entry is not None and head_entry['host'] is not None, (
-            f'the verifying finalize head must be listed with a host: {head_entry!r}'
-        )
-        head_merge_wt = Path(head_entry['worktree']).resolve()
-        host = head_entry['host']
+            head_entry = next(
+                (e for e in worker.snapshot()['entries'] if e['task_id'] == head.task_id),
+                None,
+            )
+            assert head_entry is not None and head_entry['host'] is not None, (
+                f'the verifying finalize head must be listed with a host: {head_entry!r}'
+            )
+            head_merge_wt = Path(head_entry['worktree']).resolve()
+            host = head_entry['host']
 
-        assert _finalize_head_holdings(worker, head_merge_wt, host) == {
-            'worktree_on_disk': True,
-            'worktree_owned': True,
-            'host_slot': 'busy',
-            'verifier_owned_permits': 1,
-        }, 'the verifying finalize head must hold every resource before stop()'
-
-        await worker.stop()
+            assert _finalize_head_holdings(worker, head_merge_wt, host) == {
+                'worktree_on_disk': True,
+                'worktree_owned': True,
+                'host_slot': 'busy',
+                'verifier_owned_permits': 1,
+            }, 'the verifying finalize head must hold every resource before stop()'
+        finally:
+            # The act under test; a finally so a give-up above still stops the worker.
+            await worker.stop()
 
         assert head.result.result() == MergeOutcome(
             'blocked', reason=MERGE_WORKER_SHUTDOWN_REASON,
@@ -911,6 +985,10 @@ async def test_stop_resolves_deque_head_verifying_before_its_first_await(
     awaits -- here the worktree cleanup of an item awaiting verify -- and the
     verifier loop can finalize it during any of them.
     """
+    # Deep chains off (task 8527): under the operational yaml's chain_cap the
+    # first request, alone in the verify frontier, would chain the second into
+    # one tip verify, and this scene needs each verifying on its own.
+    config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
     head_wt = await _make_branch_with_file(
         git_ops, 'deque-head-shutdown', 'deque_head.py', 'h = 1\n',
     )
@@ -1085,7 +1163,7 @@ async def test_stop_does_not_preempt_finalizing_head_mid_advance(
     # pre-empting it — unlike the VERIFYING-sub-case tests above, where stop()
     # is expected to resolve the request itself.
     worker = SpeculativeMergeWorker(
-        _GatedAdvanceGitOps(git_ops, advance_gate),  # type: ignore[arg-type]
+        GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate),
         queue,
         verifier=FakeVerifier(),
     )

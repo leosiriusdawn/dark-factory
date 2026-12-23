@@ -22,55 +22,112 @@ do not yet exist.
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _escalation_server_capture import create_server_kwargs
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
+from _known_red_fakes import evidence, file_check, make_book
+from _l0_sweep_harness import pending_l0
+from _recording_event_store import _RecordingEventStore
+from _startup_harness import journal_merge_request, merge_lane_harness_factory
+from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
+from shared.task_submit import SubmitOutcome, SubmittedTask
+from shared.testing_mcp_stub import StubMcpServer
 
+from orchestrator import flake_debt_drain
+from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
 from orchestrator.background_service import BackgroundService, ManagedService
 from orchestrator.config import OrchestratorConfig
+from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_debt_drain import STALE_DUE_ESCALATION_SENTINEL
+from orchestrator.flake_health import HEALTH_TICK_SECS
 from orchestrator.flake_ledger import (
+    UNKNOWN_TEST_ID,
     DueItem,
     FlakeCallSite,
+    FlakeVerdict,
     enqueue_debt,
+    ensure_schema,
     ledger_db_path,
+    open_debt,
+    read_debt,
     read_due_items,
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.merge_lane.known_red import ArmSource, ClearReason
+from orchestrator.merge_test_schedule.model import Mode, ModelFit
+from orchestrator.merge_test_schedule.state import ScheduleStore, read_model_fit, schedule_db_path
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.review_suggestions.deferral import DeferredSuggestion
+from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
+
+pytestmark = pytest.mark.medium
 
 # Canonical start-order registration list — task 2241 plan.json "HARNESS
 # MIGRATION": the loop-stall monitor first, so it watches every other
 # service's whole life and stops last (task 7366); then escalation-server and
-# merge-worker (the recovery block depends on both being live); the remaining bespoke adapter (offline-lane)
-# and the seven BackgroundService sweeps follow, then the always-on services
+# merge-worker (the recovery block needs the escalation server live and the
+# merge worker constructed, not running; task 8268); the remaining bespoke adapter (offline-lane)
+# and the nine BackgroundService sweeps follow, then the always-on services
 # that keep their cadence whatever the dispatch loop does (task 5344; the
-# verify-admission watch, task 5628; the flake-debt drain, task 6934).
+# verify-admission watch, task 5628; the flake-debt drain, task 6934; the
+# flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
+# 3792). deferred-suggestion-recovery, always on, follows warm-lane-gc (task
+# 12181); task-meta-gc follows it on its own timer (task 3159), and
+# progress-age, whose kill switch is read per pass, follows (task 3171), and
+# idle-workflow-reaper, registered unconditionally with its kill switch also
+# read per pass, follows it (task 5153). merge-test-schedule-fit, always
+# registered with its mode read per pass, follows it (task 12429).
+# shadow-eval precedes merge-worker, which is built with its coordinator as
+# the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
+# always on, follows stranded-reconcile on its interval (task 10216).
+# claimant-lease follows merge-worker, so it stops before it and freezes the
+# claims of the merge requests still queued at shutdown (task 10941).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
+    'shadow-eval',
     'merge-worker',
+    'claimant-lease',
     'offline-lane',
     'orphan-l0-reaper',
+    'stale-l0-surface',
     'terminal-status-watcher',
     'watcher-supervisor',
     'stranded-reconcile',
+    'rejoin-wait',
     'main-tip-sweep',
     'no-landings-breaker',
     'deterministic-recon-sweep',
+    'scheduled-deploy-settle',
     'warm-lane-gc',
+    'deferred-suggestion-recovery',
+    'task-meta-gc',
     'stale-service-restart',
     'merge-heartbeat',
     'verify-admission-watch',
     'flake-debt-drain',
+    'flake-debt-resolution',
+    'flake-ledger-health',
+    'progress-age',
+    'idle-workflow-reaper',
+    'merge-test-schedule-fit',
+    'known-red-tick',
+    'shadow-settle',
 ]
 
 
@@ -79,6 +136,7 @@ _CANONICAL_ORDER = [
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures('code_default_config')
 class TestLifecycleRegistrationOrder:
     """harness._build_lifecycle_registry() wires the canonical name order."""
 
@@ -109,6 +167,134 @@ class TestLifecycleRegistrationOrder:
         names = [s.name for s in harness._lifecycle.services]
         assert 'warm-lane-gc' not in names
         assert names == [n for n in _CANONICAL_ORDER if n != 'warm-lane-gc']
+
+    def test_disabled_stale_l0_surface_is_absent(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=False))
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n != 'stale-l0-surface']
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_stale_l0_surface_runs_at_its_configured_interval(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        assert surface.interval_secs == config.stale_l0_surface_interval_secs == 900.0
+
+    @pytest.mark.asyncio
+    async def test_the_registered_stale_l0_surface_pass_surfaces_a_strand_once_across_ticks(
+        self, tmp_path: Path,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=True)
+        harness = Harness(config)
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        queue = EscalationQueue(tmp_path / 'escalations')
+        harness._escalation_queue = queue
+        event_store = _RecordingEventStore()
+        harness.event_store = event_store
+        esc = pending_l0(
+            queue.make_id('5189'), task_id='5189',
+            pending_secs=2 * config.stale_l0_surface_threshold_secs, now=datetime.now(UTC),
+        )
+        queue.submit(esc)
+
+        await surface.pass_fn()
+        await surface.pass_fn()
+
+        surfaced = [
+            payload['data']['escalation_id']
+            for name, payload in event_store.events if name == 'stale_l0_strand_surfaced'
+        ]
+        assert surfaced == [esc.id]
+
+    def test_scheduled_deploy_settle_follows_the_recon_sweep_gate(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.deterministic_recon_sweep_enabled = False
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        gated = {'deterministic-recon-sweep', 'scheduled-deploy-settle'}
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n not in gated]
+
+    def test_disabled_task_meta_gc_is_absent(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.task_meta_gc.enabled = False
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n != 'task-meta-gc']
+
+    @pytest.mark.asyncio
+    async def test_a_scheduled_deploy_settle_pass_without_a_queue_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [settle] = [s for s in harness._lifecycle.services if s.name == 'scheduled-deploy-settle']
+        assert isinstance(settle, BackgroundService)
+
+        with caplog.at_level('WARNING', logger='orchestrator.harness'):
+            await settle.pass_fn()
+
+        assert any(
+            'scheduled-deploy settle' in r.getMessage() and 'no escalation queue' in r.getMessage()
+            for r in caplog.records if r.levelname == 'WARNING'
+        )
+
+    def test_an_enabled_ptodo_liveness_sweep_registers_after_warm_lane_gc(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.ptodo_liveness_sweep_enabled = True
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        after_gc = _CANONICAL_ORDER.index('warm-lane-gc') + 1
+        assert [s.name for s in harness._lifecycle.services] == [
+            *_CANONICAL_ORDER[:after_gc], 'ptodo-liveness-sweep', *_CANONICAL_ORDER[after_gc:],
+        ]
+        [sweep] = [s for s in harness._lifecycle.services if s.name == 'ptodo-liveness-sweep']
+        assert isinstance(sweep, BackgroundService)
+        assert sweep.interval_secs == config.ptodo_liveness_sweep_interval_secs
+
+    @pytest.mark.asyncio
+    async def test_a_ptodo_liveness_sweep_pass_without_a_binary_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.ptodo_liveness_sweep_enabled = True
+        harness = Harness(config)
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [sweep] = [s for s in harness._lifecycle.services if s.name == 'ptodo-liveness-sweep']
+        assert isinstance(sweep, BackgroundService)
+
+        with caplog.at_level('WARNING', logger='orchestrator.ptodo_liveness_sweep'):
+            await sweep.pass_fn()
+
+        missing_binary = str(tmp_path / 'target' / 'release' / 'reify-audit')
+        assert any(
+            missing_binary in r.getMessage() and 'no escalation queue' in r.getMessage()
+            for r in caplog.records if r.levelname == 'WARNING'
+        )
 
     @pytest.mark.asyncio
     async def test_the_first_service_is_a_live_loop_stall_monitor(
@@ -168,7 +354,6 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
     h.git_ops.worktree_base = tmp_path / '.worktrees'
 
     h._dismiss_stale_escalations = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()
@@ -183,6 +368,7 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
     return h, mock_mcp
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestLifecycleRegistryRunWiring:
     """run() awaits start_all() during startup and stop_all() in the finally.
 
@@ -228,7 +414,8 @@ class TestLifecycleRegistryRunWiring:
         _dismiss_stale_escalations (task 2241 design decision: the
         startup-ritual collapse is safe because escalation-server +
         merge-worker are registered first-in-order and the seven sweeps are
-        sleep-first)."""
+        sleep-first). The recovery block needs the merge worker constructed,
+        not running: its loop launches after finish_startup() (task 8268)."""
         h, _mock_mcp = _make_run_wired_harness(tmp_path)
         h._build_lifecycle_registry()
         assert h._lifecycle is not None
@@ -388,3 +575,568 @@ class TestFlakeDebtDrainPass:
         [record] = fresh.get_by_task(STALE_DUE_ESCALATION_SENTINEL, status='pending')
         assert record.level == 1
         assert record.category == 'infra_issue'
+
+
+class TestDeferredSuggestionRecoveryPass:
+    """The registered ``deferred-suggestion-recovery`` pass files a done task's queue (task 12181).
+
+    Every MCP call, the scheduler's included, reaches a local stub: the
+    config's default fused-memory URL is a live server on this host.
+    """
+
+    _SUGGESTION = {
+        'reviewer': 'reviewer-alpha', 'category': 'category-alpha',
+        'description': 'description-alpha', 'location': 'src/a.py:5',
+    }
+
+    @staticmethod
+    def _curator(name: str, arguments: object) -> dict:
+        return {'ticket': 'tkt-1'} if name == 'submit_task' else {'success': True}
+
+    def _harness(self, tmp_path: Path, server: StubMcpServer) -> Harness:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.fused_memory.url = server.url
+        h = Harness(config)
+        h._build_lifecycle_registry()
+        h.scheduler.get_statuses = AsyncMock(return_value=({'77': 'done'}, None))
+        h.scheduler.get_task = AsyncMock(
+            return_value={'id': '77', 'title': 'T', 'description': 'd', 'metadata': {}},
+        )
+        h.scheduler.update_task = AsyncMock(return_value=True)
+        return h
+
+    def _queue(self, h: Harness) -> TaskArtifacts:
+        TaskArtifacts.task_root_for(h.git_ops.worktree_base, '77').mkdir(parents=True)
+        artifacts = TaskRootArtifacts.of(h.git_ops.worktree_base, '77')
+        artifacts.append_deferred_suggestions(
+            [DeferredSuggestion(dict(self._SUGGESTION), 'abc123').to_record()],
+        )
+        return artifacts
+
+    @staticmethod
+    def _service(h: Harness) -> BackgroundService:
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'deferred-suggestion-recovery'
+        ]
+        return service
+
+    @pytest.mark.defect('explore:20261204T055413:1')
+    @pytest.mark.asyncio
+    async def test_pass_files_a_done_tasks_queue_once_and_empties_it(
+        self, tmp_path: Path,
+    ) -> None:
+        with StubMcpServer(stateful=False, tools=self._curator) as server:
+            h = self._harness(tmp_path, server)
+            artifacts = self._queue(h)
+            service = self._service(h)
+
+            assert service.interval_secs == RECOVERY_INTERVAL_SECS
+            await service.pass_fn()
+
+            [filed] = server.tool_call_arguments('submit_task')
+        assert self._SUGGESTION['description'] in str(filed)
+        assert artifacts.read_deferred_suggestions() == []
+
+    @pytest.mark.defect('explore:20261204T055413:1')
+    @pytest.mark.asyncio
+    async def test_pass_leaves_a_held_tasks_queue(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        with StubMcpServer(stateful=False, tools=self._curator) as server:
+            h = self._harness(tmp_path, server)
+            artifacts = self._queue(h)
+            monkeypatch.setattr(h.scheduler, 'is_actively_held', lambda task_id: True)
+
+            await self._service(h).pass_fn()
+
+            assert server.tool_call_arguments('submit_task') == ()
+        assert len(artifacts.read_deferred_suggestions()) == 1
+
+class TestMergeTestScheduleFitPass:
+    """The registered ``merge-test-schedule-fit`` pass writes the daily fit in a scheduling mode (task 12429)."""
+
+    @staticmethod
+    def _service(config: OrchestratorConfig, tmp_path: Path) -> BackgroundService:
+        h = Harness(config)
+        h.event_store = EventStore(tmp_path / 'runs.db', run_id='t')
+        h._build_lifecycle_registry()
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'merge-test-schedule-fit'
+        ]
+        return service
+
+    @pytest.mark.asyncio
+    async def test_a_log_mode_pass_writes_one_model_fit(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.LOG))
+
+        await self._service(config, tmp_path).pass_fn()
+
+        assert isinstance(await read_model_fit(ScheduleStore(schedule_db_path(tmp_path))), ModelFit)
+
+    @pytest.mark.asyncio
+    async def test_a_mode_off_pass_creates_no_schedule_store(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.OFF))
+
+        await self._service(config, tmp_path).pass_fn()
+
+        assert not schedule_db_path(tmp_path).exists()
+
+
+class TestTaskMetaGcPass:
+    """The registered ``task-meta-gc`` pass reads the scheduler and the queue when it runs.
+
+    Both are bound after ``_build_lifecycle_registry``: the escalation queue is
+    created later by ``_start_escalation_server``.
+    """
+
+    @staticmethod
+    def _config(tmp_path: Path) -> OrchestratorConfig:
+        """Operational config, with the sweep's own registration and grace pinned."""
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.task_meta_gc.enabled = True
+        config.task_meta_gc.grace_days = 14.0
+        return config
+
+    @staticmethod
+    def _aged_task_root(h: Harness, task_id: str) -> Path:
+        root = TaskArtifacts.task_root_for(h.git_ops.worktree_base, task_id)
+        root.mkdir(parents=True)
+        (root / 'plan.json').write_text('{}')
+        old = time.time() - h.config.task_meta_gc.grace_secs - 86400
+        os.utime(root / 'plan.json', (old, old))
+        os.utime(root, (old, old))
+        return root
+
+    @staticmethod
+    def _gc_service(h: Harness) -> BackgroundService:
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'task-meta-gc'
+        ]
+        return service
+
+    @pytest.mark.asyncio
+    async def test_pass_reclaims_an_aged_terminal_root(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger='orchestrator.task_meta_gc')
+        config = self._config(tmp_path)
+        h = Harness(config)
+        h._build_lifecycle_registry()
+        h.scheduler.get_statuses = AsyncMock(return_value=({'77': 'done'}, None))
+        root = self._aged_task_root(h, '77')
+        service = self._gc_service(h)
+
+        assert service.interval_secs == config.task_meta_gc.interval_secs
+        await service.pass_fn()
+
+        assert not root.exists()
+        assert any('task-meta gc: reclaimed 1 task roots' in m for m in _messages(caplog))
+
+    @pytest.mark.asyncio
+    async def test_a_failed_pass_files_on_the_live_harness_queue(self, tmp_path: Path) -> None:
+        config = self._config(tmp_path)
+        config.escalation.host = '127.0.0.1'
+        config.escalation.port = 0
+        config.task_meta_gc.failure_streak_threshold = 1
+        h = Harness(config)
+        h.review_checkpoint = None
+        h._build_lifecycle_registry()
+        await create_server_kwargs(h)
+        h.scheduler.get_statuses = AsyncMock(
+            side_effect=[({'77': 'done'}, None), ({}, RuntimeError('fm down'))],
+        )
+        root = self._aged_task_root(h, '77')
+
+        await self._gc_service(h).pass_fn()
+
+        fresh = EscalationQueue(escalation_queue_dir(tmp_path))
+        [record] = fresh.get_by_task(TASK_META_GC_SENTINEL, status='pending')
+        assert record.level == 1
+        assert record.task_meta_gc_failure is not None
+        assert record.task_meta_gc_failure['failed_total'] == 1
+        assert root.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# task 8409: the flake-debt resolution sweep closes a done owner's cycle and
+# records one event per pass
+# ---------------------------------------------------------------------------
+
+_FLAKY_TEST = 'tests/test_flaky.py::test_x'
+
+
+class _FilingClient:
+    """A ``flake_ledger.FlakeLedgerTaskClient`` that files one pending de-flake task."""
+
+    async def submit_task(self, arguments: dict) -> SubmitOutcome:
+        return SubmittedTask('deflake-1', 'pending')
+
+    async def get_statuses(self, ids: list[str]) -> tuple[dict[str, str], Exception | None]:
+        return {'deflake-1': 'pending'}, None
+
+    async def get_task(self, task_id: str) -> tuple[dict | None, Exception | None]:
+        return {'id': 'deflake-1', 'status': 'pending', 'metadata': {}}, None
+
+    async def commit_planning(self, task_ids: list[str]) -> None:
+        return None
+
+
+class TestFlakeDebtResolutionPass:
+    """The registered ``flake-debt-resolution`` pass reads owners through the harness's
+    scheduler and writes its report to the harness's event store, when one is wired."""
+
+    @staticmethod
+    async def _seeded_harness(tmp_path: Path) -> Harness:
+        config = OrchestratorConfig(project_root=tmp_path)
+        h = Harness(config)
+        await open_debt(
+            ledger_db_path(tmp_path), config.fused_memory.project_id, _FLAKY_TEST,
+            task_client=_FilingClient(),
+        )
+        row = read_debt(ledger_db_path(tmp_path), _FLAKY_TEST)
+        assert row is not None and row.owner_task_id == 'deflake-1'
+        return h
+
+    @staticmethod
+    async def _run_registered_pass(h: Harness) -> None:
+        h._build_lifecycle_registry()
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'flake-debt-resolution'
+        ]
+        assert service.interval_secs == flake_debt_drain.RESOLUTION_INTERVAL_SECS
+        done = {'id': 'deflake-1', 'status': 'done', 'metadata': {}}
+        with patch.object(h.scheduler, 'dispatch_tool', AsyncMock(return_value=done)):
+            await service.pass_fn()
+
+    @staticmethod
+    def _resolved(tmp_path: Path) -> bool:
+        row = read_debt(ledger_db_path(tmp_path), _FLAKY_TEST)
+        assert row is not None
+        return row.resolved_at is not None
+
+    @pytest.mark.asyncio
+    async def test_pass_closes_a_done_owners_cycle_and_emits_one_event(
+        self, tmp_path: Path,
+    ) -> None:
+        h = await self._seeded_harness(tmp_path)
+        h.event_store = EventStore(tmp_path / 'events.db', run_id='t')
+
+        await self._run_registered_pass(h)
+
+        assert self._resolved(tmp_path)
+        [event] = h.event_store.fetch_events_by_type(EventType.flake_debt_resolution_pass)
+        assert event['data'] == {
+            'examined': 1, 'resolved': 1, 'owner_unreadable': 0, 'stop': None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_pass_over_an_empty_ledger_still_emits_its_event(
+        self, tmp_path: Path,
+    ) -> None:
+        """An hour with no event must mean the service is not running, never that it
+        found nothing to examine."""
+        h = Harness(OrchestratorConfig(project_root=tmp_path))
+        h.event_store = EventStore(tmp_path / 'events.db', run_id='t')
+
+        await self._run_registered_pass(h)
+
+        [event] = h.event_store.fetch_events_by_type(EventType.flake_debt_resolution_pass)
+        assert event['data'] == {
+            'examined': 0, 'resolved': 0, 'owner_unreadable': 0, 'stop': None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_pass_without_an_event_store_still_resolves(self, tmp_path: Path) -> None:
+        h = await self._seeded_harness(tmp_path)
+        h.event_store = None
+
+        await self._run_registered_pass(h)
+
+        assert self._resolved(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# task 3792: the flake-ledger health sweep reads config, queue and claimant per pass
+# ---------------------------------------------------------------------------
+
+
+class TestFlakeLedgerHealthPass:
+    """The registered ``flake-ledger-health`` pass files on the queue the harness holds
+    when it runs, against the config the harness holds then (reload is live)."""
+
+    @staticmethod
+    def _config(tmp_path: Path) -> OrchestratorConfig:
+        """Operational config, with every flake_ledger knob this test relies on pinned.
+
+        The root test_command is pinned to a pytest run the isolated rerun can scope.
+        A bare config inherits the operational YAML's chained command, and with no
+        module configs discovered, merge_gate's class 1 would read not applicable
+        (isolated_rerun_reach.py, task 13157).
+        """
+        config = OrchestratorConfig(project_root=tmp_path, test_command='pytest')
+        config.flake_ledger.enabled = True
+        config.flake_ledger.gate_blind_rate_threshold = 0.25
+        config.flake_ledger.gate_blind_min_observations = 8
+        config.flake_ledger.gate_blind_window_hours = 168
+        config.flake_ledger.health_sweep_interval_secs = 900.0
+        return config
+
+    @staticmethod
+    def _blind_harness(tmp_path: Path) -> Harness:
+        h = Harness(TestFlakeLedgerHealthPass._config(tmp_path))
+        h._build_lifecycle_registry()
+        h._escalation_queue = EscalationQueue(tmp_path / 'esc')
+        db_path = ledger_db_path(tmp_path)
+        ensure_schema(db_path)
+        now = datetime.now(UTC)
+        for i in range(8):
+            seed_occurrence(
+                db_path,
+                test_id=UNKNOWN_TEST_ID,
+                observed_at=(now - timedelta(hours=1, minutes=i)).isoformat(),
+                verdict=FlakeVerdict.unconfirmable,
+            )
+        return h
+
+    @staticmethod
+    def _health_service(h: Harness) -> BackgroundService:
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'flake-ledger-health'
+        ]
+        return service
+
+    @staticmethod
+    def _gate_blind_records(h: Harness) -> list:
+        assert h._escalation_queue is not None
+        return [
+            e for e in h._escalation_queue.get_pending()
+            if e.category == EscalationCategory.FLAKE_LEDGER_GATE_BLIND
+        ]
+
+    @pytest.mark.asyncio
+    async def test_pass_files_a_gate_blind_record_on_the_harness_queue(
+        self, tmp_path: Path,
+    ) -> None:
+        h = self._blind_harness(tmp_path)
+        owner_read = AsyncMock(return_value=({}, None))
+        h.scheduler.get_statuses = owner_read
+        service = self._health_service(h)
+
+        assert service.interval_secs == HEALTH_TICK_SECS
+        await service.pass_fn()
+
+        [record] = self._gate_blind_records(h)
+        assert record.level == 2
+        owner_read.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_live_kill_switch_is_honoured_without_rebuilding_the_registry(
+        self, tmp_path: Path,
+    ) -> None:
+        h = self._blind_harness(tmp_path)
+        h.config.flake_ledger.enabled = False
+
+        await self._health_service(h).pass_fn()
+
+        assert self._gate_blind_records(h) == []
+
+    @pytest.mark.asyncio
+    async def test_a_live_threshold_is_honoured_without_rebuilding_the_registry(
+        self, tmp_path: Path,
+    ) -> None:
+        h = self._blind_harness(tmp_path)
+        h.config.flake_ledger.gate_blind_rate_threshold = 1.0
+
+        await self._health_service(h).pass_fn()
+
+        assert self._gate_blind_records(h) == []
+
+    @pytest.mark.asyncio
+    async def test_a_project_the_rerun_cannot_reach_files_no_gate_blind_record(
+        self, tmp_path: Path,
+    ) -> None:
+        # reify's shape: no module registered, a root test_command that is not one
+        # pytest run.  The pass reads that from the config the harness holds.
+        h = self._blind_harness(tmp_path)
+        h.config.test_command = REIFY_ROOT_TEST_COMMAND
+        h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
+        # offline_lane has its own confirm, so the config does not silence it.  Its
+        # record witnesses that the pass ran: run_tick swallows a failed pass, and an
+        # empty queue alone would not tell a silenced merge_gate from that.
+        now = datetime.now(UTC)
+        for i in range(8):
+            seed_occurrence(
+                ledger_db_path(tmp_path),
+                test_id=UNKNOWN_TEST_ID,
+                observed_at=(now - timedelta(hours=1, minutes=i)).isoformat(),
+                verdict=FlakeVerdict.unconfirmable,
+                call_site=FlakeCallSite.offline_lane,
+            )
+
+        await self._health_service(h).pass_fn()
+
+        [record] = self._gate_blind_records(h)
+        assert 'offline_lane' in record.summary, record.summary
+        assert 'merge_gate' not in record.summary, record.summary
+
+
+# ---------------------------------------------------------------------------
+# task 8268 (plans/startup-hardening-prd.md §3.4): the merge worker is
+# constructed at 1b; its loop is launched only after finish_startup()
+# ---------------------------------------------------------------------------
+
+class _ProcessKillingFault(BaseException):
+    """Escapes the startup-step runner, which catches only ``Exception``."""
+
+
+@pytest.fixture
+def make_merge_lane_harness(tmp_path: Path) -> Callable[[], Harness]:
+    return merge_lane_harness_factory(tmp_path)
+
+
+def _drain_queued(h: Harness) -> list:
+    queued = []
+    while not h._merge_queue.empty():
+        queued.append(h._merge_queue.get_nowait())
+    return queued
+
+
+def _messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records]
+
+
+def _index_of(messages: list[str], fragment: str) -> int:
+    return next(i for i, m in enumerate(messages) if fragment in m)
+
+
+def _merge_worker_loops() -> list[asyncio.Task]:
+    return [t for t in asyncio.all_tasks() if t.get_name() == 'merge-worker']
+
+
+@pytest.mark.asyncio
+class TestMergeWorkerLaunchedAfterStartup:
+    async def test_a_crash_in_2c_resolves_no_journaled_merge(
+        self, make_merge_lane_harness,
+    ) -> None:
+        h = make_merge_lane_harness()
+        request_id = await journal_merge_request(h, '41')
+        h._recover_crashed_tasks = AsyncMock(side_effect=_ProcessKillingFault('injected 2c'))
+
+        with pytest.raises(_ProcessKillingFault):
+            await h.run(prd_path=None)
+
+        assert h.event_store is not None
+        assert h.event_store.fetch_events_by_type(EventType.merge_finalized) == []
+        [queued] = _drain_queued(h)
+        assert queued.request_id == request_id
+        assert not queued.result.done()
+
+        h2 = make_merge_lane_harness()
+        await h2.run(prd_path=None, dry_run=True)
+
+        assert [r.request_id for r in _drain_queued(h2)] == [request_id]
+
+    async def test_a_healthy_start_launches_the_loop_after_the_task_tree_is_populated(
+        self, make_merge_lane_harness, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h = make_merge_lane_harness()
+        loops_during_2c: list[asyncio.Task] = []
+        loops_at_first_acquire: list[asyncio.Task] = []
+
+        async def recover_crashed_tasks() -> None:
+            loops_during_2c.extend(_merge_worker_loops())
+
+        h._recover_crashed_tasks = recover_crashed_tasks
+
+        async def first_acquire(*_args: object) -> None:
+            loops_at_first_acquire.extend(_merge_worker_loops())
+            raise RuntimeError('__stop_sentinel__')
+
+        h.scheduler.acquire_next = AsyncMock(side_effect=first_acquire)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'), \
+             pytest.raises(RuntimeError, match='__stop_sentinel__'):
+            await h.run(prd_path=None)
+
+        assert loops_during_2c == []
+        assert len(loops_at_first_acquire) == 1
+        messages = _messages(caplog)
+        assert _index_of(messages, 'Task tree populated') < _index_of(
+            messages, 'Speculative merge worker started',
+        )
+
+    async def test_a_dry_run_start_never_runs_the_loop(
+        self, make_merge_lane_harness, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h = make_merge_lane_harness()
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+            await h.run(prd_path=None, dry_run=True)
+
+        assert _merge_worker_loops() == []
+        assert not any('Speculative merge worker started' in m for m in _messages(caplog))
+        h.scheduler.finish_startup.assert_called_once()
+
+    async def test_stopping_a_constructed_but_unlaunched_merge_worker_resolves_nothing(
+        self, make_merge_lane_harness,
+    ) -> None:
+        h = make_merge_lane_harness()
+        h._build_lifecycle_registry()
+        assert h._lifecycle is not None
+        [service] = [s for s in h._lifecycle.services if s.name == 'merge-worker']
+        await service.start()
+        assert h._merge_worker is not None
+        assert _merge_worker_loops() == []
+
+        with patch.object(h._merge_worker, 'stop', AsyncMock()) as stop, \
+             patch.object(h._drain_participant, 'on_shutdown', MagicMock()) as on_shutdown:
+            await service.stop()
+
+        stop.assert_not_called()
+        on_shutdown.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The known-red book's tick (task 12435)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+class TestKnownRedTick:
+    @staticmethod
+    def _tick(harness: Harness) -> BackgroundService:
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [service] = [s for s in harness._lifecycle.services if s.name == 'known-red-tick']
+        assert isinstance(service, BackgroundService)
+        return service
+
+    async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+
+        await self._tick(harness).pass_fn()
+
+    async def test_a_pass_ticks_the_harness_book(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+        scene = await make_book(tmp_path / 'book')
+        check = file_check('t')
+        await scene.book.arm(
+            [check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]),
+        )
+        harness._known_red_book = scene.book
+        scene.store.clear_open(check.file, reason=ClearReason.OPERATOR, by='leo', note='env', at=scene.clock())
+
+        await self._tick(harness).pass_fn()
+
+        assert scene.book.open() == ()

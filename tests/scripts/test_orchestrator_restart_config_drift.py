@@ -48,6 +48,8 @@ import pytest
 import yaml
 from orchestrator.config import OrchestratorConfig
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"
 

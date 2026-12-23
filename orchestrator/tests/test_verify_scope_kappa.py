@@ -33,7 +33,7 @@ Spy helpers:
   ``TestRunScopedVerificationSkipsUntouched``'s ``fake_run_cmd`` (test_verify.py).
 
 Autouse fixtures (``_neutralize_verify_admission``, ``_clear_probe_cache``,
-``_mock_merge_queue_verification``, ...) live in ``orchestrator/tests/conftest.py``
+...) live in ``orchestrator/tests/conftest.py``
 and apply to this module automatically — nothing to import or opt into here.
 """
 
@@ -45,9 +45,13 @@ from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _verify_config_corpus import ROOT_LINT_COMMAND, ROOT_TYPE_CHECK_COMMAND
+from _verify_config_corpus import (
+    ROOT_LINT_CHECKER_CLAUSE,
+    ROOT_LINT_COMMAND,
+    ROOT_TYPE_CHECK_COMMAND,
+)
 from test_verify import _canned_passing_result, _real_worktree_reader, _write_guard_script
-from test_verify_plan import (  # noqa: F401 — reused by this module's byte-identical goldens (steps 3/7/9)
+from test_verify_plan import (  # reused by this module's byte-identical goldens (steps 3/7/9)
     DATA_MODULE_DIFF,
     ROOT_CONFTEST_DIFF,
 )
@@ -56,6 +60,9 @@ from orchestrator import verify, verify_plan
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import run_scoped_verification
 from orchestrator.verify_cmd import ToolKind, VerifyCmd, render
+from orchestrator.verify_fallback_floor import NO_TESTS_RAN_CATEGORY
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # GOLDEN diff shapes (task κ corpus) — see module docstring for provenance.
@@ -259,7 +266,7 @@ class TestModuleConfigPlanAuthority:
         # does, so the family really is found empty rather than unlisted.
         expected_plan = verify_plan.derive_verify_plan(
             existing_files, module_configs, config, _real_worktree_reader(tmp_path),
-            list_pkg_tests=lambda pkg: ['mymod/tests/test_thing.py'] if pkg == 'mymod' else [],
+            list_py_under=lambda path: ['mymod/tests/test_thing.py'] if path == 'mymod/tests' else [],
         )
 
         executed = _executed_module_configs(mock_run_verification)
@@ -501,18 +508,17 @@ class TestModuleConfigScopeGoldens:
         )
 
     @pytest.mark.asyncio
-    async def test_file_scoped_command_with_trailing_flags_matches_scope_to_keyword(
+    async def test_file_scoped_command_with_trailing_flags_keeps_its_flags(
         self, tmp_path: Path,
     ):
         """(f) FILE_SCOPED command with flags trailing the target (dark_factory's
         real ``... pytest tests/ --tb=short -q`` shape) -> test_command ==
-        _scope_to_keyword's own output: first-clause scoped, with the
-        trailing flags DROPPED (reviewer_comprehensive correctness finding,
-        verify_plan.py:207) — not preserved by scoping the whole parsed
-        command, which would both change the command actually run in the
-        merge gate for every real flag-bearing config AND (for a
-        value-taking flag, see the next golden) misread the flag's value as
-        an extra scope target.
+        _scope_to_keyword's own output: the whole command with its target
+        replaced and its flags KEPT (task 14032), so a module's argv xdist
+        flags reach its scoped runs. A flag whose value could be misread as a
+        target is the pytest parser's to bind (``verify_cmd._PYTEST_VALUE_FLAGS``)
+        or ``retargetable_pytest_parse``'s to refuse; the ruff golden (g)
+        below still truncates.
         """
         (tmp_path / 'mymod' / 'tests').mkdir(parents=True)
         test_path = 'mymod/tests/test_thing.py'
@@ -536,22 +542,16 @@ class TestModuleConfigScopeGoldens:
             f'expected the _scope_to_keyword-scoped string {expected!r}, got '
             f'{executed[0].test_command!r}'
         )
-        # The original command's trailing ` tests/ --tb=short -q` (target plus
-        # flags positioned after the matched 'pytest' keyword) must be dropped
-        # entirely — not merely have its `tests/` target replaced while
-        # `--tb=short -q` survives.
+        # Only the `tests/` target is replaced; `--tb=short -q` survives.
         # ``--project mymod`` is PROMOTED from the source command's
         # ``--directory mymod`` (task 3830): strip_cwd discards cwd_rel, so
-        # without the promotion this module command — already in the
-        # --directory-only shape every module orchestrator.yaml now uses —
-        # would scope to a bare `uv run` against the depless workspace root.
-        # The property under test is unchanged: the trailing
-        # ` tests/ --tb=short -q` is still dropped entirely.
+        # without the promotion this module command would scope to a bare
+        # `uv run` against the depless workspace root.
         assert executed[0].test_command == (
-            'uv run --project mymod pytest mymod/tests/test_thing.py'
+            'uv run --project mymod pytest --tb=short -q mymod/tests/test_thing.py'
         ), (
-            f'trailing flags/targets after the matched keyword must be dropped, '
-            f'matching _scope_to_keyword, not preserved: {executed[0].test_command!r}'
+            f'the target must be replaced and the trailing flags kept, '
+            f'matching _scope_to_keyword: {executed[0].test_command!r}'
         )
 
         assert result.plan is not None
@@ -822,6 +822,7 @@ class TestFallbackPlanAuthorityGoldens:
         """(b) DATA_MODULE_DIFF on bare pytest -> test_command is None + task-1852 WARNING.
 
         Already GREEN today (see class docstring).
+        Under task 7041 the skipped slot's verdict is no_tests_ran.
         """
         data_path = DATA_MODULE_DIFF[0]
         full = tmp_path / data_path
@@ -839,7 +840,8 @@ class TestFallbackPlanAuthorityGoldens:
                 tmp_path, config, [], task_files=[data_path],
             )
 
-        assert result.passed
+        assert not result.passed
+        assert result.category == NO_TESTS_RAN_CATEGORY
         executed = _executed_module_configs(mock_run_verification)
         assert len(executed) == 1
         assert executed[0].test_command is None
@@ -860,6 +862,7 @@ class TestFallbackPlanAuthorityGoldens:
         (test_verify.py), which this golden must not regress.
 
         Already GREEN today (see class docstring).
+        The verify_allow_no_tests_ran opt-in keeps the pyright subject under test.
         """
         struct_path = STRUCTURAL_FILE_DIFF[0]
         full = tmp_path / struct_path
@@ -869,6 +872,7 @@ class TestFallbackPlanAuthorityGoldens:
         config = OrchestratorConfig(
             project_root=tmp_path,
             test_command='pytest', lint_command='ruff check', type_check_command='pyright',
+            verify_allow_no_tests_ran=True,
         )
 
         mock_run_verification = _run_verification_spy()
@@ -1040,10 +1044,7 @@ class TestFallbackPlanAuthorityGoldens:
         # LINT: ruff is file-scoped AND reprojected into the fallback uv
         # project, while the trailing sibling-checker clause survives verbatim.
         assert executed[0].lint_command == (
-            f'uv run --project shared ruff check {test_path}'
-            ' && python3 fused-memory/scripts/check_bare_magicmock_config.py '
-            'shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests'
-            ' sampler/tests cockpit/tests client-feed/tests'
+            f'uv run --project shared ruff check {test_path} && {ROOT_LINT_CHECKER_CLAUSE}'
         )
         assert 'check_bare_magicmock_config' in (executed[0].lint_command or '')
         # TYPE: a cd-sequenced same-tool fan-out still truncates at the keyword.

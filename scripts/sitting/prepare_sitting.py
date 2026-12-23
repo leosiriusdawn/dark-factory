@@ -6,7 +6,7 @@ The seam that keeps judgement in the loop: carve-out gates 1-4 and
 default to unknown, so ``--apply-closes`` alone never makes anything closeable.
 The agent must first ``record`` evidence for each gate it asserts. The script
 measures only what the stores state outright: the pin markers, the DO-NOT-CLOSE
-companions, and the member chain read by resolution text.
+companions, and the member chain read by duplicate_of.
 
 Every store of record is read, never written. The only files this writes are
 the ``--ledger`` and ``--preparation`` paths it is handed; each mutation of a
@@ -29,28 +29,24 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from _task_db_scan import discover_project_roots
+from escalation.models import SEVERITY_RANK, Escalation
 from shared.project_id import fold_project_token
-
-# Bind scripts/ and orchestrator/ to THIS checkout, never an editable install's (tasks 2881/2882).
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-for _path in (_REPO_ROOT / 'orchestrator' / 'src', _REPO_ROOT / 'scripts'):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-from _task_db_scan import discover_project_roots  # noqa: E402
-from escalation.models import SEVERITY_RANK, Escalation  # noqa: E402
-from orchestrator.session_registry import (  # noqa: E402
+from shared.session.decisions import (
     DecisionState,
     decisions_dir,
-    fleet_root,
     list_decisions,
-    sessions_dir,
 )
-from sitting import brief, gates, inventory, ownership, payloads  # noqa: E402
-from sitting import ledger as ledgers  # noqa: E402
-from sitting import preparation as preparations  # noqa: E402
-from sitting.gates import CarveoutFacts, Fact, MemberOutcome, Verdict  # noqa: E402
-from sitting.inventory import (  # noqa: E402
+from shared.session.fleet_files import fleet_root
+from shared.session.records import sessions_dir
+from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
+from sitting import brief, gates, inventory, ownership, payloads
+from sitting import ledger as ledgers
+from sitting import preparation as preparations
+from sitting.gates import CarveoutFacts, Fact, MemberOutcome, Verdict
+from sitting.inventory import (
     Glossary,
     Inventory,
     OpenItem,
@@ -60,9 +56,9 @@ from sitting.inventory import (  # noqa: E402
     key_str,
     parse_key,
 )
-from sitting.ownership import OwnershipFinding, SessionIndex, TaskRows  # noqa: E402
-from sitting.payloads import ApplyPayload  # noqa: E402
-from sitting.preparation import (  # noqa: E402
+from sitting.ownership import OwnershipFinding, SessionIndex, TaskRows
+from sitting.payloads import ApplyPayload
+from sitting.preparation import (
     EscalationClosed,
     GateFacts,
     Manual,
@@ -73,6 +69,9 @@ from sitting.preparation import (  # noqa: E402
     Standing,
     TaskStatusIs,
 )
+from sitting.queue_reads import read_indexed
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 Bucket = Literal['live', 'standing', 'closeable', 'report_only']
 BUCKETS: tuple[Bucket, ...] = ('live', 'standing', 'closeable', 'report_only')
@@ -83,9 +82,12 @@ EXIT_OK, EXIT_CONFIG, EXIT_ASK_BACK = 0, 2, 3
 CARVEOUT_ACTION = 'resume'
 """The usual C1 action for a carve-out close, per ``skills/escalation-watcher/SKILL.md::Ruled-elsewhere check (answered-but-unrecorded)``."""
 CARVEOUT_RESOLVED_BY = 'sitting-preparer'
+CARVEOUT_RULED_BY_HUMAN = True
+"""A carve-out close is a human ruling: gates ``ruling_is_leos_own`` and
+``ruling_names_this_record`` hold for every 'closeable' item, and the resolution quotes the ruling."""
 CARVEOUT_RESOLUTION_TURNS = 1
 """A carve-out close takes one preparer turn and no Leo turn."""
-OWNER_RELEASE_STATUSES: tuple[str, ...] = tuple(sorted(ownership.TERMINAL_TASK_STATUSES))
+OWNER_RELEASE_STATUSES: tuple[str, ...] = tuple(sorted(TERMINAL_TASK_STATUSES))
 PIN_RELEASE = Manual('a human spends the pin (acknowledge_declared_pins) or withdraws it')
 
 DEFAULT_PREPARATION = _REPO_ROOT / preparations.DEFAULT_PREPARATION_PATH
@@ -204,7 +206,6 @@ def gather_facts(item: OpenItem, sources: Sources, preparation: Preparation | No
         session_terminated=agent.session_terminated,
         pins_recovery=agent.pins_recovery,
         pin_declared_by=item.pin_declared_by,
-        root_cause=item.root_cause,
         do_not_close_companions=_do_not_close_companions(item, sources.inventory.pending),
         sideways=sideways,
         members=members,
@@ -277,6 +278,7 @@ def compose(
     done = tuple(
         brief.DoneEntry(entry.number, parse_key(key), entry.done_at or '')
         for key, entry in numbered_ledger.in_state('done')
+        if parse_key(key)[0] in inventory.QUESTION_KINDS
     )
     closes = tuple(
         brief.CloseRecord(c.item, c.verdict, c.payloads)
@@ -373,13 +375,14 @@ def _queueless(roots: Iterable[str]) -> list[Shortfall]:
     ]
 
 
-def _task_rows(roots: Mapping[str, Path]) -> Mapping[str, TaskRows]:
-    return MappingProxyType({project: ownership.load_task_rows(root) for project, root in roots.items()})
+def _task_rows(roots: Mapping[str, tuple[Path, ...]]) -> Mapping[str, TaskRows]:
+    return MappingProxyType({project: ownership.load_task_rows(project_roots[0])
+                             for project, project_roots in roots.items()})
 
 
-def _handovers(roots: Mapping[str, Path], override: HandoverOverride | None) -> Mapping[str, Path]:
-    found = {project: path for project, root in roots.items()
-             if (path := ownership.resolve_handover_path(root)) is not None}
+def _handovers(roots: Mapping[str, tuple[Path, ...]], override: HandoverOverride | None) -> Mapping[str, Path]:
+    found = {project: path for project, project_roots in roots.items()
+             if (path := ownership.resolve_handover_path(project_roots[0])) is not None}
     if override is not None:
         found[override.project] = override.path
     return MappingProxyType(found)
@@ -400,12 +403,11 @@ def _load_preparations(path: Path) -> tuple[PreparationStore, Shortfall | None]:
 
 
 def _read_in_queue(found: Inventory, queue_dir: str, esc_id: str) -> Escalation | None:
-    path = found.escalation_index.get(queue_dir, {}).get(esc_id)
-    return inventory.read_escalation(path)[0] if path is not None else None
+    return read_indexed(found.escalation_index.get(queue_dir, {}), esc_id)
 
 
 def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome, ...], Fact]:
-    """Each member located across the archive and read by resolution text, and the gate-6 sideways finding."""
+    """Each member located across the archive and classified by duplicate_of, and the gate-6 sideways finding."""
     if item.kind != 'esc' or item.queue_dir not in found.escalation_index:
         return (), Fact(None, 'not a pending escalation in a scanned queue; the sideways check cannot run')
     outcomes, unreadable = [], []
@@ -413,8 +415,11 @@ def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome
         member = _read_in_queue(found, item.queue_dir, member_id)
         if member is None:
             unreadable.append(member_id)
+            outcomes.append(gates.MemberOutcome(member_id, 'unreadable', 'unknown'))
         else:
-            outcomes.append(MemberOutcome(member_id, member.status, member.resolution or ''))
+            parent = (_read_in_queue(found, item.queue_dir, member.cascade_parent_id)
+                      if member.cascade_parent_id else None)
+            outcomes.append(gates.member_outcome(member, parent))
     twins = sorted(
         other.escalation_id or '' for other in found.items
         if other.kind == 'esc' and other.queue_dir == item.queue_dir and other.key != item.key
@@ -424,8 +429,7 @@ def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome
         return tuple(outcomes), Fact(None, f'members {unreadable} are not readable in {item.queue_dir}')
     if twins:
         return tuple(outcomes), Fact(False, f'pending L2s {twins} share a member; disposition them in this sitting')
-    chain = ', '.join(f'{m.member_id} {m.status} ({gates.classify_member(m.status, m.resolution)})'
-                      for m in outcomes) or 'no members'
+    chain = ', '.join(f'{m.member_id} {m.status} ({m.member_class})' for m in outcomes) or 'no members'
     return tuple(outcomes), Fact(True, f'{chain}; no other pending L2 in {item.queue_dir} shares a member')
 
 
@@ -435,7 +439,7 @@ def _do_not_close_companions(item: OpenItem, pending: Mapping[str, PendingRecord
         return None
     return tuple(
         esc.id for esc in records.by_task.get(item.task_id, ())
-        if esc.id != item.escalation_id and esc.root_cause.startswith(gates.VETO_PIN_PREFIX)
+        if esc.id != item.escalation_id and esc.pin_declared_by
     )
 
 
@@ -447,10 +451,9 @@ def _standing(
         return recorded, 'ledger'
     if prep is not None and prep.standing is not None:
         return prep.standing, 'preparation'
-    if item.pin_declared_by or item.root_cause.startswith(gates.VETO_PIN_PREFIX):
+    if item.pin_declared_by:
         return Standing(
-            'pin', ', '.join(item.pin_declared_by) or item.root_cause, PIN_RELEASE,
-            f'pin_declared_by={list(item.pin_declared_by)} root_cause={item.root_cause!r}',
+            'pin', ', '.join(item.pin_declared_by), PIN_RELEASE, f'pin_declared_by={list(item.pin_declared_by)}',
         ), 'pin'
     if finding.owned:
         owner = finding.owners[0]
@@ -467,7 +470,7 @@ def _bucket(standing: Standing | None, verdict: Verdict, facts: CarveoutFacts) -
         return 'standing'
     if verdict.disposition == 'closeable':
         return 'closeable'
-    ruled_member = any(gates.classify_member(m.status, m.resolution) == 'ruled' for m in facts.members)
+    ruled_member = any(m.member_class == 'ruled' for m in facts.members)
     return 'report_only' if facts.ruling.held is True or ruled_member else 'live'
 
 
@@ -484,6 +487,7 @@ def _close_payloads(item: OpenItem, verdict: Verdict) -> tuple[ApplyPayload, ...
     resolve = payloads.resolve_issue_payload(
         item.escalation_id, resolution, CARVEOUT_ACTION,
         resolved_by=CARVEOUT_RESOLVED_BY, resolution_turns=CARVEOUT_RESOLUTION_TURNS,
+        resolution_class=payloads.SITTING_RULING_CLASS, ruled_by_human=CARVEOUT_RULED_BY_HUMAN,
     )
     return (resolve, close)
 
@@ -605,7 +609,8 @@ def _now(args: argparse.Namespace) -> datetime:
     return args.now or datetime.now(UTC)
 
 
-def _sources(args: argparse.Namespace) -> Sources:
+def sources_from_args(args: argparse.Namespace) -> Sources:
+    """The stores named by a :func:`stores_arguments` parse, read once."""
     return read_sources(
         project_roots=args.project_roots,
         decisions_root=fleet_root(args.decisions_root),
@@ -620,7 +625,7 @@ def _sources(args: argparse.Namespace) -> Sources:
 def _cmd_brief(args: argparse.Namespace) -> int:
     now = _now(args)
     base = (ledgers.load(args.ledger) if args.ledger else None) or ledgers.new_sitting(now.isoformat())
-    sitting = compose(_sources(args), base, recommend_only=not args.apply_closes,
+    sitting = compose(sources_from_args(args), base, recommend_only=not args.apply_closes,
                       multi_sitting=args.multi_sitting, now=now)
     if args.ledger:
         ledgers.save(args.ledger, sitting.ledger)
@@ -654,26 +659,42 @@ def _cmd_record(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+@dataclass(frozen=True)
+class AnswerTurn:
+    """One Leo turn resolved: the sitting it was resolved against, the ledger to save, and the echo."""
+
+    sitting: Sitting
+    persisted: ledgers.Ledger
+    resolved: ledgers.ResolvedAnswers
+
+
+def answer_turn(
+    sources: Sources, ledger: ledgers.Ledger, answers: Sequence[ledgers.Answer], *, now: datetime,
+) -> AnswerTurn:
+    """Resolve *answers* against *ledger* renumbered over the open items *sources* found; nothing is saved."""
+    sitting = compose(sources, ledger, recommend_only=True, multi_sitting=False, now=now)
+    working = sitting.ledger
+    for entry in sitting.standing:
+        if working.entries[key_str(entry.item.key)].state != 'standing':
+            working = ledgers.set_standing(working, key_str(entry.item.key), entry.standing)
+    options = {key_str(entry.item.key): brief.options_by_label(entry) for entry in sitting.numbered}
+    answered, resolved = ledgers.resolve_answers(working, answers, options)
+    return AnswerTurn(sitting, _with_answer_rounds(sitting.ledger, answered), resolved)
+
+
 def _cmd_resolve_answers(args: argparse.Namespace) -> int:
     current = ledgers.load(args.ledger)
     if current is None:
         print(f'no sitting at {args.ledger}; run new-sitting first', file=sys.stderr)
         return EXIT_CONFIG
     now = _now(args)
-    sitting = compose(_sources(args), current, recommend_only=True, multi_sitting=False, now=now)
-    working = sitting.ledger
-    for entry in sitting.standing:
-        if working.entries[key_str(entry.item.key)].state != 'standing':
-            working = ledgers.set_standing(working, key_str(entry.item.key), entry.standing)
-    options = {key_str(entry.item.key): brief.options_by_label(entry) for entry in sitting.numbered}
-    answers = [_answer(token, args.source, now.isoformat()) for token in args.answer]
-    answered, resolved = ledgers.resolve_answers(working, answers, options)
-    persisted = _with_answer_rounds(sitting.ledger, answered)
-    ledgers.save(args.ledger, persisted)
-    print(ledgers.render_echo_table(resolved), end='')
-    for row in resolved.rows:
-        print(f'item {row.number} resolution_turns={ledgers.resolution_turns(persisted, row.key)}')
-    return EXIT_ASK_BACK if resolved.unresolved else EXIT_OK
+    answers = [parse_answer_token(token, args.source, now.isoformat()) for token in args.answer]
+    turn = answer_turn(sources_from_args(args), current, answers, now=now)
+    ledgers.save(args.ledger, turn.persisted)
+    print(ledgers.render_echo_table(turn.resolved), end='')
+    for row in turn.resolved.rows:
+        print(f'item {row.number} resolution_turns={ledgers.resolution_turns(turn.persisted, row.key)}')
+    return EXIT_ASK_BACK if turn.resolved.unresolved else EXIT_OK
 
 
 def _cmd_summary(args: argparse.Namespace) -> int:
@@ -685,7 +706,7 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _answer(token: str, source: str, answered_at: str) -> ledgers.Answer:
+def parse_answer_token(token: str, source: str, answered_at: str) -> ledgers.Answer:
     """One ``N=OPTION[:note]`` token; anything else keeps the whole token as its item ref, so it is asked back."""
     item_ref, has_option, rest = token.partition('=')
     if not has_option:
@@ -719,21 +740,33 @@ def parse_handover_override(text: str) -> HandoverOverride:
     return HandoverOverride(folded, Path(path))
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog='prepare_sitting.py', description='Prepare a sitting brief Leo answers by number.')
-    commands = parser.add_subparsers(dest='command', required=True)
+def clock_arguments() -> argparse.ArgumentParser:
+    """The ``--now`` parent parser."""
     clock = argparse.ArgumentParser(add_help=False)
     clock.add_argument('--now', type=parse_instant, help='ISO-8601 instant to run at (default: now)')
-    stores = argparse.ArgumentParser(add_help=False, parents=[clock])
+    return clock
+
+
+def stores_arguments() -> argparse.ArgumentParser:
+    """The parent parser naming the stores of record a sitting reads; see :func:`sources_from_args`."""
+    stores = argparse.ArgumentParser(add_help=False, parents=[clock_arguments()])
     stores.add_argument('--project-root', action='append', dest='project_roots',
                         help='repeatable; default: _task_db_scan.discover_project_roots()')
     stores.add_argument('--decisions-root', type=Path, help='fleet root holding decisions/ (default: fleet_root())')
-    stores.add_argument('--sessions-root', type=Path, help='default: session_registry.sessions_dir()')
+    stores.add_argument('--sessions-root', type=Path, help='default: session_records.sessions_dir()')
     stores.add_argument('--handover', type=parse_handover_override, metavar='PROJECT=PATH',
                         help="read PATH as PROJECT's handover; default: each project root's own, "
                              'via ownership.resolve_handover_path')
     stores.add_argument('--preparation', type=Path, default=DEFAULT_PREPARATION)
     stores.add_argument('--project', help='keep only this project, folded through shared.project_id.fold_project_token')
+    return stores
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog='prepare_sitting.py', description='Prepare a sitting brief Leo answers by number.')
+    commands = parser.add_subparsers(dest='command', required=True)
+    clock = clock_arguments()
+    stores = stores_arguments()
 
     brief_cmd = commands.add_parser('brief', parents=[stores], help='print the sitting brief')
     brief_cmd.add_argument('--ledger', type=Path, help='session ledger: stable numbers, written back')

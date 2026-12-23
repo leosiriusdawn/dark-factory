@@ -13,18 +13,21 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import InterIterationRebase, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Shared git repo fixtures (same pattern as test_verify_phase_rebase.py)
@@ -33,19 +36,7 @@ from orchestrator.workflow import TaskWorkflow
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
-    return repo
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'lib.py').write_text('x = 1\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial'], cwd=repo)
+    return seed_repo(tmp_path / 'repo', LIB_VARIABLE_SEED)
 
 
 @pytest.fixture
@@ -370,16 +361,27 @@ class TestInterIterationRebaseEnrichment:
         assert result is not None, 'Expected a real rebase (main advanced by 3 commits)'
 
         # (a) iteration log entry must carry distance_commits and cohort
-        entries, _ = artifacts.read_iteration_log()
-        rebase_entries = [e for e in entries if e.get('event') == 'verify_phase_rebase']
+        entries, _ = artifacts.read_iteration_entries()
+        rebase_entries = [
+            e for e in entries
+            if isinstance(e, InterIterationRebase) and e.event_label == 'verify_phase_rebase'
+        ]
         assert len(rebase_entries) == 1, f'Expected 1 rebase entry; got: {entries}'
         entry = rebase_entries[0]
-        assert entry.get('distance_commits') == n, (
-            f'Expected distance_commits={n}, got {entry.get("distance_commits")}'
+        assert entry.distance_commits == n, (
+            f'Expected distance_commits={n}, got {entry.distance_commits}'
         )
-        assert isinstance(entry.get('cohort'), str), (
-            f'Expected cohort to be a string, got {entry.get("cohort")!r}'
+        assert isinstance(entry.cohort, str), (
+            f'Expected cohort to be a string, got {entry.cohort!r}'
         )
+        # Written as a tagged, non-work line.
+        lines = [
+            json.loads(line)
+            for line in artifacts.artifact_path('iterations.jsonl').read_text().splitlines()
+        ]
+        [line] = [line for line in lines if line.get('kind') == 'inter_iteration_rebase']
+        assert line['distance_commits'] == n
+        assert line['is_work'] is False
 
         # (b) returned dict must include distance_commits, cohort, is_first_rebase
         assert result.get('distance_commits') == n, (

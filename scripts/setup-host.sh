@@ -12,9 +12,10 @@ ok()    { printf '\033[1;32m  ✓ %s\033[0m\n' "$*"; }
 warn()  { printf '\033[1;33m  ! %s\033[0m\n' "$*"; }
 fail()  { printf '\033[1;31m  ✗ %s\033[0m\n' "$*"; }
 
-# Classify what a parity checker just told us. Defined HERE, once, immediately
-# below the log shims and above every parity call site — the five sites share
-# one shell scope, and every sliced block is executed by the test harness under
+# Classify what a tagged checker just told us: the five parity checkers, the
+# network exposure check and the expected-user-timer arming. Defined HERE, once, immediately below the log shims
+# and above every call site — the sites share one shell scope, and every sliced
+# block is executed by the test harness under
 # a preamble that provides this helper (tests/scripts/setup_host_sections.py
 # slices it live out of this file, so there is no second copy to drift).
 #
@@ -33,13 +34,14 @@ fail()  { printf '\033[1;31m  ✗ %s\033[0m\n' "$*"; }
 #
 # CLASSIFICATION ONLY. Each call site keeps its own wording, severity and side
 # effects, because those legitimately differ — `absent` is `info` at the
-# orchestrator, dashboard pre-install and lms sites but `warn` at the
-# fused-memory and dashboard post-install ones; the orchestrator gate may
-# `fail` and sets _orch_install_blocked, while the lms gate is forbidden from
-# ever calling `fail` (test_setup_host_lms_parity_gate.py::test_the_lms_gate_is_warn_only).
+# orchestrator, dashboard pre-install and lms sites, `warn` at the
+# fused-memory, dashboard post-install and expected-user-timer ones and `fail`
+# at the network exposure one; the orchestrator gate may `fail` and sets
+# _orch_install_blocked, while the lms gate is forbidden from ever calling
+# `fail` (test_setup_host_lms_parity_gate.py::test_the_lms_gate_is_warn_only).
 # A helper that also emitted messages would have to collapse those distinctions
-# or take five message parameters — either way re-creating the coupling the
-# extraction removes.
+# or take a message and a severity per verdict from every site — either way
+# re-creating the coupling the extraction removes.
 #
 # The tag is matched with bash's own `[[ ]]`, never `printf | grep -q`. grep
 # exits the instant it matches and the tag is on line 1, so once the report
@@ -62,9 +64,10 @@ _parity_verdict() {
   fi
 }
 
-# Does FalkorDB answer? ONE probe, two callers — the section-2 wait loop and the
-# section-12 health check ask exactly the same question, and a copy at each site
-# is how the two drift apart.
+# Does FalkorDB answer? ONE probe, every caller — the section-2 wait loops and the
+# section-11 health check ask exactly the same question, and a copy at each site
+# is how they drift apart. The optional argument names the compose service
+# (default `falkordb`; the scratch server is `falkordb-scratch`).
 #
 # The verdict is read from the captured REPLY, not from a pipeline's exit
 # status. `... ping | grep -q PONG` answers with the PRODUCER's status, which is
@@ -86,8 +89,8 @@ _parity_verdict() {
 # `local` confines the reply to the call, so neither caller can ever read a
 # verdict the other left behind in the shared shell scope.
 falkordb_pings() {
-  local out
-  out="$(docker compose -f "$COMPOSE_FILE" exec -T falkordb redis-cli ping 2>/dev/null)" || true
+  local service="${1:-falkordb}" out
+  out="$(docker compose -f "$COMPOSE_FILE" exec -T "$service" redis-cli ping 2>/dev/null)" || true
   [[ "$out" == *PONG* ]]
 }
 
@@ -180,6 +183,22 @@ for i in $(seq 1 30); do
   sleep 1
 done
 
+# The scratch FalkorDB that tests, the offline lane and evals write to
+# (OPERATIONS.md "The scratch FalkorDB"). Production does not depend on it, so
+# every failure here is a warning.
+if docker compose -f "$COMPOSE_FILE" up -d --no-deps falkordb-scratch; then
+  for i in $(seq 1 30); do
+    if falkordb_pings falkordb-scratch; then
+      ok "Scratch FalkorDB healthy"
+      break
+    fi
+    [ "$i" -eq 30 ] && warn "Scratch FalkorDB did not become healthy in 30s"
+    sleep 1
+  done
+else
+  warn "Scratch FalkorDB did not start; start it with: docker compose -f $COMPOSE_FILE up -d --no-deps falkordb-scratch"
+fi
+
 # ---------------------------------------------------------------------------
 # 3. Python workspace — uv sync --all-packages
 # ---------------------------------------------------------------------------
@@ -213,8 +232,10 @@ UV_PATH="$(command -v uv)"
 # KNOWN_PROJECT_ROOTS_ENV, and reconciliation/harness.py raises
 # UnknownProjectError for a project outside the resulting set. Collapsing it
 # de-registers every OTHER project from RECONCILIATION — and invisibly, because
-# the post-install parity gate (section 12) checks only host-invariant safety
-# directives and is structurally incapable of seeing this variable's value.
+# the post-install parity gate (section 11) cannot see this variable's value:
+# its required directives exclude host-local names, and its comparison against
+# a fresh render of the template is a PRESERVING render, which keeps this
+# host's value from the installed unit before comparing.
 #
 # THE RENDERER OWNS THE DESTINATION rather than being redirected into it.
 # `python3 render_systemd_unit.py ... > "$UNIT_DIR/<unit>"` would be the same
@@ -754,8 +775,8 @@ else
   # Each copy is INDIVIDUALLY fault-tolerant, for the same reason the source
   # existence test above exists: under `set -euo pipefail` one failing `cp`
   # aborts this script outright, taking daemon-reload, every enable, and every
-  # LATER section of the host installer (jCodeMunch, Claude config, ...) with
-  # it. A unit is a bad reason to abandon a host setup.
+  # LATER section of the host installer (dashboard units, skill symlinks, git
+  # hooks, ...) with it. A unit is a bad reason to abandon a host setup.
   #
   # The existence test cannot cover this: the checker's `unreadable` is raised
   # on (OSError, UnicodeDecodeError), and the OSError half is exactly a file
@@ -815,111 +836,6 @@ else
     ok "orchestrator units + watchdog installed and enabled (${#_orch_installed_units[@]}/${#_orch_units[@]})"
   fi
 fi
-
-# ---------------------------------------------------------------------------
-# 6. jCodeMunch — structured code retrieval for coding agents
-# ---------------------------------------------------------------------------
-info "Installing jCodeMunch (AST-based code indexing)"
-
-# Global config (ignore patterns shared across all projects)
-CODE_INDEX_DIR="$HOME/.code-index"
-mkdir -p "$CODE_INDEX_DIR"
-
-if [ ! -f "$CODE_INDEX_DIR/config.jsonc" ]; then
-  cat > "$CODE_INDEX_DIR/config.jsonc" << 'JCEOF'
-{
-  "max_folder_files": 10000,
-  "extra_ignore_patterns": [
-    ".worktrees/",
-    ".eval-worktrees/",
-    "*-eval-worktrees/",
-    ".claude/worktrees/",
-    ".taskmaster/",
-    ".playwright-mcp/",
-    "node_modules/",
-    "target/",
-    "__pycache__/",
-    ".venv/",
-    ".mypy_cache/",
-    ".ruff_cache/",
-    ".pytest_cache/",
-    "*.png",
-    "uv.lock",
-    "Cargo.lock",
-    "pnpm-lock.yaml",
-    "package-lock.json"
-  ],
-  "staleness_days": 3
-}
-JCEOF
-  ok "Global config written to $CODE_INDEX_DIR/config.jsonc"
-else
-  ok "Global config already exists"
-fi
-
-# Project-level config
-if [ ! -f "$REPO_ROOT/.jcodemunch.jsonc" ]; then
-  cat > "$REPO_ROOT/.jcodemunch.jsonc" << 'JCEOF'
-{
-  // dark-factory: Python monorepo (fused-memory, orchestrator, escalation, shared)
-  "languages": ["python"],
-  "max_folder_files": 5000,
-  "disabled_tools": ["search_columns"],
-  "staleness_days": 3
-}
-JCEOF
-  ok "Project config written"
-else
-  ok "Project config already exists"
-fi
-
-# Install the prebuilt, version-pinned launcher the shared launch contract
-# (shared/src/shared/jcodemunch_launch.py) names, then register jcodemunch in
-# the user-level Claude config from that contract, replacing any existing entry
-# so every run converges on it: `claude mcp add-json` refuses a name that
-# already exists. `uv tool install` exits 0 even when its bin dir is not on
-# PATH, so registration is gated on the registered command resolving.
-if ! _jcodemunch_server_json="$(PYTHONPATH="$REPO_ROOT/shared/src" python3 -m shared.jcodemunch_launch)" \
-  || ! _jcodemunch_install_argv_lines="$(PYTHONPATH="$REPO_ROOT/shared/src" python3 -m shared.jcodemunch_launch install-argv)" \
-  || ! _jcodemunch_command="$(jq -r .command <<<"$_jcodemunch_server_json")"; then
-  fail "The jcodemunch launch contract did not render, so its launcher was not installed and jcodemunch was not registered in user config"
-  warn "  Fix: make 'PYTHONPATH=$REPO_ROOT/shared/src python3 -m shared.jcodemunch_launch [install-argv]' succeed, then re-run scripts/setup-host.sh"
-else
-  mapfile -t _jcodemunch_install_argv <<<"$_jcodemunch_install_argv_lines"
-  if "${_jcodemunch_install_argv[@]}"; then
-    ok "$_jcodemunch_command launcher installed at the contract's pin"
-  else
-    fail "$_jcodemunch_command launcher install failed"
-    warn "  Fix: ${_jcodemunch_install_argv[*]}"
-  fi
-  if ! command -v "$_jcodemunch_command" &>/dev/null; then
-    fail "$_jcodemunch_command is not on PATH, so jcodemunch was not registered in user config"
-    warn "  Fix: put \"\$(uv tool dir --bin)\" on PATH (uv tool update-shell), then re-run scripts/setup-host.sh"
-  elif command -v claude &>/dev/null; then
-    _jcodemunch_removed=""
-    if claude mcp remove --scope user jcodemunch >/dev/null 2>&1; then
-      _jcodemunch_removed=", and its previous registration there was removed"
-    fi
-    if claude mcp add-json --scope user jcodemunch "$_jcodemunch_server_json"; then
-      ok "jcodemunch MCP registered in user config"
-    else
-      fail "jcodemunch MCP not registered in user config$_jcodemunch_removed"
-      warn "  Fix: claude mcp add-json --scope user jcodemunch \"\$(PYTHONPATH=$REPO_ROOT/shared/src python3 -m shared.jcodemunch_launch)\""
-    fi
-  fi
-fi
-
-# Systemd watcher unit
-sed \
-  -e "s|__REPO_ROOT__|$REPO_ROOT|g" \
-  -e "s|__UV_PATH__|$UV_PATH|g" \
-  "$REPO_ROOT/scripts/jcodemunch-watcher.service.template" \
-  > "$UNIT_DIR/jcodemunch-watcher.service"
-
-systemctl --user daemon-reload
-systemctl --user enable jcodemunch-watcher
-systemctl --user restart jcodemunch-watcher
-ok "jcodemunch-watcher unit installed and started"
 
 # ---------------------------------------------------------------------------
 # 7. Dashboard systemd units
@@ -1113,11 +1029,11 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 7a. Client-feed publisher unit template (rendered, never enabled)
+# 7a. Client-feed publisher and defect-filer unit templates (rendered, never enabled)
 # ---------------------------------------------------------------------------
-info "Installing the client-feed publisher unit template"
+info "Installing the client-feed publisher and defect-filer unit templates"
 
-# One instance per client project is enabled by hand: OPERATIONS.md §"Client feed".
+# One instance of each per client project is enabled by hand: OPERATIONS.md §"Client feed".
 _cf_render_script="$REPO_ROOT/scripts/render_systemd_unit.py"
 if python3 "$_cf_render_script" \
      --unit      client-feed \
@@ -1131,57 +1047,92 @@ else
   fail "client-feed@.service render FAILED — see the [client_feed_unit_render] report above."
   fail "  Any installed $UNIT_DIR/client-feed@.service was left untouched."
 fi
+if python3 "$_cf_render_script" \
+     --unit      client-feed-filer \
+     --template  "$REPO_ROOT/scripts/client-feed-filer.service.template" \
+     --repo-root "$REPO_ROOT" \
+     --uv-path   "$UV_PATH" \
+     --output    "$UNIT_DIR/client-feed-filer@.service"; then
+  systemctl --user daemon-reload
+  ok "client-feed-filer@.service installed; no instance enabled (one per client project, by hand: OPERATIONS.md §\"Client feed\")"
+else
+  fail "client-feed-filer@.service render FAILED — see the [client_feed_filer_unit_render] report above."
+  fail "  Any installed $UNIT_DIR/client-feed-filer@.service was left untouched."
+fi
+
+# ---------------------------------------------------------------------------
+# 7b. Expected user timers — the nightly ladder and the load sampler
+# ---------------------------------------------------------------------------
+info "Arming the expected user timers"
+info "  An unarmed timer's installer may run its job once, which can take minutes; the report prints when arming ends."
+
+# The registry is scripts/expected_user_timers.py. Only an unarmed timer's
+# installer runs, and a masked one is left alone. The status is believed only
+# with the [user_timers] tag (scripts/user_timers.py). Why: OPERATIONS.md §12.
+_user_timers_script="$REPO_ROOT/scripts/user_timers.py"
+if [ ! -f "$_user_timers_script" ]; then
+  fail "Expected-user-timer arming missing: $_user_timers_script"
+  fail "  Not treating that as 'every timer armed' — it is 'nothing checked'."
+else
+  _user_timers_out="$(python3 "$_user_timers_script" arm --repo-root "$REPO_ROOT" 2>&1)" \
+       && _user_timers_exit=0 || _user_timers_exit=$?
+  printf '%s\n' "$_user_timers_out"
+  _user_timers_verdict="$(_parity_verdict "$_user_timers_out" \
+       "$_user_timers_exit" '[user_timers]')"
+  case "$_user_timers_verdict" in
+  unreported)
+    fail "Expected-user-timer arming produced no [user_timers] report"
+    fail "  (status $_user_timers_exit) — it did not run, so no timer was checked."
+    ;;
+  parity)
+    ok "Expected user timers: every one is armed"
+    ;;
+  absent | finding | *)
+    warn "Expected user timers: not all armed, or an installer failed — see the [user_timers] report above."
+    warn "  Re-check: python3 $_user_timers_script check"
+    ;;
+  esac
+fi
 
 # ---------------------------------------------------------------------------
 # 8. Claude Code skill symlinks
 # ---------------------------------------------------------------------------
 info "Creating Claude Code skill symlinks"
 
-COMMANDS_DIR="$HOME/.claude/commands"
-mkdir -p "$COMMANDS_DIR"
-
-declare -A SKILLS=(
-  ["orchestrate.md"]="$REPO_ROOT/skills/orchestrate/SKILL.md"
-  ["orchestrate-references"]="$REPO_ROOT/skills/orchestrate/references"
-  ["reflect.md"]="$REPO_ROOT/skills/reflect/SKILL.md"
-  ["unblock.md"]="$REPO_ROOT/skills/unblock/SKILL.md"
-  ["unblock-low-risk.md"]="$REPO_ROOT/skills/unblock-low-risk/SKILL.md"
-  ["review.md"]="$REPO_ROOT/skills/review/SKILL.md"
-  ["review-references"]="$REPO_ROOT/skills/review/references"
-  ["review-briefing.md"]="$REPO_ROOT/skills/review-briefing/SKILL.md"
-  ["review-briefing-references"]="$REPO_ROOT/skills/review-briefing/references"
-  ["escalation-watcher.md"]="$REPO_ROOT/skills/escalation-watcher/SKILL.md"
-  ["recon-escalation-watcher.md"]="$REPO_ROOT/skills/recon-escalation-watcher/SKILL.md"
-  ["merge-queue.md"]="$REPO_ROOT/skills/merge-queue/SKILL.md"
-  ["merge-queue-references"]="$REPO_ROOT/skills/merge-queue/references"
-  ["spawn.md"]="$REPO_ROOT/skills/spawn/SKILL.md"
-  ["study.md"]="$REPO_ROOT/skills/study/SKILL.md"
-  ["do.md"]="$REPO_ROOT/skills/do/SKILL.md"
-  ["census.md"]="$REPO_ROOT/skills/census/SKILL.md"
-  ["warm.md"]="$REPO_ROOT/skills/warm/SKILL.md"
-)
+# Every operator skill is wired as a whole-directory symlink under
+# ~/.claude/skills/<name> so its references/ and scripts/ travel with it and
+# other tools pick them all up from one source: Codex via an ~/.agents/skills
+# symlink, Antigravity via the ~/.gemini/config/skills.json manifest below.
+#
 # Deliberately NOT wired: escalation-watcher-auto and unblock-auto are
 # sub-agent-only skills loaded programmatically by the orchestrator/watcher —
 # they are never invoked as slash commands by an operator.
-
-for name in "${!SKILLS[@]}"; do
-  target="${SKILLS[$name]}"
-  link="$COMMANDS_DIR/$name"
-  if [ -e "$target" ] || [ -d "$target" ]; then
-    ln -sfn "$target" "$link"
-    ok "$name -> $(basename "$target")"
-  else
-    warn "Skipping $name — target does not exist: $target"
-  fi
-done
-
-# Directory-form skills (the newer Claude Code Skill mechanism): these four
-# are wired as whole-directory symlinks under ~/.claude/skills/<name> so their
-# references/ and scripts/ travel with them (convention documented in
-# skills/prd/references/project-overlay.md).
 SKILLS_DIR="$HOME/.claude/skills"
 mkdir -p "$SKILLS_DIR"
-for name in factory-init prd hotspot-survey review-all; do
+_operator_skills=(
+  cancel-with-children
+  census
+  curate-fused-memories
+  do
+  escalation-watcher
+  factory-init
+  hotspot-survey
+  merge-queue
+  orchestrate
+  prd
+  recon-escalation-watcher
+  reflect
+  review
+  review-all
+  review-briefing
+  spawn
+  study
+  team
+  unblock
+  unblock-low-risk
+  warm
+)
+for name in "${_operator_skills[@]}"; do
   target="$REPO_ROOT/skills/$name"
   link="$SKILLS_DIR/$name"
   if [ -d "$target" ]; then
@@ -1191,6 +1142,44 @@ for name in factory-init prd hotspot-survey review-all; do
     warn "Skipping skills/$name — target does not exist: $target"
   fi
 done
+
+# Retire legacy ~/.claude/commands/ symlinks that pointed into dark-factory's
+# skills/ tree so Claude Code does not surface duplicate slash commands.
+# Non-symlink files and symlinks pointing elsewhere are left untouched.
+COMMANDS_DIR="$HOME/.claude/commands"
+if [ -d "$COMMANDS_DIR" ]; then
+  for name in "${_operator_skills[@]}"; do
+    for legacy in "$COMMANDS_DIR/$name.md" "$COMMANDS_DIR/$name-references"; do
+      if [ -L "$legacy" ]; then
+        legacy_target="$(readlink "$legacy")"
+        if [[ "$legacy_target" == "$REPO_ROOT/skills/"* || "$legacy_target" == */skills/"$name"/* || "$legacy_target" == */skills/"$name" ]]; then
+          rm "$legacy"
+          ok "Removed legacy commands/$(basename "$legacy")"
+        fi
+      fi
+    done
+  done
+fi
+
+# Antigravity refuses read_file on anything inside its own config dir, and
+# follows symlinks to decide, so a ~/.gemini/config/skills link lists every
+# skill but leaves each one unreadable. Declare ~/.claude/skills in a
+# skills.json manifest instead, and retire such a link. An existing
+# skills.json is the operator's own and is left alone.
+GEMINI_CONFIG_DIR="$HOME/.gemini/config"
+legacy_gemini_skills="$GEMINI_CONFIG_DIR/skills"
+if [ -L "$legacy_gemini_skills" ] && [ "$(readlink -f "$legacy_gemini_skills")" = "$(readlink -f "$SKILLS_DIR")" ]; then
+  rm "$legacy_gemini_skills"
+  ok "Removed legacy ~/.gemini/config/skills symlink"
+fi
+gemini_skills_manifest="$GEMINI_CONFIG_DIR/skills.json"
+if [ -e "$gemini_skills_manifest" ]; then
+  ok "Keeping existing ~/.gemini/config/skills.json"
+else
+  mkdir -p "$GEMINI_CONFIG_DIR"
+  printf '{\n  "entries": [\n    { "path": "~/.claude/skills" }\n  ]\n}\n' > "$gemini_skills_manifest"
+  ok "Antigravity skills.json -> ~/.claude/skills"
+fi
 
 # ---------------------------------------------------------------------------
 # 9. Git hooks
@@ -1261,9 +1250,13 @@ else
 fi
 
 # Fused-memory unit parity check — guard host-invariant safety switches
-# (Environment=MEM0_TELEMETRY=false, WatchdogSec=120).  Warn-only: drift does
-# not abort the install; re-run with --fix to correct in-place without clobbering
-# host-specific lines (e.g. extra DASHBOARD_KNOWN_PROJECT_ROOTS entries).
+# (Environment=MEM0_TELEMETRY=false, WatchdogSec=120), and compare the whole
+# unit file with a fresh preserving render of the template: rendered with the
+# same REPO_ROOT and UV_PATH section 4 used, keeping this host's ENV_POLICY
+# host-local values (e.g. extra DASHBOARD_KNOWN_PROJECT_ROOTS entries), so it
+# cannot see their values either.  Warn-only: drift does not abort the install;
+# --fix corrects missing required directives in place without clobbering
+# host-specific lines, and never applies a render difference.
 #
 # POST-INSTALL HEALTH CHECK, not a gate on anything: the fused-memory unit is
 # rendered and installed back in section 4, and nothing installs after this
@@ -1295,7 +1288,9 @@ else
   # The `&& x=0 || x=$?` idiom is what keeps `set -e` from aborting here.
   _fm_parity_out="$(python3 "$_fm_parity_script" \
        --installed "$UNIT_DIR/fused-memory.service" \
-       --template  "$REPO_ROOT/scripts/fused-memory.service.template" 2>&1)" \
+       --template  "$REPO_ROOT/scripts/fused-memory.service.template" \
+       --repo-root "$REPO_ROOT" \
+       --uv-path   "$UV_PATH" 2>&1)" \
        && _fm_parity_exit=0 || _fm_parity_exit=$?
   printf '%s\n' "$_fm_parity_out"
 
@@ -1309,7 +1304,7 @@ else
     fail "  nothing about this host. Check the script path and its flags."
     ;;
   parity)
-    ok "Fused-memory unit: parity with template (all safety directives present)"
+    ok "Fused-memory unit: parity with template (required directives present, matches a fresh render)"
     ;;
   absent)
     warn "Fused-memory unit: not installed at $UNIT_DIR/fused-memory.service (skipping parity check)"
@@ -1343,6 +1338,9 @@ else
     warn "Fused-memory unit: DRIFT detected or unverifiable state — see the"
     warn "  [fused_memory_unit_parity] report above for which it was."
     warn "  Missing directives: run python3 $_fm_parity_script --fix."
+    warn "  A render difference ([render-missing]/[render-extra]): --fix CANNOT"
+    warn "  resolve it — re-run this script to re-render the unit, or move a"
+    warn "  host-only setting into a drop-in."
     warn "  A drop-in override: --fix CANNOT resolve it — it appends to the"
     warn "  unit FILE and the override lives in a different one, so it needs"
     warn "  manual removal (or move the setting into the committed template)."
@@ -1491,11 +1489,34 @@ else
   esac
 fi
 
-# jCodeMunch watcher
-if systemctl --user is-active jcodemunch-watcher &>/dev/null; then
-  ok "jCodeMunch watcher: running"
+# Every factory port must refuse off-loopback connects and accept on 127.0.0.1,
+# unless the report notes it [no-container]: an optional compose service with no
+# container yet (contract: plans/mcp-network-exposure-prd.md §3). The status is believed only
+# with the [network_exposure] tag; the check never exits 2 under it, so `absent`
+# is a failure here.
+_net_exposure_script="$REPO_ROOT/scripts/check_network_exposure.py"
+if [ ! -f "$_net_exposure_script" ]; then
+  fail "Network exposure check missing: $_net_exposure_script"
+  fail "  Not treating that as 'nothing exposed' — it is 'nothing checked'."
 else
-  warn "jCodeMunch watcher: not running (check: journalctl --user -u jcodemunch-watcher)"
+  _net_exposure_out="$(python3 "$_net_exposure_script" 2>&1)" \
+       && _net_exposure_exit=0 || _net_exposure_exit=$?
+  printf '%s\n' "$_net_exposure_out"
+  _net_exposure_verdict="$(_parity_verdict "$_net_exposure_out" \
+       "$_net_exposure_exit" '[network_exposure]')"
+  case "$_net_exposure_verdict" in
+  unreported)
+    fail "Network exposure check produced no [network_exposure] report"
+    fail "  (status $_net_exposure_exit) — it did not run, so nothing was checked."
+    ;;
+  parity)
+    ok "Network exposure: no factory port is reachable off loopback; every running owner accepts on 127.0.0.1 (see the report above)"
+    ;;
+  absent | finding | *)
+    fail "Network exposure: a factory port is reachable off loopback, unreachable on it, or unverified —"
+    fail "  see the [network_exposure] report above."
+    ;;
+  esac
 fi
 
 echo ""

@@ -17,18 +17,24 @@ import contextlib
 import dataclasses
 import fcntl
 import json
+import math
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import time
-from collections.abc import Awaitable, Callable
+import typing
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from _gate_fixtures import without_push_ssh_config
+from _drift_probes import UncalledProbe
+from _flock_waiters import a_child_flock_waits_on
+from _gate_fixtures import RecordingEvents, is_tag_listing, is_tag_push, without_push_ssh_config
+from _task_verify_fixtures import task_verify_spec
 from click.testing import CliRunner
 from df_pytest_isolation import read_leaked_pid
 from shared.proc_group import (
@@ -40,22 +46,30 @@ from shared.proc_group import (
 
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.remote_gate import (
     GATE_ROOT_MARKER,
+    REAP_STAMP,
     EnsureReport,
     GateIdentity,
     GateIdentityPair,
     GateReplyError,
+    ReapStamp,
+    ReapStampUnreadable,
     classify_remote_exit,
     ensure_script_text,
     local_gate_identity,
+    off_wire_field,
     parse_ensure_report,
     parse_gate_identity,
+    parse_reap_stamp,
     reap_script_text,
+    reap_stamp_script_text,
     wire_classes,
+    wire_fields,
     wire_fingerprint,
 )
-from orchestrator.verify import VerifyResult
+from orchestrator.verify import SIGNAL_KILL_SUMMARY_MARKER, VerifyResult, is_no_verdict_summary
 from orchestrator.verify_runner import (
     GIT_PUSH_SSH_CONFIG,
     REMOTE_TOOL_PATH_PRELUDE,
@@ -66,9 +80,13 @@ from orchestrator.verify_runner import (
     RemoteRunner,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
+    VerifyCancelledByDispatcher,
     VerifyRunnerPool,
+    host_disk_refusal_result,
     result_to_json,
 )
+
+pytestmark = pytest.mark.medium
 
 FAKE_FINGERPRINT = 'a' * 64
 
@@ -80,16 +98,32 @@ FAKE_FINGERPRINT = 'a' * 64
 def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     """A changed vector means a wire shape changed: re-pin it deliberately.
 
-    ``fused-memory/scripts/check_bare_magicmock_config.py`` keeps a second,
-    exhaustive copy of ``VerifyResult``'s field list for its mock-shape rule;
-    a field change must update it too (folding the two is a follow-up).
+    The Rule B mock-shape registry
+    (``fused-memory/scripts/check_bare_magicmock_config.py::_DATACLASS_SHAPES``)
+    derives ``VerifyResult``'s fields from the same class definition, so a field
+    change re-pins only this vector.
     """
     assert wire_fingerprint(wire_classes()) == (
-        'b4945038372961f4d31413928768fb5387e8d3276de6fa1d43c61e25b6acf833'
+        '9832674da925ace1156c02a3560634714e14658e9caa65c89014ed9bb5273e63'
     )
 
 
-def _one_class(name: str, *fields_: tuple[str, object]) -> type:
+def test_the_schedule_wire_classes_are_wire_classes():
+    from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
+
+    assert {WireSelection, ScheduleReport} <= set(wire_classes())
+
+
+def test_the_schedule_dispatch_record_is_off_wire_and_its_report_on_wire():
+    from orchestrator.verify import VerifyResult
+
+    shipped = {f.name for f in wire_fields(VerifyResult)}
+    assert {'schedule_report', 'schedule_dispatch'} <= {f.name for f in dataclasses.fields(VerifyResult)}
+    assert 'schedule_report' in shipped
+    assert 'schedule_dispatch' not in shipped
+
+
+def _one_class(name: str, *fields_: tuple[str, object] | tuple[str, object, object]) -> type:
     return dataclasses.make_dataclass(name, list(fields_))
 
 
@@ -126,9 +160,98 @@ def test_class_order_does_not_matter():
     assert wire_fingerprint([a, b]) == wire_fingerprint([b, a])
 
 
+def test_an_off_wire_field_leaves_the_fingerprint_and_the_wire_fields():
+    on_wire = _one_class('Verdict', ('passed', bool))
+    with_off_wire = _one_class(
+        'Verdict', ('passed', bool), ('record', 'object | None', off_wire_field(default=None)),
+    )
+
+    assert wire_fingerprint([with_off_wire]) == wire_fingerprint([on_wire])
+    assert [f.name for f in wire_fields(with_off_wire)] == ['passed']
+
+
 def test_local_gate_identity_pairs_the_sha_with_this_process_fingerprint():
     identity = local_gate_identity('1' * 40)
     assert identity == GateIdentity('1' * 40, wire_fingerprint(wire_classes()))
+
+
+def _component_types(tp: object) -> list[object]:
+    """*tp*'s origin and arguments, with a Callable's parameter list flattened."""
+    origin = typing.get_origin(tp)
+    args = [a for arg in typing.get_args(tp) for a in (arg if isinstance(arg, list) else [arg])]
+    return args if origin is None else [origin, *args]
+
+
+def _nested_dataclasses(cls: type) -> dict[str, frozenset[type]]:
+    hints = typing.get_type_hints(cls)
+    nested: dict[str, frozenset[type]] = {}
+    for f in wire_fields(cls):
+        found: set[type] = set()
+        stack: list[object] = [hints[f.name]]
+        while stack:
+            tp = stack.pop()
+            if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+                found.add(tp)
+            else:
+                stack.extend(_component_types(tp))
+        if found:
+            nested[f.name] = frozenset(found)
+    return nested
+
+
+def test_nested_dataclass_walk_sees_through_optional_tuple_and_mapping():
+    inner = _one_class('Inner', ('x', int))
+    outer = _one_class(
+        'Outer',
+        ('maybe', inner | None),
+        ('many', tuple[inner, ...]),
+        ('by_id', Mapping[str, inner]),
+        ('plain', str),
+    )
+    assert _nested_dataclasses(outer) == {'maybe': {inner}, 'many': {inner}, 'by_id': {inner}}
+
+
+_T = typing.TypeVar('_T')
+
+
+@dataclass
+class _Box(typing.Generic[_T]):
+    x: _T
+
+
+def test_nested_dataclass_walk_sees_a_generic_dataclass_and_a_callable_parameter():
+    inner = _one_class('Inner', ('x', int))
+    outer = _one_class(
+        'Outer',
+        ('parameterised', _Box[int]),
+        ('hook', Callable[[inner], None]),
+    )
+    assert _nested_dataclasses(outer) == {'parameterised': {_Box}, 'hook': {inner}}
+
+
+def test_nested_dataclass_walk_skips_a_dataclass_behind_an_off_wire_field():
+    unlisted = _one_class('Unlisted', ('x', int))
+    outer = _one_class(
+        'Outer', ('plain', str), ('record', unlisted | None, off_wire_field(default=None)),
+    )
+    assert _nested_dataclasses(outer) == {}
+
+
+def test_every_dataclass_nested_in_a_wire_class_is_a_wire_class():
+    """A nested shape outside wire_classes() could change without moving the fingerprint."""
+    wire = set(wire_classes())
+    unlisted = sorted(
+        f'{cls.__qualname__}.{name} -> {nested.__module__}.{nested.__qualname__}'
+        for cls in wire
+        for name, found in _nested_dataclasses(cls).items()
+        for nested in found - wire
+    )
+    assert unlisted == [], (
+        'a dataclass nested in a wire class\'s fields is wire shape the fingerprint '
+        'does not hash: add it to '
+        'orchestrator/src/orchestrator/remote_gate.py::wire_classes and re-pin '
+        'test_wire_fingerprint_is_pinned_for_todays_wire_classes'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -261,10 +384,12 @@ def test_gate_identity_cli_fails_without_a_checkout(monkeypatch):
 
 # Fake `uv sync`: "builds" a gate binary that answers gate-identity with its own
 # checkout's HEAD.  $FAKE_UV_LOG counts builds; $FAKE_UV_BROKEN builds a binary
-# that fails; $FAKE_UV_SLEEP widens the race window.
+# that fails; $FAKE_UV_EXIT fails the sync itself with that status;
+# $FAKE_UV_SLEEP widens the race window.
 _FAKE_UV = r'''#!/usr/bin/env bash
 set -eu
 echo "uv $*" >> "$FAKE_UV_LOG"
+[[ -z ${FAKE_UV_EXIT:-} ]] || exit "$FAKE_UV_EXIT"
 sleep "${FAKE_UV_SLEEP:-0}"
 mkdir -p .venv/bin
 if [[ -n ${FAKE_UV_BROKEN:-} ]]; then
@@ -484,6 +609,81 @@ def test_the_build_lock_file_is_left_in_place(remote: _Remote):
     assert (remote.root / f'.build-{remote.sha}.lock').is_file()
 
 
+@pytest.mark.parametrize(('failure_env', 'status'), [
+    pytest.param({'FAKE_UV_BROKEN': '1'}, 70, id='handshake-die'),
+    pytest.param({'FAKE_UV_EXIT': '1'}, 1, id='build-set-e-abort'),
+])
+def test_a_failed_ensure_unlinks_its_build_lock(
+    remote: _Remote, failure_env: dict[str, str], status: int,
+):
+    result = remote.ensure(**failure_env)
+
+    assert result.returncode == status, result.stderr
+    assert remote.gate.exists(), 'the clone runs only under the lock, so this run held it'
+    assert not (remote.root / f'.build-{remote.sha}.lock').exists()
+
+
+def _path_with_fake_flock(bindir: Path, script: str, path: str) -> str:
+    """*path* behind a *bindir* holding a ``flock`` that runs *script*."""
+    bindir.mkdir()
+    (bindir / 'flock').write_text(script)
+    (bindir / 'flock').chmod(0o755)
+    return f'{bindir}:{path}'
+
+
+def test_an_ensure_that_times_out_on_the_build_lock_leaves_it_in_place(
+    remote: _Remote, tmp_path: Path,
+):
+    """Only the run holding the lock unlinks it, never one that failed to take it."""
+    path = _path_with_fake_flock(tmp_path / 'flockbin', '#!/usr/bin/env bash\nexit 1\n', remote.env['PATH'])
+    remote.root.mkdir(parents=True)
+    lock_path = remote.root / f'.build-{remote.sha}.lock'
+    with lock_path.open('w') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+
+        result = remote.ensure(PATH=path)
+
+        assert result.returncode == 75, result.stderr
+        assert lock_path.exists()
+        assert os.fstat(held.fileno()).st_ino == lock_path.stat().st_ino
+
+
+_ENSURE_EXIT_CEILING_SECS = 60
+
+
+def test_an_ensure_whose_lock_file_is_replaced_while_it_waits_locks_the_new_file(remote: _Remote):
+    """A holder may unlink the lock: winning a file no longer at the lock path is no lock."""
+    remote.root.mkdir(parents=True)
+    lock = remote.root / f'.build-{remote.sha}.lock'
+    handles = [lock.open('w')]
+    fcntl.flock(handles[0], fcntl.LOCK_EX)
+    proc = remote.popen()
+    try:
+        first = handles[0]
+        first_inode = os.fstat(first.fileno()).st_ino
+        assert _holds_within(lambda: a_child_flock_waits_on(proc.pid, first_inode), 30)
+
+        lock.unlink()
+        second = lock.open('w')
+        handles.append(second)
+        fcntl.flock(second, fcntl.LOCK_EX)
+        first.close()
+
+        second_inode = os.fstat(second.fileno()).st_ino
+        assert _holds_within(lambda: a_child_flock_waits_on(proc.pid, second_inode), 10)
+        assert remote.builds() == 0
+
+        second.close()
+        _, stderr = proc.communicate(timeout=_ENSURE_EXIT_CEILING_SECS)
+        assert proc.returncode == 0, stderr
+        assert remote.builds() == 1
+    finally:
+        for handle in handles:
+            handle.close()
+        proc.kill()
+        proc.communicate(timeout=_ENSURE_EXIT_CEILING_SECS)
+
+
 def test_ensure_never_exits_with_the_ssh_transport_status(remote: _Remote):
     """rc 255 means 'the ssh client failed'; a gate failure must not look like one.
 
@@ -522,8 +722,8 @@ def _gate_uv(fingerprint: str, verdict_json: str) -> str:
     """A fake ``uv sync`` building a gate binary that answers like a real one.
 
     ``gate-identity`` prints its own checkout's HEAD with *fingerprint*;
-    ``verify-merge`` logs that HEAD and its arguments to ``$GATE_VERIFY_LOG``
-    and prints *verdict_json*.
+    ``verify-merge`` and ``reap-verify-worktrees`` log that HEAD and their
+    arguments to ``$GATE_VERIFY_LOG``; ``verify-merge`` prints *verdict_json*.
     """
     return (
         '#!/usr/bin/env bash\nset -eu\nmkdir -p .venv/bin\n'
@@ -535,6 +735,7 @@ def _gate_uv(fingerprint: str, verdict_json: str) -> str:
         f'"$here" {fingerprint} ;;\n'
         'verify-merge) echo "$here $*" >> "$GATE_VERIFY_LOG"; '
         f'printf "%s\\n" {shlex.quote(verdict_json)} ;;\n'
+        'reap-verify-worktrees) echo "$here $*" >> "$GATE_VERIFY_LOG" ;;\n'
         '*) exit 2 ;;\n'
         'esac\n'
         'BIN\n'
@@ -654,7 +855,7 @@ async def test_a_dispatch_verifies_in_the_deployed_shas_gate_not_the_checkout_he
     verify through the host shim with ORCH_GATE_BIN.
     """
     scene = gate_scene
-    store = _RecordingEvents()
+    store = RecordingEvents()
 
     result = await scene.runner().run_merge_verify(
         scene.head, _spec(), event_store=store, task_id='t-6565',
@@ -682,7 +883,7 @@ async def test_a_dispatch_verifies_in_the_deployed_shas_gate_not_the_checkout_he
 async def test_a_second_dispatch_reuses_the_gate_silently(gate_scene: _GateScene):
     runner = gate_scene.runner()
     await runner.run_merge_verify(gate_scene.head, _spec())
-    store = _RecordingEvents()
+    store = RecordingEvents()
 
     assert await runner.run_merge_verify(gate_scene.head, _spec(), event_store=store) == _VERDICT
 
@@ -698,17 +899,6 @@ _SHA = 'e' * 40
 _GATE_BIN = f'/gates/{_SHA}/.venv/bin/orchestrator'
 
 
-class _RecordingEvents:
-    def __init__(self) -> None:
-        self.events: list[tuple[Any, dict[str, Any]]] = []
-
-    def emit(self, event_type: Any, *, data: dict[str, Any] | None = None, **_: Any) -> None:
-        self.events.append((event_type, dict(data or {})))
-
-    def of(self, event_type: Any) -> list[dict[str, Any]]:
-        return [data for kind, data in self.events if kind == event_type]
-
-
 _Reply = tuple[int, str, str] | BaseException | Callable[[], Awaitable[tuple[int, str, str]]]
 
 
@@ -720,12 +910,14 @@ class _Scripted:
         self.replies: dict[str, _Reply] = {
             'publish': (0, '', ''),
             'ensure': (0, json.dumps({'built': False, 'identity': identity}), ''),
+            'tag_list': (0, '', ''),
+            'tag_push': (0, '', ''),
             'verify_push': (0, '', ''),
             'delete': (0, '', ''),
             'verify': (0, result_to_json(_VERDICT), ''),
             'cancel': (0, '', ''),
             'probe': (1, '', ''),
-            'reap': (0, '', ''),
+            'reap': (0, '{"gate_root": true, "age_secs": 0}', ''),
             'other': (0, '', ''),
             **replies,
         }
@@ -734,6 +926,10 @@ class _Scripted:
     @staticmethod
     def role(argv: list[str]) -> str:
         plain = without_push_ssh_config(argv)
+        if is_tag_listing(argv):
+            return 'tag_list'
+        if is_tag_push(argv):
+            return 'tag_push'
         if plain[:2] == ['git', 'push']:
             if '--delete' in plain:
                 return 'delete'
@@ -787,19 +983,33 @@ async def test_publish_pushes_the_deployed_sha_by_url_from_the_code_checkout():
 
     await _scripted_runner(transport).run_merge_verify('mergesha', _spec())
 
-    assert transport.roles() == ['publish', 'ensure', 'verify_push', 'verify', 'delete']
+    assert transport.roles() == ['publish', 'ensure', 'tag_list', 'verify_push', 'verify', 'delete']
     _, publish, cwd = transport.calls[0]
     assert publish == [
         'git', *GIT_PUSH_SSH_CONFIG, 'push',
         'leo-laptop:/laptop/dark-factory', f'{_SHA}:refs/gate/{_SHA}',
     ]
     assert cwd == '/dispatcher/checkout'
-    _, verify_push, _ = transport.calls[2]
+    _, verify_push, _ = transport.calls[3]
     assert verify_push[:1 + len(GIT_PUSH_SSH_CONFIG)] == ['git', *GIT_PUSH_SSH_CONFIG]
     ensure = transport.calls[1][1][-1]
     assert ensure.startswith(f'{REMOTE_TOOL_PATH_PRELUDE} env GATE_ROOT=/gates SHA={_SHA} ')
     assert 'SOURCE=/laptop/dark-factory bash -c ' in ensure
-    assert gate_argv_for(transport.calls[3][1][-1])[:3] == ['verify-merge', '--sha', 'mergesha']
+    assert gate_argv_for(transport.calls[4][1][-1])[:3] == ['verify-merge', '--sha', 'mergesha']
+
+
+@pytest.mark.asyncio
+async def test_the_tag_mirror_pushes_to_the_project_remote_on_the_bounded_transport():
+    transport = _Scripted(tag_list=(0, f'{"a" * 40} refs/tags/v1', ''))
+
+    await _scripted_runner(transport).run_merge_verify('mergesha', _spec())
+
+    assert transport.roles() == [
+        'publish', 'ensure', 'tag_list', 'tag_push', 'verify_push', 'verify', 'delete',
+    ]
+    _, tag_push, cwd = transport.calls[3]
+    assert tag_push == ['git', *GIT_PUSH_SSH_CONFIG, 'push', 'leo-laptop', 'refs/tags/*:refs/tags/*']
+    assert cwd == '/project'
 
 
 def gate_argv_for(remote_cmd: str) -> list[str]:
@@ -1086,7 +1296,7 @@ async def test_the_default_transport_hands_ssh_the_dispatchers_own_locale(
         code_checkout=str(tmp_path),
     )
 
-    rc, stdout, _ = await (await runner.env_probe_run())(['true'])
+    rc, stdout, _ = await (await runner.env_probe_run()).run(['true'])
 
     assert (rc, stdout) == (0, 'unset|en_GB.UTF-8')
 
@@ -1102,7 +1312,60 @@ async def test_a_failed_publish_is_classed_on_the_push_channel_and_runs_no_ensur
     exc = await _unavailable(transport)
 
     assert exc.kind == kind
-    assert transport.roles() == ['publish']
+    assert transport.roles() == (['publish'] if kind == 'transport' else ['publish', 'publish'])
+
+
+_LOCKED_GATE_REF = (1, '', f"error: cannot lock ref 'refs/gate/{_SHA}': reference already exists")
+
+
+def _publishes(*replies: tuple[int, str, str]) -> Callable[[], Awaitable[tuple[int, str, str]]]:
+    """A publish reply answering *replies* in turn, then success."""
+    remaining = list(replies)
+
+    async def publish() -> tuple[int, str, str]:
+        return remaining.pop(0) if remaining else (0, '', '')
+
+    return publish
+
+
+@pytest.mark.asyncio
+async def test_a_publish_colliding_on_the_gate_ref_is_retried_once():
+    transport = _Scripted(publish=_publishes(_LOCKED_GATE_REF))
+
+    result = await _scripted_runner(transport).run_merge_verify('mergesha', _spec())
+
+    assert result == _VERDICT
+    assert transport.roles() == [
+        'publish', 'publish', 'ensure', 'tag_list', 'verify_push', 'verify', 'delete',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_task_and_a_merge_verify_publishing_one_gate_sha_at_once_both_get_their_verdict():
+    transport = _Scripted(publish=_publishes(_LOCKED_GATE_REF))
+    task_runner, merge_runner = _scripted_runner(transport), _scripted_runner(transport)
+
+    results = await asyncio.gather(
+        task_runner.run_task_verify(
+            task_verify_spec('a' * 40, 'pytest'), task_id='t1', archive_root=None,
+        ),
+        merge_runner.run_merge_verify('mergesha', _spec()),
+    )
+
+    assert results == [_VERDICT, _VERDICT]
+    assert transport.roles().count('publish') == 3
+    verifies = [argv for role, argv, _ in transport.calls if role == 'verify']
+    assert sorted(gate_argv_for(argv[-1])[0] for argv in verifies) == ['verify-merge', 'verify-task']
+
+
+@pytest.mark.asyncio
+async def test_a_publish_refused_twice_is_a_gate_failure_with_no_ensure():
+    transport = _Scripted(publish=_publishes(_LOCKED_GATE_REF, _LOCKED_GATE_REF))
+
+    exc = await _unavailable(transport)
+
+    assert exc.kind == 'gate'
+    assert transport.roles() == ['publish', 'publish']
 
 
 @pytest.mark.asyncio
@@ -1114,33 +1377,6 @@ async def test_a_failed_publish_is_classed_on_the_push_channel_and_runs_no_ensur
 async def test_a_failed_verify_command_is_classed_by_its_exit(verify, kind):
     exc = await _unavailable(_Scripted(verify=verify))
     assert exc.kind == kind
-
-
-@pytest.mark.asyncio
-async def test_cancel_verify_runs_through_the_gate_binary():
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def held_verify() -> tuple[int, str, str]:
-        entered.set()
-        await release.wait()
-        return (137, '', 'Killed')
-
-    transport = _Scripted(verify=held_verify)
-    runner = _scripted_runner(transport, config_path='/etc/orch.yaml')
-    dispatch = asyncio.create_task(runner.run_merge_verify('mergesha', _spec()))
-    await entered.wait()
-
-    assert await runner.cancel_verify() == 0
-    release.set()
-    with pytest.raises(RunnerUnavailable) as excinfo:
-        await dispatch
-
-    [(_, cancel, _)] = [call for call in transport.calls if call[0] == 'cancel']
-    assert gate_argv_for(cancel[-1]) == [
-        'cancel-verify', '--request-id', 'rid', '--config', '/etc/orch.yaml',
-    ]
-    # Killed by this dispatcher's own cancel: says nothing about the host.
-    assert excinfo.value.kind == 'transport'
 
 
 # What leo-laptop's host shim answers a cancel sent through a gate not yet built.
@@ -1187,7 +1423,7 @@ async def test_a_cancel_before_the_verify_ssh_frees_the_slot_without_parking(hel
     assert not allocator.is_parked('laptop')
     assert not allocator.is_busy('laptop')
     release.set()
-    with pytest.raises(RunnerUnavailable):
+    with pytest.raises(VerifyCancelledByDispatcher):
         await dispatch
     assert 'verify' not in transport.roles()
     assert 'cancel' not in transport.roles()
@@ -1205,10 +1441,13 @@ async def test_a_dispatch_cancelled_before_its_verify_ssh_never_starts_it(held_r
 
     assert await runner.cancel_verify() == 0
     release.set()
-    with pytest.raises(RunnerUnavailable) as excinfo:
+    with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
         await dispatch
 
-    assert excinfo.value.kind == 'transport'
+    assert isinstance(excinfo.value, asyncio.CancelledError)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', None,
+    )
     assert 'verify' not in transport.roles()
     assert 'cancel' not in transport.roles()
 
@@ -1217,6 +1456,123 @@ async def test_a_dispatch_cancelled_before_its_verify_ssh_never_starts_it(held_r
 async def test_the_same_kill_without_a_cancel_is_gate():
     exc = await _unavailable(_Scripted(verify=(137, '', 'Killed')))
     assert exc.kind == 'gate'
+
+
+def _killed_by_the_cancel(transport: _Scripted, verify: tuple[int, str, str]) -> asyncio.Event:
+    """Hold the verify ssh until a cancel-verify ssh arrives, then answer *verify*.
+
+    Returns the event set once the verify ssh is under way.
+    """
+    entered, killed = asyncio.Event(), asyncio.Event()
+
+    async def held_verify() -> tuple[int, str, str]:
+        entered.set()
+        await killed.wait()
+        return verify
+
+    async def cancel() -> tuple[int, str, str]:
+        killed.set()
+        return (0, '', '')
+
+    transport.replies['verify'] = held_verify
+    transport.replies['cancel'] = cancel
+    return entered
+
+
+@pytest.mark.asyncio
+async def test_cancel_verify_runs_through_the_gate_binary():
+    transport = _Scripted()
+    entered = _killed_by_the_cancel(transport, (137, '', 'Killed'))
+    runner = _scripted_runner(transport, config_path='/etc/orch.yaml')
+    dispatch = asyncio.create_task(runner.run_merge_verify('mergesha', _spec()))
+    await entered.wait()
+
+    assert await runner.cancel_verify() == 0
+    with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
+        await dispatch
+
+    [(_, cancel, _)] = [call for call in transport.calls if call[0] == 'cancel']
+    assert gate_argv_for(cancel[-1]) == [
+        'cancel-verify', '--request-id', 'rid', '--config', '/etc/orch.yaml',
+    ]
+    # Killed by this dispatcher's own cancel: a cancellation, never a host outage.
+    assert isinstance(excinfo.value, asyncio.CancelledError)
+    assert not isinstance(excinfo.value, RunnerUnavailable)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', 137,
+    )
+
+
+async def _cancelled_mid_verify(verify: tuple[int, str, str]) -> VerifyResult:
+    """Dispatch, cancel once the verify ssh has started, and await the dispatch."""
+    transport = _Scripted()
+    entered = _killed_by_the_cancel(transport, verify)
+    runner = _scripted_runner(transport)
+    dispatch = asyncio.create_task(runner.run_merge_verify('mergesha', _spec()))
+    await entered.wait()
+
+    assert await runner.cancel_verify() == 0
+    return await dispatch
+
+
+_SIGNAL_KILLED = dataclasses.replace(
+    _VERDICT, passed=False, summary=f'Failures: tests {SIGNAL_KILL_SUMMARY_MARKER} 9',
+)
+
+
+@pytest.mark.asyncio
+async def test_a_no_verdict_after_this_dispatchers_cancel_is_its_cancellation():
+    assert is_no_verdict_summary(_SIGNAL_KILLED.summary)
+
+    with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
+        await _cancelled_mid_verify((0, result_to_json(_SIGNAL_KILLED), ''))
+
+    assert not isinstance(excinfo.value, RunnerUnavailable)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', 0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_disk_refusal_after_this_dispatchers_cancel_is_its_cancellation():
+    refusal = host_disk_refusal_result(HostDiskReading('/w', 5 * 2**30, 66 * 2**30))
+
+    with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
+        await _cancelled_mid_verify((0, result_to_json(refusal), ''))
+
+    assert not isinstance(excinfo.value, RunnerUnavailable)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', 0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_that_arrives_after_the_cancel_is_returned_unchanged():
+    assert await _cancelled_mid_verify((0, result_to_json(_VERDICT), '')) == _VERDICT
+
+
+@pytest.mark.asyncio
+async def test_a_pool_neither_falls_back_nor_benches_on_its_own_cancel():
+    transport = _Scripted()
+    entered = _killed_by_the_cancel(transport, (137, '', 'Killed'))
+    remote = _scripted_runner(transport)
+    local = _Local()
+    benched: list[tuple[str, RunnerUnavailable]] = []
+    store = RecordingEvents()
+    pool = VerifyRunnerPool(
+        [remote, local], event_store=store, task_id='t',
+        on_unavailable=lambda name, exc: benched.append((name, exc)),
+    )
+    dispatch = asyncio.create_task(pool.dispatch('mergesha', _spec()))
+    await entered.wait()
+
+    assert await remote.cancel_verify() == 0
+    with pytest.raises(VerifyCancelledByDispatcher):
+        await dispatch
+
+    assert local.calls == 0
+    assert benched == []
+    assert store.of(EventType.merge_verify) == []
 
 
 def test_a_relative_gate_root_is_refused():
@@ -1259,7 +1615,7 @@ _BROKEN_GATE = (70, '', 'ensure-gate: fresh gate failed its handshake')
 @pytest.mark.asyncio
 async def test_inv2_single_runner_pool_raises_and_takes_no_verdict():
     transport = _Scripted(ensure=_BROKEN_GATE)
-    store = _RecordingEvents()
+    store = RecordingEvents()
     pool = VerifyRunnerPool([_scripted_runner(transport)], event_store=store, task_id='t')
 
     with pytest.raises(RunnerUnavailable) as excinfo:
@@ -1273,7 +1629,7 @@ async def test_inv2_single_runner_pool_raises_and_takes_no_verdict():
 @pytest.mark.asyncio
 async def test_inv2_two_runner_pool_reports_the_bench_and_adopts_local():
     transport = _Scripted(ensure=_BROKEN_GATE)
-    store = _RecordingEvents()
+    store = RecordingEvents()
     benched: list[tuple[str, RunnerUnavailable]] = []
     local = _Local()
     pool = VerifyRunnerPool(
@@ -1293,7 +1649,7 @@ async def test_inv2_two_runner_pool_reports_the_bench_and_adopts_local():
 async def test_inv2_a_built_gate_announces_stale_then_synced_and_its_verdict_is_adopted():
     identity = local_gate_identity(_SHA).to_wire()
     transport = _Scripted(ensure=(0, json.dumps({'built': True, 'identity': identity}), ''))
-    store = _RecordingEvents()
+    store = RecordingEvents()
     pool = VerifyRunnerPool([_scripted_runner(transport), _Local()], event_store=store, task_id='t')
 
     assert await pool.dispatch('mergesha', _spec()) == _VERDICT
@@ -1312,7 +1668,7 @@ async def test_inv2_a_drift_check_reports_the_unusable_remote_and_stays_inconclu
         on_unavailable=lambda name, exc: benched.append(f'{name}:{exc.kind}'),
     )
 
-    result = await DriftDetector(pool).check('mergesha', _spec())
+    result = await DriftDetector(pool).check('mergesha', _spec(), probe=UncalledProbe())
 
     assert result.verdict == DriftVerdict.INCONCLUSIVE
     assert benched == ['laptop:gate']
@@ -1370,21 +1726,105 @@ def test_the_reaper_deletes_idle_sha_dirs_and_old_trash_only(gate_root: Path):
     assert not [p for p in gate_root.glob('.trash-*') if p != new_trash]
 
 
+def test_the_reaper_applies_the_seven_day_rule_to_the_minute(gate_root: Path):
+    just_past = _dir(gate_root, '5' * 40, days=7.1)
+    just_short = _dir(gate_root, '6' * 40, days=6.9)
+
+    result = _reap(gate_root)
+
+    assert result.returncode == 0, result.stderr
+    assert not just_past.exists()
+    assert just_short.exists()
+
+
+def test_a_completed_reap_stamps_the_gate_root(gate_root: Path):
+    _dir(gate_root, '1' * 40, days=8)
+    before = time.time()
+
+    result = _reap(gate_root)
+
+    assert result.returncode == 0, result.stderr
+    stamp = gate_root / REAP_STAMP
+    assert stamp.is_file()
+    assert stamp.stat().st_mtime >= before - 1
+
+
+def test_a_reap_that_fails_leaves_no_stamp(gate_root: Path):
+    if os.geteuid() == 0:
+        pytest.skip('root empties a read-only dir')
+    old_trash = _dir(gate_root, '.trash-old', days=2)
+    locked = old_trash / 'locked'
+    locked.mkdir()
+    (locked / 'file').write_text('x')
+    _age(old_trash, 2)
+    locked.chmod(0o500)
+    try:
+        result = _reap(gate_root)
+    finally:
+        locked.chmod(0o700)
+
+    assert result.returncode != 0
+    assert not (gate_root / REAP_STAMP).exists()
+
+
 def test_the_reaper_leaves_an_unmarked_root_alone(gate_root: Path):
     (gate_root / GATE_ROOT_MARKER).unlink()
     idle = _dir(gate_root, '1' * 40, days=30)
 
     assert _reap(gate_root).returncode == 0
     assert idle.exists()
+    assert not (gate_root / REAP_STAMP).exists()
 
 
 def test_the_reaper_skips_a_sha_whose_build_lock_is_held(gate_root: Path):
     sha = '4' * 40
     idle = _dir(gate_root, sha, days=30)
-    with open(gate_root / f'.build-{sha}.lock', 'w') as lock:
+    lock_path = gate_root / f'.build-{sha}.lock'
+    with open(lock_path, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         assert _reap(gate_root).returncode == 0
+        assert lock_path.exists()
+        assert os.fstat(lock.fileno()).st_ino == lock_path.stat().st_ino
     assert idle.exists()
+
+
+def test_a_reaped_sha_leaves_no_build_lock(gate_root: Path):
+    sha = '1' * 40
+    idle = _dir(gate_root, sha, days=8)
+    lock = gate_root / f'.build-{sha}.lock'
+    lock.touch()
+
+    result = _reap(gate_root)
+
+    assert result.returncode == 0, result.stderr
+    assert not idle.exists()
+    assert not lock.exists()
+
+
+# A `flock` that replaces the file on the fd it is handed (its last argument)
+# before locking it: the reaper's open-to-flock window, held open.
+_REPLACING_FLOCK = r"""#!/usr/bin/env bash
+path=$(readlink "/proc/$$/fd/${!#}")
+unlink "$path"
+: > "$path"
+exec "$REAL_FLOCK" "$@"
+"""
+
+
+def test_a_reaper_whose_lock_file_was_replaced_before_it_locked_reaps_nothing(
+    gate_root: Path, tmp_path: Path,
+):
+    sha = '5' * 40
+    idle = _dir(gate_root, sha, days=30)
+    path = _path_with_fake_flock(tmp_path / 'flockbin', _REPLACING_FLOCK, os.environ['PATH'])
+    real_flock = shutil.which('flock')
+    assert real_flock is not None
+
+    result = _reap(gate_root, PATH=path, REAL_FLOCK=real_flock)
+
+    assert result.returncode == 0, result.stderr
+    assert idle.exists()
+    assert (gate_root / f'.build-{sha}.lock').exists()
 
 
 def test_the_reaper_rejects_a_relative_root(gate_root: Path):
@@ -1396,19 +1836,176 @@ def test_reap_script_text_is_the_packaged_script():
     assert reap_script_text() == packaged.read_text()
 
 
+# ---------------------------------------------------------------------------
+# reap-stamp.sh against real directories (task 8520)
+# ---------------------------------------------------------------------------
+
+
+_STAMP_PROBE_EXIT_CEILING_SECS = 60
+
+
+def _run_stamp_probe(root: Path | str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ['bash', '-c', reap_stamp_script_text(), 'reap-stamp'],
+        env={'PATH': os.environ['PATH'], 'GATE_ROOT': str(root)},
+        capture_output=True, text=True, timeout=_STAMP_PROBE_EXIT_CEILING_SECS,
+    )
+
+
+def _read_stamp(root: Path) -> ReapStamp:
+    result = _run_stamp_probe(root)
+    assert result.returncode == 0, result.stderr
+    return parse_reap_stamp(result.stdout, path=str(root / REAP_STAMP))
+
+
+def test_an_unmarked_or_missing_root_reads_as_no_gate_root(gate_root: Path, tmp_path: Path):
+    (gate_root / GATE_ROOT_MARKER).unlink()
+    missing = tmp_path / 'absent'
+
+    assert _read_stamp(gate_root) == ReapStamp(
+        path=str(gate_root / REAP_STAMP), gate_root=False, age_secs=None,
+    )
+    assert _read_stamp(missing) == ReapStamp(
+        path=str(missing / REAP_STAMP), gate_root=False, age_secs=None,
+    )
+
+
+def test_a_marked_root_never_reaped_reads_no_age(gate_root: Path):
+    assert _read_stamp(gate_root) == ReapStamp(
+        path=str(gate_root / REAP_STAMP), gate_root=True, age_secs=None,
+    )
+
+
+def test_a_stamp_reads_its_age_on_the_hosts_clock(gate_root: Path):
+    stamp = gate_root / REAP_STAMP
+    stamp.touch()
+    aged_at = time.time()
+    _age(stamp, 1 / 24)
+
+    reading = _read_stamp(gate_root)
+
+    assert reading.gate_root
+    assert reading.age_secs is not None
+    assert 3600 <= reading.age_secs <= 3600 + math.ceil(time.time() - aged_at) + 1
+
+
+def test_the_stamp_probe_rejects_a_relative_root():
+    assert _run_stamp_probe('gates').returncode == 64
+
+
+@pytest.mark.parametrize('stdout', [
+    'nope',
+    '{}',
+    '{"gate_root": true}',
+    '{"gate_root": true, "age_secs": true}',
+    '{"gate_root": true, "age_secs": "42"}',
+    '{"gate_root": 1, "age_secs": 42}',
+    '{"gate_root": true, "age_secs": 42, "extra": 1}',
+])
+def test_parse_reap_stamp_rejects_anything_else(stdout: str):
+    with pytest.raises(GateReplyError):
+        parse_reap_stamp(stdout, path='/gates/.last-reap')
+
+
+@pytest.mark.parametrize(('gate_root', 'age_secs', 'window', 'shows'), [
+    (False, None, 0, True),
+    (False, None, 1e9, True),
+    (True, None, 1e9, False),
+    (True, 100, 100, True),
+    (True, 100, 99, False),
+])
+def test_a_reading_shows_a_run_within_a_window(gate_root, age_secs, window, shows):
+    reading = ReapStamp(path='/gates/.last-reap', gate_root=gate_root, age_secs=age_secs)
+    assert reading.shows_a_run_within(window) is shows
+
+
+def test_reap_stamp_script_text_is_the_packaged_script():
+    packaged = Path(__file__).parents[1] / 'src/orchestrator/remote_gate/reap-stamp.sh'
+    assert reap_stamp_script_text() == packaged.read_text()
+
+
 @pytest.mark.asyncio
-async def test_reap_idle_gates_launches_the_reaper_detached():
-    transport = _Scripted()
+async def test_launch_remote_reapers_launches_both_reapers_detached():
+    transport = _Scripted(reap=(0, '{"gate_root": true, "age_secs": 42}', ''))
 
-    await _scripted_runner(transport).reap_idle_gates()
+    reading = await _scripted_runner(transport, config_path='/cfg/laptop.yaml').launch_remote_reapers()
 
-    [(_, argv, _)] = transport.calls
+    assert reading == ReapStamp(path='/gates/.last-reap', gate_root=True, age_secs=42)
+    [(role, argv, _)] = transport.calls
+    assert role == 'reap'
     command = argv[-1]
-    assert command.startswith(f'{REMOTE_TOOL_PATH_PRELUDE} nohup env GATE_ROOT=/gates bash -c ')
-    assert command.endswith(' reap-gates </dev/null >/dev/null 2>&1 &')
+    probe = shlex.join(['env', 'GATE_ROOT=/gates', 'bash', '-c', reap_stamp_script_text(), 'reap-stamp'])
+    assert command.startswith(f'{probe}; ')
+    assert f'; {REMOTE_TOOL_PATH_PRELUDE} nohup env GATE_ROOT=/gates bash -c ' in command
+    assert ' reap-gates </dev/null >/dev/null 2>&1 & ' in command
+    assert command.endswith(
+        f'& {REMOTE_TOOL_PATH_PRELUDE} nohup env ORCH_GATE_BIN={_GATE_BIN} orchestrator '
+        'reap-verify-worktrees --config /cfg/laptop.yaml </dev/null >/dev/null 2>&1 &'
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reply', [(255, '', 'unreachable'), OSError('no ssh')])
-async def test_reap_idle_gates_never_raises(reply):
-    await _scripted_runner(_Scripted(reap=reply)).reap_idle_gates()
+async def test_a_reap_launch_that_never_reached_the_host_reads_none(reply):
+    assert await _scripted_runner(_Scripted(reap=reply)).launch_remote_reapers() is None
+
+
+@pytest.mark.asyncio
+async def test_a_reap_stamp_reply_that_does_not_parse_reads_unreadable_with_sshs_stderr():
+    transport = _Scripted(reap=(0, '', 'stat: invalid option -- c\n'))
+
+    reading = await _scripted_runner(transport).launch_remote_reapers()
+
+    assert isinstance(reading, ReapStampUnreadable)
+    assert reading.path == '/gates/.last-reap'
+    assert reading.stderr == 'stat: invalid option -- c\n'
+    assert not reading.shows_a_run_within(math.inf)
+
+
+# A hang guard: the detached reaper finishes in well under a second, so a
+# passing test never waits this out.
+_DETACHED_REAP_HANG_CEILING_SECS = 120
+
+
+@pytest.mark.asyncio
+async def test_launch_remote_reapers_reads_the_stamp_of_the_run_it_launched_before(
+    gate_scene: _GateScene,
+):
+    gates = gate_scene.gates
+    gates.mkdir()
+    (gates / GATE_ROOT_MARKER).touch()
+    idle = _dir(gates, '1' * 40, days=8)
+    stamp = gates / REAP_STAMP
+    runner = gate_scene.runner()
+
+    first = await runner.launch_remote_reapers()
+
+    assert first == ReapStamp(path=str(stamp), gate_root=True, age_secs=None)
+    assert await asyncio.to_thread(_holds_within, stamp.exists, _DETACHED_REAP_HANG_CEILING_SECS)
+    assert not idle.exists()
+
+    first_run = stamp.stat().st_mtime_ns
+    second = await runner.launch_remote_reapers()
+
+    assert isinstance(second, ReapStamp) and second.gate_root
+    assert second.age_secs is not None
+    assert 0 <= second.age_secs <= math.ceil(time.time() - first_run / 1e9) + 1
+    assert await asyncio.to_thread(
+        _holds_within, lambda: stamp.stat().st_mtime_ns > first_run, _DETACHED_REAP_HANG_CEILING_SECS,
+    )
+
+
+@pytest.mark.asyncio
+async def test_launch_remote_reapers_runs_the_worktree_sweep_through_the_gate_binary(
+    gate_scene: _GateScene,
+):
+    runner = gate_scene.runner()
+    await runner.ensure_gate()
+
+    await runner.launch_remote_reapers()
+
+    log, ran = gate_scene.verify_log, f'{gate_scene.deployed} reap-verify-worktrees'
+    assert await asyncio.to_thread(
+        _holds_within, lambda: log.exists() and ran in log.read_text().splitlines(),
+        _DETACHED_REAP_HANG_CEILING_SECS,
+    )

@@ -5,7 +5,9 @@ pure and lives in escalation/src/escalation/disposition.py::route_info_l0; this
 module performs what a decision means: queue writes, curator tickets, the D9
 hold a ticket leaves on its record, and the per-sweep aggregates.  Its three
 callers (the workflow exit finalizer, the orphan reaper and the startup
-amnesty) only wire it.
+amnesty) only wire it.  A fourth consumer, the reviewer leg (D2), is applied
+here too: the reviewer's verdict dispositions its own task's notes mid-run,
+at no exit, through ``apply_reviewer_disposition``.
 """
 
 from __future__ import annotations
@@ -14,13 +16,15 @@ import hashlib
 import json
 import logging
 from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal, Protocol, assert_never
+from typing import Literal, Protocol, TypeVar, assert_never
 
+from escalation.amendments import amendment_room
 from escalation.categories import EscalationCategory
-from escalation.classify import INFO_L0_MECHANICAL_ROLES
+from escalation.classify import INFO_L0_MECHANICAL_ROLES, info_l0_mechanical_class, is_harness_filed
 from escalation.disposition import (
     Addressed,
     ConvertViaCurator,
@@ -31,11 +35,23 @@ from escalation.disposition import (
     ObservationConsumed,
     PromoteReason,
     PromoteWithHint,
+    ReviewerDisposition,
     StatusInfo,
     route_info_l0,
 )
-from escalation.models import Escalation, normalised_severity
-from escalation.queue import EscalationQueue, ResolveOutcome, amendment_room
+from escalation.filing import (
+    Contained,
+    EscalationDraft,
+    EscalationFiler,
+    Filed,
+    FilingFailed,
+    FilingOutcome,
+    FilingPolicy,
+    SentinelSubject,
+    subject_for,
+)
+from escalation.models import Escalation, Sentinel, normalised_severity
+from escalation.queue import EscalationQueue, ResolveOutcome
 from shared.eval_lane import eval_lane_provenance
 from shared.mcp_envelope import parse_tool_result
 from shared.task_submit import (
@@ -46,15 +62,16 @@ from shared.task_submit import (
 )
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.review_payload import NoteDisposition
 from orchestrator.workflow_types import WorkflowOutcome
 
 logger = logging.getLogger(__name__)
 
 ROUTER_ID = 'info-l0-router'
+REVIEWER_LEG_ID = 'reviewer-comprehensive/workflow'
 AGGREGATE_ROLE = 'harness-info-l0-router'
 FALLBACK_ACTION = 'convert_to_task'
 AGGREGATE_CATEGORY = 'risk_identified'
-CONVERTED_CLASS = 'converted'
 
 
 def router_owns(record: Escalation, *, enabled: bool) -> bool:
@@ -90,6 +107,48 @@ def exit_kind_for(
     return _EXIT_KIND_BY_OUTCOME[outcome]
 
 
+_Stamped = TypeVar('_Stamped')
+
+
+def _stamp_note(prefix: str, fields: Mapping[str, str]) -> str:
+    return prefix + json.dumps(dict(fields))
+
+
+def _read_stamp(
+    record: Escalation, *, owner: str, prefix: str, kind: str,
+    parse: Callable[[Mapping[str, object]], _Stamped],
+) -> _Stamped | None:
+    """What *owner* stamped into *record*'s triage note under *prefix*, or None.
+
+    The one parser of ``_stamp_note``: a note *owner* stamped that does not
+    parse logs a WARNING and reads as unstamped.
+    """
+    if record.triaged_by != owner:
+        return None
+    note = record.triage_note or ''
+    try:
+        if not note.startswith(prefix):
+            raise ValueError(f'note does not carry the {kind} prefix')
+        fields = json.loads(note.removeprefix(prefix))
+        if not isinstance(fields, dict):
+            raise ValueError(f'{kind} fields are not an object')
+        return parse(fields)
+    except (ValueError, TypeError, KeyError) as exc:
+        logger.warning(
+            'info-l0-router: %s is stamped by %s but its triage note is not a %s (%s); '
+            'it is routed as if unstamped. note=%r',
+            record.id, owner, kind, exc, note[:200],
+        )
+        return None
+
+
+def _string_field(fields: Mapping[str, object], name: str) -> str:
+    value = fields[name]
+    if not isinstance(value, str):
+        raise ValueError(f'{name} is not a string')
+    return value
+
+
 @dataclass(frozen=True)
 class RouterHold:
     """A curator ticket filed for a record that stays pending until the ticket resolves (D9)."""
@@ -102,32 +161,64 @@ _HOLD_PREFIX = 'info-l0-router hold: '
 
 
 def hold_note(ticket: str, filed_at: datetime) -> str:
-    return _HOLD_PREFIX + json.dumps({'ticket': ticket, 'filed_at': filed_at.isoformat()})
+    return _stamp_note(_HOLD_PREFIX, {'ticket': ticket, 'filed_at': filed_at.isoformat()})
 
 
 def read_hold(record: Escalation) -> RouterHold | None:
-    """The router's hold on *record*, or None; the only parser of ``hold_note``."""
-    if record.triaged_by != ROUTER_ID:
-        return None
-    note = record.triage_note or ''
-    try:
-        if not note.startswith(_HOLD_PREFIX):
-            raise ValueError('note does not carry the hold prefix')
-        fields = json.loads(note.removeprefix(_HOLD_PREFIX))
-        ticket, filed_at = fields['ticket'], fields['filed_at']
-        if not isinstance(ticket, str) or not isinstance(filed_at, str):
-            raise ValueError('hold fields are not strings')
-        filed = datetime.fromisoformat(filed_at)
-        if filed.tzinfo is None:
-            raise ValueError('hold filed_at carries no timezone')
-        return RouterHold(ticket, filed)
-    except (ValueError, TypeError, KeyError) as exc:
-        logger.warning(
-            'info-l0-router: %s is stamped by the router but its triage note is not a '
-            'router hold (%s); it will be routed afresh. note=%r',
-            record.id, exc, note[:200],
-        )
-        return None
+    """The router's hold on *record*, or None; the only reader of ``hold_note``."""
+    return _read_stamp(
+        record, owner=ROUTER_ID, prefix=_HOLD_PREFIX, kind='router hold', parse=_hold_from,
+    )
+
+
+def _hold_from(fields: Mapping[str, object]) -> RouterHold:
+    filed = datetime.fromisoformat(_string_field(fields, 'filed_at'))
+    if filed.tzinfo is None:
+        raise ValueError('hold filed_at carries no timezone')
+    return RouterHold(_string_field(fields, 'ticket'), filed)
+
+
+@dataclass(frozen=True)
+class ReviewerMark:
+    """The reviewer's standing verdict on a note it left pending, and its reason (D2)."""
+
+    disposition: ReviewerDisposition
+    rationale: str
+
+
+_REVIEWER_MARK_PREFIX = 'reviewer verdict: '
+
+
+def reviewer_mark_note(mark: ReviewerMark) -> str:
+    return _stamp_note(
+        _REVIEWER_MARK_PREFIX, {'disposition': str(mark.disposition), 'rationale': mark.rationale},
+    )
+
+
+def read_reviewer_mark(record: Escalation) -> ReviewerMark | None:
+    """The reviewer's mark on *record*, or None; the only reader of ``reviewer_mark_note``."""
+    return _read_stamp(
+        record, owner=REVIEWER_LEG_ID, prefix=_REVIEWER_MARK_PREFIX, kind='reviewer mark',
+        parse=_reviewer_mark_from,
+    )
+
+
+def _reviewer_mark_from(fields: Mapping[str, object]) -> ReviewerMark:
+    return ReviewerMark(
+        ReviewerDisposition(_string_field(fields, 'disposition')),
+        _string_field(fields, 'rationale'),
+    )
+
+
+def _carrying_rationale(decided: Disposition, mark: ReviewerMark | None) -> Disposition:
+    """*decided*, with the reviewer's reason for a marked note handed to the curator too."""
+    if mark is None or not isinstance(decided, ConvertViaCurator):
+        return decided
+    candidate = decided.payload
+    return ConvertViaCurator(replace(
+        candidate,
+        description=f'{candidate.description}\n\nReviewer rationale ({REVIEWER_LEG_ID}): {mark.rationale}',
+    ))
 
 
 @dataclass(frozen=True)
@@ -175,12 +266,20 @@ def classify_ticket(rpc_body: object) -> TicketVerdict:
     return Undecided(f'status={status!r} reason={reason!r}')
 
 
+def _status_info_subject(class_key: str) -> SentinelSubject:
+    return SentinelSubject(Sentinel.INFO_L0_STATUS_INFO, f'{class_key}__')
+
+
 def status_info_sentinel(class_key: str) -> str:
     """The task id that keys one status-info class's aggregate L1 (D8)."""
-    return f'__info_l0_status_info_{class_key}__'
+    return _status_info_subject(class_key).task_id
 
 
-OVERFLOW_SENTINEL = '__info_l0_conversion_overflow__'
+OVERFLOW_SENTINEL = Sentinel.INFO_L0_CONVERSION_OVERFLOW.value
+
+#: Both router filings (the D5 fallback and the D8/D12 aggregates) write a
+#: level-1 record of their own; the aggregate's amend-first logic is the router's.
+_L1_POLICY = FilingPolicy.none(level=1)
 
 
 class DispatchTool(Protocol):
@@ -207,7 +306,7 @@ class RouteContext:
 
 
 class Outcome(StrEnum):
-    """What ``apply`` did to one record."""
+    """What ``apply`` or ``apply_reviewer_disposition`` did to one record."""
 
     CLOSED = 'closed'
     ALREADY_TERMINAL = 'already-terminal'
@@ -215,6 +314,7 @@ class Outcome(StrEnum):
     PROMOTED = 'promoted'
     DEFERRED = 'defer'
     ROUTER_ERROR = 'router-error'
+    REJECTED = 'rejected_disposition'
 
 
 DISPATCH_TIMEOUT_SECS = 15.0
@@ -286,8 +386,8 @@ async def _apply(
                 'by': context.by, 'exit_kind': str(context.exit_kind),
             },
         )
-        applied = _recover(action, record, ports, context)
-    _emit(applied, record, ports, context)
+        applied = await _recover(action, record, ports, context)
+    _emit(applied, record.task_id, ports, by=context.by, exit_kind=context.exit_kind)
     return applied
 
 
@@ -307,11 +407,11 @@ async def _perform(
         case ConvertViaCurator(payload=candidate):
             return await _convert(record, candidate, ports, context)
         case PromoteWithHint(reason=reason):
-            return _promote(record, reason, ports, context)
+            return await _promote(record, reason, ports, context)
         case Defer(reason=reason):
             return Applied(record.id, Outcome.DEFERRED, reason=str(reason))
         case _HoldOutcome(hold=hold, verdict=verdict):
-            return _finish(record, hold, verdict, ports, context)
+            return await _finish(record, hold, verdict, ports, context)
         case _:
             assert_never(action)
 
@@ -320,13 +420,37 @@ def _close(
     record: Escalation, resolution_class: str, note: str, ports: RouterPorts,
     context: RouteContext,
 ) -> Applied:
-    ports.queue.resolve(
-        record.id,
-        f'{resolution_class} — closed by the info-L0 router ({context.by}, exit '
-        f'{context.exit_kind}){note}',
-        dismiss=True, resolved_by=ROUTER_ID, resolution_class=resolution_class,
+    return _write_close(
+        ports, record.id, resolution_class,
+        resolution=(
+            f'{resolution_class} — closed by the info-L0 router ({context.by}, exit '
+            f'{context.exit_kind}){note}'
+        ),
+        resolved_by=ROUTER_ID,
     )
-    return Applied(record.id, Outcome.CLOSED, resolution_class=resolution_class)
+
+
+def _write_close(
+    ports: RouterPorts, record_id: str, resolution_class: str, *, resolution: str,
+    resolved_by: str,
+) -> Applied:
+    """Dismiss *record_id*; ALREADY_TERMINAL when another writer closed it first."""
+    closure = _resolve_outcome()
+    ports.queue.resolve(
+        record_id, resolution,
+        dismiss=True, resolved_by=resolved_by, resolution_class=resolution_class,
+        outcome=closure,
+    )
+    if not closure['applied']:
+        return Applied(record_id, Outcome.ALREADY_TERMINAL)
+    return Applied(record_id, Outcome.CLOSED, resolution_class=resolution_class)
+
+
+def _resolve_outcome() -> ResolveOutcome:
+    return {
+        'applied': False, 'prior_status': None, 'prior_resolved_by': None,
+        'late_resolution_captured': False, 'resolution_class_corrected': None,
+    }
 
 
 async def _convert(
@@ -340,7 +464,7 @@ async def _convert(
     except Exception as exc:
         logger.warning('info-l0-router: submit_task for %s raised', record.id, exc_info=True)
         cause = f'submit_task dispatch raised {type(exc).__name__}: {exc}'
-        applied = _promote(record, PromoteReason.TICKET_FAILED, ports, context, cause=cause)
+        applied = await _promote(record, PromoteReason.TICKET_FAILED, ports, context, cause=cause)
         return replace(applied, curator_unreachable=True)
     match parse_submit_task_result(response):
         case SubmittedTicket(ticket_id=ticket):
@@ -353,7 +477,7 @@ async def _convert(
         case SubmittedTask(task_id=task_id):
             return _close_converted(record, task_id, None, ports, context)
         case SubmitFailed(reason=cause):
-            return _promote(record, PromoteReason.TICKET_FAILED, ports, context, cause=cause)
+            return await _promote(record, PromoteReason.TICKET_FAILED, ports, context, cause=cause)
         case unreachable:
             assert_never(unreachable)
 
@@ -384,11 +508,11 @@ def _close_converted(
     context: RouteContext,
 ) -> Applied:
     via = f' via curator ticket {ticket}' if ticket else ''
-    closed = _close(record, CONVERTED_CLASS, f': converted:{task_id}{via}', ports, context)
+    closed = _close(record, ConvertViaCurator.resolution_class, f': converted:{task_id}{via}', ports, context)
     return replace(closed, ticket=ticket)
 
 
-def _finish(
+async def _finish(
     record: Escalation, hold: RouterHold, verdict: TicketVerdict, ports: RouterPorts,
     context: RouteContext,
 ) -> Applied:
@@ -404,53 +528,100 @@ def _finish(
         case _:
             assert_never(verdict)
     cause = f'curator ticket {hold.ticket}: {why}'
-    return replace(_promote(record, reason, ports, context, cause=cause), ticket=hold.ticket)
+    promoted = await _promote(record, reason, ports, context, cause=cause)
+    return replace(promoted, ticket=hold.ticket)
 
 
-def _promote(
+async def _promote(
     record: Escalation, reason: PromoteReason, ports: RouterPorts, context: RouteContext,
     *, cause: str = '',
 ) -> Applied:
     """The D5 fallback: the L0 dismissed citing one L1 that hints conversion.
 
-    The dismissal is written first, so a record no pass can dismiss is never
-    promoted again by the next one; an L1 that then fails to file leaves the
-    note's full text in the ERROR log.
+    The L1 is filed first, because the filing door mints its id and the
+    dismissal's resolution names it: that is how a reader gets from the
+    dismissed note to the L1 carrying it.  An L1 that cannot be filed leaves
+    the note pending (``ROUTER_ERROR``), so its finding stays in the queue;
+    so does one whose write was not confirmed (``Unpersisted``), and the
+    record that write may have left is withdrawn, so the next pass does not
+    stack a second L1 on the same finding.
+    If the dismissal then raises, or another writer closed the note first, the
+    just-filed L1 is withdrawn, so a note no pass can dismiss is never left
+    promoted, and a note someone else closed gains no L1.  A dismissal that
+    raises answers ``ROUTER_ERROR`` rather than re-raising: ``_apply`` would
+    otherwise send the same note through ``_recover`` and file, and withdraw,
+    a second L1 in the same pass.
     """
-    l1 = Escalation(
-        id=ports.queue.make_id(record.task_id),
-        task_id=record.task_id,
+    filer = EscalationFiler(ports.queue)
+    try:
+        outcome = await filer.file(_fallback_draft(record, reason, cause, context, ports), _L1_POLICY)
+    except FilingFailed:
+        logger.exception(
+            'info-l0-router: could not file the fallback L1 for %s; the note stays pending',
+            record.id,
+        )
+        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
+    if not isinstance(outcome, Filed | Contained):
+        logger.error(
+            'info-l0-router: the fallback L1 for %s was not confirmed (%r); the note stays pending',
+            record.id, outcome,
+        )
+        await _withdraw(filer, outcome, record, 'its L1 was not confirmed')
+        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
+    dismissal = _resolve_outcome()
+    try:
+        ports.queue.resolve(
+            record.id,
+            f'Promoted by the info-L0 router ({context.by}) to {outcome.id}: {reason}',
+            dismiss=True, resolved_by=ROUTER_ID, outcome=dismissal,
+        )
+    except Exception:
+        logger.exception(
+            'info-l0-router: dismissing %s after filing %s failed (by=%s, exit_kind=%s); '
+            'the note stays pending',
+            record.id, outcome.id, context.by, context.exit_kind,
+            extra={'escalation_id': record.id, 'by': context.by, 'exit_kind': str(context.exit_kind)},
+        )
+        await _withdraw(filer, outcome, record, 'its dismissal failed')
+        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
+    if not dismissal['applied']:
+        await _withdraw(filer, outcome, record, 'another writer closed it first')
+        return Applied(record.id, Outcome.ALREADY_TERMINAL, reason=str(reason))
+    return Applied(record.id, Outcome.PROMOTED, reason=str(reason), promoted_to=outcome.id)
+
+
+def _fallback_draft(
+    record: Escalation, reason: PromoteReason, cause: str, context: RouteContext,
+    ports: RouterPorts,
+) -> EscalationDraft:
+    return EscalationDraft(
+        subject=subject_for(record.task_id),
         agent_role=AGGREGATE_ROLE,
         severity=record.severity,
-        category=_filing_category(record.category),
+        category=EscalationCategory(_filing_category(record.category)),
         summary=f'Info note not converted to a task ({reason}): {record.summary}'[:200],
         detail=_fallback_detail(record, reason, cause, context),
         suggested_action=FALLBACK_ACTION,
         workflow_state=record.workflow_state,
-        level=1,
         filing_claimant_run_id=ports.filing_claimant_run_id,
     )
-    dismissal: ResolveOutcome = {
-        'applied': False, 'prior_status': None, 'prior_resolved_by': None,
-        'late_resolution_captured': False, 'resolution_class_corrected': None,
-    }
-    ports.queue.resolve(
-        record.id,
-        f'Promoted by the info-L0 router ({context.by}) to {l1.id}: {reason}',
-        dismiss=True, resolved_by=ROUTER_ID, outcome=dismissal,
-    )
-    if not dismissal['applied']:
-        return Applied(record.id, Outcome.ALREADY_TERMINAL, reason=str(reason))
+
+
+async def _withdraw(
+    filer: EscalationFiler, outcome: FilingOutcome, record: Escalation, why: str,
+) -> None:
+    """Resolve the fallback L1 filed for *record*, which was not dismissed; never raises."""
     try:
-        ports.queue.submit(l1)
+        await filer.resolve_filed(
+            outcome,
+            f'Withdrawn by the info-L0 router: {record.id} was not dismissed ({why}), '
+            'so this L1 does not carry it',
+            resolution_class='benign', resolved_by=ROUTER_ID,
+        )
     except Exception:
         logger.exception(
-            'info-l0-router: dismissed %s but could not file its fallback L1 %s; the '
-            'note survives only in this log line: %s',
-            record.id, l1.id, l1.detail,
+            'info-l0-router: could not withdraw the fallback L1 filed for %s (%s)', record.id, why,
         )
-        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
-    return Applied(record.id, Outcome.PROMOTED, reason=str(reason), promoted_to=l1.id)
 
 
 def _filing_category(category: str) -> str:
@@ -481,13 +652,13 @@ def _fallback_detail(
     return '\n'.join(lines)
 
 
-def _recover(
+async def _recover(
     action: _Action, record: Escalation, ports: RouterPorts, context: RouteContext,
 ) -> Applied:
     if isinstance(action, PromoteWithHint):
         return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(action.reason))
     try:
-        return _promote(
+        return await _promote(
             record, PromoteReason.ROUTER_ERROR, ports, context,
             cause=f'applying {action!r} failed',
         )
@@ -499,27 +670,136 @@ def _recover(
         return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(PromoteReason.ROUTER_ERROR))
 
 
-def _emit(applied: Applied, record: Escalation, ports: RouterPorts, context: RouteContext) -> None:
+def _emit(
+    applied: Applied, task_id: str, ports: RouterPorts, *, by: str, exit_kind: ExitKind | None,
+) -> None:
     if ports.event_store is None:
         return
     try:
         ports.event_store.emit(
             EventType.info_l0_dispositioned,
-            task_id=record.task_id,
+            task_id=task_id,
             data={
-                'escalation_id': record.id,
+                'escalation_id': applied.escalation_id,
                 'class': applied.event_class,
-                'by': context.by,
-                'exit_kind': str(context.exit_kind),
+                'by': by,
+                'exit_kind': None if exit_kind is None else str(exit_kind),
                 'ticket': applied.ticket,
-                'task_id': record.task_id,
+                'task_id': task_id,
                 'decided_at': datetime.now(UTC).isoformat(),
                 'reason': applied.reason,
                 'promoted_to': applied.promoted_to,
             },
         )
     except Exception:
-        logger.warning('info-l0-router: event emit failed for %s', record.id, exc_info=True)
+        logger.warning(
+            'info-l0-router: event emit failed for %s', applied.escalation_id, exc_info=True,
+        )
+
+
+def reviewer_note_refusal(record: Escalation | None, *, task_id: str, enabled: bool) -> str | None:
+    """Why the reviewer of *task_id* may not see or disposition *record*, or None when it may.
+
+    The one eligibility rule for the reviewer leg (D2): the briefing lists
+    exactly the notes it admits, and a disposition of any other is rejected.
+    D2 admits agent-filed notes only, so the harness namespace
+    (escalation/classify.py::is_harness_filed) is refused.
+    """
+    if record is None:
+        return 'no such escalation'
+    if record.task_id != task_id:
+        return f'filed for task {record.task_id!r}, not the reviewed task {task_id!r}'
+    if record.status != 'pending':
+        return f'status is {record.status!r}, not pending'
+    if not router_owns(record, enabled=enabled):
+        return (
+            f'not an info L0 the router owns (severity {record.severity!r}, level '
+            f'{record.level}, router {"enabled" if enabled else "disabled"}, eval lane '
+            f'{eval_lane_provenance(record.task_id, record.worktree)!r})'
+        )
+    mechanical_class = info_l0_mechanical_class(record)
+    if mechanical_class is not None:
+        return f'a mechanical {mechanical_class!r} notice, which the exit router closes'
+    if is_harness_filed(record):
+        return f'filed by the harness under role {record.agent_role!r}, not by an agent'
+    hold = read_hold(record)
+    if hold is not None:
+        return f'held by the router on curator ticket {hold.ticket}'
+    return None
+
+
+def reviewer_notes(queue: EscalationQueue, *, task_id: str, enabled: bool) -> list[Escalation]:
+    """The open info notes the reviewer of *task_id* is shown and may disposition."""
+    return [
+        record for record in queue.get_by_task(task_id, status='pending', level=0)
+        if reviewer_note_refusal(record, task_id=task_id, enabled=enabled) is None
+    ]
+
+
+def apply_reviewer_disposition(
+    note: NoteDisposition, ports: RouterPorts, *, task_id: str, enabled: bool,
+) -> Applied:
+    """Perform the reviewer's verdict on one of its task's notes (D2).  Never raises.
+
+    A close dismisses the note; ``work`` leaves it pending and stamps the
+    reviewer mark (``read_reviewer_mark``) that the exit router honours; every
+    other path writes nothing, and the exit router remains the backstop.
+    """
+    try:
+        applied = _apply_reviewer(note, ports, task_id=task_id, enabled=enabled)
+    except Exception as exc:
+        logger.exception(
+            'info-l0-router: applying the reviewer disposition %s to %s failed (task %s); '
+            'it stays pending for the exit router',
+            note.disposition, note.escalation_id, task_id,
+            extra={
+                'escalation_id': note.escalation_id, 'disposition': str(note.disposition),
+                'by': REVIEWER_LEG_ID,
+            },
+        )
+        applied = Applied(
+            note.escalation_id, Outcome.ROUTER_ERROR, reason=f'{type(exc).__name__}: {exc}',
+        )
+    _emit(applied, task_id, ports, by=REVIEWER_LEG_ID, exit_kind=None)
+    return applied
+
+
+def _apply_reviewer(
+    note: NoteDisposition, ports: RouterPorts, *, task_id: str, enabled: bool,
+) -> Applied:
+    refusal = reviewer_note_refusal(
+        ports.queue.get(note.escalation_id), task_id=task_id, enabled=enabled,
+    )
+    if refusal is not None:
+        logger.warning(
+            'info-l0-router: rejected the reviewer disposition %s of %s (task %s): %s',
+            note.disposition, note.escalation_id, task_id, refusal,
+            extra={
+                'escalation_id': note.escalation_id, 'disposition': str(note.disposition),
+                'by': REVIEWER_LEG_ID, 'reason': refusal,
+            },
+        )
+        return Applied(note.escalation_id, Outcome.REJECTED, reason=refusal)
+    match note.disposition:
+        case ReviewerDisposition.ADDRESSED:
+            resolution_class = Addressed.resolution_class
+        case ReviewerDisposition.NO_ACTION:
+            resolution_class = ObservationConsumed.resolution_class
+        case ReviewerDisposition.WORK:
+            marked = ports.queue.stamp_triage(
+                note.escalation_id, triaged_by=REVIEWER_LEG_ID,
+                triage_note=reviewer_mark_note(ReviewerMark(note.disposition, note.rationale)),
+            )
+            if marked is None:
+                return Applied(note.escalation_id, Outcome.ALREADY_TERMINAL)
+            return Applied(note.escalation_id, Outcome.DEFERRED, reason=str(note.disposition))
+        case _:
+            assert_never(note.disposition)
+    return _write_close(
+        ports, note.escalation_id, resolution_class,
+        resolution=f'{resolution_class} — dispositioned by the reviewer: {note.rationale}',
+        resolved_by=REVIEWER_LEG_ID,
+    )
 
 
 class InfoL0Sweep:
@@ -547,11 +827,13 @@ class InfoL0Sweep:
         current = self._ports.queue.get(record.id)
         if current is None or current.status != 'pending' or read_hold(current) is not None:
             return None
+        mark = read_reviewer_mark(current)
         try:
-            decided = route_info_l0(
+            decided = _carrying_rationale(route_info_l0(
                 current, task_status=task_status, exit_kind=exit_kind,
                 mechanical_roles=INFO_L0_MECHANICAL_ROLES,
-            )
+                reviewer_disposition=None if mark is None else mark.disposition,
+            ), mark)
         except Exception:
             logger.exception('info-l0-router: deciding %s failed (by=%s)', current.id, self._by)
             decided = PromoteWithHint(PromoteReason.ROUTER_ERROR)
@@ -574,17 +856,22 @@ class InfoL0Sweep:
         self._tally[applied.event_class] += 1
         return applied
 
-    def close(self) -> None:
+    async def close(self) -> None:
         """File or amend this pass's aggregates and log its tally.  Never raises."""
         for class_key, records in self._status_info.items():
-            self._file_or_amend(
-                status_info_sentinel(class_key), records,
+            try:
+                subject = _status_info_subject(class_key)
+            except ValueError:
+                logger.exception('info-l0-router: no aggregate id for status-info class %r', class_key)
+                continue
+            await self._file_or_amend(
+                subject, records,
                 summary=f'{len(records)} {class_key} info notice(s) closed status-info ({self._by})',
                 suggested_action='acknowledge_status_info',
             )
         if self._overflow:
-            self._file_or_amend(
-                OVERFLOW_SENTINEL, self._overflow,
+            await self._file_or_amend(
+                SentinelSubject(Sentinel.INFO_L0_CONVERSION_OVERFLOW), self._overflow,
                 summary=(
                     f'{len(self._overflow)} info note(s) over the per-sweep conversion cap of '
                     f'{self._max_conversions} promoted with {FALLBACK_ACTION} ({self._by})'
@@ -631,16 +918,18 @@ class InfoL0Sweep:
             return Undecided(f'resolve_ticket dispatch raised {type(exc).__name__}')
         return classify_ticket(body)
 
-    def _file_or_amend(
-        self, sentinel: str, records: list[Escalation], *, summary: str, suggested_action: str,
+    async def _file_or_amend(
+        self, subject: SentinelSubject, records: list[Escalation], *, summary: str,
+        suggested_action: str,
     ) -> None:
-        """Amend the newest open aggregate for *sentinel*, or file a fresh one.
+        """Amend the newest open aggregate for *subject*, or file a fresh one.
 
         A fresh one is filed when none is open, when the newest has no
         amendment left before the queue would shed an earlier pass's listing,
         and when the amend did not land (the aggregate closed meanwhile).
         """
         queue = self._ports.queue
+        sentinel = subject.task_id
         listing = '\n'.join(f'{r.id} (task {r.task_id})' for r in records)
         try:
             newest = max(
@@ -658,17 +947,15 @@ class InfoL0Sweep:
                 )
                 if amended['status'] in ('amended', 'repeat_framing'):
                     return
-            queue.submit(Escalation(
-                id=queue.make_id(sentinel),
-                task_id=sentinel,
+            await EscalationFiler(queue).file(EscalationDraft(
+                subject=subject,
                 agent_role=AGGREGATE_ROLE,
                 severity='info',
-                category=AGGREGATE_CATEGORY,
+                category=EscalationCategory(AGGREGATE_CATEGORY),
                 summary=summary[:200],
                 detail=f'{summary}.  Records:\n{listing}',
                 suggested_action=suggested_action,
-                level=1,
                 filing_claimant_run_id=self._ports.filing_claimant_run_id,
-            ))
+            ), _L1_POLICY)
         except Exception:
             logger.exception('info-l0-router: filing or amending the aggregate for %s failed', sentinel)

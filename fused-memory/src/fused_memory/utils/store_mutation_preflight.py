@@ -82,16 +82,17 @@ follows is still a dated audit, not a live guarantee -- the check enforces
 the RULE, not this prose, and it is call-shaped only. See below for what
 that still misses.
 
-GUARDED, as of task 7397 -- ``amend_stale_resume_cwd_records``,
+GUARDED, as of task 3233 -- ``amend_stale_resume_cwd_records``,
 ``audit_duplicate_memories``, ``backfill_entity_standing_decision``,
 ``cleanup_count_snapshots``, ``cleanup_pin_queue_edges``,
 ``clear_false_dependency_invalidations``, ``clear_malformed_empty_memory``,
-``consolidate_namespace_families``, ``invalidate_fabricated_shipping_edges``,
+``consolidate_namespace_families``, ``delete_task_count_snapshots``,
+``invalidate_fabricated_shipping_edges``,
 ``lane_dependency_probe``, ``migrate_cross_graph_leak``, ``normalize_topic_slugs``,
 ``prune_recon_cycle_summaries``, ``purge_knowlive_namespace``,
 ``replay_failed_mem0_intents``, ``retro_stamp_topics``,
-``sweep_orphan_flag_markers``, ``sweep_toolcall_xml_leak``,
-``tag_cgl_eta_rehome_scope`` (19 call sites).
+``sweep_episode_toolcall_xml_leak``, ``sweep_orphan_flag_markers``,
+``sweep_toolcall_xml_leak``, ``tag_cgl_eta_rehome_scope`` (21 call sites).
 This column IS exhaustive, because CALLING this function is what "guarded"
 MEANS: ``grep -rln 'assert_store_mutation_allowed(' fused-memory/scripts/
 --include='*.py'`` re-derives it, and re-dates it, in one line.
@@ -136,11 +137,14 @@ callee itself, so it is never flagged and carries NO allowlist entry --
 being undetected and being exempt are different dispositions, and the
 GUARDED BY INHERITANCE column above, not ``PREFLIGHT_EXEMPT_SCRIPTS``, is
 still the only place that records it. "Guarded" also means only what the column
-says -- the script's OWN mutations, from its ``run()``-level probe onward. It
-does not cover the writes ``MemoryService.initialize()`` performs before
-``run()`` is ever called (Graphiti index creation plus the W6-ε dup-uuid-edge
-scan-and-repair), which no probe in this repo currently dominates; that gap is
-systemic and is tracked by tasks 4318 and 4350. The empty column is also NOT
+says -- the script's OWN mutations, from its ``run()``-level probe onward. No
+graph write precedes ``run()`` any more: since PRD ε
+(plans/fm-cross-process-identity-exclusion-prd.md R3) an operator opening
+performs no graph write, because graph startup maintenance (Graphiti index
+creation plus the W6-ε dup-uuid-edge scan-and-repair) runs only in the server
+(``MemoryService.run_startup_maintenance``, called by
+``server/main.py::run_server``). The pre-``run()`` gap this audit attributed
+to tasks 4318 and 4350 is therefore closed. The empty column is also NOT
 provably exhaustive, for two reasons that have not changed and are still
 measured:
 
@@ -155,7 +159,14 @@ measured:
     and ``cleanup_test_collections`` also mutate unguarded, but only ever touch
     scratch ``_test_*`` substrate and never the shared store, so they are
     deliberately in neither column. Task 4293 wrote that reasoning, with the
-    premises that would kill it, into each of those two files.
+    premises that would kill it, into each of those two files. Task 7792 added
+    ``seed_scratch_reference_graph`` on the same footing: it writes only
+    ``evalmem_`` graphs on the scratch FalkorDB and never touches mem0 or Qdrant.
+    Task 12459 added ``falkordb_soak_shapes`` on that footing too: it refuses
+    production, deletes only graphs its own run created, and never touches
+    mem0 or Qdrant. Task 14521 added ``falkordb_soak_probes`` on the same
+    footing: it refuses production and the shared scratch server, deletes only
+    the scratch graph its own run created, and never touches mem0 or Qdrant.
 
 ``tests/test_store_mutation_conformance.py`` is that mechanism now, for the
 RULE. The three columns above are all still hand-written prose rather than
@@ -178,9 +189,8 @@ generated output, but they no longer share one disposition:
     on the author, same as before. Do not generalise the tripwire above to
     these two.
 
-Nor does the check reach ``MemoryService.initialize()``'s pre-``run()`` writes
-(Graphiti startup maintenance) at all -- that gap is systemic, outside this
-check's scope entirely, and stays tracked by tasks 4318 and 4350.
+The check need not reach any pre-``run()`` write: since PRD ε
+``MemoryService.initialize()`` performs no graph write, so there is none.
 
 Two placement rules, which are the non-obvious part:
 
@@ -284,7 +294,7 @@ def _mem0_configured_history_db_path() -> str:
     contract hermetically without paying that cost or touching a real
     ``~/.mem0``.
     """
-    from mem0.configs.base import MemoryConfig  # noqa: PLC0415
+    from mem0.configs.base import MemoryConfig
 
     return MemoryConfig().history_db_path
 
@@ -467,15 +477,17 @@ PREFLIGHT_EXEMPT_SCRIPTS: dict[str, str] = {
         'load_cleanup_script().E2_BAKEOFF_PREFIX on the run\'s own config '
         "copy, and no CLI flag reaches it (--project-suffix moves only the "
         "suffix), so neither call can be pointed at a 'fused'-prefixed "
-        'production collection; seed_arm also stubs mem0\'s shared '
-        'add_history writer before the first add, so it writes no shared '
-        'SQLite history either. Measured against this file as it stands '
-        '(task 4293), not a standing exemption: it dies the moment a CLI '
-        'flag reaches the collection prefix, or seed_arm stops stubbing the '
-        'shared history writer. Does not cover the live path\'s '
-        'MemoryService.initialize() call (Graphiti startup maintenance '
-        'against production FalkorDB) -- that residual is unaddressed here '
-        'and stays tracked by tasks 4318 and 4350.'
+        'production collection; run_bake_off also sets '
+        'config.mem0.persist_history=False on that same copy, so every arm\'s '
+        'mem0 instance keeps its history in a private in-memory DB and writes '
+        'no shared SQLite history either. Measured against this file as it '
+        'stands (task 4293 for the collection prefix, task 6100 for the '
+        'history), not a standing exemption: it dies the moment a '
+        'CLI flag reaches the collection prefix, or run_bake_off stops turning '
+        'config.mem0.persist_history off. The live path\'s '
+        'MemoryService.initialize() call leaves no residual: since PRD ε '
+        '(plans/fm-cross-process-identity-exclusion-prd.md) it runs no '
+        'Graphiti startup maintenance, which only the server runs.'
     ),
     'cleanup_test_collections.py': (
         'Blast radius is statically bounded: only collection names starting '
@@ -490,5 +502,55 @@ PREFLIGHT_EXEMPT_SCRIPTS: dict[str, str] = {
         'standing exemption: it dies the moment this script constructs a '
         'MemoryService, or any input can widen PREFIXES past its two '
         'test-only names.'
+    ),
+    'seed_scratch_reference_graph.py': (
+        'Its unprobed mutations (RESTORE of the copy, graph.delete() of that '
+        'same fresh copy when verification fails, and SAVE) are FalkorDB-only '
+        'and bounded to the scratch server: the target comes from '
+        'scratch_falkordb_from_env, which raises ProductionFalkorDBTarget for '
+        'production, and every graph name passes require_scratch_name '
+        "(evalmem_ only). RESTORE never uses REPLACE and refuses a name the "
+        'target already holds, so it cannot overwrite anything. It constructs '
+        'no MemoryService and no Qdrant client, so it writes no mem0 SQLite '
+        'history and needs none of the capability this probe tests for. '
+        'Measured against this file as it stands (task 7792), not a standing '
+        'exemption: it dies the moment this script gains a MemoryService or a '
+        'Qdrant client, its target can resolve to production, or a graph name '
+        'can bypass require_scratch_name.'
+    ),
+    'falkordb_soak_shapes.py': (
+        'Its unprobed mutations (index creation, Entity/RELATES_TO writes and '
+        'graph.delete()) are FalkorDB-only and bounded to a non-production '
+        'soak server: require_soak_endpoint raises ProductionFalkorDBTarget '
+        'before any connection is made, and both commands refuse to start on a '
+        'graph name the server already holds (_refuse_existing), so each '
+        'graph.delete() removes a graph this run created. It constructs no '
+        'MemoryService and no Qdrant client, so it writes no mem0 SQLite '
+        'history and needs none of the capability this probe tests for. '
+        'Measured against this file as it stands (task 12459), not a standing '
+        'exemption: it dies the moment this script gains a MemoryService or a '
+        'Qdrant client, its target can resolve to production, or it deletes a '
+        'graph it did not create.'
+    ),
+    'falkordb_soak_probes.py': (
+        'Its unprobed mutations (production\'s index statements, one Entity '
+        'insert and graph.delete(), all in in-list --fresh) are FalkorDB-only '
+        'and bounded to a private soak server: require_soak_endpoint refuses '
+        'production and the shared scratch server before any connection is '
+        'made, and the fresh probe refuses to start when its scratch graph '
+        'name (INLIST_GRAPH) is already on the server, so its one '
+        'graph.delete() removes only the graph this run created. No other '
+        'subcommand writes: stopwords and in-list --graph read through '
+        'ro_query (GRAPH.RO_QUERY); relationship-reads issues GRAPH.RO_QUERY '
+        '--compact and ro_query through a BudgetedGraph; search-results issues '
+        "graphiti's read-only search Cypher, which graphiti's FalkorDriver "
+        'sends through GRAPH.QUERY; overlap and compare-reads connect to '
+        'nothing. It constructs no MemoryService and '
+        'no Qdrant client, so it writes no mem0 SQLite history and needs none '
+        'of the capability this probe tests for. Measured against this file '
+        'as it stands (task 14521), not a standing exemption: it dies the '
+        'moment this script gains a MemoryService or a Qdrant client, its '
+        'target can resolve to production or the shared scratch server, or it '
+        'deletes a graph it did not create.'
     ),
 }

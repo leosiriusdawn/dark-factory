@@ -73,15 +73,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "def known_project_roots"
-          paths: ["fused-memory/src/fused_memory/reconciliation/backlog_policy.py"]
-          expect: present
-      - name: "enforce-flag-hot-reloadable"
-        binding: "capability→producer — β allowlists cancel_children.enforce in config/reload.py (PRD §4.14)"
-        verdict: PASS
-        delivered_check:
-          kind: grep
-          pattern: "cancel_children\\.enforce"
-          paths: ["fused-memory/src/fused_memory/config/reload.py"]
+          paths: ["fused-memory/src/fused_memory/recon_state/backlog_policy.py"]
           expect: present
       - name: "no-deadlock-and-observe-mode"
         binding: "behaviour — §6 rows 28 (late mode under the real lock) and 31 (observe mode) in β's real-backend tests"
@@ -129,12 +121,12 @@ tasks:
           paths: ["orchestrator/src/orchestrator/"]
           expect: present
       - name: "terminal-head-refusal"
-        binding: "rejection-mechanism — δ emits cancel_children_parent_terminal (PRD §4.12); §6 row 33"
+        binding: "rejection-mechanism — δ emits cancel_children_parent_terminal (PRD §4.12); §6 row 33. Pattern names the refusal's use site in escalation/src/escalation/abandon_children.py, not the slug, which only a docstring there carries (esc-8145-2)"
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "cancel_children_parent_terminal"
-          paths: ["orchestrator/src/", "escalation/src/"]
+          pattern: "CancelChildrenRefusalCode\\.PARENT_TERMINAL"
+          paths: ["escalation/src/"]
           expect: present
   - label: "ε"
     task_id: 8146
@@ -179,8 +171,10 @@ tasks:
     note: "delayed milestone, 7 days after ζ is done"
     capabilities:
       - name: "flag-removed"
-        binding: "INV-13 production observation (live store shows cancel_dispositions written by real cancels) + removal of β's observe-mode flag (PRD §4.14)"
+        binding: "INV-13 production observation (live store shows cancel_dispositions written by real cancels; plans/superseded-parent-children-2026-11-01.md §5) + removal of β's observe-mode flag (PRD §4.14), the half this grep checks"
         verdict: PASS
         delivered_check:
-          kind: manual
-          reason: "the flag does not exist yet, so an expect-absent grep would be vacuous today"
+          kind: grep
+          pattern: "cancel_children\\.enforce"
+          paths: ["fused-memory/src/", "escalation/src/"]
+          expect: absent

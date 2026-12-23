@@ -11,8 +11,10 @@ task depends on 2451, so dispatch is gated on that.
 
 Design (idempotent + create-before-delete throughout, so re-run on resume is
 safe -- matching the predicate re-run-on-resume contract):
-  1. Lean GraphitiBackend shim (identity-scan + index build stubbed) -- NO
-     second MemoryService, no Graphiti maintenance writes on init.
+  1. Lean GraphitiBackend -- NO second MemoryService. Its initialize()
+     performs no Graphiti maintenance write (graph startup maintenance is the
+     server's, PRD epsilon of plans/fm-cross-process-identity-exclusion-prd.md),
+     so nothing is stubbed.
   2. Fresh dry-run census -> manifest (written to a dated durable file).
   3. Pre-apply recovery dump: full content (fact + best-effort embedding +
      endpoints) of every cross-target edge that WILL be dropped, so the
@@ -55,14 +57,6 @@ def _load_migrate():
     return mod
 
 
-async def _noop_idx(self, g):
-    return None
-
-
-async def _noop_scan(self):
-    return {'stubbed': True}
-
-
 def _log(msg: str) -> None:
     print(f'[cgl-auto-apply] {msg}', flush=True)
 
@@ -96,12 +90,11 @@ def backup_falkordb() -> Path:
     return dest
 
 
-async def _compact_vec(backend, gkey, edge_uuid):
+async def _compact_vec(backend, gkey, edge_uuid, *, op: str):
     """Best-effort raw --compact fact_embedding read; None if null/absent."""
     q = f"MATCH ()-[e:RELATES_TO {{uuid: '{edge_uuid}'}}]-() RETURN e.fact_embedding"
     try:
-        client = backend._require_falkor_client()
-        reply = await client.execute_command('GRAPH.RO_QUERY', gkey, q, '--compact')
+        reply = await backend.graph_access.graph(gkey).ro_query_compact(q, op=op)
         rows = reply[1]
         if not rows:
             return None
@@ -125,7 +118,9 @@ async def dump_cross_target(backend, migrate, manifest) -> Path:
     async def present(g, u):
         k = (g, u)
         if k not in present_cache:
-            r = await backend._graph_for(g).ro_query('MATCH (n:Entity {uuid: $u}) RETURN n.uuid LIMIT 1', {'u': u})
+            r = await backend.graph_access.graph(g).ro_query(
+                'MATCH (n:Entity {uuid: $u}) RETURN n.uuid LIMIT 1', {'u': u}, op='dump_cross_target',
+            )
             present_cache[k] = bool(r.result_set)
         return present_cache[k]
 
@@ -136,12 +131,14 @@ async def dump_cross_target(backend, migrate, manifest) -> Path:
     seen: set = set()
     dropped = []
     for src_graph, uuids in by_src.items():
-        graph = backend._graph_for(src_graph)
+        graph = backend.graph_access.graph(src_graph)
         for uuid in uuids:
             res = await graph.ro_query(
                 'MATCH (n:Entity {uuid: $u})-[e:RELATES_TO]-(m:Entity) '
                 'WITH DISTINCT e, startNode(e) AS s, endNode(e) AS t '
-                'RETURN e.uuid, e.name, e.fact, s.uuid, s.name, t.uuid, t.name', {'u': uuid})
+                'RETURN e.uuid, e.name, e.fact, s.uuid, s.name, t.uuid, t.name', {'u': uuid},
+                op='dump_cross_target',
+            )
             for row in (res.result_set or []):
                 e_uuid, e_name, fact, s_uuid, s_name, t_uuid, t_name = row
                 if e_uuid in seen:
@@ -158,7 +155,9 @@ async def dump_cross_target(backend, migrate, manifest) -> Path:
                     'edge_uuid': e_uuid, 'edge_name': e_name, 'fact': fact,
                     'lives_in_graph': src_graph, 'src_uuid': s_uuid, 'src_name': s_name,
                     'dst_uuid': t_uuid, 'dst_name': t_name, 'src_target': s_tgt, 'dst_target': t_tgt,
-                    'fact_embedding_compact': await _compact_vec(backend, src_graph, e_uuid),
+                    'fact_embedding_compact': await _compact_vec(
+                        backend, src_graph, e_uuid, op='dump_cross_target',
+                    ),
                 })
     dest = OUTDIR / f'cross-target-edges-recovery-{STAMP}.json'
     dest.write_text(json.dumps({'count': len(dropped), 'edges': dropped}, indent=2, default=str))
@@ -183,16 +182,13 @@ async def main() -> int:
     from fused_memory.config.schema import FusedMemoryConfig
 
     backend = GraphitiBackend(FusedMemoryConfig())
-    backend._ensure_indices = types.MethodType(_noop_idx, backend)
-    backend._run_startup_identity_scan = types.MethodType(_noop_scan, backend)
     await backend.initialize()
     migrate = _load_migrate()
-    shim = types.SimpleNamespace(graphiti=backend)
 
     try:
         # 2. fresh census -> manifest
         dry_args = types.SimpleNamespace(apply=False, manifest=None, page_size=1000, config=None)
-        manifest = await migrate.run(dry_args, shim)
+        manifest = await migrate.run(dry_args, backend)
         man_path = OUTDIR / f'apply-manifest-{STAMP}.json'
         man_path.write_text(json.dumps(manifest, indent=2, default=str))
         summ = manifest.get('summary', {})
@@ -248,7 +244,7 @@ async def main() -> int:
         # The dry-run census at step 2 above is correctly NOT probed -- it
         # mutates nothing and returns before migrate's guard site.
         apply_args = types.SimpleNamespace(apply=True, manifest=str(man_path), page_size=1000, config=None)
-        report = await migrate.run(apply_args, shim)
+        report = await migrate.run(apply_args, backend)
         rep_path = OUTDIR / f'apply-report-{STAMP}.json'
         rep_path.write_text(json.dumps(report, indent=2, default=str))
         ar = report.get('apply_results', [])

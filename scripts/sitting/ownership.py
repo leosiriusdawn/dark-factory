@@ -24,8 +24,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
-from _task_db_scan import TaskDbUnreadable, connect_ro, tasks_db_path
-from orchestrator.session_registry import (
+import _checkout as _checkout
+from _task_db_scan import tasks_db_path
+from shared.project_id import fold_project_token
+from shared.session.records import (
     OWNING_OUTCOMES,
     RESULT_FILENAME,
     TERMINAL_STATUSES,
@@ -33,9 +35,10 @@ from orchestrator.session_registry import (
     SessionRecord,
     parse_result_outcome,
 )
-from shared.project_id import fold_project_token
 from shared.task_deferral import CarriedByDeferral, InvalidRecord, parse_record
+from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
 from shared.task_statuses import TaskStatus
+from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 from sitting.inventory import ItemKey, OpenItem, Shortfall, cited_ids, parse_stamp
 
 ProbeStatus = Literal['owns', 'mentions', 'empty', 'unavailable']
@@ -48,7 +51,6 @@ LEGACY_COALESCE_KEY = 'x_coalesced_into'
 FOLLOWUP_KEYS: tuple[str, ...] = ('x_origin_escalation', 'origin_escalation')
 HANDOVER_CANDIDATES: tuple[str, ...] = ('data/escalations/l2-handover.md', 'plans/l2-watcher-handover-*.md')
 
-TERMINAL_TASK_STATUSES = frozenset({'done', 'cancelled'})
 UNBLOCK_ROLE = 'unblock'
 
 

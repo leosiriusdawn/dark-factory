@@ -17,16 +17,17 @@ import asyncio
 import collections
 import re
 import types
-from importlib import resources as pkg_resources
 from pathlib import Path
 
 import pytest
-import yaml
+from _packaged_defaults import load_packaged_defaults
 from pydantic import ValidationError
 from shared.testing_timeout_markers import DELIBERATE_TIGHT_BOUND_CEILING
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import OrchestratorConfig
+
+pytestmark = pytest.mark.medium
 
 # Real-subprocess tests run _run_cmd, whose TimeoutError path escalates
 # terminate_process_group(grace_secs=_TERMINATE_GRACE_SECS) as SIGTERM-wait then
@@ -42,12 +43,6 @@ _TERMINATE_GRACE_SECS = 5.0
 _UNREACHED_RUN_CMD_TIMEOUT_SECS = 10.0
 _WORST_CASE_SECS = _UNREACHED_RUN_CMD_TIMEOUT_SECS + 2 * _TERMINATE_GRACE_SECS
 REAL_SUBPROCESS_TEST_TIMEOUT = int(3 * _WORST_CASE_SECS)
-
-
-def _load_package_defaults() -> dict:
-    """Read the shipped defaults.yaml so tests stay in sync automatically."""
-    defaults_file = pkg_resources.files('orchestrator') / 'defaults.yaml'
-    return yaml.safe_load(defaults_file.read_text())
 
 
 def _make_clock_stop_cfg(
@@ -123,7 +118,7 @@ class TestClockStopConfigDefaults:
     def test_defaults_yaml_marker_stop(self):
         """defaults.yaml ships the @@REIFY_CLOCK_STOP@@ marker string."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.verify_clock_stop_marker_stop == defaults['verify_clock_stop_marker_stop']
         assert config.verify_clock_stop_marker_stop == '@@REIFY_CLOCK_STOP@@'
 
@@ -131,7 +126,7 @@ class TestClockStopConfigDefaults:
     def test_defaults_yaml_marker_heartbeat(self):
         """defaults.yaml ships the @@REIFY_CLOCK_HEARTBEAT@@ marker string."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.verify_clock_stop_marker_heartbeat == defaults['verify_clock_stop_marker_heartbeat']
         assert config.verify_clock_stop_marker_heartbeat == '@@REIFY_CLOCK_HEARTBEAT@@'
 
@@ -139,7 +134,7 @@ class TestClockStopConfigDefaults:
     def test_defaults_yaml_marker_start(self):
         """defaults.yaml ships the @@REIFY_CLOCK_START@@ marker string."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.verify_clock_stop_marker_start == defaults['verify_clock_stop_marker_start']
         assert config.verify_clock_stop_marker_start == '@@REIFY_CLOCK_START@@'
 
@@ -147,7 +142,7 @@ class TestClockStopConfigDefaults:
     def test_defaults_yaml_heartbeat_idle_max(self):
         """defaults.yaml ships verify_clock_stop_heartbeat_idle_max == 180."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.verify_clock_stop_heartbeat_idle_max == defaults['verify_clock_stop_heartbeat_idle_max']
         assert config.verify_clock_stop_heartbeat_idle_max == 180.0
 
@@ -155,7 +150,7 @@ class TestClockStopConfigDefaults:
     def test_defaults_yaml_max_total_secs(self):
         """defaults.yaml ships verify_clock_stop_max_total_secs == 0 (unlimited)."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.verify_clock_stop_max_total_secs == defaults['verify_clock_stop_max_total_secs']
         assert config.verify_clock_stop_max_total_secs == 0.0
 
@@ -541,10 +536,11 @@ class TestRunCmdClockStop:
     tuple.  Margins are not uniformly large: test_gate_disabled_markers_ignored's
     stub outlives its 1.0s budget by only 0.2s, a margin that holds under load
     only because the budget runs from launch (TestRunCmdBudgetAnchoredAtLaunch).
-    test_happy_exclude_span is the exception to the real bash stub: its pass
-    condition (running time < budget < stopped span) is a race against host
-    latency on a real clock, so it runs a _ScriptedProcess on
-    shared/src/shared/testing_virtual_clock.py::virtual_clock_test.
+    test_happy_exclude_span and test_heartbeat_idle_kill are the exceptions to
+    the real bash stub: each runs a _ScriptedProcess on
+    shared/src/shared/testing_virtual_clock.py::virtual_clock_test, because
+    its pass condition is a deadline on the loop clock, which a real clock
+    lets host load move.
     """
 
     @pytest.mark.timeout(15)
@@ -559,24 +555,15 @@ class TestRunCmdClockStop:
         the 1.5s stopped span is excluded.
         Expected: rc==0, timed_out is False.
         """
-        from unittest.mock import AsyncMock, patch
-
-        from orchestrator.verify import _run_cmd
-
-        loop = asyncio.get_running_loop()
-        proc = _ScriptedProcess([
+        script = [
             (0.0, b'@@REIFY_CLOCK_STOP@@ reason=test\n'),
             *((0.3 * i, f'@@REIFY_CLOCK_HEARTBEAT@@ waited={i}\n'.encode()) for i in range(1, 6)),
             (1.5, b'@@REIFY_CLOCK_START@@ waited=1.5\n'),
-        ])
-        cfg = _make_clock_stop_cfg(heartbeat_idle_max=2.0)
-        started = loop.time()
-        with patch('asyncio.create_subprocess_shell', AsyncMock(return_value=proc)):
-            rc, out, timed_out = await _run_cmd(
-                _SCRIPTED_CMD, tmp_path, timeout=1.0, log_path=tmp_path / 'verify.log',
-                clock_stop=cfg,
-            )
-        elapsed = loop.time() - started
+        ]
+        rc, out, timed_out, elapsed = await _run_scripted(
+            script, tmp_path, timeout=1.0, log_path=tmp_path / 'verify.log',
+            clock_stop=_make_clock_stop_cfg(heartbeat_idle_max=2.0),
+        )
         assert rc == 0, f'Expected rc==0; got rc={rc}, out={out!r}'
         assert timed_out is False, f'Expected timed_out=False; got timed_out={timed_out}'
         assert elapsed > 1.0, (
@@ -584,27 +571,33 @@ class TestRunCmdClockStop:
             f'or passing says nothing about exclusion; elapsed={elapsed}'
         )
 
-    @pytest.mark.asyncio
-    @pytest.mark.timeout(REAL_SUBPROCESS_TEST_TIMEOUT)
+    @pytest.mark.timeout(15)
+    @virtual_clock_test
     async def test_heartbeat_idle_kill(self, tmp_path: Path):
         """(b) HEARTBEAT-IDLE KILL: silent stop triggers idle backstop.
 
-        timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS, heartbeat_idle_max=0.5.  Stub
-        emits STOP then sleeps 5s silently.  Expected: timed_out is True, killed
-        well before 5s.
+        timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS, heartbeat_idle_max=0.5, on the
+        virtual loop clock.  The scripted process emits STOP at 0.0 and stays
+        silent until 5.0.
+        Expected: timed_out is True, killed at 0.5 on the loop clock.
         """
-        from orchestrator.verify import _run_cmd
-        log_path = tmp_path / 'verify.log'
-        cmd = (
-            'echo "@@REIFY_CLOCK_STOP@@ reason=pressure"; '
-            'sleep 5'
+        script = [
+            (0.0, b'@@REIFY_CLOCK_STOP@@ reason=pressure\n'),
+            (5.0, b'silent until now\n'),
+        ]
+        rc, out, timed_out, elapsed = await _run_scripted(
+            script, tmp_path, timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS,
+            log_path=tmp_path / 'verify.log',
+            clock_stop=_make_clock_stop_cfg(heartbeat_idle_max=0.5),
         )
-        cfg = _make_clock_stop_cfg(heartbeat_idle_max=0.5)
-        rc, out, timed_out = await _run_cmd(
-            cmd, tmp_path, timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS, log_path=log_path,
-            clock_stop=cfg,
+        assert timed_out is True, (
+            f'Expected timed_out=True; got timed_out={timed_out}, rc={rc}, out={out!r}'
         )
-        assert timed_out is True, f'Expected timed_out=True; got timed_out={timed_out}'
+        assert elapsed == pytest.approx(0.5), (
+            f'The kill must come from the heartbeat-idle backstop at heartbeat_idle_max '
+            f'(0.5s on the loop clock), not the {_UNREACHED_RUN_CMD_TIMEOUT_SECS}s budget '
+            f'or the 5.0s silence; elapsed={elapsed}'
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(REAL_SUBPROCESS_TEST_TIMEOUT)
@@ -749,6 +742,24 @@ class _ScriptedProcess:
         return bytes(out), None
 
 
+async def _run_scripted(
+    script: list[tuple[float, bytes]], tmp_path: Path, **run_cmd_kwargs,
+) -> tuple[int, str, bool, float]:
+    """Run orchestrator/src/orchestrator/verify.py::_run_cmd against a
+    _ScriptedProcess playing *script*, and return its (rc, out, timed_out)
+    plus how long the run took on the loop clock."""
+    from unittest.mock import AsyncMock, patch
+
+    from orchestrator.verify import _run_cmd
+
+    loop = asyncio.get_running_loop()
+    proc = _ScriptedProcess(script)
+    started = loop.time()
+    with patch('asyncio.create_subprocess_shell', AsyncMock(return_value=proc)):
+        rc, out, timed_out = await _run_cmd(_SCRIPTED_CMD, tmp_path, **run_cmd_kwargs)
+    return rc, out, timed_out, loop.time() - started
+
+
 _TICKS_PAST_A_1S_BUDGET = [(0.4, b'tick\n'), (0.8, b'tick\n'), (1.2, b'tick\n')]
 
 
@@ -805,18 +816,9 @@ class TestRunCmdBudgetOnLoopClock:
     async def test_a_command_outliving_its_budget_times_out_at_the_budget_on_the_loop_clock(
         self, tmp_path: Path, arming_kwargs, timeout_message,
     ):
-        from unittest.mock import AsyncMock, patch
-
-        from orchestrator.verify import _run_cmd
-
-        loop = asyncio.get_running_loop()
-        proc = _ScriptedProcess(_TICKS_PAST_A_1S_BUDGET)
-        started = loop.time()
-        with patch('asyncio.create_subprocess_shell', AsyncMock(return_value=proc)):
-            rc, out, timed_out = await _run_cmd(
-                _SCRIPTED_CMD, tmp_path, timeout=1.0, **arming_kwargs(tmp_path),
-            )
-        elapsed = loop.time() - started
+        rc, out, timed_out, elapsed = await _run_scripted(
+            _TICKS_PAST_A_1S_BUDGET, tmp_path, timeout=1.0, **arming_kwargs(tmp_path),
+        )
         assert timed_out is True, (
             f'Expected timed_out=True; got timed_out={timed_out}, rc={rc}, '
             f'out={out!r}, loop elapsed={elapsed}'

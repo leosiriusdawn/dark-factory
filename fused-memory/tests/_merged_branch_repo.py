@@ -4,7 +4,7 @@ The fixtures are real git, never a canned ``run_git`` fake, for the reason
 ``tests/test_landed_on_main.py`` gives: the verdict IS git semantics, so a
 canned fake would only pin our assumptions about git.
 
-Start every repo with ``_fm_helpers._init_git_repo`` (``main`` branch, one seed
+Start every repo with ``_fm_git_repos._init_git_repo`` (``main`` branch, one seed
 commit). Lives beside ``_fm_helpers.py`` under the convention documented in
 tests/conftest.py, which puts this directory on ``sys.path`` for ``tests/`` and
 ``tests/reconciliation/`` alike.
@@ -13,6 +13,7 @@ tests/conftest.py, which puts this directory on ``sys.path`` for ``tests/`` and
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,9 +41,22 @@ def commit_file(repo: Path, path: str, text: str, subject: str) -> str:
     return git(repo, 'rev-parse', 'HEAD')
 
 
+def first_parent_diff(repo: Path | str, merge: str) -> list[str]:
+    """The paths *merge* changed against its first parent, renames as removed + added, sorted."""
+    return sorted(git(Path(repo), 'diff', '--no-renames', '--name-only', f'{merge}^1', merge).split())
+
+
 def delete_file(repo: Path, path: str, subject: str) -> str:
     """``git rm`` *path* and commit; return the sha."""
     git(repo, 'rm', '-q', '--', path)
+    git(repo, 'commit', '-q', '-m', subject)
+    return git(repo, 'rev-parse', 'HEAD')
+
+
+def rename_file(repo: Path, old: str, new: str, subject: str) -> str:
+    """``git mv`` *old* to *new* (creating parent dirs) and commit; return the sha."""
+    (repo / new).parent.mkdir(parents=True, exist_ok=True)
+    git(repo, 'mv', '--', old, new)
     git(repo, 'commit', '-q', '-m', subject)
     return git(repo, 'rev-parse', 'HEAD')
 
@@ -53,6 +67,34 @@ def merge_no_ff(repo: Path, branch: str) -> str:
     git(repo, 'merge', '-q', '--no-ff', '-m', f'Merge {branch} into main', branch)
     git(repo, 'branch', '-q', '-D', branch)
     return git(repo, 'rev-parse', 'HEAD')
+
+
+def merge_already_on_main(repo: Path, branch: str, path: str) -> str:
+    """Merge *branch* whose one change reached ``main`` first; return the merge sha.
+
+    The branch and ``main`` each commit the same text to *path*, so the merge's
+    first-parent diff is empty: the shape of task/6287's 0d5139f809.
+    """
+    text = f'{branch} change already on main\n'
+    git(repo, 'checkout', '-q', '-b', branch, 'main')
+    commit_file(repo, path, text, f'write {path} on {branch}')
+    git(repo, 'checkout', '-q', 'main')
+    commit_file(repo, path, text, f'write {path} on main')
+    return merge_no_ff(repo, branch)
+
+
+def merge_branch_writing(
+    repo: Path, branch: str, paths: Sequence[str], *, tag_text: str = ''
+) -> str:
+    """Branch *branch* off ``main``, commit each of *paths*, merge it ``--no-ff``; return the merge sha.
+
+    Each file's content names *branch* and *tag_text*, so a path written by
+    several branches really changes in every merge.
+    """
+    git(repo, 'checkout', '-q', '-b', branch, 'main')
+    for path in paths:
+        commit_file(repo, path, f'{branch} {tag_text}\n', f'write {path}')
+    return merge_no_ff(repo, branch)
 
 
 @dataclass(frozen=True)

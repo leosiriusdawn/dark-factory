@@ -16,6 +16,7 @@ from fused_memory.arm_harness.arm_embedder import ArmEmbedder, QueryEmbedError
 from fused_memory.arm_harness.arm_spec import EmbeddingArmSpec
 from fused_memory.arm_harness.checks import check_index_configuration
 from fused_memory.arm_harness.graph_copy import (
+    GraphCopyClient,
     GraphReembed,
     adopt_group_id,
     copy_reference_graph,
@@ -75,10 +76,8 @@ class ArmScratchGraph(Protocol):
     async def copy(self, clone: str, /) -> object: ...
 
 
-class ArmGraphClient(Protocol):
+class ArmGraphClient(GraphCopyClient, Protocol):
     """The slice of falkordb's async FalkorDB client a run uses."""
-
-    async def list_graphs(self) -> list[str]: ...
 
     def select_graph(self, graph_id: str, /) -> ArmScratchGraph: ...
 
@@ -123,7 +122,7 @@ async def run_graph_phase(
     await copy_reference_graph(client, probe_set.reference.graph, name, sleep=sleep)
     graph = client.select_graph(name)
     await adopt_group_id(graph, name)
-    reembed = await reembed_graph(graph, name, embedder)
+    reembed = await reembed_graph(graph, name, embedder, expected_width=arm.embedding_dim)
     copied = await _require_integrity(arm, graph, reference)
     probes: dict[IndexConfiguration, ProbeTally] = {}
     configuration_checks: list[CheckResult] = []

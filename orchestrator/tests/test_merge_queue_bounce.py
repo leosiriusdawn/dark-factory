@@ -1,8 +1,9 @@
 """Tests for the η=1892 bounce/rebase layer of the two-layer merge queue.
 
 Covers:
-  * the bounce primitives — ``NEEDS_REBASE_REASON_PREFIX``,
-    ``MERGE_BOUNCE_CAP``, ``MergeBounceRegistry`` — as pure values;
+  * the bounce primitives — ``NEEDS_REBASE_REASON_PREFIX`` and
+    ``MergeBounceRegistry`` — as pure values, and the cap, which is
+    ``merge_pool.bounce_cap`` read at each bounce (task 9935);
   * the bounce as a RUNNING lane performs it over a real git repo: an item
     that conflicts with the frozen-prefix tip is diverted before it can
     consume a verify slot and is never reported again, and an item that is
@@ -53,24 +54,29 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
-from _merge_lane_fakes import FakeVerifier, hangs_until, lane_state
+from _git_fixtures import RepoSeed, seed_repo
+from _merge_lane_fakes import FakeVerifier, hangs_until, lane_scene_config, lane_state
 from _orch_helpers import wait_responsive
 from shared.task_metadata import RetryLedger
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.types import MergeBounceRegistry, QueuedBranch
 from orchestrator.merge_lane.worker import (
-    MERGE_BOUNCE_CAP,
     NEEDS_REBASE_REASON_PREFIX,
     ItemLifecycleState,
     MergeOutcome,
     MergeRequest,
 )
-from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker
-from orchestrator.workflow import _evaluate_merge_thrash
+from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
+from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker, SuffixSignature
+from orchestrator.workflow import evaluate_merge_thrash
+
+pytestmark = pytest.mark.medium
 
 _STOP_TIMEOUT = 30.0
 
@@ -82,23 +88,15 @@ _FROZEN_PREFIX_TIMEOUT = 30.0
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repo with shared.txt and README.md on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    (repo / 'shared.txt').write_text('line1\nline2\nline3\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+_REPO_SEED = RepoSeed(
+    files=(('README.md', '# Test\n'), ('shared.txt', 'line1\nline2\nline3\n')),
+    message='Initial commit',
+)
 
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo', _REPO_SEED)
 
 
 @pytest.fixture
@@ -119,7 +117,7 @@ def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
 
 @pytest.fixture
 def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=git_repo, git=git_config)
+    return lane_scene_config(git_repo, git_config)
 
 
 # ── Helpers: a running lane over a real repo ─────────────────────────────────
@@ -267,12 +265,21 @@ def _make_req(
     )
 
 
+def _lane_buffers(*normal: MergeRequest) -> dict[str, collections.deque]:
+    """One buffer per ``MERGE_LANES`` lane, as the intake keeps them, with *normal* in the normal lane."""
+    buffers: dict[str, collections.deque] = {lane: collections.deque() for lane in MERGE_LANES}
+    buffers['normal'].extend(normal)
+    return buffers
+
+
 def _make_tracker(
     git_ops: GitOps,
     *,
     lane_buffers: dict[str, collections.deque],
     frozen_tip: str,
     retired: list[tuple[str, bool]] | None = None,
+    reserved: frozenset[str] = frozenset(),
+    settings: MergePoolConfig | None = None,
 ) -> SuffixConflictTracker:
     """A tracker over the TEST's lane buffers and a fixed frozen-prefix tip.
 
@@ -294,6 +301,9 @@ def _make_tracker(
         frozen_requests=lambda: (),
         frozen_prefix_tip=lambda _main_sha: frozen_tip,
         retire_item=_record,
+        is_reserved=lambda rid: rid in reserved,
+        waiting=lambda: [req for lane in MERGE_LANES for req in lane_buffers[lane]],
+        settings=MergePoolConfig() if settings is None else settings,
     )
 
 
@@ -315,7 +325,7 @@ async def _escalate_at_tracker(
     """Queue *req*, mark it conflicting, bounce it, and return its escalation."""
     buffers['normal'].append(req)
     tracker.graph = _conflicting(req)
-    tracker.signature = ((req.request_id,), 'abc123')
+    tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
     await tracker.bounce_conflicting_suffix_items()
     assert req.result.done(), f'{req.request_id} was not escalated'
     assert req not in buffers['normal'], f'{req.request_id} stayed queued'
@@ -324,11 +334,13 @@ async def _escalate_at_tracker(
 
 async def _cap_out_at_tracker(
     tracker: SuffixConflictTracker,
+    settings: MergePoolConfig,
     buffers: dict[str, collections.deque],
     req: MergeRequest,
 ) -> MergeOutcome:
-    """Bring *req*'s branch to the bounce cap, then return the cap-out escalation."""
-    for _ in range(MERGE_BOUNCE_CAP):
+    """Bring *req*'s branch to the bounce cap of the *settings* *tracker* was
+    built with, then return the cap-out escalation."""
+    for _ in range(settings.bounce_cap):
         tracker.bounce_registry.record_bounce(req.branch.bare_id)
     return await _escalate_at_tracker(tracker, buffers, req)
 
@@ -372,7 +384,7 @@ def _fold_through_thrash_ladder(
     ledger = RetryLedger()
     escalations: list[bool] = []
     for outcome in outcomes:
-        verdict = _evaluate_merge_thrash(
+        verdict = evaluate_merge_thrash(
             ledger, ledger.last_merge_outcome_signature, _signature(outcome), threshold,
         )
         ledger = verdict.ledger
@@ -384,7 +396,7 @@ def _fold_through_thrash_ladder(
 
 
 class TestBouncePrimitives:
-    """NEEDS_REBASE_REASON_PREFIX, MERGE_BOUNCE_CAP, MergeBounceRegistry."""
+    """NEEDS_REBASE_REASON_PREFIX and MergeBounceRegistry."""
 
     def test_needs_rebase_reason_prefix_is_non_empty_str(self) -> None:
         """NEEDS_REBASE_REASON_PREFIX is a non-empty string constant."""
@@ -414,11 +426,6 @@ class TestBouncePrimitives:
         assert outcome.status == 'blocked'
         assert outcome.reason is not None
         assert outcome.reason.startswith(NEEDS_REBASE_REASON_PREFIX)
-
-    def test_merge_bounce_cap_is_positive_int(self) -> None:
-        """MERGE_BOUNCE_CAP is an int >= 1."""
-        assert isinstance(MERGE_BOUNCE_CAP, int)
-        assert MERGE_BOUNCE_CAP >= 1
 
     def test_bounce_registry_fresh_returns_zero(self) -> None:
         """A fresh MergeBounceRegistry returns count 0 for any unseen branch."""
@@ -655,19 +662,19 @@ class TestBounceBookkeeping:
         time too -- otherwise repeated bounces would hide a starving branch.
         """
         req = _make_req('591', '591', config, git_repo, merge_first_enqueued_at=9999.0)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe0000',
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         git_ops.rebase_onto_main = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
         with caplog.at_level(logging.INFO):
             await tracker.bounce_conflicting_suffix_items()
 
         assert tracker.bounce_registry.count('591') == 1, (
-            'a clean rebase must still count against MERGE_BOUNCE_CAP, or a '
+            'a clean rebase must still count against merge_pool.bounce_cap, or a '
             'branch that rebases cleanly every cycle would bounce forever'
         )
         assert req.merge_first_enqueued_at == 9999.0, (
@@ -679,6 +686,43 @@ class TestBounceBookkeeping:
             f'{[r.message for r in caplog.records]}'
         )
 
+    async def test_a_reserved_request_records_no_bounce(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A deep chain's reserved link (task 7720) is skipped before any bounce
+        is recorded: no rebase of its worktree, no escalation, no count. The
+        unreserved peer is bounced as usual."""
+        held = _make_req('591', '591', config, git_repo)
+        held.worktree = git_repo / 'held-wt'
+        peer = _make_req('592', '592', config, git_repo)
+        buffers = _lane_buffers(held, peer)
+        retired: list[tuple[str, bool]] = []
+        tracker = _make_tracker(
+            git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3333',
+            retired=retired, reserved=frozenset({held.request_id}),
+        )
+        tracker.graph = SuffixConflictGraph(
+            nodes=(held.request_id, peer.request_id),
+            textual_edges=frozenset(),
+            footprint_edges=frozenset(),
+            conflicts_with_main=frozenset({held.request_id, peer.request_id}),
+        )
+        tracker.signature = SuffixSignature(
+            frozenset({held.request_id, peer.request_id}), 'abc123', 'arrival',
+        )
+        rebase_spy = AsyncMock(return_value=True)
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase_spy)
+
+        await tracker.bounce_conflicting_suffix_items()
+
+        assert [call.args[0] for call in rebase_spy.await_args_list] == [peer.worktree]
+        assert list(buffers['normal']) == [held, peer]
+        assert not held.result.done()
+        assert retired == []
+        assert tracker.bounce_registry.count('591') == 0
+        assert tracker.bounce_registry.count('592') == 1
+
     async def test_escalation_clears_the_bounce_count(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
@@ -688,12 +732,12 @@ class TestBounceBookkeeping:
         is not born at the cap when the steward resubmits it.
         """
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe1111',
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         git_ops.rebase_onto_main = AsyncMock(return_value=False)  # type: ignore[method-assign]
 
         await tracker.bounce_conflicting_suffix_items()
@@ -704,6 +748,35 @@ class TestBounceBookkeeping:
             'bounce count must be 0 after escalation: record_bounce() increments, '
             'then clear() resets so a later resubmission starts fresh'
         )
+
+    async def test_a_wedged_rebase_escalates_instead_of_raising(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A bounce rebase whose abort left the worktree mid-rebase takes the
+        escalation path, naming the wedge, and never breaks the acquire loop."""
+        req = _make_req('591', '591', config, git_repo)
+        buffers = _lane_buffers(req)
+        tracker = _make_tracker(
+            git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe5697',
+        )
+        tracker.graph = _conflicting(req)
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', AsyncMock(
+            side_effect=WedgedWorktreeError(AbortOutcome(
+                verb='rebase', worktree=req.worktree, rc=128, stdout='',
+                stderr='fatal: injected', wedged=True,
+            )),
+        ))
+
+        await tracker.bounce_conflicting_suffix_items()
+
+        assert req.result.done(), 'expected the escalation to resolve the future'
+        outcome = req.result.result()
+        assert outcome.status == 'blocked'
+        assert str(req.worktree) in outcome.reason
+        assert 'mid-rebase' in outcome.reason
+        assert tracker.bounce_registry.count('591') == 0
 
     async def test_get_main_sha_failure_leaves_items_untouched(
         self,
@@ -720,7 +793,7 @@ class TestBounceBookkeeping:
         onto, so nothing may be rebased, escalated or counted.
         """
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe2222',
         )
@@ -760,7 +833,7 @@ class TestBounceBookkeeping:
         holds it: never pickable, and listed as queued until a restart.
         """
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
         retired: list[tuple[str, bool]] = []
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3333', retired=retired,
@@ -784,15 +857,17 @@ class TestBounceBookkeeping:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
         retired: list[tuple[str, bool]] = []
+        settings = MergePoolConfig()
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe4444', retired=retired,
+            settings=settings,
         )
         rebase_spy = AsyncMock(return_value=True)
         monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase_spy)
 
-        outcome = await _cap_out_at_tracker(tracker, buffers, req)
+        outcome = await _cap_out_at_tracker(tracker, settings, buffers, req)
 
         assert retired == [(req.request_id, False)], (
             f'expected one retirement after the request left its lane, got {retired!r}'
@@ -809,13 +884,13 @@ class TestBounceBookkeeping:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         retired: list[tuple[str, bool]] = []
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe5555', retired=retired,
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         monkeypatch.setattr(git_ops, 'rebase_onto_main', AsyncMock(return_value=True))
 
         await tracker.bounce_conflicting_suffix_items()
@@ -837,13 +912,13 @@ class TestBounceBookkeeping:
         files a request under its normalized lane, not under the field.
         """
         req = _make_req('591', '591', config, git_repo, lane='high')
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         retired: list[tuple[str, bool]] = []
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe6666', retired=retired,
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         monkeypatch.setattr(git_ops, 'rebase_onto_main', AsyncMock(return_value=False))
 
         await tracker.bounce_conflicting_suffix_items()
@@ -864,6 +939,84 @@ _DISTINCTNESS_FAILURE = (
 )
 
 
+@pytest.mark.asyncio
+class TestTheBounceCapIsMergePoolBounceCap:
+    """The cap is the bounce_cap of the MergePoolConfig the tracker holds, read
+    at each bounce (task 9935), in both pool orders."""
+
+    @staticmethod
+    async def _bounce(tracker: SuffixConflictTracker, req: MergeRequest) -> None:
+        tracker.graph = _conflicting(req)
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
+        await tracker.bounce_conflicting_suffix_items()
+
+    @pytest.mark.parametrize('order', ['arrival', 'priority'])
+    async def test_the_bounce_past_the_cap_escalates_without_rebasing(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, order: Literal['arrival', 'priority'],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        req = _make_req('591', '591', config, git_repo)
+        buffers = _lane_buffers(req)
+        settings = MergePoolConfig(order=order, bounce_cap=2)
+        tracker = _make_tracker(git_ops, lane_buffers=buffers, frozen_tip='cafe0002', settings=settings)
+        rebase = AsyncMock(return_value=True)
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase)
+
+        for _ in range(2):
+            await self._bounce(tracker, req)
+
+        assert rebase.await_count == 2
+        assert not req.result.done()
+
+        await self._bounce(tracker, req)
+
+        assert rebase.await_count == 2
+        outcome = req.result.result()
+        assert outcome.reason is not None
+        assert 'bounce cap exceeded' in outcome.reason and 'cap=2' in outcome.reason, outcome.reason
+
+    async def test_raising_the_held_cap_before_a_bounce_lets_it_rebase(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        req = _make_req('591', '591', config, git_repo)
+        buffers = _lane_buffers(req)
+        settings = MergePoolConfig(bounce_cap=2)
+        tracker = _make_tracker(git_ops, lane_buffers=buffers, frozen_tip='cafe0003', settings=settings)
+        rebase = AsyncMock(return_value=True)
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase)
+        for _ in range(2):
+            await self._bounce(tracker, req)
+
+        settings.bounce_cap = 3
+        await self._bounce(tracker, req)
+
+        assert rebase.await_count == 3
+        assert not req.result.done()
+        assert req in buffers['normal']
+
+    async def test_the_default_cap_escalates_only_past_twenty(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        req = _make_req('591', '591', config, git_repo)
+        buffers = _lane_buffers(req)
+        tracker = _make_tracker(git_ops, lane_buffers=buffers, frozen_tip='cafe0020')
+        rebase = AsyncMock(return_value=True)
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase)
+
+        for _ in range(20):
+            await self._bounce(tracker, req)
+
+        assert rebase.await_count == 20
+        assert not req.result.done()
+
+        await self._bounce(tracker, req)
+
+        assert rebase.await_count == 20
+        assert 'cap=20' in (req.result.result().reason or '')
+
+
 class TestBounceEscalationsNeverFeedTheThrashLadder:
     """Task 3910: a bounce escalation must not look like a repeated failure.
 
@@ -874,7 +1027,7 @@ class TestBounceEscalationsNeverFeedTheThrashLadder:
     ``consecutive_merge_thrash`` reaches its threshold of 2 -- a false L1 for
     what is a fresh collision each time.
 
-    Every outcome here is folded through the SHIPPED ``_evaluate_merge_thrash``
+    Every outcome here is folded through the SHIPPED ``evaluate_merge_thrash``
     at the SHIPPED ``max_consecutive_merge_thrash``; the control proves that
     fold escalates on genuinely identical input.
     """
@@ -899,7 +1052,7 @@ class TestBounceEscalationsNeverFeedTheThrashLadder:
     ) -> None:
         """Two real-conflict escalations of one branch, one tip: distinct keys."""
         frozen_tip = 'deadbeefcafe3910'
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
         tracker = _make_tracker(git_ops, lane_buffers=buffers, frozen_tip=frozen_tip)
         git_ops.rebase_onto_main = AsyncMock(return_value=False)  # type: ignore[method-assign]
 
@@ -936,11 +1089,12 @@ class TestBounceEscalationsNeverFeedTheThrashLadder:
         """The cap arm needs its own guard: its rendered count is a constant.
 
         It fires at the first count past the cap and then clears the registry,
-        so the ``count=`` it renders is always ``MERGE_BOUNCE_CAP + 1``.
+        so the ``count=`` it renders is always ``merge_pool.bounce_cap + 1``.
         """
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
+        settings = MergePoolConfig()
         tracker = _make_tracker(
-            git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3910',
+            git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3910', settings=settings,
         )
         rebase_spy = AsyncMock(return_value=True)
         git_ops.rebase_onto_main = rebase_spy  # type: ignore[method-assign]
@@ -948,7 +1102,7 @@ class TestBounceEscalationsNeverFeedTheThrashLadder:
         outcomes: list[MergeOutcome] = []
         for _round in range(2):
             outcomes.append(await _cap_out_at_tracker(
-                tracker, buffers, _make_req('591', '591', config, git_repo),
+                tracker, settings, buffers, _make_req('591', '591', config, git_repo),
             ))
         o1, o2 = outcomes
 
@@ -983,12 +1137,13 @@ class TestBounceEscalationsNeverFeedTheThrashLadder:
 
         outcomes: list[MergeOutcome] = []
         for _process in range(2):
-            buffers = {'high': collections.deque(), 'normal': collections.deque()}
+            buffers = _lane_buffers()
+            settings = MergePoolConfig()
             tracker = _make_tracker(
-                git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3910',
+                git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3910', settings=settings,
             )
             outcomes.append(await _cap_out_at_tracker(
-                tracker, buffers, _make_req('591', '591', config, git_repo),
+                tracker, settings, buffers, _make_req('591', '591', config, git_repo),
             ))
         o1, o2 = outcomes
 

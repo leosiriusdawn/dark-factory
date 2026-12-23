@@ -201,3 +201,76 @@ class TestFindPriorReviewSuggestion:
         )
         result = fn([non_match, match1, match2], h)
         assert result is match1
+
+
+# ---------------------------------------------------------------------------
+# suggestion_hash — per-suggestion identity key
+# ---------------------------------------------------------------------------
+
+
+class TestSuggestionHash:
+    """The (escalation_id, suggestion_hash) idempotency key must be stable."""
+
+    def test_same_suggestion_same_hash(self):
+        from orchestrator.review_suggestions.dedup import suggestion_hash
+
+        s = {
+            'reviewer': 'arch_auditor', 'location': 'x.py:10',
+            'category': 'design', 'description': 'Fix it',
+        }
+        assert suggestion_hash(s) == suggestion_hash(s)
+
+    def test_differs_on_description_change(self):
+        from orchestrator.review_suggestions.dedup import suggestion_hash
+
+        base = {
+            'reviewer': 'arch_auditor', 'location': 'x.py:10',
+            'category': 'design', 'description': 'Fix it',
+        }
+        variant = {**base, 'description': 'Something else'}
+        assert suggestion_hash(base) != suggestion_hash(variant)
+
+    def test_ignores_unrelated_fields(self):
+        from orchestrator.review_suggestions.dedup import suggestion_hash
+
+        base = {
+            'reviewer': 'arch_auditor', 'location': 'x.py:10',
+            'category': 'design', 'description': 'Fix it',
+            'suggested_fix': 'v1',
+        }
+        variant = {**base, 'suggested_fix': 'rephrased v2'}
+        assert suggestion_hash(base) == suggestion_hash(variant)
+
+    def test_hash_length_is_16(self):
+        from orchestrator.review_suggestions.dedup import suggestion_hash
+
+        s = {'reviewer': 'r', 'location': 'l', 'category': 'c', 'description': 'd'}
+        assert len(suggestion_hash(s)) == 16
+
+
+# ---------------------------------------------------------------------------
+# sha256_16 — the 16-char sha256-hex dedup key shape
+# ---------------------------------------------------------------------------
+
+
+class TestSha256_16:
+    def test_length_is_16(self):
+        from orchestrator.review_suggestions.dedup import sha256_16
+
+        assert len(sha256_16('anything')) == 16
+
+    def test_deterministic(self):
+        from orchestrator.review_suggestions.dedup import sha256_16
+
+        assert sha256_16('hello') == sha256_16('hello')
+
+    def test_differs_across_inputs(self):
+        from orchestrator.review_suggestions.dedup import sha256_16
+
+        assert sha256_16('hello') != sha256_16('world')
+
+    def test_empty_string_raises(self):
+        from orchestrator.review_suggestions.dedup import sha256_16
+
+        with pytest.raises(ValueError, match='non-empty'):
+            sha256_16('')

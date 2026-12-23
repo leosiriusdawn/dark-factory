@@ -193,7 +193,7 @@ Usage
 
 Fidelity notes (all load-bearing — a naive probe gets a wrong answer)
 --------------------------------------------------------------------
-* Every run goes through ``shared.cli_invoke.invoke_claude_agent`` — the call
+* Every run goes through ``shared.claude_runner.invoke_claude_agent`` — the call
   production's ``invoke_with_cap_retry`` makes.  argv, env handling, the
   default ``max_budget_usd`` and the ``AgentResult`` verdict (``success``,
   ``schema_salvaged``, ``schema_tool_denied``) are production's own.
@@ -246,25 +246,22 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_FM_SRC = _REPO_ROOT / 'fused-memory' / 'src'
-_SHARED_SRC = _REPO_ROOT / 'shared' / 'src'
-for _p in (_FM_SRC, _SHARED_SRC):
-    if _p.is_dir() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+# Bare sys.path calls, so the imports below them need no E402 suppression.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'fused-memory' / 'src'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared' / 'src'))
 
-from shared.cli_invoke import (  # noqa: E402
-    AgentFailureKind,
-    AgentResult,
-    classify_agent_failure,
-    invoke_claude_agent,
-    invoke_with_cap_retry,
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.claude_argv import claude_binary_spec, resolve_claude_binary
+from shared.claude_runner import invoke_claude_agent
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult, CliSubtype
+from shared.transcript import (
     transcript_evidence_for_session,
     transcript_model_id_for_session,
 )
 
-from fused_memory.config.schema import ReconciliationConfig  # noqa: E402
-from fused_memory.models.reconciliation import (  # noqa: E402
+from fused_memory.config.schema import ReconciliationConfig
+from fused_memory.models.reconciliation import (
     ReconciliationRun,
     RunStatus,
     RunType,
@@ -273,8 +270,9 @@ from fused_memory.models.reconciliation import (  # noqa: E402
 )
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.journal import ReconciliationJournal
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_ACCOUNTS_FILE = _REPO_ROOT / 'config' / 'usage-accounts.yaml'
 _PRECHECK_TIMEOUT_SECS = 120.0
 # A run this close to its production timeout is flagged: it passed here, but
@@ -302,7 +300,7 @@ _CREDIT_FAILURE_MARKERS = (
 )
 
 _OUTCOME_OK = 'ok'
-_OUTCOME_MAX_TURNS = 'error_max_turns'
+_OUTCOME_MAX_TURNS = CliSubtype.ERROR_MAX_TURNS
 _OUTCOME_TIMEOUT = 'timed_out'
 _OUTCOME_AUTH = 'auth_failure'
 _OUTCOME_CREDIT = 'credit_exhausted'
@@ -526,7 +524,7 @@ def _synthetic_judge_run() -> tuple[ReconciliationRun, list[dict]]:
         trigger_reason='task 4344 marked done', started_at=now, completed_at=now,
         events_processed=4, status=RunStatus.completed,
         stage_reports={
-            stage.value: StageReport(
+            stage: StageReport(
                 stage=stage, started_at=now, completed_at=now, llm_calls=1, tokens_used=9000,
             )
             for stage in StageId
@@ -707,7 +705,7 @@ def _classify(result: AgentResult, has_payload: bool, timeout: float) -> tuple[s
             return _OUTCOME_OTHER, 'StructuredOutput was DENIED — a config break, not a turn-cap failure.'
         if result.timed_out:
             return _OUTCOME_TIMEOUT, f'Killed at the production timeout ({timeout:.0f}s).'
-        if result.subtype == 'error_max_turns':
+        if result.subtype == CliSubtype.ERROR_MAX_TURNS:
             return _OUTCOME_MAX_TURNS, ''
         return _OUTCOME_OTHER, (result.output or result.stderr)[:300].replace('\n', ' ')
     if not has_payload:
@@ -720,14 +718,24 @@ def _classify(result: AgentResult, has_payload: bool, timeout: float) -> tuple[s
 # ---------------------------------------------------------------------------
 
 
-def _cli_version() -> str:
+@dataclass(frozen=True)
+class ProbedCli:
+    """The ``claude`` the runs spawn, as ``build_claude_argv`` picks argv[0], and its version."""
+
+    binary: str
+    version: str
+
+
+def _probed_cli() -> ProbedCli:
+    binary = resolve_claude_binary() or claude_binary_spec()
     try:
         proc = subprocess.run(
-            ['claude', '--version'], capture_output=True, timeout=30, check=False,
+            [binary, '--version'], capture_output=True, timeout=30, check=False,
         )
-        return (proc.stdout or b'').decode(errors='replace').strip() or '(unknown)'
+        version = (proc.stdout or b'').decode(errors='replace').strip() or '(unknown)'
     except (OSError, subprocess.TimeoutExpired):
-        return '(claude CLI not runnable)'
+        version = '(claude CLI not runnable)'
+    return ProbedCli(binary=binary, version=version)
 
 
 def main() -> int:
@@ -776,7 +784,9 @@ def main() -> int:
 
     print('=' * 78)
     print('probe_schema_max_turns — MANUAL diagnostic, spends real tokens (tasks 3241, 4344)')
-    print(f'claude --version : {_cli_version()}')
+    cli = _probed_cli()
+    print(f'claude binary    : {cli.binary}')
+    print(f'claude --version : {cli.version}')
     caps = args.max_turns or "each shape's production cap"
     print(f'matrix           : max_turns={caps} x repeat={args.repeat}')
     print(f'cwd              : {codebase_root}')
@@ -852,7 +862,7 @@ def main() -> int:
               f'model_id={",".join(models) or "-"}')
         if counts[_OUTCOME_CREDIT]:
             exhausted = True
-    hit_cap = [o for obs in results.values() for o in obs if o.subtype == 'error_max_turns']
+    hit_cap = [o for obs in results.values() for o in obs if o.subtype == CliSubtype.ERROR_MAX_TURNS]
     salvaged = sum(1 for o in hit_cap if o.schema_salvaged)
     print(f'\n  error_max_turns on {len(hit_cap)} run(s); schema salvage rescued {salvaged}.')
     print(

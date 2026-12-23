@@ -27,6 +27,7 @@ from _dashboard_helpers import (
     apply_isolated_env,
     drive_loop_until,
     drive_metrics_loop,
+    enable_samplers,
     live_aiosqlite_worker_threads,
     yielding_noop_sleep,
 )
@@ -35,7 +36,9 @@ from shared.async_sqlite_base import CheckpointResult
 
 from dashboard.app import lifespan
 from dashboard.config import DashboardConfig
-from dashboard.loops import _burndown_loop, _BurndownStore, _MetricsStore
+from dashboard.loops import BurndownStore, MetricsStore, burndown_loop
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Step-1: burndown store pragma triad
@@ -46,7 +49,7 @@ from dashboard.loops import _burndown_loop, _BurndownStore, _MetricsStore
 async def test_burndown_store_applies_full_pragma_triad_after_lifespan(
     tmp_path: Path, monkeypatch
 ):
-    """_BurndownStore open() applies the full Phase-3 durability pragma triad.
+    """BurndownStore open() applies the full Phase-3 durability pragma triad.
 
     Calls lifespan() directly as an async context manager so that the pragma
     assertions can run inside an async scope with access to the live writer
@@ -69,7 +72,7 @@ async def test_burndown_store_applies_full_pragma_triad_after_lifespan(
             # local_app.state.burndown_store must exist after lifespan startup.
             assert hasattr(local_app.state, 'burndown_store'), (
                 'local_app.state.burndown_store not set after lifespan startup — '
-                '_BurndownStore wrapper not yet implemented in lifespan()'
+                'BurndownStore wrapper not yet implemented in lifespan()'
             )
             store = local_app.state.burndown_store
             conn = store.connection  # raises RuntimeError if not opened
@@ -111,7 +114,7 @@ async def test_burndown_store_applies_full_pragma_triad_after_lifespan(
 async def test_metrics_store_applies_full_pragma_triad_after_lifespan(
     tmp_path: Path, monkeypatch
 ):
-    """_MetricsStore open() applies the full Phase-3 durability pragma triad.
+    """MetricsStore open() applies the full Phase-3 durability pragma triad.
 
     Mirrors test_burndown_store_applies_full_pragma_triad_after_lifespan but
     targets local_app.state.metrics_store and the metrics writer connection.
@@ -129,7 +132,7 @@ async def test_metrics_store_applies_full_pragma_triad_after_lifespan(
             # local_app.state.metrics_store must exist after lifespan startup.
             assert hasattr(local_app.state, 'metrics_store'), (
                 'local_app.state.metrics_store not set after lifespan startup — '
-                '_MetricsStore wrapper not yet implemented in lifespan()'
+                'MetricsStore wrapper not yet implemented in lifespan()'
             )
             store = local_app.state.metrics_store
             conn = store.connection  # raises RuntimeError if not opened
@@ -168,15 +171,15 @@ async def test_metrics_store_applies_full_pragma_triad_after_lifespan(
 
 @pytest.mark.asyncio
 async def test_burndown_loop_invokes_periodic_checkpoint(tmp_path: Path):
-    """_burndown_loop calls store.checkpoint() on the periodic interval timer.
+    """burndown_loop calls store.checkpoint() on the periodic interval timer.
 
-    Drives _burndown_loop directly (no lifespan), patches _CHECKPOINT_INTERVAL_SECONDS
+    Drives burndown_loop directly (no lifespan), patches _CHECKPOINT_INTERVAL_SECONDS
     to 0 so the checkpoint fires on the first loop body iteration. Waits on the
     checkpoint mock's own asyncio.Event so the assertion is racefree: the event is
     set inside store.checkpoint, meaning the checkpoint has actually fired before we
     cancel the task.
     """
-    store = _BurndownStore(tmp_path / 'burndown.db', busy_timeout_ms=5000)
+    store = BurndownStore(tmp_path / 'burndown.db', busy_timeout_ms=5000)
     await store.open()
 
     # Replace checkpoint with an AsyncMock that sets an event when called.
@@ -198,18 +201,18 @@ async def test_burndown_loop_invokes_periodic_checkpoint(tmp_path: Path):
             patch('dashboard.loops._sleep_to_aligned_tick', new=yielding_noop_sleep),
             patch('dashboard.loops._CHECKPOINT_INTERVAL_SECONDS', 0),
         ):
-            await drive_loop_until(_burndown_loop(store, config, MagicMock()), checkpoint_called)
+            await drive_loop_until(burndown_loop(store, config, MagicMock()), checkpoint_called)
     finally:
         await store.close()
 
     assert checkpoint_mock.called, (
-        '_burndown_loop did not call store.checkpoint() — periodic checkpoint not yet implemented'
+        'burndown_loop did not call store.checkpoint() — periodic checkpoint not yet implemented'
     )
 
 
 @pytest.mark.asyncio
 async def test_burndown_loop_checkpoint_respects_interval_gate(tmp_path: Path):
-    """_burndown_loop calls store.checkpoint() at most once per interval window.
+    """burndown_loop calls store.checkpoint() at most once per interval window.
 
     Runs the loop with _CHECKPOINT_INTERVAL_SECONDS=3600 for several iterations
     and asserts checkpoint is called at most once. The first iteration fires because
@@ -218,7 +221,7 @@ async def test_burndown_loop_checkpoint_respects_interval_gate(tmp_path: Path):
     A regression that called checkpoint() on every iteration would show
     checkpoint_count >> 1, catching the gate logic being bypassed.
     """
-    store = _BurndownStore(tmp_path / 'burndown_gate.db', busy_timeout_ms=5000)
+    store = BurndownStore(tmp_path / 'burndown_gate.db', busy_timeout_ms=5000)
     await store.open()
 
     checkpoint_count = 0
@@ -248,12 +251,12 @@ async def test_burndown_loop_checkpoint_respects_interval_gate(tmp_path: Path):
             patch('dashboard.loops._sleep_to_aligned_tick', new=yielding_noop_sleep),
             patch('dashboard.loops._CHECKPOINT_INTERVAL_SECONDS', 3600),
         ):
-            await drive_loop_until(_burndown_loop(store, config, MagicMock()), many_iters_done)
+            await drive_loop_until(burndown_loop(store, config, MagicMock()), many_iters_done)
     finally:
         await store.close()
 
     assert many_iters_done.is_set(), (
-        f'_burndown_loop completed only {collect_calls} collect cycles (need 6) - '
+        f'burndown_loop completed only {collect_calls} collect cycles (need 6) - '
         f'checkpoint_count <= 1 below would hold vacuously'
     )
     # With 3600s interval and 5 in-loop iterations completing in milliseconds,
@@ -272,9 +275,9 @@ async def test_burndown_loop_checkpoint_respects_interval_gate(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_metrics_loop_invokes_periodic_checkpoint(tmp_path: Path):
-    """_metrics_loop calls store.checkpoint() on the periodic interval timer.
+    """metrics_loop calls store.checkpoint() on the periodic interval timer.
 
-    Drives _metrics_loop directly (no lifespan), patches _CHECKPOINT_INTERVAL_SECONDS
+    Drives metrics_loop directly (no lifespan), patches _CHECKPOINT_INTERVAL_SECONDS
     to 0 so the checkpoint fires on the first loop body iteration. Waits on the
     checkpoint mock's own asyncio.Event so the assertion is racefree: the event is
     set inside store.checkpoint, meaning the checkpoint has actually fired before
@@ -299,7 +302,7 @@ async def test_metrics_loop_invokes_periodic_checkpoint(tmp_path: Path):
     mock_app.state.db = mock_pool
     mock_app.state.http_client = MagicMock()
 
-    async with _MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
+    async with MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
         store.checkpoint = checkpoint_mock
         with patch('dashboard.loops._CHECKPOINT_INTERVAL_SECONDS', 0):
             await drive_metrics_loop(
@@ -311,15 +314,15 @@ async def test_metrics_loop_invokes_periodic_checkpoint(tmp_path: Path):
             )
 
     assert checkpoint_mock.called, (
-        '_metrics_loop did not call store.checkpoint() — periodic checkpoint not yet implemented'
+        'metrics_loop did not call store.checkpoint() — periodic checkpoint not yet implemented'
     )
 
 
 @pytest.mark.asyncio
 async def test_metrics_loop_checkpoint_respects_interval_gate(tmp_path: Path):
-    """_metrics_loop calls store.checkpoint() at most once per interval window.
+    """metrics_loop calls store.checkpoint() at most once per interval window.
 
-    Mirrors test_burndown_loop_checkpoint_respects_interval_gate for _metrics_loop.
+    Mirrors test_burndown_loop_checkpoint_respects_interval_gate for metrics_loop.
     Runs with _CHECKPOINT_INTERVAL_SECONDS=3600 for several iterations and asserts
     checkpoint is called at most once, verifying the interval gate works correctly.
     """
@@ -347,7 +350,7 @@ async def test_metrics_loop_checkpoint_respects_interval_gate(tmp_path: Path):
         if collect_calls >= 6:  # 1 initial + 5 in-loop body
             many_iters_done.set()
 
-    async with _MetricsStore(tmp_path / 'metrics_gate.db', busy_timeout_ms=5000) as store:
+    async with MetricsStore(tmp_path / 'metrics_gate.db', busy_timeout_ms=5000) as store:
         store.checkpoint = AsyncMock(side_effect=_counting_checkpoint)
         with patch('dashboard.loops._CHECKPOINT_INTERVAL_SECONDS', 3600):
             await drive_metrics_loop(
@@ -360,7 +363,7 @@ async def test_metrics_loop_checkpoint_respects_interval_gate(tmp_path: Path):
             )
 
     assert many_iters_done.is_set(), (
-        f'_metrics_loop completed only {collect_calls} collect cycles (need 6) - '
+        f'metrics_loop completed only {collect_calls} collect cycles (need 6) - '
         f'checkpoint_count <= 1 below would hold vacuously'
     )
     # With 3600s interval and 5 in-loop iterations completing in milliseconds,
@@ -384,7 +387,7 @@ _CONNECT_HOLD_SECONDS = 0.3
 
 
 def _create_metrics_loop_db_files(config: DashboardConfig) -> list[Path]:
-    """Materialise every database ``_metrics_loop`` read-only-opens via DbPool.
+    """Materialise every database ``metrics_loop`` read-only-opens via DbPool.
 
     ``DbPool.get()`` short-circuits with ``return None`` when
     ``resolved.exists()`` is False, so without real files on disk the connect
@@ -395,9 +398,9 @@ def _create_metrics_loop_db_files(config: DashboardConfig) -> list[Path]:
     fires → ``asyncio.wait_for`` TimeoutError) instead of silently.
     """
     paths = [
-        config.reconciliation_db,  # _metrics_loop._run_once, 1st pool.get
-        config.tickets_db,  # _metrics_loop._run_once, 2nd pool.get
-        config.project_root / 'data' / 'orchestrator' / 'runs.db',  # _project_scoped_dbs_labeled
+        config.reconciliation_db,  # metrics_loop._run_once, 1st pool.get
+        config.tickets_db,  # metrics_loop._run_once, 2nd pool.get
+        config.project_root / 'data' / 'orchestrator' / 'runs.db',  # project_scoped_dbs_labeled
     ]
     for path in paths:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -417,8 +420,8 @@ def _holding_readonly_connect(
     and the guard would pass even on the broken tree.
 
     Only read-only URI opens (``?mode=ro``, i.e. exactly the ``DbPool.get()``
-    opens) are stalled.  ``lifespan()``'s writable ``_BurndownStore`` /
-    ``_MetricsStore`` opens go through untouched; stalling those would delay
+    opens) are stalled.  ``lifespan()``'s writable ``BurndownStore`` /
+    ``MetricsStore`` opens go through untouched; stalling those would delay
     startup by the same window and the metrics loop would never reach a
     ``pool.get()`` at all.
 
@@ -455,7 +458,7 @@ def _holding_readonly_connect(
 async def test_lifespan_shutdown_leaves_no_aiosqlite_worker_threads(
     tmp_path: Path, monkeypatch
 ):
-    """Cancelling ``_metrics_loop`` mid-``DbPool.get()`` must not leak a thread.
+    """Cancelling ``metrics_loop`` mid-``DbPool.get()`` must not leak a thread.
 
     End-to-end reduction of the reported cross-file pytest ERROR (task 3466).
     ``lifespan()`` cancels the metrics sampler task at shutdown; when that task is
@@ -486,6 +489,7 @@ async def test_lifespan_shutdown_leaves_no_aiosqlite_worker_threads(
     and the test does not leave the lifespan block until that signal arrives.
     """
     apply_isolated_env(monkeypatch, tmp_path)
+    enable_samplers(monkeypatch)
     config = DashboardConfig.from_env()
     assert config.project_root == tmp_path.resolve(), (
         f'isolation failed: config.project_root={config.project_root} is not '
@@ -507,7 +511,7 @@ async def test_lifespan_shutdown_leaves_no_aiosqlite_worker_threads(
             # Do not tear down until a read-only connect has provably landed —
             # otherwise there is no thread to leak and this test is vacuous.
             await asyncio.wait_for(landed.wait(), timeout=5.0)
-        # Lifespan teardown has now cancelled _metrics_loop mid-connect and run
+        # Lifespan teardown has now cancelled metrics_loop mid-connect and run
         # close_all().  Give the held connect time to land and be reaped.
         await asyncio.sleep(_CONNECT_HOLD_SECONDS + 0.5)
 
@@ -575,6 +579,7 @@ def test_metrics_loop_cancelled_mid_connect_reports_no_unhandled_thread_exceptio
     and returns without queueing anything.
     """
     apply_isolated_env(monkeypatch, tmp_path)
+    enable_samplers(monkeypatch)
     config = DashboardConfig.from_env()
     db_paths = _create_metrics_loop_db_files(config)
 

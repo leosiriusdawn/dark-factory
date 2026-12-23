@@ -18,19 +18,23 @@ from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _workflow_helpers import (  # noqa: F401  _Fixture: re-export, see test_workflow_helpers.py
+from _iteration_log_fixtures import write_raw_lines
+from _workflow_helpers import (  # _Fixture: re-export, see test_workflow_helpers.py
     _bind_landed_row,
     _Fixture,
     _make,
 )
 from escalation.queue import EscalationQueue
 
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import DeliveredChecksConfig
 from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.worker import reconcile_landed_outbox
 from orchestrator.scheduler import SetTaskStatusRejected
 from orchestrator.workflow import WorkflowOutcome, WorkflowState
+
+pytestmark = pytest.mark.medium
 
 
 @pytest.fixture(autouse=True)
@@ -62,18 +66,17 @@ def _record_prior_work(f: _Fixture) -> None:
     """Give the REAL ``_has_prior_implementation`` a work entry to find.
 
     The classifier reads only ``artifacts.read_base_commit()`` and
-    ``read_iteration_log()``, and ``_Fixture.artifacts`` is a real
+    ``read_iteration_entries()``, and ``_Fixture.artifacts`` is a real
     ``TaskArtifacts`` under tmp_path — so a guard's has-work term is driven by
     writing the artifact production actually reads rather than by replacing the
     classifier with a stub.  ``_make`` stamps ``base_commit='oldbase'``, so a
     SHA-primary caller passing any other wt_head sees divergence; the entry is
     the work-classified shape from ``_CLASSIFICATION_CASES`` below.
     """
-    f.artifacts.append_iteration_log({
-        'agent': 'implementer', 'source': 'orchestrator',
-        'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-        'commit': 'newhead',
-    })
+    f.artifacts.append_iteration_entry(ImplementerIteration(
+        iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+        commit='newhead', summary='s1',
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -250,11 +253,18 @@ class TestRecoverIfAlreadyMerged:
 # (Layer A, task 2372 — recurrence class 2125/2315/2340)
 # ---------------------------------------------------------------------------
 
-# Each case: (iteration-log entry, expected has_work). Covers the entry
-# shapes actually written by the codebase (see workflow.py:4443 main
-# implementer, :4559 judge early_exit, :5218 debugger, :5443 amendment
-# implementer) plus the exact task-2125 poison shape (zero-work implementer
-# entry with no 'source' key).
+# Each case: (untagged iteration-log line, expected has_work). Covers the
+# line shapes the writers produced before task 9178 (main implementer, judge
+# early_exit, debugger, amendment implementer) plus the exact task-2125 poison
+# shape (zero-work implementer line written with no 'source' key, which the
+# pre-9178 writer stamped 'orchestrator'). ``_write_legacy_line`` writes each
+# the way that writer did, so these pin the parser's legacy routing.
+
+
+def _write_legacy_line(artifacts: TaskArtifacts, entry: dict) -> None:
+    write_raw_lines(artifacts, {'source': 'orchestrator', **entry})
+
+
 _CLASSIFICATION_CASES = [
     pytest.param(
         {
@@ -305,6 +315,14 @@ _CLASSIFICATION_CASES = [
     ),
 ]
 
+# The two call shapes of ``_has_prior_implementation``: no ``wt_head`` is the
+# bare iteration-log fallback, and a ``wt_head`` diverging from ``_make``'s
+# ``base_commit='oldbase'`` is the SHA-primary path with sha_diverges=True.
+_CALL_SHAPES = [
+    pytest.param(None, id='bare-fallback'),
+    pytest.param('newhead-diverged', id='sha-primary'),
+]
+
 
 @pytest.mark.asyncio
 class TestHasPriorImplementationClassification:
@@ -325,27 +343,66 @@ class TestHasPriorImplementationClassification:
     has_work reduce to exactly has_iter_log_work).
     """
 
+    @pytest.mark.parametrize('wt_head', _CALL_SHAPES)
     @pytest.mark.parametrize('entry, expected_has_work', _CLASSIFICATION_CASES)
-    async def test_bare_fallback_classification(
+    async def test_classification(
         self, tmp_path: Path, entry: dict, expected_has_work: bool,
+        wt_head: str | None,
     ):
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
-        f.artifacts.append_iteration_log(dict(entry))
+        _write_legacy_line(f.artifacts, entry)
 
-        status = f.wf._has_prior_implementation()
+        status = f.wf._has_prior_implementation(wt_head=wt_head)
 
         assert status.has_work is expected_has_work
 
-    @pytest.mark.parametrize('entry, expected_has_work', _CLASSIFICATION_CASES)
-    async def test_sha_primary_classification_isolates_iter_log_term(
-        self, tmp_path: Path, entry: dict, expected_has_work: bool,
-    ):
-        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
-        f.artifacts.append_iteration_log(dict(entry))
 
-        status = f.wf._has_prior_implementation(wt_head='newhead-diverged')
+_LEGACY_WORK_LINE = {
+    'iteration': 1, 'agent': 'implementer', 'steps_attempted': ['step-1'],
+    'steps_completed': ['step-1'], 'commit': 'a' * 40, 'committed': True,
+    'summary': 'did step-1', 'source': 'orchestrator',
+}
+_LEGACY_DEBUGGER_LINE = {
+    'iteration': 2, 'agent': 'debugger', 'steps_attempted': [], 'steps_completed': [],
+    'summary': 'Debug fix', 'source': 'orchestrator',
+}
+_LEGACY_ZERO_STEP_LINE = {
+    'iteration': 1, 'agent': 'implementer', 'steps_attempted': [], 'steps_completed': [],
+    'commit': 'a' * 40, 'committed': True, 'summary': 'No new steps completed',
+    'source': 'orchestrator',
+}
+_LEGACY_UNCOMMITTED_LINE = {
+    'iteration': 2, 'agent': 'implementer', 'steps_completed': ['step-1'],
+    'commit': None, 'committed': False, 'dirty': True, 'summary': 'died',
+    'source': 'orchestrator',
+}
+_AGENT_IMPLEMENTER_LINE = {
+    'iteration': 3, 'agent': 'implementer', 'steps_completed': ['step-1'],
+    'committed': True, 'summary': 'I did step-1, honest',
+}
 
-        assert status.has_work is expected_has_work
+
+class TestPriorImplementationReadsIsWork:
+    """Task 9178, row 8: ``_has_prior_implementation`` answers from each typed
+    entry's is_work, and an agent's hand-appended line is never work."""
+
+    @pytest.mark.parametrize('wt_head', _CALL_SHAPES)
+    @pytest.mark.parametrize(('lines', 'expected'), [
+        pytest.param([_LEGACY_WORK_LINE], True, id='legacy-implementer-work'),
+        pytest.param([_LEGACY_DEBUGGER_LINE], True, id='legacy-debugger'),
+        pytest.param([_LEGACY_ZERO_STEP_LINE, _LEGACY_UNCOMMITTED_LINE], False, id='legacy-no-work'),
+        pytest.param([_AGENT_IMPLEMENTER_LINE], False, id='agent-line-only'),
+        pytest.param([_LEGACY_ZERO_STEP_LINE, _AGENT_IMPLEMENTER_LINE], False, id='agent-line-beside-zero-step'),
+    ])
+    def test_has_work_in_both_modes(self, tmp_path, lines, expected, wt_head):
+        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path)
+        write_raw_lines(f.artifacts, *lines)
+
+        status = f.wf._has_prior_implementation(wt_head=wt_head)
+
+        assert status.has_work is expected
+        typed, _ = f.artifacts.read_iteration_entries()
+        assert status.entries == typed
 
 
 # ---------------------------------------------------------------------------
@@ -630,11 +687,10 @@ class TestBranchWorkLandedOnMain:
         """Ancestor + genuinely-implemented branch (SHA diverged from base
         AND a work-classified iteration-log entry) → True."""
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', branch_on_main=True)
-        f.artifacts.append_iteration_log({
-            'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'newhead',
-        })
+        f.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='newhead', summary='s1',
+        ))
 
         result = await f.wf._branch_work_landed_on_main(
             'newhead-diverged', 'mainsha123', wt_head='newhead-diverged',
@@ -649,11 +705,10 @@ class TestBranchWorkLandedOnMain:
         non-divergence vetoes the log signal, per
         ``_has_prior_implementation``'s defense-in-depth contract)."""
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', branch_on_main=True)
-        f.artifacts.append_iteration_log({
-            'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'newhead',
-        })
+        f.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='newhead', summary='s1',
+        ))
 
         result = await f.wf._branch_work_landed_on_main(
             'oldbase', 'mainsha123', wt_head='oldbase',
@@ -892,11 +947,11 @@ class TestFinaliseMergedDoneConsumesLandedRow:
             outbox, f.wf.git_ops, f.wf.scheduler,
         )
 
-        assert report['already_done_pruned'] == 0, (
+        assert report.counts['already_done_pruned'] == 0, (
             f'Expected zero RC-3 prunes for a happy-path-completed task; '
             f'got {report!r}'
         )
-        assert report['marked_done'] == 0
+        assert report.counts['marked_done'] == 0
 
     async def test_rejected_done_write_leaves_row_for_reconciler(
         self, tmp_path: Path,

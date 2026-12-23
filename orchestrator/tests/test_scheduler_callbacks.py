@@ -18,17 +18,16 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
-import time
 from datetime import UTC, datetime, timedelta
-from unittest.mock import ANY, AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from _workflow_helpers import FakeScheduler
+from escalation.models import ParkStopTripFacts
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig, StarvationWatchdogConfig
-from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks
 
 
@@ -49,6 +48,8 @@ class TestSchedulerCallbacksDataclass:
         assert callbacks.suppress_blocked_write is None
         assert callbacks.read_already_landed_tick_view is None
         assert callbacks.read_pending_escalations_by_task is None
+        assert callbacks.allowance_reserve_refusal is None
+        assert callbacks.auto_eval_pair_gate is None
 
     def test_field_set_is_exact(self):
         field_names = {f.name for f in dataclasses.fields(SchedulerCallbacks)}
@@ -65,6 +66,9 @@ class TestSchedulerCallbacksDataclass:
             'suppress_blocked_write',
             'read_already_landed_tick_view',
             'read_pending_escalations_by_task',
+            'allowance_reserve_refusal',
+            'auto_eval_pair_gate',
+            'halted_lane_merge_waiter',
         }
 
     def test_is_frozen(self):
@@ -77,7 +81,7 @@ class TestSchedulerConstructorCallbacks:
     """(b) Scheduler(config, callbacks=...) construction with/without callbacks."""
 
     def test_constructs_with_callbacks(self):
-        async def on_trip(reason: str, pause_class: PauseClass) -> None:
+        def on_trip(facts: ParkStopTripFacts) -> None:
             pass
 
         callbacks = SchedulerCallbacks(on_park_stop_trip=on_trip)
@@ -96,7 +100,7 @@ class TestConstructorInjectedHooksFire:
     @pytest.mark.asyncio
     async def test_on_park_stop_trip_fires(self, monkeypatch):
         """A constructor-injected on_park_stop_trip fires at the trip threshold."""
-        spy = AsyncMock()
+        spy = MagicMock()
         config = OrchestratorConfig(
             max_per_module=1,
             # task 4481: pin the trip ON rather than inheriting it.  This test
@@ -116,11 +120,11 @@ class TestConstructorInjectedHooksFire:
         mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('1', 'blocked')
-        # Yield to the event loop so the ensure_future'd callback can execute.
-        await asyncio.sleep(0)
+        await scheduler.set_task_status('1', TaskStatus.BLOCKED)
 
-        spy.assert_called_once_with(ANY, PauseClass.PARK_STOP)
+        spy.assert_called_once_with(
+            {'blocked_in_window': 1, 'window_secs': 3600.0, 'threshold': 1},
+        )
 
     @pytest.mark.asyncio
     async def test_suppress_blocked_write_consulted(self):
@@ -136,7 +140,7 @@ class TestConstructorInjectedHooksFire:
             config, callbacks=SchedulerCallbacks(suppress_blocked_write=suppress)
         )
 
-        await scheduler.set_task_status('T1', 'blocked')
+        await scheduler.set_task_status('T1', TaskStatus.BLOCKED)
 
         suppress.assert_called_once_with('T1')
         assert len(scheduler._blocked_transitions) == 0, (
@@ -175,9 +179,6 @@ class TestConstructorInjectedHooksFire:
                 enabled=True, skip_threshold=3, idle_secs=100.0,
             ),
         )
-        # Keep fairness parks from installing before the watchdog threshold
-        # (mirrors the isolation trick in TestStarvationWatchdog).
-        config.fairness.skip_threshold = 9999
         scheduler = Scheduler(
             config,
             wall_time_source=lambda: wall[0],
@@ -330,11 +331,12 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         assert scheduler.workflow_cancel_recent('T1') is True
 
     def test_workflow_cancel_recent_false_after_grace_elapses(self):
-        scheduler = Scheduler(OrchestratorConfig())
-        # Tiny grace window so the test doesn't need to sleep 30s.
-        scheduler._RECONCILE_CANCEL_GRACE_S = 0.01
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
         scheduler.note_workflow_cancelled('T1')
-        time.sleep(0.05)
+        clock['t'] = 1029.0
+        assert scheduler.workflow_cancel_recent('T1') is True
+        clock['t'] = 1030.0
         assert scheduler.workflow_cancel_recent('T1') is False
 
     def test_clear_workflow_cancel_makes_it_false_immediately(self):
@@ -360,6 +362,11 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         scheduler.lock_table.try_acquire('T1', ['backend'])
         assert scheduler.is_actively_held('T1') is True
 
+    def test_is_actively_held_true_for_a_keyless_lock_holder(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.lock_table.try_acquire('G', [])
+        assert scheduler.is_actively_held('G') is True
+
     def test_is_actively_held_true_when_only_recent_cancel_stamp(self):
         scheduler = Scheduler(OrchestratorConfig())
         scheduler.note_workflow_cancelled('T1')
@@ -372,6 +379,48 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         scheduler.note_workflow_cancelled('other-cancelled-task')
 
         assert scheduler.is_actively_held('T1') is False
+
+    @staticmethod
+    def _assert_scalar_agrees_with_set(scheduler: Scheduler, *tids: str) -> None:
+        held = scheduler.held_task_ids()
+        for tid in tids:
+            assert scheduler.is_actively_held(tid) is (tid in held)
+
+    def test_held_task_ids_empty_by_default(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.held_task_ids() == frozenset()
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+    def test_held_task_ids_contains_a_dispatched_task(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler._dispatched.add('T1')
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1', 'T2')
+
+    def test_held_task_ids_contains_a_lock_holder_that_was_never_dispatched(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler.lock_table.try_acquire('T1', ['backend'])
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1', 'T2')
+
+    def test_held_task_ids_holds_a_cancelled_task_only_inside_the_grace_window(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_workflow_cancelled('T1')
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+        clock['t'] = 1000.0 + scheduler._RECONCILE_CANCEL_GRACE_S
+        assert scheduler.held_task_ids() == frozenset()
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+    def test_held_task_ids_is_the_union_of_every_form(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler._dispatched.add('dispatched')
+        scheduler.lock_table.try_acquire('locked', ['backend'])
+        scheduler.note_workflow_cancelled('cancelled')
+        assert scheduler.held_task_ids() == frozenset({'dispatched', 'locked', 'cancelled'})
+        self._assert_scalar_agrees_with_set(scheduler, 'dispatched', 'locked', 'cancelled', 'idle')
 
 
 class TestMergePhaseGraceTracking:
@@ -419,22 +468,18 @@ class TestMergePhaseGraceTracking:
         assert scheduler.merge_phase_grace_active(0.0) is False
         assert scheduler.merge_phase_grace_active(-5.0) is False
 
-    def test_grace_auto_expires_past_grace_window(self, monkeypatch):
-        scheduler = Scheduler(OrchestratorConfig())
+    def test_grace_auto_expires_past_grace_window(self):
         clock = {'t': 1000.0}
-        # scheduler.py stamps via ``time.monotonic()`` — patch the shared
-        # module attribute so the stamp and the read use the same fake clock.
-        monkeypatch.setattr(time, 'monotonic', lambda: clock['t'])
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
         scheduler.note_merge_phase_entered('T1')  # stamped at t=1000
         clock['t'] = 1000.0 + 50.0  # 50s elapsed, within a 100s grace
         assert scheduler.merge_phase_grace_active(100.0) is True
         clock['t'] = 1000.0 + 150.0  # 150s elapsed, past a 100s grace
         assert scheduler.merge_phase_grace_active(100.0) is False
 
-    def test_grace_active_if_any_tracked_task_is_fresh(self, monkeypatch):
-        scheduler = Scheduler(OrchestratorConfig())
+    def test_grace_active_if_any_tracked_task_is_fresh(self):
         clock = {'t': 1000.0}
-        monkeypatch.setattr(time, 'monotonic', lambda: clock['t'])
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
         scheduler.note_merge_phase_entered('OLD')  # stamped at t=1000
         clock['t'] = 1000.0 + 500.0
         scheduler.note_merge_phase_entered('FRESH')  # stamped at t=1500
@@ -443,6 +488,53 @@ class TestMergePhaseGraceTracking:
         assert scheduler.merge_phase_grace_active(100.0) is True
         scheduler.clear_merge_phase('FRESH')
         assert scheduler.merge_phase_grace_active(100.0) is False
+
+    def test_merge_phase_ages_empty_when_nothing_stamped(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.merge_phase_ages() == {}
+
+    def test_merge_phase_ages_reports_seconds_since_the_stamp(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0}
+
+    def test_merge_phase_ages_tracks_the_most_recent_stamp(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1200.0
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 100.0}
+
+    def test_merge_phase_ages_drops_a_cleared_task(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        scheduler.clear_merge_phase('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {}
+
+    def test_merge_phase_ages_reports_each_task_independently(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1250.0
+        scheduler.note_merge_phase_entered('T2')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0, 'T2': 50.0}
+
+    def test_merge_phase_ages_returns_a_snapshot(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        ages = scheduler.merge_phase_ages()
+        ages['T1'] = 0.0
+        ages['T9'] = 5.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0}
 
 
 class TestStartupGate:

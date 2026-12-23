@@ -42,12 +42,9 @@ class SpyBackend(FakeArmGraph):
         self._initialize_error = initialize_error
         self.lifecycle: list[tuple[str, dict[str, Any]]] = []
 
-    async def initialize(
-        self, *, skip_maintenance: bool = False, llm_client: Any = None, embedder: Any = None
-    ) -> None:
+    async def initialize(self, *, llm_client: Any = None, embedder: Any = None) -> None:
         self.lifecycle.append((
-            'initialize',
-            {'skip_maintenance': skip_maintenance, 'llm_client': llm_client, 'embedder': embedder},
+            'initialize', {'llm_client': llm_client, 'embedder': embedder},
         ))
         if self._initialize_error is not None:
             raise self._initialize_error
@@ -125,7 +122,6 @@ async def test_with_indices_builds_the_scratch_indices_on_the_audited_client(moc
     (arm_config,) = factory.configs
     assert arm_config.llm.model == spec.model_id
     (_, initialized), (_, ensured), _ = built.lifecycle
-    assert initialized['skip_maintenance'] is True
     assert initialized['llm_client'].model == spec.model_id
     assert ensured == {'group_id': spec.scratch_group_id}
     assert _calls(built)[-1] == 'close'
@@ -224,7 +220,6 @@ async def test_the_embedding_backend_searches_through_the_query_embedder_and_bui
     (built,) = factory.built
     assert _calls(built) == ['initialize', 'close']
     (_, initialized), _ = built.lifecycle
-    assert initialized['skip_maintenance'] is True
     assert initialized['embedder'] is query_embedder
     assert initialized['llm_client'] is None
 

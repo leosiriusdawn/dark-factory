@@ -1,0 +1,24 @@
+{
+  "task_id": "11052",
+  "reason": "esc-11052-2: apply_pending_convictions lapses the conviction of a culprit whose waiter already settled or cancelled it (one added guard), so the request leaves scan and the next pick drops it (PRD 6.4)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/conviction.py",
+      "baseline": 7,
+      "current": 9
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/conviction.py::apply_pending_convictions",
+      "baseline": 3,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6307,
+      "current": 6309
+    }
+  ]
+}

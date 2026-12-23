@@ -29,7 +29,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fused_memory.reconciliation.standing_decision_constants import (
+from shared.agent_identity import AgentKind, describe_agent_kinds, parse_agent_identity
+
+from fused_memory.recon_state.standing_decision_constants import (
     MEM0_KIND_INVESTIGATION_OUTCOME,
     RECORD_KIND_ENTITY_STANDING_DECISION,
     STANDING_DECISION_TTL_DAYS,
@@ -55,12 +57,13 @@ EVIDENCE_TYPE_MEM0 = 'mem0'
 # ---------------------------------------------------------------------------
 
 # An evidence mem0 record counts toward arm 1 only if its ``metadata.agent_id``
-# starts with one of these prefixes. ``claude-interactive`` is the documented
-# interactive/operator agent id (CLAUDE.md write-tagging convention). Agent/stage
-# ids (``reconciliation-stage-*``, ``claude-task-*``) are deliberately NOT
-# human-touched, preserving the under-suppression bias (PRD decision 10). A
-# prefix tuple keeps the allowlist single-source and extensible.
-HUMAN_AUTHORED_AGENT_ID_PREFIXES: tuple[str, ...] = ('claude-interactive',)
+# parses (shared.agent_identity.parse_agent_identity) to one of these kinds.
+# INTERACTIVE is the documented interactive/operator agent id
+# (``claude-interactive``, CLAUDE.md write-tagging convention). Agent/stage kinds
+# (``reconciliation-stage-*``, ``claude-task-*``) are deliberately NOT
+# human-touched, preserving the under-suppression bias (PRD decision 10). The
+# prefixes each kind covers live once, in shared.agent_identity.AGENT_KIND_PREFIXES.
+HUMAN_AUTHORED_KINDS: frozenset[AgentKind] = frozenset({AgentKind.INTERACTIVE})
 
 # ---------------------------------------------------------------------------
 # Arm 2 — independent-investigation predicate (PRD Open Question 2)
@@ -87,7 +90,7 @@ ARM1_KEY = 'human_authored_mem0_evidence'
 ARM2_KEY = 'independent_investigation_outcomes'
 _ARM1_REMEDY = (
     'cite at least one locally-resolvable, human-authored mem0 evidence record '
-    '(agent_id starting with ' + ', '.join(HUMAN_AUTHORED_AGENT_ID_PREFIXES) + ')'
+    '(' + describe_agent_kinds(HUMAN_AUTHORED_KINDS) + ')'
 )
 _ARM2_REMEDY = (
     f'accumulate at least {ARM2_MIN_DISTINCT_RUNS} investigation_outcome mem0 records '
@@ -126,10 +129,8 @@ def _build_rejection(*, arm1_satisfied: bool, arm2_satisfied: bool, arm2_distinc
 
 
 def _is_human_authored(agent_id: Any) -> bool:
-    """True iff *agent_id* is a string starting with a human-authored prefix."""
-    if not isinstance(agent_id, str) or not agent_id:
-        return False
-    return any(agent_id.startswith(prefix) for prefix in HUMAN_AUTHORED_AGENT_ID_PREFIXES)
+    """True iff *agent_id* parses to a human-authored kind."""
+    return parse_agent_identity(agent_id).kind in HUMAN_AUTHORED_KINDS
 
 
 async def resolve_evidence_refs(
@@ -394,8 +395,8 @@ async def write_entity_standing_decision(
 
     # Decision-time edge-count fingerprint — loud-fail (no row) on a sampling
     # error rather than persisting a poisoned count.
-    edges = await memory_service.graphiti.get_valid_edges_for_node(
-        entity_uuid, group_id=project_id
+    edges = await memory_service.valid_edges_for_node(
+        entity_uuid, project_id=project_id
     )
     edge_count_at_decision = len(edges)
 
@@ -478,7 +479,7 @@ async def expire_entity_standing_decision(
     field — ``grounds``, ``decided_at`` (the row's ``created_at``),
     ``edge_count_at_decision``, ``evidence``, and ``expires_at`` — is preserved
     unchanged, so only ``state`` + ``expiry_reason`` transition. *record* is a
-    :class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerRecord`
+    :class:`~fused_memory.recon_state.recon_ledger.ReconLedgerRecord`
     (duck-typed to avoid an import cycle).
     """
     payload = json.loads(record.payload_json)

@@ -29,7 +29,7 @@ injected clock) and measure observed, rather than computed, overlap.
   B2  remote happy-path provenance (runners_seen == {'local','laptop'})
   B3  fail-safe fallback — laptop unavailable, queue never stalls, local used
   B4  verdict parity over a pass/fail corpus via run_verdict_parity
-  B5  drift divergence alarm — dedup'd L1 escalation + quarantine
+  B5  drift divergence alarm — dedup'd L1 escalation, no host benched
   B6  K=2 virtual-clock model — peak in-flight==2, overlapping spans, serialized advance
   B7  per-host warmth guard — enforce_persistent_worktree_serial_lane
   B8  liveness-margin guard — check_merge_liveness_margin
@@ -40,7 +40,7 @@ NOTE on seams (PRD plans/merge-lane-quality-prd.md task γ)
 ---------------------------------------------------------
 Nothing here reaches into the merge lane.  The verify PORT is injected
 (``FakeVerifier``), which is also what the per-land cross-check's local
-trust anchor runs on -- ``_run_post_merge_verify`` builds its ``LocalRunner``
+trust anchor runs on -- ``run_post_merge_verify`` builds its ``LocalRunner``
 with ``run_scoped=verifier.run_scoped``, so the injected port IS that leg's
 verdict and ``verifier.verified`` is the exact cross-check ran/skipped
 signal.  The host-monitor scenarios drive a RUNNING ``MergeLane`` over a real
@@ -56,14 +56,17 @@ import logging
 import math
 import time
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, assert_type
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _gate_fixtures import gated_remote_runner
+from _drift_probes import ReplayProbe
+from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
+from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
+    FakeClock,
     FakeVerifier,
     VerifyScript,
     fails,
@@ -72,6 +75,7 @@ from _merge_lane_fakes import (
     passes,
 )
 from _orch_helpers import PYPROJECT_DEFAULT_TIMEOUT, wait_responsive
+from _verify_host_drive import runner_double
 from test_merge_queue_concurrent_verify import (
     _inject_two_host_allocator,
     _make_branch_with_file,
@@ -79,8 +83,10 @@ from test_merge_queue_concurrent_verify import (
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.fleet_heartbeat import verify_host_benches
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.liveness import (
     PersistentWorktreeConfigError,
     check_merge_liveness_margin,
@@ -93,12 +99,15 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import (
     DriftDetector,
     DriftVerdict,
+    HostAllocator,
     MergeVerifySpec,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
     VerifyRunnerPool,
     run_verdict_parity,
 )
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Module-level builder helpers (mirror test_verify_runner.py pattern)
@@ -152,6 +161,18 @@ class _RecordingEventStore:
         **kw: Any,
     ) -> None:
         self.events.append((event_type, task_id, dict(data or {})))
+
+    def emit_checked(self, event_type: Any, *, data: dict[str, Any] | None = None, **kw: Any) -> bool:
+        self.emit(event_type, data=data, **kw)
+        return True
+
+    def fetch_newest(self, event_type: EventType) -> dict[str, Any] | None:
+        return None
+
+    def fetch_events_after(
+        self, event_types: Collection[EventType], after_id: int, limit: int,
+    ) -> list[dict[str, Any]]:
+        return []
 
     def events_of(self, event_type: Any) -> list[tuple[Any, str | None, dict[str, Any]]]:
         """Return all recorded events matching *event_type*."""
@@ -748,14 +769,14 @@ class TestVerdictParity:
 
 @pytest.mark.asyncio
 class TestDriftDivergenceAlarm:
-    async def test_drift_divergence_escalates_dedup_and_quarantines(self):
-        """B5: local passes / laptop fails → DriftDetector escalates (once) + quarantines.
+    async def test_drift_divergence_escalates_once_and_keeps_the_laptop(self):
+        """B5: local passes / laptop fails → DriftDetector escalates (once), benches nothing.
 
         Checks:
         - First check: DIVERGE + escalated=True + one submit to _FakeEscalationQueue
-          with category=='verify_drift_divergence' + laptop quarantined.
-        - Second check with has_open_l1=True: NO second submit (dedup) but
-          quarantine still holds (INCONCLUSIVE because laptop is quarantined).
+          with category=='verify_drift_divergence'; the laptop stays eligible.
+        - Second check with has_open_l1=True: NO second submit (dedup), and the
+          check still reaches the laptop (DIVERGE again, not INCONCLUSIVE).
         """
         sha = 'sha_drift_b5'
         rec = _RecordingEventStore()
@@ -773,7 +794,7 @@ class TestDriftDivergenceAlarm:
         )
 
         # --- First check → DIVERGE ---
-        result1 = await detector.check(sha, _make_spec())
+        result1 = await detector.check(sha, _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
         assert result1.verdict == DriftVerdict.DIVERGE, (
             f'expected DIVERGE, got {result1.verdict}'
@@ -785,18 +806,18 @@ class TestDriftDivergenceAlarm:
         assert esc_queue.submitted[0].category == 'verify_drift_divergence', (
             f"expected category='verify_drift_divergence', got {esc_queue.submitted[0].category!r}"
         )
-        assert pool.is_quarantined('laptop'), 'laptop must be quarantined after DIVERGE'
+        assert pool.eligible_remote() is laptop_fake, 'a divergence must not bench the laptop'
 
-        # --- Second check with dedup flag set → no second submit, quarantine held ---
+        # --- Second check with dedup flag set → no second submit, laptop reached ---
         esc_queue.open_l1 = True
-        result2 = await detector.check(sha, _make_spec())
+        result2 = await detector.check(sha, _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
-        # Laptop quarantined → eligible_remote()=None → INCONCLUSIVE (no submit path)
-        assert result2.verdict in (DriftVerdict.INCONCLUSIVE, DriftVerdict.DIVERGE)
+        assert result2.verdict == DriftVerdict.DIVERGE, (
+            'the second check must run the laptop leg again, not find no remote'
+        )
         assert len(esc_queue.submitted) == 1, (
             'dedup: second check must NOT submit a second escalation'
         )
-        assert pool.is_quarantined('laptop'), 'quarantine must still hold on second check'
 
 
 # ---------------------------------------------------------------------------
@@ -868,7 +889,7 @@ class TestK2ConcurrencyAndAdvanceOrder:
 def _make_persistent_config(tmp_path: Any) -> OrchestratorConfig:
     """OrchestratorConfig with git.persistent_merge_worktree=True."""
     git = GitConfig(persistent_merge_worktree=True)
-    return OrchestratorConfig(project_root=tmp_path, git=git)
+    return lane_scene_config(tmp_path, git)
 
 
 def _make_liveness_config(
@@ -879,7 +900,7 @@ def _make_liveness_config(
     """OrchestratorConfig with merge_verify_cold_command_timeout_secs set.
 
     Setting both cold-tier fields to the given value ensures
-    _resolve_verify_timeout returns exactly cold_timeout_secs regardless of
+    verify_budget.resolve_verify_timeout returns exactly cold_timeout_secs regardless of
     any bundled defaults.yaml override.
     """
     return OrchestratorConfig(
@@ -918,7 +939,7 @@ class TestStartupGuards:
         )
 
         # num_hosts=1, bound=2 → per_host = ceil(2/1) = 2 > 1 → raises
-        import pytest as _pytest  # noqa: PLC0415
+        import pytest as _pytest
         with _pytest.raises(PersistentWorktreeConfigError):
             enforce_persistent_worktree_serial_lane(
                 cfg_persistent, merge_ahead_bound=2, num_hosts=1
@@ -1040,7 +1061,7 @@ async def run_window_comparison(
         # Call check on every SHA so at least one verdict_parity_ok is emitted.
         # Both runners share no verdict_map → always return True → AGREE.
         for sha in multihost_run.advance_order:
-            await detector.check(sha, _make_spec())
+            await detector.check(sha, _make_spec(), probe=ReplayProbe(multihost_pool, _make_spec()))
 
     drift_escalation_count = len(esc_queue.submitted)
 
@@ -1186,22 +1207,9 @@ _LANE_STOP_TIMEOUT = 30.0
 HOST_CAPSTONE_TEST_TIMEOUT = 600
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repo with a single commit (README.md) on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def host_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -1353,7 +1361,10 @@ class _ShortSleepClock:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def newest_content_mtime(self, root: Path) -> float | None:  # noqa: ARG002
+    async def newest_content_mtime(self, root: Path) -> float | None:
+        return None
+
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
         return None
 
     async def sleep(self, secs: float) -> None:
@@ -1368,6 +1379,9 @@ class _ShortSleepClock:
         # this one method wants production semantics exactly, and delegates
         # rather than restating them.
         return await PRODUCTION_CLOCK.wait_for_any(aws, timeout)
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return PRODUCTION_CLOCK.deadline(secs)
 
 
 _SHORT_SLEEP_CLOCK_IS_A_CLOCK_PORT: ClockPort = _ShortSleepClock()
@@ -1433,7 +1447,7 @@ class _HostEscalationQueue:
     def submit(self, esc: Any) -> None:
         self.submitted.append(esc)
 
-    def get_by_task(self, task_id: str, status: str | None = None, **kw: Any) -> list[Any]:  # noqa: ARG002
+    def get_by_task(self, task_id: str, status: str | None = None, **kw: Any) -> list[Any]:
         return self._open_l1s(task_id)
 
     def resolve(self, esc_id: str, resolution: str, **kw: Any) -> None:
@@ -1973,14 +1987,14 @@ class TestUnreachableHostCapstone:
 
 # ===========================================================================
 # Task 2822 fix (b): per-land cross-check of a remote GREEN in
-# _run_post_merge_verify.  A single remote host's green is re-verified by the
+# run_post_merge_verify.  A single remote host's green is re-verified by the
 # LOCAL trust-anchor before the land.  AGREE -> verdict_parity_ok + proceed;
 # DIVERGE (local FAIL) -> fail-closed (adopt the local FAIL verdict so the land
 # is withheld, quarantine the remote, file a dedup'd blocking escalation);
 # local RunnerUnavailable -> fail-safe (verify_cross_check_inconclusive, TRUST
 # the remote green — never block a land on a local infra hiccup).  Gated by
-# config.verify_cross_check_remote_green (default True, provably inert on main
-# today because runner is always None until Lever C is enabled).
+# config.verify_cross_check_remote_green, opt-in (default False since task
+# 5291), so every test here sets it explicitly.
 #
 # step-7 (RED) / step-8 (GREEN).
 # ===========================================================================
@@ -1990,25 +2004,16 @@ def _xcheck_config(*, project_root: Path, cross_check: bool = True) -> Orchestra
     """OrchestratorConfig with the fix-(b) knob explicit, rooted at the caller's
     sandboxed *project_root* — the cross-check LocalRunner's archive_root and
     the runs.db path both derive from it.
-
-    ``escalate_preexisting_main_break=False`` is the FIRST guard both
-    ``_classify_main_health_red`` and ``_spawn_main_health_probe`` apply
-    (merge_queue.py -- the two share a byte-identical guard block), so a
-    config that declines pre-existing-break classification is the operator
-    knob that keeps the probe out of these tests.  The cross-check verdict
-    itself is unaffected: main-health classification runs only AFTER a
-    failure has been adopted.
     """
-    return OrchestratorConfig(
-        git=GitConfig(main_branch='main'),
-        project_root=project_root,
+    return lane_scene_config(
+        project_root,
+        GitConfig(main_branch='main'),
         verify_cross_check_remote_green=cross_check,
-        escalate_preexisting_main_break=False,
     )
 
 
 def _xcheck_req(config: OrchestratorConfig, *, task_files=('src/foo.py',), worktree=None):
-    """A minimal MergeRequest for _run_post_merge_verify cross-check tests."""
+    """A minimal MergeRequest for run_post_merge_verify cross-check tests."""
     from orchestrator.merge_lane.worker import MergeRequest
 
     loop = asyncio.get_running_loop()
@@ -2047,7 +2052,7 @@ def _xcheck_verifier(*, result=None, raises=None) -> FakeVerifier:
     """The local trust-anchor's verdict, injected as the verify PORT.
 
     The cross-check builds its LocalRunner with
-    ``run_scoped=verifier.run_scoped`` (merge_queue.py::_run_post_merge_verify),
+    ``run_scoped=verifier.run_scoped`` (merge_queue.py::run_post_merge_verify),
     so the injected port IS the local leg: it returns *result*, or raises
     *raises*.  In the REMOTE dispatch path the local-path pool is never built,
     so the ONLY scoped verify is the fix-(b) cross-check trust-anchor — making
@@ -2062,7 +2067,7 @@ def _xcheck_verifier(*, result=None, raises=None) -> FakeVerifier:
 
 @pytest.mark.asyncio
 class TestPerLandCrossCheck:
-    """_run_post_merge_verify cross-checks a remote GREEN against the local
+    """run_post_merge_verify cross-checks a remote GREEN against the local
     trust-anchor before the land (task 2822 fix b).  RED until step-8."""
 
     async def test_diverge_local_fail_withholds_land_quarantines_and_escalates(self, tmp_path):
@@ -2070,7 +2075,7 @@ class TestPerLandCrossCheck:
         halt + BORN-AT-L2 escalation + event (task 2886 fix 3)."""
         from unittest.mock import Mock
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2084,7 +2089,7 @@ class TestPerLandCrossCheck:
         halt_hook = Mock()
 
         verifier = _xcheck_verifier(result=local_fail)
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2092,7 +2097,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha01',
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             halt_hook=halt_hook,
             verifier=verifier,
         )
@@ -2136,7 +2141,7 @@ class TestPerLandCrossCheck:
         one flaky local verify cannot block every merge lane fleet-wide)."""
         from unittest.mock import Mock
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2152,7 +2157,7 @@ class TestPerLandCrossCheck:
         halt_hook = Mock()
 
         verifier = _xcheck_verifier(result=local_infra_fail)
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2160,7 +2165,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha07',
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             halt_hook=halt_hook,
             verifier=verifier,
         )
@@ -2192,7 +2197,7 @@ class TestPerLandCrossCheck:
         """fix 3 ordering: the synchronous halt MUST precede the escalation submit and the
         blocked return, so no FURTHER adoption can occur before a human looks."""
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2214,7 +2219,7 @@ class TestPerLandCrossCheck:
             order.append('halt')
 
         verifier = _xcheck_verifier(result=_make_result(False))
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2222,7 +2227,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha0h',
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             halt_hook=halt_hook,
             verifier=verifier,
         )
@@ -2237,7 +2242,7 @@ class TestPerLandCrossCheck:
         """fix 3 None-safety: non-production callers omit halt_hook (default None) — the
         divergence still withholds the land + files a born-at-L2 escalation, no crash."""
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2249,7 +2254,7 @@ class TestPerLandCrossCheck:
         quarantine: set[str] = set()
 
         verifier = _xcheck_verifier(result=_make_result(False))
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2257,7 +2262,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha0n',
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             # halt_hook omitted -> None default (byte-identical non-production callers)
             verifier=verifier,
         )
@@ -2271,7 +2276,7 @@ class TestPerLandCrossCheck:
     async def test_agree_local_pass_proceeds_and_emits_verdict_parity_ok(self, tmp_path):
         """knob ON, remote PASS + local PASS -> proceeds (None) + verdict_parity_ok."""
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2283,7 +2288,7 @@ class TestPerLandCrossCheck:
         quarantine: set[str] = set()
 
         verifier = _xcheck_verifier(result=_make_result(True))
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2291,7 +2296,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha02',
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2304,7 +2309,7 @@ class TestPerLandCrossCheck:
     async def test_knob_off_never_constructs_local_runner_byte_identical(self, tmp_path):
         """knob OFF -> the local cross-check runner is NEVER constructed (byte-identical)."""
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=False)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2316,7 +2321,7 @@ class TestPerLandCrossCheck:
         quarantine: set[str] = set()
 
         verifier = _xcheck_verifier(result=_make_result(False))
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2324,7 +2329,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha03',
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2338,7 +2343,7 @@ class TestPerLandCrossCheck:
     async def test_local_runner_unavailable_is_inconclusive_and_trusts_remote(self, tmp_path):
         """knob ON, local cross-check raises RunnerUnavailable -> inconclusive + trust remote green."""
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2350,7 +2355,7 @@ class TestPerLandCrossCheck:
         quarantine: set[str] = set()
 
         verifier = _xcheck_verifier(raises=RunnerUnavailable('laptop closed'))
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2358,7 +2363,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha04',
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2370,7 +2375,7 @@ class TestPerLandCrossCheck:
     async def test_trivial_remote_pass_skips_cross_check(self, tmp_path):
         """knob ON, remote returns a TRIVIAL pass -> cross-check SKIPPED (no suite ran to compare)."""
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2386,7 +2391,7 @@ class TestPerLandCrossCheck:
         quarantine: set[str] = set()
 
         verifier = _xcheck_verifier(result=_make_result(False))
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2394,7 +2399,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha05',
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2408,7 +2413,7 @@ class TestPerLandCrossCheck:
     async def test_local_dispatch_path_skips_cross_check_entirely(self, tmp_path):
         """runner is None (local dispatch): the cross-check branch never runs."""
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2421,7 +2426,7 @@ class TestPerLandCrossCheck:
         # Real local-path pool whose scoped verify is the injected port,
         # returning PASS — no cross-check side effects.
         verifier = _xcheck_verifier(result=_make_result(True))
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2429,7 +2434,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha06',
             runner=None,  # LOCAL dispatch
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2439,6 +2444,48 @@ class TestPerLandCrossCheck:
         assert not es.events_of(EventType.verify_cross_check_mismatch)
         assert not es.events_of(EventType.verify_cross_check_inconclusive)
         assert not es.events_of(EventType.verdict_parity_ok)
+
+
+@pytest.mark.asyncio
+class TestCrossCheckDivergenceOutlivesAnRuBench:
+    """A cross-check DIVERGE on a host already RU-benched is never lifted by a reprobe (task 5291)."""
+
+    async def test_an_ru_benched_host_that_diverges_stays_out_after_a_healthy_sweep(
+        self, tmp_path,
+    ):
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+
+        clock = FakeClock()
+        remote = runner_double('laptop', is_local=False, result=_make_result(True))
+        remote.probe_clean = AsyncMock(return_value=True)
+        alloc: HostAllocator | None = None
+        hq = HostQuarantine(
+            clock=clock, allocator=lambda: alloc, event_store=lambda: None,
+            escalation_queue=lambda: None, deployed_sha=TEST_DEPLOYED_SHA,
+        )
+        alloc = hq.allocator_over([remote])
+        hq.bench('laptop', RunnerUnavailable('ssh down'))
+
+        config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
+        outcome = await run_post_merge_verify(
+            _xcheck_git_ops(), _xcheck_req(config, worktree=tmp_path), tmp_path,
+            timeouts={}, enospc_retries={},
+            max_timeouts=2, max_enospc=1,
+            merge_sha='mergesha01',
+            runner=remote,
+            escalation_queue=_FakeEscalationQueue(),
+            quarantine_divergent=hq.quarantine_divergent,
+            halt_hook=MagicMock(),
+            verifier=_xcheck_verifier(result=_make_result(False)),
+        )
+        assert outcome is not None and outcome.status == 'blocked'
+
+        clock.time += 120.0
+        await hq.sweep(clock.now())
+
+        assert hq.is_quarantined('laptop')
+        assert alloc.acquire_remote() is None
+        remote.health.assert_not_awaited()
 
 
 # ===========================================================================
@@ -2451,7 +2498,7 @@ class TestPerLandCrossCheck:
 #   (c) a passing remote verify is archived with SCOPE + RESULT + TIMING.
 #   (b) a remote FALSE-GREEN (remote PASS while the LOCAL trust-anchor FAILs)
 #       does NOT land — driven through the real SpeculativeMergeWorker
-#       ._run_inflight_verify -> _run_post_merge_verify caller, proving the
+#       ._run_inflight_verify -> run_post_merge_verify caller, proving the
 #       event_store / escalation_queue / by-reference quarantine set all reach
 #       the cross-check.
 # ===========================================================================
@@ -2476,9 +2523,9 @@ class TestTwoHostFalseGreenCapstone:
         )
 
         # Dispatching host runs the FULL merge-gate profile.
-        full_config = OrchestratorConfig(
-            git=GitConfig(main_branch='main'),
-            project_root=tmp_path,
+        full_config = lane_scene_config(
+            tmp_path,
+            GitConfig(main_branch='main'),
             merge_verify_workspace=True,
             merge_verify_breadth='full',
         )
@@ -2511,7 +2558,10 @@ class TestTwoHostFalseGreenCapstone:
         result = await runner.run_merge_verify(
             'mergesha_cap', spec, task_id='2822', archive_root=tmp_path,
         )
-        assert result == pass_result
+        # The verdict is unchanged; archive_log_paths names the pass-summary
+        # archived below (task 8927).
+        assert replace(result, archive_log_paths=[]) == pass_result
+        assert [Path(path).parent for path in result.archive_log_paths] == [tmp_path / '2822']
 
         # fix (a), transport half: the shipped ssh payload carries the full profile.
         ssh_argvs = [a for a in captured_argvs if a and a[0] == 'ssh']
@@ -2563,6 +2613,40 @@ class TestTwoHostFalseGreenCapstone:
             'the effective remote config breadth must be overridden to full by the spec'
         )
 
+    @staticmethod
+    def _diverging_verifier(prefix: str, anchor_gate: asyncio.Event) -> FakeVerifier:
+        """A verifier whose ``<prefix>-a`` anchor parks and whose ``<prefix>-b`` FAILs.
+
+        The parked anchor keeps the local slot busy so ``<prefix>-b`` is
+        dispatched to the laptop; ``<prefix>-b`` is the cross-check's own local
+        trust anchor, and it is the leg that disagrees with the remote PASS.
+        """
+        return FakeVerifier(scripts={
+            f'{prefix}-a': VerifyScript(result=passes().result, release=anchor_gate),
+            f'{prefix}-b': VerifyScript(result=_make_result(False)),
+        })
+
+    @staticmethod
+    async def _diverge_the_laptop(queue, git_ops, config, verifier, events, prefix: str):
+        """Submit the parked anchor, then the request the laptop false-greens.
+
+        Returns both requests once the cross-check has concluded divergence
+        (its ``verify_cross_check_mismatch`` event is recorded).  The anchor
+        stays parked: the caller releases its gate.
+        """
+        req_a = await _submitted(git_ops, config, f'{prefix}-a', f'{prefix}_a.py', 'a = 1\n')
+        await queue.put(req_a)
+        await _until(
+            lambda: f'{prefix}-a' in verifier.verified, what="the anchor's verify to enter",
+        )
+        req_b = await _submitted(git_ops, config, f'{prefix}-b', f'{prefix}_b.py', 'b = 2\n')
+        await queue.put(req_b)
+        await _until(
+            lambda: bool(events.events_of(EventType.verify_cross_check_mismatch)),
+            what='the cross-check to conclude divergence',
+        )
+        return req_a, req_b
+
     async def test_b_false_green_is_withheld_quarantined_and_halts_the_lane(
         self, host_git_ops: GitOps, host_config: OrchestratorConfig,
     ) -> None:
@@ -2577,13 +2661,7 @@ class TestTwoHostFalseGreenCapstone:
         CAS-advance).
         """
         anchor_gate = asyncio.Event()
-        verifier = FakeVerifier(scripts={
-            # The parked anchor keeps the local slot busy so 'fg-b' is dispatched
-            # to the laptop; 'fg-b' is the cross-check's own local trust anchor,
-            # and it is the leg that disagrees.
-            'fg-a': VerifyScript(result=passes().result, release=anchor_gate),
-            'fg-b': VerifyScript(result=_make_result(False)),
-        })
+        verifier = self._diverging_verifier('fg', anchor_gate)
         escalations = _HostEscalationQueue()
         events = _RecordingEventStore()
         laptop = _FlakyRemoteRunner(reachable=True)
@@ -2592,14 +2670,8 @@ class TestTwoHostFalseGreenCapstone:
             host_git_ops, host_config, laptop,
             verifier=verifier, escalation_queue=escalations, event_store=events,
         ) as (lane, queue):
-            req_a = await _submitted(host_git_ops, host_config, 'fg-a', 'fg_a.py', 'a = 1\n')
-            await queue.put(req_a)
-            await _until(lambda: 'fg-a' in verifier.verified, what="the anchor's verify to enter")
-            req_b = await _submitted(host_git_ops, host_config, 'fg-b', 'fg_b.py', 'b = 2\n')
-            await queue.put(req_b)
-            await _until(
-                lambda: bool(events.events_of(EventType.verify_cross_check_mismatch)),
-                what='the cross-check to conclude divergence',
+            _, req_b = await self._diverge_the_laptop(
+                queue, host_git_ops, host_config, verifier, events, 'fg',
             )
 
             # (b5) the divergence halted the lane SYNCHRONOUSLY -- observable
@@ -2635,6 +2707,56 @@ class TestTwoHostFalseGreenCapstone:
         assert 'fg_b.py' not in main_files, (
             'the branch behind a remote false-green must never reach main'
         )
+
+    async def test_d_an_operator_clear_readmits_a_divergence_bench_and_drops_its_reason(
+        self, host_git_ops: GitOps, host_config: OrchestratorConfig,
+    ) -> None:
+        """(d) a divergence bench says why and since when, and the operator clear reports it.
+
+        The production cross-check benches the laptop as in test_b.  Its
+        snapshot row, and the fleet heartbeat's reading of the same rows,
+        carry the bench's reason and time (task 7267).  The worker's
+        ``clear_host_quarantine`` -- the entry ``Harness.clear_verify_host_quarantine``
+        and so the escalation tool delegate to -- readmits it, reports the
+        bench it cleared, and drops the stored reason.
+        """
+        anchor_gate = asyncio.Event()
+        verifier = self._diverging_verifier('dc', anchor_gate)
+        events = _RecordingEventStore()
+
+        async with _lane_with_remote(
+            host_git_ops, host_config, _FlakyRemoteRunner(reachable=True),
+            verifier=verifier, escalation_queue=_HostEscalationQueue(), event_store=events,
+        ) as (lane, queue):
+            await self._diverge_the_laptop(
+                queue, host_git_ops, host_config, verifier, events, 'dc',
+            )
+            [(_, _, mismatch)] = events.events_of(EventType.verify_cross_check_mismatch)
+
+            row = _host_row(lane, 'leo-laptop')
+            assert row['quarantine_class'] == 'divergence', row
+            local_category = f"local_category={mismatch['local_category']!r}"
+            for fact in ('dc-b', mismatch['merge_sha'], local_category):
+                assert fact in row['reason'], (fact, row)
+            assert isinstance(row['unavailable_since'], float), row
+            assert (row['streak'], row['kind']) == (None, None), row
+            assert {
+                'host': 'leo-laptop', 'quarantine_class': 'divergence', 'kind': None,
+                'reason': row['reason'], 'unavailable_since': row['unavailable_since'],
+            } in verify_host_benches(lane.snapshot()['hosts'])
+
+            outcome = await lane.clear_host_quarantine('leo-laptop')
+
+            assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'divergence')
+            assert outcome['bench_reason'] == row['reason']
+            assert outcome['benched_since'] == row['unavailable_since']
+            cleared = _host_row(lane, 'leo-laptop')
+            assert cleared['quarantined'] is False, cleared
+            assert (cleared['reason'], cleared['unavailable_since']) == (None, None), cleared
+            again = await lane.clear_host_quarantine('leo-laptop')
+            assert (again['cleared'], again['bench_reason']) == (False, None), again
+
+            anchor_gate.set()
 
 
 # ===========================================================================
@@ -2676,7 +2798,7 @@ class TestIndeterminateLocalLegDoesNotVeto:
     parent test a second time for zero added coverage.  The claim that the
     task-2822 fail-CLOSED contract still holds alongside the new arm is
     pinned by this class's OWN controls below, which drive the same
-    `_run_post_merge_verify` callee through `_drive`.
+    `run_post_merge_verify` callee through `_drive`.
     """
 
     @staticmethod
@@ -2695,7 +2817,7 @@ class TestIndeterminateLocalLegDoesNotVeto:
         "not recorded" case drivable.
         """
 
-        from orchestrator.merge_lane.worker import _run_post_merge_verify
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
         req = _xcheck_req(config, worktree=tmp_path)
@@ -2716,7 +2838,7 @@ class TestIndeterminateLocalLegDoesNotVeto:
         quarantine: set[str] = set()
 
         verifier = _xcheck_verifier(result=local_fail)
-        outcome = await _run_post_merge_verify(
+        outcome = await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
@@ -2724,7 +2846,7 @@ class TestIndeterminateLocalLegDoesNotVeto:
             merge_sha=merge_sha,
             runner=remote,
             escalation_queue=eq,
-            quarantine=quarantine,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
         return outcome, git_ops, eq, es, quarantine, verifier

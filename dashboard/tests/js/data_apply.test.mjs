@@ -25,7 +25,9 @@ const EXPECTED_ENDPOINT_KEYS = [
   'CURATOR_STATE', 'ESCALATIONS', 'ESCALATION_ANALYTICS', 'INVARIANTS',
   'MEMORY_EVALS', 'MEMORY_OPS', 'MEMORY_STATUS',
   'MERGE_QUEUE', 'ORCHESTRATORS', 'ORCHESTRATORS_SPARK', 'PERFORMANCE',
-  'PERFORMANCE_LISTING', 'PROJECTS', 'RECON_STATE', 'SCHEDULER', 'TASKS_COUNT_UNKNOWN_PROJECTS',
+  'PERFORMANCE_LISTING', 'PRD_CONTENTION', 'PRD_VIEW', 'PROJECTS',
+  'RECON_STATE', 'REFERENT_SOURCE_COUNTS', 'SCHEDULER',
+  'TASKS_COUNT_STALE_PROJECTS', 'TASKS_COUNT_UNKNOWN_PROJECTS',
   'TASKS_DEGRADED_PROJECTS', 'TASKS_OFFLINE', 'TASKS_OFFLINE_PROJECTS',
   'TASKS_PROJECT_COUNT', 'TASKS_SNAPSHOT',
 ];
@@ -281,4 +283,73 @@ test('datumFor: unknown before the first apply, the stored Datum after', () => {
 
   api.applyKey(SYNTHETIC_DATUM_KEY, SERVED_DATUM, DATUM_SPEC, { servedAt: 'S', receivedAt: 7 });
   assert.equal(api.datumFor(SYNTHETIC_DATUM_KEY), win.DF_DATA[SYNTHETIC_DATUM_KEY]);
+});
+
+// ---------------------------------------------------------------------------
+// /scheduler serves a compact SCHEDULER (data/scheduler_wire.py::
+// compact_scheduler); its registry row expands it on arrival, so DF_DATA holds
+// the shape every scheduler reader expects.
+// ---------------------------------------------------------------------------
+
+const SCHEDULER_PATH = '/api/v2/dashboard/scheduler';
+
+function compactSchedulerBody({ lockIx = [1, 0] } = {}) {
+  return {
+    SCHEDULER: {
+      rows: [{ task_id: '7', title: 'seven', lock_ix: lockIx, project: 'alpha' }],
+      modules: [{ path_ix: 1, contention: 1, project: 'alpha' }],
+      pin_queue: [{ task_id: '7', order: 0, project: 'alpha' }],
+      paths: ['src/a', 'src/b'],
+      project_roots: { alpha: '/srv/alpha' },
+      row_defaults: { skip_count: 0, pinned: false, lock_ix: [] },
+      module_defaults: { holders: [], holder: null, contention: 0 },
+      events_by_task: {},
+      snapshot_at: null,
+      offline: false,
+      offline_projects: [],
+      paused: false,
+      paused_projects: [],
+    },
+  };
+}
+
+function refreshScheduler(api, body) {
+  const deps = { fetchImpl: () => Promise.resolve({ ok: true, json: async () => body }), now: () => 0 };
+  return api.refreshOne(SCHEDULER_PATH, api.endpointsFor('24h')[SCHEDULER_PATH], api.createPollState(), deps);
+}
+
+test('registry: /scheduler\'s compact SCHEDULER lands in DF_DATA expanded', async () => {
+  const { api, window: win } = loadDataJs();
+
+  assert.equal(await refreshScheduler(api, compactSchedulerBody()), 'applied');
+
+  const scheduler = win.DF_DATA.SCHEDULER;
+  assert.deepEqual(scheduler.rows, [{
+    skip_count: 0, pinned: false, task_id: '7', title: 'seven', project: 'alpha',
+    lock_set: ['src/b', 'src/a'], project_root: '/srv/alpha',
+  }]);
+  assert.deepEqual(scheduler.modules, [{ holders: [], holder: null, contention: 1, project: 'alpha', path: 'src/b' }]);
+  assert.deepEqual(scheduler.pin_queue, [{ task_id: '7', order: 0, project: 'alpha', project_root: '/srv/alpha' }]);
+  for (const table of ['paths', 'project_roots', 'row_defaults', 'module_defaults']) {
+    assert.ok(!(table in scheduler), `DF_DATA.SCHEDULER still carries the wire's ${table}`);
+  }
+  assert.equal(win.DF_DATA.__loaded.SCHEDULER, true);
+});
+
+test('registry: a /scheduler body that cannot be expanded is refused, the prior SCHEDULER kept', async () => {
+  const { api, window: win } = loadDataJs();
+  await refreshScheduler(api, compactSchedulerBody());
+  const prior = win.DF_DATA.SCHEDULER;
+
+  let outcome;
+  const calls = await warningsFrom(async () => {
+    outcome = await refreshScheduler(api, compactSchedulerBody({ lockIx: [5] }));
+  });
+
+  assert.equal(outcome, 'failed');
+  assert.equal(win.DF_DATA.SCHEDULER, prior, 'a refused body must leave the prior SCHEDULER in place');
+  assert.ok(
+    calls.some(args => args[0] === 'DF_DATA fetch failed' && args[1] === SCHEDULER_PATH),
+    'a refused body must warn, naming the endpoint',
+  );
 });

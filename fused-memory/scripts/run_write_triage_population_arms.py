@@ -57,11 +57,11 @@ import time
 import types
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import openai
+from shared.safe_io import write_staged_texts
 
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
@@ -93,9 +93,12 @@ _SCRIPTS = Path(__file__).resolve().parent
 _PACKAGE_ROOT = _SCRIPTS.parent
 
 
-_freeze = load_script(
-    _SCRIPTS / 'freeze_write_triage_population.py', 'freeze_write_triage_population',
-)
+if TYPE_CHECKING:
+    import freeze_write_triage_population as _freeze
+else:
+    _freeze = load_script(
+        _SCRIPTS / 'freeze_write_triage_population.py', 'freeze_write_triage_population',
+    )
 _wording = load_script(_SCRIPTS / 'write_triage_judge_wording.py', 'write_triage_judge_wording')
 _scorer = load_script(_SCRIPTS / 'score_write_triage_pairs.py', 'score_write_triage_pairs')
 _calibrate = load_script(_SCRIPTS / 'calibrate_write_triage.py', 'calibrate_write_triage')
@@ -142,13 +145,7 @@ ARMS: tuple[Arm, ...] = (
 )
 
 
-class Slates(StrEnum):
-    """Which slate a write is judged on."""
-
-    #: The slate as frozen 2026-10-05, records created after the write included (π).
-    FROZEN = 'frozen'
-    #: Only records created strictly before the write, band re-decided (π2, PRD §12 D19).
-    WRITE_TIME = 'write-time'
+Slates = _freeze.Slates
 
 
 #: π2's arms (PRD §12.4): the flip-decision arms at width 5; sol:low@20 is over budget.
@@ -1155,7 +1152,7 @@ def read_rated_source(path: Path) -> tuple[frozenset[tuple[str, str]], dict[str,
 # --- CLI -----------------------------------------------------------------------
 
 def _command_run(args: argparse.Namespace) -> int:
-    from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
+    from fused_memory.config.schema import FusedMemoryConfig
 
     snapshot, snapshot_sha256 = _freeze.load_snapshot(args.snapshot)
     requested = set(args.arms or [arm.name for arm in ARMS_OF[args.slates]])
@@ -1192,22 +1189,6 @@ def _fixture_reports(values: Sequence[str]) -> dict[str, dict[str, Any]] | None:
     return reports
 
 
-def _write_staged(bodies: Mapping[Path, str]) -> None:
-    """Write every body beside its path before moving any into place.
-
-    A body that cannot be written therefore replaces none of the files.
-    """
-    staged = {Path(path): Path(path).with_name(f'{Path(path).name}.tmp') for path in bodies}
-    try:
-        for path, body in bodies.items():
-            staged[Path(path)].write_text(body, encoding='utf-8')
-        for path, temporary in staged.items():
-            os.replace(temporary, path)
-    finally:
-        for temporary in staged.values():
-            temporary.unlink(missing_ok=True)
-
-
 def _jsonl_body(rows: Iterable[Mapping[str, Any]]) -> str:
     return ''.join(json.dumps(row, sort_keys=True, ensure_ascii=False) + '\n' for row in rows)
 
@@ -1233,7 +1214,7 @@ def _command_publish(args: argparse.Namespace) -> int:
             **stats, 'path': repo_relative(args.pairs_out), 'sha256': _sha256(pairs_body),
         },
     )
-    _write_staged({args.pairs_out: pairs_body, args.population_out: _json_body(artifact)})
+    write_staged_texts({args.pairs_out: pairs_body, args.population_out: _json_body(artifact)})
     print(json.dumps({
         'population_out': str(args.population_out), 'pairs_out': str(args.pairs_out),
         'n_judge_band': artifact['population']['n_judge_band'],
@@ -1260,7 +1241,7 @@ def _command_publish_write_time(args: argparse.Namespace) -> int:
             'already_rated': [record for _, record in sources],
         },
     )
-    _write_staged({args.pairs_out: pairs_body, args.population_out: _json_body(artifact)})
+    write_staged_texts({args.pairs_out: pairs_body, args.population_out: _json_body(artifact)})
     population = artifact['population']
     print(json.dumps({
         'population_out': str(args.population_out), 'pairs_out': str(args.pairs_out),

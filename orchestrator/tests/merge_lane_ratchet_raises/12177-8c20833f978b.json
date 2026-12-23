@@ -1,0 +1,48 @@
+{
+  "task_id": "12177",
+  "reason": "net-additive shutdown guards: both merge-worker loops exit on stop() instead of blocking on a queue whose sentinel stop()'s re-drain discarded; the verifier loop resolves its post-stop redispatch park; regression tests shrink _shutdown_timeout",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1525,
+      "current": 1529
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_acquire_next_request",
+      "baseline": 9,
+      "current": 11
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_run_verifier_loop",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_verifier_loop",
+      "baseline": 191,
+      "current": 192
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_dispatch_fill_redispatch.py",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5836,
+      "current": 5840
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6151,
+      "current": 6152
+    }
+  ]
+}

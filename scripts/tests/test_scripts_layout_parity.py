@@ -14,14 +14,18 @@ from types import ModuleType
 
 import census_tagger_debris
 import merge_lane_throughput
+import orchestrator_projects
+import pytest
 import suite_census_evidence
 import sweep_toolcall_markup
 import task_event_timeline
-from orchestrator.session_registry import normalize_escalations_dir
+from shared.session.decisions import normalize_escalations_dir
 from sitting import fleet_state, inventory
 from suite_census_fixtures import flake_db, git_tree
 
 from shared import project_layout
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 
@@ -40,7 +44,11 @@ def test_fleet_state_measures_landings_and_spend_from_the_layouts_runs_db(tmp_pa
     root.mkdir()
     now = datetime(2026, 10, 1, tzinfo=UTC)
 
-    states = fleet_state.measure_projects([root], {}, window=fleet_state.Window.trailing(now, days=1), now=now)
+    units = fleet_state.OrchestratorUnits(
+        scan=orchestrator_projects.UnitScan(roots={}, problems=()), active_state=lambda _unit: 'inactive')
+
+    states = fleet_state.measure_projects([root], {}, window=fleet_state.Window.trailing(now, days=1), now=now,
+                                          units=units)
 
     (state,) = states.values()
     assert state.landed.source == state.spend.source == str(project_layout.runs_db(root))
@@ -102,6 +110,17 @@ def test_sitting_inventorys_orchestrator_queue_is_the_layouts(tmp_path):
     )
 
 
+def test_sitting_inventorys_recon_queue_is_the_layouts(tmp_path):
+    root = tmp_path / 'proj'
+    recon = project_layout.reconciliation_escalation_queue_dir(root)
+
+    relpath = Path(project_layout.RECONCILIATION_ESCALATION_QUEUE_RELPATH)
+    assert inventory.QUEUE_TAGS[relpath] == inventory.RECON_QUEUE_TAG
+    assert inventory.queue_tag(str(recon)) == inventory.RECON_QUEUE_TAG
+    assert inventory.queue_project_root(str(recon)) == root
+    assert normalize_escalations_dir(recon) in fleet_state.project_queue_dirs(root)
+
+
 def test_sweep_enumerates_records_in_the_layouts_queue_and_not_a_sibling(tmp_path):
     root = tmp_path / 'proj'
     record = project_layout.escalation_queue_dir(root) / 'esc-1-1.json'
@@ -129,3 +148,14 @@ def test_member_chain_sweep_finds_each_projects_layout_queue(tmp_path, monkeypat
     found = _load_hyphenated('member-chain-sweep').default_queues()
 
     assert [q for q in found if q.startswith(str(src))] == sorted(str(q) for q in queues)
+
+
+def test_member_chain_sweep_adds_the_layouts_recon_queue(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    recon = tmp_path / 'recon-queue'
+    recon.mkdir()
+    # ABSOLUTE, so default_project_root() / <relpath> is the tmp queue itself:
+    # a sweep that delegates finds it, one spelling the literal cannot.
+    monkeypatch.setattr(project_layout, 'RECONCILIATION_ESCALATION_QUEUE_RELPATH', str(recon))
+
+    assert _load_hyphenated('member-chain-sweep').default_queues() == [str(recon)]

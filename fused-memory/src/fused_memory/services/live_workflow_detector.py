@@ -77,8 +77,11 @@ has all three signals False, so recon still escalates it.
 
 **Pending deterministic pure gates (task 3751).** A third bare-orchestrator-lock
 false positive affects **pending** deterministic tasks of the PURE-GATE shape —
-``always_escalates`` truthy AND ``before_done`` absent (see
-:func:`is_pure_gate_metadata`).  ``DeterministicRunner`` dispatches such a task
+``always_escalates is True`` AND no truthy ``before_done``
+(``shared/src/shared/gate_declaration.py::GateDeclaration.is_pure_human_gate``),
+the same fields ``DeterministicRunner`` itself branches on
+(orchestrator/src/orchestrator/deterministic_runner.py section 3).
+``DeterministicRunner`` dispatches such a task
 through section 3 only: file one born-at-L2 escalation (deduped), stamp
 ``metadata.gate_escalated_at``, set status ``blocked``.  No script, no systemd,
 no ``git_ops`` — and, like every deterministic task, no worktree/branch ever.
@@ -89,8 +92,8 @@ pure_gate`` (rule 5 of :func:`_orchestrator_signal_ineligible`), with
 ``pure_gate`` passed in by the callers that hold the task's metadata.
 
 This is deliberately NOT a wholesale addition of ``'pending'`` to
-``ORCH_LIVE_INELIGIBLE_STATUSES``.  Beyond breaking every ordinary pending task
-(which is dispatch-eligible), it would race deterministic tasks that DO carry a
+``ORCH_LIVE_INELIGIBLE_STATUSES``.  Beyond breaking every dispatch-eligible
+pending task, it would race deterministic tasks that DO carry a
 ``before_done``: ``Harness._run_deterministic_slot`` never flips a deterministic
 task to ``'in-progress'`` before invoking the runner, so such a task stays
 ``'pending'`` for the whole duration of a blocking deploy/predicate script plus
@@ -99,13 +102,46 @@ work with zero git evidence to reveal it.  Restricting the exemption to the
 pure-gate subclass keeps it exactly as wide as the class of tasks that provably
 perform no side effects the bare lock could be evidence of (a short
 escalate-then-block write window does remain even for a pure gate — accepted
-residual risk, documented on :func:`is_pure_gate_metadata`).  Confirmed
+residual risk, documented below).  Confirmed
 incident: dark_factory task **3845** (a
 pending ``always_escalates`` deterministic gate with no ``before_done``, verified
 by direct ``get_task`` read) stalled 3+ consecutive reconciliation cycles (runs
 0e98f0ac, f112de8), listed in Stage 2's Live-Workflow Signals with ONLY the bare
 ``orchestrator`` signal, which permanently blocked its recon disposition; tasks
 3741/3749 were earlier observed instances of the same shape.
+
+That is a claim about EVIDENCE, not a claim that a pure gate is never
+mid-execution. A pending pure gate IS dispatch-eligible, and
+``Harness._run_deterministic_slot`` re-reads its status only once, at dispatch
+(task 2983's double-dispatch guard); the task stays ``'pending'`` for the whole
+runner call. A short write window therefore remains between the runner's
+escalation filing and its trailing ``set_task_status(task_id, 'blocked')``, and
+that trailing write does NOT re-check status first — so a recon-stage terminal
+write landing inside the window would be clobbered (the task resurrected out of
+``cancelled`` into ``blocked``, with an L2 gate escalation standing for a task
+recon just disposed of). Accepted residual risk: the window spans three writes
+with no blocking work between them, and rule 2 (task 2067) already accepts a
+comparable one for blocked deterministic tasks. There is no backstop guard in
+``DeterministicRunner`` today; hardening that trailing write is filed as a
+follow-up (ticket ``tkt_0RS7FXG7C9W0RSTP9FBWK61V5Y``, from task 3751).
+
+A truthy ``before_done`` deliberately DISQUALIFIES the shape: that path runs a
+blocking deploy/predicate script plus systemd inspection and fresh-PID
+verification while the task's status is still ``'pending'``, and has no git
+evidence to reveal that it is running, so the orchestrator lock is the only
+signal protecting it from a recon race. Callers classify a non-``Mapping``
+metadata blob as no declaration (``pure_gate=False``), which leaves the task
+live.
+
+**Pending normal tasks awaiting a dependency (task 8330).** For an unclaimed
+pending task awaiting an unmet dependency, rule 6 of
+:func:`_orchestrator_signal_ineligible` drops the bare project lock, keyed on the
+caller's :func:`is_unclaimed_awaiting_dependency` verdict. The scheduler can
+still start such a task on a sealed dependency (task 12586), so the caller,
+``recon_write_policy.check``, forwards the verdict only for a terminal write,
+which a racing dispatch write cannot overwrite.
+Confirmed incident: reify tasks 8155-8165, held live by the bare lock
+alone through recon runs 1171aa98 and 276cb3b7.
 
 **Reaped worktrees and bare branches (task 2767, reify#5245).** A worktree
 entry in ``git worktree list --porcelain`` marked ``prunable`` (its directory
@@ -126,7 +162,7 @@ orchestrator lock. Both gates are fail-safe TOWARD live: a missing branch, a
 subprocess error, or an unparseable ``rev-list`` count never marks a worktree
 prunable or a branch bare — only positive evidence does.
 
-**In-progress corroboration gate (task 2963).** The three rules above force
+**In-progress corroboration gate (task 2963).** The rules above force
 the *project-wide* ``orchestrator_live`` signal False for statuses/task_kinds
 where the bare lock is not per-task evidence. A separate, orthogonal failure
 mode remains for **in-progress** tasks after a fleet redeploy: the redeploy
@@ -161,10 +197,10 @@ POSITIVE evidence: a LIVE (non-prunable) worktree is registered for
 own beyond ``base_branch`` (``git rev-list --count <base_branch>..<branch> >
 0`` — a bare branch's tip is just the base-branch commit, not task work); and
 the branch's newest commit is older than *max_worktree_age_hours* (default:
-168 h / 7 days — unlike *max_commit_age_hours*, this default is ON, since no
-production caller overrides it, so the signal must default on to ever
-resolve without caller wiring). Passing ``None`` or any non-positive value
-disables the check entirely. When ``worktree_stale`` is True AND
+168 h / 7 days, and ON, unlike *max_commit_age_hours*). Every production
+caller passes ``reconciliation.live_workflow_max_worktree_age_hours``, whose
+default this is. Passing ``None`` or any non-positive value disables the
+check entirely. When ``worktree_stale`` is True AND
 ``orchestrator_live`` is False AND the caller has not supplied
 ``corroborated=True``, ``is_live`` is downgraded to False and the result is
 flagged ``indeterminate=True`` — the same semantics as the task-2963 gate
@@ -189,6 +225,7 @@ Injectable ``now`` for deterministic tests.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -198,25 +235,27 @@ from pathlib import Path
 
 from shared.git_async import run_git
 from shared.scheduler_state import SchedulerStateSnapshot
-from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
-from shared.task_metadata import RoutingState
+from shared.task_claimant import (
+    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+    carries_claimant,
+    has_live_claimant,
+)
+from shared.task_fields import dependency_ids as task_dependency_ids
+from shared.task_metadata import RoutingState, parse_metadata
+from shared.task_statuses import ACTIVE, TaskStatus
 
-from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
+from fused_memory.mcp_tools.scheduler_state import read_scheduler_state_strict
+from fused_memory.utils.orchestrator_detector import (
+    is_orchestrator_live_for,
+    orchestrator_started_at,
+)
 
 logger = logging.getLogger(__name__)
 
 # Default age threshold for the recent-commit signal.  A commit newer than this
 # value (relative to ``now``) counts as evidence of an active workflow.
 DEFAULT_MAX_COMMIT_AGE_HOURS: float = 6.0
-
-# Default age threshold for the worktree-staleness signal (task 3947) — 28x
-# the 6 h recent-commit threshold above.  This is the DEFAULT, not merely a
-# suggested value: no production caller overrides it, so it must default ON
-# for a lingering worktree registration to ever resolve into a stale verdict
-# without caller wiring.  ``None`` or any non-positive value disables the
-# staleness check entirely (fail-safe toward live — see
-# `_worktree_age_exceeded`).
-DEFAULT_MAX_WORKTREE_AGE_HOURS: float = 168.0  # 7 days
 
 # Orchestrator branch naming convention: ``task/<id>``.
 DEFAULT_BRANCH_PREFIX: str = 'task/'
@@ -240,13 +279,14 @@ _GIT_TIMEOUT: int = 10
 # pipeline."  A blocked *deterministic* task is handled separately by
 # `_orchestrator_signal_ineligible` below — see its docstring — rather than by
 # adding 'blocked' here, since that would wrongly suppress normal blocked tasks.
-# The one 'pending' exception is likewise handled there, by rule 5 (task 3751):
-# a pending deterministic PURE GATE (`always_escalates` truthy, `before_done`
-# absent) is exempt, because its whole DeterministicRunner run is
-# file-escalation-then-block. It is scoped as a compound rule rather than a
-# status addition here because a pending deterministic task WITH `before_done`
-# can be mid-deploy inside the runner (its status is never flipped to
-# 'in-progress'), and every ordinary pending task is dispatch-eligible.
+# The two 'pending' exceptions are likewise handled there, as compound rules:
+# rule 5 (task 3751) exempts a pending deterministic PURE GATE (`always_escalates`
+# truthy, `before_done` absent), whose whole DeterministicRunner run is
+# file-escalation-then-block; rule 6 (task 8330) exempts an unclaimed pending
+# normal task awaiting an unmet dependency. 'pending' itself stays out of this
+# set because a pending task with no unmet dependency is dispatch-eligible, and
+# a pending deterministic task WITH `before_done` can be mid-deploy inside the
+# runner (its status is never flipped to 'in-progress').
 ORCH_LIVE_INELIGIBLE_STATUSES: frozenset[str] = frozenset({'deferred', 'done', 'cancelled'})
 
 # task_kind value used by the orchestrator/scheduler for deterministic tasks
@@ -259,6 +299,16 @@ DETERMINISTIC_TASK_KIND: str = 'deterministic'
 # _orchestrator_signal_ineligible (task 2409) to scope the blocked-normal
 # bare-orchestrator suppression.
 NORMAL_TASK_KIND: str = 'normal'
+
+# Dependency statuses that leave the dependency unmet: a strict subset of what
+# both orchestrator/src/orchestrator/dependency_verdict.py::_local_verdict and
+# ::_external_verdict count unsatisfied. Terminal satisfies a local dep, and a
+# same-train merge-deferred one may too; an external dep is satisfied only on 'done'.
+# An unmet dep does not stop a dispatch: the scheduler may start the dependent
+# on a sealed one (task 12586), which is why recon_write_policy.check applies
+# rule 6 only to a terminal recon target.
+UNMET_DEPENDENCY_STATUSES: frozenset[str] = ACTIVE - {TaskStatus.MERGE_DEFERRED}
+
 
 @dataclass(frozen=True)
 class WorkflowLiveness:
@@ -324,6 +374,7 @@ async def detect_live_workflow(
     status: str | None = None,
     task_kind: str | None = None,
     pure_gate: bool | None = None,
+    unclaimed_awaiting_dependency: bool | None = None,
     corroborated: bool | None = None,
     _orchestrator_live: bool | None = None,
     worktree_index: Mapping[str, bool] | None = None,
@@ -342,8 +393,10 @@ async def detect_live_workflow(
             Defaults to :data:`DEFAULT_MAX_WORKTREE_AGE_HOURS` (168 h / 7
             days, deliberately ON — see the module docstring's "Stale
             worktree registrations" section for the full rationale and
-            fail-safe contract). Pass ``None`` or any non-positive value to
-            disable the check entirely. Independent of *max_commit_age_hours*
+            fail-safe contract). Every production caller passes
+            ``reconciliation.live_workflow_max_worktree_age_hours``. Pass
+            ``None`` or any non-positive value to disable the check
+            entirely. Independent of *max_commit_age_hours*
             — a commit inside that window sets ``recent_commit`` True, which
             the stale-gate computation requires False, so the two windows
             overlapping is harmless.
@@ -380,18 +433,19 @@ async def detect_live_workflow(
             blocked task with genuine per-task evidence (a registered worktree
             or a recent commit), or for any non-blocked status, the
             orchestrator_live computation is unaffected by ``task_kind``.
-            ``task_kind`` also scopes rule 5 via ``pure_gate`` (below).
+            ``task_kind`` also scopes rules 5 and 6 via ``pure_gate`` and
+            ``unclaimed_awaiting_dependency`` (below).
         pure_gate: Whether the task's metadata has the ``DeterministicRunner``
-            PURE-GATE shape (``always_escalates`` truthy AND ``before_done``
-            absent), as classified by :func:`is_pure_gate_metadata` — passed in
-            by the callers that hold the task's metadata dict. When ``status ==
+            PURE-GATE shape, as classified by
+            ``shared/src/shared/gate_declaration.py::GateDeclaration.is_pure_human_gate``
+            — passed in by the callers that hold the task's metadata dict. When ``status ==
             'pending'`` AND ``task_kind == DETERMINISTIC_TASK_KIND`` AND this is
             truthy, the project-wide ``orchestrator_live`` signal is forced
             ``False`` (rule 5, task 3751): such a task's entire run is "file one
             escalation, stamp ``gate_escalated_at``, set blocked", so it
             performs no side effects the bare project lock could be evidence of
-            (a short escalate-then-block write window does remain — see
-            :func:`is_pure_gate_metadata`). ``None`` (the default) and
+            (a short escalate-then-block write window does remain — see the
+            module docstring). ``None`` (the default) and
             ``False`` are equivalent and
             leave the rule inert, so the detector is byte-for-byte unchanged for
             every caller that does not pass this kwarg — including a pending
@@ -400,6 +454,12 @@ async def detect_live_workflow(
             per-task ``worktree_registered``/``recent_commit`` signals are
             unaffected, so a pure gate that somehow did acquire a worktree is
             still ``is_live``.
+        unclaimed_awaiting_dependency: The caller's
+            :func:`is_unclaimed_awaiting_dependency` verdict, which keys rule 6
+            of :func:`_orchestrator_signal_ineligible` (task 8330). The
+            scheduler may still start such a task on a sealed dependency (task
+            12586), so the caller passes it only for a terminal recon write.
+            ``None`` (the default) and ``False`` leave the rule inert.
         corroborated: Per-task corroboration verdict for the in-progress
             liveness gate (task 2963). Only an explicit ``False`` downgrades:
             when ``status == 'in-progress'`` AND there is no ``recent_commit``
@@ -415,14 +475,9 @@ async def detect_live_workflow(
             evidence). ``corroborated is None`` (the default) and
             ``corroborated is True`` both leave the gate inert, so the
             detector's behavior is byte-for-byte unchanged for any caller that
-            does not pass this kwarg. The verdict is computed by
-            :func:`corroboration_for_task` and passed in by the three consumers
-            that hold the task dict, which task 2964 made agree with each other:
-            :func:`~fused_memory.reconciliation.live_workflow_section.render_live_workflow_section`
-            (the render-time Live-Workflow Signals section),
-            ``recon_write_policy.check``'s Gate 2 (via its
-            ``_corroboration_verdict`` helper), and ``reconciliation/harness.py``'s
-            integrity-escalation gate over cited tasks. ``corroborated is
+            does not pass this kwarg. Every consumer derives it through
+            :func:`corroboration_verdict` and :meth:`Corroboration.detector_input`
+            (see the "Per-task corroboration" section). ``corroborated is
             True`` also inhibits the stale-worktree downgrade gate (task
             3947, see the module docstring) — a caller-supplied positive
             corroboration is never overridden by branch age alone.
@@ -532,22 +587,30 @@ async def detect_live_workflow(
     # be dispatched (or, for blocked deterministic tasks, never acquires a
     # worktree/branch of its own; or, for blocked normal tasks with no
     # per-task git evidence, task 2409; or, for pending deterministic PURE
-    # GATES whose whole run is file-escalation-then-block, task 3751; or,
+    # GATES whose whole run is file-escalation-then-block, task 3751; or, for
+    # unclaimed pending normal tasks awaiting an unmet dependency, task 8330; or,
     # status-agnostically, for a task whose branch is provably bare with its
     # worktree reaped, task 2767).  The FINAL worktree_registered/recent_commit
     # (post-prunable/post-bare, already computed above) and branch_bare are
-    # threaded through so rules 3 and 4 can evaluate the same evidence the
-    # caller sees.  pure_gate is normalized to a bool here so the default None
-    # (every caller that does not classify metadata) leaves rule 5 inert.
+    # threaded through so rules 3, 4 and 6 can evaluate the same evidence the
+    # caller sees.  pure_gate and unclaimed_awaiting_dependency are normalized to
+    # bools here so the default None (every caller that does not classify the
+    # task) leaves rules 5 and 6 inert.
     if _orchestrator_signal_ineligible(
-        status, task_kind, worktree_registered, recent_commit, branch_bare, bool(pure_gate)
+        status,
+        task_kind,
+        worktree_registered,
+        recent_commit,
+        branch_bare,
+        bool(pure_gate),
+        bool(unclaimed_awaiting_dependency),
     ):
         orchestrator_live = False
     else:
         orchestrator_live = (
             _orchestrator_live
             if _orchestrator_live is not None
-            else is_orchestrator_live_for(project_root)
+            else await asyncio.to_thread(is_orchestrator_live_for, project_root)
         )
 
     # Per-task corroboration gate (task 2963). Composes with — and runs after —
@@ -563,7 +626,7 @@ async def detect_live_workflow(
     # None (default, every existing caller) or True leaves behavior unchanged.
     # recent_commit is exempt: it is genuine per-task work evidence.
     gate_fires = (
-        status == 'in-progress'
+        status == TaskStatus.IN_PROGRESS
         and not recent_commit
         and (worktree_registered or orchestrator_live)
         and corroborated is False
@@ -638,10 +701,16 @@ async def is_workflow_live_for_task(
 #
 # Three corroborating signals, ANY sufficient:
 #   1. Fresh claimant/heartbeat — ``has_live_claimant(task, now, ttl)``.
-#   2. Scheduler holder/park — task_id in ``parks`` keys OR ``current_holders``
-#      values (both reset by an orchestrator restart).
+#   2. Scheduler holder/park — task_id in ``parks`` keys OR
+#      ``SchedulerStateSnapshot.holder_task_ids()`` (both reset by an
+#      orchestrator restart).
 #   3. routing.latest.decided_at newer than the orchestrator's start time (a
 #      dispatch predating the last restart cannot have a live workflow).
+#
+# The three consumers (the Live-Workflow Signals renderer, recon_write_policy's
+# Gate 2 and the harness integrity-escalation gate) all assemble the verdict
+# through one path: read_corroboration_inputs, then corroboration_verdict, then
+# Corroboration.detector_input.
 
 
 def has_live_workflow_corroboration(
@@ -687,10 +756,9 @@ def corroboration_for_task(
         (degrades to ``None`` on missing/invalid metadata — never raises);
 
     then delegates to :func:`has_live_workflow_corroboration`. The *scheduler_state*
-    and *orchestrator_started_at* inputs are hoisted once per render by the
-    caller (see
-    ``reconciliation/live_workflow_section.py::render_live_workflow_section``)
-    and threaded through.
+    and *orchestrator_started_at* inputs are read once per call site by
+    :func:`read_corroboration_inputs` and threaded through by
+    :func:`corroboration_verdict`, its one production caller.
 
     Returns True when any signal corroborates a live workflow for *task_id*.
     """
@@ -706,10 +774,140 @@ def corroboration_for_task(
     )
 
 
+def is_corroboration_gated(status: str | None, task: object) -> bool:
+    return status == TaskStatus.IN_PROGRESS and isinstance(task, Mapping)
+
+
+@dataclass(frozen=True)
+class CorroborationInputs:
+    """The project-wide corroboration inputs; ``complete`` is False when any read raised."""
+
+    scheduler_state: SchedulerStateSnapshot | None
+    orchestrator_started_at: datetime | None
+    complete: bool
+
+    def __post_init__(self) -> None:
+        if self.complete and self.scheduler_state is None:
+            raise ValueError(
+                f'complete={self.complete} with scheduler_state={self.scheduler_state}: '
+                'a complete read carries a snapshot, since None reads as no holder or park'
+            )
+
+
+def read_corroboration_inputs(project_root: str | Path) -> CorroborationInputs:
+    """Read the scheduler state and the orchestrator start time from disk.
+
+    Blocking: callers on an event loop offload it. An absent file is a
+    successful read; a read that raises is logged and leaves ``complete``
+    False, so a negative verdict over these inputs is UNKNOWN, never absent.
+    Only the scheduler-state read can leave ``complete`` False today:
+    ``orchestrator_started_at`` reads an unreadable or unparseable lock as
+    absent and does not raise, until task 12550 adds a strict lock reader.
+    """
+    root = Path(project_root)
+    complete = True
+    try:
+        scheduler_state = read_scheduler_state_strict(root)
+        if scheduler_state is None:
+            scheduler_state = SchedulerStateSnapshot.empty()
+    except Exception:
+        logger.warning(
+            'live_workflow_detector.corroboration_input_unreadable: read_scheduler_state_strict '
+            'failed for %s; a negative corroboration this read could have changed is unknown',
+            root, exc_info=True,
+        )
+        scheduler_state = None
+        complete = False
+    try:
+        started_at = orchestrator_started_at(root)
+    except Exception:
+        logger.warning(
+            'live_workflow_detector.corroboration_input_unreadable: orchestrator_started_at '
+            'failed for %s; a negative corroboration this read could have changed is unknown',
+            root, exc_info=True,
+        )
+        started_at = None
+        complete = False
+    return CorroborationInputs(
+        scheduler_state=scheduler_state,
+        orchestrator_started_at=started_at,
+        complete=complete,
+    )
+
+
+class Corroboration(StrEnum):
+    """The task-2963 verdict for one task, with UNKNOWN for a failed probe or input.
+
+    Whether LIVE is the safe answer varies by consumer: LIVE protects in the
+    renderer (the row stays) and in Gate 2 (the write is blocked), but
+    suppresses an escalation in the harness gate. So an UNKNOWN keeps the 2963
+    gate inert where LIVE protects, and demands per-task evidence where LIVE
+    suppresses (task 5370).
+    """
+
+    NOT_GATED = 'not_gated'
+    CORROBORATED = 'corroborated'
+    UNCORROBORATED = 'uncorroborated'
+    UNKNOWN = 'unknown'
+
+    def detector_input(self, *, live_is_protective: bool) -> bool | None:
+        """The ``corroborated`` argument :func:`detect_live_workflow` takes for this verdict."""
+        if self is Corroboration.CORROBORATED:
+            return True
+        if self is Corroboration.UNCORROBORATED:
+            return False
+        if self is Corroboration.UNKNOWN and not live_is_protective:
+            return False
+        return None
+
+
+def corroboration_verdict(
+    task: object,
+    task_id: str | int,
+    *,
+    status: str | None,
+    now: datetime,
+    inputs: CorroborationInputs,
+) -> Corroboration:
+    """Corroborate *task* for the task-2963 gate, with every failure reported as UNKNOWN.
+
+    *now* has no default: the harness ages heartbeats at the moment it fetched
+    the task tree, not the wall clock (task 2964 amendment).
+    """
+    if not is_corroboration_gated(status, task):
+        return Corroboration.NOT_GATED
+    assert isinstance(task, Mapping)
+    try:
+        corroborated = corroboration_for_task(
+            task,
+            task_id,
+            now=now,
+            scheduler_state=inputs.scheduler_state,
+            orchestrator_started_at=inputs.orchestrator_started_at,
+        )
+    except Exception:
+        logger.warning(
+            'live_workflow_detector.corroboration_unknown: corroboration for task %s raised',
+            task_id, exc_info=True,
+        )
+        return Corroboration.UNKNOWN
+    if corroborated:
+        return Corroboration.CORROBORATED
+    return Corroboration.UNCORROBORATED if inputs.complete else Corroboration.UNKNOWN
+
+
 class ClaimantLabel(StrEnum):
     LIVE = 'live'
     STALE = 'stale'
     NONE = 'none'
+    UNKNOWN = 'unknown'
+
+
+class TaskLiveness(StrEnum):
+    """UNKNOWN means a probe or its inputs failed, and is never collapsed into NOT_LIVE."""
+
+    LIVE = 'live'
+    NOT_LIVE = 'not_live'
     UNKNOWN = 'unknown'
 
 
@@ -728,10 +926,9 @@ def claimant_label(
     """
     if not isinstance(task, Mapping):
         return ClaimantLabel.UNKNOWN
-    claimant = task.get('claimant_run_id')
-    # The "no claimant" predicate of shared/task_claimant.py::_claimant_liveness_stranded.
-    if claimant is None or (isinstance(claimant, str) and not claimant.strip()):
+    if not carries_claimant(task):
         return ClaimantLabel.NONE
+    claimant = task.get('claimant_run_id')
     try:
         is_live = has_live_claimant(task, now, heartbeat_ttl)
     except Exception:
@@ -743,56 +940,36 @@ def claimant_label(
     return ClaimantLabel.LIVE if is_live else ClaimantLabel.STALE
 
 
-def is_pure_gate_metadata(metadata: object) -> bool:
-    """Return True when *metadata* has the ``DeterministicRunner`` PURE-GATE shape.
+def external_dependency_ids(task: Mapping) -> list[str]:
+    """Return *task*'s ``metadata.external_deps`` ("project:id" strings), read with
+    the scheduler's parser (``dependency_verdict.py::task_external_deps``).
 
-    The pure-gate shape is ``always_escalates`` truthy AND ``before_done``
-    absent/falsy — the same two metadata fields ``DeterministicRunner`` itself
-    branches on (orchestrator/src/orchestrator/deterministic_runner.py section
-    3), and the same pair ``shared.task_metadata.TaskMetadata.
-    _deterministic_invariants`` validates. Such a task's ENTIRE execution is
-    "file one born-at-L2 escalation (deduped), stamp ``metadata.
-    gate_escalated_at``, set status ``blocked``": no script, no systemd, no
-    ``git_ops`` (the runner is constructed without ``git_ops`` for this path,
-    precisely to prove it). It therefore performs no git/worktree/script side
-    effects at all, so the bare project-wide lock carries no per-task evidence
-    for it — which is what makes it safe to drop that lock while the task is
-    still ``pending`` (see rule 5 of :func:`_orchestrator_signal_ineligible`,
-    task 3751).
-
-    That is a claim about EVIDENCE, not a claim that the task is never
-    mid-execution. A pending pure gate IS dispatch-eligible, and
-    ``Harness._run_deterministic_slot`` re-reads its status only once, at
-    dispatch (task 2983's double-dispatch guard); the task stays ``'pending'``
-    for the whole runner call. A short write window therefore remains between
-    the runner's escalation filing and its trailing
-    ``set_task_status(task_id, 'blocked')``, and that trailing write does NOT
-    re-check status first — so a recon-stage terminal write landing inside the
-    window would be clobbered (the task resurrected out of ``cancelled`` into
-    ``blocked``, with an L2 gate escalation standing for a task recon just
-    disposed of). Accepted residual risk: the window spans three writes with no
-    blocking work between them, and rule 2 (task 2067) already accepts a
-    comparable one for blocked deterministic tasks. There is no backstop guard
-    in ``DeterministicRunner`` today; hardening that trailing write is filed as
-    a follow-up (ticket ``tkt_0RS7FXG7C9W0RSTP9FBWK61V5Y``, from task 3751).
-
-    A truthy ``before_done`` deliberately DISQUALIFIES the shape: that path runs
-    a blocking deploy/predicate script plus systemd inspection and fresh-PID
-    verification — minutes of real, side-effecting work — while the task's
-    status is still ``'pending'``, because ``Harness._run_deterministic_slot``
-    never flips a deterministic task to ``'in-progress'`` before invoking the
-    runner. Such a task has no git evidence to reveal that it is running, so the
-    orchestrator lock is the only signal protecting it from a recon race.
-
-    Fail-safe toward live: only POSITIVE evidence of the shape returns True. Any
-    non-``Mapping`` input (``None``, a string, an int, a list) returns False, so
-    an absent, malformed, or unparseable metadata blob leaves the task live
-    rather than suppressing its signal. Uses truthiness rather than ``is True``
-    because task metadata round-trips through JSON.
+    Best-effort: absent or malformed metadata reads as ``[]``.
     """
-    if not isinstance(metadata, Mapping):
+    return parse_metadata(task.get('metadata'), direction='read')[0].external_deps
+
+
+def is_unclaimed_awaiting_dependency(task: object, dependency_statuses: object) -> bool:
+    """Return True when *task* is unclaimed and awaits at least one unmet local or external dependency.
+
+    Unclaimed means no claimant (null or blank ``claimant_run_id``) and no
+    ``heartbeat_at``. Unmet means a dependency key whose status in
+    *dependency_statuses* is in :data:`UNMET_DEPENDENCY_STATUSES`: a bare local
+    id, or a verbatim ``metadata.external_deps`` string (task 8599). Feeds rule 6
+    of :func:`_orchestrator_signal_ineligible` (task 8330).
+
+    Fail-safe toward live: only positive evidence returns True. A non-Mapping
+    input, a task with no dependencies, or a dependency that is missing from the
+    map, reads ``'unknown'`` or is merge-deferred all return False.
+    """
+    if not isinstance(task, Mapping) or not isinstance(dependency_statuses, Mapping):
         return False
-    return bool(metadata.get('always_escalates')) and not metadata.get('before_done')
+    if carries_claimant(task) or task.get('heartbeat_at') is not None:
+        return False
+    return any(
+        dependency_statuses.get(dep_key) in UNMET_DEPENDENCY_STATUSES
+        for dep_key in (*task_dependency_ids(dict(task)), *external_dependency_ids(task))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -803,16 +980,16 @@ def is_pure_gate_metadata(metadata: object) -> bool:
 def _task_in_scheduler_holders_or_parks(
     task_id: str | int, scheduler_state: SchedulerStateSnapshot | None
 ) -> bool:
-    """Return True when *task_id* is a scheduler park owner or a current holder.
+    """Return True when *task_id* is a scheduler park owner or a lock holder.
 
-    ``current_holders`` maps module to task_id, so the task appears as a VALUE
-    there. Both are reset by an orchestrator restart, so a stranded
-    post-redeploy task is absent from both. Snapshot task ids are strings.
+    A lock holder per ``shared/src/shared/scheduler_state.py::SchedulerStateSnapshot.holder_task_ids``.
+    Both are reset by an orchestrator restart, so a stranded post-redeploy task
+    is absent from both. Snapshot task ids are strings.
     """
     if scheduler_state is None:
         return False
     tid = str(task_id)
-    return tid in scheduler_state.parks or tid in scheduler_state.current_holders.values()
+    return tid in scheduler_state.parks or tid in scheduler_state.holder_task_ids()
 
 
 def _routing_decided_after_restart(
@@ -842,12 +1019,14 @@ def _orchestrator_signal_ineligible(
     recent_commit: bool = False,
     branch_bare: bool = False,
     pure_gate: bool = False,
+    unclaimed_awaiting_dependency: bool = False,
 ) -> bool:
     """Return True when the project-wide ``orchestrator_live`` signal must be
     forced False for this *status*/*task_kind*/*worktree_registered*/
-    *recent_commit*/*branch_bare*/*pure_gate* combination.
+    *recent_commit*/*branch_bare*/*pure_gate*/*unclaimed_awaiting_dependency*
+    combination.
 
-    Five independent rules are centralized here:
+    Six independent rules are centralized here:
 
     1. ``status`` is a member of :data:`ORCH_LIVE_INELIGIBLE_STATUSES`
        (``deferred``, ``done``, ``cancelled``) — statuses that are never
@@ -878,10 +1057,9 @@ def _orchestrator_signal_ineligible(
        **status/task_kind-agnostic** — unlike rules 1-3, this rule is
        evaluated regardless of ``status``/``task_kind`` (including for
        ``pending``/``in-progress``/``review``/``merge-deferred``, and
-       independent of rules 2/3's blocked-only scoping), because
-       ``recon_write_policy`` Gate 2 calls the detector without ``task_kind``
-       and with whatever status the task currently holds — a status-gated
-       rule would not fire there. Not a race risk: an absent branch yields an
+       independent of rules 2/3's blocked-only scoping), because its evidence
+       (a bare branch and a reaped worktree) is per-task proof whatever the
+       task's status or kind. Not a race risk: an absent branch yields an
        unknown (not ``0``) commit count (see
        :func:`_branch_own_commit_count`), so a not-yet-dispatched task is
        unaffected; a just-started dispatch keeps a LIVE (non-prunable)
@@ -889,8 +1067,8 @@ def _orchestrator_signal_ineligible(
        inert.
     5. ``status == 'pending' and task_kind == DETERMINISTIC_TASK_KIND and
        pure_gate`` — a PENDING deterministic task of the PURE-GATE shape
-       (``always_escalates`` truthy AND ``before_done`` absent, classified by
-       :func:`is_pure_gate_metadata`), whose entire ``DeterministicRunner`` run
+       (classified by ``GateDeclaration.is_pure_human_gate``), whose entire
+       ``DeterministicRunner`` run
        is "file one born-at-L2 escalation, stamp ``gate_escalated_at``, set
        status blocked" — no script, no systemd, no ``git_ops``, and (like every
        deterministic task) no worktree/branch — so it performs no side effects
@@ -898,12 +1076,22 @@ def _orchestrator_signal_ineligible(
        incident: task 3845 stalled 3+ recon cycles showing only the bare
        ``orchestrator`` signal). A short escalate-then-block write window does
        remain, and the runner's trailing ``blocked`` write does not re-check
-       status — accepted residual risk, documented in full on
-       :func:`is_pure_gate_metadata`. Unconditional on the git signals, like
+       status — accepted residual risk, documented in full in the module
+       docstring. Unconditional on the git signals, like
        rule 2. ``pure_gate`` defaults False, so this rule is inert for every
        caller that does not classify the task's metadata. It is evaluated
        before rule 4 in the body below purely for readability — the rules form
        a disjunction of independent early returns, so their order is immaterial.
+    6. ``status == 'pending' and task_kind in (None, NORMAL_TASK_KIND) and not
+       worktree_registered and not recent_commit and
+       unclaimed_awaiting_dependency`` — an unclaimed pending normal task with a
+       positively unmet local or cross-project dependency (classified by
+       :func:`is_unclaimed_awaiting_dependency`), for which the bare project
+       lock alone does not hold the task live (task 8330). The caller forwards
+       the verdict only for a terminal recon write, which a racing dispatch
+       write cannot overwrite. Guarded on the git signals like rule 3.
+       ``unclaimed_awaiting_dependency`` defaults False, so the rule is inert for
+       every caller that does not classify the task.
 
     ``'blocked'`` is deliberately NOT added to ``ORCH_LIVE_INELIGIBLE_STATUSES``
     wholesale: a normal blocked task (``task_kind`` absent or not
@@ -915,11 +1103,11 @@ def _orchestrator_signal_ineligible(
     to the "scoped by status" pattern, by design (see above).
 
     ``'pending'`` is likewise NOT added to ``ORCH_LIVE_INELIGIBLE_STATUSES``:
-    every ordinary pending task is dispatch-eligible, and a pending
+    a pending task with no unmet dependency is dispatch-eligible, and a pending
     *deterministic* task carrying a ``before_done`` may be mid-deploy inside
     ``DeterministicRunner`` (``Harness._run_deterministic_slot`` never flips it
-    to ``'in-progress'``) with no git evidence to reveal it. Hence rule 5's
-    compound (status AND task_kind AND pure_gate) condition.
+    to ``'in-progress'``) with no git evidence to reveal it. Rules 5 and 6 are
+    the two compound pending exemptions.
     """
     if status is not None and status in ORCH_LIVE_INELIGIBLE_STATUSES:
         return True
@@ -933,6 +1121,14 @@ def _orchestrator_signal_ineligible(
         ):
             return True
     if status == 'pending' and task_kind == DETERMINISTIC_TASK_KIND and pure_gate:
+        return True
+    if (
+        status == 'pending'
+        and task_kind in (None, NORMAL_TASK_KIND)
+        and not worktree_registered
+        and not recent_commit
+        and unclaimed_awaiting_dependency
+    ):
         return True
     return branch_bare and not worktree_registered and not recent_commit
 

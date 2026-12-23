@@ -2,7 +2,7 @@
 
 PRD ``plans/harness-supervision-prd.md`` §5.4 (TG-1..3; survey findings 2.4 +
 4.1, ground-truth half). ``TaskGroundTruth.derive_truth(tid)`` composes the
-task's DB row, its live in-memory/durable/plan.lock claimant signal, its git
+task's DB row, its live claimant from that row, its git
 branch state, its worktree presence, its open escalations, and (for
 deterministic tasks) its deploy phase into one frozen ``TruthReport``. A
 single module-level ``_RECOVERY`` table then maps a ``TruthReport`` shape to
@@ -28,25 +28,13 @@ half of the same classification is exposed to the sweep-side appliers as
 ``classify_recovery`` and the ``_RECOVERY`` table itself are unchanged — task
 eta rewired the KEY ELEMENT, never the table.
 
-Task 3563 normalised the OTHER side of that comparison: :class:`Claimant`'s
-``run_id`` is now homogeneous across all three liveness sources — a full
-``shared.task_claimant.compose_claimant_run_id`` identity or ``None``
-(unknown), never a bare ``session_id``. See the :class:`Claimant` docstring
-for the normative contract. This is disposition-neutral by construction: no
-production consumer reads ``Claimant.run_id`` at all (every read is a
-presence check or a ``.source`` check), so it changes no recovery outcome —
-it only makes the field COMPARABLE by ``escalation.pins``.
-
-SCOPE HONESTY on that last point: 3563 shipped the SHAPE contract, NOT
-end-to-end reachability. Its first gap is now CLOSED — the plan.lock leg of
-:meth:`TaskGroundTruth._resolve_live_claimant` reads the ``.task-meta``
-sibling the production writer targets (task 4028), so on a real orchestrator
-run that leg can find a live 3563-shaped lock and the composition branch is
-REACHABLE rather than inert. The second gap is closed too: task 3541 wired the veto sites, and
-:func:`report_pins_recovery` passes the report's OWN resolved claimant
-identity, so live-vs-dead filer discrimination is now REACHABLE rather than
-merely expressible. The bare-``session_id`` shape that would have made that
-comparison UNSAFE is gone.
+The live claimant is read from the task row alone (task 13140): the claimant
+lease (``claimant_lease.py::ClaimantLease``) stamps every hold the
+orchestrator process has onto it, best effort; the applier keeps a
+process-local veto (``harness.py::Harness._holds_task``). :class:`Claimant`'s ``run_id`` is that row's
+``claimant_run_id`` kept verbatim, so :func:`report_pins_recovery` can hand
+``escalation.pins`` the report's own resolved identity, and live-vs-dead filer
+discrimination is reachable.
 
 Task 3539 added :attr:`RecoveryAction.CONVERT_TO_BLOCKED` and the four
 escalation-pinned stranded rows (f)/(i)/(j)/(k) that map to it. It is a
@@ -82,7 +70,6 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
-import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -90,14 +77,9 @@ from typing import TYPE_CHECKING
 from escalation.pins import classify_pins
 from pydantic import ValidationError
 from shared.deploy_state import DeployPhase, DeployState
-from shared.task_claimant import (
-    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
-    compose_claimant_run_id,
-    is_stranded_any_status,
-)
+from shared.task_claimant import CLAIMANT_LIVENESS, carries_claimant, is_stranded_any_status
 from shared.task_statuses import TaskStatus
 
-from orchestrator.artifacts import TaskArtifacts
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.recovery_emission import LeaveReason, render_shape
 from orchestrator.recovery_pins import (
@@ -119,10 +101,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'BranchShaSource',
     'BranchState',
     'BranchStateKind',
     'Claimant',
-    'ClaimantSource',
     'EscalationRef',
     'LeaveReason',
     'ON_MAIN_BRANCH_KINDS',
@@ -154,6 +136,23 @@ class BranchStateKind(enum.StrEnum):
     GONE_NO_MARKER = 'gone_no_marker'
 
 
+class BranchShaSource(enum.StrEnum):
+    """Where a :class:`BranchState`'s ``sha`` came from."""
+
+    JOURNAL = 'journal'
+    CITATION = 'citation'
+    BRANCH_TIP = 'branch_tip'
+    MERGE_MARKER = 'merge_marker'
+
+
+#: The sources whose sha names a landing commit independent of the branch ref.
+_LANDING_SHA_SOURCES: frozenset[BranchShaSource] = frozenset({
+    BranchShaSource.JOURNAL,
+    BranchShaSource.CITATION,
+    BranchShaSource.MERGE_MARKER,
+})
+
+
 #: The branch shapes that are evidence the work is ON MAIN.  The one definition
 #: behind the blocked arm's MARK_DONE upgrade and the question of whether that
 #: upgrade would fire (:func:`report_blocked_arm_would_move`).
@@ -161,14 +160,6 @@ ON_MAIN_BRANCH_KINDS: frozenset[BranchStateKind] = frozenset({
     BranchStateKind.ON_MAIN,
     BranchStateKind.GONE_WITH_MERGE_MARKER,
 })
-
-
-class ClaimantSource(enum.StrEnum):
-    """Which signal produced a live :class:`Claimant` (TG-3)."""
-
-    DB = 'db'
-    PLAN_LOCK = 'plan_lock'
-    IN_MEMORY = 'in_memory'
 
 
 class RecoveryAction(enum.StrEnum):
@@ -192,69 +183,53 @@ class BranchState:
 
     ``sha`` is carried only for the ``on_main`` / ``gone_with_merge_marker``
     variants — ``exists_off_main`` and ``gone_no_marker`` have no associated
-    merged sha, so it defaults to ``None`` for those.
+    merged sha, so it defaults to ``None`` for those. ``sha_source`` records
+    which resolver arm produced ``sha``. ``landing_sha`` is that sha only when
+    it names a landing commit independent of the branch ref, because the
+    citation-disabled arm's sha is the branch's own tip and proves nothing
+    about what landed.
     """
 
     kind: BranchStateKind
     sha: str | None = None
+    sha_source: BranchShaSource | None = None
+
+    def __post_init__(self) -> None:
+        if self.sha_source is not None and self.sha is None:
+            raise ValueError(
+                f'BranchState invariant: sha_source={self.sha_source!r} '
+                f'names no sha (kind={self.kind!r})'
+            )
+
+    @property
+    def landing_sha(self) -> str | None:
+        return self.sha if self.sha_source in _LANDING_SHA_SOURCES else None
 
 
 @dataclass(frozen=True)
 class Claimant:
-    """A live claimant identity, folded from one of three liveness signals.
+    """The live claimant the task row carries.
 
-    ``run_id`` CONTRACT (task 3563) — normative, all three sources:
-    it is either a FULL ``shared.task_claimant.compose_claimant_run_id``
-    identity (``'{run_id}/{session_id}/pid={owner_pid}'``) or ``None``,
-    meaning UNKNOWN.  It is never a bare ``session_id`` and never partially
-    composed.  Per source:
+    ``run_id`` is the row's ``claimant_run_id`` kept VERBATIM, already composed
+    by its writer with ``shared.task_claimant.compose_claimant_run_id``
+    (``'{run_id}/{session_id}/pid={owner_pid}'``): a workflow's own identity, or
+    the claimant lease's ``claimant_lease.py::lease_claimant_run_id``. CAVEAT:
+    that stored value may ITSELF be partial — ``TaskWorkflow`` stamps
+    ``compose_claimant_run_id(self._process_run_id or '', ...)``, so a
+    harness-less workflow writes ``'/{session_id}/pid={pid}'``. This resolver
+    neither detects nor repairs it: ``shared.task_claimant`` ships no parser,
+    so a composed value passes through whole. Normalising that PRODUCER is a
+    3563 follow-up (ticket ``tkt_0RSGFS860E6VY37A7XH6S9FYCP``).
 
-    * DB — the ``claimant_run_id`` column, already composed at dispatch, kept
-      VERBATIM.  CAVEAT: that stored value may ITSELF be partial —
-      ``TaskWorkflow`` stamps ``compose_claimant_run_id(self._process_run_id or
-      '', ...)`` (workflow.py:2297-2299), so a harness-less workflow writes
-      ``'/{session_id}/pid={pid}'`` to the column, exactly the shape the rule
-      above forbids.  This resolver neither detects nor repairs it:
-      ``shared.task_claimant`` ships no parser, so a composed value passes
-      through whole.  The plan.lock leg's fail-safe is deliberately NOT mirrored
-      here — normalising that PRODUCER is a 3563 follow-up (ticket
-      ``tkt_0RSGFS860E6VY37A7XH6S9FYCP``), and the "never partially composed"
-      rule holds for all three sources only once it lands.
-    * PLAN_LOCK — composed here from the lock's ``run_id``/``session_id``/
-      ``owner_pid``, which ``TaskArtifacts.lock_plan`` records in the same
-      process that stamps the DB claimant, making the two byte-identical for
-      one incarnation.  ``None`` when any component is missing or malformed:
-      legacy locks written before 3563 carry no ``run_id``, and harness-less
-      workflows have none to record.
-    * IN_MEMORY — always ``None``; the scheduler's held-set carries no
-      identity.
-
-    Composing PARTIALLY would be worse than the bare session id this replaced:
-    ``'/{session_id}/pid={pid}'`` carries the ``/pid=`` marker, so it PASSES
+    A partial identity carries the ``/pid=`` marker, so it PASSES
     ``escalation.pins._norm_id``'s shape guard and then string-mismatches every
-    DB-composed filing identity — which ``classify_pins`` reads as "a DIFFERENT
-    incarnation is live", converting a genuinely LIVE filer's L0 to DEAD_L0.
-    A format mismatch is not proof the filer is dead; ``None`` (unknown) fails
-    safe to pinning, a wrong-but-well-shaped identity does not.
-
-    ``session_id`` is DIAGNOSTIC SURFACE, not a contract to build on: NO
-    production consumer reads it (nor ``run_id`` — every production read of a
-    :class:`Claimant` is a presence check or a ``.source`` check), and
-    ``escalation.pins`` compares ``run_id`` only.  It exists solely so that
-    re-shaping ``run_id`` does not silently DELETE the raw id the PLAN_LOCK
-    source used to expose; a future consumer should justify itself rather than
-    assume this field is load-bearing.  It carries the raw id only where the
-    source knows it directly (PLAN_LOCK), staying ``None`` for DB because
-    ``shared.task_claimant`` ships no parser — this resolver must not split a
-    composed identity to back-fill it.  Defaulted (like task 3533's
-    :class:`EscalationRef` widening) and last, since ``run_id``/``heartbeat_at``/
-    ``source`` have no defaults.
+    fully composed filing identity, which ``classify_pins`` reads as "a
+    DIFFERENT incarnation is live". A format mismatch is not proof the filer is
+    dead.
     """
 
-    run_id: str | None
+    run_id: str
     heartbeat_at: str | None
-    source: ClaimantSource
-    session_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -333,85 +308,16 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _pid_alive(pid: int) -> bool:
-    """Return True if the process identified by *pid* is alive.
-
-    Duplicates ``orchestrator.harness._pid_alive`` (itself mirroring
-    fused-memory's ``orchestrator_detector.py:58-72``) rather than importing
-    it, to avoid a harness->task_ground_truth->harness circular import once
-    θ2 migrates the harness's reconcile sweeps to call derive_truth/
-    recovery_for.
-
-    - Returns False for pid <= 0 (invalid).
-    - Uses os.kill(pid, 0): success → alive; ProcessLookupError → dead;
-      PermissionError → alive (we can see it but lack permission to signal it);
-      other OSError → treat as dead.
-    """
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def _known_str(value: object) -> str | None:
-    """Return *value* VERBATIM if it is a non-blank ``str``, else ``None``.
-
-    The "is this component KNOWN?" test for the plan.lock claimant identity
-    (task 3563).  A plan.lock is untrusted input — it can be hand-edited, or
-    written by an older orchestrator — so a component may be absent, blank, or
-    not a string at all; every one of those is UNKNOWN, and an identity with an
-    unknown component must not be composed (see :class:`Claimant`).
-
-    Returns the value UNSTRIPPED so a composed identity embeds exactly the
-    bytes the writer recorded, keeping it byte-identical to the DB claimant
-    stamp built from those same components.
-    """
-    return value if isinstance(value, str) and value.strip() else None
-
-
-def _lock_fresh(locked_at: object, now: datetime, ttl: timedelta) -> bool:
-    """Return True if a plan.lock's ``locked_at`` is within *ttl* of *now*.
-
-    An age bound on the caller's *ttl*, independent of
-    ``TaskArtifacts.clear_stale_plan_lock``'s own eviction window, so a
-    plan.lock owner_pid that happens to be alive isn't honored as a live
-    claimant on that basis alone — under PID reuse, a dead
-    orchestrator's pid can be recycled by an unrelated, genuinely-alive
-    process, which would otherwise read as a phantom-live claimant and
-    silently block recovery of a genuinely stranded task (review finding).
-    ``read_plan_lock`` itself does no staleness eviction (that lives only
-    in ``clear_stale_plan_lock``), so this resolver applies its own check
-    rather than assuming a stale lock was already evicted.
-
-    A missing/non-string/unparseable *locked_at* degrades to "not fresh" —
-    the same conservative default the ``owner_pid`` guard below uses for
-    malformed data, and mirrors ``clear_stale_plan_lock`` treating an
-    unparseable timestamp as stale.
-    """
-    if not isinstance(locked_at, str):
-        return False
-    try:
-        age = now - datetime.fromisoformat(locked_at)
-    except (ValueError, TypeError):
-        return False
-    return age <= ttl
-
-
 class TaskGroundTruth:
     """Composes one task's DB/git/liveness/escalation/deploy signals into a
     single frozen :class:`TruthReport` (PRD §5.4).
 
     Collaborators are injected so :meth:`derive_truth` stays unit-testable
     with lightweight fakes — no reach-ins into any collaborator's private
-    state (TG-3: ``scheduler.is_actively_held``/``is_dispatched`` are the
-    only Scheduler liveness surface consulted). ``MergeProvenance`` is
+    state. TG-3: no in-memory Scheduler liveness is consulted; the scheduler
+    is a collaborator for ``get_task`` only, and liveness is read from the row
+    the claimant lease (``claimant_lease.py::ClaimantLease``) keeps for every
+    hold. ``MergeProvenance`` is
     deliberately NOT injected — its own contract is a process-global façade
     (see ``landed_outbox.py``), consumed as such via ``MergeProvenance.lookup``.
     """
@@ -424,7 +330,7 @@ class TaskGroundTruth:
         worktree_resolver: Callable[[str], Path],
         *,
         now_fn: Callable[[], datetime] = _utc_now,
-        heartbeat_ttl: timedelta = DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+        heartbeat_ttl: timedelta = CLAIMANT_LIVENESS.stranded_ttl,
     ) -> None:
         self.git_ops = git_ops
         self.scheduler = scheduler
@@ -437,14 +343,10 @@ class TaskGroundTruth:
         """Compose a fresh :class:`TruthReport` for *tid* (PRD §5.4).
 
         TG-1: ``branch_state`` resolves journal-first — see
-        :meth:`_resolve_branch_state`. TG-3: ``live_claimant`` folds the
-        in-memory/db/plan.lock liveness signals — see
-        :meth:`_resolve_live_claimant`. The task row is fetched exactly
-        ONCE here and shared across ``db_status``, the db-claimant leg of
-        ``live_claimant``, and ``deploy_phase`` — no second fetch. Likewise,
-        ``worktree_resolver(tid)`` is called exactly ONCE here and the
-        resulting path is shared with ``_resolve_live_claimant``'s
-        plan.lock read — no second resolve (review finding #2).
+        :meth:`_resolve_branch_state`. TG-3: ``live_claimant`` is read from
+        the row — see :meth:`_resolve_live_claimant`. The task row is fetched
+        exactly ONCE here and shared across ``db_status``,
+        ``live_claimant`` and ``deploy_phase`` — no second fetch.
 
         ``_resolve_branch_state`` (git archaeology on a journal miss) and
         ``scheduler.get_task`` (the db row fetch) are mutually independent
@@ -463,7 +365,7 @@ class TaskGroundTruth:
         open_escalations, store_unavailable = self._resolve_open_escalations(tid)
         return TruthReport(
             db_status=task.get('status') or '',
-            live_claimant=self._resolve_live_claimant(tid, task, worktree_path),
+            live_claimant=self._resolve_live_claimant(task),
             branch_state=branch_state,
             worktree_present=worktree_path.exists(),
             open_escalations=open_escalations,
@@ -489,7 +391,9 @@ class TaskGroundTruth:
         """
         row = MergeProvenance.lookup(tid)
         if row is not None:
-            return BranchState(BranchStateKind.ON_MAIN, row.advanced_sha)
+            return BranchState(
+                BranchStateKind.ON_MAIN, row.advanced_sha, BranchShaSource.JOURNAL,
+            )
 
         # Git-archaeology fallback (journal miss). EXACTLY ONCE — this is
         # the sole owner of the is_ancestor -> resolve_branch_sha ->
@@ -552,12 +456,17 @@ class TaskGroundTruth:
                 # (merge_queue.py). dark-factory's default pattern is None, so
                 # this arm is inert on this repo.
                 sha = await self.git_ops.resolve_branch_sha(branch)
-                return BranchState(BranchStateKind.ON_MAIN, sha)
+                return BranchState(
+                    BranchStateKind.ON_MAIN, sha,
+                    BranchShaSource.BRANCH_TIP if sha is not None else None,
+                )
             citation = await self.git_ops.find_task_citation_commit(
                 tid, pattern_template=citation_pattern,
             )
             if citation is not None:
-                return BranchState(BranchStateKind.ON_MAIN, citation)
+                return BranchState(
+                    BranchStateKind.ON_MAIN, citation, BranchShaSource.CITATION,
+                )
             # Trivially-ancestor branch with no attributable citation is NOT a
             # landing. The branch ref genuinely exists (that is how is_ancestor
             # was evaluable), so classify EXISTS_OFF_MAIN — the recovery table
@@ -573,179 +482,26 @@ class TaskGroundTruth:
 
         marker_sha = await self.git_ops.find_merge_marker(branch)
         if marker_sha:
-            return BranchState(BranchStateKind.GONE_WITH_MERGE_MARKER, marker_sha)
+            return BranchState(
+                BranchStateKind.GONE_WITH_MERGE_MARKER, marker_sha,
+                BranchShaSource.MERGE_MARKER,
+            )
         return BranchState(BranchStateKind.GONE_NO_MARKER)
 
-    def _resolve_live_claimant(self, tid: str, task: dict, worktree_path: Path) -> Claimant | None:
-        """Resolve *tid*'s live claimant (TG-3), folding three signals in
-        priority order:
-
-        1. ``scheduler.is_actively_held(tid)`` — the in-memory public
-           accessor (task 2235).
-        2. A fresh W2 db claimant: ``claimant_run_id`` present AND NOT
-           ``shared.task_claimant.is_stranded_any_status`` against the
-           injected ``now_fn``/``heartbeat_ttl``.
-        3. A live ``plan.lock`` (owner_pid alive AND ``locked_at`` within
-           ``heartbeat_ttl`` of ``now_fn()`` — see :func:`_lock_fresh`; the
-           staleness cross-check guards against a PID-reuse false-live read,
-           review finding) — consulted ONLY when the db claimant is
-           genuinely absent (pre-2182 rows predating the claimant_run_id/
-           heartbeat_at columns).  Its ``run_id`` is COMPOSED here from the
-           lock's own run_id/session_id/owner_pid, or left ``None`` when any
-           component is missing or malformed — see the :class:`Claimant`
-           docstring for why a partial composition is never acceptable
-           (task 3563).  That composition is REACHABLE on a real orchestrator
-           run: this leg reads the ``.task-meta`` root the production writer
-           targets, with no legacy fallback (task 4028 — see the comment at
-           the read site below).
-
-        A present-but-stale db claimant (``is_stranded_any_status`` True)
-        collapses straight to ``None`` — it deliberately does NOT fall through
-        to the plan.lock check, which exists solely for the claimant-absent
-        case.
+    def _resolve_live_claimant(self, task: dict) -> Claimant | None:
+        """The row's claimant, when it carries one and its heartbeat is within ``heartbeat_ttl`` of ``now_fn()``.
 
         The staleness read is status-agnostic (C4-E6): a claimant stale past
         ``heartbeat_ttl`` is dead on any status, so a stranded ``blocked`` row
         reaches ``_RECOVERY`` row (g). The legacy ``metadata.infra_hold``
-        carve-out is retained, so such a row stays live and never takes row
-        (c)/(d) REVERT_TO_PENDING. Rationale:
-        docs/prds/claimant-invariant-enforcement.md D4; pinned by
-        test_task_ground_truth.py::TestDeriveTruthLiveClaimant::test_stale_db_claimant_on_blocked_task_is_not_live.
-
-        *task* is the already-fetched row (:meth:`derive_truth` fetches it
-        exactly once and shares it across every field that needs it) and
-        *worktree_path* is :meth:`derive_truth`'s single
-        ``worktree_resolver(tid)`` resolution (also shared with
-        ``worktree_present``, review finding #2) — this method makes no I/O
-        of its own beyond the plan.lock read, which is addressed at
-        *worktree_path*'s ``.task-meta`` SIBLING, not inside it (task 4028;
-        see the comment on that leg below).
+        carve-out of ``is_stranded_any_status`` is retained, so such a row
+        stays live; a row with no claimant at all is not live, whatever its
+        flags (``carries_claimant``). Rationale:
+        docs/prds/claimant-invariant-enforcement.md D4.
         """
-        if self.scheduler.is_actively_held(tid):
-            return Claimant(run_id=None, heartbeat_at=None, source=ClaimantSource.IN_MEMORY)
-
-        claimant_run_id = task.get('claimant_run_id')
-        if claimant_run_id and str(claimant_run_id).strip():
-            if is_stranded_any_status(task, self.now_fn(), self.heartbeat_ttl):
-                return None
-            return Claimant(
-                run_id=claimant_run_id,
-                heartbeat_at=task.get('heartbeat_at'),
-                source=ClaimantSource.DB,
-            )
-
-        # Addressed at the ``.task-meta`` SIBLING — where the lock's sole
-        # writer puts it (``TaskWorkflow`` builds its ``TaskArtifacts`` with
-        # ``_meta_root_for_worktree(self.worktree)``, workflow.py) — via
-        # ``meta_root_for``, the single owner of that path shape, so neither
-        # side hand-joins ``.task-meta`` (task 4028).
-        #
-        # Deliberately NO legacy fallback: nothing has written
-        # ``<worktree>/.task/plan.lock`` since the meta-root migration, so a
-        # new-then-old read (as in ``Harness._resolve_recovery_artifact``)
-        # would be dead code on arrival, and any legacy lock still on disk
-        # necessarily predates that migration and so fails ``_lock_fresh``
-        # below anyway. Pinned by
-        # ``TestPlanLockIsReadFromTheMetaRoot::test_lock_at_the_legacy_root_is_ignored``.
-        #
-        # ATTRIBUTION IS BY ADDRESS, NOT BY SESSION IDENTITY: any fresh,
-        # live-pid lock at this task's resolved meta root is taken to be
-        # *tid*'s, WITHOUT checking that ``session_id`` carries the
-        # ``'{tid}-'`` prefix ``clear_stale_plan_lock`` keys on.  Deliberate,
-        # and deliberately not symmetric with that method:
-        #   * The dominant stale-lock case is a crashed PRIOR incarnation of
-        #     the SAME task (a same-task lane reuse preserves the meta root
-        #     precisely because those artifacts are the task's own), and it
-        #     carries a MATCHING prefix — so a prefix gate would not catch
-        #     the case that actually happens.
-        #   * The cross-task case a gate WOULD catch — a warm lane's meta
-        #     root outliving its previous occupant, since it is a sibling of
-        #     the worktree and survives cleanup — is already cleared on every
-        #     different-task acquisition route by
-        #     ``GitOps._clear_foreign_meta_root`` (RECYCLE /
-        #     RESET_IN_PLACE_REATTACH / CREATE_ONCE_FRESH /
-        #     CREATE_ONCE_REATTACH).
-        #   * A gate would fail DANGEROUS. Rejecting a lock this resolver
-        #     cannot positively attribute makes a LIVE task read as
-        #     unclaimed, which is the task-2588 un-claim incident class.
-        #     Mis-attributing the other way only DELAYS recovery.
-        # What bounds that delay is ``_lock_fresh`` alone, not ``_pid_alive``:
-        # ``owner_pid`` is the ORCHESTRATOR's pid, which outlives any single
-        # task, so the liveness half is nearly always true. Freshness caps the
-        # exposure at ``heartbeat_ttl`` — a window in which the harness's R3
-        # ``plan_lock_mid_run_exception`` already forces fall-through to
-        # recovery mid-run. Pinned (both the attribution and its freshness
-        # bound) by test_task_ground_truth.py::TestPlanLockAttributionIsByAddress.
-        #
-        # Derived OUTSIDE the try: this is pure path algebra with no I/O, and
-        # must not be swallowed by the degradation arm below, which exists for
-        # a corrupt lock FILE — not for a mis-derived root.
-        meta_root = TaskArtifacts.meta_root_for(worktree_path.parent, worktree_path.name)
-        try:
-            lock_data = TaskArtifacts(worktree_path, meta_root).read_plan_lock()
-        except (ValueError, OSError):
-            # A truncated/corrupt plan.lock is a realistic outcome of the
-            # very crash this resolver recovers from — degrade to "no
-            # plan-lock claimant" rather than letting one bad lock file
-            # abort the whole ground-truth sweep for this task.
-            # ValueError (not just json.JSONDecodeError, itself already a
-            # ValueError subclass) also catches UnicodeDecodeError: a
-            # byte-corrupt, non-UTF-8 plan.lock raises UnicodeDecodeError
-            # from `read_plan_lock`'s `lock_path.read_text()` — a ValueError
-            # subclass, but NOT an OSError/JSONDecodeError subclass — so the
-            # narrower tuple let a byte-corrupt lock escape uncaught
-            # (review finding #2).
-            lock_data = None
-        # read_plan_lock's `-> dict | None` type hint is aspirational: its
-        # implementation is a bare `json.loads(...)`, so syntactically valid
-        # but non-dict JSON (e.g. a corrupt lock truncated to `[1, 2]`)
-        # passes through as a list/str/number rather than raising. Guard
-        # explicitly rather than crashing `.get()` below — same "degrade to
-        # no plan-lock claimant" intent as the except block above (task
-        # 2243, W10-θ2 wiring; caught by test_task_ground_truth.py::
-        # TestDeriveTruthLiveClaimant::
-        # test_non_dict_plan_lock_json_returns_none_not_raise — repointed
-        # from the sweep-level lock-format parametrization in
-        # test_reconcile_stranded.py, whose fixtures stage the lock at the
-        # legacy worktree address this leg deliberately no longer reads; that
-        # parametrization has since collapsed into
-        # test_vestigial_worktree_lock_is_inert_and_unlinked, which is what it
-        # always actually pinned, task 4028).
-        if isinstance(lock_data, dict):
-            owner_pid = lock_data.get('owner_pid')
-            # Retain the PARSED pid: the composed identity below must embed the
-            # same int this liveness check validated, not a re-parse of the raw
-            # value (which could be e.g. the string '123', composing a
-            # different byte sequence than the DB stamp's int).
-            parsed_pid: int | None = None
-            try:
-                parsed_pid = None if owner_pid is None else int(owner_pid)
-                owner_alive = parsed_pid is not None and _pid_alive(parsed_pid)
-            except (TypeError, ValueError):
-                parsed_pid = None
-                owner_alive = False
-            lock_fresh = _lock_fresh(lock_data.get('locked_at'), self.now_fn(), self.heartbeat_ttl)
-            if owner_alive and lock_fresh:
-                # Compose ONLY when every component is known and well-formed;
-                # otherwise the identity is UNKNOWN (None). A partial
-                # composition would be well-shaped but WRONG — see the
-                # Claimant docstring (task 3563).
-                lock_run_id = _known_str(lock_data.get('run_id'))
-                lock_session_id = _known_str(lock_data.get('session_id'))
-                composed = (
-                    compose_claimant_run_id(lock_run_id, lock_session_id, parsed_pid)
-                    if lock_run_id is not None
-                    and lock_session_id is not None
-                    and parsed_pid is not None
-                    else None
-                )
-                return Claimant(
-                    run_id=composed,
-                    heartbeat_at=lock_data.get('locked_at'),
-                    source=ClaimantSource.PLAN_LOCK,
-                    session_id=lock_session_id,
-                )
-        return None
+        if not carries_claimant(task) or is_stranded_any_status(task, self.now_fn(), self.heartbeat_ttl):
+            return None
+        return Claimant(run_id=task['claimant_run_id'], heartbeat_at=task.get('heartbeat_at'))
 
     def _resolve_open_escalations(
         self, tid: str,
@@ -774,8 +530,8 @@ class TaskGroundTruth:
             ``(refs, store_unavailable)``.  ``store_unavailable`` is True when
             no ``escalation_queue`` was injected, or when the read RAISED — a
             store fault degrades this one field (loudly, at WARNING) rather
-            than aborting the whole ground-truth sweep, matching the plan.lock
-            and deploy-state degradations elsewhere in this class.
+            than aborting the whole ground-truth sweep, matching the
+            deploy-state degradation elsewhere in this class.
         """
         if self.escalation_queue is None:
             return [], True
@@ -817,8 +573,7 @@ class TaskGroundTruth:
         same ``submodel(**parsed[key])`` shape. Either failure degrades to
         "no deploy state" rather than aborting the whole ground-truth sweep
         for this task — exactly the partially-written/corrupt state this
-        resolver exists to recover from (review finding #1), mirroring the
-        plan.lock corruption handling in :meth:`_resolve_live_claimant`.
+        resolver exists to recover from (review finding #1).
         """
         if not isinstance(metadata, dict):
             return None
@@ -990,10 +745,9 @@ _RECOVERY: dict[_RecoveryShape, RecoveryAction] = {
 def _live_claimant_id(report: TruthReport) -> str | None:
     """*report*'s live incarnation identity, for ``classify_pins``, or ``None``.
 
-    ``Claimant.run_id`` is homogeneous since task 3563 — a full
-    ``compose_claimant_run_id`` identity or ``None`` (unknown), never a bare
-    ``session_id`` — which is exactly the precondition ``classify_pins``'s
-    ``live_claimant_id`` states.
+    ``Claimant.run_id`` is the row's composed claimant identity, kept verbatim
+    (see :class:`Claimant` for its partial-composition caveat), which is the
+    precondition ``classify_pins``'s ``live_claimant_id`` states.
     """
     return report.live_claimant.run_id if report.live_claimant is not None else None
 

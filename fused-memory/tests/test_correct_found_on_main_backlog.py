@@ -18,7 +18,10 @@ from _fm_helpers import (
     make_populated_task_store,
     make_zero_byte_task_store,
 )
+from shared.task_transitions import ActorClass
 
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'correct_found_on_main_backlog.py'
@@ -301,12 +304,14 @@ class FakeCorrectionsBackend:
 
     async def set_status_and_stamp_audit(
         self, task_id, status, project_root, tag=None, *, audit_fields,
+        actor, reopen_reason=None,
     ):
         if task_id in self.fail_status_and_stamp_audit_for:
             raise RuntimeError(f'simulated set_status_and_stamp_audit failure for {task_id}')
         self.status_and_stamp_audit_calls.append({
             'task_id': task_id, 'status': status, 'project_root': project_root,
             'tag': tag, 'audit_fields': audit_fields,
+            'actor': actor, 'reopen_reason': reopen_reason,
         })
         if task_id in self.status_and_stamp_audit_results:
             return self.status_and_stamp_audit_results[task_id]
@@ -382,9 +387,9 @@ class TestApplyCorrectionsAnnotate:
         call = backend.update_calls[0]
         assert call['task_id'] == '9999'
         assert call['project_root'] == '/proj'
-        # metadata_mode left at its 'merge' default — never forced to
-        # 'replace', which would otherwise wipe done_provenance/files.
-        assert call['kwargs'] == {}
+        # metadata_mode is an explicit 'merge' — never 'replace', which
+        # would otherwise wipe done_provenance/files.
+        assert call['kwargs'] == {'metadata_mode': 'merge'}
 
         payload = json.loads(call['metadata'])
         annotation = payload['x_provenance_audit']
@@ -428,6 +433,10 @@ class TestApplyCorrectionsReopenHappyPath:
         assert call['task_id'] == '1175'
         assert call['status'] == 'pending'
         assert call['project_root'] == '/proj'
+        # The backend's transition verdict reads the reason from its own
+        # keyword, not from audit_fields, and judges a named actor (task 9248).
+        assert call['actor'] is ActorClass.HUMAN
+        assert call['reopen_reason'] == REOPEN_DISPOSITIONS['1175']
 
         # Canonical reopen_* fields (the same audit-field convention
         # TaskInterceptor stamps on every reopen) land in the SAME atomic
@@ -446,6 +455,30 @@ class TestApplyCorrectionsReopenHappyPath:
         assert summary['reopened'] == 1
         assert '1175' not in summary['reopen_failed']
         assert summary['errors'] == 0
+
+    async def test_reopen_lands_on_a_real_backend(self, tmp_path):
+        """A real SqliteTaskBackend accepts the reopen: its reason reached the verdict."""
+        root = str(tmp_path)
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+        await backend.start()
+        try:
+            task_id = (await backend.add_task(project_root=root, title='found on main'))['id']
+            await backend.set_task_status(task_id, 'done', root, actor=ActorClass.HUMAN)
+            correction = _correction(
+                task_id, ACTION_REOPEN, label=LABEL_REOPENED, ref='main',
+                reasons=['declared file(s) missing from the ref HEAD: x.py'],
+                reopen_reason='regression evidence',
+            )
+
+            summary = await apply_corrections(backend, root, [correction], apply=True)
+
+            assert summary['reopened'] == 1, summary
+            assert summary['errors'] == 0, summary
+            task = await backend.get_task(task_id, root)
+            assert task['status'] == 'pending'
+            assert task['metadata']['reopen_reason'] == 'regression evidence'
+        finally:
+            await backend.close()
 
 
 # ===========================================================================
@@ -641,7 +674,7 @@ class TestSiblingAuditImportResolves:
         monkeypatch.delitem(sys.modules, 'audit_found_on_main_provenance', raising=False)
         monkeypatch.syspath_prepend(str(SCRIPT_PATH.parent))
 
-        import importlib  # noqa: PLC0415
+        import importlib
         sibling = importlib.import_module('audit_found_on_main_provenance')
 
         assert callable(sibling.build_audit_report)
@@ -820,7 +853,7 @@ class TestRunCliWiring:
         created: list[int] = []
         monkeypatch.setattr(
             'fused_memory.backends.sqlite_task_backend.SqliteTaskBackend',
-            lambda *a, **kw: created.append(1),  # noqa: ARG005
+            lambda *a, **kw: created.append(1),
         )
 
         project_root = _project_root_with_task_store(tmp_path)

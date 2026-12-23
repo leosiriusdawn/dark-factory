@@ -1,0 +1,30 @@
+{
+  "task_id": "12944",
+  "reason": "Bug-fix guard: the merger's train-start gate now honours stop() (a parked train no longer runs _do_train_merge after shutdown was requested), and _log_park_end gets a stopping branch so a stop is not logged as 'predecessor finalized - proceeding'. Net-additive: +3 _merger_loop, +1 _log_park_end.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1527,
+      "current": 1531
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_log_park_end",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_merger_loop",
+      "baseline": 81,
+      "current": 84
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6059,
+      "current": 6063
+    }
+  ]
+}

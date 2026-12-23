@@ -17,14 +17,14 @@ ABSENT from the Stage-1 prompt.
 """
 from __future__ import annotations
 
+from fused_memory.recon_state.recon_self_model import (
+    render_entity_standing_decision_schema_section,
+    render_investigation_outcome_section,
+)
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import (
     STAGE2_SYSTEM_PROMPT,
     build_stage2_system_prompt,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    render_entity_standing_decision_schema_section,
-    render_investigation_outcome_section,
 )
 
 

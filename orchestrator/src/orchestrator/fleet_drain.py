@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
+
+from shared import proc_liveness
 
 from orchestrator.fleet_heartbeat import is_bare_unit_name
 
@@ -70,6 +71,15 @@ class DrainRequest:
     def key(self) -> tuple[int, int]:
         """What makes two reads the same request: one sweep, one request time."""
         return (self.requested_ts, self.sweep_pid)
+
+    @property
+    def holder(self) -> str:
+        """Who holds the admission halt this request asks for: the sweep's pid
+        and the incarnation it targets (task 6451). Display text; nothing parses it."""
+        return (
+            f'restart sweep pid {self.sweep_pid} '
+            f'(unit {self.unit}, invocation {self.invocation_id})'
+        )
 
 
 @dataclass(frozen=True)
@@ -190,25 +200,12 @@ def _int_or_none(value: object) -> int | None:
     return value if type(value) is int else None
 
 
-def sweep_alive(pid: int) -> bool:
-    """Whether the sweep process *pid* still exists; a process we may not signal counts."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except (OverflowError, ValueError):
-        return False
-    return True
-
-
 def evaluate_drain_request(
     read: DrainRequest | MalformedDrainRequest | None,
     identity: DrainIdentity,
     *,
     now: float,
-    pid_alive: Callable[[int], bool] = sweep_alive,
+    pid_alive: Callable[[int], bool] = proc_liveness.pid_alive,
 ) -> DrainVerdict | None:
     """Decide on what :func:`read_drain_request` returned; ``None`` when there is no request."""
     if read is None:
@@ -363,10 +360,11 @@ class AdmissionPort(Protocol):
 
     ``snapshot()`` must carry ``depth`` and the lane's ``restart_drain`` view
     (``admission_halted``, ``verifies_in_flight``); a key it lacks reads as
-    not halted, nothing in flight.
+    not halted, nothing in flight. ``halt_admission`` takes the halt's
+    *holder* as display text, so the lane can say who holds it.
     """
 
-    def halt_admission(self, reason: str) -> None: ...
+    def halt_admission(self, reason: str, *, holder: str | None = None) -> None: ...
 
     def resume_admission(self) -> None: ...
 
@@ -402,7 +400,7 @@ class DrainParticipant:
         identity: Callable[[], DrainIdentity],
         emit: Callable[[FleetDrainEvent], None],
         clock: Callable[[], float] = time.time,
-        pid_alive: Callable[[int], bool] = sweep_alive,
+        pid_alive: Callable[[int], bool] = proc_liveness.pid_alive,
     ) -> None:
         self._lane = lane
         self._fleet_dir = fleet_dir
@@ -455,7 +453,9 @@ def _steer(
     claims a halt the lane does not hold.
     """
     if honoured is not None:
-        lane.halt_admission(f'fleet restart drain requested_ts={honoured.requested_ts}')
+        lane.halt_admission(
+            f'fleet restart drain requested_ts={honoured.requested_ts}', holder=honoured.holder,
+        )
     else:
         lane.resume_admission()
     snapshot = lane.snapshot()

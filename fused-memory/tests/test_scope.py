@@ -8,16 +8,21 @@ import pytest
 from pydantic import ValidationError
 from shared.project_layout import known_project_roots
 
+from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.models.scope import (
     KNOWN_PROJECT_ROOTS_ENV,
     Scope,
     build_known_projects_map,
+    configured_known_projects_map,
+    configured_primary_root,
     is_phantom_project_root,
     known_project_roots_from_env,
     read_declared_project_id,
     resolve_project_id,
     resolve_project_id_for_root,
 )
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 class TestResolveProjectId:
@@ -67,19 +72,15 @@ class TestReadDeclaredProjectId:
     `<root>/dark-factory-orchestrator.yaml`, normalizing it with the same
     underscore-canonical rule as resolve_project_id, and fails open (returns
     None, never raises) on any error or absent/ill-typed key.
-
-    This is what makes project_id rename-stable: a directory whose basename
-    differs from its declared manifest id (the exact shape produced by a
-    project-dir rename) resolves to the DECLARED id, not the basename.
     """
 
     def _write_manifest(self, root: Path, body: str) -> None:
         (root / 'dark-factory-orchestrator.yaml').write_text(body)
 
-    def test_declared_id_wins_over_basename(self, tmp_path):
+    def test_returns_the_declared_id(self, tmp_path):
         """A dir named `solar-challenge` whose manifest declares
-        project_id my_solar_challenge resolves to 'my_solar_challenge'
-        (declared id), NOT the basename-derived 'solar_challenge'."""
+        project_id my_solar_challenge reads back 'my_solar_challenge', which
+        differs from the basename-derived 'solar_challenge'."""
         d = tmp_path / 'solar-challenge'
         d.mkdir()
         self._write_manifest(d, 'project_id: "my_solar_challenge"\n')
@@ -200,18 +201,27 @@ class TestReadDeclaredProjectId:
 
 
 class TestResolveProjectIdForRoot:
-    """resolve_project_id_for_root is the rename-stable resolver:
-    manifest-declared id first, pure basename derivation as the fallback."""
+    """resolve_project_id_for_root keys a root by the basename rule, and logs
+    a manifest declaring a different id at ERROR without honouring it."""
 
-    def test_declared_id_wins(self, tmp_path):
-        """A dir named `solar-challenge` whose manifest declares
-        project_id my_solar_challenge resolves to 'my_solar_challenge'."""
+    def test_a_disagreeing_declaration_is_ignored_and_logged(self, tmp_path, caplog):
         d = tmp_path / 'solar-challenge'
         d.mkdir()
         (d / 'dark-factory-orchestrator.yaml').write_text(
             'project_id: "my_solar_challenge"\n',
         )
-        assert resolve_project_id_for_root(str(d)) == 'my_solar_challenge'
+        with caplog.at_level(logging.ERROR, logger='fused_memory.models.scope'):
+            assert resolve_project_id_for_root(str(d)) == 'solar_challenge'
+
+        (error,) = [
+            r for r in caplog.records
+            if r.name == 'fused_memory.models.scope'
+            and r.levelno == logging.ERROR
+        ]
+        message = error.getMessage()
+        assert str(d) in message
+        assert 'my_solar_challenge' in message
+        assert 'solar_challenge' in message.replace('my_solar_challenge', '')
 
     def test_basename_fallback_no_manifest(self, tmp_path):
         """A dir with NO manifest resolves to the basename derivation,
@@ -362,12 +372,10 @@ class TestBuildKnownProjectsMap:
             'dark_factory': str(b.resolve()),
         }
 
-    def test_renamed_dir_registers_under_declared_manifest_id(self, tmp_path):
-        """Core guard: a directory whose basename (`solar-challenge`) differs
-        from the project_id declared in its manifest (`my_solar_challenge`)
-        registers under the DECLARED id — re-pointing the recon registry to
-        the new path under the SAME id after a rename, instead of orphaning
-        the records under the basename-derived 'solar_challenge'.
+    def test_renamed_dir_registers_under_the_basename_id(self, tmp_path):
+        """A directory whose basename (`solar-challenge`) differs from the
+        project_id declared in its manifest (`my_solar_challenge`) registers
+        under the basename id, the one every hot path derives from the root.
         """
         renamed = tmp_path / 'solar-challenge'
         renamed.mkdir()
@@ -381,8 +389,8 @@ class TestBuildKnownProjectsMap:
         result = build_known_projects_map(
             '', extra_roots=[str(renamed), str(plain)],
         )
-        assert result['my_solar_challenge'] == str(renamed.resolve())
-        assert 'solar_challenge' not in result
+        assert result['solar_challenge'] == str(renamed.resolve())
+        assert 'my_solar_challenge' not in result
         assert result['plain_proj'] == str(plain.resolve())
 
     @staticmethod
@@ -465,6 +473,105 @@ class TestBuildKnownProjectsMap:
             m for m in self._scope_warnings(caplog) if str(ghost) in m
         ]
         assert len(naming_ghost) == 1
+
+
+class TestConfiguredPrimaryRoot:
+    """configured_primary_root is the one normalisation of
+    taskmaster.project_root that every project-registry consumer uses."""
+
+    def test_no_taskmaster_section_means_no_primary_root(self):
+        assert configured_primary_root(None) == ''
+
+    def test_empty_project_root_means_no_primary_root(self):
+        assert configured_primary_root(TaskmasterConfig(project_root='')) == ''
+
+    def test_tilde_is_expanded_and_resolved(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('HOME', str(tmp_path))
+        (tmp_path / 'proj').mkdir()
+        taskmaster = TaskmasterConfig(project_root='~/proj')
+        assert configured_primary_root(taskmaster) == str(
+            (tmp_path / 'proj').resolve()
+        )
+
+    def test_default_dot_denotes_the_process_cwd(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        assert configured_primary_root(TaskmasterConfig()) == str(
+            tmp_path.resolve()
+        )
+
+    def test_relative_root_resolves_against_the_cwd(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / 'sub').mkdir()
+        taskmaster = TaskmasterConfig(project_root='sub')
+        assert configured_primary_root(taskmaster) == str(
+            (tmp_path / 'sub').resolve()
+        )
+
+    def test_symlinked_root_resolves_to_its_target(self, tmp_path):
+        target = tmp_path / 'target'
+        target.mkdir()
+        link = tmp_path / 'link'
+        link.symlink_to(target)
+        taskmaster = TaskmasterConfig(project_root=str(link))
+        assert configured_primary_root(taskmaster) == str(target.resolve())
+
+
+class TestConfiguredKnownProjectsMap:
+    """configured_known_projects_map is the registry every consumer derives
+    from taskmaster.project_root plus KNOWN_PROJECT_ROOTS_ENV."""
+
+    def test_primary_first_then_env_roots(self, tmp_path, monkeypatch):
+        primary = tmp_path / 'Primary-Root'
+        alpha = tmp_path / 'Alpha-Proj'
+        beta = tmp_path / 'beta'
+        for d in (primary, alpha, beta):
+            d.mkdir()
+        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f'{alpha},{beta}')
+
+        result = configured_known_projects_map(
+            TaskmasterConfig(project_root=str(primary)),
+        )
+
+        assert result == {
+            'primary_root': str(primary.resolve()),
+            'alpha_proj': str(alpha.resolve()),
+            'beta': str(beta.resolve()),
+        }
+        assert next(iter(result)) == 'primary_root'
+
+    def test_no_taskmaster_section_registers_only_env_roots(
+        self, tmp_path, monkeypatch,
+    ):
+        env_root = tmp_path / 'only-env'
+        env_root.mkdir()
+        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(env_root))
+
+        assert configured_known_projects_map(None) == {
+            'only_env': str(env_root.resolve()),
+        }
+
+    def test_tilde_primary_registers_under_its_resolved_root(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv('HOME', str(tmp_path))
+        monkeypatch.delenv(KNOWN_PROJECT_ROOTS_ENV, raising=False)
+        (tmp_path / 'Home-Proj').mkdir()
+
+        result = configured_known_projects_map(
+            TaskmasterConfig(project_root='~/Home-Proj'),
+        )
+
+        assert result == {'home_proj': str((tmp_path / 'Home-Proj').resolve())}
+
+    def test_default_dot_registers_the_process_cwd(self, tmp_path, monkeypatch):
+        cwd = tmp_path / 'Cwd-Proj'
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        monkeypatch.delenv(KNOWN_PROJECT_ROOTS_ENV, raising=False)
+
+        result = configured_known_projects_map(TaskmasterConfig())
+
+        assert result == {'cwd_proj': str(cwd.resolve())}
 
 
 class TestScopeCanonicalizesProjectId:

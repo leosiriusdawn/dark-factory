@@ -1,13 +1,15 @@
 """The pure reader of pytest CONFIGURATION and marker facts from file content.
 
-Shared by two consumers: the marker-deselection probe — static detection of
+Shared by three consumers: the marker-deselection probe — static detection of
 "every file-scoped pytest target is marker-deselected" (task 3494) — and the
 serial-recovery addopts derivation (``verify_plan.py::governing_addopts``,
 task 5079), which both need "which config does pytest read, and what are its
-addopts" answered one way.  A third reads only :func:`is_whole_tree_guard_module`:
-verify_plan's task-role guard-family enumeration and its census guard (task 7253).
+addopts" answered one way; and the merge gate's ``security_invariant``
+registration gate (``verify.py::marker_selects_any``, task 10240), which reads
+:func:`lookup_pytest_config` and :func:`marker_provably_unregistered` to skip
+its real ``--collect-only`` probe on positive proof the marker is unregistered.
 
-WHY STATIC, not a ``--collect-only`` probe.  This module's sole consumer is
+WHY STATIC, not a ``--collect-only`` probe, for the first two.  Their consumer is
 ``verify_plan._derive_module_runs``, and ``derive_verify_plan``'s docstring makes
 purity an explicit invariant of that layer ("never executes that guard itself,
 staying pure"): it is driven in every test through an injected
@@ -42,9 +44,12 @@ import posixpath
 import re
 import shlex
 import tomllib
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from enum import Enum
 
-from shared.pytest_mark_grammar import marker_name, pytestmark_elements
+from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_elements
 
 
 class _Unsupported(Exception):
@@ -77,20 +82,29 @@ def _pyproject_pytest_table(pyproject_text: str) -> dict | None:
     return table if isinstance(table, dict) else {}
 
 
+def ini_options(pyproject_text: str | None) -> dict | None:
+    """The ``[tool.pytest.ini_options]`` table of *pyproject_text*.
+
+    None for malformed TOML, a missing or non-dict table on the way, and a
+    native ``[tool.pytest]`` (toml mode) table, which has no ``ini_options``.
+    """
+    if not pyproject_text:
+        return None
+    options = (_pyproject_pytest_table(pyproject_text) or {}).get('ini_options')
+    return options if isinstance(options, dict) else None
+
+
 def addopts_tokens(pyproject_text: str | None) -> list[str] | None:
     """``[tool.pytest.ini_options].addopts`` from *pyproject_text*, as a token list.
 
     A ``str`` addopts is split with ``shlex``; a list keeps only its ``str``
-    elements.  Any other type, any malformed TOML, and any missing/non-dict
-    intermediate table yields None — including a native ``[tool.pytest]``
-    (toml mode) table, which has no ``ini_options``.
+    elements.  Any other type, and every case :func:`ini_options` answers None
+    for, yields None.
     """
-    if not pyproject_text:
+    options = ini_options(pyproject_text)
+    if options is None or 'addopts' not in options:
         return None
-    ini_options = (_pyproject_pytest_table(pyproject_text) or {}).get('ini_options')
-    if not isinstance(ini_options, dict) or 'addopts' not in ini_options:
-        return None
-    node = ini_options['addopts']
+    node = options['addopts']
     if isinstance(node, str):
         try:
             return shlex.split(node)
@@ -99,6 +113,27 @@ def addopts_tokens(pyproject_text: str | None) -> list[str] | None:
     if isinstance(node, list):
         return [element for element in node if isinstance(element, str)]
     return None
+
+
+def registered_marker_names(config_name: str, text: str | None) -> frozenset[str] | None:
+    """The marker names a pyproject's ``[tool.pytest.ini_options].markers`` registers.
+
+    Each ``str`` entry's name is its text before the first ``:`` or ``(``, stripped;
+    other entries are skipped. A pyproject with no ``markers`` registers nothing
+    (``frozenset()``). None means unknown: *config_name* is not a
+    ``pyproject.toml`` (an ini-style config is not read here), or its text is
+    absent, malformed, or not ini-options TOML. Never raises.
+    """
+    if posixpath.basename(config_name) != 'pyproject.toml':
+        return None
+    options = ini_options(text)
+    if options is None:
+        return None
+    entries = options.get('markers', [])
+    if not isinstance(entries, list):
+        return None
+    names = (re.split(r'[:(]', entry, maxsplit=1)[0].strip() for entry in entries if isinstance(entry, str))
+    return frozenset(name for name in names if name)
 
 
 #: pytest's config file names, in its lookup order within one directory
@@ -129,21 +164,50 @@ def _declares_pytest_config(name: str, text: str) -> bool | None:
     return _SETUP_CFG_PYTEST_SECTION.search(text) is not None
 
 
-def locate_pytest_config(start_dir: str, read: Callable[[str], str | None]) -> str | None:
-    """The config file pytest reads for a run rooted at *start_dir*, else None.
+@dataclass(frozen=True)
+class LocatedPytestConfig:
+    """The config file pytest reads (*path*, relative to the reader root) and the
+    content the walk read from it (*text*)."""
+
+    path: str
+    text: str
+
+
+class NoPytestConfig(Enum):
+    """Why :func:`lookup_pytest_config` names no config file."""
+
+    #: The walk reached the reader root and no file on it declares pytest
+    #: config. The one absence a consumer may read as "pytest reads no config
+    #: inside this tree"; pytest itself would keep walking above the root.
+    NONE_IN_TREE = 'none_in_tree'
+    #: A malformed ``pyproject.toml`` on the walk, where pytest raises a
+    #: UsageError rather than reading any config at all.
+    MALFORMED = 'malformed'
+    #: The question was not asked of the walk: here an absolute or escaping
+    #: start_dir (``verify_plan.py::pytest_config_lookup_for_command`` adds its
+    #: own refusals).
+    REFUSED = 'refused'
+
+
+#: The outcome of one pytest config walk.
+PytestConfigLookup = LocatedPytestConfig | NoPytestConfig
+
+
+def lookup_pytest_config(start_dir: str, read: Callable[[str], str | None]) -> PytestConfigLookup:
+    """The config file pytest reads for a run rooted at *start_dir*, as a structured outcome.
 
     pytest's own walk (``_pytest/config/findpaths.py::locate_config``):
     *start_dir*, then each ancestor, checking ``_PYTEST_CONFIG_NAMES`` in
-    order; the first file that declares pytest config wins. *start_dir* and
-    the result are relative to *read*'s root ('' or '.' is the root itself),
-    and the walk never looks above that root, so the answer is the config
-    pytest finds first or None. A malformed ``pyproject.toml`` on the way
-    also yields None. A *start_dir* that is absolute or escapes the root is
-    refused rather than walked.
+    order; the first file that declares pytest config wins and is returned as
+    a :class:`LocatedPytestConfig`. *start_dir* and the path are relative to
+    *read*'s root ('' or '.' is the root itself), and the walk never looks
+    above that root. Otherwise the :class:`NoPytestConfig` member says why:
+    NONE_IN_TREE, MALFORMED (a malformed ``pyproject.toml`` on the way), or
+    REFUSED (a *start_dir* that is absolute or escapes the root, never read).
     """
     directory = posixpath.normpath(start_dir or '.')
     if posixpath.isabs(directory) or directory == '..' or directory.startswith('../'):
-        return None
+        return NoPytestConfig.REFUSED
     while True:
         for name in _PYTEST_CONFIG_NAMES:
             path = name if directory == '.' else posixpath.join(directory, name)
@@ -152,12 +216,46 @@ def locate_pytest_config(start_dir: str, read: Callable[[str], str | None]) -> s
                 continue
             declares = _declares_pytest_config(name, text)
             if declares is None:
-                return None
+                return NoPytestConfig.MALFORMED
             if declares:
-                return path
+                return LocatedPytestConfig(path=path, text=text)
         if directory == '.':
-            return None
+            return NoPytestConfig.NONE_IN_TREE
         directory = posixpath.dirname(directory) or '.'
+
+
+def locate_pytest_config(start_dir: str, read: Callable[[str], str | None]) -> str | None:
+    """The path projection of :func:`lookup_pytest_config`: the config's path, else None.
+
+    None conflates the three absences; :func:`lookup_pytest_config` is the one
+    walk that tells them apart.
+    """
+    found = lookup_pytest_config(start_dir, read)
+    return found.path if isinstance(found, LocatedPytestConfig) else None
+
+
+def marker_provably_unregistered(lookup: PytestConfigLookup, marker: str) -> bool:
+    """Whether *lookup* positively proves that pytest's config registers no *marker*.
+
+    The single home of which lookup outcomes are proof:
+
+    - NONE_IN_TREE is proof: pytest reads no config inside the tree, so
+      nothing there registers *marker*.
+    - A :class:`LocatedPytestConfig` is proof only when
+      :func:`registered_marker_names` can read its markers (a
+      ``[tool.pytest.ini_options]`` pyproject) and *marker* is not among them.
+      An ini-style config or a native ``[tool.pytest]`` table is not read, so
+      it proves nothing.
+    - MALFORMED and REFUSED prove nothing.
+
+    Never raises.
+    """
+    if lookup is NoPytestConfig.NONE_IN_TREE:
+        return True
+    if isinstance(lookup, LocatedPytestConfig):
+        names = registered_marker_names(lookup.path, lookup.text)
+        return names is not None and marker not in names
+    return False
 
 
 #: Shell chain operators that terminate one clause of a chained command.
@@ -318,62 +416,6 @@ def module_level_marker_names(source: str | None) -> frozenset[str]:
         return frozenset()
 
     return _pytestmark_marker_names(tree.body)
-
-
-#: The sanctioned spelling of the whole-tree-scan ceiling.  Its VALUE lives in
-#: ``orchestrator/tests/_orch_helpers.py``, which production must not import, so
-#: guard-family membership is decided by the NAME the mark is spelled with.
-WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
-
-
-def module_level_timeout_arguments(source: str | None) -> tuple[ast.expr, ...]:
-    """The seconds expression of every ``pytest.mark.timeout(...)`` in *source*'s module ``pytestmark``.
-
-    Read from the LAST module-level binding only (``tree.body``, never a class or
-    function body), in element order, unevaluated.  Both spellings pytest-timeout
-    accepts are read — positional ``timeout(N)`` and keyword ``timeout(timeout=N)``;
-    a call with neither pins nothing and is skipped.  ``None``, a ``SyntaxError``
-    or a ``ValueError`` yields ``()``.  Never raises.
-    """
-    if not source:
-        return ()
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
-        return ()
-
-    arguments: list[ast.expr] = []
-    for element in pytestmark_elements(tree.body):
-        if not isinstance(element, ast.Call) or marker_name(element) != 'timeout':
-            continue
-        if element.args:
-            arguments.append(element.args[0])
-            continue
-        keyword_value = next(
-            (keyword.value for keyword in element.keywords if keyword.arg == 'timeout'), None,
-        )
-        if keyword_value is not None:
-            arguments.append(keyword_value)
-    return tuple(arguments)
-
-
-def is_whole_tree_guard_module(source: str | None) -> bool:
-    """True iff *source*'s module-level timeout mark is spelled via ``WHOLE_TREE_SCAN_TEST_TIMEOUT``.
-
-    THE ONE definition of the whole-tree guard family, consumed by
-    ``verify_plan``'s task-role enumeration and enforced complete by
-    ``orchestrator/tests/test_whole_tree_scan_timeout_guard.py``.  The bare name
-    and a dotted ``<module>.WHOLE_TREE_SCAN_TEST_TIMEOUT`` both count; a numeric
-    literal never does, whatever its value.  Never raises.
-    """
-    if not source or WHOLE_TREE_SCAN_TIMEOUT_NAME not in source:
-        return False
-    for argument in module_level_timeout_arguments(source):
-        if isinstance(argument, ast.Name) and argument.id == WHOLE_TREE_SCAN_TIMEOUT_NAME:
-            return True
-        if isinstance(argument, ast.Attribute) and argument.attr == WHOLE_TREE_SCAN_TIMEOUT_NAME:
-            return True
-    return False
 
 
 def _class_marker_names(node: ast.ClassDef) -> frozenset[str]:
@@ -881,16 +923,92 @@ def expression_definitely_deselects(expr: str, marker_names: frozenset[str]) -> 
     False.  A ``SyntaxError``, a ``ValueError`` and an empty *expr* likewise
     yield False.  Never raises.
     """
+    return _kleene_verdict(expr, marker_names) is False
+
+
+def expression_definitely_selects(expr: str, marker_names: frozenset[str]) -> bool:
+    """True iff *expr* provably selects an item carrying *marker_names*: Kleene TRUE.
+
+    The sibling of :func:`expression_definitely_deselects`, with the same grammar,
+    the same reading of a name outside *marker_names* as UNKNOWN, and the same
+    polarity: anything short of a definite TRUE is False.  Never raises.
+    """
+    return _kleene_verdict(expr, marker_names) is True
+
+
+def _kleene_verdict(expr: str, marker_names: frozenset[str]) -> bool | None:
+    """:func:`_kleene` over *expr*, or None for an empty, unparseable or unsupported one."""
     if not expr or not expr.strip():
-        return False
+        return None
     try:
         tree = ast.parse(expr, mode='eval')
     except (SyntaxError, ValueError):
-        return False
+        return None
     try:
-        return _kleene(tree.body, marker_names) is False
+        return _kleene(tree.body, marker_names)
     except (_Unsupported, RecursionError):
+        return None
+
+
+# Mirrors df_pytest_cost_class.py, which this package may not import; pinned by
+# orchestrator/tests/test_pytest_marker_deselection.py::TestCostClassVocabularyMirror.
+COST_CLASS_MARKER_NAMES = frozenset({'medium', 'large', 'host'})
+OFF_GATE_COST_CLASS_MARKER_NAMES = frozenset({'large', 'host'})
+
+
+def marker_names_applied_anywhere(source: str | None) -> frozenset[str]:
+    """Every marker name *source* applies at ANY scope: the upper bound, where the other readers are lower bounds.
+
+    Module and class ``pytestmark``, class and function decorators at any depth,
+    and ``pytest.param(..., marks=...)``.  Empty for None or unparseable
+    source.  Never raises.
+    """
+    if not source:
+        return frozenset()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return frozenset()
+    names = (marker_name(element) for element in _mark_elements_anywhere(tree))
+    return frozenset(name for name in names if name is not None)
+
+
+def applies_any_marker_anywhere(source: str | None, marker_names: frozenset[str]) -> bool:
+    """True iff :func:`marker_names_applied_anywhere` of *source* meets *marker_names*, parsing only when it might.
+
+    ``pytest.mark.NAME`` reaches NAME through an attribute dot, so a source
+    that nowhere spells a dot then NAME (across whitespace, line continuations
+    and comments, after Python's NFKC identifier normalisation) cannot apply
+    it, and skips the parse that dominates a whole-tree scan.  Never raises.
+    """
+    if not source or not _spells_an_attribute_named(source, marker_names):
         return False
+    return bool(marker_names_applied_anywhere(source) & marker_names)
+
+
+def _spells_an_attribute_named(source: str, names: frozenset[str]) -> bool:
+    text = source if source.isascii() else unicodedata.normalize('NFKC', source)
+    alternatives = '|'.join(re.escape(name) for name in sorted(names))
+    return re.search(rf'\.(?:[\s\\]|#.*)*(?:{alternatives})\b', text) is not None
+
+
+def _mark_elements_anywhere(tree: ast.Module) -> Iterator[ast.expr]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module | ast.ClassDef):
+            yield from pytestmark_elements(node.body)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            yield from node.decorator_list
+        if isinstance(node, ast.Call) and _is_pytest_param(node.func):
+            for keyword in node.keywords:
+                if keyword.arg == 'marks':
+                    yield from mark_elements(keyword.value)
+
+
+def _is_pytest_param(func: ast.expr) -> bool:
+    return (
+        isinstance(func, ast.Attribute) and func.attr == 'param'
+        and isinstance(func.value, ast.Name) and func.value.id == 'pytest'
+    )
 
 
 def deselecting_expression_for_targets(

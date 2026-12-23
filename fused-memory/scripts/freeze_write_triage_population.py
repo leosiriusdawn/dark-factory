@@ -34,8 +34,9 @@ import os
 import types
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from fused_memory.models.enums import MEM0_PRIMARY
 from fused_memory.models.scope import Scope
@@ -49,6 +50,9 @@ from fused_memory.server.write_triage import (
     resolve_candidate_k,
 )
 from fused_memory.utils.script_loader import load_script
+
+if TYPE_CHECKING:
+    from fused_memory.maintenance._utils import MaintenanceStores
 
 _SCRIPTS = Path(__file__).resolve().parent
 
@@ -71,6 +75,15 @@ SNAPSHOT_DIGEST_NAME = 'snapshot.sha256'
 #: wrote on their marker records before χ gave those markers a declared kind.
 _RECON_MARKER_FLAGS = ('flag_for_stage2', 'stage2_suppress')
 _RECON_MARKER_KINDS = frozenset({FLAG_FOR_STAGE2_MARKER_KIND, STAGE2_SUPPRESS_GUARD_KIND})
+
+
+class Slates(StrEnum):
+    """Which slate a write is judged on."""
+
+    #: The slate as frozen 2026-10-05, records created after the write included (π).
+    FROZEN = 'frozen'
+    #: Only records created strictly before the write, band re-decided (π2, PRD §12 D19).
+    WRITE_TIME = 'write-time'
 
 
 class PopulationWrite(TypedDict):
@@ -122,7 +135,7 @@ def _population_write(
 
 
 async def enumerate_population(
-    memory_service: Any,
+    stores: MaintenanceStores,
     *,
     projects: Sequence[str],
     since: datetime,
@@ -130,8 +143,9 @@ async def enumerate_population(
 ) -> tuple[list[PopulationWrite], dict[str, int]]:
     """Every write of *projects* created in ``[since, frozen_at]``, and what was excluded.
 
-    Each project's Mem0-primary categories are scrolled exhaustively; content
-    and metadata come from the public point read. A record whose
+    Each project's Mem0-primary categories are scrolled exhaustively on
+    ``stores.mem0``; content and metadata come from the public point read on
+    ``stores.service``, which was built over that same backend. A record whose
     ``created_at`` is not an aware timestamp is ``undated`` and one gone
     before its read is ``vanished``: both are excluded and counted, never
     guessed. Ordered by project, then instant, then id.
@@ -141,7 +155,7 @@ async def enumerate_population(
     for project_id in projects:
         scope = Scope(project_id=project_id)
         for category in POPULATION_CATEGORIES:
-            records = memory_service.mem0.scroll_all_by_metadata(scope, {'category': category})
+            records = stores.mem0.scroll_all_by_metadata(scope, {'category': category})
             async for record in records:
                 instant = parse_created_at(record.get('created_at'))
                 if instant is None:
@@ -149,7 +163,7 @@ async def enumerate_population(
                     continue
                 if not since <= instant <= frozen_at:
                     continue
-                stored = await memory_service.get_memory_by_id(project_id, str(record['id']))
+                stored = await stores.service.get_memory_by_id(project_id, str(record['id']))
                 if stored is None:
                     excluded['vanished'] += 1
                     continue
@@ -279,7 +293,7 @@ async def freeze_population(
 
 
 async def freeze_snapshot(
-    memory_service: Any,
+    stores: MaintenanceStores,
     *,
     projects: Sequence[str],
     since: datetime,
@@ -290,9 +304,9 @@ async def freeze_snapshot(
 ) -> dict[str, Any]:
     """The whole snapshot: the enumerated population, frozen, with how it was made."""
     writes, excluded_writes = await enumerate_population(
-        memory_service, projects=projects, since=since, frozen_at=frozen_at,
+        stores, projects=projects, since=since, frozen_at=frozen_at,
     )
-    frozen = await freeze_population(memory_service, writes, k=k, t_high=t_high, t_low=t_low)
+    frozen = await freeze_population(stores.service, writes, k=k, t_high=t_high, t_low=t_low)
     return {
         'schema_version': SNAPSHOT_SCHEMA_VERSION,
         'frozen_at': frozen_at.astimezone(UTC).isoformat(),
@@ -420,8 +434,8 @@ def _summary(snapshot: Mapping[str, Any], path: Path, sha256: str) -> dict[str, 
 
 
 async def _freeze_live(args: argparse.Namespace) -> dict[str, Any]:
-    from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-    from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+    from fused_memory.config.schema import FusedMemoryConfig
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 
     frozen_at = datetime.now(UTC)
     directory = snapshot_dir(args.out_root, frozen_at)
@@ -433,15 +447,11 @@ async def _freeze_live(args: argparse.Namespace) -> dict[str, Any]:
     config = FusedMemoryConfig()
     configured = types.SimpleNamespace(config=config)
     t_high, t_low = resolve_bands(configured)
-    memory = MemoryService(config)
-    await memory.initialize()
-    try:
+    async with maintenance_stores(config=config, open_as=ServiceOpen.READS) as stores:
         snapshot = await freeze_snapshot(
-            memory, projects=args.projects, since=args.since, frozen_at=frozen_at,
+            stores, projects=args.projects, since=args.since, frozen_at=frozen_at,
             k=resolve_candidate_k(configured), t_high=t_high, t_low=t_low,
         )
-    finally:
-        await memory.close()
     path = write_snapshot(args.out_root, snapshot)
     _, sha256 = load_snapshot(path)
     return _summary(snapshot, path, sha256)

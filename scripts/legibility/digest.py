@@ -28,30 +28,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# Self-bootstrap for standalone `python scripts/legibility/digest.py` runs —
-# must run BEFORE the `legibility.*` import below, since a direct script
-# invocation puts only scripts/legibility/ (not scripts/) on sys.path.
-# Skipped under pytest/normal package import: __name__ is 'legibility.digest'.
-# Verbatim the sampling.py:43-48 / census.py / nightly.py guard.
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from legibility.detectors import (  # noqa: E402  # debt: task 6760
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from legibility.detectors import (
     CarrierKind,
     ErrorHit,
     RecordHits,
     SignalClass,
     classify_agent_class,
+    dialogue_turn_text,
     error_hits,
-    is_non_dialogue_carrier,
     message_content,
     record_hits,
-    user_turn_text,
 )
-from legibility.inventory import (  # noqa: E402
+from legibility.inventory import (
     UNREADABLE_FILE_ERRORS,
     as_unreadable_file_error,
+    first_transcript_identity,
+    transcript_encoded_dir,
 )
+from shared.session.records import encode_cwd
 
 logger = logging.getLogger('legibility.digest')
 
@@ -105,10 +101,7 @@ def load_transcript(path: Any) -> list[dict[str, Any]]:
 
 def _summarize_input(tool_input: Any, *, limit: int = 200) -> str:
     """Canonical, size-capped string summary of a tool_use ``input`` dict."""
-    try:
-        summary = json.dumps(tool_input, sort_keys=True)
-    except TypeError:
-        summary = str(tool_input)
+    summary = _canonical_signature(tool_input)
     if len(summary) > limit:
         summary = summary[:limit] + '...'
     return summary
@@ -252,7 +245,7 @@ _CARRIER_ORDER = {kind: rank for rank, kind in enumerate(CarrierKind)}
 
 
 def _signal_items(hits: Sequence[RecordHits], signal: SignalClass) -> list[dict[str, Any]]:
-    """One text class's hits as digest items ``{index, pattern, context}``.
+    """One text class's hits as digest items ``{index, pattern, context, column}``.
 
     Record-major, then a STABLE sort on carrier kind, so a class read in
     several carrier kinds lists every tool_result hit, then every assistant
@@ -260,7 +253,7 @@ def _signal_items(hits: Sequence[RecordHits], signal: SignalClass) -> list[dict[
     items, so this order decides which items survive the byte cap.
     """
     items = [
-        (hit.carrier, {'index': index, 'pattern': hit.pattern, 'context': hit.line})
+        (hit.carrier, {'index': index, 'pattern': hit.pattern, 'context': hit.line, 'column': hit.column})
         for index, record in enumerate(hits)
         for hit in record.patterns[signal]
     ]
@@ -329,10 +322,39 @@ def _input_signature(tool_input: Any) -> str:
     could collapse two distinct long inputs onto the same prefix and
     produce a false-positive retry-loop group.
     """
+    return _canonical_signature(tool_input)
+
+
+def _canonical_signature(value: Any) -> str:
+    """Canonical, untruncated string form of any JSON-ish value: sorted-key
+    JSON, falling back to ``str`` for a value JSON cannot encode."""
     try:
-        return json.dumps(tool_input, sort_keys=True)
+        return json.dumps(value, sort_keys=True)
     except TypeError:
-        return str(tool_input)
+        return str(value)
+
+
+def _result_signatures_by_tool_use_id(
+    records: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Map each tool_result's ``tool_use_id`` to the canonical signature of
+    its content. A result with no id is skipped, so an id-less result can
+    never join an id-less attempt."""
+    signatures = {}
+    for record in records:
+        if record.get('type') != 'user':
+            continue
+        content = message_content(record)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') != 'tool_result':
+                continue
+            tool_use_id = block.get('tool_use_id')
+            if tool_use_id is None:
+                continue
+            signatures[tool_use_id] = _canonical_signature(block.get('content'))
+    return signatures
 
 
 def find_retry_loops(
@@ -367,7 +389,9 @@ def find_retry_loops(
     annotated line rather than a hidden failure (PRD Sec 7.2.1's
     fail-toward-genuine principle). A group with no designed results
     reports ``designed_outcome_count`` 0 and an empty ``designed_outcomes``,
-    and renders byte-identically to the pre-4751 format.
+    and, when it also has fewer than two distinct results, renders
+    byte-identically to the pre-4751 format (:func:`_render_retry_loops`
+    owns the rendering contract).
 
     ``designed_outcomes`` holds the DISTINCT ``(exit_code, label)`` pairs
     in first-appearance order -- deterministic by construction over the
@@ -379,6 +403,17 @@ def find_retry_loops(
     holds -- the same contract and the same resolver
     (:func:`_neighborhoods_to_partition`) as :func:`iter_genuine_errors`
     and :func:`iter_designed_outcomes`.
+
+    ``distinct_result_count`` is the number of DISTINCT canonical
+    tool_result contents among the group's calls, joined on the same
+    ``tool_use_id`` (a call with no id or no result contributes nothing).
+    It separates a re-read that observed change -- e.g. a verify-after-write
+    read-back -- from an unchanged retry, which task 5968 traced as the
+    source of a false "repeated the same query" census sighting. Any byte
+    difference counts, including volatile output such as timings, pids or
+    timestamps, so the count means "the results differed", not "the state
+    changed". Like the designed-outcome count it annotates, never
+    suppresses.
     """
     # `str | None` in the key, not `str`: _iter_tool_use_blocks selects on
     # `type == 'tool_use'` only, so a malformed block with no 'name' yields a
@@ -408,10 +443,17 @@ def find_retry_loops(
         if n['designed_outcome'] is not None and n['tool_use_id'] is not None
     }
 
+    results_by_id = _result_signatures_by_tool_use_id(records)
+
     loops = []
     for (name, signature), members in groups.items():
         if len(members) < RETRY_MIN:
             continue
+        distinct_results = {
+            results_by_id[tool_use_id]
+            for _index, tool_use_id in members
+            if tool_use_id in results_by_id
+        }
         designed_count = 0
         pairs: list[tuple[int | None, str]] = []
         seen: set[tuple[int | None, str]] = set()
@@ -431,6 +473,7 @@ def find_retry_loops(
             'indices': [index for index, _id in members],
             'designed_outcome_count': designed_count,
             'designed_outcomes': pairs,
+            'distinct_result_count': len(distinct_results),
         })
     return loops
 
@@ -490,48 +533,24 @@ def score_signals(counts: Mapping[str, int], n_user_turns: int) -> float:
 
 
 def iter_user_turns(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return genuine non-sidechain, non-meta human user turns.
+    """Return the human user turns, each with its record index: the records
+    :func:`detectors.dialogue_turn_text` keeps. That one rule, which the
+    classifier's INTERACTIVE also asks, is the whole filter; it already drops
+    client-rendered turns (:func:`detectors.is_client_rendered_turn`).
 
-    Excludes: non-'user' records, isSidechain=True (subagent) turns,
-    isMeta=True (system-injected) turns, user records whose content is
-    entirely tool_result blocks, a record whose harness provenance names a
-    non-human producer (:func:`reingestion.has_non_human_origin` -- a background-task
-    notification, an auto-continuation, a coordinator or peer message), and
-    re-ingested machine content (:func:`reingestion.is_reingested_content`): a pasted
-    coder judgment, and every harness-injected briefing/prompt/report/
-    context-block turn -- the orchestrator briefing, the trickle-coder and
-    resume prompts, the reconciliation judge's run-review prompt and a lone
-    memory-context block alike (see :func:`reingestion.is_harness_injected_turn`). Every
-    one of those injected shapes lands in the transcript as ordinary
-    user-role text (isMeta unset), so isMeta alone cannot exclude any of
-    them. The gold bucket asks the SAME predicate every scalar detector asks
-    (:func:`detectors.is_non_dialogue_carrier`) rather than holding a private copy of
-    the rule: task 5685's ruling that the fix belongs at the
-    content-classification layer, not per bucket.
-
-    This function is the SINGLE source for both the gold user_corrections
-    section and render_digest's n_user_turns score component, so this one
-    filter excludes such a turn from the body AND the score together --
+    This function is the SINGLE source for both the gold user_turns
+    section and render_digest's n_user_turns score component, so a turn
+    this filter drops leaves the body AND the score together --
     which is exactly what confusion-census-2026-07-31 §3.1 asks for, its
     clusters 1.1(b) and 1.2 being one event observed from two surfaces.
-    User corrections are gold (PRD Sec 5) -- this is the highest-priority
+    User turns are gold (PRD Sec 5) -- this is the highest-priority
     digest section.
     """
-    turns = []
-    for index, record in enumerate(records):
-        if record.get('type') != 'user':
-            continue
-        if record.get('isSidechain'):
-            continue
-        if record.get('isMeta'):
-            continue
-        text = user_turn_text(record)
-        if text is None:
-            continue
-        if is_non_dialogue_carrier(record, text):
-            continue
-        turns.append({'index': index, 'text': text})
-    return turns
+    return [
+        {'index': index, 'text': text}
+        for index, record in enumerate(records)
+        if (text := dialogue_turn_text(record)) is not None
+    ]
 
 
 def _yaml_dquote(value: Any) -> str:
@@ -548,7 +567,7 @@ def _yaml_dquote(value: Any) -> str:
     return f'"{escaped}"'
 
 
-DIGEST_INSTRUMENT_VERSION: int = 7
+DIGEST_INSTRUMENT_VERSION: int = 11
 """Which generation of this instrument produced a given digest.
 
 BUMP POLICY: increment whenever a signal detector or the gold-turn
@@ -579,6 +598,20 @@ keys do NOT bump it.
   7 -- the prior-round adjudicator, escalation-watcher rotation and retired
        pre-5356 replan prompt markers (reingestion.HARNESS_PROMPT_MARKERS,
        task 7441), consulted by the gold-turn filter and every dialogue carrier.
+  8 -- the headless-SDK prompt record rule (reingestion.is_headless_sdk_prompt,
+       task 6953), consulted with the non-human-origin rule by the gold-turn
+       filter and every dialogue carrier.
+  9 -- the periodic-census verifier and synthesis prompt markers
+       (reingestion.HARNESS_PROMPT_MARKERS, task 6847), consulted by the
+       gold-turn filter and every dialogue carrier.
+  10 -- the client-rendered turn rule (detectors.is_client_rendered_turn,
+       task 7442), inside detectors.dialogue_turn_text since task 11556,
+       consulted by the gold-turn filter and the classifier's interactive
+       fallback, never by a dialogue carrier.
+  11 -- df_guard's bare 'blocked:' replaced by two anchored refusal
+       literals, the harness '<tool_use_error>' prefix and
+       recon_write_policy's JSON error (detectors.DF_GUARD_PATTERNS,
+       task 13520): 'blocked:' in source, diff or log text no longer counts.
 
 This answers ``plans/confusion-census-2026-07-31.md:151`` (Sec 6): the
 next census must be able to tell a pre-fix trace from a live regression.
@@ -586,7 +619,7 @@ next census must be able to tell a pre-fix trace from a live regression.
 
 FRONTMATTER_KEYS: tuple[str, ...] = (
     'session', 'cwd', 'encoded_dir', 'agent_class', 'date', 'size_bytes', 'score',
-    'n_user_turns', 'truncated_items', 'instrument_version',
+    'n_user_turns', 'truncated_items', 'parent_session', 'instrument_version',
 )
 """Top-level frontmatter keys in the exact PRD Sec 7.2 order (everything
 before ``signal_counts``, which is rendered as its own nested block).
@@ -613,6 +646,10 @@ rendered body for :data:`ITEM_TRUNCATION_MARKER`, which item content can
 quote on its own), maintained over the POST-trim sections (see
 :func:`_truncate_sections`), so it describes the body that actually
 ships.
+
+``parent_session`` names the parent's ``sessionId`` for a sub-agent
+transcript, whose ``session`` is its
+:class:`~legibility.inventory.TranscriptIdentity` key, and is '' otherwise.
 
 ``instrument_version`` (task 3610) stays LAST of the top-level keys, and
 that position is pinned by its own test: a generation marker belongs after
@@ -680,7 +717,15 @@ def _first_present(records: list[dict[str, Any]], key: str) -> Any:
 
 
 def _derive_session(records: list[dict[str, Any]]) -> str:
-    return _first_present(records, 'sessionId') or 'unknown'
+    identity = first_transcript_identity(records)
+    return identity.key if identity is not None else 'unknown'
+
+
+def _derive_parent_session(records: list[dict[str, Any]]) -> str:
+    identity = first_transcript_identity(records)
+    if identity is None or identity.parent_session is None:
+        return ''
+    return identity.parent_session
 
 
 def _derive_cwd(records: list[dict[str, Any]]) -> str:
@@ -695,39 +740,23 @@ def _derive_date(records: list[dict[str, Any]]) -> str:
     return timestamp.split('T', 1)[0]
 
 
-def _encode_cwd(cwd: str) -> str:
-    """Mirror Claude Code's own ``~/.claude/projects/<enc>`` encoding.
-
-    '/', '.' AND '_' all map to '-', and case is preserved — same rule as
-    orchestrator.session_registry.encode_cwd, the canonical implementation,
-    which carries the authoritative statement of the rule and the record of
-    the 738 real (encoded-dir, decoded-cwd) pairs it was validated against.
-    Reused here as the fallback when the real transcript path isn't
-    available to read the ground-truth encoded dir name off disk.
-
-    Agreement with the canonical is not left to goodwill: it is asserted
-    row-for-row against real on-disk dir names by
-    ``scripts/tests/test_legibility_inventory.py``'s ``TestEncoderLockstep``
-    (task 3272, which found this copy and three others all missing '_').
-    """
-    return cwd.replace('/', '-').replace('.', '-').replace('_', '-')
-
-
 def _derive_encoded_dir(records: list[dict[str, Any]], cwd: str, path: Any) -> str:
-    """Prefer the real transcript file's parent dir name (ground truth);
-    fall back to mirror-encoding the derived *cwd* when no *path* is given
-    or *cwd* itself could not be derived."""
+    """Prefer the encoded dir the real transcript file is filed under
+    (ground truth, :func:`inventory.transcript_encoded_dir`); fall back to
+    ``shared.session.records.encode_cwd`` of the derived *cwd* when no *path* is given or
+    that dir name is empty, or to 'unknown' when *cwd* itself could not be
+    derived."""
     if path is not None:
-        parent_name = Path(path).parent.name
-        if parent_name:
-            return parent_name
+        encoded_dir = transcript_encoded_dir(Path(path))
+        if encoded_dir:
+            return encoded_dir
     if cwd == 'unknown':
         return 'unknown'
-    return _encode_cwd(cwd)
+    return encode_cwd(cwd)
 
 
 SECTION_HEADINGS: dict[str, str] = {
-    'user_corrections': 'User Corrections',
+    'user_turns': 'User Turns',
     'error_neighborhoods': 'Error Neighborhoods',
     'self_corrections': 'Self-Corrections',
     'retry_loops': 'Retry Loops',
@@ -745,12 +774,12 @@ Sec 11 alpha observable: "frontmatter + the four signal-class sections")."""
 SECTION_PRIORITY: tuple[str, ...] = (
     'designed_outcomes',
     'retry_loops', 'not_found', 'error_neighborhoods', 'df_guard', 'interrupt',
-    'self_corrections', 'user_corrections',
+    'self_corrections', 'user_turns',
 )
 """Section keys in ASCENDING signal priority -- index 0 is dropped/trimmed
-FIRST under the 15KB soft cap, the last entry ('user_corrections', gold)
+FIRST under the 15KB soft cap, the last entry ('user_turns', gold)
 is trimmed LAST (PRD Sec 7.2: "truncate lowest-signal sections last"; PRD
-Sec 5: user corrections are gold). Digest bodies render in the REVERSE of
+Sec 5: user turns are gold). Digest bodies render in the REVERSE of
 this order (gold first). Ranking mirrors SIGNAL_WEIGHTS magnitude
 (self_correct 3.0 > df_guard/interrupt 2.0 > tool_error/not_found 1.0),
 with retry_loops below those since it carries no SIGNAL_WEIGHTS entry at
@@ -772,8 +801,17 @@ carrying their own designed-outcome count and the rules that fired (see
 priority order and no re-prioritisation is needed."""
 
 
-def _render_user_corrections(items: list[dict[str, Any]]) -> list[str]:
-    return [f"- (turn {item['index']}) {item['text']}" for item in items]
+def _record_label(index: int) -> str:
+    """Render an item's '(record N)' label. N is the item's 0-based
+    position among the transcript's parsed records, whatever their type,
+    so it is not a user-turn ordinal; frontmatter ``n_user_turns`` counts
+    those.
+    Pinned by scripts/tests/test_legibility_digest.py::TestItemRecordLabels."""
+    return f'(record {index})'
+
+
+def _render_user_turns(items: list[dict[str, Any]]) -> list[str]:
+    return [f"- {_record_label(item['index'])} {item['text']}" for item in items]
 
 
 def _exit_marker(exit_code: int | None) -> str:
@@ -791,7 +829,7 @@ def _render_error_neighborhoods(items: list[dict[str, Any]]) -> list[str]:
         summary = item['attempt_input_summary'] or ''
         marker = _exit_marker(item['exit_code'])
         lines.append(
-            f"- (turn {item['index']}) {tool}({summary}) -> "
+            f"- {_record_label(item['index'])} {tool}({summary}) -> "
             f"{marker}{item['error_content']}"
         )
     return lines
@@ -807,7 +845,7 @@ def _render_designed_outcomes(items: list[dict[str, Any]]) -> list[str]:
         summary = item['attempt_input_summary'] or ''
         marker = _exit_marker(item['exit_code'])
         lines.append(
-            f"- (turn {item['index']}) {tool}({summary}) -> "
+            f"- {_record_label(item['index'])} {tool}({summary}) -> "
             f"{marker}[{item['designed_outcome']}] {item['error_content']}"
         )
     return lines
@@ -815,31 +853,34 @@ def _render_designed_outcomes(items: list[dict[str, Any]]) -> list[str]:
 
 def _render_self_corrections(items: list[dict[str, Any]]) -> list[str]:
     return [
-        f"- (turn {item['index']}) [{item['pattern']}] {item['context']}"
+        f"- {_record_label(item['index'])} [{item['pattern']}] {item['context']}"
         for item in items
     ]
 
 
 def _render_retry_loops(items: list[dict[str, Any]]) -> list[str]:
     """Render each retry group, annotating it with how many of its calls
-    ended in a DESIGNED outcome (census 2026-08-26 R1, task 4751).
+    ended in a DESIGNED outcome (census 2026-08-26 R1, task 4751) and, when
+    the repeated calls got different answers, how many distinct results
+    they returned (task 5968) -- the fact that tells a re-read that
+    observed change from an unchanged retry.
 
     Two contracts this locks:
 
-    * A group with ZERO designed results takes an explicit early branch
-      (``if not designed: ... continue``) that emits the pre-4751 f-string
-      verbatim -- byte-identity is a contract, not an accident of an
+    * A group with ZERO designed results and fewer than two distinct
+      results takes an explicit early branch that emits the pre-4751
+      f-string verbatim -- byte-identity is a contract, not an accident of an
       annotation that happens to render empty, and spelling it as its own
       branch is what makes "genuine retry storms are untouched" a testable
       literal-f-string assertion rather than a claim about interpolation.
-    * The annotation sits to the LEFT of the stable ``": {signature}"``
+    * Both annotations sit to the LEFT of the stable ``": {signature}"``
       terminator, so :func:`_cap_item` byte-truncates the signature first
       and leaves the annotation legible -- exactly the reason
       :func:`_exit_marker` promotes an exit code out of raw prose. The
       groups that most need explaining are the ones with the longest
       commands, i.e. precisely those the cap would otherwise eat.
 
-    The count is always rendered ALONGSIDE the group's full ``count``,
+    Each count is always rendered ALONGSIDE the group's full ``count``,
     never in place of it: the annotation explains churn, it never hides
     how much churn there was. Each distinct ``(exit_code, label)`` pair is
     then named with the SAME ``[exit N] [label]`` spelling
@@ -850,23 +891,39 @@ def _render_retry_loops(items: list[dict[str, Any]]) -> list[str]:
     lines = []
     for item in items:
         designed = item['designed_outcome_count']
-        if not designed:
+        distinct = item['distinct_result_count']
+        if not designed and distinct < 2:
             lines.append(f"- {item['tool']} x{item['count']}: {item['signature']}")
             continue
-        rules = ', '.join(
-            f'{_exit_marker(code)}[{label}]'
-            for code, label in item['designed_outcomes']
-        )
-        lines.append(
-            f"- {item['tool']} x{item['count']}"
-            f' ({designed} designed-outcome results: {rules})'
-            f": {item['signature']}"
-        )
+        line = f"- {item['tool']} x{item['count']}"
+        if designed:
+            rules = ', '.join(
+                f'{_exit_marker(code)}[{label}]'
+                for code, label in item['designed_outcomes']
+            )
+            line += f' ({designed} designed-outcome results: {rules})'
+        if distinct >= 2:
+            line += f' ({distinct} distinct results)'
+        lines.append(f"{line}: {item['signature']}")
     return lines
 
 
+def _signal_excerpt(line: str, column: int, match_length: int) -> str:
+    """The window of *line* around the match at *column*, with '...' at
+    each end where the line was clipped."""
+    start = max(0, column - SIGNAL_EXCERPT_LEAD_CHARS)
+    end = column + match_length + SIGNAL_EXCERPT_TAIL_CHARS
+    lead = '...' if start > 0 else ''
+    tail = '...' if end < len(line) else ''
+    return f'{lead}{line[start:end]}{tail}'
+
+
 def _render_scalar_signal(items: list[dict[str, Any]]) -> list[str]:
-    return [f"- (turn {item['index']}) {item['pattern']}" for item in items]
+    return [
+        f"- {_record_label(item['index'])} [{item['pattern']}] "
+        f"{_signal_excerpt(item['context'], item['column'], len(item['pattern']))}"
+        for item in items
+    ]
 
 
 @dataclass(frozen=True)
@@ -887,8 +944,8 @@ _SectionDetector = Callable[[_DigestScan], list[dict[str, Any]]]
 _ItemRenderer = Callable[[list[dict[str, Any]]], list[str]]
 
 _SECTION_RENDERERS: dict[str, tuple[_SectionDetector, _ItemRenderer]] = {
-    'user_corrections': (
-        lambda scan: iter_user_turns(scan.records), _render_user_corrections,
+    'user_turns': (
+        lambda scan: iter_user_turns(scan.records), _render_user_turns,
     ),
     'error_neighborhoods': (
         lambda scan: iter_genuine_errors(neighborhoods=scan.neighborhoods),
@@ -944,9 +1001,28 @@ without having been capped. ``truncated_items`` is therefore tracked from
 what :func:`_cap_item` actually did (see :func:`_build_sections`), never
 re-derived by scanning the rendered body."""
 
+DEFAULT_MAX_BYTES = 15360
+"""The PRD §7.2 per-digest soft cap, in UTF-8 bytes.
+
+SOFT because :func:`_truncate_sections` stops trimming once every section is
+empty: a soft cap cannot shrink the frontmatter itself, so a digest whose
+frontmatter alone exceeds *max_bytes* (a pathological ``cwd``/``session``
+value, or a very small injected cap) renders LARGER than the cap."""
+
 MAX_ITEM_BYTES = 2048
 """Hard ceiling on a single rendered item's UTF-8 byte length, regardless
 of how large *max_bytes* is."""
+
+SIGNAL_EXCERPT_LEAD_CHARS = 80
+"""Characters of a scalar-signal item's matched line kept before the match.
+A guard trip's matched line is often several KB with the match deep inside,
+so rendering it whole would let the head-keeping byte cap cut off the very
+text that explains it."""
+
+SIGNAL_EXCERPT_TAIL_CHARS = 200
+"""Characters of a scalar-signal item's matched line kept after the end of
+the match, which is where a refusal usually states its reason; see
+SIGNAL_EXCERPT_LEAD_CHARS."""
 
 MIN_ITEM_BYTES = 256
 """Floor on a single rendered item's cap, even for a very small
@@ -1042,7 +1118,7 @@ def _cap_item(line: str, cap: int) -> str:
 def _build_sections(
     records: list[dict[str, Any]],
     *,
-    item_max_bytes: int = _item_byte_cap(15360),
+    item_max_bytes: int,
     hits: Sequence[RecordHits] | None = None,
 ) -> tuple[dict[str, list[str]], set[tuple[str, int]]]:
     """Run every detector once and render its hits to markdown bullet
@@ -1086,7 +1162,7 @@ def _build_sections(
 
 
 def _render_body(sections: dict[str, list[str]]) -> str:
-    """Render non-empty sections, gold (user_corrections) first, retry_loops
+    """Render non-empty sections, gold (user_turns) first, retry_loops
     last -- the REVERSE of the ascending-priority SECTION_PRIORITY order."""
     blocks = []
     for key in reversed(SECTION_PRIORITY):
@@ -1225,7 +1301,7 @@ def render_digest(
     *,
     agent_class: str,
     path: Any = None,
-    max_bytes: int = 15360,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> str:
     """Render the full markdown digest: frontmatter + one section per
     non-empty signal class (PRD Sec 7.2), soft-capped at *max_bytes*.
@@ -1233,11 +1309,12 @@ def render_digest(
     *agent_class* is the caller's already-resolved class (typically
     :func:`detectors.classify_agent_class`'s result) -- render_digest never
     classifies on its own. *path*, when given, sources ``encoded_dir``
-    from the transcript file's real parent dir name; otherwise it falls
+    from the encoded dir the transcript file is filed under
+    (:func:`inventory.transcript_encoded_dir`); otherwise it falls
     back to mirror-encoding the derived ``cwd`` (see
     :func:`_derive_encoded_dir`). When the unrestricted render exceeds
     *max_bytes*, :func:`_truncate_sections` trims lowest-signal sections
-    first (gold user-corrections last); a digest already under the cap is
+    first (gold user turns last); a digest already under the cap is
     returned unmodified (zero trim iterations).
     """
     cwd = _derive_cwd(records)
@@ -1259,6 +1336,7 @@ def render_digest(
         # the key; _truncate_sections resolves the real value against the
         # POST-trim sections it is about to render.
         'truncated_items': 0,
+        'parent_session': _derive_parent_session(records),
         'instrument_version': DIGEST_INSTRUMENT_VERSION,
         'signal_counts': counts,
     }
@@ -1274,7 +1352,8 @@ def render_digest(
 
 
 def build_digest(
-    path: Any, *, agent_class_override: str | None = None, max_bytes: int = 15360,
+    path: Any, *, agent_class_override: str | None = None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> str:
     """Orchestrate the full pipeline for a single transcript file: parse,
     classify, render. This is the headline entry point (PRD Sec 8.1
@@ -1315,7 +1394,7 @@ def main(argv: Sequence[str]) -> int:
         help='Render this agent_class instead of classifying the transcript',
     )
     parser.add_argument(
-        '--max-bytes', type=int, default=15360,
+        '--max-bytes', type=int, default=DEFAULT_MAX_BYTES,
         help='Soft byte cap for the rendered digest (default: %(default)s)',
     )
     parser.add_argument(

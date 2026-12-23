@@ -29,6 +29,8 @@ from fused_memory.arm_harness.slate import (
     load_llm_slate,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = Path(__file__).parents[3]
 COMMITTED_ARMS = REPO_ROOT / 'scripts' / 'local-model-serving' / 'arms.yaml'
 PARAMS = LlmParams(temperature=0.0, max_tokens=4096)

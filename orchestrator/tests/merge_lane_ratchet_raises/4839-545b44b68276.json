@@ -1,0 +1,18 @@
+{
+  "task_id": "4839",
+  "reason": "JournaledMergeQueue's put_nowait adds one isinstance branch: it admits every MergeRequest the harness's merge queue accepts, so a request is crash-durable from enqueue instead of from buffering; the None shutdown sentinel passes through un-journaled.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/queue_store.py",
+      "baseline": 96,
+      "current": 97
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5809,
+      "current": 5810
+    }
+  ]
+}

@@ -115,6 +115,7 @@ from _workflow_helpers import (
 from escalation.models import Escalation
 from pydantic import ValidationError
 from shared.cost_store import CostStore
+from shared.execution_path import ExecutionPath
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, SIMPLE_TASK
@@ -135,12 +136,14 @@ from orchestrator.digest import (
 )
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import TaskReport
 from orchestrator.review_checkpoint import ReviewCheckpoint
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures — file-local, mirroring test_workflow_e2e.py:153-203 /
@@ -761,6 +764,7 @@ class TestTierStableWithinOneDispatch:
     # above) unmodified -- see that fixture's docstring for why it is shared
     # rather than redefined per class.
 
+    @pytest.mark.large
     async def test_routing_tier_stable_across_verify_debug_iterations(
         self, stock_config, git_ops, task_assignment, monkeypatch,
     ):
@@ -909,6 +913,7 @@ class TestRetryTierBumpAcrossDispatches:
             'role': 'implementer', 'model': 'sonnet', 'effort': 'high',
             'budget_usd': 10.0, 'max_turns': 80, 'source_layer': 'config',
             'rule_id': None, 'rejected': [], 'routing_tier': 0, 'decided_at': None,
+            'plan_steps': 5, 'plan_modules': 1,
         }
         return {
             'files': ['lib'],
@@ -1020,19 +1025,22 @@ class TestCeilingFallbackDoesNotBlockDispatch:
 
     Seeds a REAL ``shared.cost_store.CostStore`` on a tmp runs.db with an
     actual completed 'opus' invocation row via the store's own write API, so
-    the ``>= ceiling`` comparison at routing.py:441-443 reads a genuine
-    ``model_cost_in_window`` result (cost_store.py:265) rather than a
-    stubbed number -- exercising ``TaskWorkflow._ceiling_spend_by_model``'s
-    trailing-24h window query (workflow.py:12121, ``_trailing_24h_window``
-    at :1140) as one wired path. ``cost_store`` is a plain post-construction
-    attribute (workflow.py:1192), attached the same way ``event_store`` is
-    attached elsewhere in this suite.
+    the ``>= ceiling`` comparison in ``routing.py::model_rejection_reason``
+    reads a genuine ``CostStore.model_cost_in_window`` result rather than a
+    stubbed number -- exercising ``routing_dispatch.py::ceiling_spend_by_model``'s
+    trailing-24h window query as one wired path. ``cost_store`` is a plain
+    post-construction attribute of ``TaskWorkflow``, attached the same way
+    ``event_store`` is attached elsewhere in this suite.
 
     Uses 'opus' rather than ``claude-fable-5``: fable is deliberately absent
     from the stock ``allowed_models`` until xi admits it, so pinning fable
-    would reject on the allowlist FIRST (routing.py check order: allowlist
-    -> ceiling -> capacity, routing.py:439-445) and this suite would
-    silently assert the wrong rejection mechanism.
+    would reject on the allowlist FIRST (``model_rejection_reason`` checks
+    allowlist -> ceiling -> capacity) and this suite would silently assert
+    the wrong rejection mechanism.
+
+    Task 5366: a spend read that fails is refused as
+    ``model-ceiling-unevaluated`` (fail closed) rather than read as $0, and
+    it falls back the same one layer without blocking the dispatch.
     """
 
     _CEILING_USD = 10.0
@@ -1095,6 +1103,35 @@ class TestCeilingFallbackDoesNotBlockDispatch:
         finally:
             await cost_store.close()
 
+    async def test_unreadable_spend_fails_closed_without_blocking(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        config.routing.per_model_daily_ceiling_usd = {'opus': self._CEILING_USD}
+        config.models.implementer = 'sonnet'
+        task_assignment.task['metadata']['model_overrides'] = {'implementer': 'opus'}
+
+        unreadable_store = MagicMock(spec=CostStore)
+        unreadable_store.model_cost_in_window = AsyncMock(
+            side_effect=RuntimeError('cost store down'),
+        )
+
+        stub = _RoutingRecorderStub()
+        workflow, _scheduler, rec = _make_rig(
+            config, git_ops, task_assignment, stub, monkeypatch,
+        )
+        workflow.cost_store = unreadable_store
+
+        outcome = (await workflow.run()).outcome
+
+        assert stub.route_by_role['implementer']['model'] == config.models.implementer
+        impl_events = [e for e in _routing_events(rec) if e['data']['role'] == 'implementer']
+        assert impl_events, f'expected an implementer routing_decision event: {rec.events!r}'
+        assert impl_events[-1]['data']['rejected'] == [
+            'metadata_override:model-ceiling-unevaluated',
+        ]
+        assert impl_events[-1]['data']['source_layer'] == 'config'
+        assert outcome == WorkflowOutcome.DONE
+
     async def test_below_ceiling_control_resolves_the_override(
         self, config, git_ops, task_assignment, tmp_path, monkeypatch,
     ):
@@ -1137,7 +1174,7 @@ class TestCeilingFallbackDoesNotBlockDispatch:
 @pytest.mark.asyncio
 class TestSaturationStampRoutesNextDispatchFullPath:
     """PRD boundary scenario 8: once a SIMPLE_TASK dispatch demonstrably
-    exhausts its turn cap, ``_stamp_simple_saturated`` (task nu,
+    exhausts its turn cap, ``_stamp_single_session_saturated`` (task nu,
     workflow.py:5157) retires the 'simple' label, and the NEXT dispatch --
     seeded from that ACTUAL persisted metadata, never a hand-written
     ``{'simple_saturated': True}`` literal -- takes the full architect path,
@@ -1146,10 +1183,10 @@ class TestSaturationStampRoutesNextDispatchFullPath:
     byte-equivalent (the architect's config model is already opus), so the
     discriminating assertion below is ``rule_id``, not the model.
 
-    Half 1 drives ``_run_simple_task()`` directly against a real
+    Half 1 drives ``_run_single_session(ExecutionPath.SIMPLE_TASK)`` directly against a real
     ``TaskWorkflow`` -- this method's OWN internal gating (``if not
     result.success: ...``) is what is under test, not the outer
-    ``_should_run_simple_task()`` dispatch gate -- with
+    ``_select_execution_path()`` dispatch selector -- with
     ``orchestrator.workflow.invoke_agent`` faked to return the exact
     ``AgentResult`` shape (``subtype='error_max_turns'``) that
     ``classify_agent_failure`` maps to ``AgentFailureKind.MAX_TURNS``,
@@ -1198,12 +1235,12 @@ class TestSaturationStampRoutesNextDispatchFullPath:
 
         # Premise: a clean, un-saturated, author-declared simple task takes
         # the SIMPLE_TASK path.
-        assert workflow._should_run_simple_task() is True
+        assert workflow._select_execution_path().path is ExecutionPath.SIMPLE_TASK
 
         # -- Half 1 (WRITE side): a demonstrated turn-cap exhaustion stamps
         # simple_saturated=True through a genuine scheduler merge write AND
         # the in-memory task dict.
-        outcome_1 = await workflow._run_simple_task()
+        outcome_1 = await workflow._run_single_session(ExecutionPath.SIMPLE_TASK)
         assert outcome_1 is None
         assert backend.blob['routing']['simple_saturated'] is True
         assert workflow.task['metadata']['routing']['simple_saturated'] is True
@@ -1211,7 +1248,7 @@ class TestSaturationStampRoutesNextDispatchFullPath:
         # Two writes landed in round 1: _invoke's routing-decision mirror
         # (fires first, so it still reads simple_saturated=False -- nothing
         # has stamped yet) then the stamp write itself (flips False->True;
-        # _stamp_simple_saturated carries `latest`/`history` forward
+        # _stamp_single_session_saturated carries `latest`/`history` forward
         # unchanged, unlike the mirror's own with_decision -- task_metadata.
         # RoutingState). Asserted on each write's OWN identity (its
         # simple_saturated value), not a bare count: a count-only assertion
@@ -1234,7 +1271,7 @@ class TestSaturationStampRoutesNextDispatchFullPath:
 
         # Idempotence: driving a second demonstrated exhaustion sees ONE
         # effective state (simple_saturated stays True, not re-toggled).
-        # _stamp_simple_saturated's own early return (already True) skips
+        # _stamp_single_session_saturated's own early return (already True) skips
         # its write this time, so exactly one NEW write lands -- _invoke's
         # routing-decision mirror -- and it must still carry
         # simple_saturated=True forward. This is the assertion that
@@ -1243,7 +1280,7 @@ class TestSaturationStampRoutesNextDispatchFullPath:
         # writes just as readily as one, provided round 1 had also
         # regressed to one write -- 0 == 1 - 1 is a false positive for the
         # same regression the round-1 checks above already guard against.
-        outcome_2 = await workflow._run_simple_task()
+        outcome_2 = await workflow._run_single_session(ExecutionPath.SIMPLE_TASK)
         assert outcome_2 is None
         assert backend.blob['routing']['simple_saturated'] is True
         assert workflow.task['metadata']['routing']['simple_saturated'] is True
@@ -1282,7 +1319,7 @@ class TestSaturationStampRoutesNextDispatchFullPath:
 
         # (a) the saturated label is retired -- the full PLAN path runs, not
         # SIMPLE_TASK.
-        assert workflow2._should_run_simple_task() is False
+        assert workflow2._select_execution_path().path is not ExecutionPath.SIMPLE_TASK
 
         outcome = (await workflow2.run()).outcome
         assert outcome == WorkflowOutcome.DONE
@@ -1604,7 +1641,7 @@ class TestOutOfBandParity:
         rec = _RecordingEventStore()
         task = {
             'id': '42', 'title': 't', 'description': 'd',
-            'metadata': {'model_overrides': {'steward': 'haiku', 'triage': 'haiku'}},
+            'metadata': {'model_overrides': {'steward': 'haiku'}},
         }
         # make_steward's config stamps models.steward = 'opus' (conftest.py)
         # -- distinct from 'haiku', so the layers genuinely disagree, same
@@ -1715,20 +1752,22 @@ class TestOutOfBandParity:
 
 class _CostedInvokeStub:
     """Bare ``invoke_agent`` double (mirrors ``_MinimalRouteRecorder``) that
-    returns a caller-fixed ``cost_usd``/``turns`` ``AgentResult`` instead of
-    the zero-valued defaults -- this scenario's $/done and turn-cap-
-    saturation assertions need real, non-accidental numbers to distinguish
-    "computed correctly" from "happens to be zero"."""
+    returns a caller-fixed ``cost_usd``/``turns``/``agentic_turns``
+    ``AgentResult`` instead of the zero-valued defaults -- this scenario's
+    $/done and turn-cap-saturation assertions need real, non-accidental
+    numbers to distinguish "computed correctly" from "happens to be zero"."""
 
-    def __init__(self, *, cost_usd: float, turns: int) -> None:
+    def __init__(self, *, cost_usd: float, turns: int, agentic_turns: int) -> None:
         self._cost_usd = cost_usd
         self._turns = turns
+        self._agentic_turns = agentic_turns
         self.calls: list[dict[str, object]] = []
 
     async def invoke_agent(self, **kwargs) -> AgentResult:
         self.calls.append(kwargs)
         return AgentResult(
             success=True, output='OK', cost_usd=self._cost_usd, turns=self._turns,
+            agentic_turns=self._agentic_turns,
         )
 
 
@@ -1793,8 +1832,12 @@ class TestRollupRendersRigProducedRows:
             assert impl_max_turns > 1, 'test needs headroom for an unsaturated call'
 
             # -- Dispatch #1 (task 42): stock config-layer model. One call
-            # below the turn cap (unsaturated).
-            stub1 = _CostedInvokeStub(cost_usd=2.50, turns=impl_max_turns - 1)
+            # below the turn cap (unsaturated). Its CLI num_turns (`turns`)
+            # is ABOVE the cap, as parallel tool calls make it, so the 50%
+            # saturation below proves agentic_turns is the field compared.
+            stub1 = _CostedInvokeStub(
+                cost_usd=2.50, turns=impl_max_turns + 7, agentic_turns=impl_max_turns - 1,
+            )
             workflow1, _s1 = _build_workflow(stock_config, git_ops, task_assignment, stub1)  # type: ignore[arg-type]
             workflow1.event_store = event_store
             workflow1.cost_store = cost_store
@@ -1820,7 +1863,9 @@ class TestRollupRendersRigProducedRows:
                 'dependencies': [],
             }
             assignment_2 = TaskAssignment(task_id='43', task=task_2, modules=['lib'])
-            stub2 = _CostedInvokeStub(cost_usd=1.25, turns=impl_max_turns)
+            stub2 = _CostedInvokeStub(
+                cost_usd=1.25, turns=impl_max_turns + 14, agentic_turns=impl_max_turns,
+            )
             workflow2, _s2 = _build_workflow(stock_config, git_ops, assignment_2, stub2)  # type: ignore[arg-type]
             workflow2.event_store = event_store
             workflow2.cost_store = cost_store
@@ -1838,7 +1883,7 @@ class TestRollupRendersRigProducedRows:
             # with no measurable cap reports None, not a misleading 0%/100%.
             event_store.emit(
                 EventType.invocation_end, task_id='42', role='judge',
-                data={'turns': 3, 'success': True},
+                data={'turns': 3, 'agentic_turns': 3, 'success': True},
             )
 
             # task_results: HARNESS-owned rows (see class docstring) --
@@ -1908,7 +1953,7 @@ class TestRollupRendersRigProducedRows:
 
             assert '## Per-(model×role) rollup' in rendered
             assert (
-                '| model | role | invocations | done% | blocked% | cap-hit% | $/done |'
+                '| model | role | invocations | done% | blocked% | cap-hit% | $ per done run |'
                 in rendered
             )
             expected_stock_line = (

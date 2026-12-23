@@ -1,7 +1,9 @@
 """Autonomous dry-run unblock — fire-and-forget investigation at block time.
 
 Invoked by workflow._mark_blocked when a task transitions to blocked.
-Runs the unblock-auto skill read-only, then persists a proposal entry to
+Runs the unblock-auto skill (with config.sandbox.enabled and a claude backend,
+under the OS sandbox: writable only <worktree>/.task, plan.json included, and
+/tmp), then persists a proposal entry to
 metadata.dry_run_proposals[] via scheduler.update_task(metadata_mode='additive')
 (list-union — preserves prior entries) and trims the list to keep_last entries
 via a separate update_task(default merge — overwrites dry_run_proposals wholesale
@@ -16,8 +18,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from shared.cli_invoke import (
@@ -31,16 +35,32 @@ from shared.cli_invoke import (
 )
 from shared.config_dir import TaskConfigDir
 from shared.git_async import GitResult, run_git
+from shared.git_read_rules import git_read_rules
+from shared.roles import RoleName
 from shared.transcript_archive import archive_task_transcripts
 
-from orchestrator.agents.invoke import invoke_agent  # noqa: E402
+from orchestrator.agents.briefing import caller_agent_id
+from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
+from orchestrator.agents.sandbox_dispatch import (
+    SandboxUnavailable,
+    get_backend,
+    resolve_active_backend,
+    resolve_backend_or_refuse,
+)
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
+from orchestrator.agents.tool_surface import declare_surface
+from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.merge_lane.completion import merge_completion_eligible
+from orchestrator.reserve_work_class import task_work_class
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
+from orchestrator.task_priority import TaskPriorityLookup
+from orchestrator.triage_text import clip_passage
 from orchestrator.unblock_types import BlockClass, BlockRecord, classify_block_reason
-from orchestrator.workflow_types import BlockDisposition, classify_failure
+from orchestrator.workflow_types import BlockDisposition, WorkflowState, classify_failure
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +88,8 @@ DRY_RUN_PROPOSAL_SCHEMA: dict[str, Any] = {
     },
     'additionalProperties': False,
 }
+
+_ROLE: str = RoleName.UNBLOCK_AUTO.value
 
 _RISK_LABELS: frozenset[str] = frozenset({'low', 'medium', 'human-review-required'})
 _HUMAN_REVIEW_REQUIRED: str = 'human-review-required'
@@ -105,15 +127,13 @@ _INFRA_FAILURE_KINDS: frozenset[AgentFailureKind] = frozenset({
 
 # Outer wall-clock sanity bound for invoke_with_cap_retry's cap patience,
 # covering both its cap-retry loop and the gate's park on a pool frozen at
-# spawn (shared/src/shared/cli_invoke.py cap-wait policy table). This is a
-# fire-and-forget, best-effort block-time investigation — it must NOT inherit
-# the 14-day default, which would leave a background task pending for weeks
-# under a sustained cap storm. Mirrors the 1800s reconciliation-stage
-# precedent (short-lived stage runners, same table).
+# spawn. This is a fire-and-forget, best-effort block-time investigation — it
+# must NOT inherit the 14-day default, which would leave a background task
+# pending for weeks under a sustained cap storm.
 _DRY_RUN_CAP_WAIT_SANITY_SECS: float = 1800.0
 
 
-def _is_budget_exhausted(result: Any, budget_usd: float) -> bool:  # noqa: ARG001
+def _is_budget_exhausted(result: Any, budget_usd: float) -> bool:
     """Return True only when the agent's subtype explicitly signals budget exhaustion.
 
     We avoid the ``cost >= budget_usd`` heuristic: an agent can spend close to
@@ -163,9 +183,8 @@ def _failure_diagnostics(result: Any) -> dict[str, Any]:
 _TASK_TEXT_FIELD_CHARS = 4000
 """Per-field cap on rendered task text in the investigation prompt.
 
-Generous enough that ordinary task text survives whole — unlike the 160/120-
-char clips the block `detail` already suffers — but bounded, so one oversized
-task record cannot crowd out the rest of the prompt.
+Generous enough that ordinary task text survives whole, but bounded, so one
+oversized task record cannot crowd out the rest of the prompt.
 """
 
 _TASK_UNAVAILABLE_STATE = '**Task record:** unavailable'
@@ -258,33 +277,42 @@ def _task_context(task: dict[str, Any] | None) -> _TaskContext:
     return _TaskContext('\n'.join(lines), False)
 
 
-# The investigation's enforced envelope: it runs under --permission-mode
-# dontAsk, so the CLI denies, without a prompt, any tool call no allow rule
-# admits. Every entry is therefore a grant, and each must be read-only.
-# Bash(pytest:*) and Bash(cargo:*) are omitted: both write build artefacts or
-# fetch from the network. Git is granted per read-only subcommand, never as a
-# wildcard and never `git branch`, which creates and deletes refs. A prefix
-# rule admits any flag after its subcommand, so the one file-writing flag of
-# diff, log and show, --output, is denied below wherever it appears. Residual:
-# `git status` may refresh the index's stat cache, which changes no content.
+# The investigation's CLI envelope: it runs under --permission-mode dontAsk,
+# so the CLI denies, without a prompt, any tool call no allow rule admits.
+# Every entry is therefore a grant of a read. Bash(pytest:*) and Bash(cargo:*)
+# are omitted: both write build artefacts or fetch from the network. Git is
+# granted per read subcommand, never as a wildcard and never `git branch`,
+# which creates and deletes refs; the --output denies come from
+# shared/src/shared/git_read_rules.py and refuse only the plain spelling.
+# These rules are the first gate, not the write boundary: the boundary is the
+# OS sandbox of _investigation_sandbox_modules. Residual: `git status` may
+# refresh the index's stat cache, which changes no content.
+# The CLI reads no settings file (`--setting-sources ''`): the per-investigation
+# config dir symlinks the host's settings files and the worktree's own .claude/
+# settings belong to the task under investigation, so no ambient allow rule
+# reaches this envelope. _INVESTIGATION_ENV_OVERRIDES restores what the host's
+# settings file used to supply: transcript persistence, which the watchdog and
+# the zero-output retry read, and compaction off.
+_GIT_READS = git_read_rules(
+    'log', 'diff', 'status', 'show', 'rev-parse', 'ls-files', 'merge-base', 'ls-tree',
+)
+
 _ALLOWED_TOOLS: list[str] = [
     'Read',
     'Glob',
     'Grep',
-    'Bash(git log:*)',
-    'Bash(git diff:*)',
-    'Bash(git status:*)',
-    'Bash(git show:*)',
-    'Bash(git rev-parse:*)',
-    'Bash(git ls-files:*)',
+    *_GIT_READS.allow,
     'mcp__fused-memory__search',
     'mcp__fused-memory__get_task',
     'mcp__fused-memory__get_tasks',
 ]
 
-# Defence-in-depth against allow rules the CLI merges from ambient settings
-# files: a deny rule beats an allow rule wherever it came from.
-_DISALLOWED_TOOLS: list[str] = [
+# With no settings file read, these denies guard against allow rules from
+# managed policy settings (not a settings source, so still applied) and against
+# a future widening of _ALLOWED_TOOLS: a deny rule beats an allow rule wherever
+# it came from. Every catalogue tool _ALLOWED_TOOLS omits is denied after them
+# (orchestrator/src/orchestrator/agents/tool_surface.py).
+_DISALLOWED_TOOLS: list[str] = declare_surface('investigator', visible=_ALLOWED_TOOLS, declared=[
     'Edit',
     'Write',
     'NotebookEdit',
@@ -296,9 +324,7 @@ _DISALLOWED_TOOLS: list[str] = [
     'Bash(git clean:*)',
     'Bash(git merge:*)',
     'Bash(git rebase:*)',
-    'Bash(git diff *--output*)',
-    'Bash(git log *--output*)',
-    'Bash(git show *--output*)',
+    *_GIT_READS.deny,
     'mcp__fused-memory__set_task_status',
     'mcp__fused-memory__update_task',
     'mcp__fused-memory__delete_memory',
@@ -309,9 +335,45 @@ _DISALLOWED_TOOLS: list[str] = [
     # would falsify it.
     'mcp__fused-memory__consolidate_memories',
     'mcp__fused-memory__remove_task',
-    # Unscoped on purpose: removes the tool from the CLI registry, so no skill loads; SKILL.md invokes none.
-    'Skill',
-]
+])
+
+_GRANTED_TOOLS_LINE: str = (
+    f'**Granted tools:** {", ".join(_ALLOWED_TOOLS)}. '
+    'Every Bash command no rule above admits is denied permanently: a retry is denied again.'
+)
+
+_UNLINKED_TASK_STATE_SOURCES: str = (
+    'Read reviews at the Reviews directory path above, and task metadata with '
+    'mcp__fused-memory__get_task.'
+)
+
+_INVESTIGATION_ENV_OVERRIDES: Mapping[str, str] = MappingProxyType({
+    'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE': '1',
+    'DISABLE_AUTO_COMPACT': '1',
+})
+
+def _investigation_sandbox_modules(config: Any) -> list[str] | None:
+    """``[]`` confines a claude investigation to writing ``<worktree>/.task``, where its config dir lives; ``None`` leaves it unconfined.
+
+    Raises ``SandboxUnavailable`` when confinement is required and no OS
+    sandbox resolves, so the run is refused rather than launched unconfined.
+    """
+    # gemini and pi stay unconfined: their CLIs' config-dir write sets are not mapped.
+    if not (config.sandbox.enabled and config.unblock_auto.backend == 'claude'):
+        return None
+    backend = get_backend()
+    if backend == 'none':
+        resolve_backend_or_refuse()  # the operator's escape hatch: logs the workflow's WARN and never refuses
+        return None
+    # Non-consuming check: the outage escalation is TaskWorkflow._guard_sandbox's, so no dry run spends its escalate-once token.
+    if resolve_active_backend() == 'none':
+        raise SandboxUnavailable(
+            f'Sandboxing is required for the dry-run investigation but backend={backend!r} resolved to no '
+            f'available OS sandbox (landlock/bwrap); refusing to run it unconfined.',
+            should_escalate=False, backend_state=backend,
+        )
+    return []
+
 
 # ---------------------------------------------------------------------------
 # In-flight identity
@@ -491,8 +553,8 @@ async def _skip_covered_reblock(
         event_store.emit(
             EventType.phase_skipped,
             task_id=task_id,
-            phase='blocked',
-            role='unblock_auto',
+            phase=WorkflowState.BLOCKED.value,
+            role=_ROLE,
             data={
                 'reason': 'dry_run_covered',
                 'block_reason': block_reason,
@@ -516,6 +578,27 @@ def _load_skill_system_prompt() -> str:
     return load_skill_system_prompt('unblock-auto')
 
 
+def _reviews_directory(worktree: str, task_id: str, reviews_dir: Path | None) -> str:
+    """The prompt's ``**Reviews directory:**`` value.
+
+    The caller's *reviews_dir* when given, since the dispatching workflow owns
+    which root its reviewers write to; else the task root's, the root every
+    non-eval dispatch uses. A task id no task root can be named for degrades
+    this one line to ``(unavailable: <reason>)`` rather than failing the
+    investigation.
+    """
+    if reviews_dir is not None:
+        return str(reviews_dir)
+    try:
+        return str(TaskArtifacts.for_task(Path(worktree), task_id).artifact_path('reviews'))
+    except ValueError as exc:
+        logger.warning(
+            'dry_run_unblock: no reviews directory for task %s — investigating '
+            'without it: %s', task_id, exc,
+        )
+        return f'(unavailable: {exc})'
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -533,6 +616,8 @@ async def run_dry_run_unblock(
     usage_gate: Any = None,
     cost_store: Any = None,
     block_class: BlockClass | None = None,
+    reviews_dir: Path | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -544,6 +629,12 @@ async def run_dry_run_unblock(
     explicitly (e.g. workflow._spawn_dry_run_unblock classifies `reason`
     up front); when omitted (None), it is derived via
     ``classify_block_reason(reason)`` as a defensive fallback.
+
+    *reviews_dir* is where this dispatch's reviewers wrote their verdicts;
+    when omitted it is the task root's (see ``_reviews_directory``).
+
+    *task_priority* is the scheduler's tier lookup for the allowance
+    reserve's task class; without it the task's own tier is used.
     """
     import time
 
@@ -627,6 +718,8 @@ async def run_dry_run_unblock(
             )
             return
 
+        sandbox_modules = _investigation_sandbox_modules(config)
+
         # Per-investigation isolated CLAUDE_CONFIG_DIR, named distinctly from
         # the main task's `claude-config-{task_id}` dir so this background
         # investigation cannot collide with the blocked task's own session/
@@ -641,7 +734,10 @@ async def run_dry_run_unblock(
             f'Task ID: {task_id}\n'
             f'Worktree: {worktree}\n'
             f'Block reason: {reason}\n'
-            f'Detail: {detail or "(none)"}\n\n'
+            f'Detail: {detail or "(none)"}\n'
+            f'**Reviews directory:** {_reviews_directory(worktree, task_id, reviews_dir)}\n\n'
+            f'{UNLINKED_TASK_STATE_GUIDANCE} {_UNLINKED_TASK_STATE_SOURCES}\n\n'
+            f'{_GRANTED_TOOLS_LINE}\n\n'
             f'{task_context.block}\n\n'
             'Investigate and emit your structured proposal.'
         )
@@ -662,7 +758,8 @@ async def run_dry_run_unblock(
         # so the single zero-output-timeout retry does not double-emit.
         # `md` comes from the single task fetch above the prompt build.
         decision = await resolve_and_record_route(
-            role_name='unblock_auto',
+            role_name=_ROLE,
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 ua_cfg.model, ua_cfg.effort, ua_cfg.budget_usd, ua_cfg.max_turns,
             ),
@@ -672,18 +769,24 @@ async def run_dry_run_unblock(
             event_store=event_store,
             scheduler=scheduler,
             cost_store=cost_store,
+            phase=WorkflowState.BLOCKED,
+        )
+        work_class = task_work_class(
+            project_id=project_id or None, task_id=task_id, role=_ROLE,
+            lookup=task_priority, own_priority=task_doc.get('priority') if task_doc else None,
         )
 
         async def _one_attempt(session_id: str) -> Any:
             return await invoke_with_cap_retry(
                 usage_gate=usage_gate,
-                label=f'Task {task_id} [unblock_auto]',
+                label=f'Task {task_id} [{_ROLE}]',
                 config_dir=config_dir,
                 cost_store=cost_store,
                 run_id=run_id,
                 task_id=task_id,
                 project_id=project_id,
-                role='unblock_auto',
+                role=_ROLE,
+                work_class=work_class,
                 cap_wait_sanity_secs=_DRY_RUN_CAP_WAIT_SANITY_SECS,
                 # A fire-and-forget read-only investigation has no mid-work
                 # state worth resuming.
@@ -698,8 +801,14 @@ async def run_dry_run_unblock(
                 max_turns=decision.max_turns,
                 max_budget_usd=decision.budget_usd,
                 permission_mode='dontAsk',
+                sandbox_modules=sandbox_modules,
                 allowed_tools=_ALLOWED_TOOLS,
                 disallowed_tools=_DISALLOWED_TOOLS,
+                setting_sources=[],
+                env_overrides={
+                    **_INVESTIGATION_ENV_OVERRIDES,
+                    ESCALATION_IDENTITY_ENV: caller_agent_id(task_id, _ROLE),
+                },
                 mcp_config=mcp_config,
                 output_schema=DRY_RUN_PROPOSAL_SCHEMA,
                 effort=decision.effort,
@@ -1030,8 +1139,8 @@ async def run_dry_run_unblock(
             event_store.emit(
                 EventType.invocation_end,
                 task_id=task_id,
-                phase='blocked',
-                role='unblock_auto',
+                phase=WorkflowState.BLOCKED.value,
+                role=_ROLE,
                 cost_usd=getattr(result, 'cost_usd', 0.0),
                 duration_ms=getattr(result, 'duration_ms', int((time.monotonic() - start_time) * 1000)),
                 data={
@@ -1104,7 +1213,7 @@ def _build_entry(result: Any, *, reason: str, budget_usd: float) -> dict[str, An
             'status': 'investigation_failed',
             'proposal_text': (
                 f'Investigation failed: subtype={result.subtype}; '
-                f'output={result.output[:200]}'
+                f'output={clip_passage(result.output or "")}'
             ),
             'risk_label': _HUMAN_REVIEW_REQUIRED,
             'files_referenced': [],

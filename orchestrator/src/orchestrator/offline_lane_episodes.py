@@ -407,6 +407,22 @@ def _recorded_mode(record: PassRecord) -> str:
         return UNKNOWN_MODE
 
 
+def _recovery_evidence(counted: Sequence[PassRecord], episode: Episode, head: str) -> tuple[RunRecord | None, ...]:
+    """The detect and confirm runs of *episode*'s *counted* pass records at *head*.
+
+    None at all when a counted pass's record did not load: it may hold an unstarved or
+    non-harness reproduction, so what remains cannot show starvation explains the test.
+    """
+    if len(counted) < len(episode.counted_passes):
+        return ()
+    return tuple(run for record in counted if record.head == head for run in (record.detect, record.confirm))
+
+
+def _cpu_some_percent(run: RunRecord | None) -> str:
+    pressure = None if run is None else run.pressure
+    return 'unknown' if pressure is None else f'{pressure.cpu_some_percent:.1f}'
+
+
 def _first_line(run: RunRecord | None, node: str, *, any_node: bool) -> str | None:
     if run is None:
         return None
@@ -545,7 +561,7 @@ class LaneEngine:
         covering = await self._covering_statuses(record)
         reads, statuses = await self._pass_reads(record, observation, covering)
         applied = apply_pass(record, observation, reads, policy, self._now())
-        offered, undecided = await self._recorded_in_ledger(record, applied, observation, covering)
+        offered, undecided, starved = await self._recorded_in_ledger(record, applied, observation, covering)
         record = applied.record
         await self._save(record)
         unfinished = {
@@ -569,49 +585,67 @@ class LaneEngine:
             escalations_raised=(*raised, *probed),
             debts_offered=offered,
             debts_undecided=undecided,
+            debts_starved=starved,
         )
 
     async def _recorded_in_ledger(
         self, before: CommandRecord, applied: Applied, observation: PassObservation, covering: CoveringStatuses,
-    ) -> tuple[tuple[OfferedDebt, ...], tuple[str, ...]]:
+    ) -> tuple[tuple[OfferedDebt, ...], tuple[str, ...], tuple[str, ...]]:
         """D6: what this pass tells the flake ledger, written before the episodes' new state and any filing.
 
         A red pass's call comes first, so its rows land before any recovery's item.  Returns
-        the debts offered and the tests left undecided by an unreadable covering status.
+        the debts offered, the tests left undecided by an unreadable covering status, and
+        the tests whose failures starvation of the lane explains.
         """
         offered: tuple[OfferedDebt, ...] = ()
         undecided: tuple[str, ...] = ()
+        starved: tuple[str, ...] = ()
         if isinstance(observation.outcome, Confirmed | Unconfirmable):
-            offered, undecided = await self._red_recorded(before, observation, covering)
+            offered, undecided, starved = await self._red_recorded(before, observation, covering)
         found = recoveries(before, applied.effect.episodes_ended, observation)
-        return (*offered, *await self._recoveries_recorded(found, observation, covering)), undecided
+        recovered, recovered_starved = await self._recoveries_recorded(found, observation, covering)
+        return (*offered, *recovered), undecided, (*starved, *recovered_starved)
 
     async def _recoveries_recorded(
         self, found: Sequence[Recovery], observation: PassObservation, covering: CoveringStatuses,
-    ) -> tuple[OfferedDebt, ...]:
-        """One recorder call per evidence head, in first-seen order, carrying the recoveries that owe debt there."""
+    ) -> tuple[tuple[OfferedDebt, ...], tuple[str, ...]]:
+        """One recorder call per evidence head, in first-seen order, carrying the recoveries that owe debt there.
+
+        A recovery's evidence is its counted passes at its evidence head; also returns the
+        recovered tests whose failures there starvation of the lane explains.
+        """
         by_head: dict[str, dict[str, DebtContext]] = {}
+        starved: list[str] = []
         for recovery in found:
-            node, episode = recovery.node, recovery.episode
-            if debt_decision(node, observation.command, episode, covering) is DebtDecision.ELIGIBLE:
-                context = await self._debt_context(node, DebtTrigger.recovered, observation, episode, current=None)
-                by_head.setdefault(recovery.evidence_head, {})[node] = context
+            node, episode, head = recovery.node, recovery.episode, recovery.evidence_head
+            earlier = await self._counted_records(observation.command, episode)
+            evidence = _recovery_evidence(earlier, episode, head)
+            decision = debt_decision(node, observation.command, episode, covering, evidence=evidence)
+            if decision is DebtDecision.STARVED:
+                logger.info('offline-lane: %s: %s recovered at %s after starved harness timeouts; owes no flake debt',
+                            observation.command, node, head[:12])
+                starved.append(node)
+            elif decision is DebtDecision.ELIGIBLE:
+                occurrences = recent_occurrences(node, earlier, None)
+                context = debt_context(node, DebtTrigger.recovered, observation, episode, occurrences)
+                by_head.setdefault(head, {})[node] = context
         for head, eligible in by_head.items():
             await self._record((), eligible, head=head, observation=observation)
-        return tuple(
+        offered = tuple(
             OfferedDebt(node, DebtTrigger.recovered, head) for head, eligible in by_head.items() for node in eligible
         )
+        return offered, tuple(starved)
 
     async def _red_recorded(
         self, before: CommandRecord, observation: PassObservation, covering: CoveringStatuses,
-    ) -> tuple[tuple[OfferedDebt, ...], tuple[str, ...]]:
+    ) -> tuple[tuple[OfferedDebt, ...], tuple[str, ...], tuple[str, ...]]:
         """The red pass's one recorder call: its suppressions, and its cleared tests that owe debt."""
-        eligible, undecided = await self._cleared_debts(before, observation, covering)
+        eligible, undecided, starved = await self._cleared_debts(before, observation, covering)
         record_dir = str(self._records.pass_directory(observation.command, observation.pass_id))
         suppressions = pass_suppressions(observation, record_dir=record_dir, psi_cpu_some10=self._pressure())
         await self._record(suppressions, eligible, head=observation.head, observation=observation)
         offered = tuple(OfferedDebt(node, DebtTrigger.cleared, observation.head) for node in eligible)
-        return offered, undecided
+        return offered, undecided, starved
 
     async def _record(
         self,
@@ -637,16 +671,18 @@ class LaneEngine:
 
     async def _cleared_debts(
         self, before: CommandRecord, observation: PassObservation, covering: CoveringStatuses,
-    ) -> tuple[dict[str, DebtContext], tuple[str, ...]]:
-        """The contexts of the cleared tests that owe flake debt, and the cleared tests left undecided."""
+    ) -> tuple[dict[str, DebtContext], tuple[str, ...], tuple[str, ...]]:
+        """The contexts of the cleared tests that owe flake debt, the cleared tests left undecided, and the starved."""
         outcome = observation.outcome
         if not isinstance(outcome, Confirmed):
-            return {}, ()
+            return {}, (), ()
         eligible: dict[str, DebtContext] = {}
         undecided: list[str] = []
+        starved: list[str] = []
         for node in outcome.cleared:
             episode = before.episodes.get(node)
-            match debt_decision(node, observation.command, episode, covering):
+            evidence = (observation.detect, observation.confirm)
+            match debt_decision(node, observation.command, episode, covering, evidence=evidence):
                 case DebtDecision.ELIGIBLE:
                     eligible[node] = await self._debt_context(
                         node, DebtTrigger.cleared, observation, episode, current=observation,
@@ -661,9 +697,16 @@ class LaneEngine:
                         observation.command, node, episode.covering_task_id if episode else None, covering.error,
                     )
                     undecided.append(node)
+                case DebtDecision.STARVED:
+                    logger.info(
+                        'offline-lane: %s: %s cleared after a harness timeout in a detect at %s%% host CPU some; '
+                        'starvation of the lane explains it, so it owes no flake debt',
+                        observation.command, node, _cpu_some_percent(observation.detect),
+                    )
+                    starved.append(node)
                 case DebtDecision.NEVER:
                     pass
-        return eligible, tuple(undecided)
+        return eligible, tuple(undecided), tuple(starved)
 
     async def _debt_context(
         self,

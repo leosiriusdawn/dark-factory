@@ -11,6 +11,7 @@ Driven through ``_plan()`` / ``_replan()`` with the agent-dispatch seam
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,11 +19,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import BlastRadiusResult
+from orchestrator.triage_text import DOCUMENT_CHARS
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 _ARCHITECT_FINALIZED_AT = '2026-10-05T00:00:00+00:00'
@@ -72,6 +75,7 @@ def _make(tmp_path: Path) -> _Fixture:
     briefing.build_architect_prompt = AsyncMock(return_value='ARCHITECT PROMPT')
     briefing.build_plan_schema_repair_prompt = AsyncMock(return_value='REPAIR PROMPT')
     briefing.build_replan_prompt = AsyncMock(return_value='REPLAN PROMPT')
+    briefing.build_plan_completion_prompt = AsyncMock(return_value='COMPLETION PROMPT')
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -112,12 +116,12 @@ def _make(tmp_path: Path) -> _Fixture:
     )
 
 
-def _write_stepless_plan(artifacts: TaskArtifacts) -> None:
+def _write_stepless_plan(artifacts: TaskArtifacts, *, analysis_chars: int = 30_000) -> None:
     """A plan whose step content sits under a key no normalization rule knows."""
     artifacts.write_plan({
         'task_id': '5356',
         'title': 'T',
-        'analysis': 'A' * 30_000,
+        'analysis': 'A' * analysis_chars,
         'files': ['mod_a/x.py'],
         'work_items': ['do a', 'do b'],
         'prerequisites': [],
@@ -141,7 +145,7 @@ def _record_steps(artifacts: TaskArtifacts, *, finalized_at: str | None) -> None
 
 
 async def _drive_plan(
-    tmp_path: Path, repair: Callable[[TaskArtifacts], None],
+    tmp_path: Path, repair: Callable[[TaskArtifacts], None], *, analysis_chars: int = 30_000,
 ) -> tuple[_Fixture, WorkflowOutcome]:
     """Architect call 1 leaves a stepless plan; call 2 (the repair) runs *repair*."""
     f = _make(tmp_path)
@@ -151,7 +155,7 @@ async def _drive_plan(
         f.prompts.append(await build_prompt())
         calls['n'] += 1
         if calls['n'] == 1:
-            _write_stepless_plan(f.artifacts)
+            _write_stepless_plan(f.artifacts, analysis_chars=analysis_chars)
         else:
             repair(f.artifacts)
         return _succeeded()
@@ -175,13 +179,14 @@ class TestSchemaRepairDispatch:
         assert f.briefing.build_plan_schema_repair_prompt.await_args.args[0] is f.wf.task
 
     @pytest.mark.asyncio
-    async def test_unconfirmed_repair_is_routed_as_unfinalized(self, tmp_path: Path):
+    async def test_an_unconfirmed_repair_gets_one_completion_pass_then_stalls(self, tmp_path: Path):
         f, _ = await _drive_plan(tmp_path, lambda a: _record_steps(a, finalized_at=None))
 
+        assert f.invoke.await_count == 3
+        assert f.prompts[2] == 'COMPLETION PROMPT'
         f.handle_no_plan.assert_awaited_once()
-        assert f.handle_no_plan.await_args.args[0].startswith(
-            'Planning failed: plan not finalized',
-        )
+        assert f.handle_no_plan.await_args.args[0].startswith('Planning stalled')
+        assert f.handle_no_plan.await_args.kwargs['category'] == 'planning_stalled'
         assert '_finalized_at' not in f.artifacts.read_plan()
 
     @pytest.mark.asyncio
@@ -202,6 +207,28 @@ class TestSchemaRepairDispatch:
 
         f.handle_no_plan.assert_awaited_once()
         assert f.handle_no_plan.await_args.args[0] == 'Planning failed: plan missing "steps"'
+
+
+    @pytest.mark.asyncio
+    async def test_missing_steps_detail_carries_the_whole_plan(self, tmp_path: Path):
+        f, _ = await _drive_plan(tmp_path, lambda _a: None)
+
+        plan_dump = json.dumps(f.artifacts.read_plan(), indent=2)
+        assert len(plan_dump) > 4_000
+        assert f.handle_no_plan.await_args.kwargs['detail'] == f'Plan content:\n{plan_dump}'
+
+    @pytest.mark.asyncio
+    async def test_missing_steps_detail_of_an_oversized_plan_ends_in_the_marker(
+        self, tmp_path: Path,
+    ):
+        f, _ = await _drive_plan(
+            tmp_path, lambda _a: None, analysis_chars=DOCUMENT_CHARS + 5_000,
+        )
+
+        detail = f.handle_no_plan.await_args.kwargs['detail']
+        assert len(detail) <= len('Plan content:\n') + DOCUMENT_CHARS
+        plan_dump = json.dumps(f.artifacts.read_plan(), indent=2)
+        assert ends_in_elided(detail, plan_dump)
 
 
 class TestReplanDispatch:

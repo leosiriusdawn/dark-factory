@@ -1,0 +1,12 @@
+{
+  "task_id": "10941",
+  "reason": "Net-additive tests for the claimant lease wiring (task 10941 step-7). test_harness_claimant_clear.py private_reads 18 -> 20: TestSlotStartStamp and TestQueuedMergeKeepsItsClaim each drive Harness._run_slot, the seam the file already drives, which has no public entry short of a full Harness.run(). The merge-queued test hands its own InFlightMergeRegistry to _make_harness rather than reading harness._merge_inflight_registry.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_claimant_clear.py",
+      "baseline": 18,
+      "current": 20
+    }
+  ]
+}

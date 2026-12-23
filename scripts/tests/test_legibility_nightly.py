@@ -3,7 +3,7 @@ assembly (PRD task epsilon: plans/confusion-reduction-prd.md §5.5, decisions
 7/8, boundary test §8.8).
 
 Every stage is exercised through run_nightly's injected seams (selector,
-digest_builder, invoke, committer, census_launcher, status_fetcher, poster,
+digest_builder, invoke, committer, census_launcher, completion_runner, poster,
 recorder) — no test here ever touches a real LLM, the machine-operated main
 git checkout, a live escalation server, a real census, or real systemd. The
 main()-entry tests, which can inject nothing, spy the census.py subprocess.
@@ -18,7 +18,6 @@ import dataclasses
 import json
 import logging
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -28,15 +27,21 @@ from typing import Any
 
 import pytest
 import yaml
+from config_reload_script_fakes import FakeEscalationMcp
 from legibility import (
     account_pool,
     census_trigger,
     check_trickle_health,
     codebook,
+    coder,
+    detectors,
     digest,
     invariants,
+    inventory,
+    layout,
     nightly,
     plan_deviation_census,
+    queue_landing,
     session_ledger,
     session_runner,
     state_docs,
@@ -47,10 +52,18 @@ from legibility import (
     config as config_mod,
 )
 from legibility.config import TrickleCensusCaps, load_config
+from legibility_landing_fakes import block_quarantine
+from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean
 from pydantic import ValidationError
 from quality_doc_texts import definition_body, heuristic_headlines
+from retained_deploy_fakes import retained_deploy
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.claude_argv import resolve_claude_binary
+from shared.session.records import encode_cwd
 from shared.testing_mcp_stub import StubMcpServer
+from shared.testing_sockets import refused_port
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Shared test fixtures
@@ -125,21 +138,6 @@ def _write_config(
         lines += [f"    {key}: {json.dumps(value)}" for key, value in trickle_caps.items()]
     config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return config_path
-
-
-def _encode_cwd(cwd: str) -> str:
-    """Mirror inventory.encode_cwd (kept independent -- this is fixture code,
-    not a reuse of the module under test).
-
-    '/', '.' and '_' all map to '-'. "Independent" means SEPARATELY WRITTEN,
-    not unchecked: test_legibility_inventory.py's TestEncoderLockstep pins
-    this copy to the canonical (orchestrator.session_registry.encode_cwd) and
-    to real on-disk dir names (task 3272, which found this fixture and three
-    production copies all missing the '_' rule at once). Deliberately does
-    NOT import the canonical -- a fixture that calls the code under test
-    moves in lockstep with its bugs, which is exactly how that divergence
-    survived a green suite."""
-    return cwd.replace('/', '-').replace('.', '-').replace('_', '-')
 
 
 def _write_transcript(
@@ -261,7 +259,7 @@ def test_select_scored_records_includes_matching_session(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     scored = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
@@ -284,7 +282,7 @@ def _two_session_night(tmp_path) -> tuple[config_mod.LegibilityConfig, Path]:
         ('session-b', 'why does the merge lane keep parking my task'),
     ):
         _write_transcript(
-            projects_root / _encode_cwd(work_cwd) / f'{session_id}.jsonl',
+            projects_root / encode_cwd(work_cwd) / f'{session_id}.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
             session_id=session_id, user_text=user_text,
         )
@@ -392,13 +390,13 @@ def test_select_scored_records_excludes_out_of_scope_sessions(tmp_path):
     # Wrong cwd -- outside cfg.cwd_prefixes.
     other_cwd = str(tmp_path / 'elsewhere')
     _write_transcript(
-        projects_root / _encode_cwd(other_cwd) / 'session-2.jsonl',
+        projects_root / encode_cwd(other_cwd) / 'session-2.jsonl',
         cwd=other_cwd, timestamp='2026-07-13T10:00:00Z',
     )
 
     # Right cwd, wrong date.
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-3.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-3.jsonl',
         cwd=work_cwd, timestamp='2026-07-01T10:00:00Z',
     )
 
@@ -442,15 +440,6 @@ def _write_multi_mb_transcript(
     path.write_text('\n'.join(json.dumps(line) for line in lines) + '\n', encoding='utf-8')
 
 
-def test_nightly_cap_is_an_alias_of_the_sampler_cap_not_a_second_literal():
-    """``DEFAULT_MAX_DIGEST_BYTES`` and ``sampling.DEFAULT_DIGEST_MAX_BYTES``
-    are a word-order swap apart. If they were independent literals, a drift
-    between the cost basis and the render basis would be invisible to every
-    test — so nightly's name BINDS to the sampler's rather than re-declaring
-    it (reviewer_comprehensive, task 3268 amendment pass)."""
-    assert nightly.DEFAULT_MAX_DIGEST_BYTES is nightly.sampling.DEFAULT_DIGEST_MAX_BYTES
-
-
 def test_select_digest_sessions_charges_real_digest_bytes(tmp_path):
     """The cost basis handed to the sampler must be the REAL rendered digest
     size -- what makes ``max_daily_digest_bytes`` mean what it says.
@@ -469,7 +458,7 @@ def test_select_digest_sessions_charges_real_digest_bytes(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     sample = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -479,7 +468,7 @@ def test_select_digest_sessions_charges_real_digest_bytes(tmp_path):
         digest.build_digest(
             record.path,
             agent_class_override=record.stratum,
-            max_bytes=nightly.DEFAULT_MAX_DIGEST_BYTES,
+            max_bytes=digest.DEFAULT_MAX_BYTES,
         ).encode('utf-8')
     )
     assert sample.bytes_used == expected
@@ -502,7 +491,7 @@ def test_select_digest_sessions_costs_at_the_max_bytes_build_digests_renders_wit
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     caps = []
@@ -514,15 +503,15 @@ def test_select_digest_sessions_costs_at_the_max_bytes_build_digests_renders_wit
     sample = nightly.select_digest_sessions(
         cfg, projects_root, date(2026, 7, 13), build=recording_build,
     )
-    assert caps == [nightly.DEFAULT_MAX_DIGEST_BYTES], (
-        'the sampler must charge at the nightly cap, not at build_digest\'s own default'
+    assert caps == [digest.DEFAULT_MAX_BYTES], (
+        'the sampler must charge at the cap build_digests renders with'
     )
 
     # RENDER side: build_digests, called by run_nightly with no max_bytes
     # override, must reach the renderer with that SAME cap.
     caps.clear()
     nightly.build_digests(sample.selected, build=recording_build)
-    assert caps == [nightly.DEFAULT_MAX_DIGEST_BYTES]
+    assert caps == [digest.DEFAULT_MAX_BYTES]
 
 
 def test_select_digest_sessions_selects_multi_mb_session_under_stock_budget(tmp_path):
@@ -541,7 +530,7 @@ def test_select_digest_sessions_selects_multi_mb_session_under_stock_budget(tmp_
     assert cfg.budgets.max_daily_digest_bytes == 300000, 'fixture must use the STOCK budget'
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-big.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-big.jsonl'
     _write_multi_mb_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
     )
@@ -565,7 +554,7 @@ def test_select_digest_sessions_returns_the_whole_sample_result(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     result = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -588,7 +577,7 @@ def test_build_digests_happy_path(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
     selected = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
 
@@ -615,7 +604,7 @@ def test_build_digests_reuses_the_costing_render(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     renders = []
@@ -641,7 +630,7 @@ def test_build_digests_reuses_the_costing_render(tmp_path):
     assert digests == [
         digest.build_digest(
             session_path, agent_class_override=sample.selected[0].stratum,
-            max_bytes=nightly.DEFAULT_MAX_DIGEST_BYTES,
+            max_bytes=digest.DEFAULT_MAX_BYTES,
         )
     ], 'the cached digest must be byte-identical to a fresh render'
 
@@ -652,7 +641,7 @@ def test_build_digests_re_renders_when_no_cache_is_shared(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     sample = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -669,7 +658,7 @@ def test_run_nightly_shares_one_render_cache_across_both_stages(tmp_path):
     work_cwd = str(tmp_path / 'work')
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
@@ -692,7 +681,6 @@ def test_run_nightly_shares_one_render_cache_across_both_stages(tmp_path):
         target_date=date(2026, 7, 13),
         now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
         invoke=lambda prompt, model: '{"proposals": []}',
-        status_fetcher=None,
         poster=lambda url, arguments: None,
         selector=spy_select,
         digest_builder=spy_build,
@@ -708,7 +696,7 @@ def test_build_digests_isolates_extractor_crash(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
     selected = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
 
@@ -766,30 +754,38 @@ def test_git_status_changed_detects_dirty_codebook(tmp_path):
 def test_evaluate_census_step_no_fire_never_launches(tmp_path):
     cfg = load_config(_write_config(tmp_path, project_id='proj_a'))
 
-    def fake_decide(project_root, *, now=None, status_fetcher=None):
-        return census_trigger.Decision(fire=False, reasons=['max-interval: 1.0d (threshold 10d)'])
+    def fake_decide(cfg, *, now=None, completion_runner=None):
+        return census_trigger.Decision(
+            fire=False,
+            reasons=['completion: 0.5 of census-proj_a-20260601 (threshold 0.70)'],
+            completion=census_trigger.Completion(
+                census_trigger.CompletionStatus.NOT_YET, 'census-proj_a-20260601', 70, share=0.5,
+            ),
+        )
 
     launcher_calls = []
-    line, fire = nightly.evaluate_census_step(
-        cfg, now=None, status_fetcher=None, decide=fake_decide,
+    evaluation = nightly.evaluate_census_step(
+        cfg, now=None, decide=fake_decide,
         entrypoint_exists=lambda: True, launcher=lambda: launcher_calls.append(1),
     )
 
-    assert fire is False
-    assert 'NO-FIRE' in line
+    assert isinstance(evaluation, nightly.CensusEvaluation)
+    assert evaluation.fire is False
+    assert 'NO-FIRE' in evaluation.line
+    assert evaluation.completion is census_trigger.CompletionStatus.NOT_YET
     assert launcher_calls == []
 
 
 def test_evaluate_census_step_fire_without_entrypoint_logs_loud_no_launch(tmp_path, caplog):
     cfg = load_config(_write_config(tmp_path, project_id='proj_a'))
 
-    def fake_decide(project_root, *, now=None, status_fetcher=None):
-        return census_trigger.Decision(fire=True, reasons=['max-interval: 11.0d -> FIRE'])
+    def fake_decide(cfg, *, now=None, completion_runner=None):
+        return census_trigger.Decision(fire=True, reasons=['completion: 0.9 of census-proj_a-20260601 (threshold 0.70) -> FIRE'])
 
     launcher_calls = []
     with caplog.at_level('WARNING'):
-        line, fire = nightly.evaluate_census_step(
-            cfg, now=None, status_fetcher=None, decide=fake_decide,
+        line, fire, _completion = nightly.evaluate_census_step(
+            cfg, now=None, decide=fake_decide,
             entrypoint_exists=lambda: False, launcher=lambda: launcher_calls.append(1),
         )
 
@@ -802,18 +798,37 @@ def test_evaluate_census_step_fire_without_entrypoint_logs_loud_no_launch(tmp_pa
 def test_evaluate_census_step_fire_with_entrypoint_launches(tmp_path):
     cfg = load_config(_write_config(tmp_path, project_id='proj_a'))
 
-    def fake_decide(project_root, *, now=None, status_fetcher=None):
-        return census_trigger.Decision(fire=True, reasons=['max-interval: 11.0d -> FIRE'])
+    def fake_decide(cfg, *, now=None, completion_runner=None):
+        return census_trigger.Decision(fire=True, reasons=['completion: 0.9 of census-proj_a-20260601 (threshold 0.70) -> FIRE'])
 
     launcher_calls = []
-    line, fire = nightly.evaluate_census_step(
-        cfg, now=None, status_fetcher=None, decide=fake_decide,
+    line, fire, _completion = nightly.evaluate_census_step(
+        cfg, now=None, decide=fake_decide,
         entrypoint_exists=lambda: True,
         launcher=lambda project_root, **kwargs: launcher_calls.append(1),
     )
 
     assert fire is True
     assert launcher_calls == [1]
+
+
+def test_evaluate_census_step_decides_on_the_config_it_was_handed(tmp_path):
+    """Task 3269 / PRD D8: the trigger decides on the very config the trickle
+    loaded from its pinned config_path, never a re-read of one."""
+    cfg = load_config(_write_config(tmp_path, project_id='proj_a'))
+    received = []
+
+    def recording_decide(cfg, *, now=None, completion_runner=None):
+        received.append(cfg)
+        return census_trigger.Decision(fire=False, reasons=['completion: N/A'])
+
+    nightly.evaluate_census_step(
+        cfg, now=None, decide=recording_decide,
+        entrypoint_exists=lambda: True, launcher=lambda **kwargs: None,
+    )
+
+    assert len(received) == 1
+    assert received[0] is cfg
 
 
 def test_evaluate_census_step_logs_the_decision_before_launching(tmp_path, caplog):
@@ -831,9 +846,9 @@ def test_evaluate_census_step_logs_the_decision_before_launching(tmp_path, caplo
     """
     cfg = load_config(_write_config(tmp_path, project_id='proj_a'))
 
-    def fake_decide(project_root, *, now=None, status_fetcher=None):
+    def fake_decide(cfg, *, now=None, completion_runner=None):
         return census_trigger.Decision(fire=True, reasons=[
-            'tasks-landed: 130 landed since last census (threshold 120) -> FIRE',
+            'completion: 0.9 of census-proj_a-20260601 (threshold 0.70) -> FIRE',
         ])
 
     # Snapshots the journal as the census subprocess would start, then dies
@@ -845,8 +860,8 @@ def test_evaluate_census_step_logs_the_decision_before_launching(tmp_path, caplo
         raise subprocess.TimeoutExpired(cmd='census.py', timeout=1800)
 
     with caplog.at_level(logging.INFO, logger='legibility.nightly'):
-        line, fire = nightly.evaluate_census_step(
-            cfg, now=None, status_fetcher=None, decide=fake_decide,
+        line, fire, _completion = nightly.evaluate_census_step(
+            cfg, now=None, decide=fake_decide,
             entrypoint_exists=lambda: True, launcher=_dying_launcher,
         )
 
@@ -856,7 +871,7 @@ def test_evaluate_census_step_logs_the_decision_before_launching(tmp_path, caplo
     assert any(
         'legibility trickle: census trigger: FIRE' in m for m in logged_at_launch
     ), logged_at_launch
-    assert any('tasks-landed: 130 landed' in m for m in logged_at_launch), logged_at_launch
+    assert any('completion: 0.9 of' in m for m in logged_at_launch), logged_at_launch
 
     # ...and a launcher that never returns cleanly cannot take it away.
     messages = [r.getMessage() for r in caplog.records]
@@ -872,12 +887,12 @@ def test_evaluate_census_step_logs_a_failed_evaluation_too(tmp_path, caplog):
     an operator greps for the healthy one."""
     cfg = load_config(_write_config(tmp_path, project_id='proj_a'))
 
-    def fake_decide(project_root, *, now=None, status_fetcher=None):
+    def fake_decide(cfg, *, now=None, completion_runner=None):
         raise TypeError("unsupported operand type(s) for -: 'int' and 'str'")
 
     with caplog.at_level(logging.INFO, logger='legibility.nightly'):
-        line, fire = nightly.evaluate_census_step(
-            cfg, now=None, status_fetcher=None, decide=fake_decide,
+        line, fire, _completion = nightly.evaluate_census_step(
+            cfg, now=None, decide=fake_decide,
             entrypoint_exists=lambda: True, launcher=lambda: None,
         )
 
@@ -904,7 +919,7 @@ def test_evaluate_census_step_survives_a_raising_decide(tmp_path, caplog):
     `entrypoint_exists` is even consulted."""
     cfg = load_config(_write_config(tmp_path, project_id='proj_a'))
 
-    def fake_decide(project_root, *, now=None, status_fetcher=None):
+    def fake_decide(cfg, *, now=None, completion_runner=None):
         raise TypeError("unsupported operand type(s) for -: 'int' and 'str'")
 
     launcher_calls = []
@@ -915,13 +930,14 @@ def test_evaluate_census_step_survives_a_raising_decide(tmp_path, caplog):
         return True
 
     with caplog.at_level('WARNING', logger='legibility.nightly'):
-        line, fire = nightly.evaluate_census_step(
-            cfg, now=None, status_fetcher=None, decide=fake_decide,
+        line, fire, completion = nightly.evaluate_census_step(
+            cfg, now=None, decide=fake_decide,
             entrypoint_exists=_recording_entrypoint_exists,
             launcher=lambda: launcher_calls.append(1),
         )
 
     assert fire is False
+    assert completion is None, 'a failed evaluation established no completion verdict'
     # A downstream reader of NightlyResult.census_line must still see a
     # well-formed decision line -- the one case an operator most needs to read
     # is the worst possible place to emit a novel shape.
@@ -948,12 +964,12 @@ def test_evaluate_census_step_bounds_a_huge_decide_failure(tmp_path, caplog):
     is the opposite of the legible failure this trigger exists for."""
     cfg = load_config(_write_config(tmp_path, project_id='proj_a'))
 
-    def fake_decide(project_root, *, now=None, status_fetcher=None):
+    def fake_decide(cfg, *, now=None, completion_runner=None):
         raise RuntimeError('boom ' + 'x' * 50_000 + '\nsecond line')
 
     with caplog.at_level('WARNING', logger='legibility.nightly'):
-        line, fire = nightly.evaluate_census_step(
-            cfg, now=None, status_fetcher=None, decide=fake_decide,
+        line, fire, _completion = nightly.evaluate_census_step(
+            cfg, now=None, decide=fake_decide,
             entrypoint_exists=lambda: True, launcher=lambda: None,
         )
 
@@ -1068,8 +1084,8 @@ def _adjacent_pair(argv: list[str], flag: str) -> list[str] | None:
     return None
 
 
-def _fire_decide(project_root, *, now=None, status_fetcher=None):
-    return census_trigger.Decision(fire=True, reasons=['max-interval: 11.0d -> FIRE'])
+def _fire_decide(cfg, *, now=None, completion_runner=None):
+    return census_trigger.Decision(fire=True, reasons=['completion: 0.9 of census-proj_a-20260601 (threshold 0.70) -> FIRE'])
 
 
 def test_default_census_launcher_argv_names_the_target_project(monkeypatch):
@@ -1206,8 +1222,8 @@ def test_evaluate_census_step_launches_against_the_configs_project_root(tmp_path
     def rec(project_root, *, config_path=None, caps=None):
         calls.append((project_root, config_path))
 
-    _line, fire = nightly.evaluate_census_step(
-        cfg, now=None, status_fetcher=None, decide=_fire_decide,
+    _line, fire, _completion = nightly.evaluate_census_step(
+        cfg, now=None, decide=_fire_decide,
         entrypoint_exists=lambda: True, launcher=rec,
     )
 
@@ -1228,7 +1244,7 @@ def test_evaluate_census_step_two_project_configs_produce_two_distinct_launches(
 
     for cfg in (cfg_a, cfg_b):
         nightly.evaluate_census_step(
-            cfg, now=None, status_fetcher=None, decide=_fire_decide,
+            cfg, now=None, decide=_fire_decide,
             entrypoint_exists=lambda: True, launcher=rec,
         )
 
@@ -1244,7 +1260,7 @@ def test_evaluate_census_step_forwards_config_path_to_launcher(tmp_path):
         calls.append((project_root, config_path))
 
     nightly.evaluate_census_step(
-        cfg, now=None, status_fetcher=None, decide=_fire_decide,
+        cfg, now=None, decide=_fire_decide,
         entrypoint_exists=lambda: True, launcher=rec, config_path=config_path,
     )
 
@@ -1265,7 +1281,7 @@ def test_evaluate_census_step_forwards_the_configs_trickle_caps_to_launcher(tmp_
         calls.append(caps)
 
     nightly.evaluate_census_step(
-        cfg, now=None, status_fetcher=None, decide=_fire_decide,
+        cfg, now=None, decide=_fire_decide,
         entrypoint_exists=lambda: True, launcher=rec,
     )
 
@@ -1293,7 +1309,7 @@ def test_run_nightly_forwards_the_resolved_config_path_to_the_census_step(
         target_date=date(2026, 7, 13),
         now=datetime(2026, 7, 14, 3, 0, tzinfo=UTC),
         invoke=lambda prompt, model: '{"proposals": []}',
-        status_fetcher=lambda: {'statuses': {}},
+        completion_runner=_passing_completion_runner,
         poster=lambda url, arguments: None,
         census_launcher=launcher,
         pass_kind=nightly.PassKind.MANUAL,
@@ -1306,6 +1322,36 @@ def test_run_nightly_forwards_the_resolved_config_path_to_the_census_step(
     assert Path(kwargs['config_path']).is_absolute()
     # The launch and the config path name the SAME project.
     assert args == (str(project_root),)
+
+
+def test_the_completion_streak_alarm_reproduces_with_the_config_the_nights_loaded(tmp_path):
+    project_root = tmp_path / 'proj_a'
+    config_path = _write_config(project_root, project_id='proj_a')
+    _write_census_state(project_root, _OLD_CENSUS)
+    launcher, _launches = _recording_census_launcher()
+    failing_check = _scripted_completion_runner(
+        2, {'run': _PREVIOUS_RUN, 'verdict': 'error', 'error': 'store_unreachable'},
+    )
+    posted: list[dict] = []
+
+    for night in range(3):
+        nightly.run_nightly(
+            config_path=config_path,
+            projects_root=tmp_path / 'projects',
+            target_date=date(2026, 7, 13) + timedelta(days=night),
+            now=datetime(2026, 7, 14 + night, 3, 0, tzinfo=UTC),
+            invoke=lambda prompt, model: '{"proposals": []}',
+            completion_runner=failing_check,
+            poster=lambda url, arguments: posted.append(arguments),
+            census_launcher=launcher,
+            pass_kind=nightly.PassKind.MANUAL,
+        )
+
+    [streak_alarm] = [post for post in posted if 'completion check' in post['summary']]
+    assert (
+        f'evaluate --project-root {project_root} --config {config_path.resolve()}'
+        in streak_alarm['detail']
+    )
 
 
 @pytest.mark.parametrize('fire', [True, False], ids=['fire', 'no-fire'])
@@ -1335,7 +1381,7 @@ def test_run_nightly_launches_the_census_once_through_the_injected_launcher(
 
 @pytest.mark.usefixtures('unreached_fused_memory')
 def test_run_nightly_launches_the_census_with_the_configs_trickle_caps(tmp_path, monkeypatch):
-    """End to end: a max-interval FIRE through run_nightly and the REAL default
+    """End to end: a completion FIRE through run_nightly and the REAL default
     launcher carries the project's census.trickle_caps into census.py's argv,
     and no env: census.py opens its own pooled runner (task 6042), so a pinned
     env would hand it one account for every stage.
@@ -1352,15 +1398,7 @@ def test_run_nightly_launches_the_census_with_the_configs_trickle_caps(tmp_path,
     )
     legibility_dir = root / 'docs' / 'legibility'
     now = datetime(2026, 7, 14, 3, 0, tzinfo=UTC)
-    # 11 days stale with a null done-count: only max-interval can fire, and
-    # condition (b) never reaches a status fetcher.
-    (legibility_dir / 'census-state.json').write_text(
-        json.dumps({
-            'last_census_at': (now - timedelta(days=11)).isoformat(),
-            'last_census_done_count': None,
-        }),
-        encoding='utf-8',
-    )
+    _write_census_state(root, _completion_census_state(now))
     codebook.dump(
         {'version': 2, 'entries': [], 'candidates': []},
         legibility_dir / 'confusion-codebook.yaml',
@@ -1379,7 +1417,7 @@ def test_run_nightly_launches_the_census_with_the_configs_trickle_caps(tmp_path,
         target_date=date(2026, 7, 13),
         now=now,
         invoke=lambda prompt, model: '{"matches": [], "candidates": []}',
-        status_fetcher=lambda: {'statuses': {}},
+        completion_runner=_passing_completion_runner,
         poster=lambda url, arguments: None,
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -1398,65 +1436,83 @@ def test_run_nightly_launches_the_census_with_the_configs_trickle_caps(tmp_path,
 
 
 # ---------------------------------------------------------------------------
-# task 4148: run_nightly must DEFAULT the census status_fetcher seam
-#
-# The production path is the systemd `nightly.py run --project-id %i`
-# ExecStart -> main() -> run_nightly, and main() holds only --config /
-# --project-id -- no project_root to build a fetcher from. So NOTHING on that
-# path ever constructed one, `status_fetcher=None` reached
-# compute_tasks_landed on every real run, and its `status_fetcher is None`
-# fail-safe arm logged "tasks-landed: no status_fetcher configured" instead of
-# a delta: condition (b) could not fire AT ALL. Every OTHER seam in
-# run_nightly already resolves None to its real implementation (committer ->
-# unlanded.commit_only, recorder -> trickle_state.write_night, poster ->
-# the alarm's default poster); status_fetcher alone resolved to nothing, which is how
-# three prior repairs of this exact code (2953, 3291, 4085) each left the
-# wiring loop open.
+# run_nightly DEFAULTS the census completion_runner seam to the real
+# scripts/check_run_completion.py run. main() injects nothing, so None must
+# mean "the real check", never "no check" -- the asymmetry that kept the
+# retired tasks-landed condition dead in production (task 4148).
 # ---------------------------------------------------------------------------
 
-class TestRunNightlyDefaultsTheCensusStatusFetcher:
-    """Pin run_nightly's status_fetcher seam: None means "build the real
-    MCP-backed fetcher for cfg.project_root", an explicit value is honoured.
+_PREVIOUS_RUN = 'census-proj_a-20260701'
 
-    Observed through the REAL trigger decision: an 8-day-old census with a
-    done-count baseline reaches compute_tasks_landed's fetch, so the fetcher
-    that decision called is the one run_nightly resolved.
-    """
+_LANDED_RUN_ROWS = (
+    {'task_id': 1, 'priority': 'high', 'status': 'done'},
+    {'task_id': 2, 'priority': 'high', 'status': 'done'},
+    {'task_id': 3, 'priority': 'low', 'status': 'pending'},
+)
+"""The previous run's filed tasks, 6 landed of 7 weighted: a pass at 0.70."""
+
+
+def _run_lookup_store(rows):
+    """A find_tasks_by_metadata backend serving *rows*. Returns
+    ``(call_tool, lookups)``, *lookups* recording each call's arguments."""
+    lookups = []
+
+    def _call_tool(name, arguments):
+        assert name == 'find_tasks_by_metadata', name
+        lookups.append(dict(arguments))
+        return {
+            'results': list(rows),
+            'pagination': {'has_more': False},
+            'tasks_with_key': len(rows),
+        }
+
+    return _call_tool, lookups
+
+
+def _completion_census_state(now):
+    """A census-state whose floor is clear and whose previous run is
+    :data:`_PREVIOUS_RUN`, so the completion arm decides the night."""
+    month_ago = (now - timedelta(days=30)).isoformat()
+    return {
+        'last_census_at': month_ago,
+        'last_census_report': 'docs/legibility/census-prior.md',
+        'last_census_run_id': _PREVIOUS_RUN,
+        'session_watermark': month_ago,
+    }
+
+
+def _scripted_completion_runner(returncode, verdict, calls=None):
+    """A ``completion_runner=`` seam answering *returncode* with *verdict* as
+    the last stdout line, recording each argv into *calls*."""
+
+    def _run(args):
+        if calls is not None:
+            calls.append(list(args))
+        return subprocess.CompletedProcess(list(args), returncode, stdout=json.dumps(verdict) + '\n')
+
+    return _run
+
+
+_passing_completion_runner = _scripted_completion_runner(
+    0, {'verdict': 'pass', 'share': 0.9, 'vacuous': False},
+)
+"""The ``completion_runner=`` the e2e helpers default to: the previous run has
+landed, so a census-state carrying a run id FIREs on completion."""
+
+
+class TestRunNightlyDefaultsTheCompletionRunner:
+    """Pin run_nightly's completion_runner seam: None runs the real
+    check_run_completion.py against cfg.project_root, an injected runner is
+    honoured and nothing else is reached."""
 
     _NOW = datetime(2026, 7, 14, 3, 0, tzinfo=UTC)
 
-    @staticmethod
-    def _recording_fetcher(calls):
-        def _fetch():
-            calls.append(True)
-            return {'statuses': {f't{i}': 'done' for i in range(1000)}}
-
-        return _fetch
-
-    def _install_factory(self, monkeypatch):
-        """Make ``census_trigger.default_status_fetcher`` hand back a
-        recording fetcher. Returns ``(factory_calls, fetches)``."""
-        factory_calls = []
-        fetches = []
-
-        def _recording_factory(project_root):
-            factory_calls.append(project_root)
-            return self._recording_fetcher(fetches)
-
-        monkeypatch.setattr(
-            nightly.census_trigger, 'default_status_fetcher', _recording_factory,
-        )
-        return factory_calls, fetches
-
     def _run_quiet_night(self, tmp_path, **kwargs):
         """Drive run_nightly over the light quiet-night path (empty
-        projects_root -> empty sample -> no LLM, no commit) against a census
-        baseline the fetch is reached for, and return the loaded config."""
+        projects_root -> empty sample -> no LLM, no commit) and return the
+        loaded config."""
         config_path = _write_config(tmp_path, project_id='proj_a')
-        _write_census_state(tmp_path, {
-            'last_census_at': (self._NOW - timedelta(days=8)).isoformat(),
-            'last_census_done_count': 1000,
-        })
+        _write_census_state(tmp_path, _completion_census_state(self._NOW))
         nightly.run_nightly(
             config_path=config_path,
             projects_root=tmp_path / 'projects',
@@ -1470,49 +1526,31 @@ class TestRunNightlyDefaultsTheCensusStatusFetcher:
         )
         return load_config(config_path)
 
-    def test_defaults_to_the_real_mcp_backed_fetcher(self, tmp_path, monkeypatch):
-        _factory_calls, fetches = self._install_factory(monkeypatch)
+    def test_defaults_to_the_real_completion_check(self, tmp_path, monkeypatch):
+        call_tool, lookups = _run_lookup_store(_LANDED_RUN_ROWS)
 
-        # No status_fetcher argument at all -- exactly what main() passes.
-        self._run_quiet_night(tmp_path)
+        with StubMcpServer(stateful=False, tools=call_tool) as fused_memory:
+            monkeypatch.setenv('FUSED_MEMORY_MCP_URL', fused_memory.url)
+            # No completion_runner argument at all -- exactly what main() passes.
+            cfg = self._run_quiet_night(tmp_path)
 
-        assert fetches == [True], (
-            'the census decision never called the fetcher built by '
-            'census_trigger.default_status_fetcher -- with None, '
-            'compute_tasks_landed fails safe and condition (b) can never fire'
+        assert lookups, 'the census decision never ran check_run_completion.py'
+        assert {lookup['key'] for lookup in lookups} == {'x_finding_run'}
+        assert {lookup['value'] for lookup in lookups} == {_PREVIOUS_RUN}
+        assert {lookup['project_root'] for lookup in lookups} == {str(cfg.project_root)}
+
+    def test_an_injected_runner_is_called_once_and_fused_memory_never_reached(
+        self, tmp_path, unreached_fused_memory,
+    ):
+        calls = []
+        runner = _scripted_completion_runner(
+            75, {'verdict': 'not_yet', 'share': 0.5, 'vacuous': False}, calls,
         )
 
-    def test_the_fetcher_is_built_for_the_configs_project_root(self, tmp_path, monkeypatch):
-        factory_calls, _fetches = self._install_factory(monkeypatch)
+        self._run_quiet_night(tmp_path, completion_runner=runner)
 
-        cfg = self._run_quiet_night(tmp_path)
-
-        assert len(factory_calls) == 1, (
-            'default_status_fetcher must be called exactly once per run, '
-            f'got {len(factory_calls)} call(s)'
-        )
-        # The SAME project_root the trigger decides for, so the fetcher and
-        # the decision can never disagree about which project they are for.
-        assert factory_calls[0] == cfg.project_root
-        # Absolute is the wire contract task 3291 fixed: fused-memory's
-        # _normalize_project_root hard-rejects any relative path.
-        assert Path(str(factory_calls[0])).is_absolute()
-
-    def test_an_injected_fetcher_is_not_overridden(self, tmp_path, monkeypatch):
-        """DI-seam regression guard: the default must not clobber an explicit
-        fetcher (every run_nightly test that injects one depends on this)."""
-        factory_calls, default_fetches = self._install_factory(monkeypatch)
-        injected_fetches = []
-
-        self._run_quiet_night(
-            tmp_path, status_fetcher=self._recording_fetcher(injected_fetches),
-        )
-
-        assert injected_fetches == [True]
-        assert default_fetches == []
-        assert factory_calls == [], (
-            'an injected status_fetcher must short-circuit the default factory'
-        )
+        assert len(calls) == 1
+        assert calls[0][:2] == ['--run', _PREVIOUS_RUN]
 
 
 # ---------------------------------------------------------------------------
@@ -1617,10 +1655,10 @@ def _recording_census_launcher(on_launch=None):
     return _launch, launches
 
 
-_OLD_CENSUS = {'last_census_at': '2026-06-01'}
-"""A census-state that FIREs on max-interval: no session_watermark, so the
-floor anchors on last_census_at, and no ``last_census_done_count``, so the
-trigger never reaches a status fetcher."""
+_OLD_CENSUS = {'last_census_at': '2026-06-01', 'last_census_run_id': _PREVIOUS_RUN}
+"""A census-state that FIREs on completion under
+:func:`_passing_completion_runner`: no session_watermark, so the floor anchors
+on last_census_at, weeks clear of it."""
 
 
 def _run_one_digest_night(tmp_path, **kwargs):
@@ -1631,11 +1669,11 @@ def _run_one_digest_night(tmp_path, **kwargs):
     _repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
     poster, escalations = _capture_poster()
-    kwargs.setdefault('status_fetcher', lambda: {'statuses': {}})
+    kwargs.setdefault('completion_runner', _passing_completion_runner)
     kwargs.setdefault('census_launcher', _no_census_launch)
     kwargs.setdefault('poster', poster)
     kwargs.setdefault('pass_kind', nightly.PassKind.MANUAL)
@@ -1677,7 +1715,7 @@ class TestRunNightlyRunsOnThePooledSessionRunner:
         assert not config_dir.is_relative_to(home), (
             f'the digest ran under {config_dir}, inside the operator login at {home}'
         )
-        assert call['credentials'] == {'claudeAiOauth': {'accessToken': roster.token(_P)}}
+        assert call['credentials'] is None
         assert call['env']['CLAUDE_CODE_OAUTH_TOKEN'] == roster.token(_P), (
             'the roster is walked first-available, like the orchestrator; the '
             'trickle no longer drains it from the end'
@@ -1760,7 +1798,7 @@ class TestRunNightlyRunsOnThePooledSessionRunner:
         empty_bin = tmp_path / 'empty-bin'
         empty_bin.mkdir()
         monkeypatch.setenv('PATH', f'{empty_bin}{os.pathsep}/usr/bin')
-        assert shutil.which('claude') is None, 'the premise: no claude is reachable'
+        assert resolve_claude_binary() is None, 'the premise: no claude is reachable'
 
         with caplog.at_level(logging.DEBUG):
             result, escalations = _run_one_digest_night(tmp_path)
@@ -1871,26 +1909,15 @@ class TestRunNightlyRunsOnThePooledSessionRunner:
         assert result.exit_code == 0
         assert len(seen) == 1
 
-    @pytest.mark.parametrize('spelling', ['coder', 'legibility.coder'])
-    def test_the_capped_arm_catches_no_headroom_however_coder_was_imported(
-        self, spelling,
-    ):
-        """scripts/legibility/ is on sys.path as well as scripts/, so census's
-        bare `import coder` and nightly's `from legibility import coder` build
-        two distinct coder module objects. The invocation-boundary exceptions
-        live in session_runner, reached by the package spelling only, so both
-        coders catch the ONE NoHeadroom class the invoker raises. A mismatch
-        would let a capped digest escape run_nightly instead of reaching task
-        4736's exit-0 DEFERRED path.
+    def test_the_capped_arm_catches_the_invokers_no_headroom(self):
+        """The coder's capped arm catches the ONE session_runner.NoHeadroom
+        class the invoker raises. A mismatch would let a capped digest escape
+        run_nightly instead of reaching task 4736's exit-0 DEFERRED path.
         """
-        import importlib
-
-        coder_module = importlib.import_module(spelling)
-
         def capped_invoke(prompt, model):
             raise session_runner.NoHeadroom('no headroom')
 
-        result = coder_module.code_digest(
+        result = coder.code_digest(
             _HAND_DIGEST_FOR_IDENTITY, {'entries': []}, project='dark_factory',
             invoke=capped_invoke, invariant_slugs=(),
         )
@@ -1947,6 +1974,20 @@ def test_resolve_config_path_unknown_id_raises(tmp_path):
 
     with pytest.raises(FileNotFoundError):
         nightly.resolve_config_path("does-not-exist", search_roots=[tmp_path])
+
+
+def test_resolve_config_path_unknown_id_names_each_candidate_that_failed_to_load(tmp_path):
+    _write_config(tmp_path / "proj-a", project_id="proj_a")
+    broken = _write_config(tmp_path / "proj-b", project_id="proj_b")
+    broken.write_text(broken.read_text() + "census: {floor_days: '5'}\n")
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        nightly.resolve_config_path("proj_b", search_roots=[tmp_path])
+
+    message = str(excinfo.value)
+    assert str(broken) in message
+    assert "floor_days" in message
+    assert "input_value='5'" in message
 
 
 def test_resolve_config_path_env_override(tmp_path, monkeypatch):
@@ -2024,7 +2065,7 @@ def test_run_nightly_happy_path_end_to_end(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2043,7 +2084,6 @@ def test_run_nightly_happy_path_end_to_end(tmp_path):
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_known_cause,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -2083,7 +2123,6 @@ def test_run_nightly_happy_path_end_to_end(tmp_path):
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_known_cause,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -2130,7 +2169,7 @@ def test_run_nightly_logs_the_sampler_summary_on_a_healthy_night(tmp_path, caplo
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -2141,7 +2180,6 @@ def test_run_nightly_logs_the_sampler_summary_on_a_healthy_night(tmp_path, caplo
             target_date=date(2026, 7, 13),
             now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
             invoke=_fake_invoke_known_cause,
-            status_fetcher=None,
             poster=lambda url, arguments: None,
             pass_kind=nightly.PassKind.MANUAL,
         )
@@ -2177,7 +2215,6 @@ def test_run_nightly_logs_the_sampler_summary_when_there_are_no_sessions(tmp_pat
             target_date=date(2026, 7, 13),
             now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
             invoke=_fake_invoke_known_cause,
-            status_fetcher=None,
             poster=lambda url, arguments: None,
             pass_kind=nightly.PassKind.MANUAL,
         )
@@ -2241,7 +2278,7 @@ def test_run_nightly_reports_a_totally_budget_suppressed_night(tmp_path, caplog)
 
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -2259,7 +2296,6 @@ def test_run_nightly_reports_a_totally_budget_suppressed_night(tmp_path, caplog)
             target_date=date(2026, 7, 13),
             now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
             invoke=_fake_invoke_known_cause,
-            status_fetcher=None,
             poster=lambda url, arguments: escalation_calls.append((url, arguments)),
             pass_kind=nightly.PassKind.MANUAL,
         )
@@ -2320,7 +2356,7 @@ def test_run_nightly_quiet_night_is_not_reported_as_suppressed(tmp_path, caplog)
     projects_root = tmp_path / 'projects'
     for session_id in ('session-quiet-a', 'session-quiet-b'):
         _write_quiet_transcript(
-            projects_root / _encode_cwd(work_cwd) / f'{session_id}.jsonl',
+            projects_root / encode_cwd(work_cwd) / f'{session_id}.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id=session_id,
         )
 
@@ -2339,7 +2375,6 @@ def test_run_nightly_quiet_night_is_not_reported_as_suppressed(tmp_path, caplog)
             target_date=date(2026, 7, 13),
             now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
             invoke=_fake_invoke_known_cause,
-            status_fetcher=None,
             poster=lambda url, arguments: escalation_calls.append((url, arguments)),
             pass_kind=nightly.PassKind.MANUAL,
         )
@@ -2379,6 +2414,26 @@ def _fake_invoke_capped(prompt: str, model: str):
         "claude CLI exited 1 (model='haiku', claude_bin='claude', cwd=None): "
         f'stdout="{_CAP_BANNER_4736}" stderr=\'\'',
     )
+
+
+def _reserve_refusal(clears_at: datetime) -> session_runner.NoHeadroom:
+    """The refusal ``session_runner._exhaustion_error`` raises while the
+    allowance reserve is the pool's only open account: worded as the live
+    trickle journals it, with the pool's release carried typed."""
+    return session_runner.NoHeadroom(
+        f"trickle[coder]: Usage pool refused the reserve 'max-h' until "
+        f"{clears_at.isoformat()}: capped: max-b, max-c; auth-failed: none -- "
+        f"background work waits for the reserve until its release",
+        clears_at=clears_at,
+    )
+
+
+def _fake_invoke_reserve_refused(clears_at: datetime):
+    """Every digest is refused the reserve until *clears_at*: a deferral the
+    pool promised lifts by itself (task 14287)."""
+    def invoke(prompt: str, model: str):
+        raise _reserve_refusal(clears_at)
+    return invoke
 
 
 def _fake_invoke_unparseable(prompt: str, model: str) -> str:
@@ -2461,7 +2516,7 @@ def test_run_nightly_capped_leaves_the_codebook_byte_identical(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
     codebook_path = repo / 'docs' / 'legibility' / 'confusion-codebook.yaml'
@@ -2477,7 +2532,6 @@ def test_run_nightly_capped_leaves_the_codebook_byte_identical(tmp_path):
         target_date=date(2026, 7, 13),
         now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
         invoke=_fake_invoke_capped,
-        status_fetcher=None,
         poster=lambda url, arguments: None,
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -2522,7 +2576,7 @@ def test_run_nightly_fail_loud_on_coder_storm(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2546,7 +2600,6 @@ def test_run_nightly_fail_loud_on_coder_storm(tmp_path):
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_unparseable,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -2588,7 +2641,7 @@ def test_run_nightly_fail_loud_on_commit_failure(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2611,7 +2664,6 @@ def test_run_nightly_fail_loud_on_commit_failure(tmp_path):
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_known_cause,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         committer=_failing_committer,
         pass_kind=nightly.PassKind.MANUAL,
@@ -2637,6 +2689,27 @@ def test_run_nightly_fail_loud_on_commit_failure(tmp_path):
     quarantine_dir = _assert_refused_dump_rolled_back(repo, head_bytes, result)
     assert 'cannot lock ref (simulated)' in arguments['detail']
     assert str(quarantine_dir) in arguments['detail']
+
+
+def test_a_landing_whose_request_may_still_land_says_so(tmp_path):
+    """A merge-queue landing that was not confirmed but whose request may
+    still land: the alarm says so instead of reading as plainly not landed."""
+
+    def _unconfirmed_committer(repo, paths, message):
+        return unlanded.CommitResult(
+            ok=False, sha=None, stderr='timed_out: still verifying', attempts=1,
+            may_still_land=True,
+        )
+
+    poster, posted = _capture_poster()
+    result, _repo = _run_e2e_nightly(tmp_path, committer=_unconfirmed_committer, poster=poster)
+
+    assert result.outcome is _Outcome.FAILED
+    assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+    escalation = _one_escalation(posted)
+    assert 'may still land' in escalation['summary']
+    assert 'timed_out: still verifying' in escalation['detail']
+    assert 'Do not re-apply the quarantine' in escalation['detail']
 
 
 def test_run_nightly_rolls_back_the_dump_when_the_committer_raises(tmp_path):
@@ -2732,7 +2805,7 @@ def test_run_nightly_commit_refused_by_pre_commit_hook_restores_the_checkout(tmp
     )
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2752,7 +2825,6 @@ def test_run_nightly_commit_refused_by_pre_commit_hook_restores_the_checkout(tmp
             target_date=target_date,
             now=fixed_now,
             invoke=_fake_invoke_known_cause,
-            status_fetcher=None,
             poster=lambda url, arguments: escalation_calls.append((url, arguments)),
             pass_kind=nightly.PassKind.MANUAL,
         )
@@ -2812,7 +2884,7 @@ def test_run_nightly_skips_deletion_directive_record_without_crashing(tmp_path, 
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2835,7 +2907,6 @@ def test_run_nightly_skips_deletion_directive_record_without_crashing(tmp_path, 
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_deletion_directive,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -2873,7 +2944,7 @@ def test_run_nightly_deletion_directive_does_not_cost_the_rest_of_the_batch(tmp_
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_dir = projects_root / _encode_cwd(work_cwd)
+    session_dir = projects_root / encode_cwd(work_cwd)
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_dir / 'session-1.jsonl', cwd=work_cwd,
@@ -2914,7 +2985,6 @@ def test_run_nightly_deletion_directive_does_not_cost_the_rest_of_the_batch(tmp_
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_deletion_then_match,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -2956,7 +3026,7 @@ def test_run_nightly_aggregates_deletion_directive_escalations(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_dir = projects_root / _encode_cwd(work_cwd)
+    session_dir = projects_root / encode_cwd(work_cwd)
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_dir / 'session-1.jsonl', cwd=work_cwd,
@@ -2977,7 +3047,6 @@ def test_run_nightly_aggregates_deletion_directive_escalations(tmp_path):
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_deletion_directive,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -3007,7 +3076,7 @@ def test_run_nightly_records_a_reason_when_the_escalation_post_fails(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3022,7 +3091,6 @@ def test_run_nightly_records_a_reason_when_the_escalation_post_fails(tmp_path):
         target_date=target_date,
         now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
         invoke=_fake_invoke_deletion_directive,
-        status_fetcher=None,
         poster=_dead_poster,
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -3068,7 +3136,7 @@ def test_run_nightly_persists_a_disposition_conflict_sighting(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3115,7 +3183,6 @@ def test_run_nightly_persists_a_disposition_conflict_sighting(tmp_path):
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_rejected_candidate,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -3147,7 +3214,6 @@ def test_run_nightly_persists_a_disposition_conflict_sighting(tmp_path):
         target_date=target_date,
         now=fixed_now,
         invoke=_fake_invoke_rejected_candidate,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -3177,7 +3243,7 @@ def test_run_nightly_persists_a_corrections_only_night(tmp_path, monkeypatch):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3199,7 +3265,6 @@ def test_run_nightly_persists_a_corrections_only_night(tmp_path, monkeypatch):
         target_date=target_date,
         now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
         invoke=_fake_invoke_empty,
-        status_fetcher=None,
         poster=lambda url, arguments: None,
         pass_kind=nightly.PassKind.MANUAL,
     )
@@ -3227,7 +3292,7 @@ def test_run_nightly_no_change_night_commits_nothing(tmp_path, caplog):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3251,7 +3316,6 @@ def test_run_nightly_no_change_night_commits_nothing(tmp_path, caplog):
             target_date=target_date,
             now=fixed_now,
             invoke=_fake_invoke_empty,
-            status_fetcher=None,
             poster=lambda url, arguments: escalation_calls.append((url, arguments)),
             pass_kind=nightly.PassKind.MANUAL,
         )
@@ -3296,7 +3360,7 @@ def test_run_nightly_fail_loud_on_extractor_crash(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3323,7 +3387,6 @@ def test_run_nightly_fail_loud_on_extractor_crash(tmp_path):
         target_date=target_date,
         now=fixed_now,
         invoke=_unexpected_invoke,
-        status_fetcher=None,
         poster=lambda url, arguments: escalation_calls.append((url, arguments)),
         digest_builder=_crashing_build_digests,
         pass_kind=nightly.PassKind.MANUAL,
@@ -3617,8 +3680,11 @@ def _recorder_spy():
     ``barren_escalated``, and *returned_doc* is the JSON document written."""
     calls = []
 
-    def _record(night, *, barren_escalated):
-        state = trickle_state.write_night(night, barren_escalated=barren_escalated)
+    def _record(night, *, barren_escalated, completion_alarm_landed):
+        state = trickle_state.write_night(
+            night, barren_escalated=barren_escalated,
+            completion_alarm_landed=completion_alarm_landed,
+        )
         facts = {
             field.name: getattr(night.run, field.name)
             for field in dataclasses.fields(night.run)
@@ -3687,6 +3753,7 @@ _INVALID_SEVERITY_ERROR = "'apocalyptic' is not one of"
 def _run_e2e_nightly(tmp_path, *, branch=None, recorder=None, budget_bytes=None,
                      invoke=_fake_invoke_known_cause, committer=None, poster=None,
                      digest_builder=None, census_launcher=_no_census_launch,
+                     completion_runner=_passing_completion_runner,
                      census_state: dict | None = None, transcript=True, now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
                      invariants_doc: str | None = None,
                      unreadable_transcripts: bool = False,
@@ -3719,10 +3786,12 @@ def _run_e2e_nightly(tmp_path, *, branch=None, recorder=None, budget_bytes=None,
     night, *transcript=False* makes it a genuinely quiet one, *invariants_doc*
     is committed as the project's design-invariants doc, and *census_state*
     is written as the repo's census-state.json. *recorder* / *committer* /
-    *poster* / *invoke* / *digest_builder* / *census_launcher* are the
-    injected seams; *poster* and *census_launcher* default to no-ops, so a
-    test that does not care about escalations never builds a poster and no
-    night here can spawn census.py. *pass_kind* (default ``MANUAL``) is
+    *poster* / *invoke* / *digest_builder* / *census_launcher* /
+    *completion_runner* are the injected seams; *poster* and
+    *census_launcher* default to no-ops and *completion_runner* to
+    :func:`_passing_completion_runner`, so a test that does not care about
+    escalations never builds a poster, and no night here can spawn census.py
+    or reach fused-memory. *pass_kind* (default ``MANUAL``) is
     passed through. *unreadable_transcripts* is the exception: it strips
     every permission bit from the projects root for the run, so enumerating
     the transcripts raises inside sampling.
@@ -3745,7 +3814,7 @@ def _run_e2e_nightly(tmp_path, *, branch=None, recorder=None, budget_bytes=None,
     projects_root = tmp_path / 'projects'
     if transcript:
         _write_transcript(
-            projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+            projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
             session_id='session-1',
         )
@@ -3761,9 +3830,9 @@ def _run_e2e_nightly(tmp_path, *, branch=None, recorder=None, budget_bytes=None,
         target_date=date(2026, 7, 13),
         now=now,
         invoke=invoke,
-        status_fetcher=None,
         poster=poster if poster is not None else (lambda url, arguments: None),
         census_launcher=census_launcher,
+        completion_runner=completion_runner,
         pass_kind=pass_kind,
     )
     if recorder is not None:
@@ -4096,7 +4165,7 @@ class TestRunNightlyRecordsTrickleState:
     def test_a_raising_recorder_never_breaks_the_run(self, tmp_path, caplog):
         """Observability must never become a new failure mode — mirroring
         the alarm's best-effort contract."""
-        def _raising_recorder(night, *, barren_escalated):
+        def _raising_recorder(night, *, barren_escalated, completion_alarm_landed):
             raise OSError('synthetic state-write failure')
 
         with caplog.at_level('WARNING', logger='legibility.nightly'):
@@ -4111,24 +4180,31 @@ class TestRunNightlyRecordsTrickleState:
     def test_the_recorder_receives_the_night_and_the_escalation_fact(self, tmp_path):
         received = []
 
-        def _record(night, *, barren_escalated):
-            received.append((night, barren_escalated))
-            return trickle_state.write_night(night, barren_escalated=barren_escalated)
+        def _record(night, *, barren_escalated, completion_alarm_landed):
+            received.append((night, barren_escalated, completion_alarm_landed))
+            return trickle_state.write_night(
+                night, barren_escalated=barren_escalated,
+                completion_alarm_landed=completion_alarm_landed,
+            )
 
         _run_e2e_nightly(tmp_path, recorder=_record)
 
-        [(night, barren_escalated)] = received
+        [(night, barren_escalated, completion_alarm_landed)] = received
         assert isinstance(night, trickle_state.NightFold)
         assert night.state.project_id == 'testproj'
         assert night.run.outcome == trickle_state.RunOutcome.PRODUCTIVE
         assert night.state.outcome == trickle_state.RunOutcome.PRODUCTIVE
         assert barren_escalated is False
+        assert completion_alarm_landed is False
 
     def test_the_state_the_recorder_returns_schedules_the_retries(self, tmp_path):
         owed = date(2026, 7, 12)
 
-        def _record_owing(night, *, barren_escalated):
-            state = trickle_state.write_night(night, barren_escalated=barren_escalated)
+        def _record_owing(night, *, barren_escalated, completion_alarm_landed):
+            state = trickle_state.write_night(
+                night, barren_escalated=barren_escalated,
+                completion_alarm_landed=completion_alarm_landed,
+            )
             return dataclasses.replace(state, retry_backlog={owed: 1})
 
         result, _repo = _run_e2e_nightly(tmp_path, recorder=_record_owing)
@@ -4253,9 +4329,10 @@ class TestRunNightlyRecordsTheCensusObservation:
         with caplog.at_level('WARNING'):
             runner.night(13, 'quiet')
 
+        state_path = str(_census_state(runner.repo))
         malformed = [
             r.getMessage() for r in caplog.records
-            if 'census state at' in r.getMessage()
+            if state_path in r.getMessage()
         ]
         assert len(malformed) == 1, malformed
         assert launches == []
@@ -4655,7 +4732,8 @@ class TestEveryPassEndsWithOneJournalLine:
 
 
 # ---------------------------------------------------------------------------
-# task 3340 step-11/12: edge-triggered barren-streak escalation
+# task 3340 step-11/12, task 5513: edge-triggered barren-streak escalation on
+# a bounded doubling backoff
 # ---------------------------------------------------------------------------
 
 def _is_streak_escalation(arguments) -> bool:
@@ -4708,12 +4786,14 @@ class _NightRunner:
     real one) and escalates at *max_barren_runs*. Every post is collected in
     ``escalations`` and then handed to *on_post*, which may raise to play a
     failed post. Every pass launches a census through *census_launcher*
-    (default a no-op)."""
+    (default a no-op) and reads the previous run's completion through
+    *completion_runner* (default :func:`_passing_completion_runner`)."""
 
     def __init__(
         self, tmp_path, *, recorder=None,
         max_barren_runs: int = trickle_state.DEFAULT_MAX_BARREN_RUNS,
         on_post=None, census_launcher=_no_census_launch,
+        completion_runner=_passing_completion_runner,
     ):
         self.tmp_path = tmp_path
         self.work_cwd = str(tmp_path / 'work')
@@ -4727,6 +4807,7 @@ class _NightRunner:
         self.max_barren_runs = max_barren_runs
         self.on_post = on_post
         self.census_launcher = census_launcher
+        self.completion_runner = completion_runner
 
     def _post(self, url, arguments):
         self.escalations.append((url, arguments))
@@ -4746,12 +4827,13 @@ class _NightRunner:
             pass_kind=nightly.PassKind.MANUAL, recorder=self.recorder,
         )
 
-    def scheduled_night(self, day, kind, *, retry_recorder=None):
+    def scheduled_night(self, day, kind, *, invoke=None, retry_recorder=None):
         """Run night *day* as main() does for an undated run: through
-        run_scheduled_night, so any retry the backlog owes runs too."""
+        run_scheduled_night, so any retry the backlog owes runs too.
+        *invoke* replaces the kind's coder."""
         self._prepare(day, kind)
         return nightly.run_scheduled_night(
-            **self._pass_kwargs(day, on_night=day, invoke=self._coder(kind)),
+            **self._pass_kwargs(day, on_night=day, invoke=invoke or self._coder(kind)),
             recorder=self.recorder, retry_recorder=retry_recorder,
         )
 
@@ -4763,7 +4845,7 @@ class _NightRunner:
         )
         if kind in ('barren', 'productive', 'storm', 'capped'):
             _write_transcript(
-                self.projects_root / _encode_cwd(self.work_cwd)
+                self.projects_root / encode_cwd(self.work_cwd)
                 / f'session-{day}.jsonl',
                 cwd=self.work_cwd,
                 timestamp=f'2026-07-{day:02d}T10:00:00Z',
@@ -4795,9 +4877,9 @@ class _NightRunner:
             target_date=date(2026, 7, day),
             now=datetime(2026, 7, on_night + 1, 3, 0, 0, tzinfo=UTC),
             invoke=invoke,
-            status_fetcher=None,
             poster=self._post,
             census_launcher=self.census_launcher,
+            completion_runner=self.completion_runner,
             max_barren_runs=self.max_barren_runs,
         )
 
@@ -4810,8 +4892,9 @@ class TestBarrenStreakEscalation:
     """The LIVE CALLER, so the new probe is not "a probe nobody runs".
 
     nightly.py owns this because it is the only thing that already runs
-    every night. EDGE-triggered (fires on the run where the streak first
-    REACHES the threshold, re-arms only after a productive/quiet run
+    every night. EDGE-triggered (fires on the run where the streak REACHES
+    the threshold and at each later point in
+    trickle_state.BARREN_ESCALATION_MULTIPLES; a productive or quiet run
     resets it) — which sidesteps task 3270's alarm-fatigue debate rather
     than re-opening it, and avoids the one-shot latch's worse failure mode
     that 3270 explicitly rejected.
@@ -4861,7 +4944,8 @@ class TestBarrenStreakEscalation:
         """barren, barren, FAILED, barren — the FOURTH night is the one
         that reaches the threshold. Asserting exactly one streak
         escalation across all four proves the carry-forward cannot
-        double-fire the exact-equality edge trigger."""
+        double-fire the streak escalation: a carried night never lands the
+        streak on a schedule point twice."""
         runner = _NightRunner(tmp_path)
 
         runner.night(13, 'barren')
@@ -5102,23 +5186,25 @@ class TestBarrenStreakEscalation:
         assert runner.recorded()['barren_escalated'] is True
 
 
+def _health_check_posts(runner) -> list:
+    """What the REAL health check posts over *runner*'s recorded night, at
+    the runner's own threshold, with liveness and census probes passing."""
+    posted = []
+    check_trickle_health.run_health_check(
+        project_id='testproj',
+        config_path=runner.config_path,
+        max_barren_runs=runner.max_barren_runs,
+        max_age_hours=_fixture_clock_window_hours(),
+        liveness_runner=lambda project_id, **kwargs: (0, 'OK: ran'),
+        census_runner=lambda project_id, **kwargs: (0, 'OK: no fire'),
+        poster=lambda url, arguments: posted.append(arguments),
+    )
+    return posted
+
+
 class TestANonDefaultThresholdEndToEnd:
     """BOUNDARY ROW 6: a nightly at ``max_barren_runs=5``, the real progress
     probe and the health check agree through the recorded fact."""
-
-    @staticmethod
-    def _health_posts(runner) -> list:
-        posted = []
-        check_trickle_health.run_health_check(
-            project_id='testproj',
-            config_path=runner.config_path,
-            max_barren_runs=5,
-            max_age_hours=_fixture_clock_window_hours(),
-            liveness_runner=lambda project_id, **kwargs: (0, 'OK: ran'),
-            census_runner=lambda project_id, **kwargs: (0, 'OK: no fire'),
-            poster=lambda url, arguments: posted.append(arguments),
-        )
-        return posted
 
     def test_five_barren_nights_escalate_once_and_the_health_check_stays_silent(
         self, tmp_path,
@@ -5137,12 +5223,67 @@ class TestANonDefaultThresholdEndToEnd:
             f'stdout={probe.stdout!r} stderr={probe.stderr!r}'
         )
         assert 'barren_escalated=True' in probe.stderr
-        assert self._health_posts(runner) == []
+        assert _health_check_posts(runner) == []
 
         sixth = runner.night(18, 'barren')
 
         assert sixth.barren_escalated is False
-        assert len(self._health_posts(runner)) == 1
+        assert len(_health_check_posts(runner)) == 1
+
+
+class TestBarrenReescalationBackoff:
+    """A persistent barren streak re-escalates from the nightly at each
+    point of trickle_state.BARREN_ESCALATION_MULTIPLES, and the health
+    check covers the nights between them without double-posting."""
+
+    def test_the_health_check_is_silent_on_a_reescalation_night(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        for day in (13, 14, 15, 16, 17):
+            runner.night(day, 'barren')
+
+        assert len(_health_check_posts(runner)) == 1, (
+            'night five falls between escalations, so the health check posts'
+        )
+
+        sixth = runner.night(18, 'barren')
+
+        assert sixth.barren_escalated is True
+        assert runner.recorded()['barren_escalated'] is True
+        assert _health_check_posts(runner) == []
+        assert len(_streak_escalations(runner.escalations)) == 2
+
+    def test_a_24_night_sampling_cut_streak_escalates_four_times(self, tmp_path):
+        """The task's own scenario: a streak only the sampling cut causes,
+        which no per-night alarm reports, is re-escalated by the nightly
+        at each point of the backoff, each post naming its own streak."""
+        poster, posted = _capture_poster()
+        results = []
+        for offset in range(24):
+            target_date = date(2026, 7, 1) + timedelta(days=offset)
+            results.append(_run_manual_night(
+                tmp_path,
+                selector=lambda *args, **kwargs: _sample(below_sampling_cut=3),
+                poster=poster,
+                target_date=target_date,
+                now=datetime(2026, 7, 2, 3, 0, tzinfo=UTC) + timedelta(days=offset),
+            ))
+
+        assert [
+            night for night, result in enumerate(results, start=1)
+            if result.barren_escalated
+        ] == [3, 6, 12, 24]
+        assert all(result.exit_code == 0 for result in results)
+        assert _testproj_state()['consecutive_barren_runs'] == 24
+        streak = [arguments for arguments in posted if _is_streak_escalation(arguments)]
+        assert len(streak) == 4
+        assert len(posted) == 4, (
+            'the sampling-cut door has no per-night alarm; only the streak posts'
+        )
+        remedy = trickle_state.BARREN_REMEDIES[trickle_state.BarrenDoor.SAMPLING_CUT]
+        for runs, arguments in zip((3, 6, 12, 24), streak, strict=True):
+            assert f'for {runs} consecutive runs' in arguments['summary']
+            assert f'consecutive_barren_runs={runs}' in arguments['detail']
+            assert remedy in arguments['detail']
 
 
 class TestADeferredNightIsRecordedAsDeferred:
@@ -5171,6 +5312,175 @@ class TestADeferredNightIsRecordedAsDeferred:
             f'stdout={probe.stdout!r} stderr={probe.stderr!r}'
         )
         assert 'deferred' in probe.stdout
+
+
+# ---------------------------------------------------------------------------
+# task 14287: a pool-refusal deferral is the trickle's own expected state
+# ---------------------------------------------------------------------------
+
+_RESERVE_RELEASE = datetime(2026, 7, 15, 9, 0, 0, tzinfo=UTC)
+"""Between night 14's clock (07-15 03:00) and night 15's (07-16 03:00)."""
+
+_NEXT_RESERVE_RELEASE = datetime(2026, 7, 22, 9, 0, 0, tzinfo=UTC)
+
+
+class TestAPoolRefusalDeferral:
+    """A deferral the pool promised to lift at a known instant files nothing:
+    no escalate_info is posted, so the info-L0 router has nothing to convert
+    into a project task (tasks 9315, 11686, 13726, 14173). It is journaled
+    and recorded instead. A deferral naming no release, or one that has
+    outlived the release promised to its streak, still posts."""
+
+    @staticmethod
+    def _deferral_warnings(caplog) -> list[str]:
+        return [
+            record.getMessage() for record in caplog.records
+            if record.name == 'legibility.nightly'
+            and record.levelno == logging.WARNING
+            and 'legibility trickle coder DEFERRED' in record.getMessage()
+        ]
+
+    def test_a_pool_refusal_deferral_files_no_task(self, tmp_path, caplog):
+        runner = _NightRunner(tmp_path)
+
+        with caplog.at_level(logging.INFO, logger='legibility.nightly'):
+            result = runner.night(
+                13, 'capped', invoke=_fake_invoke_reserve_refused(_RESERVE_RELEASE),
+            )
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert result.exit_code == 0
+        assert runner.escalations == [], (
+            'a self-clearing deferral must post no escalate_info, or the info-L0 '
+            'router files it as a project task'
+        )
+        assert result.alarms == ()
+        doc = runner.recorded()
+        assert doc['deferral_release_at'] == _RESERVE_RELEASE.isoformat()
+        assert doc['consecutive_deferred_runs'] == 1
+        [warning] = self._deferral_warnings(caplog)
+        assert _RESERVE_RELEASE.isoformat() in warning, warning
+        nightly_messages = [
+            record.getMessage() for record in caplog.records
+            if record.name == 'legibility.nightly'
+        ]
+        assert nightly_messages[-1] == result.journal_line()
+
+    def test_a_deferral_still_inside_its_release_posts_nothing(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        refused = _fake_invoke_reserve_refused(_RESERVE_RELEASE)
+        runner.night(13, 'capped', invoke=refused)
+
+        second = runner.night(14, 'capped', invoke=refused)
+
+        assert second.outcome is _Outcome.DEFERRED
+        assert second.alarms == ()
+        assert runner.escalations == []
+        doc = runner.recorded()
+        assert doc['consecutive_deferred_runs'] == 2
+        assert doc['deferral_release_at'] == _RESERVE_RELEASE.isoformat()
+
+    def test_a_deferral_past_its_release_still_surfaces(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        refused = _fake_invoke_reserve_refused(_RESERVE_RELEASE)
+        runner.night(13, 'capped', invoke=refused)
+        runner.night(14, 'capped', invoke=refused)
+
+        third = runner.night(
+            15, 'capped', invoke=_fake_invoke_reserve_refused(_NEXT_RESERVE_RELEASE),
+        )
+
+        assert third.outcome is _Outcome.DEFERRED
+        assert third.exit_code == 0
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert _RESERVE_RELEASE.isoformat() in arguments['summary'], (
+            f'the post must name the release the streak outlived; got '
+            f'{arguments["summary"]!r}'
+        )
+        assert [alarm.kind for alarm in third.alarms] == [_Kind.CODER_DEFERRED]
+        assert runner.recorded()['deferral_release_at'] == _RESERVE_RELEASE.isoformat(), (
+            'a fresh release must not reset the clock on a stuck streak'
+        )
+
+    def test_a_deferral_naming_no_release_still_surfaces(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+
+        result = runner.night(13, 'capped')
+
+        assert result.outcome is _Outcome.DEFERRED
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
+        assert runner.recorded()['deferral_release_at'] is None
+
+    @staticmethod
+    def _raising_recorder(night, *, barren_escalated, completion_alarm_landed):
+        raise OSError('synthetic state-write failure')
+
+    @pytest.mark.parametrize('broken', ['recorder-raises', 'state-file-garbage'])
+    def test_a_deferral_naming_no_release_posts_even_when_its_state_is_broken(
+        self, tmp_path, broken,
+    ):
+        """The alarm is decided inside the pass's best-effort recording, which
+        swallows a state failure. A deferral naming no release must still post
+        exactly once when the record cannot be written or the prior cannot be
+        read."""
+        if broken == 'recorder-raises':
+            runner = _NightRunner(tmp_path, recorder=self._raising_recorder)
+        else:
+            runner = _NightRunner(tmp_path)
+            path = trickle_state.trickle_state_path('testproj')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{not json')
+
+        result = runner.night(13, 'capped')
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert result.exit_code == 0
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
+
+    @pytest.mark.parametrize(('invoke', 'posts'), [
+        pytest.param(_fake_invoke_reserve_refused(_RESERVE_RELEASE), 0, id='promised'),
+        pytest.param(_fake_invoke_capped, 1, id='no-release'),
+    ])
+    def test_a_retry_pass_posts_only_a_deferral_naming_no_release(
+        self, tmp_path, invoke, posts,
+    ):
+        runner, _before = _owed_after_storm_then_productive(tmp_path)
+        posted_before = len(runner.escalations)
+
+        result = runner.retry(13, on_night=14, invoke=invoke)
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert len(runner.escalations) - posted_before == posts
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED] * posts
+
+    def test_one_digest_refused_without_a_release_keeps_the_night_loud(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        _write_transcript(
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'session-13-b.jsonl',
+            cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
+            session_id='session-13-b',
+            user_text='why does the deploy keep failing on the second host',
+        )
+
+        def invoke(prompt: str, model: str):
+            if 'session-13-b' in prompt:
+                raise session_runner.NoHeadroom('trickle[coder]: all 2 pool accounts capped')
+            raise _reserve_refusal(_RESERVE_RELEASE)
+
+        result = runner.night(13, 'capped', invoke=invoke)
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert '2/2 digests' in (result.reason or ''), (
+            f'the premise: both digests were coded; got {result.reason!r}'
+        )
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
 
 
 # ---------------------------------------------------------------------------
@@ -5269,6 +5579,32 @@ def _counting_invoke(calls: list[str]):
         return _fake_invoke_known_cause(prompt, model)
 
     return _invoke
+
+
+def _ledger_census_coding(session: str) -> None:
+    session_ledger.record_codings(session_ledger.ledger_path('testproj'), [
+        session_ledger.LedgerRow(
+            session=session, instrument_version=1,
+            coded_by=session_ledger.CodedBy.CENSUS, run_ref='census-run',
+            outcome=session_ledger.Outcome.MATCHED,
+            coded_at=datetime(2026, 7, 14, 12, 0, tzinfo=UTC),
+        ),
+    ])
+
+
+def _garble_testproj_ledger() -> Path:
+    path = session_ledger.ledger_path('testproj')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'this is not an sqlite database, just bytes\n' * 8)
+    return path
+
+
+def _already_coded_warnings(caplog) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.name == 'legibility.nightly' and record.levelno == logging.WARNING
+        and 'already-coded' in record.getMessage()
+    ]
 
 
 def _seed_state(*, day: int, exit_code: int) -> None:
@@ -5421,14 +5757,7 @@ class TestRetryPass:
 
     def test_a_retry_skips_sessions_the_ledger_already_holds(self, tmp_path):
         runner, _before = _owed_after_storm_then_productive(tmp_path)
-        session_ledger.record_codings(session_ledger.ledger_path('testproj'), [
-            session_ledger.LedgerRow(
-                session='session-13', instrument_version=1,
-                coded_by=session_ledger.CodedBy.CENSUS, run_ref='census-run',
-                outcome=session_ledger.Outcome.MATCHED,
-                coded_at=datetime(2026, 7, 14, 12, 0, tzinfo=UTC),
-            ),
-        ])
+        _ledger_census_coding('session-13')
         retry_prompts: list[str] = []
 
         result = runner.retry(13, on_night=14, invoke=_counting_invoke(retry_prompts))
@@ -5439,7 +5768,21 @@ class TestRetryPass:
 
         scheduled_prompts: list[str] = []
         runner.night(13, 'productive', invoke=_counting_invoke(scheduled_prompts))
-        assert len(scheduled_prompts) == 1, 'a scheduled pass does not skip ledgered sessions'
+        assert len(scheduled_prompts) == 1, 'a manual pass does not skip ledgered sessions'
+
+    def test_a_retry_over_an_unreadable_ledger_skips_nothing_and_warns_once(
+        self, tmp_path, caplog,
+    ):
+        runner, _before = _owed_after_storm_then_productive(tmp_path)
+        path = _garble_testproj_ledger()
+        prompts: list[str] = []
+
+        with caplog.at_level(logging.WARNING, logger='legibility.nightly'):
+            runner.retry(13, on_night=14, invoke=_counting_invoke(prompts))
+
+        assert len(prompts) == 1
+        (warning,) = _already_coded_warnings(caplog)
+        assert str(path) in warning
 
     def test_a_retry_never_refires_the_barren_streak_escalation(self, tmp_path):
         runner = _NightRunner(tmp_path)
@@ -5540,16 +5883,16 @@ class TestRunScheduledNight:
         )
         monkeypatch.setattr(nightly, 'run_nightly', fake)
         now = datetime(2026, 7, 15, 3, 0, tzinfo=UTC)
-        invoke, status_fetcher, poster = object(), object(), object()
+        invoke, poster = object(), object()
         committer, recorder, retry_recorder = object(), object(), object()
-        selector, digest_builder, census_launcher = (
-            _sentinel_seam(), _sentinel_seam(), _sentinel_seam(),
+        selector, digest_builder, census_launcher, completion_runner = (
+            _sentinel_seam(), _sentinel_seam(), _sentinel_seam(), _sentinel_seam(),
         )
 
         nightly.run_scheduled_night(
             config_path='legibility.yaml', project_id='proj_a', projects_root='projects',
             target_date=date(2026, 7, 14), now=now, invoke=invoke,
-            status_fetcher=status_fetcher, poster=poster, committer=committer,
+            completion_runner=completion_runner, poster=poster, committer=committer,
             recorder=recorder, retry_recorder=retry_recorder, selector=selector,
             digest_builder=digest_builder, census_launcher=census_launcher,
             max_barren_runs=5,
@@ -5557,7 +5900,7 @@ class TestRunScheduledNight:
 
         shared = dict(
             config_path='legibility.yaml', project_id='proj_a', projects_root='projects',
-            now=now, invoke=invoke, status_fetcher=status_fetcher, poster=poster,
+            now=now, invoke=invoke, completion_runner=completion_runner, poster=poster,
             committer=committer, recorder=recorder, retry_recorder=retry_recorder,
             selector=selector, digest_builder=digest_builder,
             census_launcher=census_launcher, max_barren_runs=5,
@@ -5617,6 +5960,20 @@ class TestRunScheduledNight:
         nightly.main(['run', '--project-id', 'proj_a', '--date', '2026-07-13'])
 
         assert [call['max_barren_runs'] for call in calls] == [7]
+
+    @pytest.mark.parametrize('value', ['0', '-3', 'three'])
+    def test_main_refuses_a_max_barren_runs_below_one(self, monkeypatch, capsys, value):
+        """A threshold below 1 puts no barren streak on the escalation
+        schedule, so it would silently disable the nightly's alarm."""
+        fake, calls = _scripted_run_nightly(_result())
+        monkeypatch.setattr(nightly, 'run_nightly', fake)
+
+        with pytest.raises(SystemExit) as exited:
+            nightly.main(['run', '--project-id', 'proj_a', '--max-barren-runs', value])
+
+        assert exited.value.code == 2
+        assert calls == []
+        assert repr(value) in capsys.readouterr().err
 
     def test_main_fails_when_the_retry_fails(self, monkeypatch):
         fake, calls = _scripted_run_nightly(
@@ -5727,6 +6084,130 @@ class TestNeverRunDates:
 
 
 # ---------------------------------------------------------------------------
+# task 7025: a scheduled pass over a date the schedule already reached
+# ---------------------------------------------------------------------------
+
+class TestScheduledPassOverAReachedDate:
+    """The 03:00 pass after a post-midnight catch-up re-targets the date the
+    catch-up already ran, so it codes only the selected sessions the ledger
+    does not hold."""
+
+    def test_a_scheduled_pass_re_targeting_a_reached_date_skips_ledgered_sessions(
+        self, tmp_path, caplog,
+    ):
+        runner = _NightRunner(tmp_path)
+        first: list[str] = []
+        runner.scheduled_night(13, 'productive', invoke=_counting_invoke(first))
+        assert len(first) == 1
+        again: list[str] = []
+
+        with caplog.at_level(logging.INFO, logger='legibility.nightly'):
+            results = runner.scheduled_night(13, 'productive', invoke=_counting_invoke(again))
+
+        assert again == []
+        assert [result.exit_code for result in results] == [0] * len(results)
+        assert runner.recorded()['last_scheduled_target_date'] == '2026-07-13'
+        skipped_lines = [
+            record.getMessage() for record in caplog.records
+            if record.levelno == logging.INFO and 'already-coded' in record.getMessage()
+        ]
+        assert len(skipped_lines) == 1
+        assert ' 1 of 1 selected ' in skipped_lines[0]
+
+    def test_a_re_targeting_pass_over_an_unreadable_ledger_re_codes_and_warns_once(
+        self, tmp_path, caplog,
+    ):
+        runner = _NightRunner(tmp_path)
+        runner.scheduled_night(13, 'productive')
+        path = _garble_testproj_ledger()
+        again: list[str] = []
+
+        with caplog.at_level(logging.WARNING, logger='legibility.nightly'):
+            runner.scheduled_night(13, 'productive', invoke=_counting_invoke(again))
+
+        assert len(again) == 1
+        (warning,) = _already_coded_warnings(caplog)
+        assert str(path) in warning
+
+    def test_a_re_targeting_pass_codes_the_selected_sessions_the_catch_up_did_not_land(
+        self, tmp_path,
+    ):
+        runner = _NightRunner(tmp_path)
+        _write_transcript(
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'unlanded-13.jsonl',
+            cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
+            session_id='unlanded-13',
+            user_text='why does the merge lane keep parking my task',
+        )
+        runner.scheduled_night(13, 'capped')
+        _ledger_census_coding('session-13')
+        prompts: list[str] = []
+
+        runner.scheduled_night(13, 'productive', invoke=_counting_invoke(prompts))
+
+        [prompt] = prompts
+        assert 'unlanded-13' in prompt
+        assert 'session-13' not in prompt
+        assert runner.recorded()['counters']['selected_count'] == 2
+
+    def test_a_scheduled_pass_past_the_cursor_still_codes_ledgered_sessions(
+        self, tmp_path,
+    ):
+        runner = _NightRunner(tmp_path)
+        runner.scheduled_night(13, 'productive')
+        _ledger_census_coding('session-14')
+        prompts: list[str] = []
+
+        runner.scheduled_night(14, 'productive', invoke=_counting_invoke(prompts))
+
+        assert len(prompts) == 1
+
+    def test_a_manual_pass_over_a_reached_date_still_re_codes(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        runner.scheduled_night(13, 'productive')
+        prompts: list[str] = []
+
+        runner.night(13, 'productive', invoke=_counting_invoke(prompts))
+
+        assert len(prompts) == 1
+
+    def test_a_re_targeting_pass_codes_no_clone_of_a_session_the_catch_up_coded(
+        self, tmp_path,
+    ):
+        runner = _NightRunner(tmp_path)
+        _write_transcript(
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'session-13-clone.jsonl',
+            cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
+            session_id='session-13-clone',
+        )
+        first: list[str] = []
+        runner.scheduled_night(13, 'productive', invoke=_counting_invoke(first))
+        assert len(first) == 1
+        cb_before = layout.codebook_path(runner.repo).read_text()
+        subjects_before = _commit_subjects(runner.repo)
+        again: list[str] = []
+
+        runner.scheduled_night(13, 'productive', invoke=_counting_invoke(again))
+
+        assert again == []
+        assert layout.codebook_path(runner.repo).read_text() == cb_before
+        assert _commit_subjects(runner.repo) == subjects_before
+        assert runner.recorded()['outcome'] == 'productive'
+        assert runner.recorded()['counters']['selected_count'] == 1
+
+    def test_a_re_targeting_pass_after_a_deferred_catch_up_codes_the_night(
+        self, tmp_path,
+    ):
+        runner = _NightRunner(tmp_path)
+        runner.scheduled_night(13, 'capped')
+        prompts: list[str] = []
+
+        runner.scheduled_night(13, 'productive', invoke=_counting_invoke(prompts))
+
+        assert len(prompts) == 1
+
+
+# ---------------------------------------------------------------------------
 # task 3340 step-11/12: the sibling barren door gets journal visibility
 # ---------------------------------------------------------------------------
 
@@ -5753,6 +6234,20 @@ def _sample(*, selected=(), zero_signal_dropped=0, dedupe_collapsed=0,
     )
 
 
+def _scored_record(session_id: str) -> nightly.sampling.ScoredRecord:
+    """A minimal signal-bearing record of the 2026-07-13 night, named
+    *session_id*."""
+    return nightly.sampling.ScoredRecord(
+        session=inventory.SessionRecord(
+            path=Path(f'/projects/-work/{session_id}.jsonl'), encoded_dir='-work',
+            cwd='/work', date=date(2026, 7, 13), size_bytes=1000,
+        ),
+        stratum=detectors.AgentClass.INTERACTIVE,
+        counts=nightly.sampling.SignalCounts.of(tool_error=1),
+        session_id=session_id,
+    )
+
+
 def _run_sampled_night(tmp_path, sample, **seams):
     """Run one MANUAL night whose injected selector returns *sample*; its
     digest builder renders nothing. Returns ``(result, posted arguments)``."""
@@ -5763,16 +6258,22 @@ def _run_sampled_night(tmp_path, sample, **seams):
     return result, posted
 
 
-def _run_manual_night(tmp_path, *, selector, poster, **seams):
-    """Run one MANUAL night of project 'testproj' drawing its sample from
-    *selector*; its digest builder renders nothing."""
+def _run_manual_night(
+    tmp_path, *, selector, poster,
+    target_date=date(2026, 7, 13),
+    now=datetime(2026, 7, 14, 3, 0, tzinfo=UTC),
+    **seams,
+):
+    """Run one MANUAL night of project 'testproj' for *target_date* on the
+    *now* clock, drawing its sample from *selector*; its digest builder
+    renders nothing."""
     return nightly.run_nightly(
         config_path=_write_config(tmp_path, project_id='testproj'),
         projects_root=tmp_path / 'projects',
-        target_date=date(2026, 7, 13),
-        now=datetime(2026, 7, 14, 3, 0, tzinfo=UTC),
+        target_date=target_date,
+        now=now,
         invoke=lambda prompt, model: pytest.fail('no digest may reach the coder'),
-        status_fetcher=lambda: {'statuses': {}},
+        completion_runner=_passing_completion_runner,
         poster=poster,
         selector=selector,
         digest_builder=lambda selected, **kwargs: ([], []),
@@ -5878,7 +6379,7 @@ def test_report_sample_outcome_partial_truncation_stays_at_info(tmp_path, caplog
     designed, never an absence."""
     with caplog.at_level('INFO', logger='legibility.nightly'):
         result, posted = _run_sampled_night(
-            tmp_path, _sample(selected=['digest'], budget_skipped=2),
+            tmp_path, _sample(selected=[_scored_record('session-13')], budget_skipped=2),
         )
 
     assert result.alarms == ()
@@ -5901,7 +6402,7 @@ def test_an_injected_selector_s_suppressed_sample_is_a_budget_suppressed_night(t
         target_date=date(2026, 7, 13),
         now=datetime(2026, 7, 14, 3, 0, tzinfo=UTC),
         invoke=lambda prompt, model: '{"proposals": []}',
-        status_fetcher=lambda: {'statuses': {}},
+        completion_runner=_passing_completion_runner,
         poster=poster,
         selector=_selector,
         pass_kind=nightly.PassKind.MANUAL,
@@ -5915,20 +6416,11 @@ def test_an_injected_selector_s_suppressed_sample_is_a_budget_suppressed_night(t
 
 
 # ---------------------------------------------------------------------------
-# task 4148: the tasks-landed condition, end to end through the PRODUCTION
-# entrypoint.
-#
-# Every other census test in this file enters at run_nightly or below, and
-# run_nightly has ALWAYS accepted a status_fetcher -- so all of them passed
-# throughout the dead period. The defect was specifically that the systemd
-# ExecStart (`nightly.py run --project-id %i` -> main()) wired nothing, which
-# only a test entering at main() can catch. The journal shows the resulting
-# fail-safe line on 2026-08-10, 2026-08-11 and 2026-08-12:
-# "tasks-landed: no status_fetcher configured -- condition (b) fails safe".
-#
-# main() injects nothing, so these two reach the REAL status fetcher and the
-# REAL census launcher: they serve fused-memory from a StubMcpServer behind
-# FUSED_MEMORY_MCP_URL and spy the census.py subprocess
+# The completion condition, end to end through the PRODUCTION entrypoint:
+# the systemd ExecStart (`nightly.py run --project-id %i` -> main()) injects
+# nothing, which only a test entering at main() can pin. These run the REAL
+# check_run_completion.py against a StubMcpServer behind
+# FUSED_MEMORY_MCP_URL, and spy the census.py subprocess
 # (`_spy_census_subprocess_and_stub_pool`).
 # ---------------------------------------------------------------------------
 
@@ -5971,177 +6463,83 @@ def _spy_census_subprocess_and_stub_pool(monkeypatch):
     return census_argvs
 
 
-def test_main_run_fires_the_tasks_landed_condition_end_to_end(tmp_path, monkeypatch, caplog):
-    """Drive `nightly.main(['run', '--config', ...])` -- the systemd-invoked
-    CLI -- against a project whose census baseline is 8 days and 130 done
-    tasks stale, and assert condition (b) fires, that the absolute
-    project_root crossed the MCP wire, and that the decision reaches the
-    journal.
-
-    8 days is chosen against the shipped config.py:66-77 defaults so ONLY
-    condition (b) can fire: clear of (a) max_interval_days=10, at/above (b)'s
-    tasks_landed_min_days=7, and above the floor_days=5 hard floor. main()
-    exposes no `now` seam, so the anchor is relative to real now.
-    """
+def _completion_project(tmp_path):
+    """A project whose previous census run decides the night, with an empty
+    codebook (no novelty spike, no unreadable-codebook warning) and an empty
+    projects root (no digests, so no LLM and no commit). main() exposes no
+    ``now`` seam, so the state is anchored on real now. Returns
+    ``(config_path, projects_root)``."""
     config_path = _write_config(tmp_path, project_id='proj_a')
     legibility_dir = tmp_path / 'docs' / 'legibility'
-
-    # A genuine non-negative int baseline: task 4085's validity arm
-    # (census_trigger.py:724-733) returns None BEFORE the fetcher is reached
-    # for a bool/float/str, which would make this test pass for the wrong
-    # reason -- or rather, fail for one.
-    (legibility_dir / 'census-state.json').write_text(
-        json.dumps({
-            'last_census_at': (datetime.now(UTC) - timedelta(days=8)).isoformat(),
-            'last_census_report': 'docs/legibility/census-2026-08-09.md',
-            'last_census_done_count': 1000,
-        }),
-        encoding='utf-8',
-    )
-    # Present-but-empty, so condition (c) sees 0 candidates AND
-    # decide_for_project logs no unreadable-codebook warning.
+    _write_census_state(tmp_path, _completion_census_state(datetime.now(UTC)))
     codebook.dump(
         {'version': 2, 'entries': [], 'candidates': []},
         legibility_dir / 'confusion-codebook.yaml',
     )
-
-    # 1130 done - 1000 baseline = 130 landed, over the 120 threshold.
-    done = {'statuses': {f't{i}': 'done' for i in range(1130)}}
-
-    census_argvs = _spy_census_subprocess_and_stub_pool(monkeypatch)
-
-    # Empty -> empty sample -> no digests -> `invoke` is never called and
-    # nothing is committed, so no LLM and no git.
     projects_root = tmp_path / 'projects'
     projects_root.mkdir()
+    return config_path, projects_root
+
+
+def _main_run(config_path, projects_root):
+    return nightly.main([
+        'run', '--config', str(config_path),
+        '--projects-root', str(projects_root),
+        '--date', '2026-07-13',
+    ])
+
+
+def test_main_run_fires_the_completion_condition_end_to_end(tmp_path, monkeypatch, caplog):
+    config_path, projects_root = _completion_project(tmp_path)
+    census_argvs = _spy_census_subprocess_and_stub_pool(monkeypatch)
+    call_tool, _lookups = _run_lookup_store(_LANDED_RUN_ROWS)
 
     # caplog rather than `_isolated_root_logging`: that helper empties
-    # root.handlers, which is exactly where pytest's own capture handler
-    # lives, so nothing would be captured. It is also unnecessary here --
-    # `configure_logging` goes through `logging.basicConfig`, a documented
-    # no-op while root has handlers, so main()'s call cannot leak root state
-    # for as long as caplog's handler is installed.
+    # root.handlers, which is where pytest's capture handler lives.
     with (
-        StubMcpServer(stateful=False, payload=done) as fused_memory,
+        StubMcpServer(stateful=False, tools=call_tool) as fused_memory,
         caplog.at_level(logging.INFO, logger='legibility.nightly'),
     ):
         monkeypatch.setenv('FUSED_MEMORY_MCP_URL', fused_memory.url)
-        exit_code = nightly.main([
-            'run', '--config', str(config_path),
-            '--projects-root', str(projects_root),
-            '--date', '2026-07-13',
-        ])
+        exit_code = _main_run(config_path, projects_root)
 
     messages = [r.getMessage() for r in caplog.records]
-
-    # (i) condition (b) fired all the way through the production entrypoint.
     assert exit_code == 0
-    assert len(census_argvs) == 1, (
-        'the census never launched end-to-end. Read the captured log '
-        'BEFORE suspecting the wiring: task 4085 turns any exception out of '
-        '`decide` into a quiet synthetic NO-FIRE line rather than a '
-        f'traceback. messages={messages}'
-    )
-
-    # (ii) task 3291's wire contract, now exercised from the nightly path:
-    # fused-memory's _normalize_project_root hard-rejects a relative path.
-    cfg = load_config(config_path)
-    get_statuses_calls = [
-        r.body['params']['arguments'] for r in fused_memory.requests
-        if isinstance(r.body, dict) and r.body.get('params', {}).get('name') == 'get_statuses'
-    ]
-    assert len(get_statuses_calls) == 1, fused_memory.requests
-    sent_root = get_statuses_calls[0]['project_root']
-    assert sent_root == str(cfg.project_root)
-    assert Path(sent_root).is_absolute()
-
-    # (iii) the decision reaches the journal. Without this, a healthy
-    # condition-(b) evaluation is indistinguishable from the still-dead one
-    # in `journalctl --user -u legibility-trickle@dark_factory` -- the very
-    # channel that diagnosed task 4148.
-    assert any(
-        'tasks-landed: 130 landed since last census (threshold 120) -> FIRE' in m
-        for m in messages
-    ), messages
-
-    # (iv) task 3269: the census launched from the systemd entry point is aimed
-    # at THIS project and THIS legibility.yaml, never at the process cwd.
+    assert len(census_argvs) == 1, messages
     [argv] = census_argvs
     assert _adjacent_pair(argv, '--project-root') == ['--project-root', str(tmp_path)]
-    assert _adjacent_pair(argv, '--config') == [
-        '--config', str(Path(config_path).resolve()),
-    ]
-
-
-def test_main_run_fails_safe_when_the_defaulted_fetcher_cannot_reach_fused_memory(
-    tmp_path, monkeypatch, caplog,
-):
-    """The twin of the test above, on the FAILURE path (task 4148 amendment).
-
-    Now that `run_nightly` always BUILDS a real MCP-backed fetcher, "the
-    fused-memory server is down" is reachable on every production night --
-    not only when a caller injects a raising fake. The existing fail-safe
-    coverage injects at the `compute_tasks_landed` level, which is exactly
-    the shape of coverage that let the wiring gap survive three prior
-    repairs; this test instead enters at `main()` and lets the DEFAULTED
-    fetcher be the thing that fails. A transport error must degrade to a
-    NO-FIRE line plus warnings -- never a non-zero exit, and never a census
-    launch off an unobserved done-count.
-    """
-    config_path = _write_config(tmp_path, project_id='proj_a')
-    legibility_dir = tmp_path / 'docs' / 'legibility'
-
-    # The same 8-day, valid-int baseline as the happy-path twin: it clears
-    # task 4085's validity arm and (b)'s tasks_landed_min_days=7, so the fetch
-    # is genuinely REACHED and its failure is the only reason (b) goes N/A.
-    # 8d is also under max_interval_days=10, so no OTHER condition fires and
-    # the launcher assertion below cannot pass for the wrong reason.
-    (legibility_dir / 'census-state.json').write_text(
-        json.dumps({
-            'last_census_at': (datetime.now(UTC) - timedelta(days=8)).isoformat(),
-            'last_census_report': 'docs/legibility/census-2026-08-09.md',
-            'last_census_done_count': 1000,
-        }),
-        encoding='utf-8',
-    )
-    codebook.dump(
-        {'version': 2, 'entries': [], 'candidates': []},
-        legibility_dir / 'confusion-codebook.yaml',
-    )
-
-    # fused-memory down: FUSED_MEMORY_MCP_URL names a port nothing listens on.
-    with StubMcpServer(stateful=False) as fused_memory:
-        pass
-    monkeypatch.setenv('FUSED_MEMORY_MCP_URL', fused_memory.url)
-
-    census_argvs = _spy_census_subprocess_and_stub_pool(monkeypatch)
-
-    projects_root = tmp_path / 'projects'
-    projects_root.mkdir()
-
-    with caplog.at_level(logging.INFO, logger='legibility.nightly'):
-        exit_code = nightly.main([
-            'run', '--config', str(config_path),
-            '--projects-root', str(projects_root),
-            '--date', '2026-07-13',
-        ])
-
-    messages = [r.getMessage() for r in caplog.records]
-
-    # The nightly run is unaffected by a dead fused-memory...
-    assert exit_code == 0
-    assert census_argvs == [], messages
-
-    # ...but the fetch really was attempted through the DEFAULTED seam: a
-    # refused connection leaves no request to count, so the WARNING naming
-    # the failed fetch is that proof, and the one-line NO-FIRE decision is
-    # the other channel an operator has.
-    assert any('tasks-landed: status_fetcher failed' in m for m in messages), messages
     assert any(
-        m.startswith('legibility trickle: census trigger: NO-FIRE')
-        and 'tasks-landed: delta unavailable (no baseline/fetcher) -> N/A' in m
+        m.startswith('legibility trickle: census trigger: FIRE')
+        and f'completion: 0.8571 of {_PREVIOUS_RUN} (threshold 0.70) -> FIRE' in m
         for m in messages
     ), messages
+
+
+def test_main_run_fails_safe_when_the_completion_check_cannot_reach_fused_memory(
+    tmp_path, monkeypatch, caplog,
+):
+    """A dead fused-memory is reachable on every production night now that
+    the real check always runs: it must degrade to a NO-FIRE plus one
+    completion WARNING, never a non-zero exit and never a census launch."""
+    config_path, projects_root = _completion_project(tmp_path)
+    census_argvs = _spy_census_subprocess_and_stub_pool(monkeypatch)
+
+    with (
+        refused_port() as port,
+        caplog.at_level(logging.INFO, logger='legibility.nightly'),
+    ):
+        monkeypatch.setenv('FUSED_MEMORY_MCP_URL', f'http://127.0.0.1:{port}')
+        exit_code = _main_run(config_path, projects_root)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert exit_code == 0
+    assert census_argvs == [], messages
+    completion_warnings = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and r.getMessage().startswith('completion:')
+    ]
+    assert len(completion_warnings) == 1, messages
+    assert 'store_unreachable' in completion_warnings[0]
 
 
 # ---------------------------------------------------------------------------
@@ -6281,7 +6679,7 @@ def test_deletion_directive_aggregate_journals_once_at_warning(tmp_path, caplog)
     _repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -6293,7 +6691,6 @@ def test_deletion_directive_aggregate_journals_once_at_warning(tmp_path, caplog)
             target_date=date(2026, 7, 13),
             now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC),
             invoke=_fake_invoke_deletion_directive,
-            status_fetcher=None,
             poster=lambda url, env: escalations.append((url, env)),
             pass_kind=nightly.PassKind.MANUAL,
         )
@@ -6542,3 +6939,228 @@ class TestRunNightlyInvariantSlugs:
         assert definition_body() in prompt
         for headline in heuristic_headlines():
             assert headline not in prompt
+
+
+# ---------------------------------------------------------------------------
+# task 8260: the merge-queue landing route (legibility.yaml `landing: merge_queue`)
+# ---------------------------------------------------------------------------
+
+_QUEUE_CODEBOOK = 'docs/legibility/confusion-codebook.yaml'
+
+
+def _git_porcelain(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'status', '--porcelain'], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout
+
+
+def _main_sha(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', 'main'], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _queue_route_repo(tmp_path: Path, port: int) -> tuple[Path, Path, Path]:
+    """The e2e repo with its committed config landing through the merge queue
+    whose escalation MCP listens on *port*, plus one transcript for the
+    night. Returns (repo, config_path, projects_root)."""
+    work_cwd = str(tmp_path / 'work')
+    repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
+    _write_config(repo, project_id='testproj', escalation_port=port, cwd_prefixes=[work_cwd])
+    with config_path.open('a', encoding='utf-8') as handle:
+        handle.write('landing: merge_queue\n')
+    subprocess.run(['git', 'commit', '-q', '-am', 'land through the queue'], cwd=repo, check=True)
+    projects_root = tmp_path / 'projects'
+    _write_transcript(
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
+        cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
+    )
+    return repo, config_path, projects_root
+
+
+def _queue_route_night(config_path, projects_root, **kwargs):
+    return nightly.run_nightly(
+        config_path=config_path, projects_root=projects_root, target_date=date(2026, 7, 13),
+        now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC), invoke=_fake_invoke_known_cause,
+        completion_runner=_passing_completion_runner, pass_kind=nightly.PassKind.MANUAL,
+        **kwargs,
+    )
+
+
+class TestRunNightlyMergeQueueRoute:
+
+    def test_a_mutating_night_lands_its_codebook_through_the_queue(self, tmp_path, private_tempdir):
+
+        porcelain_at_submit = []
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(repo, states=['verifying', 'done'])
+            handlers = queue.handlers()
+            submit = handlers['merge_request']
+
+            def observed_submit(arguments):
+                porcelain_at_submit.append(_git_porcelain(repo))
+                return submit(arguments)
+
+            server.tool_handlers.update({**handlers, 'merge_request': observed_submit})
+            base = _main_sha(repo)
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.exit_code == 0, result
+        assert result.commit_made is True
+        assert posted == []
+        assert porcelain_at_submit == ['']
+        assert _main_sha(repo) != base
+        [entry] = [e for e in _committed_codebook(repo)['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert result.census_line is not None
+        assert_target_checkout_clean(repo)
+
+    def test_the_census_stage_runs_after_the_generation_worktree_is_gone(
+            self, tmp_path, private_tempdir):
+        """The trickle's generation worktree lives only through the commit
+        stage, not through the hours-long census it launches."""
+
+        worktrees_at_launch = []
+
+        def count_worktrees(project_root):
+            listed = subprocess.run(
+                ['git', '-C', str(project_root), 'worktree', 'list', '--porcelain'],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            worktrees_at_launch.append(
+                sum(line.startswith('worktree ') for line in listed.splitlines()),
+            )
+
+        launcher, launches = _recording_census_launcher(on_launch=count_worktrees)
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            _write_census_state(repo, _OLD_CENSUS)
+            subprocess.run(['git', 'add', '-A'], cwd=repo, check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'an old census'], cwd=repo, check=True)
+            server.tool_handlers.update(FakeMergeQueue(repo, states=['done']).handlers())
+            result = _queue_route_night(config_path, projects_root, census_launcher=launcher)
+
+        assert result.exit_code == 0, result
+        assert result.commit_made is True
+        assert len(launches) == 1
+        assert worktrees_at_launch == [1], 'the generation worktree outlived the commit stage'
+
+    def test_a_refused_landing_fails_the_night_and_quarantines_the_dump(
+            self, tmp_path, private_tempdir):
+
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(
+                repo, states=[{'state': 'blocked', 'reason': 'verify failed: 2 tests'}],
+            )
+            server.tool_handlers.update(queue.handlers())
+            base = _main_sha(repo)
+            head_bytes = (repo / _QUEUE_CODEBOOK).read_bytes()
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+        detail = _one_escalation(posted)['detail']
+        assert 'verify failed: 2 tests' in detail
+        rollback = result.rollback
+        assert rollback is not None and rollback.quarantine_dir is not None
+        assert str(rollback.quarantine_dir) in detail
+        quarantined = codebook.load(rollback.quarantine_dir / _QUEUE_CODEBOOK)
+        [entry] = [e for e in quarantined['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert _main_sha(repo) == base
+        assert (repo / _QUEUE_CODEBOOK).read_bytes() == head_bytes
+        assert launches == []
+        assert_target_checkout_clean(repo)
+
+    def test_an_incomplete_roll_back_keeps_the_nights_codebook_where_the_alarm_says(
+            self, tmp_path, private_tempdir):
+
+        block_quarantine('testproj')
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(
+                repo, states=[{'state': 'blocked', 'reason': 'verify failed: 2 tests'}],
+            )
+            server.tool_handlers.update(queue.handlers())
+            base = _main_sha(repo)
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+        rollback = result.rollback
+        assert rollback is not None
+        assert rollback.quarantine_dir is None
+        assert rollback.left_in is not None
+        assert str(rollback.left_in) in _one_escalation(posted)['detail']
+        kept = codebook.load(Path(rollback.left_in) / _QUEUE_CODEBOOK)
+        [entry] = [e for e in kept['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert _main_sha(repo) == base
+        assert _git_porcelain(repo) == ''
+        assert launches == []
+
+    def test_a_night_without_a_generation_worktree_raises_its_own_alarm(
+            self, tmp_path, private_tempdir, monkeypatch):
+
+        @contextlib.contextmanager
+        def no_generation_tree(repo):
+            raise queue_landing.GenerationTreeUnavailable(f'{repo} has no main branch')
+            yield
+
+        monkeypatch.setattr(queue_landing, 'open_generation_tree', no_generation_tree)
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            server.tool_handlers.update(FakeMergeQueue(repo, states={}).handlers())
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=_no_census_launch,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.NO_GENERATION_TREE]
+        assert 'could not prepare a generation worktree' in _one_escalation(posted)['detail']
+
+    def test_a_night_that_finds_a_landing_in_flight_ends_before_sampling(
+            self, tmp_path, private_tempdir):
+
+        selected = []
+
+        def selector(*args, **kwargs):
+            selected.append(args)
+            return nightly.select_digest_sessions(*args, **kwargs)
+
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            branch, _ = retained_deploy(
+                repo, {_QUEUE_CODEBOOK: b'version: 2\n'},
+                label=queue_landing.landing_label('testproj'),
+            )
+            queue = FakeMergeQueue(repo, states={branch.removeprefix('task/'): ['queued']})
+            server.tool_handlers.update(queue.handlers())
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, selector=selector,
+                census_launcher=_no_census_launch,
+            )
+
+        assert selected == []
+        assert result.outcome is _Outcome.FAILED
+        assert result.reason is not None and branch in result.reason
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.LANDING_IN_FLIGHT]
+        escalation = _one_escalation(posted)
+        assert 'testproj' in escalation['summary']
+        assert branch in escalation['detail']

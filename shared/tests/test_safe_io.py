@@ -11,6 +11,10 @@ from pathlib import Path
 
 import pytest
 
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+
 SENTINEL = object()  # unique default marker for assertions
 
 
@@ -655,6 +659,21 @@ class TestAtomicWriteDurability:
         assert len([e for e in events if e.startswith('fsync')]) == 2
         assert p.read_text(encoding='utf-8') == 'payload'
 
+    def test_fsync_true_under_scratch_makes_no_fsync_and_lands_the_text(self, tmp_path, monkeypatch):
+        """A test session's SCRATCH selection skips both fsyncs; the write still lands atomically."""
+        from shared.durability import Durability, use_durability
+        from shared.safe_io import atomic_write_text
+        from shared.testing_fsync import record_fsyncs
+
+        fsyncs = record_fsyncs(monkeypatch)
+        p = tmp_path / 'state.json'
+        with use_durability(Durability.SCRATCH):
+            atomic_write_text(p, 'payload', fsync=True)
+
+        assert fsyncs.fds == []
+        assert p.read_text(encoding='utf-8') == 'payload'
+        assert sorted(child.name for child in p.parent.iterdir()) == ['state.json']
+
     def test_dir_fd_closed_even_when_dir_fsync_raises(self, tmp_path, monkeypatch):
         """A failing directory fsync must not leak the fd it opened."""
         import shared.safe_io as _safe_io
@@ -819,6 +838,69 @@ class TestAtomicWriteRaceSafety:
         assert all(w in payloads for w in seen), 'reader saw a payload no writer wrote'
         assert p.read_text(encoding='utf-8') in payloads.values()
         assert sorted(q.name for q in tmp_path.iterdir()) == ['state.json']
+
+
+def _temp_residue(root: Path) -> list[Path]:
+    # pathlib's glob matches dot-files, so this sees _create_temp's hidden temps.
+    return sorted(root.rglob('*.tmp'))
+
+
+class TestWriteStagedTexts:
+    """``write_staged_texts``: every body is written before any destination moves."""
+
+    def test_every_destination_holds_its_body(self, tmp_path):
+        from shared.safe_io import write_staged_texts
+
+        a, b = tmp_path / 'a.json', tmp_path / 'b.json'
+        a.write_text('OLD-A', encoding='utf-8')
+
+        write_staged_texts({a: 'NEW-A', b: 'NEW-B'})
+
+        assert a.read_text(encoding='utf-8') == 'NEW-A'
+        assert b.read_text(encoding='utf-8') == 'NEW-B'
+        assert _temp_residue(tmp_path) == []
+
+    def test_a_body_that_cannot_be_written_replaces_no_destination(self, tmp_path):
+        """The staged property: a.json is listed first, yet stays OLD."""
+        from shared.safe_io import write_staged_texts
+
+        a = tmp_path / 'a.json'
+        a.write_text('OLD-A', encoding='utf-8')
+        unwritable = tmp_path / 'missing' / 'b.json'
+
+        with pytest.raises(FileNotFoundError):
+            write_staged_texts({a: 'NEW-A', unwritable: 'NEW-B'})
+
+        assert a.read_text(encoding='utf-8') == 'OLD-A'
+        assert not unwritable.parent.exists()
+        assert _temp_residue(tmp_path) == []
+
+    def test_temps_are_unique_so_a_sibling_tmp_file_survives(self, tmp_path):
+        from shared.safe_io import write_staged_texts
+
+        a = tmp_path / 'a.json'
+        scratch = tmp_path / 'a.json.tmp'
+        scratch.write_text('scratch', encoding='utf-8')
+
+        write_staged_texts({a: 'NEW-A'})
+
+        assert a.read_text(encoding='utf-8') == 'NEW-A'
+        assert scratch.read_text(encoding='utf-8') == 'scratch'
+
+    def test_a_failed_later_replace_leaves_earlier_destinations_replaced(self, tmp_path):
+        """The honest residual: rename(2) is atomic per file, never per set."""
+        from shared.safe_io import write_staged_texts
+
+        a = tmp_path / 'a.json'
+        b = tmp_path / 'b'
+        b.mkdir()
+
+        with pytest.raises(OSError):
+            write_staged_texts({a: 'NEW-A', b: 'NEW-B'})
+
+        assert a.read_text(encoding='utf-8') == 'NEW-A'
+        assert b.is_dir()
+        assert _temp_residue(tmp_path) == []
 
 
 # ---------------------------------------------------------------------------

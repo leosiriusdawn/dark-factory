@@ -14,22 +14,26 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.flag_dedup import (
     acknowledge_resolved_flags,
-    compute_content_fingerprint_signature,
-    compute_marker_signature,
     dedup_flags,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
-from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.flag_identity import (
+    compute_content_fingerprint_signature,
+    compute_marker_signature,
+)
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import finish_stage
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 RUNNING = 'dark_factory'
 FT = 'some_recurring_gap'
@@ -335,10 +339,9 @@ class TestConsolidatorAcknowledgesByMarkerIdentity:
         await _seed_marker(ledger, suppressed_sig[0], project_id=self.PROJECT_ID, flag_type=self.ST)
         await _seed_marker(ledger, '777', project_id=self.PROJECT_ID, flag_type=self.ST)
 
-        stage = make_consolidator(project_root=self.PROJECT_ROOT)
+        stage = make_consolidator(project_root=self.PROJECT_ROOT, known_projects={'reify': self.FOREIGN_ROOT})
         assert stage.memory is not None and stage.taskmaster is not None
         stage.memory.recon_ledger = ledger
-        stage.known_projects = {'reify': self.FOREIGN_ROOT}
         stage.taskmaster.get_task = AsyncMock(side_effect=self._get_task)
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -348,13 +351,11 @@ class TestConsolidatorAcknowledgesByMarkerIdentity:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
-                events=[],
-                watermark=Watermark(project_id=self.PROJECT_ID),
-                prior_reports=[],
-                run_id='r2',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='r2',
+        )
 
         assert not [f for f in report.items_flagged if f.get('description') in ('d1', 'd2')]
         moot_row = await ledger.get_by_identity(self.PROJECT_ID, MARKER, '777', self.ST, '')

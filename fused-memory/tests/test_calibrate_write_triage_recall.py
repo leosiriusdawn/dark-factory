@@ -20,9 +20,9 @@ import pytest
 from _fm_helpers import load_script_module
 from _write_triage_store_fake import FakeMemoryService
 
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.grouped_read import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.server.write_triage import retrieve_candidates
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'calibrate_write_triage.py'
@@ -446,7 +446,7 @@ class TestCommittedRecallIsProductionShaped:
     @functools.cache
     def _committed() -> tuple[str, Path, dict]:
         """config.yaml's `calibration_report_path`, where it resolves, and the report."""
-        import yaml  # noqa: PLC0415
+        import yaml
 
         cls = TestCommittedRecallIsProductionShaped
         named = yaml.safe_load(cls.CONFIG_PATH.read_text())['write_triage'][

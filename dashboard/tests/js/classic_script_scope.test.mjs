@@ -3,7 +3,7 @@
 //
 // WHY THIS FILE EXISTS — the per-module suites structurally cannot catch this
 // bug class. Every other suite in this directory (`graph_layout.test.mjs`,
-// `esc_flow_layout.test.mjs`, `prd_grouping.test.mjs`, ...) `import`s exactly
+// `esc_flow_layout.test.mjs`, `prd_lanes_view.test.mjs`, ...) `import`s exactly
 // one module, which resolves as CommonJS (no package.json in this repo) and is
 // evaluated in its OWN module scope. In the browser these same files are NOT
 // modules: index.html loads each as a classic `<script src=...>` tag, and
@@ -43,6 +43,8 @@ import {
   babelScriptSrcs,
   classicScriptSrcs,
   compileAsScriptTag,
+  freshClassicScope,
+  loadClassicScripts,
   loadVendoredBabel,
   readIndexHtml,
 } from './_served_bundle.mjs';
@@ -54,7 +56,7 @@ const EXPECTED_WINDOW_GLOBALS = {
   'datum.js': 'DF_DATUM',
   'data.js': 'DF_DATA_LOADER',
   'graph_layout.js': 'DF_GRAPH_LAYOUT',
-  'prd_grouping.js': 'DF_PRD_GROUPING',
+  'prd_lanes_view.js': 'DF_PRD_LANES_VIEW',
   'runtime_format.js': 'DF_RUNTIME_FMT',
   'tasks_offline_banner.js': 'DF_TASKS_OFFLINE_BANNER',
   'orch_filter.js': 'DF_ORCH_FILTER',
@@ -66,6 +68,7 @@ const EXPECTED_WINDOW_GLOBALS = {
   'pins_recovery.js': 'DF_PINS_RECOVERY',
   'endpoint_staleness.js': 'DF_ENDPOINT_STALENESS',
   'poll_scope.js': 'DF_POLL_SCOPE',
+  'scheduler_wire.js': 'DF_SCHEDULER_WIRE',
   'recon_status.js': 'DF_RECON_STATUS',
   'task_vocab.js': 'DF_TASK_VOCAB',
   'task_snapshot.js': 'DF_TASK_SNAPSHOT',
@@ -73,6 +76,7 @@ const EXPECTED_WINDOW_GLOBALS = {
   'window_chip.js': 'DF_WINDOW_CHIP',
   'merge_queue.js': 'DF_MERGE_QUEUE',
   'performance_cards.js': 'DF_PERFORMANCE_CARDS',
+  'performance_history.js': 'DF_PERFORMANCE_HISTORY',
   'escalation_views.js': 'DF_ESCALATION_VIEWS',
   'escalation_focus.js': 'DF_ESCALATION_FOCUS',
   'escalation_check_owner.js': 'DF_ESCALATION_CHECK_OWNER',
@@ -80,41 +84,15 @@ const EXPECTED_WINDOW_GLOBALS = {
   'system_health.js': 'DF_SYSTEM_HEALTH',
   'spend_readings.js': 'DF_SPEND_READINGS',
   'persisted_state.js': 'DF_PERSISTED_STATE',
+  'value_memo.js': 'DF_VALUE_MEMO',
   'invariant_chip.js': 'DF_INVARIANT_CHIP',
   'deferral_cell.js': 'DF_DEFERRAL_CELL',
   'render_failure.js': 'DF_RENDER_FAILURE',
+  'chart_marks.js': 'DF_CHART_MARKS',
+  'quality_view.js': 'DF_QUALITY_VIEW',
+  'asset_skew.js': 'DF_ASSET_SKEW',
+  'host_load_card.js': 'DF_HOST_LOAD_CARD',
 };
-
-// NOTE — no `document` shim, and that omission is load-bearing rather than an
-// oversight. data.js:330 gates its polling auto-start on
-// `typeof window !== 'undefined' && typeof document !== 'undefined'`, and
-// data.js:324-329 documents this exact node/vm affordance: without `document`
-// the module stays inert instead of firing real fetches and leaving a live
-// setInterval that would hang the test runner. A future maintainer
-// "helpfully" adding a `document` shim here would start real polling.
-function freshContext() {
-  return vm.createContext({ window: {} });
-}
-
-// Load every classic script, in index.html's document order, into ONE shared
-// context — the browser's actual arrangement. Errors are collected rather than
-// thrown so a failure can name every offending script at once.
-function loadAllClassicScripts() {
-  const ctx = freshContext();
-  const srcs = classicScriptSrcs(readIndexHtml());
-  const failures = [];
-
-  for (const src of srcs) {
-    const source = fs.readFileSync(path.join(REDUX_DIR, src), 'utf8');
-    try {
-      new vm.Script(source, { filename: src }).runInContext(ctx);
-    } catch (err) {
-      failures.push({ src, err });
-    }
-  }
-
-  return { ctx, srcs, failures };
-}
 
 function describeFailures(failures) {
   return failures
@@ -168,7 +146,7 @@ test('index.html exposes the classic /static/redux/*.js scripts in document orde
 });
 
 test('every classic /static/redux/*.js script loads into ONE shared global lexical scope without throwing', () => {
-  const { failures } = loadAllClassicScripts();
+  const { failures } = loadClassicScripts();
 
   assert.deepEqual(
     failures.map(f => f.src),
@@ -181,13 +159,13 @@ test('every classic /static/redux/*.js script loads into ONE shared global lexic
       'scripts share ONE global lexical scope, so the second one to declare ' +
       'the name dies before its body runs and never reaches its ' +
       '`window.DF_* = ...` assignment. Fix: give the offending module a ' +
-      'module-unique `<MODULE>_API` const, per the existing PRD_GROUPING_API / ' +
+      'module-unique `<MODULE>_API` const, per the existing PRD_LANES_VIEW_API / ' +
       'RUNTIME_FORMAT_API / ORCH_FILTER_API / DF_DATA_LOADER_API precedent.',
   );
 });
 
 test('each classic script assigns its window.DF_* global after the shared load', () => {
-  const { ctx, srcs } = loadAllClassicScripts();
+  const { ctx, srcs } = loadClassicScripts();
 
   for (const src of srcs) {
     const globalName = EXPECTED_WINDOW_GLOBALS[src];
@@ -217,7 +195,7 @@ test('each classic script assigns its window.DF_* global after the shared load',
 });
 
 test('no classic script leaks a bare `API` binding into the shared global lexical scope', () => {
-  const { ctx } = loadAllClassicScripts();
+  const { ctx } = loadClassicScripts();
 
   // A genuine runtime probe of the post-load lexical scope, not a source-text
   // grep. `typeof <name>` on an UNDECLARED identifier is the one expression
@@ -231,7 +209,7 @@ test('no classic script leaks a bare `API` binding into the shared global lexica
     'undefined',
     'a classic /static/redux/*.js script still declares a bare top-level ' +
       '`const API`. The convention is that every such module exposes its ' +
-      'surface under a module-unique `<MODULE>_API` const — PRD_GROUPING_API, ' +
+      'surface under a module-unique `<MODULE>_API` const — PRD_LANES_VIEW_API, ' +
       'RUNTIME_FORMAT_API, ORCH_FILTER_API, DF_DATA_LOADER_API, ' +
       'ESC_FLOW_LAYOUT_API, GRAPH_LAYOUT_API — never a bare `API`. A bare ' +
       '`API` is a live landmine rather than a style nit: the NEXT module to ' +
@@ -248,7 +226,7 @@ test('the harness actually detects a duplicate top-level const (negative control
   // Without it, a harness bug (e.g. accidentally using a fresh context per
   // script) would give a permanent false GREEN once the real collision is
   // fixed. Uses a SEPARATE context so it cannot perturb the tests above.
-  const ctx = freshContext();
+  const ctx = freshClassicScope();
   const source = fs.readFileSync(path.join(REDUX_DIR, 'graph_layout.js'), 'utf8');
   new vm.Script(source, { filename: 'graph_layout.js' }).runInContext(ctx);
 
@@ -320,7 +298,7 @@ test('index.html exposes the text/babel .jsx tags in document order', () => {
 });
 
 test('no text/babel .jsx file binds a name a classic script declares with top-level const/let/class', () => {
-  const { ctx } = loadAllClassicScripts();
+  const { ctx } = loadClassicScripts();
   const collisions = [];
   for (const src of babelScriptSrcs(readIndexHtml())) {
     const message = probeJsxAgainstSharedScope(ctx, fs.readFileSync(path.join(REDUX_DIR, src), 'utf8'), src);
@@ -342,7 +320,7 @@ test('no text/babel .jsx file binds a name a classic script declares with top-le
 });
 
 test('the text/babel probe reports a collision with a classic top-level const (negative control)', () => {
-  const { ctx } = loadAllClassicScripts();
+  const { ctx } = loadClassicScripts();
   const message = probeJsxAgainstSharedScope(
     ctx,
     'const { layout: GRAPH_LAYOUT_API } = window.DF_GRAPH_LAYOUT;\nconst Probe = () => <div />;',
@@ -357,7 +335,7 @@ test('the text/babel probe reports a collision with a classic top-level const (n
 });
 
 test('the text/babel probe passes the two harmless shapes (positive controls)', () => {
-  const { ctx } = loadAllClassicScripts();
+  const { ctx } = loadClassicScripts();
 
   const jsxDuplicate = 'const { useState } = React;\nconst Shared = () => <div />;';
   assert.equal(probeJsxAgainstSharedScope(ctx, jsxDuplicate, 'first.jsx'), null);

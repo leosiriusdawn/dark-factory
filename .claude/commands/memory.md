@@ -10,18 +10,39 @@
 | Look up a specific entity | `get_entity` | name, project_id |
 | Review ingestion history | `get_episodes` | project_id, last_n |
 | Remove a memory | `delete_memory` | memory_id, store, project_id |
-| Remove an episode + its facts | `delete_episode` | episode_id, project_id |
+| Remove an episode node (its facts survive, citing it) | `delete_episode` | episode_id, project_id |
 | Check system health | `get_status` | project_id |
 
 ---
 
 ## Writing Good Memories
 
-### `add_memory` — preferred for discrete facts (0-3 LLM calls)
+### What to record
+
+Record what happened, with its date, and declare the task it is about in `entities`. Leave a task's status to the task store: status words go stale, and the store answers what is true now.
+
+Every reply of `add_memory`, `add_episode` and `update_memory` whose text names a task, or whose `entities` declares one, carries `task_facts`: each task's live status, title, unfinished dependencies and how it finished. Read it. When no task store is configured, `task_facts` says `unavailable` instead. The write is stored either way.
+
+### `add_memory` — preferred for discrete facts
+
+An entities_and_relations, temporal_facts or decisions_and_rationale write (or `dual_write=True`) runs Graphiti's full entity and edge extraction on its content, as `add_episode` does; only the Mem0-primary categories skip it (0-3 LLM calls).
 
 Use when you have a specific, distilled piece of knowledge. Always include `project_id` and `agent_id`.
 
 Declare what the write is about with `entities`. List the tasks the content names, as in `[{'kind': 'task', 'id': 3127}]`, or pass `[]` when you considered it and none apply. Omitting `entities` always succeeds, and the referents are then inferred. A declaration that your own content contradicts is rejected, and the rejection's hint states the accepted shape.
+
+A task entry may also say how the memory leans on the task, with one `relation` word: `blocker` when what the memory says holds only until the task finishes, `cause` when the task introduced what the memory describes, `fix` when the task is meant to remove the problem the memory describes, and `relevant` when related only: nothing in the memory leans on the task. Declare a file, `{'kind': 'file', 'path': <repo-relative path>}`, when the memory describes that file as it stands and should be looked at again when the file changes. File entries are kept on notes (the Mem0-primary categories, or `dual_write=True`), at most ten distinct files per write. A write naming a graph-only category refuses them; a write with no category that the server sends to the graph alone lands, and its reply lists the paths under `file_links_not_recorded`.
+
+**A note tied to a task and a file** (→ Mem0):
+```
+add_memory(
+  content="On 2026-12-13 scripts/locate_session_transcript.py missed in-flight sessions; task 3127 is to fix it",
+  project_id="dark_factory",
+  category="observations_and_summaries",
+  agent_id="claude-interactive",
+  entities=[{'kind': 'task', 'id': 3127, 'relation': 'fix'}, {'kind': 'file', 'path': 'scripts/locate_session_transcript.py'}]
+)
+```
 
 **Decisions & Rationale** (→ Graphiti):
 ```
@@ -48,7 +69,7 @@ add_memory(
 **Observations & Summaries** (→ Mem0):
 ```
 add_memory(
-  content="Session summary for Task 928: Implemented the context builder module, added unit tests. The ContextBuilder class produces structured briefings from memory + task state. Left TODO: integration test with live backends.",
+  content="Session summary for Task 928, 2026-11-20: Implemented the context builder module, added unit tests. The ContextBuilder class produces structured briefings from memory + task state. Left TODO: integration test with live backends.",
   project_id="dark_factory",
   category="observations_and_summaries",
   agent_id="claude-interactive",
@@ -134,20 +155,17 @@ add_episode(
 ### Query patterns
 
 ```
-# Broad project context
-search(query="project overview and architecture", project_id="dark_factory")
-
 # Specific decisions
 search(query="why was X chosen over Y", project_id="dark_factory", categories=["decisions_and_rationale"])
 
 # Conventions
-search(query="coding conventions and style rules", project_id="dark_factory", categories=["preferences_and_norms"])
+search(query="conventions and gotchas for orchestrator merge lane", project_id="dark_factory", stores=["mem0"], categories=["preferences_and_norms", "procedural_knowledge"])
 
 # Entity relationships
 search(query="what depends on the TaskInterceptor", project_id="dark_factory", stores=["graphiti"])
 
-# Recent changes
-search(query="what changed recently in the reconciliation system", project_id="dark_factory", categories=["temporal_facts"])
+# How one subject changed over time
+search(query="how the reconciliation system changed", project_id="dark_factory", categories=["temporal_facts"])
 
 # How-to
 search(query="how to run tests", project_id="dark_factory", categories=["procedural_knowledge"])
@@ -155,7 +173,7 @@ search(query="how to run tests", project_id="dark_factory", categories=["procedu
 
 ### Working with memory_hints on tasks
 
-Tasks may carry `memory_hints` in their metadata — structured pointers for prefetching context:
+Reconciliation attaches `memory_hints` to some tasks' metadata: pointers for prefetching context.
 
 ```json
 {
@@ -166,9 +184,18 @@ Tasks may carry `memory_hints` in their metadata — structured pointers for pre
 }
 ```
 
-To execute hints:
-1. Run each query via `search(query=..., project_id="dark_factory")`
-2. Look up each entity via `get_entity(name=..., project_id="dark_factory")`
+Only the first three queries (`HINT_QUERIES_EXECUTED` in
+`shared/src/shared/memory_hints.py`) are ever executed, by reconciliation and by
+the dispatched-agent briefing alike. Most dispatched agents receive their results,
+less anything already in the `# Context` block, under `## Task Hints`: every
+task-scoped role plus the implementer and debugger. The amender, completion judge
+and scope-drift follow-up do not; run a hint with `search` there if you need it.
+
+To execute hints in an interactive session:
+1. Run each of the first three queries via `search(query=..., project_id="dark_factory")`
+2. Optionally look up an entity via `get_entity(name=..., project_id="dark_factory")`.
+   `entities` are reconciliation-internal pointers, often free-form strings rather
+   than graph node names, and are not part of the dispatched briefing.
 3. Compile results into working context before starting the task
 
 ### Filtering
@@ -196,22 +223,12 @@ To execute hints:
 
 ### Starting a session
 
-1. **Search for project context:**
-   ```
-   search(query="project overview and current status", project_id="dark_factory")
-   search(query="recent decisions and changes", project_id="dark_factory")
-   search(query="active conventions and procedures", project_id="dark_factory")
-   ```
+1. **Recall memory context and the task tree:** run the queries in [Context Briefing](#context-briefing) below.
 
-2. **Check task tree:**
-   ```
-   get_tasks(project_root="/home/leo/src/dark-factory")
-   ```
-
-3. **If working on a specific task**, fetch it and execute its memory_hints:
+2. **If working on a specific task** in an interactive session, fetch it and execute its memory_hints queries (most dispatched briefings already did, under `## Task Hints`):
    ```
    get_task(id="7", project_root="/home/leo/src/dark-factory")
-   # Then execute any memory_hints queries and entity lookups
+   # Then run its first three memory_hints queries with search
    ```
 
 ### During a session
@@ -241,13 +258,21 @@ Reflect on the session and write separate memories for:
 
 ## Context Briefing
 
-To build a comprehensive context briefing (useful at session start or before a complex task):
+To build a context briefing (at session start or before a complex task), run the queries below. Items 1-2 mirror the queries every dispatched agent's briefing fires; `shared/src/shared/briefing_queries.py` is the single home of their phrasing and of the measurements behind it, and where this section and that module disagree, the module wins. Items 3-4 are extra reads for an interactive session that the dispatched briefing does not make.
 
-1. **Project overview**: `search(query="project overview architecture goals", project_id="dark_factory")`
-2. **Recent decisions**: `search(query="recent decisions and rationale", project_id="dark_factory", categories=["decisions_and_rationale"])`
-3. **Active conventions**: `search(query="coding conventions and project norms", project_id="dark_factory", categories=["preferences_and_norms"])`
-4. **Procedures**: `search(query="development workflows and procedures", project_id="dark_factory", categories=["procedural_knowledge"])`
-5. **Task tree**: `get_tasks(project_root="/home/leo/src/dark-factory")`
-6. **Recent activity**: `get_episodes(project_id="dark_factory", last_n=5)`
+1. **Conventions for your working area**: Mem0-scoped, phrased from the prose words of the paths you work in. For example, `fused-memory/src/fused_memory/reconciliation/stages/` gives `fused memory reconciliation stages`:
+   ```
+   search(query="conventions and gotchas for fused memory reconciliation stages", project_id="dark_factory", stores=["mem0"], categories=["preferences_and_norms", "procedural_knowledge"])
+   ```
+   With no working area yet, use the same scoping with `query="conventions, norms and gotchas for working in this repository"`.
+2. **Context for a specific task**: a semantic search phrased from the task's title and area words, never the bare task id, then the graph's record of the task. The entity name is `Task <id>`, as in `orchestrator/src/orchestrator/agents/memory_recall.py::MemoryRecall._task_entity`:
+   ```
+   search(query="<task title> <area words>", project_id="dark_factory")
+   get_entity(name="Task 3127", project_id="dark_factory")
+   ```
+3. **Task state**, read narrowly. One task: `get_task(id="<id>", project_root="/home/leo/src/dark-factory")`. Was a task like X filed: `search_tasks(project_root="/home/leo/src/dark-factory", query="<paraphrase>")`. What is live now: `get_tasks(project_root="/home/leo/src/dark-factory", statuses=["in-progress", "blocked"], fields=["title", "status", "priority"])`. Every `get_tasks` call passes `statuses` and `fields`: without them it returns every task in the store, tens of megabytes that no session can read. For a large status such as `pending` it also passes `page_size`, about 250 with those three fields, whose rows average about 190 bytes against a tool-response limit of about 62 KB, and fewer with wider `fields`. For a status census that needs only per-status counts use `get_status_counts(project_root="/home/leo/src/dark-factory")`, one request with no paging; for the `{id: status}` map itself use `get_statuses` with `page_size` of at most 2000, a bound that is for its one-line rows and does not carry over to `get_tasks`. `get_tasks` and `get_statuses` page alike: advance `offset` by `pagination['page_size']` until `pagination['has_more']` is false, as the "Pagination contract" in `fused-memory/src/fused_memory/server/tools.py::get_statuses` sets out. The allowed `fields` names are `fused-memory/src/fused_memory/backends/task_projection.py::TASK_ROW_KEYS`.
+4. **Recent activity**: `get_episodes(project_id="dark_factory", last_n=5)`. This is the recency read, because `search` has no recency predicate.
+
+Two queries are absent on purpose. There is no search for an overview of the project: memory holds no such entry, so read `CLAUDE.md`, `README.md` and `ARCHITECTURE.md` instead. There is no search for the latest decisions either: `search` cannot express recency, and that query measured 5/5 noise. The rationale lives in `shared/src/shared/briefing_queries.py::QUERY_SPECS`.
 
 Compile results into a structured document with sections for each area. Skip sections with no results.

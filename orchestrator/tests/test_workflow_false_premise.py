@@ -5,7 +5,7 @@ Covers:
    (steps 3-4)
 2. ``_handle_false_premise_report`` handler — escalates design_concern to human,
    stops steward, clears artifact, handles malformed artifact (steps 5-6)
-3. Wiring: ``_plan`` and ``_run_simple_task`` route false_premise.json to the handler
+3. Wiring: ``_plan`` and ``_run_single_session`` route false_premise.json to the handler
    PRE-IMPLEMENTATION (steps 7-8)
 """
 
@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
+from shared.execution_path import ExecutionPath
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
@@ -259,7 +260,7 @@ async def test_no_steward_present_does_not_raise(tmp_path: Path):
 async def test_missing_premise_still_escalates_design_concern(tmp_path: Path):
     """Malformed artifact (missing premise): still design_concern L1."""
     f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
-    (f.artifacts.root / 'false_premise.json').write_text(
+    f.artifacts.artifact_path('false_premise.json').write_text(
         '{"classification": "exactness", "evidence": "e"}\n'
     )
 
@@ -275,14 +276,14 @@ async def test_missing_premise_still_escalates_design_concern(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# Step-7 RED: _plan / _run_simple_task routing wiring
+# Step-7 RED: _plan / _run_single_session routing wiring
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_plan_routes_false_premise_to_handler(tmp_path: Path):
     """_plan() detects false_premise.json and routes to _handle_false_premise_report."""
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     wt = tmp_path / 'wt'
     f = _make(worktree=wt, project_root=tmp_path / 'proj')
@@ -318,8 +319,8 @@ async def test_plan_routes_false_premise_to_handler(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_simple_task_routes_false_premise_to_handler(tmp_path: Path):
-    """_run_simple_task() detects false_premise.json and routes to handler."""
-    from shared.cli_invoke import AgentResult
+    """_run_single_session() detects false_premise.json and routes to handler."""
+    from shared.cli_result import AgentResult
 
     wt = tmp_path / 'wt'
     f = _make(worktree=wt, project_root=tmp_path / 'proj')
@@ -340,7 +341,7 @@ async def test_simple_task_routes_false_premise_to_handler(tmp_path: Path):
 
     f.wf._invoke = AsyncMock(side_effect=_invoke_writes_false_premise)
 
-    outcome = await f.wf._run_simple_task()
+    outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
 
     assert outcome == WorkflowOutcome.BLOCKED
     handle_mock.assert_awaited_once()

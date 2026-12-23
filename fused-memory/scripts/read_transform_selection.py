@@ -915,7 +915,7 @@ def load_production_queries(path: str | Path) -> list[ProductionQuery]:
     this is the symmetric half, so the two corpora cannot silently merge in
     either direction.
     """
-    import json  # noqa: PLC0415
+    import json
 
     target = Path(path)
     if not target.exists():
@@ -1588,7 +1588,7 @@ def build_selection_report(scored: dict[str, Any]) -> dict[str, Any]:
     the live vocabulary set rather than restated as prose constants, so the
     document cannot drift from the code it describes.
     """
-    from dataclasses import asdict  # noqa: PLC0415
+    from dataclasses import asdict
 
     _check_selection_arms(scored)
     arms = {
@@ -1982,7 +1982,7 @@ def write_artifacts(
     if fixture_paths:
         stamped['fixture_provenance'] = bake.fixture_provenance(list(fixture_paths))
     markdown = render_selection_markdown(stamped)
-    import json  # noqa: PLC0415
+    import json
 
     body = json.dumps(stamped, indent=2, sort_keys=True, ensure_ascii=False) + '\n'
     json_target, md_target = Path(json_path), Path(md_path)
@@ -2057,7 +2057,7 @@ def production_query_provenance(
     report is not regenerated, the committed-artifact test says so instead of
     the table quietly describing a corpus that is no longer in the tree.
     """
-    import json  # noqa: PLC0415
+    import json
 
     templates = [
         {
@@ -2183,7 +2183,7 @@ def load_production_fetches(
     and the recorded ``'k'`` is the REQUESTED k, so a 3-deep window scored at
     ``k=5`` is indistinguishable from a full one downstream.
     """
-    import json  # noqa: PLC0415
+    import json
 
     bake = bake_off()
     target = Path(path)
@@ -2267,21 +2267,25 @@ async def fetch_production_rankings(
     no probes, no measurement — carrying the same three non-negotiables,
     each of which exists because of a specific way this can go wrong:
 
-    * the durable write queue is repointed at a per-run temp dir, so this
-      never recovers the live server's in-flight rows into a collection it is
-      about to destroy (``run_bake_off``:3934-3954 states that failure in
-      full);
+    * the service is opened as ``ServiceOpen.NONE``, so no queue store,
+      write journal or graph connection is opened: the pass reaches only the
+      lazily-connecting ``stores.mem0``.  The durable write queue is still
+      repointed at a per-run temp dir, so a future FULL opening here is
+      refused with ``QueueNotServed`` rather than recovering the live
+      server's in-flight rows into a collection it is about to destroy
+      (``bake_off_storage_shape.py::run_bake_off`` states that failure in
+      full; plans/fm-cross-process-identity-exclusion-prd.md ζ the refusal);
     * the pinned embedder key is cleared so mem0 falls back to the real
       ``OPENAI_API_KEY`` — a stub constant vector would make every ranking
       here meaningless;
     * teardown runs in a ``finally``, because the leak that matters is the
       mid-run one.
     """
-    import shutil  # noqa: PLC0415
-    import tempfile  # noqa: PLC0415
+    import shutil
+    import tempfile
 
-    from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-    from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+    from fused_memory.config.schema import FusedMemoryConfig
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 
     bake = bake_off()
     search_limit: int = int(bake.DEFAULT_SEARCH_LIMIT if limit is None else limit)
@@ -2301,18 +2305,16 @@ async def fetch_production_rankings(
         openai_provider.api_key = None
     qdrant_url = config.mem0.qdrant_url
     # Resolved HERE, before the first acquisition below — never in the `with`
-    # header further down, where it would sit after `mkdtemp` and after
-    # `MemoryService(...)` but before the `try` that releases them.
-    # `load_cleanup_script()` can raise (`_load_sibling_script` raises
-    # `FixtureError` when the spec cannot be built), and a raise in that one
-    # window leaks the queue directory and skips `close()`.  `run_bake_off`
-    # carries the same hoist for the same reason.
+    # header further down, where it would sit after `mkdtemp` but before the
+    # `try` that releases it.  `load_cleanup_script()` can raise (a sibling
+    # whose body raises on first load propagates out of `load_script`), and a
+    # raise in that one window leaks the queue directory.
+    # `run_bake_off` carries the same hoist for the same reason.
     reaper = bake.load_cleanup_script()
 
     queue_dir = tempfile.mkdtemp(prefix='read-transform-queue-')
     config.queue.data_dir = queue_dir
 
-    memory = MemoryService(config)
     # The in-use lease that stops `scripts/cleanup_test_collections.py` — a
     # 6-hourly cron job — deleting this pass's collection between the seed
     # above and the fetch below.  `collection` sits under
@@ -2331,13 +2333,14 @@ async def fetch_production_rankings(
     with reaper.hold_lease(owner=f'read_transform_selection {bake.worker_suffix()}'):
         try:
             bake.drop_collections([collection], qdrant_url=qdrant_url)
-            await memory.initialize()
-            await bake.seed_arm(memory.mem0, seeded, concurrency=seed_concurrency)
-            fetched = await bake.fetch_arm(
-                memory.mem0, seeded, list(production_queries), [], limit=search_limit,
-            )
+            async with maintenance_stores(
+                config=config, open_as=ServiceOpen.NONE,
+            ) as stores:
+                await bake.seed_arm(stores.mem0, seeded, concurrency=seed_concurrency)
+                fetched = await bake.fetch_arm(
+                    stores.mem0, seeded, list(production_queries), [], limit=search_limit,
+                )
         finally:
-            await memory.close()
             bake.drop_collections([collection], qdrant_url=qdrant_url)
             shutil.rmtree(queue_dir, ignore_errors=True)
 
@@ -2362,7 +2365,7 @@ def extend_fetch_cache(path: str | Path, fetched: dict[str, Any]) -> Path:
     for the wrong reason — and would put label-free rows into the block the
     E2 replay treats as its labeled query set.
     """
-    import json  # noqa: PLC0415
+    import json
 
     bake = bake_off()
     target = Path(path)
@@ -2434,7 +2437,7 @@ def score_from_cache(
 
 
 def build_parser() -> Any:
-    import argparse  # noqa: PLC0415
+    import argparse
 
     parser = argparse.ArgumentParser(
         description=(
@@ -2470,8 +2473,8 @@ def build_parser() -> Any:
 
 
 def main(argv: list[str] | None = None) -> int:
-    import asyncio  # noqa: PLC0415
-    import sys  # noqa: PLC0415
+    import asyncio
+    import sys
 
     args = build_parser().parse_args(argv)
 

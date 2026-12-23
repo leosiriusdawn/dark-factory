@@ -1,0 +1,24 @@
+{
+  "task_id": "11055",
+  "reason": "The merge-lane placement now asks the batch rule for its members (plans/merge-pool-batches-prd.md 6.5): _deep_chain_placement gains the B4 branch for a rule that raised (no plan, dispatch alone) beside the no-member branch, and _rule_links maps the plan's members back to pool requests. Net-additive: step-10 of task 11055 removes the depth table and its pass-estimate window from worker.py.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1554,
+      "current": 1557
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_deep_chain_placement",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6441,
+      "current": 6444
+    }
+  ]
+}

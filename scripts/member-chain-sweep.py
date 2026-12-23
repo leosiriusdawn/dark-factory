@@ -11,15 +11,21 @@ the record carrying the ruling had the identical single member id.
 
 For each pending level-2 record with members, this script locates every
 member ACROSS THE ARCHIVE (a ruled member is archived by definition) and
-reports members in a terminal status, classified by their resolution TEXT
-(status alone is useless -- both shapes below read `dismissed`):
+reports members in a terminal status, classified from `duplicate_of` on
+the member or on the L2 its `cascade_parent_id` names (status alone is
+useless -- all three shapes below read `dismissed`). The one home of that
+rule is scripts/sitting/gates.py::classify_member:
 
-- RULED        -- substantive ruling text: the L2 is probably ANSWERED.
-                  Recover the ruling from the record named in the member's
-                  `resolved_by` (`l2-cascade:<id>`) rather than re-deriving.
-- DEDUP-MARKER -- "DUPLICATE of esc-X (survivor, stays open)": the
-                  OPPOSITE -- a dedup pass deliberately kept this record
-                  live; the question may be genuinely open.
+- RULED          -- neither record carries `duplicate_of`: the L2 is
+                    probably ANSWERED. Recover the ruling from the record
+                    the member's `cascade_parent_id` names rather than
+                    re-deriving.
+- DEDUP-SURVIVOR -- `duplicate_of` is set: the OPPOSITE -- a dedup pass
+                    deliberately kept this record live; the question may
+                    be genuinely open.
+- UNKNOWN        -- the member, or its cascade parent, is not readable in
+                    this queue, so a ruling cannot be told from a dedup.
+                    An unreadable member is listed whatever its status.
 
 REPORT-ONLY, strictly read-only. Never close anything off this output:
 a record can be a deliberately-preserved PIN whose value is its existence
@@ -34,8 +40,9 @@ action on it -- and on any L2 whose cascade would close it -- with
 disposition. It does NOT make this output actionable: the marker is
 opt-in, so an EMPTY `pin_declared_by` means "not declared", not "safe" --
 esc-3105-3 is exactly the shape that would be lost to that assumption,
-and it is itself still undeclared (writing the marker is operator/
-steward-only via the `declare_pin` MCP tool; no rotation holds it).
+and it is itself still undeclared (who may write the marker with the
+`declare_pin` MCP tool is stated in skills/escalation-watcher-auto/SKILL.md
+"Declared pins").
 
 Usage:
     member-chain-sweep.py                 # sweep the default fleet queues
@@ -48,13 +55,22 @@ import glob
 import json
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import _checkout as _checkout
-from shared.project_layout import default_project_root, escalation_queue_dir
+from shared.project_layout import (
+    default_project_root,
+    escalation_queue_dir,
+    reconciliation_escalation_queue_dir,
+)
+from sitting import gates
+from sitting.inventory import index_queue
+from sitting.queue_reads import read_indexed
 
-DEDUP_MARKER = 'survivor, stays open'
-TERMINAL_STATUSES = ('resolved', 'dismissed')
+LABELS: Mapping[gates.MemberClass, str] = {
+    'ruled': 'RULED', 'dedup_survivor': 'DEDUP-SURVIVOR', 'open': 'OPEN', 'unknown': 'UNKNOWN',
+}
 
 
 def _load(path: str) -> dict | None:
@@ -79,25 +95,22 @@ def sweep_queue(queue_dir: str) -> int:
         ):
             pending.append((path, record))
 
+    index = index_queue(queue_dir)
     findings = 0
     lines: list[str] = []
     for path, record in pending:
         hits: list[str] = []
-        for member in record['members']:
-            candidates = glob.glob(os.path.join(queue_dir, f'{member}.json')) + glob.glob(
-                os.path.join(queue_dir, 'archive', '*', f'{member}.json')
-            )
-            for member_path in candidates:
-                member_record = _load(member_path)
-                if member_record is None or member_record.get('status') not in TERMINAL_STATUSES:
-                    continue
-                resolution = member_record.get('resolution') or ''
-                kind = 'DEDUP-MARKER' if DEDUP_MARKER in resolution else 'RULED'
-                excerpt = ' '.join(resolution.split())[:140]
-                hits.append(
-                    f'     member {member} status={member_record.get("status")}'
-                    f' [{kind}] {excerpt}'
-                )
+        for member_id in record['members']:
+            member = read_indexed(index, member_id)
+            if member is None:
+                hits.append(f'     member {member_id} [{LABELS["unknown"]}] not readable in this queue')
+                continue
+            if member.status not in gates.TERMINAL_STATUSES:
+                continue
+            parent = read_indexed(index, member.cascade_parent_id) if member.cascade_parent_id else None
+            kind = LABELS[gates.classify_member(member, parent)]
+            excerpt = ' '.join((member.resolution or '').split())[:140]
+            hits.append(f'     member {member_id} status={member.status} [{kind}] {excerpt}')
         if hits:
             findings += 1
             lines.append(
@@ -115,7 +128,7 @@ def sweep_queue(queue_dir: str) -> int:
 def default_queues() -> list[str]:
     every_project = Path(glob.escape(os.path.expanduser('~/src')), '*')
     queues = sorted(glob.glob(str(escalation_queue_dir(every_project))))
-    recon = default_project_root() / 'data' / 'reconciliation' / 'escalations'
+    recon = reconciliation_escalation_queue_dir(default_project_root())
     if recon.is_dir():
         queues.append(str(recon))
     return queues

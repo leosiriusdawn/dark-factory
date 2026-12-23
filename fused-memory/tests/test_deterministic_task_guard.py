@@ -12,18 +12,26 @@ import logging
 import os
 
 import pytest
+from _census_helpers import census_lines
 
 from fused_memory.middleware.deterministic_task_guard import (
+    WriteVerdict,
     deterministic_task_error,
+    deterministic_task_violations,
+    judge_update_write,
 )
 
-_SCHEMA_WARNING = 'task_metadata.schema_warning'
-_SOURCE = 'source=deterministic_task_guard'
+pytestmark = [pytest.mark.whole_tree_guard]
+
+_SOURCE = 'deterministic_task_guard'
 
 
-def _discard_lines(caplog) -> list[str]:
-    messages = (r.getMessage() for r in caplog.records)
-    return [m for m in messages if _SCHEMA_WARNING in m and _SOURCE in m]
+def _install_executable(root, relpath='scripts/deploy.sh'):
+    script = root / relpath
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('#!/bin/sh\nexit 0\n')
+    os.chmod(script, 0o755)
+    return script
 
 # ---------------------------------------------------------------------------
 # Step-1: invariant matrix tests (no filesystem)
@@ -113,17 +121,28 @@ class TestDeterministicTaskErrorInvariantMatrix:
         assert 'always_escalates' in msg
         assert 'deterministic' in msg
 
-    def test_non_dict_json_metadata_silently_coerced_to_empty(self):
-        """metadata that parses to a non-dict JSON value (list, number) is silently coerced
-        to an empty dict — the payload is lost rather than raising an error.
+    @pytest.mark.parametrize('payload', ['["a", "b"]', 'not json'])
+    @pytest.mark.parametrize('task_kind', ['normal', 'deterministic'])
+    def test_unreadable_metadata_is_refused_not_discarded(self, caplog, payload, task_kind):
+        """Unreadable metadata is refused, naming it, with one census line (task 9195).
 
-        This mirrors TaskInterceptor._inject_routing_override (an accepted project convention).
-        Documented here so the behavior is explicit and observable in the test suite.
+        Before task 9195 it was discarded to {} and that empty dict validated, so
+        a JSON array on a normal task was accepted with its payload lost.
         """
-        # A JSON array parses fine but is not a dict → coerced to {} → normal task
-        # with no before_done → accepts (no validation errors)
-        result = deterministic_task_error('normal', '["a", "b"]', '/proj')
-        assert result is None
+        with caplog.at_level(logging.WARNING):
+            result = deterministic_task_error(task_kind, payload, '/proj')
+        assert result is not None
+        assert result['error_type'] == 'ValidationError'
+        assert 'metadata' in result['error']
+        assert 'not a JSON object' in result['error']
+        assert len(census_lines(caplog, _SOURCE)) == 1
+
+    @pytest.mark.parametrize('payload', [None, ''])
+    def test_absent_metadata_still_accepts_as_absent(self, caplog, payload):
+        """None and '' are absent metadata, not unreadable: no refusal, no census line."""
+        with caplog.at_level(logging.WARNING):
+            assert deterministic_task_error('normal', payload, '/proj') is None
+        assert census_lines(caplog, _SOURCE) == []
 
     def test_returns_hint_key_on_rejection(self):
         """Rejected results always include a 'hint' key with an actionable string."""
@@ -174,6 +193,22 @@ class TestDeterministicTaskErrorBeforeDoneStructural:
         assert result.get('error_type') == 'ValidationError'
         msg = result['error']
         assert 'script' in msg
+
+    @pytest.mark.parametrize(
+        'value', [5, ['x.sh'], None, '', '   '], ids=['int', 'list', 'none', 'empty', 'blank'],
+    )
+    def test_before_done_bad_script_rejects_with_script_hint(self, tmp_path, value):
+        result = deterministic_task_error(
+            'deterministic',
+            {'before_done': {'script': value, 'timeout_secs': 60}},
+            str(tmp_path),
+        )
+        assert result is not None
+        assert result.get('error_type') == 'ValidationError'
+        assert 'before_done.script' in result['error']
+        assert result['hint'] == (
+            "Set 'script' to a relative path of an executable file under project_root."
+        )
 
     def test_before_done_script_not_exist_rejects(self, tmp_path):
         """before_done.script points to a non-existent file under project_root → reject."""
@@ -329,6 +364,81 @@ class TestDeterministicTaskErrorBeforeDoneStructural:
         assert result is None
 
 
+class TestDeterministicTaskErrorBeforeDoneCwd:
+    """before_done.cwd: a string or absent, and never where a relative script resolves."""
+
+    @pytest.fixture
+    def project_root(self, tmp_path):
+        root = tmp_path / 'project'
+        root.mkdir()
+        return root
+
+    @pytest.fixture
+    def elsewhere(self, tmp_path):
+        outside = tmp_path / 'elsewhere'
+        outside.mkdir()
+        return outside
+
+    @staticmethod
+    def _submit(project_root, **before_done):
+        return deterministic_task_error(
+            'deterministic',
+            {'before_done': {'script': 'scripts/deploy.sh', 'timeout_secs': 60, **before_done}},
+            str(project_root),
+        )
+
+    @pytest.mark.parametrize(
+        'cwd',
+        [5, True, ['scripts'], {'dir': 'x'}, 0, False, []],
+        ids=['int', 'true', 'list', 'dict', 'zero', 'false', 'empty-list'],
+    )
+    def test_non_string_cwd_rejects(self, project_root, cwd):
+        _install_executable(project_root)
+
+        result = self._submit(project_root, cwd=cwd)
+
+        assert result is not None
+        assert result.get('error_type') == 'ValidationError'
+        assert 'cwd' in result['error']
+
+    @pytest.mark.parametrize('cwd', [None, ''], ids=['none', 'empty'])
+    def test_absent_or_empty_cwd_accepts(self, project_root, cwd):
+        _install_executable(project_root)
+
+        assert self._submit(project_root, cwd=cwd) is None
+
+    @staticmethod
+    def _cwd_form(project_root, elsewhere, form):
+        """The cwd string to submit and the directory it names."""
+        if form == 'absolute':
+            return str(elsewhere), elsewhere
+        sub = project_root / 'sub'
+        sub.mkdir()
+        return 'sub', sub
+
+    @pytest.mark.parametrize('form', ['absolute', 'relative'])
+    def test_relative_script_with_cwd_is_validated_under_project_root(
+        self, project_root, elsewhere, form,
+    ):
+        cwd, _ = self._cwd_form(project_root, elsewhere, form)
+        _install_executable(project_root)
+
+        assert self._submit(project_root, cwd=cwd) is None
+
+    @pytest.mark.parametrize('form', ['absolute', 'relative'])
+    def test_relative_script_present_only_under_cwd_is_refused(
+        self, project_root, elsewhere, form,
+    ):
+        cwd, cwd_dir = self._cwd_form(project_root, elsewhere, form)
+        _install_executable(cwd_dir)
+
+        result = self._submit(project_root, cwd=cwd)
+
+        assert result is not None
+        assert result.get('error_type') == 'ValidationError'
+        assert 'does not exist under project_root' in result['error']
+
+
 # ---------------------------------------------------------------------------
 # Step-5: inject_task_kind tests
 # ---------------------------------------------------------------------------
@@ -408,7 +518,7 @@ class TestInjectTaskKind:
         with caplog.at_level(logging.WARNING):
             result = inject_task_kind('not valid json!!!', 'normal')
         assert result == {'task_kind': 'normal'}
-        assert len(_discard_lines(caplog)) == 1
+        assert len(census_lines(caplog, _SOURCE)) == 1
 
     def test_non_dict_json_value_warns_schema_warning_census_token(self, caplog):
         """A syntactically valid JSON value that isn't an object (a bare list)
@@ -417,7 +527,7 @@ class TestInjectTaskKind:
         with caplog.at_level(logging.WARNING):
             result = inject_task_kind('[1,2,3]', 'normal')
         assert result == {'task_kind': 'normal'}
-        assert len(_discard_lines(caplog)) == 1
+        assert len(census_lines(caplog, _SOURCE)) == 1
 
     def test_valid_dict_metadata_emits_no_warning(self, caplog):
         """A well-formed dict is not a discard: no schema_warning WARNING, and
@@ -426,7 +536,7 @@ class TestInjectTaskKind:
         with caplog.at_level(logging.WARNING):
             result = inject_task_kind({'foo': 'bar', 'spawned_from': 'x'}, 'deterministic')
         assert result == {'foo': 'bar', 'spawned_from': 'x', 'task_kind': 'deterministic'}
-        assert _discard_lines(caplog) == []
+        assert census_lines(caplog, _SOURCE) == []
 
     def test_empty_string_metadata_no_warning(self, caplog):
         """Amendment: an empty-string metadata is benign-absent, not a discard.
@@ -439,19 +549,21 @@ class TestInjectTaskKind:
         with caplog.at_level(logging.WARNING):
             result = inject_task_kind('', 'normal')
         assert result == {'task_kind': 'normal'}
-        assert _discard_lines(caplog) == []
+        assert census_lines(caplog, _SOURCE) == []
 
 
 class TestDeterministicTaskErrorUnreadableMetadata:
-    """Unreadable metadata reads as empty under the shared wire rule, and is logged."""
+    """Unreadable metadata is refused under the shared wire rule, and is logged (task 9195)."""
 
     @pytest.mark.parametrize('metadata', ['{not json', 42], ids=repr)
-    def test_unreadable_metadata_breaks_no_invariant_and_logs_one_census_line(
+    def test_unreadable_metadata_is_refused_and_logs_one_census_line(
         self, metadata, caplog
     ):
         with caplog.at_level(logging.WARNING):
-            assert deterministic_task_error('normal', metadata, '/proj') is None
-        assert len(_discard_lines(caplog)) == 1
+            result = deterministic_task_error('normal', metadata, '/proj')
+        assert result is not None
+        assert result['error_type'] == 'ValidationError'
+        assert len(census_lines(caplog, _SOURCE)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -597,9 +709,7 @@ def _predicate_carrier(tmp_path, recurrence=None):
     X_OK. Pass *recurrence* to attach one; omit it for the no-recurrence
     control rows.
     """
-    script = tmp_path / 'run.sh'
-    script.write_text('#!/bin/sh\nexit 0\n')
-    os.chmod(script, 0o755)
+    _install_executable(tmp_path, 'run.sh')
     meta = {
         'before_done': {'kind': 'predicate', 'script': 'run.sh', 'timeout_secs': 60},
         'milestone': {'mode': 'dated', 'at': '2026-09-01T00:00:00+00:00'},
@@ -861,10 +971,7 @@ class TestDeterministicTaskErrorPredicateBeforeDone:
     @staticmethod
     def _make_script(tmp_path, name='check.sh'):
         """tmp_path executable-script fixture, mirroring the before_done-structural tests."""
-        script = tmp_path / name
-        script.write_text('#!/bin/sh\nexit 0\n')
-        os.chmod(script, 0o755)
-        return script.name
+        return _install_executable(tmp_path, name).name
 
     # -- rejections ----------------------------------------------------
 
@@ -1022,3 +1129,112 @@ class TestDeterministicTaskErrorPredicateBeforeDone:
             str(tmp_path),
         )
         assert result is None
+
+
+class TestStatScript:
+    """``stat_script=False`` skips only the script's existence and executable check (task 9195)."""
+
+    _MISSING = 'scripts/gone.sh'
+
+    def _predicate(self, **before_done):
+        return {
+            'before_done': {'script': self._MISSING, 'timeout_secs': 60, 'kind': 'predicate', **before_done},
+        }
+
+    def test_a_missing_script_is_accepted_when_not_stated(self, tmp_path):
+        assert deterministic_task_error(
+            'deterministic', self._predicate(), str(tmp_path), stat_script=False,
+        ) is None
+
+    def test_a_missing_script_is_refused_by_default_naming_it(self, tmp_path):
+        result = deterministic_task_error('deterministic', self._predicate(), str(tmp_path))
+        assert result is not None
+        assert result['error_type'] == 'ValidationError'
+        assert self._MISSING in result['error']
+        assert 'does not exist' in result['error']
+
+    @pytest.mark.parametrize(
+        'metadata_patch,expected_error_type',
+        [
+            pytest.param({'timeout_secs': 0}, 'ValidationError', id='non_positive_timeout'),
+            pytest.param({'kind': 'gate'}, 'ValidationError', id='bad_kind'),
+            pytest.param({'bogus_key': 1}, 'UnsupportedTaskMetadata', id='unknown_before_done_key'),
+        ],
+    )
+    def test_every_other_before_done_clause_still_runs(self, tmp_path, metadata_patch, expected_error_type):
+        result = deterministic_task_error(
+            'deterministic', self._predicate(**metadata_patch), str(tmp_path), stat_script=False,
+        )
+        assert result is not None
+        assert result['error_type'] == expected_error_type
+
+    def test_always_escalates_on_a_predicate_is_still_refused(self, tmp_path):
+        metadata = {**self._predicate(), 'always_escalates': True}
+        result = deterministic_task_error('deterministic', metadata, str(tmp_path), stat_script=False)
+        assert result is not None
+        assert 'always_escalates' in result['error']
+
+
+class TestJudgeUpdateWrite:
+    """The update-time scoping rule: which violation of the merged result a write answers for."""
+
+    def test_a_write_stating_the_whole_result_answers_for_the_first_refusal(self, tmp_path):
+        merged = {'task_kind': 'deterministic'}
+        verdict = judge_update_write(merged, None, str(tmp_path), stat_script=False)
+        assert isinstance(verdict, WriteVerdict)
+        assert verdict.refusal == deterministic_task_error('deterministic', merged, str(tmp_path))
+        assert verdict.refusal is not None
+        assert verdict.legacy == ()
+
+    def test_a_violation_reading_a_touched_key_is_refused_behind_a_legacy_one(self, tmp_path):
+        merged = {'milestone': True, 'x_keep': 1, 'recurrence': {'key': 'daily', 'interval_secs': 86400}}
+        verdict = judge_update_write(merged, frozenset({'recurrence'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is not None
+        assert "requires task_kind='deterministic'" in verdict.refusal['error']
+        assert [v.clause for v in verdict.legacy] == ['milestone']
+
+    def test_violations_reading_only_untouched_keys_let_the_write_through(self, tmp_path):
+        merged = {'milestone': True, 'x_keep': 1}
+        verdict = judge_update_write(merged, frozenset({'always_escalates'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is None
+        assert [v.clause for v in verdict.legacy] == ['milestone']
+
+    def test_a_milestone_only_write_lets_a_legacy_recheck_secs_shape_error_through(self, tmp_path):
+        # The recheck clause's shape half reads before_done alone, so re-arming the milestone of
+        # a row whose stored recheck_secs is below the floor does not lock the row.
+        meta = _predicate_carrier(tmp_path)
+        meta['task_kind'] = 'deterministic'
+        meta['before_done']['recheck_secs'] = 1
+        meta['milestone'] = {'mode': 'dated', 'at': '2026-10-01T00:00:00+00:00'}
+        verdict = judge_update_write(meta, frozenset({'milestone'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is None
+        assert [v.clause for v in verdict.legacy] == ['recheck_secs']
+
+    def test_a_before_done_write_answers_for_the_recheck_secs_shape_error(self, tmp_path):
+        meta = _predicate_carrier(tmp_path)
+        meta['task_kind'] = 'deterministic'
+        meta['before_done']['recheck_secs'] = 1
+        verdict = judge_update_write(meta, frozenset({'before_done'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is not None
+        assert 'recheck_secs' in verdict.refusal['hint']
+        assert verdict.legacy == ()
+
+
+class TestDeterministicTaskViolationsJudgesEveryClause:
+    """deterministic_task_violations reports a clause behind an earlier violation, at its own seam."""
+
+    def test_an_invalid_task_kind_does_not_hide_the_recurrence_clause(self, tmp_path):
+        meta = _predicate_carrier(tmp_path, recurrence={'key': 'daily', 'interval_secs': 86400})
+        violations = deterministic_task_violations('decide-first', meta, str(tmp_path))
+        assert [v.clause for v in violations] == ['task_kind', 'recurrence']
+        assert violations[0].reads == frozenset({'task_kind'})
+        assert 'milestone' in violations[1].reads
+
+    def test_the_recheck_milestone_half_runs_behind_a_legacy_before_done_key(self, tmp_path):
+        meta = _predicate_carrier(tmp_path)
+        meta['before_done'].update({'recheck_secs': 86400, 'legacy_flag': 1})
+        meta['milestone'] = {'mode': 'delayed', 'after_secs': 60}
+        violations = deterministic_task_violations('deterministic', meta, str(tmp_path))
+        assert [v.clause for v in violations] == ['before_done', 'recheck_secs_milestone']
+        assert violations[0].error['error_type'] == 'UnsupportedTaskMetadata'
+        assert violations[1].reads == frozenset({'before_done', 'milestone'})

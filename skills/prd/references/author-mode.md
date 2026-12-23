@@ -93,21 +93,27 @@ If yes → save + commit. If no → identify the design-level open questions, re
 
 ### Stage 10 — Save + commit
 
-Path: the overlay's convention (generic: the path agreed in Stage 0). Write the file, then commit in the same skill turn:
+Path: the overlay's convention (generic: the path agreed in Stage 0). Write the PRD in the session's own worktree on a branch, never in the main checkout (docs reach main through the merge queue: CLAUDE.md §"Working in the main checkout"). Make the worktree outside the tracked tree, e.g.:
 
 ```bash
-git add <prd-path>
-git commit -m "$(cat <<'EOF'
+git -C <project_root> worktree add <project_root>/.claude/worktrees/prd-<slug> -b prd-<slug> main
+```
+
+Write the file there, then commit it on that branch in the same skill turn. Nothing is submitted yet: the PRD lands with its task batch in one landing in decompose mode.
+
+```bash
+git -C <worktree> add <prd-path>
+git -C <worktree> commit -m "$(cat <<'EOF'
 docs(prd): <one-line goal summary>
 
 <2–3 sentence summary of what this PRD covers + the load-bearing design decisions resolved>
 
-Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+<the Co-Authored-By trailer your session's commit-attribution instructions give, if any>
 EOF
 )"
 ```
 
-The commit happens **before** any decompose-mode work — task agents run in worktrees branched from main and need the PRD on disk.
+The commit happens **before** any decompose-mode work, on the session's branch. The PRD reaches main with its batch in decompose's one landing, which also releases the batch's tasks.
 
 ### Stage 11 — Transition to decompose?
 
@@ -115,12 +121,12 @@ After committing, ask: "session has room — continue into decompose mode now, h
 
 - **Continue inline** → switch to `decompose-mode.md`.
 - **Hand off to a sibling decompose session** → spawn it and exit rather than continuing or blocking on it (the generalized handoff pattern documented in `skills/spawn/SKILL.md`, worked for this case):
-  1. Invoke `skills/spawn/spawn-claude.sh` with `CLAUDE_SPAWN_MODE=sibling` set in the environment, `run_in_background=true`, `skip_permissions=true`, `cwd` = the repo root, `title` following the convention `prd:<project> <slug>-decompose`, and a self-contained prompt naming the committed PRD by absolute path — e.g. `/prd decompose the committed PRD at <abs-path>` — never a contextual reference back to this conversation.
+  1. Invoke `skills/spawn/spawn-claude.sh` with `CLAUDE_SPAWN_MODE=sibling` set in the environment, `run_in_background=true`, `skip_permissions=true`, `cwd` = the repo root, `title` following the convention `prd:<project> <slug>-decompose`, and a self-contained prompt naming the worktree, its branch and the committed PRD's absolute path in it — e.g. `/prd decompose the PRD committed on branch <branch> at <worktree>/<prd-path>` — never a contextual reference back to this conversation.
   2. Write this session's own result.md: `outcome: handed-off`, `changed` = the PRD's commit sha/path, `action_needed: none`, and prose noting the decompose is now running as a sibling session (name/point at it). Write this to `$CLAUDE_SPAWN_RESULT_FILE` when that env var is set. When it is unset, resolve the result file through `PYTHONPATH=$DARK_FACTORY_ROOT/orchestrator/src python3 $DARK_FACTORY_ROOT/orchestrator/src/orchestrator/spawn_t3_lane.py self-record` (a T3-spawned session has no spawn env vars; it prints `slug=<slug|none> parent=<slug|none>`, and the result file is `<fleet_root>/sessions/<slug>/result.md`, `fleet_root` defaulting to `~/.claude/fleet` unless `$CLAUDE_FLEET_ROOT` is set). Skip fail-soft only when it prints `slug=none` — a human-launched author root.
   3. Exit cleanly.
 
-  Only after the Stage 10 commit — the PRD must be on disk before the sibling decompose session can reference it.
-- **Stop without spawning** → write a hand-off note summarizing what was authored and what's pending.
+  Only after the Stage 10 commit — the PRD must be committed on the branch before the sibling decompose session can reference it.
+- **Stop without spawning** → write a hand-off note summarizing what was authored and what's pending, naming the worktree and branch that hold the PRD.
 
 ## Code anchors in PRD prose — cite by symbol; date any hard anchor
 

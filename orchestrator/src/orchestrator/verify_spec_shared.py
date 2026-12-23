@@ -12,24 +12,34 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.config import (
+    GitConfig,
+    ModuleConfig,
+    ModuleVerifyCache,
+    OrchestratorConfig,
+    check_module_verify_cache,
+)
 
 
 @dataclass(frozen=True)
 class VerifyCommand:
-    """Frozen projection of a (scoped) ModuleConfig's command-bearing fields.
+    """The projection of a scoped ModuleConfig's commands and of its verify_cache
+    flag, which decides whether a runner may replay or record the module.
 
-    Mirrors ``ModuleConfig.prefix`` + the three command fields.  Timeouts and
-    environment variables live at spec level (shared across the bundle), so
-    they are NOT duplicated here.
+    Timeouts and environment variables live at spec level (shared across the
+    bundle), so they are NOT duplicated here.
     """
 
     prefix: str
     test_command: str | None = None
     lint_command: str | None = None
     type_check_command: str | None = None
+    verify_cache: ModuleVerifyCache = 'default'
+
+    def __post_init__(self) -> None:
+        check_module_verify_cache(f'VerifyCommand {self.prefix!r}', self.verify_cache)
 
     def to_dict(self) -> dict:
         return {
@@ -37,6 +47,7 @@ class VerifyCommand:
             "test_command": self.test_command,
             "lint_command": self.lint_command,
             "type_check_command": self.type_check_command,
+            "verify_cache": self.verify_cache,
         }
 
     @classmethod
@@ -46,6 +57,7 @@ class VerifyCommand:
             test_command=d.get("test_command"),
             lint_command=d.get("lint_command"),
             type_check_command=d.get("type_check_command"),
+            verify_cache=d.get("verify_cache", "default"),
         )
 
     @classmethod
@@ -55,6 +67,17 @@ class VerifyCommand:
             test_command=mc.test_command,
             lint_command=mc.lint_command,
             type_check_command=mc.type_check_command,
+            verify_cache=mc.verify_cache,
+        )
+
+    @classmethod
+    def from_config_globals(cls, config: OrchestratorConfig) -> VerifyCommand:
+        """*config*'s three global commands; all three empty is an explicit 'none' that clears a host's when applied."""
+        return cls(
+            prefix='',
+            test_command=config.test_command,
+            lint_command=config.lint_command,
+            type_check_command=config.type_check_command,
         )
 
 
@@ -62,23 +85,19 @@ def global_verify_command_for(
     config: OrchestratorConfig,
     verify_commands: Sequence[VerifyCommand],
 ) -> VerifyCommand | None:
-    """The dispatching side's global full-gate commands, for a zero-module spec.
+    """The TASK spec's global full-gate commands: set only for a zero-module spec with a global command.
 
     INV-1, task 2883: a spec with no verify_commands would otherwise leave the
     consuming host to fall back to its OWN (possibly stale) config globals.
-    Shipped only when the scope resolves to zero modules AND a global command
-    exists; non-empty verify_commands drive the gate, so this is None.
+    This is the task spec's narrower rule; the merge spec ships
+    VerifyCommand.from_config_globals unconditionally (task 7467).
     """
     if verify_commands:
         return None
-    if not (config.test_command or config.lint_command or config.type_check_command):
+    command = VerifyCommand.from_config_globals(config)
+    if not (command.test_command or command.lint_command or command.type_check_command):
         return None
-    return VerifyCommand(
-        prefix='',
-        test_command=config.test_command,
-        lint_command=config.lint_command,
-        type_check_command=config.type_check_command,
-    )
+    return command
 
 
 def module_config_from_command(
@@ -98,6 +117,7 @@ def module_config_from_command(
         test_command=vc.test_command,
         lint_command=vc.lint_command,
         type_check_command=vc.type_check_command,
+        verify_cache=vc.verify_cache,
         verify_env=dict(verify_env) if verify_env is not None else None,
         verify_cold_command_timeout_secs=cold_timeout_secs,
     )
@@ -110,6 +130,7 @@ def apply_spec_to_host_config(
     global_verify_command: VerifyCommand | None,
     module_configs: Sequence[ModuleConfig],
     field_overrides: Mapping[str, Any],
+    git_field_overrides: Mapping[str, Any],
     verify_cold_preprovision_command: str,
 ) -> OrchestratorConfig:
     """Return a copy of the consuming host's *config* with a spec applied onto it.
@@ -123,8 +144,11 @@ def apply_spec_to_host_config(
       spec can know).  Unconditional: an empty spec env leaves every host key.
       It is the rule ``verify.py::_resolve_verify_env`` already applies per
       module, made uniform for the zero-module path.
-    - global commands (INV-1, task 2883): overwrite the host's
-      test/lint/type_check_command only when *global_verify_command* is set.
+    - global commands (INV-1, task 2883; task 7467): a set
+      *global_verify_command* overwrites all three of the host's
+      test/lint/type_check_command verbatim, so an all-empty one clears them.
+      None keeps the host's own; that is what a pre-7467 merge spec, or a task
+      spec with modules, decodes to.
     - module registry (task 4536): exactly *module_configs*, ``{}`` included,
       so ``module_configs_or_empty`` and the module list a caller passes on
       cannot disagree and the host's own discovery walk never decides.
@@ -141,21 +165,30 @@ def apply_spec_to_host_config(
       decodes to, so a host-side value (leo-laptop's 2026-10-01 operational
       fix is the live case) is never wiped.  PRD:
       plans/remote-task-leg-verify-prd.md §4.1.
+    - *git_field_overrides* (task 7465): the spec's verdict-deciding GitConfig
+      leaves, under the same strict check as *field_overrides*; ``{}`` when
+      the spec carries none and the host's GitConfig decides.
 
-    Two spelling hazards, both because ``model_copy`` carries field and
+    Three spelling hazards, all because ``model_copy`` carries field and
     private-attribute VALUES over by reference: verify_env is a FRESH dict
-    (never an in-place update), and ``_module_configs`` is REBOUND on the copy
-    (never mutated, and never routed through ``model_copy(update=...)``, which
-    would shadow the PrivateAttr in ``__dict__``).  Either mistake corrupts
-    the caller's config — the one cli.py loaded and may still use.
+    (never an in-place update), ``git`` is a ``model_copy`` of the host's
+    GitConfig (never assigned into), and ``_module_configs`` is REBOUND on
+    the copy (never mutated, and never routed through
+    ``model_copy(update=...)``, which would shadow the PrivateAttr in
+    ``__dict__``).  Any of these mistakes corrupts the caller's config — the
+    one cli.py loaded and may still use.
     """
     overrides = dict(field_overrides)
     if verify_cold_preprovision_command != '':
         overrides['verify_cold_preprovision_command'] = verify_cold_preprovision_command
     update: dict[str, Any] = {
-        **_validated_field_overrides(overrides),
+        **_validated_field_overrides(OrchestratorConfig, overrides, label='field_overrides'),
         'verify_env': {**config.effective_verify_env, **verify_env},
     }
+    if git_field_overrides:
+        update['git'] = config.git.model_copy(update=_validated_field_overrides(
+            GitConfig, git_field_overrides, label='git_field_overrides',
+        ))
     if global_verify_command is not None:
         update['test_command'] = global_verify_command.test_command
         update['lint_command'] = global_verify_command.lint_command
@@ -165,11 +198,16 @@ def apply_spec_to_host_config(
     return applied
 
 
-def _validated_field_overrides(field_overrides: Mapping[str, Any]) -> dict[str, Any]:
-    fields = OrchestratorConfig.model_fields
+def _validated_field_overrides(
+    model: type[BaseModel],
+    field_overrides: Mapping[str, Any],
+    *,
+    label: str,
+) -> dict[str, Any]:
+    fields = model.model_fields
     unknown = sorted(set(field_overrides) - set(fields))
     if unknown:
-        raise TypeError(f'field_overrides name no OrchestratorConfig field: {unknown}')
+        raise TypeError(f'{label} name no {model.__name__} field: {unknown}')
     validated: dict[str, Any] = {}
     for name, value in field_overrides.items():
         adapter = TypeAdapter(fields[name].rebuild_annotation())
@@ -177,8 +215,8 @@ def _validated_field_overrides(field_overrides: Mapping[str, Any]) -> dict[str, 
             validated[name] = adapter.validate_python(value, strict=True)
         except ValidationError as exc:
             raise TypeError(
-                f'field_overrides[{name!r}] = {value!r} is not a valid '
-                f'OrchestratorConfig.{name}'
+                f'{label}[{name!r}] = {value!r} is not a valid '
+                f'{model.__name__}.{name}'
             ) from exc
     return validated
 

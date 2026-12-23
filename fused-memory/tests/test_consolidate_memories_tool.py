@@ -20,6 +20,7 @@ failure mode is recorded in `tests/test_update_memory_tool.py`.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pydantic_core
 import pytest
 from _fm_helpers import MCP_SAFE_RESPONSE_CHARS
+from _memory_metadata_census_lines import census_messages
 
 import fused_memory.server.tools as tools_module
 from fused_memory.config.schema import Mem0UpdateConfig
@@ -35,7 +37,10 @@ from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.consolidation import build_consolidation_result
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_cluster_store import TopicClusterStore
-from fused_memory.services.memory_service import DescendantScan
+from fused_memory.services.memory_mutations import DescendantScan
+from fused_memory.utils.referent_resolution import Relation, parse_declaration
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROJECT_ID = 'dark_factory'
 # On the default allowlist for both mem0_update arms, so no case here can
@@ -135,6 +140,7 @@ def make_service(
     recount_errors=None,
     events=None,
     contents=None,
+    member_meta=None,
 ):
     """A MemoryService mock modelling one consolidation cluster.
 
@@ -151,7 +157,7 @@ def make_service(
     *update_raises* is the OTHER half of that primitive's contract and maps
     a memory id to an exception `update_memory` RAISES for it: only
     `MemoryNotFound` comes back structured, while every backend failure goes
-    through `_journaled_backend_call`, which logs and re-raises. A caller
+    through `services/journaled_ops.py::journaled_backend_call`, which logs and re-raises. A caller
     that only handled the returned shape would let one timeout escape and
     flatten the whole envelope.
 
@@ -185,6 +191,9 @@ def make_service(
 
     *contents* maps an id to the text BOTH reads return for it; an unmapped
     id reads as ``record <id>``.
+
+    *member_meta* maps an id to the extra payload keys its pre-mint
+    group-link read returns, e.g. the declared-link keys it carries.
     """
     gone = set(gone)
     children = children or {}
@@ -199,6 +208,7 @@ def make_service(
     child_scan_errors = child_scan_errors or {}
     recount_errors = recount_errors or {}
     contents = contents or {}
+    member_meta = member_meta or {}
     members = SUPERSEDES if topic_members is None else topic_members
     log = events if events is not None else []
 
@@ -220,11 +230,14 @@ def make_service(
 
     svc.delete_memory = AsyncMock(side_effect=_delete)
 
-    # The op reads each supersede TWICE: once before its delete, to capture
-    # the metadata/created_at a tombstone needs while they still exist, and
-    # once after the delete loop to corroborate closure. `gone` describes
-    # the SECOND answer — the record was there, then it was not — so a
-    # first read always resolves and later reads apply `gone`.
+    # The op reads each supersede TWICE once the canonical is written: once
+    # before its delete, to capture the metadata/created_at a tombstone needs
+    # while they still exist, and once after the delete loop to corroborate
+    # closure. `gone` describes the SECOND answer — the record was there,
+    # then it was not — so a first read always resolves and later reads
+    # apply `gone`. The retain arm's group-link reads come BEFORE the
+    # canonical write (services/consolidation_ops.py::group_declaration);
+    # they always answer and count toward neither phase.
     reads_seen: dict[str, int] = {}
 
     async def _get(project_id=None, memory_id=None, **_):
@@ -233,6 +246,12 @@ def make_service(
         # `None` and quietly answer a question about the wrong record.
         assert isinstance(memory_id, str), 'the op must name the id it reads'
         log.append(('read', memory_id))
+        if not svc.add_memory.await_count:
+            return _point_row(
+                memory_id, content=contents.get(memory_id),
+                **({'canonical': True} if memory_id in canonical_peers else {}),
+                **member_meta.get(memory_id, {}),
+            )
         seen = reads_seen.get(memory_id, 0)
         reads_seen[memory_id] = seen + 1
         # A timeout PROPAGATES out of this primitive by documented contract,
@@ -453,6 +472,31 @@ class TestHappyPath:
         svc.search.assert_not_called()
 
 
+class TestTheCanonicalKeepsItsSupersedesLinks:
+    """A superseded member is deleted right after the mint, so the canonical is
+    the only place its declared links can survive."""
+
+    @pytest.mark.asyncio
+    async def test_a_superseded_members_links_reach_the_canonical(self):
+        svc = make_service(member_meta={
+            S2: {
+                'task_links': [f'{PROJECT_ID}:3127'],
+                'task_link_relations': {f'{PROJECT_ID}:3127': 'blocker'},
+                'file_links': ['scripts/x.py'],
+            },
+        })
+
+        await call_consolidate(svc)
+
+        declared = svc.add_memory.await_args.kwargs['declared_referents']
+        declaration = parse_declaration(declared, group_id=PROJECT_ID)
+        assert [
+            (link.referent.project_id or PROJECT_ID, link.referent.number, link.relation)
+            for link in declaration.task_links
+        ] == [(PROJECT_ID, '3127', Relation.BLOCKER)]
+        assert declaration.file_paths == ('scripts/x.py',)
+
+
 class TestValidationIsRefusedBeforeAnyWrite:
     """The validator's refusals reach the wire, and cost zero writes."""
 
@@ -497,7 +541,7 @@ class TestValidationIsRefusedBeforeAnyWrite:
         """
         svc = make_service()
 
-        result = await call_consolidate(svc, topic='memory_consolidation')
+        result = await call_consolidate(svc, topic='!!!')
 
         assert result.get('hint')
 
@@ -510,6 +554,54 @@ class TestValidationIsRefusedBeforeAnyWrite:
         assert result['error_type'] == 'ValidationError'
         assert 'run_id' in result['error']
         svc.add_memory.assert_not_awaited()
+
+
+_CENSUS_LOGGER = 'fused_memory.services.memory_metadata_census'
+
+
+class TestTopicIsFoldedThroughTheSharedRule:
+    """A fixable topic spelling is folded, exactly as the write seam folds it.
+
+    3626 ruling E: ``consolidate_memories`` calls the same
+    ``memory_metadata_policy.py::fold_fixable_topic`` as the seam, so the two
+    entry points cannot disagree on the fold or on its census line.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_fixable_topic_is_folded_everywhere_the_op_uses_it(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
+        svc = make_service()
+
+        result = await call_consolidate(svc, topic='Memory_Consolidation')
+
+        assert result['status'] == 'consolidated'
+        assert result['topic'] == TOPIC
+        assert svc.add_memory.await_args.kwargs['metadata']['topic'] == TOPIC
+        assert svc.get_memories_by_metadata.await_args.kwargs['filters'] == {'topic': TOPIC}
+        [line] = census_messages(caplog, 'topic_slug_folded')
+        assert f'project_id={PROJECT_ID}' in line
+        assert f'agent_id={AGENT}' in line
+
+    @pytest.mark.asyncio
+    async def test_the_retain_patch_carries_the_folded_topic(self):
+        svc = make_service()
+
+        await call_consolidate(svc, topic='Memory_Consolidation', retain=[RETAIN_1])
+
+        [call] = svc.update_memory.await_args_list
+        assert call.kwargs['metadata_patch'] == {'topic': TOPIC}
+
+    @pytest.mark.asyncio
+    async def test_an_unfoldable_topic_is_still_refused_before_any_write(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
+        svc = make_service()
+
+        result = await call_consolidate(svc, topic='!!!')
+
+        assert result['error_type'] == 'ValidationError'
+        assert result.get('hint')
+        svc.add_memory.assert_not_awaited()
+        assert census_messages(caplog, 'topic_slug_folded') == []
 
 
 class TestAuthorizationIsFailClosedAndPreWrite:
@@ -1155,7 +1247,7 @@ class TestRetainAndTagArm:
         becomes a SECOND canonical for (project, T). Nothing downstream
         catches that: `_apply_canonical_uniqueness` is reached only from the
         `add_memory` path, and `update_memory` deliberately does not run
-        `_apply_memory_metadata_validation`. The duplicate would surface one
+        `memory_metadata_policy.py::apply_memory_metadata_validation`. The duplicate would surface one
         pass later, as a failed canonical write on the NEXT consolidation of
         this topic.
 
@@ -1295,7 +1387,7 @@ class TestRetainAndTagArm:
     async def test_a_raising_tag_is_captured_and_does_not_flatten_the_envelope(self):
         """The OTHER half of `update_memory`'s contract. Only
         `MemoryNotFound` comes back as a structured return; every backend
-        failure goes through `_journaled_backend_call`, which logs and
+        failure goes through `services/journaled_ops.py::journaled_backend_call`, which logs and
         RE-RAISES. An unguarded await would let one Qdrant timeout escape to
         `@mcp_tool_errors`, which flattens the whole result to
         {'error', 'error_type'} — destroying the per-id dispositions this op
@@ -1671,6 +1763,8 @@ class TestTheDeleteArmStampsATombstone:
         assert kwargs['deleting_run_id'] == RUN_ID
         # The REVERSE pointer: where the content went.
         assert kwargs['absorbed_by'] == CANONICAL
+        # WHO issued the delete (task 4861), beside the closed `deleter` tag.
+        assert kwargs['deleting_agent_id'] == AGENT
         assert [v['id'] for v in args[2]] == SUPERSEDES
         for victim in args[2]:
             # Pinned end-to-end against the REAL read shape: `metadata` is the

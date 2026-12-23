@@ -124,3 +124,63 @@ reads, but optional rather than enforced. A removes almost all of the noise usin
 store already has, keeps the first look that caught 937/960 and 5770, and needs no contract
 change for cancellers. Separately, fix the watcher carve-out's blanket "repoint every
 dependent" rule, which the data says is right for only a quarter of dependents.
+
+## 5. Landed: first week of the cancel-with-children gate (2026-12-14)
+
+Option B shipped as `plans/cancel-with-children-prd.md` (tasks 8142–8148). The gate has
+enforced since ζ's merge, `75da74cae0` (task/8147, "Merge task/8147 into main"). Window,
+measured read-only: [2026-12-07T10:44:21Z, 2026-12-14T10:44:21Z).
+
+| measure | baseline (§2) | 11-04 to ζ | first week |
+|---|---|---|---|
+| residue L1s (`descendant_escalated`) | 126 in 4 weeks, ≈31.5 a week | 27 in 4.8 weeks, ≈5.7 a week | **1** |
+| ... by project | dark_factory 44, reify 20, solar_challenge 42, solar_challenge_platform 20 | dark_factory 21, reify 4, solar_challenge_platform 2 | dark_factory 1 |
+| cancels whose children carry a gate-written disposition | – | – | 3 |
+| gate refusals | – | – | 4: `cancel_children_unverified` 3, `cancel_children_undispositioned` 1 |
+| `cancel_children_would_refuse` journal rows | – | 0 | 0 (none ever) |
+
+**At least one real dispositioned cancel occurred: three did, so the
+`cancel_children.enforce` flag is removed (task 8148).** All three are in dark_factory.
+The other 11 task stores carry no `metadata.cancel_dispositions`.
+- 13142, cancelled 12-07T17:21:11Z by the orchestrator, superseded_by [13174]. Child 13174
+  got `keep`, executed `stamped`.
+- 11957, cancelled 12-08T23:51:18Z by an interactive session. Child 7254 got `repoint`
+  onto [13342], with a reason quoting Leo's rulings of 12-07 and 12-08.
+- 13562, cancelled 12-10T12:08:56Z in a batch. Child 13563 got `co_cancelled`.
+
+**The one residue record, esc-13562-1, was redundant.** One `commit_planning` batch
+cancelled 13562 and 13563 together. The gate refused 13563's own cancel at 12:09:14Z as
+`cancel_children_undispositioned`, because 13563 had a live child of its own, 13326. The
+backstop then filed esc-13562-1 at 12:09:20Z as a scope_violation with `cancel_children`
+[13563] and co_cancel_failed [13563]. 13563's own cancel landed at 12:09:28Z, 8 s later.
+The L2 watcher dismissed the record at 12:10:58Z: `get_cancel_children(13562)` listed
+nothing left to decide. It is the only record carrying `cancel_children` in any project's
+`data/escalations` tree, archive included.
+
+**The dominant refusal is the abandon pre-flight's timeout, not an orphan flag.** Three of
+the four refusals were `cancel_children_unverified`, each "the pre-flight timed out after
+10.0 s", from `resolve_issue(action='abandon')`: esc-5349-5 at 12-07T17:19:13Z (an
+interactive subagent), then esc-13726-2 at 12-13T20:19:48Z and again at 20:20:05Z
+(interactive). The fourth was 13563's refusal above. That 12-10 refusal also shows that the
+running fused-memory was already enforcing by then. The write journal holds no
+`reload_config` row since 12-01.
+
+Sources, all read-only (`file:<path>?mode=ro` for sqlite):
+- Dispositions: `metadata.cancel_dispositions` in all 12 `/home/leo/src/*/.taskmaster/tasks/tasks.db`.
+- Executed maps: `data/reconciliation/write_journal.db` `write_ops`, the `set_task_status`
+  rows in the window whose params carry `children` / `executed`.
+- would_refuse rows: the same table, `operation LIKE 'cancel_children%'`.
+- Residue: `data/reconciliation/reconciliation.db` `run_actions` joined to `runs` for the
+  project. The backstop journals it as `operation='submit'` with detail `type` of
+  `descendant_escalated`; no row has `operation='descendant_escalated'`. §2's 126
+  reproduces exactly as the rows before 2026-11-04.
+- Residue records: every `/home/leo/src/*/data/escalations` tree, archive included (11
+  trees, 8244 records).
+- Refusals: the gate journals none (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._cancel_through_gate`
+  returns the refusal without a `write_ops` row). So they were counted from MCP
+  `tool_result` blocks carrying `"error": "cancel_children_<slug>"` in transcripts modified
+  since the window opened: 6472 archived dispatched-agent transcripts under
+  `data/orchestrator/agent-transcripts`, and 1685 interactive ones under `~/.claude/projects`.
+  207 of the archived ones name a refusal slug, but every hit is a code read, not a
+  refusal. Not covered: sessions still in flight in a worktree's `.task/` config, and
+  sessions run under another `CLAUDE_CONFIG_DIR`.

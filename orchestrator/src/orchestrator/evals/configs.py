@@ -13,15 +13,24 @@ always loses to an existing ``config.prices`` entry).
 
 import logging
 import os
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
 
+from shared.vllm_bridge_route import bridge_off_env
+
+from orchestrator.agents.token_pricing import price_fields
 from orchestrator.config import default_price_table
+from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.shadow_types import CostBasis
 
-from .metrics import CANDIDATE_ROLES, RoleUnderTest
+from .metrics import CANDIDATE_ROLES, EndpointKind, RoleUnderTest
 
 logger = logging.getLogger(__name__)
+
+# The roles whose runner takes its turn cap from the candidate
+# (evals/steward_shadow.py::run_steward_l0). Every other role refuses
+# max_turns, where it would be silently ignored.
+_TURN_CAP_ROLES = frozenset({RoleUnderTest.STEWARD})
 
 
 @dataclass
@@ -29,7 +38,9 @@ class EvalConfig:
     """One model/backend configuration for evaluation."""
 
     name: str
-    backend: str          # 'claude' | 'codex' | 'gemini'
+    # 'claude' | 'codex' | 'gemini' | 'pi' | 'zcode' | 'mimo'. 'gemini' is
+    # Google's Gemini models through the Antigravity CLI (agy).
+    backend: str
     model: str            # model name for that backend
     effort: str | None    # backend-specific effort/reasoning level
     # Which ROLE this candidate puts under test (eval-revival θ / C4 OFAT
@@ -41,11 +52,17 @@ class EvalConfig:
     role: RoleUnderTest = RoleUnderTest.IMPLEMENTER
     max_budget_usd: float = 20.0
     env_overrides: dict[str, str] = field(default_factory=dict)
+    endpoint_kind: EndpointKind = EndpointKind.NATIVE_ANTHROPIC
+    # The implementer brief variant this candidate runs under; becomes the
+    # cell's OrchestratorConfig.implementer_brief_variant (task 5385).
+    harness_variant: ImplementerBriefVariant = ImplementerBriefVariant.WHOLE_PLAN
     # vLLM-only pod fields (None / 0 for non-vllm or workstation configs)
     image: str | None = None              # Docker image tag
     gpu_type: str | None = None           # RunPod GPU type id
     gpu_count: int = 1
     container_disk_gb: int = 50           # ~50 for baked images, 2.5× model size for :latest
+    # The turn cap the candidate's agent runs at, for a role in _TURN_CAP_ROLES.
+    max_turns: int | None = None
 
     def __post_init__(self) -> None:
         if self.role not in CANDIDATE_ROLES:
@@ -53,6 +70,25 @@ class EvalConfig:
                 f'EvalConfig {self.name!r}: role {self.role.value!r} is not a candidate '
                 f'role; expected one of {sorted(r.value for r in CANDIDATE_ROLES)}',
             )
+        self._refuse_a_misfit_turn_cap()
+
+    def _refuse_a_misfit_turn_cap(self) -> None:
+        if self.max_turns is None:
+            return
+        if isinstance(self.max_turns, bool) or not isinstance(self.max_turns, int) or self.max_turns < 1:
+            raise ValueError(
+                f'EvalConfig {self.name!r}: role {self.role.value!r} max_turns must be a '
+                f'positive int (got {self.max_turns!r})',
+            )
+        if self.role not in _TURN_CAP_ROLES:
+            raise ValueError(
+                f'EvalConfig {self.name!r}: role {self.role.value!r} forbids max_turns '
+                f'(got {self.max_turns!r}); its runner never reads it, so it would be silently ignored',
+            )
+
+
+class UnknownHarnessVariant(ValueError):
+    """A ``<name>@<variant>`` lookup named a variant outside ImplementerBriefVariant."""
 
 
 def _vllm_config(
@@ -104,7 +140,7 @@ def _vllm_config(
         env.update(extra_env)
     return EvalConfig(
         name=name, backend='claude', model='sonnet', effort=effort,
-        env_overrides=env,
+        env_overrides=env, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM,
         image=image, gpu_type=gpu_type, gpu_count=gpu_count,
         container_disk_gb=container_disk_gb,
     )
@@ -438,7 +474,11 @@ ALL_FINAL_CONFIG_NAMES = [c.name for c in FINAL_RUN_CONFIGS]
 # downstream role is FROZEN (decision 8: noise isolation + token savings). Per
 # the OFAT methodology, each candidate varies exactly one role — here, the
 # architect. These are the substrate the downstream μ OFAT/matrix driver
-# consumes to score the architect role.
+# consumes to score the architect role. Cost: ofat_candidates() takes this list
+# wholesale and cli.py::_run_matrix_driver crosses it with every implementer
+# incumbent (matrix_pairs), so EVERY entry adds one live architect invocation
+# per OFAT fixture/trial cell and one end-to-end pair per implementer incumbent
+# to every default matrix run, not only when named.
 ARCHITECT_EVAL_CONFIGS = [
     EvalConfig('architect-opus-high', 'claude', 'opus', 'high', role=RoleUnderTest.ARCHITECT),
     EvalConfig('architect-opus-max', 'claude', 'opus', 'max', role=RoleUnderTest.ARCHITECT),
@@ -458,20 +498,36 @@ ARCHITECT_EVAL_CONFIGS = [
     # eval-revival ρ: effort-matched to architect-opus-max above — only the
     # model axis varies. Config-only: run_ofat_stage's architect branch
     # (evals/runner.py, task 2478) already dispatches any role='architect'
-    # candidate, and get_config_by_name already searches this list. Cost note:
-    # ARCHITECT_EVAL_CONFIGS is consumed wholesale by ofat_candidates(), so
-    # this is a 5th architect candidate screened by EVERY OFAT run (not just
-    # fable-trial-v2 δ's stage-2 screen) — one extra live architect invocation
-    # per fixture/trial cell for any campaign that pulls the full candidate set.
+    # candidate, and get_config_by_name already searches this list.
     EvalConfig('architect-fable-max', 'claude', 'claude-fable-5', 'max', role=RoleUnderTest.ARCHITECT),
+    # Fable 5.2 arms (task 10488). Separate names from the claude-fable-5 arms
+    # above, whose stored results are keyed by name.
+    EvalConfig('architect-fable52-high', 'claude', 'claude-fable-5-2', 'high', role=RoleUnderTest.ARCHITECT),
+    EvalConfig('architect-fable52-max', 'claude', 'claude-fable-5-2', 'max', role=RoleUnderTest.ARCHITECT),
+]
+
+
+# ===== Named-only native implementer candidates (task 11726) =====
+# Native-cloud implementer arms resolved only by name, e.g. from
+# shadow_eval.candidates. Kept out of EVAL_CONFIGS so they join no default
+# `eval --matrix` run and _cloud_implementer_incumbents never counts the opus
+# control, which is production's implementer (opus at xhigh) run as an
+# ordinary shadow cell, as an OFAT incumbent. Fable 5.2 stays out of production
+# routing; the cell admits it (evals/runner.py::_admitted_claude_role_models).
+NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS = [
+    EvalConfig('implementer-fable52-high', 'claude', 'claude-fable-5-2', 'high', role=RoleUnderTest.IMPLEMENTER),
+    EvalConfig('implementer-fable52-medium', 'claude', 'claude-fable-5-2', 'medium', role=RoleUnderTest.IMPLEMENTER),
+    EvalConfig('implementer-opus-xhigh-control', 'claude', 'opus', 'xhigh', role=RoleUnderTest.IMPLEMENTER),
 ]
 
 
 def get_config_by_name(name: str) -> EvalConfig | None:
-    """Look up an eval config by name (implementer, architect, OR ν/ξ candidates).
+    """Look up an eval config by name (implementer, architect, named native implementer candidates, OR ν/ξ candidates).
 
-    ν's ``claude_endpoint_candidates()`` and ξ's ``codex_pi_candidates()``
-    bundles are searched LAST, and built only when no static config matched:
+    ν's ``claude_endpoint_candidates()``, ξ's ``codex_pi_candidates()``,
+    ω's ``zcode_candidates()`` and ``mimo_code_candidates()``,
+    ``antigravity_candidates()`` and ``vendor_architect_candidates()`` bundles
+    are searched LAST, and built only when no static config matched:
     they are built fresh per call, and building a ν bundle logs a WARNING for
     each missing credential or base URL, which a static lookup must not emit.
     This stays the single by-name resolver for every eval config family
@@ -487,17 +543,80 @@ def get_config_by_name(name: str) -> EvalConfig | None:
     judge candidate is intentionally unsupported: a lookup returns ``None``
     ("Unknown config") — a graceful, no-silent-misbehavior failure — rather
     than mis-running. See ``JUDGE_EVAL_CONFIGS`` below and design decision 4.
+
+    A name may carry a harness variant, ``<name>@<variant>`` (task 5385): it
+    resolves to a copy of the registered ``<name>`` relabelled with the full
+    requested name and carrying that ``harness_variant``. Two refusals keep a
+    variant from silently not applying: an unknown or empty variant raises
+    ``UnknownHarnessVariant`` before any scan, and a non-whole-plan variant on
+    a non-implementer candidate raises ``ValueError`` naming its role.
     """
-    families: tuple[Callable[[], list[EvalConfig]], ...] = (
-        lambda: [*EVAL_CONFIGS, *FINAL_RUN_CONFIGS, *ARCHITECT_EVAL_CONFIGS],
-        claude_endpoint_candidates,
-        codex_pi_candidates,
-    )
-    for build_family in families:
-        for cfg in build_family():
-            if cfg.name == name:
-                return cfg
-    return None
+    base_name, separator, raw_variant = name.partition('@')
+    if not separator:
+        return _find_registered(name)
+    try:
+        variant = ImplementerBriefVariant(raw_variant)
+    except ValueError:
+        known = ', '.join(repr(member.value) for member in ImplementerBriefVariant)
+        raise UnknownHarnessVariant(
+            f'{name!r}: unknown harness variant {raw_variant!r}; known: {known}',
+        ) from None
+    base = _find_registered(base_name)
+    if base is None:
+        return None
+    if variant is not ImplementerBriefVariant.WHOLE_PLAN and base.role is not RoleUnderTest.IMPLEMENTER:
+        raise ValueError(
+            f'{name!r}: harness variant {variant.value!r} changes only the '
+            f'implementer brief, but {base_name!r} is a {base.role.value!r}-role candidate',
+        )
+    return replace(base, name=name, harness_variant=variant)
+
+
+def registered_configs() -> Iterator[EvalConfig]:
+    """Every config ``get_config_by_name`` resolves by name, static families first.
+
+    A generator, so a candidate family is built only once the families before
+    it are exhausted: a lookup that stops at a static config never builds a ν
+    bundle or logs its missing-credential WARNING. Judge candidates are not
+    among these; ``get_config_by_name`` explains why.
+    """
+    yield from EVAL_CONFIGS
+    yield from FINAL_RUN_CONFIGS
+    yield from ARCHITECT_EVAL_CONFIGS
+    yield from NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS
+    yield from claude_endpoint_candidates()
+    yield from codex_pi_candidates()
+    yield from zcode_candidates()
+    yield from mimo_code_candidates()
+    yield from antigravity_candidates()
+    yield from vendor_architect_candidates()
+
+
+def _find_registered(name: str) -> EvalConfig | None:
+    return next((cfg for cfg in registered_configs() if cfg.name == name), None)
+
+
+class IncumbentImplementerUnresolved(ValueError):
+    """``shadow_eval.consequence_implementer`` names no implementer-role ``EvalConfig``."""
+
+    def __init__(self, name: str, found: EvalConfig | None) -> None:
+        what = 'no EvalConfig' if found is None else f'a {found.role.value}-role EvalConfig'
+        super().__init__(
+            f'shadow_eval.consequence_implementer={name!r} names {what} '
+            f'(evals/configs.py::get_config_by_name); consequence leg 2 needs an implementer-role incumbent'
+        )
+        self.name = name
+        self.found = found
+
+
+def resolve_incumbent_implementer(
+    name: str, resolve: Callable[[str], EvalConfig | None] = get_config_by_name,
+) -> EvalConfig:
+    """The implementer-role ``EvalConfig`` that *resolve* finds for *name*; raises otherwise."""
+    found = resolve(name)
+    if found is None or found.role is not RoleUnderTest.IMPLEMENTER:
+        raise IncumbentImplementerUnresolved(name, found)
+    return found
 
 
 # ===== μ OFAT→matrix→confirm driver substrate (eval-revival μ / C4) =====
@@ -619,20 +738,20 @@ def matrix_pairs(
 
 # Official Anthropic-format base URLs (public; safe to commit). DeepSeek
 # matches the literal already load-bearing in task 2460's test_workflow_e2e.py
-# / this PRD's reuse notes; MiniMax and Moonshot/Kimi are this module's own
-# best-effort literal (operator-adjustable, like the GPU/quantization choices
-# in VLLM_EVAL_CONFIGS above).
+# / this PRD's reuse notes; MiniMax is this module's own best-effort literal
+# (operator-adjustable, like the GPU/quantization choices in VLLM_EVAL_CONFIGS
+# above).
 DEEPSEEK_BASE_URL = 'https://api.deepseek.com/anthropic'
 MINIMAX_BASE_URL = 'https://api.minimax.io/anthropic'
-KIMI_BASE_URL = 'https://api.moonshot.ai/anthropic'
 
 # Z.ai GLM access is a GLM Coding Plan (Leo, 2026-09-11), and a Coding Plan key
 # answers ONLY on the Plan's two coding endpoints: GLM_BASE_URL, the Anthropic
-# protocol the claude-harness bundles drive, and ZAI_CODING_BASE_URL, the
-# OpenAI protocol asserted at startup by
-# orchestrator/src/orchestrator/evals/zai_probe.py::require_zai_coding_endpoint
-# and used by the ZCode arm (task 5399). The general /api/paas/v4 errors with
-# a Coding Plan key, so it is deliberately not a constant.
+# protocol that both the claude-harness bundles and the ZCode arm drive (ZCode's
+# own Coding Plan template uses it; plans/zcode-harness-probe-2026-11.md), and
+# ZAI_CODING_BASE_URL, the OpenAI protocol asserted at startup by
+# orchestrator/src/orchestrator/evals/zai_probe.py::require_zai_coding_endpoint.
+# The general /api/paas/v4 errors with a Coding Plan key, so it is deliberately
+# not a constant.
 GLM_BASE_URL = 'https://api.z.ai/api/anthropic'
 ZAI_CODING_BASE_URL = 'https://api.z.ai/api/coding/paas/v4'
 
@@ -650,19 +769,23 @@ MIMO_BASE_URL_ENV = 'MIMO_ANTHROPIC_BASE_URL'
 GLM_AUTH_TOKEN_ENV = 'ZAI_API_KEY'
 DEEPSEEK_AUTH_TOKEN_ENV = 'DEEPSEEK_API_KEY'
 MINIMAX_AUTH_TOKEN_ENV = 'MINIMAX_API_KEY'
-KIMI_AUTH_TOKEN_ENV = 'MOONSHOT_API_KEY'
 MIMO_AUTH_TOKEN_ENV = 'MIMO_API_KEY'
 
 # Provider model ids, used verbatim as the Claude Code ``model`` value AND
 # (see CANDIDATE_ENDPOINT_PRICES below) as the price-table key — the two MUST
 # stay in lockstep or resolve_cost_usd falls back to 'unpriced_proxy'.
-MINIMAX_MODEL = 'MiniMax-M3'
-GLM_MODEL = 'glm-5.3'
+MINIMAX_MODEL = 'MiniMax-M3.1-Flash'
+GLM_MODEL = 'glm-5.4'
+# There is no GLM-5.4 Flash, so the Flash line stays on 5.3 (and
+# 'glm-5.3-flash-endpoint' is a running campaign arm).
 GLM_FLASH_MODEL = 'glm-5.3-flash'
-DEEPSEEK_MODEL = 'deepseek-v4'
-KIMI_MODEL = 'kimi-latest'
+DEEPSEEK_MODEL = 'deepseek-flash'
 MIMO_PRO_MODEL = 'mimo-v2.6-pro'
 MIMO_FLASH_MODEL = 'mimo-v2.6-flash'
+# Gemini 4 Neon, admitted at gate 5393 by Leo's ruling only on the Antigravity
+# plan sign-in, never the metered key. agy resolves this id with --effort to a
+# listed variant (gemini-4-neon-high): plans/antigravity-harness-probe-2026-12.md.
+GEMINI_NEON_MODEL = 'gemini-4-neon'
 
 
 def _mimo_base_url() -> str:
@@ -688,13 +811,17 @@ def _claude_endpoint_config(
 
     A blank *base_url* means the endpoint is unknown, so the bundle carries no
     credential: the key is never read, let alone sent to an unknown endpoint.
+
+    Each bundle is a vendor's official Anthropic-format endpoint, so the CLI
+    reaches it directly, not through ``shared.vllm_bridge`` (which forces
+    stream off and clamps max_tokens; task 9969).
     """
     auth_token = os.environ.get(auth_token_env, '') if base_url else ''
     if not base_url:
         logger.warning(
             "ν candidate %r has no base URL — ANTHROPIC_AUTH_TOKEN is left "
             "blank, so the shadow credential gate "
-            "(shadow_eval.py::candidate_has_credentials) skips it as "
+            "(shadow_open_policy.py::candidate_has_credentials) skips it as "
             "no_credentials and no key goes to an unknown endpoint.",
             name,
         )
@@ -710,7 +837,22 @@ def _claude_endpoint_config(
         env_overrides={
             'ANTHROPIC_BASE_URL': base_url,
             'ANTHROPIC_AUTH_TOKEN': auth_token,
+            **bridge_off_env(),
         },
+        endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+def _glm_endpoint_config() -> EvalConfig:
+    return _claude_endpoint_config(
+        'glm-5.4-endpoint', GLM_MODEL,
+        base_url=GLM_BASE_URL, auth_token_env=GLM_AUTH_TOKEN_ENV,
+    )
+
+
+def _mimo_endpoint_config(name: str, model: str) -> EvalConfig:
+    return _claude_endpoint_config(
+        name, model, base_url=_mimo_base_url(), auth_token_env=MIMO_AUTH_TOKEN_ENV,
     )
 
 
@@ -718,7 +860,7 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
     """Incumbents (native cloud Opus/Sonnet) + the non-incumbent endpoint bundles.
 
     Each non-incumbent bundle is a (harness, model) candidate — Claude Code
-    driving MiniMax M3 / GLM-5.3 / GLM-5.3-Flash / DeepSeek V4 / Kimi /
+    driving MiniMax M3.1 Flash / GLM-5.4 / GLM-5.3-Flash / DeepSeek V4.1 Flash /
     MiMo V2.6 Pro / MiMo V2.6 Flash via their official Anthropic-format
     endpoint (PRD C5). ADDITIVE to
     :func:`ofat_candidates`:
@@ -732,52 +874,51 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
     its provider's AUTH_TOKEN env var fresh rather than caching a stale/empty
     value from import time.
     """
-    mimo_base_url = _mimo_base_url()
     return [
         *_cloud_implementer_incumbents(),
         _claude_endpoint_config(
-            'minimax-m3-endpoint', MINIMAX_MODEL,
+            'minimax-m3.1-flash-endpoint', MINIMAX_MODEL,
             base_url=MINIMAX_BASE_URL, auth_token_env=MINIMAX_AUTH_TOKEN_ENV,
         ),
-        _claude_endpoint_config(
-            'glm-5.3-endpoint', GLM_MODEL,
-            base_url=GLM_BASE_URL, auth_token_env=GLM_AUTH_TOKEN_ENV,
-        ),
+        _glm_endpoint_config(),
         _claude_endpoint_config(
             'glm-5.3-flash-endpoint', GLM_FLASH_MODEL,
             base_url=GLM_BASE_URL, auth_token_env=GLM_AUTH_TOKEN_ENV,
         ),
+        # DEEPSEEK_MODEL is a floating alias (DeepSeek-V4.1-Flash-1017 on
+        # 2026-11-28), so the name pins the version and the cell's
+        # served_model detects a move (PRD decision 12).
         _claude_endpoint_config(
-            'deepseek-v4-endpoint', DEEPSEEK_MODEL,
+            'deepseek-v4.1-flash-endpoint', DEEPSEEK_MODEL,
             base_url=DEEPSEEK_BASE_URL, auth_token_env=DEEPSEEK_AUTH_TOKEN_ENV,
         ),
-        _claude_endpoint_config(
-            'kimi-endpoint', KIMI_MODEL,
-            base_url=KIMI_BASE_URL, auth_token_env=KIMI_AUTH_TOKEN_ENV,
-        ),
-        _claude_endpoint_config(
-            'mimo-v2.6-pro-endpoint', MIMO_PRO_MODEL,
-            base_url=mimo_base_url, auth_token_env=MIMO_AUTH_TOKEN_ENV,
-        ),
-        _claude_endpoint_config(
-            'mimo-v2.6-flash-endpoint', MIMO_FLASH_MODEL,
-            base_url=mimo_base_url, auth_token_env=MIMO_AUTH_TOKEN_ENV,
-        ),
+        _mimo_endpoint_config('mimo-v2.6-pro-endpoint', MIMO_PRO_MODEL),
+        _mimo_endpoint_config('mimo-v2.6-flash-endpoint', MIMO_FLASH_MODEL),
     ]
 
 
 @dataclass(frozen=True)
 class CandidateEndpointPrice:
-    """One candidate model's list rates (USD per 1M tokens) and how it is billed."""
+    """One candidate model's list rates (USD per 1M tokens) and how it is billed.
+
+    A None cache rate means the provider published none; resolve_cost_usd then
+    labels a cell carrying those tokens 'price_table_no_cache_rate'.
+    """
 
     input_per_1m: float
     output_per_1m: float
     cost_basis: CostBasis
+    cached_input_per_1m: float | None = None
+    cache_write_per_1m: float | None = None
 
     @property
     def imputed(self) -> bool:
         """The dollar figure is modelled, not measured: see CostBasis.imputes_dollars."""
         return self.cost_basis.imputes_dollars
+
+    def rates(self) -> dict[str, float]:
+        """The PriceEntry-shaped rates, omitting every unset cache rate."""
+        return price_fields(self)
 
 
 # List rates from the 2026-09-10 live market check (task 5384). Keyed EXACTLY
@@ -786,19 +927,42 @@ class CandidateEndpointPrice:
 # 'price_table' for a ν candidate rather than falling back to 'unpriced_proxy'.
 # GLM access is a GLM Coding Plan, so both GLM rows are SUBSCRIPTION: imputed.
 CANDIDATE_ENDPOINT_PRICES: dict[str, CandidateEndpointPrice] = {
-    # MiniMax's NATIVE list price; resellers (OpenRouter: 0.23/0.96) are
-    # deliberately not used.
-    MINIMAX_MODEL: CandidateEndpointPrice(0.30, 1.20, CostBasis.METERED),
-    GLM_MODEL: CandidateEndpointPrice(1.40, 4.40, CostBasis.SUBSCRIPTION),
+    # MiniMax's native list rate from the 2026-11-01 frontier check (task
+    # 8086), no long-context surcharge.
+    MINIMAX_MODEL: CandidateEndpointPrice(0.15, 0.60, CostBasis.METERED),
+    # GLM-5.4 rates from https://docs.z.ai/guides/overview/pricing, retrieved
+    # 2026-12-17: cached input $0.26 per 1M, cache storage limited-time free.
+    # No cache-write price is listed, so writes bill at the input rate.
+    GLM_MODEL: CandidateEndpointPrice(
+        1.40, 4.40, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.26, cache_write_per_1m=1.40,
+    ),
     # LIST price. The 50% promo (0.075/0.25) expired 2026-09-09 24:00 UTC+8;
-    # aggregator pages still quote it.
-    GLM_FLASH_MODEL: CandidateEndpointPrice(0.15, 0.50, CostBasis.SUBSCRIPTION),
-    DEEPSEEK_MODEL: CandidateEndpointPrice(0.28, 0.42, CostBasis.METERED),
-    KIMI_MODEL: CandidateEndpointPrice(0.60, 2.50, CostBasis.METERED),
+    # aggregator pages still quote it. Cache rates from
+    # https://docs.z.ai/guides/overview/pricing, retrieved 2026-11-15: cached
+    # input $0.03 per 1M; no cache-write price, so writes bill at input.
+    GLM_FLASH_MODEL: CandidateEndpointPrice(
+        0.15, 0.50, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.03, cache_write_per_1m=0.15,
+    ),
+    # PEAK rates from https://api-docs.deepseek.com/quick_start/pricing/,
+    # retrieved 2026-11-28, a conservative choice: peak is 01:00-04:00 and
+    # 06:00-10:00 UTC Mon-Fri, off-peak is exactly half, and no time-of-day
+    # billing is modelled, so an off-peak cell is over-stated 2x. No
+    # cache-write price is listed, so writes bill at the cache-miss input rate.
+    DEEPSEEK_MODEL: CandidateEndpointPrice(
+        0.30, 1.20, CostBasis.METERED, cached_input_per_1m=0.006, cache_write_per_1m=0.30,
+    ),
     # Imputed list prices from https://mimo.mi.com/docs/en-US/pricing, retrieved
     # 2026-10-31; the Token Plan bills credits (PRD decision 16).
     MIMO_PRO_MODEL: CandidateEndpointPrice(0.435, 0.87, CostBasis.SUBSCRIPTION),
     MIMO_FLASH_MODEL: CandidateEndpointPrice(0.14, 0.28, CostBasis.SUBSCRIPTION),
+    # Gemini 4 Neon's list rates from https://ai.google.dev/gemini-api/docs/pricing,
+    # retrieved 2026-12-17. Google caches implicitly only; cache writes bill at
+    # 1.25x input from 2027-01-12, and agy reports no cache-write class, so no
+    # cache-write rate is set. The Antigravity plan bills an opaque quota, not
+    # these dollars, so the cell's dollars are imputed (PRD decision 16).
+    GEMINI_NEON_MODEL: CandidateEndpointPrice(
+        3.00, 15.00, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.15,
+    ),
 }
 
 
@@ -813,15 +977,13 @@ def claude_endpoint_price_table() -> dict[str, dict[str, float]]:
     seed it manually — an existing ``config.prices`` entry still wins on
     conflict, so a manual seed remains a valid override.
 
-    Rates only: this projection feeds ``PriceEntry``. The cost-basis tag is
-    carried by ``CANDIDATE_ENDPOINT_PRICES`` itself, not by this table.
+    Rates only, with unset cache rates omitted: this projection feeds
+    ``PriceEntry``. The cost-basis tag is carried by
+    ``CANDIDATE_ENDPOINT_PRICES`` itself, not by this table.
     """
     return {
         **default_price_table(),
-        **{
-            model: {'input_per_1m': p.input_per_1m, 'output_per_1m': p.output_per_1m}
-            for model, p in CANDIDATE_ENDPOINT_PRICES.items()
-        },
+        **{model: p.rates() for model, p in CANDIDATE_ENDPOINT_PRICES.items()},
     }
 
 
@@ -833,23 +995,24 @@ def claude_endpoint_price_table() -> dict[str, dict[str, float]]:
 # dispatch an evaluate-only backend in every default `--matrix` run and
 # perturb the OFAT incumbent floor).
 #
-#   - codex: a three-arm price/capability ladder (Astra / Sol / Terra), effort
-#     held at 'xhigh' on every arm so only the model varies.
+#   - codex: a two-arm slate (Sol / Astra), effort held at 'xhigh' on every
+#     arm so only the model varies.
 #   - pi + Sonnet: harness-isolating control — same model+effort as the
 #     claude-sonnet-max incumbent, only the backend varies, isolating
 #     harness effect from model effect.
 
-# Codex model ids from the 2026-09-10 live market check (task 5384); list
-# prices live in config.py::_DEFAULT_PRICES.
-#   - Astra needs Codex CLI 0.153.0 or newer; reasoning effort high/xhigh/max.
+# Codex model ids from the 2026-12-17 frontier check (task 14532); list prices
+# live in config.py::_DEFAULT_PRICES.
 #   - Sol is the Rust implementer, evaluate-only (RUST CAUTION, PRD decision
 #     14 — Claude leads the only Rust-bearing public benchmarks and open-model
 #     Rust evidence is thin, so no architect-role variant and no production
-#     wiring). Its rate is promotional through at least 2026-11-21.
-#   - Terra is the mid-price control.
-CODEX_ASTRA_MODEL = 'gpt-6-astra'
-CODEX_SOL_MODEL = 'gpt-5.6-sol'
-CODEX_TERRA_MODEL = 'gpt-5.6-terra'
+#     wiring).
+#   - Astra is readmitted at gate 5393 as an implementer arm; Leo's reason is
+#     recorded in plans/live-shadow-eval-prd.md decision 12.
+# A candidate name embeds its model id and is never re-pointed:
+# plans/live-shadow-eval-prd.md decision 12.
+CODEX_SOL_MODEL = 'gpt-6.2-sol'
+CODEX_ASTRA_MODEL = 'gpt-6.3-astra'
 
 # Mirrors the claude-sonnet-max incumbent's model literal EXACTLY so the pi
 # vs claude delta attributes cleanly to harness effect rather than a model
@@ -860,25 +1023,78 @@ PI_CONTROL_MODEL = 'sonnet'
 
 
 def codex_pi_candidates() -> list[EvalConfig]:
-    """The ξ candidate bundles: the three-arm codex slate + the pi Sonnet control.
+    """The ξ candidate bundles: the two-arm codex slate + the pi Sonnet control.
 
     ADDITIVE, mirroring claude_endpoint_candidates() above: resolved by name
     via get_config_by_name, never added to EVAL_CONFIGS/ofat_candidates.
     """
     return [
         EvalConfig(
-            'codex-gpt6-astra', 'codex', CODEX_ASTRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+            'codex-gpt6.2-sol', 'codex', CODEX_SOL_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+            endpoint_kind=EndpointKind.VENDOR_CLOUD,
         ),
-        EvalConfig(
-            'codex-gpt5.6-sol', 'codex', CODEX_SOL_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
-        ),
-        EvalConfig(
-            'codex-gpt5.6-terra', 'codex', CODEX_TERRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
-        ),
+        _codex_astra_config(),
         # effort 'max' matches the claude-sonnet-max incumbent exactly (and is
         # a valid _pi_thinking level) — model+effort held constant, backend
         # varied, so any quality/cost delta attributes to harness effect.
         EvalConfig(
             'pi-sonnet-control', 'pi', PI_CONTROL_MODEL, 'max', role=RoleUnderTest.IMPLEMENTER,
         ),
+    ]
+
+
+def _codex_astra_config() -> EvalConfig:
+    return EvalConfig(
+        'codex-gpt6.3-astra', 'codex', CODEX_ASTRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+        endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+def _glm_zcode_config(endpoint: EvalConfig | None = None) -> EvalConfig:
+    """GLM-5.4 on ZCode, built from *endpoint*, its endpoint control, when the caller already holds it."""
+    return replace(endpoint or _glm_endpoint_config(), name='glm-5.4-zcode', backend='zcode')
+
+
+def zcode_candidates() -> list[EvalConfig]:
+    """GLM-5.4 on ZCode, its official harness; glm-5.4-endpoint is its mandatory paired control."""
+    return [_glm_zcode_config()]
+
+
+def mimo_code_candidates() -> list[EvalConfig]:
+    """MiMo V2.6 Pro and Flash on MiMo Code, their official harness; each '-endpoint' bundle is its mandatory paired control."""
+    return [
+        replace(_mimo_endpoint_config(f'{stem}-endpoint', model), name=f'{stem}-mimocode', backend='mimo')
+        for stem, model in (('mimo-v2.6-pro', MIMO_PRO_MODEL), ('mimo-v2.6-flash', MIMO_FLASH_MODEL))
+    ]
+
+
+def antigravity_candidates() -> list[EvalConfig]:
+    """Gemini 4 Neon on the Antigravity CLI (agy), signed in to the Antigravity plan.
+
+    No Claude-harness control exists: Google serves no Anthropic-format
+    endpoint, so the arm is compared with production only (PRD decision 15).
+    The sign-in, not an env credential, is what the open policy checks
+    (shadow_open_policy.py::candidate_has_credentials).
+    """
+    return [_gemini_neon_config()]
+
+
+def _gemini_neon_config() -> EvalConfig:
+    return EvalConfig(
+        'gemini-4-neon-high-antigravity', 'gemini', GEMINI_NEON_MODEL, 'high',
+        role=RoleUnderTest.IMPLEMENTER, endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+def antigravity_plan_models() -> frozenset[str]:
+    """The models an Antigravity-plan sign-in buys: they bill the plan's quota, never credits."""
+    return frozenset(c.model for c in antigravity_candidates())
+
+
+def vendor_architect_candidates() -> list[EvalConfig]:
+    """The non-Claude architect arms Leo ruled in at gate 5393, each its implementer sibling at role architect and never in ofat_candidates."""
+    glm = _glm_endpoint_config()
+    return [
+        replace(sibling, name=f'architect-{sibling.name}', role=RoleUnderTest.ARCHITECT)
+        for sibling in (_codex_astra_config(), glm, _glm_zcode_config(glm), _gemini_neon_config())
     ]

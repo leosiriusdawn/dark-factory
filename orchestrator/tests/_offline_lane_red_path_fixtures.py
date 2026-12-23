@@ -3,8 +3,8 @@
 ``RedPathLane`` owns a real ``OfflineLaneWorker`` over a seeded tmp repo whose
 ``lane/`` fixture project is the command's cwd, a stub ``pytest`` on PATH that
 plays back one scripted ``Run`` per launch, the production typed task client over a
-stateful stand-in for fused-memory's task tools, a real escalation queue and an
-injected clock.  The worker is stepped through its public surface only: ``on_post_merge``
+stateful stand-in for fused-memory's task tools, a real escalation queue, an
+injected clock and a scripted host-pressure meter.  The worker is stepped through its public surface only: ``on_post_merge``
 then ``run`` as a background task, which ends when the worker reads main's head
 once more than the drive allowed (``MeteredGitOps``).
 """
@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import sys
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -80,6 +81,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
 )
 from orchestrator.offline_lane_runs import RUN_ALL_INFRA_SCRIPT, RUN_OFFLINE_DEEP_SCRIPT
+from orchestrator.offline_lane_starvation import HostStallSnapshot
 from orchestrator.scheduler import Scheduler
 
 A = 'tests/test_a.py::test_one'
@@ -94,13 +96,6 @@ LANE_COMMAND = LaneCommand(name='lane-fixture', command='pytest -m integration t
 OPAQUE_COMMAND = LaneCommand(name='lane-opaque', command='lane-suite tests', cwd=FIXTURE_DIR)
 #: The lane command declaring an outage probe; ``lane-probe`` plays back the stub's scripted ``ProbeAnswer``s.
 PROBED_COMMAND = LANE_COMMAND.model_copy(update={'outage_probe': 'lane-probe'})
-
-
-def probed_command(timeout_secs: int | None = None) -> LaneCommand:
-    """``PROBED_COMMAND``, its probe bounded at *timeout_secs* where given."""
-    if timeout_secs is None:
-        return PROBED_COMMAND
-    return PROBED_COMMAND.model_copy(update={'outage_probe_timeout_secs': timeout_secs})
 
 
 #: The junit resolver maps a report's classnames to node ids only through module files that exist under the cwd.
@@ -159,7 +154,8 @@ class Run:
     """One scripted sub-run of the stub: what it prints, reports in junit, and how it ends.
 
     ``exit`` defaults to 1 when any test failed or errored, else 0; ``signal`` kills
-    the stub with that signal after its output is flushed.
+    the stub with that signal after its output is flushed.  ``writes`` maps a path
+    relative to the stub's cwd to the text it writes there before printing anything.
     """
 
     failed: Mapping[str, str] = field(default_factory=dict)
@@ -171,6 +167,7 @@ class Run:
     complete: bool = True
     exit: int | None = None
     signal: int | None = None
+    writes: Mapping[str, str] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         red = bool(self.failed or self.errors)
@@ -184,6 +181,7 @@ class Run:
             'complete': self.complete,
             'exit': int(red) if self.exit is None else self.exit,
             'signal': None if self.signal is None else int(self.signal),
+            'writes': dict(self.writes),
         }
 
 
@@ -203,7 +201,7 @@ RUNS = Path(CTL, 'runs.json')
 INVOCATIONS = Path(CTL, 'invocations.jsonl')
 GREEN = {
     'failed': [], 'errors': [], 'passed': [], 'skipped': [], 'printed': [],
-    'junit': True, 'complete': True, 'exit': 0, 'signal': None,
+    'junit': True, 'complete': True, 'exit': 0, 'signal': None, 'writes': {},
 }
 
 
@@ -267,6 +265,10 @@ def main():
     with INVOCATIONS.open('a') as log:
         log.write(json.dumps({'program': Path(sys.argv[0]).name, 'argv': argv, 'cwd': os.getcwd()}) + '\n')
     run = pop_run()
+    for relative, text in run['writes'].items():
+        written = Path(relative)
+        written.parent.mkdir(parents=True, exist_ok=True)
+        written.write_text(text)
     for line in run['printed']:
         print(line)
     for node, line in run['failed']:
@@ -731,6 +733,62 @@ async def sync_storm_window(scratch_root: Path) -> None:
     raise AssertionError(f'the merge gate storm window did not fire within {STORM_SYNC_BOUND} suppressions')
 
 
+class ScriptedPressure:
+    """The lane's pressure meter: each sub-run, in launch order, reads the next of *cpu_some_percents*, then 0.
+
+    A launch reads its meter just before its spawn and again after its end, so the
+    readings pair up; each pair spans ``WINDOW_SECS`` of virtual time.  No reading
+    comes from the live host.
+    """
+
+    WINDOW_SECS = 100.0
+
+    def __init__(self, cpu_some_percents: Sequence[float] = ()) -> None:
+        self._percents = list(cpu_some_percents)
+        self._at_secs = 0.0
+        self._cpu_some_us = 0
+        self._window_open = False
+
+    def __call__(self) -> HostStallSnapshot:
+        if self._window_open:
+            percent = self._percents.pop(0) if self._percents else 0.0
+            self._at_secs += self.WINDOW_SECS
+            self._cpu_some_us += round(percent * self.WINDOW_SECS * 10_000)
+        self._window_open = not self._window_open
+        return HostStallSnapshot(at_secs=self._at_secs, cpu_some_us=self._cpu_some_us, io_some_us=0)
+
+
+@contextlib.contextmanager
+def stall_episode_saves() -> Iterator[asyncio.Event]:
+    """Inside, an episode save stalls on its executor thread until the context exits, then raises ``OSError``.
+
+    Enter it on the loop's thread.  The yielded event is set, through the loop, when a save
+    is attempted.  A drive held until then stops the worker with that save still in flight,
+    as a restart would.  A save made on the loop's own thread would freeze the loop, so it
+    raises ``AssertionError`` at once instead.
+    """
+    attempted = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    released = threading.Event()
+
+    def stalled_save(store: EpisodeStore, record: CommandRecord) -> None:
+        if threading.get_ident() == loop_thread:
+            raise AssertionError(
+                'stall_episode_saves: a save on the loop thread would deadlock the loop; saves must run off-loop',
+            )
+        loop.call_soon_threadsafe(attempted.set)
+        released.wait()
+        raise OSError(f'the test refuses to save the episodes of {record.command}')
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(EpisodeStore, 'save', stalled_save)
+        try:
+            yield attempted
+        finally:
+            released.set()
+
+
 class RedPathLane:
     """One real offline-lane worker over a seeded repo, a stub test runner, a fake task store, a real queue and a fake clock."""
 
@@ -746,6 +804,8 @@ class RedPathLane:
         command_name: str,
         lock_path: Path,
         hooks: Sequence[PassOutcomeHook],
+        stopping: bool = False,
+        pressure: Sequence[float] = (),
     ) -> None:
         self.config = config
         self.git = git_ops
@@ -756,6 +816,8 @@ class RedPathLane:
         self.command_name = command_name
         self.lock_path = lock_path
         self.hooks = tuple(hooks)
+        self.stopping = stopping
+        self.pressure_meter = ScriptedPressure(pressure)
         self.advances = 0
         self.worker = self.build_worker()
 
@@ -769,8 +831,14 @@ class RedPathLane:
         git_overrides: Mapping[str, Any] | None = None,
         hooks: Sequence[PassOutcomeHook] = (),
         legacy: LegacyLeg | None = None,
+        stopping: bool = False,
+        pressure: Sequence[float] = (),
     ) -> RedPathLane:
-        """A lane running *command*, or with *legacy* only that legacy leg, whose script is committed to main."""
+        """A lane running *command*, or with *legacy* only that legacy leg, whose script is committed to main.
+
+        *stopping* is what the worker's stop predicate answers, as the harness's drain flag would.
+        *pressure* is each sub-run's host CPU-some percent, in launch order; later sub-runs read 0.
+        """
         repo = seed_repo(tmp_path / 'repo', LANE_SEED)
         stub = LaneStub(tmp_path / 'stub')
         stub.put_on_path(monkeypatch)
@@ -795,6 +863,8 @@ class RedPathLane:
             command_name=command_name,
             lock_path=tmp_path / 'offline_lane.lock',
             hooks=hooks,
+            stopping=stopping,
+            pressure=pressure,
         )
 
     @property
@@ -812,23 +882,6 @@ class RedPathLane:
         """A process restart: a fresh worker, holding nothing in memory, over the same stores, git, queue and clock."""
         self.worker = self.build_worker()
 
-    @contextlib.contextmanager
-    def fail_episode_saves(self) -> Iterator[asyncio.Event]:
-        """Inside, every episode save raises ``OSError``; the yielded event is set when one is attempted.
-
-        The engine saves off the loop, so the event is set through the loop.
-        """
-        attempted = asyncio.Event()
-        loop = asyncio.get_running_loop()
-
-        def refused_save(store: EpisodeStore, record: CommandRecord) -> None:
-            loop.call_soon_threadsafe(attempted.set)
-            raise OSError(f'the test refuses to save the episodes of {record.command}')
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(EpisodeStore, 'save', refused_save)
-            yield attempted
-
     def build_worker(self) -> OfflineLaneWorker:
         return OfflineLaneWorker(
             self.git,
@@ -838,6 +891,8 @@ class RedPathLane:
             escalation_queue=self.queue,
             pass_outcome_hooks=self.hooks,
             now=self.clock,
+            stopping=lambda: self.stopping,
+            pressure_meter=self.pressure_meter,
         )
 
     async def head(self) -> str:

@@ -56,26 +56,34 @@ import sys
 from pathlib import Path
 
 import pytest
+from _exit_table import never_clean, render_exit_table
+from cli_help_output import help_output
 from scan_plan_decision_pairing import (
     _WORKTREES_DIR,
     DEFAULT_ROOT,
+    EXIT_MEANINGS,
     SKIP_UNDECODABLE,
+    PairingExit,
     PairingRecord,
     SkippedFile,
     TreeScan,
     _default_root,
     format_json,
     format_report,
+    main,
     scan_plan_file,
     scan_tree,
 )
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# Resolvable only AFTER the import above: the scanner module carries the
-# shared/src bootstrap (its lines 94-101), and this file deliberately reaches
-# through it rather than re-spelling that path. ``detect`` is imported for ONE
+# Resolvable only AFTER the import above: importing the scanner binds this
+# checkout through ``_checkout``, and this file deliberately reaches through
+# that binding rather than re-spelling the path. ``detect`` is imported for ONE
 # purpose — the non-circular control asserting the self-name specimen is
 # invisible to the BLANKET predicate — never as the thing under test.
-from shared.toolcall_markup import detect  # noqa: E402
+from shared.toolcall_markup import detect
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Specimens, paraphrased from live victim plans (task ids named per specimen).
@@ -1190,3 +1198,47 @@ class TestUndecodablePlan:
             f'the CLI read a file in the ambient locale encoding:\n{result.stderr}'
         )
         assert 'EncodingWarning' not in result.stderr, result.stderr
+
+
+class TestExitLadder:
+    """The scanner's own exit ladder, PairingExit, and the --help table it renders.
+
+    In-process, through the public main(); the subprocess cases in TestCli keep
+    their literal returncode asserts, the integers --help promises an operator.
+    """
+
+    def test_values_and_names_are_the_frozen_contract(self):
+        assert [m.value for m in PairingExit] == [0, 1, 2, 3]
+        assert [m.name for m in PairingExit] == ['RAN', 'HIT', 'USAGE', 'BELOW_FLOOR']
+
+    def test_meanings_cover_every_member(self):
+        assert set(EXIT_MEANINGS) == set(PairingExit)
+
+    def test_meanings_are_read_only(self):
+        assert not hasattr(EXIT_MEANINGS, '__setitem__')
+
+    def test_below_floor_meaning_carries_the_never_clean_clause(self):
+        assert never_clean(PairingExit.BELOW_FLOOR) in EXIT_MEANINGS[PairingExit.BELOW_FLOOR]
+
+    def test_main_returns_below_floor_when_nothing_was_read(self, tmp_path, capsys):
+        root = tmp_path / 'empty'
+        root.mkdir()
+
+        assert main(['--root', str(root), '--require-scanned', '1']) is PairingExit.BELOW_FLOOR
+
+    def test_main_returns_hit_for_a_mispaired_plan_under_fail_on_hit(self, tmp_path, capsys):
+        root = tmp_path / 'task-meta'
+        write_plan(root, '10', [MISPAIRED_ENTRY])
+
+        assert main(['--root', str(root), '--fail-on-hit']) is PairingExit.HIT
+
+    def test_main_returns_ran_for_a_clean_sweep(self, tmp_path, capsys):
+        root = tmp_path / 'task-meta'
+        write_plan(root, '10', [CLEAN_ENTRY])
+
+        assert main(['--root', str(root), '--fail-on-hit']) is PairingExit.RAN
+
+    def test_help_shows_the_rendered_exit_table(self, monkeypatch, capsys):
+        out = help_output(main, monkeypatch, capsys)
+
+        assert render_exit_table(EXIT_MEANINGS) in out

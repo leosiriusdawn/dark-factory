@@ -49,6 +49,8 @@ class _IdleJumpSelector(selectors.DefaultSelector):
 
 
 class _VirtualClockLoop(asyncio.SelectorEventLoop):
+    clock_is_virtual = True  # read by df_pytest_cost_class.py::loop_clock_is_virtual: a sleep here costs no wall time
+
     def __init__(self) -> None:
         self._clock = _VirtualClock()
         super().__init__(selector=_IdleJumpSelector(self._clock))

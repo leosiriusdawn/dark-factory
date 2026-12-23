@@ -29,15 +29,21 @@ Three tests, deliberately split (see the plan's design decision):
   by ``test_the_exempt_set_is_exactly_the_known_defective_fixtures``.
 * Test B materializes the real diff through the production helper
   ``snapshots.get_diff_between_commits`` — the PRD's named user-observable
-  signal — and SKIPS with an explicit reason when the fixture's checkout or a
-  SHA is absent on this machine. Splitting keeps Test A's pin unconditional;
-  a single combined test would be vacuously skipped wherever the reify
-  checkout is missing.
+  signal. Splitting keeps Test A's pin unconditional; a single combined test
+  would be vacuously skipped wherever the reify checkout is missing.
 * Test C pins ACCURACY, which A and B leave open: both accept invented numbers,
   so it re-derives each declared ``diff_stat`` through the production
   ``task_sampler.capture_reference`` and asserts equality. It shares B's
   resolution and skip discipline through ``_resolve_or_skip`` — one definition,
   so a later change to that discipline cannot weaken only one of them.
+
+Tests B and C read the checkouts the fixtures name by absolute path, including
+other projects' checkouts and refs only the operator's clone carries
+(``evals/df_task_*``). That makes them ``host`` class
+(``docs/test-cost-classes.md``): no gate runs them, and the
+``cost-class-off-gate-orchestrator`` offline-lane entry does. They still SKIP
+with an explicit reason when a checkout or a SHA is absent, for a lane machine
+that lacks one.
 
 Follows test_eval_diff_threading.py's convention (drive async entrypoints with
 ``asyncio.run``, no pytest-asyncio marker) and reuses test_eval_recovery.py's
@@ -55,6 +61,8 @@ from pathlib import Path
 import pytest
 
 from orchestrator.evals import runner, snapshots, task_sampler
+
+pytestmark = pytest.mark.medium
 
 TASKS_DIR = Path(runner.__file__).parent / 'tasks'
 
@@ -124,6 +132,19 @@ def _commit_exists(project_root: Path, sha: str) -> bool:
     ).returncode == 0
 
 
+def _checkout_of(declared_root: Path) -> Path:
+    """*declared_root*, or this checkout when that is absent and names Dark Factory.
+
+    The fixtures name the operator's checkout by absolute path. A Dark Factory
+    fixture's commits are in every Dark Factory clone, so on a machine with no
+    checkout at that path the one running this suite stands in; another
+    project's fixture keeps its own path and skips honestly where it is absent.
+    """
+    if declared_root.exists() or task_sampler.repo_of_project(declared_root.name) != 'df':
+        return declared_root
+    return runner._find_repo_root(TASKS_DIR)
+
+
 def _resolve_or_skip(name: str) -> tuple[Path, str, str]:
     """Resolve a fixture's ``(project_root, pre SHA, reference SHA)``, or SKIP.
 
@@ -139,7 +160,7 @@ def _resolve_or_skip(name: str) -> tuple[Path, str, str]:
     silent skip would be the same class of defect this suite exists to remove.
     """
     raw = _raw(name)
-    project_root = Path(raw['project_root'])
+    project_root = _checkout_of(Path(raw['project_root']))
     if not project_root.exists():
         pytest.skip(
             f'{name}: checkout {project_root} is absent on this machine'
@@ -254,6 +275,7 @@ def test_the_exempt_set_is_exactly_the_known_defective_fixtures() -> None:
         )
 
 
+@pytest.mark.host
 @pytest.mark.parametrize('name', _WITH_REFERENCE)
 def test_backfilled_fixture_reference_diff_materializes(name: str) -> None:
     """Every declared reference produces a real, non-empty diff.
@@ -279,6 +301,7 @@ def test_backfilled_fixture_reference_diff_materializes(name: str) -> None:
     )
 
 
+@pytest.mark.host
 @pytest.mark.parametrize('name', _WITH_REFERENCE)
 def test_declared_diff_stat_matches_the_landed_diff(name: str) -> None:
     """Every declared ``diff_stat`` is the stat the landed diff actually has.

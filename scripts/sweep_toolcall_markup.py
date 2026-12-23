@@ -45,13 +45,9 @@ task 5283. Read the REPORT, not only the status::
 
 * **"Is there DEAD-LANE WORK PENDING?"** — the EXIT CODE. :data:`EXIT_CLEAN`
   when nothing actionable remains, :data:`EXIT_REPAIRABLE_REMAINS` when some
-  does. NOTHING observed about a REFUSED file feeds it (see
-  :meth:`Summary.exit_code`) — not ``skipped``, not
-  :attr:`Summary.skipped_with_markup`, and not
-  :attr:`Summary.skipped_did_not_converge` — so a file this sweep refuses to
-  write can never redden the status. That is a property of the counters, not of
-  the scan: since the scan now runs BEFORE the gates it sees those files, and
-  each refused observation is banked into a report-only counter of its own.
+  does. Nothing observed about a refused file feeds the status, so a file this
+  sweep refuses to write can never redden it; the rule is stated once, at
+  :meth:`Summary.with_file`.
 * **"Is it STILL HAPPENING?"** — ``strings_detected``,
   :attr:`Summary.skipped_with_markup` and
   :attr:`Summary.skipped_did_not_converge`. Every LOADED target is scanned,
@@ -96,11 +92,13 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import enum
 import json
 import os
 import stat
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -151,14 +149,18 @@ __all__ = [
     'RESIDUE_LEAK',
     'RESIDUE_QUOTED_ONLY',
     'TERMINAL_STATUSES',
+    'FileVerdict',
+    'Landing',
     'LoadedDocument',
     'Outcome',
     'Refusal',
     'Repair',
     'ResolvedTarget',
+    'Rewrite',
     'Summary',
     'Target',
     'WriteFailure',
+    'classify_file',
     'dedupe_by_realpath',
     'detect',
     'discover_targets',
@@ -377,7 +379,7 @@ class Refusal(NamedTuple):
     """A target this sweep declines to write, and why.
 
     Returned as a VALUE, never raised-and-swallowed. ``scripts`` is inside
-    ``shared/tests/silent_fallthrough_scan.py``'s ``SCOPE_ROOTS``, so a broad
+    ``tests/repo_guards/silent_fallthrough_scan.py``'s ``SCOPE_ROOTS``, so a broad
     ``except Exception`` funnelling into a default would trip the ratchet — and
     would also discard the reason a human needs in order to adjudicate the
     refusal. Every refusal reaches the report.
@@ -597,7 +599,9 @@ ACTION_DID_NOT_CONVERGE = 'did-not-converge'
 #: recovered value now blocks — WITHOUT restoring the old premise: a quoted
 #: closer still repairs, which is 4502's whole carve-out. So a second round is
 #: reachable in principle, and :func:`repair_document`'s loop is load-bearing
-#: rather than merely structural.
+#: rather than merely structural. Task **5639** made the opener refusal uniform,
+#: closer or no closer, and still did not restore the premise: a quoted closer
+#: still repairs, so a second round stays reachable.
 #:
 #: WHAT JUSTIFIES THE SMALL CEILING is the round count actually recorded for
 #: both live corpora: every document converges in one round, a second yielding
@@ -881,17 +885,12 @@ def repair_document(obj: Any) -> tuple[Any, list[Outcome]]:
 
     The walk repeats until a pass changes nothing, bounded by
     :data:`_MAX_REPAIR_ROUNDS`. The loop exists because a recovered value is a
-    verbatim substring of the corrupted tail and can therefore itself carry
-    markup — the nested double-leak class cancelled task 3654 identified.
-    Landing such a value in a hole and stopping would leave a repairable string
-    behind and break the binding "a second run reports 0" invariant.
-
-    A SECOND ROUND IS REACHABLE IN PRINCIPLE, which is what makes this loop
-    LOAD-BEARING rather than merely structural: two widenings of ``repair()``
-    have landed (tasks **4502** and **5620**) and neither restored the premise
-    this paragraph used to rest on. No document in either live corpus has been
-    OBSERVED to need a second round — a different claim, and a weaker one. See
-    :data:`_MAX_REPAIR_ROUNDS`, where both are stated once.
+    verbatim substring of the corrupted tail and may itself QUOTE a closing tag
+    (task 4502's carve-out). Round one lands such a value in its hole still
+    tripping detect(), and only a later round can refuse it, so stopping after
+    one pass would leave that residue unreported. Why a second round is
+    reachable, and what the live corpora have actually been observed to need,
+    are stated once at :data:`_MAX_REPAIR_ROUNDS`.
 
     Exceeding the bound is reported LOUDLY as a
     :data:`ACTION_DID_NOT_CONVERGE` outcome naming the path that was still
@@ -902,14 +901,15 @@ def repair_document(obj: Any) -> tuple[Any, list[Outcome]]:
     would matter.
 
     LOUDLY means all the way to the operator, not merely into this return
-    value: :func:`run_sweep` counts it into ``Summary.did_not_converge``,
-    :func:`main` prints it, and it forces :data:`EXIT_DID_NOT_CONVERGE`. The
-    outcome has never been OBSERVED on either live corpus, which is precisely
-    why the wiring has to exist BEFORE something makes it reachable — a
-    tripwire connected to nothing is not a tripwire. Never observed is all it
-    is: unreachability was never a guarantee from B5, and that correction is
-    written once, at :data:`_MAX_REPAIR_ROUNDS`.
-    """  # noqa: D205
+    value: :meth:`Summary.with_file` counts it into ``did_not_converge`` (or
+    ``skipped_did_not_converge`` for a refused file), :func:`main` prints it,
+    and it forces :data:`EXIT_DID_NOT_CONVERGE`. The outcome has never been
+    OBSERVED on either live corpus, which is precisely why the wiring has to
+    exist BEFORE something makes it reachable — a tripwire connected to
+    nothing is not a tripwire. Never observed is all it is: unreachability was
+    never a guarantee from B5, and that correction is written once, at
+    :data:`_MAX_REPAIR_ROUNDS`.
+    """
     # The two outcome classes accumulate DIFFERENTLY across rounds, because
     # they mean different things:
     #
@@ -923,8 +923,8 @@ def repair_document(obj: Any) -> tuple[Any, list[Outcome]]:
     # Extending both (the original blanket `outcomes.extend`) emitted every
     # refusal once per round. That is a corrupted report rather than a cosmetic
     # defect: the residue counts ARE the human-adjudication queue this sweep
-    # exists to produce. It also broke the diff-stability run_sweep's docstring
-    # claims — a document mixing repairs with refusals loops twice on run 1 and
+    # exists to produce. It also broke the report's run-to-run diff stability
+    # — a document mixing repairs with refusals loops twice on run 1 and
     # once on run 2, so an operator diffing the runs saw residue DROP with no
     # repair to explain it, reading as if unrepairable residue had been
     # silently fixed.
@@ -934,8 +934,8 @@ def repair_document(obj: Any) -> tuple[Any, list[Outcome]]:
     # DISTINCT refusals that happen to collide on a path across rounds —
     # whereas replacement is exact. Replacement also preserves the case that
     # motivates the loop existing at all: a refusal that only becomes VISIBLE
-    # in a later round (the nested double-leak residue, refusable only once
-    # round 1 has landed it in its hole) is reported, where a naive "keep only
+    # in a later round (a recovered value that quotes a closer, refusable only
+    # once round 1 has landed it in its hole) is reported, where a naive "keep only
     # round 1" correction would drop it.
     #
     # The partition is exhaustive: the walk emits ONLY ACTION_REPAIRED and
@@ -1026,7 +1026,7 @@ def load_target(target: Target) -> LoadedDocument | Refusal:
     Error handling is NARROW by construction — only ``OSError``,
     ``UnicodeDecodeError`` and ``json.JSONDecodeError`` are caught, each
     recorded with a reason and returned as a value. ``scripts`` is inside
-    ``shared/tests/silent_fallthrough_scan.py``'s ``SCOPE_ROOTS``, so a broad
+    ``tests/repo_guards/silent_fallthrough_scan.py``'s ``SCOPE_ROOTS``, so a broad
     ``except Exception`` funnelling into a default would trip the ratchet; more
     to the point, it would swallow a genuine bug in the repairer as though it
     were a malformed file.
@@ -1275,6 +1275,166 @@ def has_leak_signature(value: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Classifying one target — pure: it reads and resolves, and never writes.
+# ---------------------------------------------------------------------------
+
+
+class Rewrite(NamedTuple):
+    """A repair the sweep is cleared to land on one file."""
+
+    target: ResolvedTarget
+    #: The bytes the repair was computed from — what :func:`write_repaired`
+    #: checks the file still holds before it swaps.
+    raw: str
+    new_obj: Any
+
+    def diff(self) -> str:
+        """The unified diff this rewrite would make, in the file's own format."""
+        payload = serialize_like(self.raw, self.new_obj)
+        return ''.join(difflib.unified_diff(
+            self.raw.splitlines(keepends=True),
+            payload.splitlines(keepends=True),
+            fromfile=str(self.target.path),
+            tofile=str(self.target.path) + ' (repaired)',
+        ))
+
+
+@dataclass(frozen=True)
+class FileVerdict:
+    """What one target contributes to a run, decided before anything is written.
+
+    Consumed once, by :meth:`Summary.with_file`.
+    """
+
+    #: The gate that refused the file, at load or at write; ``None`` when the
+    #: sweep may write it.
+    refusal_reason: str | None
+    strings_detected: int = 0
+    leak_unrepaired: int = 0
+    quoted_only: int = 0
+    repairs: int = 0
+    stalls: int = 0
+    #: Present exactly when the file is writable AND has repairs. Whatever this
+    #: holds is what gets written, so a refused verdict must never carry one.
+    rewrite: Rewrite | None = None
+
+    def __post_init__(self) -> None:
+        if (self.rewrite is not None) != (
+            self.refusal_reason is None and self.repairs > 0
+        ):
+            raise ValueError(
+                'FileVerdict invariant violated: a rewrite is present if and only '
+                'if refusal_reason is None and repairs > 0; got '
+                f'refusal_reason={self.refusal_reason!r}, repairs={self.repairs!r}, '
+                f'rewrite={"present" if self.rewrite is not None else "None"}'
+            )
+
+    @classmethod
+    def from_counts(
+        cls,
+        refusal_reason: str | None,
+        counts: _OutcomeCounts,
+        rewrite: Rewrite | None = None,
+    ) -> FileVerdict:
+        """The one place a scanned document's tally becomes a verdict.
+
+        Every count is passed by keyword, so pyright checks each name against
+        both :class:`_OutcomeCounts` and this class; a field renamed or added
+        on one side alone is a type error here, not a runtime TypeError.
+        """
+        return cls(
+            refusal_reason=refusal_reason,
+            strings_detected=counts.strings_detected,
+            leak_unrepaired=counts.leak_unrepaired,
+            quoted_only=counts.quoted_only,
+            repairs=counts.repairs,
+            stalls=counts.stalls,
+            rewrite=rewrite,
+        )
+
+    def diff(self) -> str:
+        """The rewrite's unified diff, or ``''`` when there is nothing to land."""
+        return self.rewrite.diff() if self.rewrite is not None else ''
+
+
+class _OutcomeCounts(NamedTuple):
+    """One document's outcomes, tallied into the :class:`FileVerdict` counts."""
+
+    strings_detected: int
+    leak_unrepaired: int
+    quoted_only: int
+    repairs: int
+    stalls: int
+
+
+def _count_outcomes(outcomes: list[Outcome]) -> _OutcomeCounts:
+    """Tally *outcomes*: one flagged string per REPAIRED or REFUSED outcome."""
+    detected = leaks = quotes = repairs = stalls = 0
+    for outcome in outcomes:
+        if outcome.action == ACTION_REPAIRED:
+            detected += 1
+            repairs += 1
+        elif outcome.action == ACTION_REFUSED:
+            detected += 1
+            if outcome.residue == RESIDUE_LEAK:
+                leaks += 1
+            else:
+                quotes += 1
+        elif outcome.action == ACTION_DID_NOT_CONVERGE:
+            # Deliberately NOT counted into strings_detected: it is a
+            # loop-bound event, not a flagged string, and folding it in would
+            # corrupt the one-outcome-per-string arithmetic the residue
+            # counters rest on.
+            stalls += 1
+    return _OutcomeCounts(
+        strings_detected=detected,
+        leak_unrepaired=leaks,
+        quoted_only=quotes,
+        repairs=repairs,
+        stalls=stalls,
+    )
+
+
+def _write_gate(
+    target: Target, root: Path | str, loaded: LoadedDocument
+) -> ResolvedTarget | Refusal:
+    """Both write gates as one: the write-target resolution, then round-trip."""
+    resolved = resolve_write_target(target, root)
+    if isinstance(resolved, Refusal):
+        return resolved
+    if not round_trips(loaded.raw, loaded.obj):
+        return Refusal(
+            path=target.path, lane=target.lane, reason=REASON_FORMAT_NOT_REPRODUCIBLE
+        )
+    return resolved
+
+
+def classify_file(target: Target, root: Path | str) -> FileVerdict:
+    """Decide what *target* contributes to a run. Reads and resolves; never writes.
+
+    Order: LOAD, then SCAN, then the write gates. A load refusal is never
+    scanned (nothing can be scanned that cannot be loaded), so its verdict
+    carries zero counts. Every LOADED file is scanned, including one a write
+    gate then refuses, so the report sees corruption under a live lane (task
+    5283). Scanning first is safe because :func:`repair_document` is
+    non-mutating: it changes what is counted and never what is written.
+    """
+    loaded = load_target(target)
+    if isinstance(loaded, Refusal):
+        return FileVerdict(refusal_reason=loaded.reason)
+
+    new_obj, outcomes = repair_document(loaded.obj)
+    counts = _count_outcomes(outcomes)
+
+    gate = _write_gate(target, root, loaded)
+    if isinstance(gate, Refusal):
+        return FileVerdict.from_counts(gate.reason, counts)
+
+    rewrite = Rewrite(gate, loaded.raw, new_obj) if counts.repairs else None
+    return FileVerdict.from_counts(None, counts, rewrite)
+
+
+# ---------------------------------------------------------------------------
 # The CLI.
 # ---------------------------------------------------------------------------
 
@@ -1292,6 +1452,19 @@ EXIT_WRITE_FAILED = 2
 EXIT_DID_NOT_CONVERGE = 3
 
 _LANE_CHOICES = (LANE_ESCALATIONS, LANE_PLANS, LANE_META_PLANS, 'all')
+
+
+class Landing(enum.Enum):
+    """What became of a verdict's rewrite."""
+
+    #: Refused, or nothing to repair.
+    NO_REWRITE = 'no-rewrite'
+    #: Dry run: the rewrite would land.
+    PENDING = 'pending'
+    #: ``--apply``: the rewrite is on disk.
+    WRITTEN = 'written'
+    #: ``--apply``: :func:`write_repaired` returned a :class:`WriteFailure`.
+    WRITE_FAILED = 'write-failed'
 
 
 class Summary(NamedTuple):
@@ -1314,26 +1487,92 @@ class Summary(NamedTuple):
     repaired_not_written: int = 0
     #: Documents that were still changing when the round bound ran out.
     did_not_converge: int = 0
-    #: Files a write gate refused that WERE carrying repairable markup. This is
-    #: what makes "not looked at" distinguishable from "clean": a corrupt plan
-    #: under a live lane and a clean one used to produce the same report.
-    #: Deliberately NOT read by :meth:`exit_code` — the status answers "is
-    #: there DEAD-lane work pending", and this counter answers "is it still
-    #: happening". Defaulted and trailing, so every positional construction
-    #: keeps working.
+    #: Files a write gate refused that WERE carrying repairable markup: what
+    #: makes "not looked at" distinguishable from "clean". Routing:
+    #: :meth:`with_file`. Defaulted and trailing, so every positional
+    #: construction keeps working.
     skipped_with_markup: int = 0
-    #: Non-convergence observed on a file a write gate then REFUSED. The same
-    #: split as :attr:`skipped_with_markup`, for the same reason: the scan now
-    #: runs before the gates, so it SEES documents this sweep will never write,
-    #: and folding their stalls into :attr:`did_not_converge` would hand
-    #: :meth:`exit_code` a red it can never clear — a non-converging plan under
-    #: a LIVE lane would redden the periodic check on every run forever, with
-    #: no action the sweep is permitted to take. Report-only, like every other
-    #: counter describing a refused file.
+    #: Non-convergence observed on a file a gate then REFUSED, kept apart from
+    #: :attr:`did_not_converge`. Routing: :meth:`with_file`. Defaulted and
+    #: trailing, like :attr:`skipped_with_markup`.
     skipped_did_not_converge: int = 0
 
     def as_dict(self) -> dict:
         return dict(self._asdict())
+
+    @classmethod
+    def empty(cls) -> Summary:
+        """A Summary of a run that has seen no file yet."""
+        return cls(
+            files_scanned=0,
+            strings_detected=0,
+            repaired=0,
+            leak_unrepaired=0,
+            quoted_only=0,
+            skipped={},
+            failed=0,
+            pending=0,
+        )
+
+    def with_file(self, verdict: FileVerdict, landing: Landing) -> Summary:
+        """Return this Summary with one file folded in. THE routing rule.
+
+        This is the one statement of which counters a file feeds:
+
+        * Every scanned observation is reported: ``files_scanned``,
+          ``strings_detected``, ``leak_unrepaired`` and ``quoted_only`` count
+          every file, refused or not.
+        * A file a gate REFUSED, at load or at a write gate, feeds only
+          report-only counters: ``skipped[reason]``, ``skipped_with_markup``
+          (once per file carrying repairable markup) and
+          ``skipped_did_not_converge``. :meth:`exit_code` reads only
+          ``did_not_converge``, ``failed`` and ``pending``, so a file this
+          sweep may not write can never redden the status — no re-run and no
+          ``--apply`` could ever clear it.
+        * A writable file's stalls go to ``did_not_converge``.
+        * ``repaired`` counts what is on disk, or on a dry run what would be;
+          a failed write's repairs go to ``repaired_not_written`` instead.
+          Counting them before the write made ``repaired: 26 / write
+          failures: 1`` unresolvable: an operator could not tell which 26
+          landed.
+
+        Raises ValueError when *landing* contradicts the verdict: a rewrite is
+        landed (PENDING, WRITTEN, WRITE_FAILED) exactly when one is present.
+        The receiver is never mutated.
+        """
+        if (landing is Landing.NO_REWRITE) != (verdict.rewrite is None):
+            raise ValueError(
+                'Summary.with_file: the landing must be NO_REWRITE exactly when '
+                f'the verdict has no rewrite; got landing={landing!r}, '
+                f'rewrite={"present" if verdict.rewrite is not None else "None"}'
+            )
+        seen = self._replace(
+            files_scanned=self.files_scanned + 1,
+            strings_detected=self.strings_detected + verdict.strings_detected,
+            leak_unrepaired=self.leak_unrepaired + verdict.leak_unrepaired,
+            quoted_only=self.quoted_only + verdict.quoted_only,
+        )
+        reason = verdict.refusal_reason
+        if reason is not None:
+            return seen._replace(
+                skipped={**self.skipped, reason: self.skipped.get(reason, 0) + 1},
+                skipped_with_markup=self.skipped_with_markup + (1 if verdict.repairs else 0),
+                skipped_did_not_converge=self.skipped_did_not_converge + verdict.stalls,
+            )
+        seen = seen._replace(did_not_converge=self.did_not_converge + verdict.stalls)
+        if landing is Landing.PENDING:
+            return seen._replace(
+                repaired=self.repaired + verdict.repairs, pending=self.pending + 1
+            )
+        if landing is Landing.WRITTEN:
+            return seen._replace(repaired=self.repaired + verdict.repairs)
+        if landing is Landing.WRITE_FAILED:
+            return seen._replace(
+                failed=self.failed + 1,
+                pending=self.pending + 1,
+                repaired_not_written=self.repaired_not_written + verdict.repairs,
+            )
+        return seen
 
     def exit_code(self) -> int:
         """Residue NEVER sets the exit status.
@@ -1353,14 +1592,8 @@ class Summary(NamedTuple):
         exiting 0 there would be exactly the false "second run reports 0"
         signal this task is measured by.
 
-        A REFUSED file is outside every clause above. Nothing this status
-        reports can be true of a document the sweep declines to write, so
-        non-convergence seen on one goes to
-        :attr:`skipped_did_not_converge` and is read off the report — the same
-        rule ``skipped`` and :attr:`skipped_with_markup` already follow. It has
-        to be a separate counter rather than a narrower read here, because by
-        this point the two populations are indistinguishable: one integer
-        cannot say which of its stalls belonged to a writable file.
+        Which counters a refused file feeds is decided by
+        :meth:`with_file`, never here.
         """
         if self.did_not_converge:
             return EXIT_DID_NOT_CONVERGE
@@ -1369,33 +1602,25 @@ class Summary(NamedTuple):
         return EXIT_REPAIRABLE_REMAINS if self.pending else EXIT_CLEAN
 
 
+def _land(rewrite: Rewrite | None, apply: bool) -> Landing:
+    """Land *rewrite*: write it under ``--apply``, else leave it pending.
+
+    The only call in :func:`run_sweep` that writes.
+    """
+    if rewrite is None:
+        return Landing.NO_REWRITE
+    if not apply:
+        return Landing.PENDING
+    failure = write_repaired(rewrite.target, rewrite.raw, rewrite.new_obj)
+    return Landing.WRITTEN if failure is None else Landing.WRITE_FAILED
+
+
 def run_sweep(root: Path | str, lane: str = 'all', apply: bool = False):
     """Sweep *root*; return ``(summary, diffs)``.
 
-    Pipeline order is deliberate: LOAD, then SCAN, then resolve-the-write-target
-    and the remaining gates. Scanning first is what lets the report see a file
-    this sweep will never write (task 5283); it is safe because
-    :func:`repair_document` is non-mutating and returns a NEW object, so the
-    scan changes what is COUNTED and nothing about what is WRITTEN.
-
-    The invariant that order used to defend is now carried by the ``continue``s
-    instead, and is stronger for it: EVERY gate refusal continues before the
-    ``pending``, ``repaired`` and ``did_not_converge`` increments, so a
-    permanently-skipped file (a live lane, a dangling link, committed evidence)
-    contributes to no counter :meth:`Summary.exit_code` reads and can never
-    keep the status non-zero forever. What it DOES contribute to is the
-    report-only pair ``skipped_with_markup`` / ``skipped_did_not_converge``,
-    which is how "refused, and it was dirty" stays distinguishable from
-    "clean" now that the scan can tell them apart.
-
-    ``repaired`` counts what is ON DISK. Under ``--apply`` a file's repairs are
-    added only AFTER its write returns success; a failed write puts them in
-    ``repaired_not_written`` instead. Counting them before the write made
-    ``repaired: 26 / write failures: 1`` unresolvable — an operator could not
-    tell which 26 landed — and made the number irreproducible on the next run,
-    which is the same run-to-run diff stability the residue counters are held
-    to. A dry run adds them to ``repaired`` because nothing failed: the run
-    wrote nothing BY DESIGN, and ``pending`` is what says so.
+    ``diffs`` holds one unified diff per file a dry run would rewrite. Per
+    file, :func:`classify_file` decides, :func:`_land` writes under
+    ``--apply``, and :meth:`Summary.with_file` applies the routing rule.
     """
     root_path = Path(root)
     targets = discover_targets(root_path)
@@ -1403,118 +1628,15 @@ def run_sweep(root: Path | str, lane: str = 'all', apply: bool = False):
         targets = [t for t in targets if t.lane == lane]
     targets = dedupe_by_realpath(targets)
 
-    skipped: dict[str, int] = {}
+    summary = Summary.empty()
     diffs: list[str] = []
-    scanned = detected = repaired_count = leaks = quotes = failed = pending = 0
-    not_written = stalled = skipped_with_markup = skipped_stalled = 0
-
     for target in targets:
-        scanned += 1
-
-        loaded = load_target(target)
-        if isinstance(loaded, Refusal):
-            skipped[loaded.reason] = skipped.get(loaded.reason, 0) + 1
-            continue
-
-        # DETECTION RUNS BEFORE THE WRITE GATES, deliberately (task 5283).
-        # ``repair_document`` is non-mutating and returns a NEW object, so
-        # scanning here changes what is COUNTED without changing what is
-        # WRITTEN. Gating the scan behind the write decision made this sweep
-        # structurally blind to live lanes — and new corruption is BY
-        # DEFINITION written by a RUNNING task into a LIVE lane, so the check
-        # advertised as the silent-write detector could not see the one
-        # population it exists to watch. ``load_target`` stays first: nothing
-        # can be scanned that cannot be loaded.
-        new_obj, outcomes = repair_document(loaded.obj)
-        file_repairs = file_stalls = 0
-        for outcome in outcomes:
-            if outcome.action == ACTION_REPAIRED:
-                detected += 1
-                file_repairs += 1
-            elif outcome.action == ACTION_REFUSED:
-                detected += 1
-                if outcome.residue == RESIDUE_LEAK:
-                    leaks += 1
-                else:
-                    quotes += 1
-            elif outcome.action == ACTION_DID_NOT_CONVERGE:
-                # Deliberately NOT counted into strings_detected: it is a
-                # loop-bound event, not a flagged string, and folding it in
-                # would corrupt the one-outcome-per-string arithmetic the
-                # residue counters rest on. It gets its own counter, its own
-                # report line, and its own exit code.
-                #
-                # Tallied PER FILE and banked past the gates below, never
-                # straight into `stalled`: this scan sees files the sweep is
-                # about to refuse, and `did_not_converge` is the one residue
-                # counter `exit_code()` DOES read. Banking it here would give a
-                # non-converging plan under a live lane a permanent red the
-                # sweep is not allowed to clear.
-                file_stalls += 1
-
-        # ...and only NOW the write gates. A refusal still increments
-        # ``skipped[reason]`` and leaves ``pending`` untouched, so the
-        # second-run-zero invariant and the exit-code contract are preserved
-        # verbatim; the one addition is ``skipped_with_markup``, which is what
-        # makes "not looked at" distinguishable from "clean" in the report.
-        resolved = resolve_write_target(target, root_path)
-        if isinstance(resolved, Refusal):
-            skipped[resolved.reason] = skipped.get(resolved.reason, 0) + 1
-            if file_repairs:
-                skipped_with_markup += 1
-            skipped_stalled += file_stalls
-            continue
-
-        if not round_trips(loaded.raw, loaded.obj):
-            reason = REASON_FORMAT_NOT_REPRODUCIBLE
-            skipped[reason] = skipped.get(reason, 0) + 1
-            if file_repairs:
-                skipped_with_markup += 1
-            skipped_stalled += file_stalls
-            continue
-
-        # Past every gate: this file is one the sweep may write, so its stalls
-        # are the operator-actionable kind the exit code exists to surface.
-        # Banked BEFORE the no-repairs shortcut below, so a document that
-        # stalls without landing a repair is still reported.
-        stalled += file_stalls
-
-        if not file_repairs:
-            continue
-
-        if apply:
-            failure = write_repaired(resolved, loaded.raw, new_obj)
-            if failure is not None:
-                failed += 1
-                pending += 1
-                not_written += file_repairs
-            else:
-                repaired_count += file_repairs
-        else:
-            repaired_count += file_repairs
-            payload = serialize_like(loaded.raw, new_obj)
-            diffs.append(''.join(difflib.unified_diff(
-                loaded.raw.splitlines(keepends=True),
-                payload.splitlines(keepends=True),
-                fromfile=str(target.path),
-                tofile=str(target.path) + ' (repaired)',
-            )))
-            pending += 1
-
-    return Summary(
-        files_scanned=scanned,
-        strings_detected=detected,
-        repaired=repaired_count,
-        leak_unrepaired=leaks,
-        quoted_only=quotes,
-        skipped=skipped,
-        failed=failed,
-        pending=pending,
-        repaired_not_written=not_written,
-        did_not_converge=stalled,
-        skipped_with_markup=skipped_with_markup,
-        skipped_did_not_converge=skipped_stalled,
-    ), diffs
+        verdict = classify_file(target, root_path)
+        landing = _land(verdict.rewrite, apply)
+        if landing is Landing.PENDING:
+            diffs.append(verdict.diff())
+        summary = summary.with_file(verdict, landing)
+    return summary, diffs
 
 
 def main(argv: list[str] | None = None) -> int:

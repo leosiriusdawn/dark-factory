@@ -20,6 +20,9 @@ from typing import Any
 import pytest
 from _mint_driver_loader import load_mint_driver
 from shared.project_layout import runs_db, tasks_db
+from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
+
+pytestmark = pytest.mark.medium
 
 # Matches the parents[2] convention used by conftest.py and the sibling
 # evals tests (test_eval_bootstrap_smoke.py). Defined locally rather than
@@ -1489,6 +1492,20 @@ class TestEnrichFromTaskDb:
         assert got == [cand]
         assert cand.title == 'pre-existing title'
 
+    def test_stub_db_keeps_the_candidate_and_names_the_refusal(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Lockstep twin of the sampler's stub test: the 0-byte decoy is
+        # named as an EMPTY_STUB refusal, not as `no such table: tasks`.
+        stub = tmp_path / 'tasks.db'
+        stub.write_bytes(b'')
+        cand = self._cand()
+        got = driver.enrich_from_task_db([cand], stub)
+        assert got == [cand]
+        assert cand.title == 'pre-existing title'
+        refusal = TaskDbUnreadable(stub.resolve(), TaskDbProblem.EMPTY_STUB)
+        assert str(refusal) in capsys.readouterr().err
+
     def test_a_blank_column_does_not_blank_an_existing_value(
         self, tmp_path: Path,
     ) -> None:
@@ -1512,3 +1529,27 @@ class TestEnrichFromTaskDb:
         assert cand.title == 'pre-existing title'
         assert cand.description == 'pre-existing brief'
         assert cand.status == 'done'
+
+
+class TestFormatCensusDurations:
+    """The line ``--census`` prints for the census population's durations.
+
+    A pure renderer, because run_census walks the real SOURCE_CHECKOUTS. Its
+    percentiles are nearest rank (scripts/_report_stats.py::nearest_rank_percentile),
+    so every figure is an observed duration, and an empty series renders n/a.
+    """
+
+    def test_an_empty_series_renders_not_available_never_zero(self) -> None:
+        line = driver.format_census_durations([])
+        assert 'n=0' in line
+        assert 'max=n/a p95=n/a p50=n/a' in line
+        assert '0.0' not in line
+
+    def test_a_series_renders_its_nearest_rank_percentiles(self) -> None:
+        # Nearest rank over n=4: p95 is the ceil(3.8) = 4th smallest (4.0),
+        # p50 the ceil(2.0) = 2nd smallest (2.0).
+        line = driver.format_census_durations([1.0, 2.0, 3.0, 4.0])
+        assert 'n=4' in line
+        assert 'max=4.0m' in line
+        assert 'p95=4.0m' in line
+        assert 'p50=2.0m' in line

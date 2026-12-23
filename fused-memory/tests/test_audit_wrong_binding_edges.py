@@ -656,7 +656,7 @@ class TestClassifyEdge:
     """The Class-A detector: an endpoint the fact does not name.
 
     Mirrors the write-time guard's ``set-membership`` check
-    (``memory_service.py::MemoryService._verify_episode_referents``)
+    (``episode_identity.py::EpisodeIdentityReconciler._verification_findings``)
     deliberately, so the retrospective and live views of one defect cannot
     drift into two different verdicts.
     """
@@ -961,7 +961,7 @@ class TestIdProximity:
         rest of the equal-length two-digits-apart population) as a near-miss
         and inflate the cause evidence.
         """
-        import difflib  # noqa: PLC0415
+        import difflib
 
         assert difflib.SequenceMatcher(None, '3443', '4043').ratio() == 0.75
         assert id_proximity('3443', {'4043'})[0] == 'unrelated'
@@ -2187,7 +2187,7 @@ class TestReadOnlyByConstruction:
     FORBIDDEN_CALLS = frozenset({
         'query', 'update_edge', 'reassign_edge', 'merge_entities',
         'bulk_remove_edges', 'remove_edge', 'delete_entity',
-        'delete_entity_node', 'redirect_node_edges', 'add_memory',
+        '_detach_delete_entity_node', 'redirect_node_edges', 'add_memory',
         'add_episode', 'rename_entity_node',
     })
 

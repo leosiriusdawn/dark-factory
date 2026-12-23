@@ -1,33 +1,50 @@
-"""Tests for eval configuration matrix — EVAL_CONFIGS, VLLM_EVAL_CONFIGS, and get_config_by_name."""
+"""Tests for eval configuration matrix — EVAL_CONFIGS, VLLM_EVAL_CONFIGS,
+ARCHITECT_EVAL_CONFIGS, and get_config_by_name.
+"""
 
 from __future__ import annotations
 
 import copy
+import logging
 
 import pytest
+from _campaign_gate_helpers import eval_base_config
+from _eval_config_lookup import named_eval_config
 from click.testing import CliRunner
 
 from orchestrator.cli import main
 from orchestrator.evals.configs import (
+    ARCHITECT_EVAL_CONFIGS,
+    CANDIDATE_ENDPOINT_PRICES,
     EVAL_CONFIGS,
+    FINAL_RUN_CONFIGS,
+    NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS,
     VLLM_EVAL_CONFIGS,
+    CandidateEndpointPrice,
     EvalConfig,
+    claude_endpoint_candidates,
     get_config_by_name,
+    ofat_candidates,
 )
+from orchestrator.evals.metrics import EndpointKind, RoleUnderTest
+from orchestrator.evals.runner import build_eval_orch_config
+from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.shadow_types import CostBasis
 
 VLLM_NAMES: frozenset[str] = frozenset(cfg.name for cfg in VLLM_EVAL_CONFIGS)
 
 
 @pytest.fixture
 def vllm_env_sandbox(monkeypatch):
-    """Replace each vLLM config's env_overrides with a deep copy for test isolation.
+    """Sandbox the env_overrides of every config the CLI injects ANTHROPIC_BASE_URL into.
 
-    Monkeypatch restores the original dicts on teardown, so the module-level
-    singletons are never mutated. Shared-reference invariant between
-    VLLM_EVAL_CONFIGS and EVAL_CONFIGS is preserved because we're swapping
-    the attribute on the same EvalConfig instances.
+    `orchestrator/src/orchestrator/evals/cli.py::eval_cmd` writes it into
+    VLLM_EVAL_CONFIGS and FINAL_RUN_CONFIGS; each gets a deep copy here, and
+    monkeypatch restores the original dicts on teardown. Shared-reference
+    invariant between VLLM_EVAL_CONFIGS and EVAL_CONFIGS is preserved because
+    we're swapping the attribute on the same EvalConfig instances.
     """
-    for cfg in VLLM_EVAL_CONFIGS:
+    for cfg in [*VLLM_EVAL_CONFIGS, *FINAL_RUN_CONFIGS]:
         monkeypatch.setattr(cfg, 'env_overrides', copy.deepcopy(cfg.env_overrides))
 
 
@@ -346,8 +363,8 @@ class TestVllmUrlInjection:
             for cfg in EVAL_CONFIGS:
                 captured_state[cfg.name] = dict(cfg.env_overrides)
 
-        monkeypatch.setattr('orchestrator.cli._run_matrix_cmd', stub_run_matrix)
-        monkeypatch.setattr('orchestrator.cli.load_config', lambda *a: object())
+        monkeypatch.setattr('orchestrator.evals.cli._run_matrix_cmd', stub_run_matrix)
+        monkeypatch.setattr('orchestrator.cli_config.load_config', lambda *a: object())
 
         runner = CliRunner()
         result = runner.invoke(main, ['eval', '--matrix', '--vllm-url', self._VLLM_URL])
@@ -381,3 +398,253 @@ class TestVllmUrlInjection:
             f'Cloud baseline configs leaked ANTHROPIC_BASE_URL via CLI path: {cloud_with_base_url}'
         )
 
+
+# ---------------------------------------------------------------------------
+# Architect-role candidate in configs.py (step-7/8)
+#
+# EvalConfig gains role (default 'implementer' → every existing EVAL_CONFIGS
+# entry unchanged); ARCHITECT_EVAL_CONFIGS carries role=='architect' candidates;
+# get_config_by_name resolves them. Pure-data assertions, no LLM.
+# ---------------------------------------------------------------------------
+
+class TestArchitectEvalConfigs:
+    def test_evalconfig_role_defaults_to_implementer(self):
+        cfg = EvalConfig('x', 'claude', 'opus', 'high')
+        assert cfg.role == 'implementer'
+
+    def test_existing_eval_configs_all_resolve_implementer(self):
+        assert EVAL_CONFIGS  # non-empty
+        assert all(c.role == 'implementer' for c in EVAL_CONFIGS)
+
+    def test_architect_eval_configs_exist_with_architect_role(self):
+        assert len(ARCHITECT_EVAL_CONFIGS) >= 1
+        assert all(c.role == 'architect' for c in ARCHITECT_EVAL_CONFIGS)
+        # Candidate names are unique (they key results/lookup).
+        names = [c.name for c in ARCHITECT_EVAL_CONFIGS]
+        assert len(names) == len(set(names))
+
+    def test_get_config_by_name_resolves_architect_candidate(self):
+        name = ARCHITECT_EVAL_CONFIGS[0].name
+        cfg = get_config_by_name(name)
+        assert cfg is not None
+        assert cfg.name == name
+        assert cfg.role == 'architect'
+
+    def test_architect_fable_candidate_added_existing_byte_unchanged(self):
+        """eval-revival π/ρ: architect-fable-high and architect-fable-max join
+        ARCHITECT_EVAL_CONFIGS.
+
+        Parity discipline (eval-revival decision 11): the four pre-existing
+        candidates stay byte-unchanged (dataclass equality) when a new
+        candidate is appended; the new candidate is config-only — it rides
+        run_ofat_stage's existing generic role='architect' branch (task 2478).
+        """
+        existing = [
+            EvalConfig('architect-opus-high', 'claude', 'opus', 'high', role=RoleUnderTest.ARCHITECT),
+            EvalConfig('architect-opus-max', 'claude', 'opus', 'max', role=RoleUnderTest.ARCHITECT),
+            EvalConfig('architect-sonnet-high', 'claude', 'sonnet', 'high', role=RoleUnderTest.ARCHITECT),
+            EvalConfig('architect-fable-high', 'claude', 'claude-fable-5', 'high', role=RoleUnderTest.ARCHITECT),
+        ]
+        by_name = {c.name: c for c in ARCHITECT_EVAL_CONFIGS}
+        for expected in existing:
+            assert by_name[expected.name] == expected
+
+        fable = by_name['architect-fable-high']
+        assert fable.backend == 'claude'
+        assert fable.model == 'claude-fable-5'
+        assert fable.effort == 'high'
+        assert fable.role == 'architect'
+
+        # architect-fable-max's field-level shape (backend/model/effort/role)
+        # is pinned by test_architect_fable_max_is_effort_matched_to_opus_incumbent
+        # below, not duplicated here — this test's job is parity + membership.
+        assert {c.name for c in ARCHITECT_EVAL_CONFIGS} == {
+            'architect-opus-high',
+            'architect-opus-max',
+            'architect-sonnet-high',
+            'architect-fable-high',
+            'architect-fable-max',
+            'architect-fable52-high',
+            'architect-fable52-max',
+        }
+
+    @pytest.mark.parametrize(('name', 'effort'), [
+        ('architect-fable52-high', 'high'),
+        ('architect-fable52-max', 'max'),
+    ])
+    def test_architect_fable52_arms_field_shape(self, name, effort):
+        """Task 10488: Fable 5.2 arms are native claude architect candidates."""
+        cfg = get_config_by_name(name)
+        assert cfg is not None
+        assert cfg.backend == 'claude'
+        assert cfg.model == 'claude-fable-5-2'
+        assert cfg.effort == effort
+        assert cfg.role == 'architect'
+        assert not cfg.env_overrides
+
+    def test_architect_fable_max_is_effort_matched_to_opus_incumbent(self):
+        """eval-revival ρ: architect-fable-max is the effort-matched fable variant.
+
+        Per the OFAT methodology (mirroring JUDGE_EVAL_CONFIGS: "effort fixed →
+        ONLY the model varies"), architect-fable-max holds effort/role/backend
+        equal to its architect-opus-max incumbent and varies EXACTLY the model
+        axis. v1's screen compared fable@high against opus@max — a confound —
+        so fable-trial-v2 δ's stage-2 screen needs this effort-matched pair to
+        isolate the model delta cleanly.
+        """
+        cfg = get_config_by_name('architect-fable-max')
+        assert cfg is not None
+        assert cfg.backend == 'claude'
+        assert cfg.model == 'claude-fable-5'
+        assert cfg.effort == 'max'
+        assert cfg.role == 'architect'
+        # A native cloud claude candidate, never a proxied bundle (the same
+        # discriminator _cloud_implementer_incumbents uses).
+        assert not cfg.env_overrides
+
+        incumbent = get_config_by_name('architect-opus-max')
+        assert incumbent is not None
+        assert cfg.effort == incumbent.effort
+        assert cfg.role == incumbent.role
+        assert cfg.backend == incumbent.backend
+        assert cfg.model != incumbent.model
+
+        assert 'architect-fable-max' in {
+            c.name for c in ofat_candidates() if c.role == 'architect'
+        }
+
+
+# The 2026-11-25 native-cloud implementer arms as LITERALS (task 11726):
+# (name, model, effort).
+_NATIVE_IMPLEMENTER_CANDIDATE_ARMS = [
+    ('implementer-fable52-high', 'claude-fable-5-2', 'high'),
+    ('implementer-fable52-medium', 'claude-fable-5-2', 'medium'),
+    ('implementer-opus-xhigh-control', 'opus', 'xhigh'),
+]
+
+
+class TestNativeImplementerCandidateConfigs:
+    """Named-only native implementer arms: Fable 5.2 at high and medium, plus
+    the opus-xhigh incumbent control run as an ordinary shadow cell (task 11726).
+    """
+
+    def test_roster_is_exactly_the_three_arms(self):
+        assert {c.name for c in NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS} == {
+            name for name, _, _ in _NATIVE_IMPLEMENTER_CANDIDATE_ARMS
+        }
+
+    @pytest.mark.parametrize(('name', 'model', 'effort'), _NATIVE_IMPLEMENTER_CANDIDATE_ARMS)
+    def test_get_config_by_name_resolves_each_arm(self, name, model, effort):
+        cfg = named_eval_config(name)
+        assert cfg.backend == 'claude'
+        assert cfg.model == model
+        assert cfg.effort == effort
+        assert cfg.role == 'implementer'
+        assert not cfg.env_overrides
+        assert cfg.endpoint_kind is EndpointKind.NATIVE_ANTHROPIC
+
+    def test_arms_join_no_default_matrix_and_no_ofat_incumbent_set(self):
+        names = {named_eval_config(name).name for name, _, _ in _NATIVE_IMPLEMENTER_CANDIDATE_ARMS}
+
+        assert names.isdisjoint({c.name for c in EVAL_CONFIGS})
+        assert names.isdisjoint({c.name for c in ofat_candidates()})
+        assert names.isdisjoint({c.name for c in claude_endpoint_candidates()})
+
+    def test_resolving_an_arm_builds_no_endpoint_bundle(self, monkeypatch, caplog):
+        monkeypatch.delenv('MIMO_ANTHROPIC_BASE_URL', raising=False)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.evals.configs'):
+            config = named_eval_config('implementer-fable52-medium')
+
+        assert config.name == 'implementer-fable52-medium'
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING], caplog.text
+
+    @pytest.mark.parametrize(('name', 'model', 'effort'), _NATIVE_IMPLEMENTER_CANDIDATE_ARMS)
+    def test_build_eval_orch_config_carries_each_arm(self, tmp_path, name, model, effort):
+        cfg = build_eval_orch_config(named_eval_config(name), {}, eval_base_config(tmp_path))
+
+        assert cfg.models.implementer == model
+        assert cfg.effort.implementer == effort
+        assert cfg.backends.implementer == 'claude'
+
+
+_ZAI_ANTHROPIC_URL = 'https://api.z.ai/api/anthropic'
+_MIMO_SGP_ANTHROPIC_URL = 'https://token-plan-sgp.xiaomimimo.com/anthropic'
+
+
+def _running_arm(
+    name: str, model: str, effort: str, *,
+    env_overrides: dict[str, str] | None = None,
+    endpoint_kind: EndpointKind = EndpointKind.NATIVE_ANTHROPIC,
+) -> EvalConfig:
+    # Every campaign-relevant field is spelled out, defaults included, so a
+    # change to an EvalConfig default (the 20.0 budget, the brief variant,
+    # the turn cap) moves the resolved arm away from this literal.
+    return EvalConfig(
+        name, 'claude', model, effort,
+        role=RoleUnderTest.IMPLEMENTER,
+        max_budget_usd=20.0,
+        env_overrides=env_overrides or {},
+        endpoint_kind=endpoint_kind,
+        harness_variant=ImplementerBriefVariant.WHOLE_PLAN,
+        max_turns=None,
+    )
+
+
+def _running_vendor_arm(name: str, model: str, *, base_url: str, token: str) -> EvalConfig:
+    return _running_arm(
+        name, model, 'high',
+        # The bridge marker as a literal, not via shared.vllm_bridge_route.
+        env_overrides={
+            'ANTHROPIC_BASE_URL': base_url, 'ANTHROPIC_AUTH_TOKEN': token, 'DF_VLLM_BRIDGE': 'off',
+        },
+        endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+# The one roster of running arms: each expected config carries its own name,
+# which is both the lookup key and the test id.
+_RUNNING_CAMPAIGN_ARMS = [
+    _running_arm('implementer-opus-xhigh-control', 'opus', 'xhigh'),
+    _running_arm('implementer-fable52-high', 'claude-fable-5-2', 'high'),
+    _running_vendor_arm('glm-5.3-flash-endpoint', 'glm-5.3-flash', base_url=_ZAI_ANTHROPIC_URL, token='zai-k'),
+    _running_vendor_arm('mimo-v2.6-pro-endpoint', 'mimo-v2.6-pro', base_url=_MIMO_SGP_ANTHROPIC_URL, token='tp-k'),
+    _running_vendor_arm(
+        'mimo-v2.6-flash-endpoint', 'mimo-v2.6-flash', base_url=_MIMO_SGP_ANTHROPIC_URL, token='tp-k',
+    ),
+]
+
+
+class TestRunningCampaignArmsAreFrozen:
+    """The arms shadow_eval has run in dark-factory and reify since 2026-12-18.
+
+    A trial is frozen on its model (plans/live-shadow-eval-prd.md decision 12),
+    so these resolve exactly as when the campaign started. The expected values
+    are LITERALS, never read from the *_MODEL constants or production helpers:
+    a pin that reads what it protects guards nothing (INV-10). Name, model,
+    effort, role, budget, endpoint env (bridge marker included), endpoint kind,
+    brief variant and turn cap are all literal; only the vLLM pod fields
+    (image, gpu_*, container_disk_gb), which no running arm uses, are left to
+    EvalConfig's defaults on both sides.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _campaign_credentials(self, monkeypatch):
+        monkeypatch.setenv('ZAI_API_KEY', 'zai-k')
+        monkeypatch.setenv('MIMO_API_KEY', 'tp-k')
+        monkeypatch.setenv('MIMO_ANTHROPIC_BASE_URL', _MIMO_SGP_ANTHROPIC_URL)
+
+    @pytest.mark.parametrize('expected', _RUNNING_CAMPAIGN_ARMS, ids=lambda arm: arm.name)
+    def test_each_running_arm_resolves_exactly_as_when_the_campaign_started(self, expected):
+        assert get_config_by_name(expected.name) == expected
+
+    def test_the_running_arms_endpoint_price_rows_are_unchanged(self):
+        assert CANDIDATE_ENDPOINT_PRICES['glm-5.3-flash'] == CandidateEndpointPrice(
+            0.15, 0.50, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.03, cache_write_per_1m=0.15,
+        )
+        assert CANDIDATE_ENDPOINT_PRICES['mimo-v2.6-pro'] == CandidateEndpointPrice(
+            0.435, 0.87, CostBasis.SUBSCRIPTION,
+        )
+        assert CANDIDATE_ENDPOINT_PRICES['mimo-v2.6-flash'] == CandidateEndpointPrice(
+            0.14, 0.28, CostBasis.SUBSCRIPTION,
+        )

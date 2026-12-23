@@ -26,8 +26,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
+
+pytestmark = pytest.mark.medium
 
 #: Spelled as a literal, never imported: the name is the Claude CLI's external
 #: contract, and importing the production constant would let a typo pass.
@@ -62,6 +65,7 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[],
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}')
+    assert resolve_claude_binary() == str(script)
     monkeypatch.setenv('FAKE_CLAUDE_ENV_DUMP', str(dump))
     for var in (_RESET_VAR, 'DF_AGENT_CPU_NICE', 'DF_AGENT_CPU_GOVERN'):
         monkeypatch.delenv(var, raising=False)
@@ -105,7 +109,7 @@ async def _dispatch(
             cwd=workdir,
             model='opus',
             max_turns=1,
-            max_budget_usd=0.01,
+            max_budget_usd=INVOCATION_COST_FLOOR_USD,
             sandbox_modules=sandbox_modules,
             env_overrides=env_overrides,
         )
@@ -113,6 +117,7 @@ async def _dispatch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.spawns_agent_cli
 @_DISPATCH_PATHS
 async def test_dispatched_claude_session_resets_bash_cwd_by_default(
     fake_claude, tmp_path, sandbox_modules, dispatch_context,
@@ -132,6 +137,7 @@ async def test_dispatched_claude_session_resets_bash_cwd_by_default(
 
 
 @pytest.mark.asyncio
+@pytest.mark.spawns_agent_cli
 @_DISPATCH_PATHS
 async def test_explicit_env_override_wins(
     fake_claude, tmp_path, sandbox_modules, dispatch_context,

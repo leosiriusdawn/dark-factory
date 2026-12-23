@@ -31,6 +31,7 @@ from orchestrator.config import (
     census_config_keys,
 )
 from orchestrator.harness import Harness
+from orchestrator.verify_hosts import HostPool
 
 
 def _make_harness(tmp_path, census, queue):
@@ -134,6 +135,7 @@ async def test_empty_census_self_heals_pending_l2(tmp_path: Path):
     resolved = queue.get(esc_id)
     assert resolved is not None
     assert resolved.status == 'resolved'
+    assert resolved.resolution_class is not None, 'a level-2 close must be classified'
 
 
 @pytest.mark.usefixtures("code_default_config")
@@ -162,13 +164,22 @@ async def test_none_queue_is_noop(tmp_path: Path):
 # --- reload_config surfaces the census ---------------------------------------
 
 
+def _no_remote_runner(host: str):
+    raise AssertionError(f'no remote verify host is configured, yet a runner for {host!r} was asked for')
+
+
 def _reload_harness(tmp_path):
-    """Minimal Harness for driving reload_config() (uses self.config + event_store)."""
+    """Minimal Harness for driving reload_config() (uses self.config, event_store,
+    and the host pool whose admission gates a reload re-offers)."""
     h = Harness.__new__(Harness)
     _init_harness_state_for_test(h)
     h.config = OrchestratorConfig(project_root=tmp_path)
     h.event_store = None
     h._run_id = 'run-test'
+    h._host_pool = HostPool(
+        (), runner_for=_no_remote_runner, quarantine=set(),
+        on_unavailable=lambda _host, _exc: None,
+    )
     return h
 
 
@@ -261,18 +272,21 @@ async def test_reload_config_files_and_self_heals_l2(tmp_path: Path, monkeypatch
 # =============================================================================
 
 
-# The measured reify shape: reify-owned knobs living in the SAME yaml blocks as
-# real OrchestratorConfig fields (cpu_governance.enabled, fairness.skip_threshold).
+# Modelled on reify's measured mixed-consumer shape (cpu_governance): reify-owned
+# knobs living in the SAME yaml blocks as real OrchestratorConfig fields
+# (cpu_governance.enabled). starvation_watchdog.reify_knob is a synthetic
+# sibling of a real field (starvation_watchdog.skip_threshold); reify has no
+# such key.
 _REIFY_HATCHED = {
     'cpu_governance': {
         'enabled': True,
         'weights': {'task': 100},
         'agent_admit': {'enabled': True},
     },
-    'fairness': {'skip_threshold': 3, 'scheduler_v2': True},
+    'starvation_watchdog': {'skip_threshold': 3, 'reify_knob': True},
 }
 _REIFY_ALLOWLIST = {
-    'config_key_census': {'ignore': ['cpu_governance.*', 'fairness.scheduler_v2']}
+    'config_key_census': {'ignore': ['cpu_governance.*', 'starvation_watchdog.reify_knob']}
 }
 
 
@@ -370,7 +384,7 @@ async def test_genuine_signal_survives_the_hatch(tmp_path: Path):
     assert 'warm_lane_pool' in esc.detail
     assert 'git.warm_lane_pool' in esc.detail  # advisory placement hint
     for hatched in ('cpu_governance.weights', 'cpu_governance.agent_admit',
-                    'fairness.scheduler_v2'):
+                    'starvation_watchdog.reify_knob'):
         assert hatched not in esc.detail, f'excused key {hatched} must not be escalated'
 
 

@@ -1,4 +1,7 @@
-"""Tests for dashboard /scheduler page — data layer and HTTP routes.
+"""Tests for dashboard /scheduler page — data/scheduler.py and GET /scheduler.
+
+The scheduler's operator write routes are driven in test_mcp_write_proxy.py,
+beside every other MCP-write route.
 
 Step-by-step TDD (matching plan.json):
   step-1   test_module_contention_counts_sorted_desc
@@ -8,40 +11,48 @@ Step-by-step TDD (matching plan.json):
   step-9   test_collect_scheduler_state_surfaces_offline
   step-11  test_shape_scheduler_envelope
   step-13  test_scheduler_endpoint_returns_envelope_shape
-  step-15  test_override_endpoint_rejects_invalid_body
-  step-17  test_override_endpoint_proxies_verbatim / _returns_502
-  step-19  test_clear_override_endpoint_validation_and_proxy
-  step-21  test_reorder_pin_queue_endpoint_validation_and_proxy
   step-23  test_index_html_references_new_jsx_files
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _scheduler_shapes import scheduler_module, scheduler_pin, scheduler_row
+from _task_units import measured_unit, units_by_label
 from shared.scheduler_state import SchedulerStateSnapshot
 
-from dashboard.data.task_snapshot import SnapshotFailure, unmeasured_snapshot
+from dashboard.data.scheduler import clear_scheduler_state
+from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
+
+SNAPSHOT_TTL = 5.0
+"""The scheduler snapshot cache's TTL in the policies these tests install on fake time."""
+
+
+def _scheduler_cache_on(clock: Callable[[], float], ttl: float = SNAPSHOT_TTL) -> None:
+    """Install a registry whose scheduler snapshot cache is *ttl* long on *clock*."""
+    install_caches(CacheRegistry.build({'scheduler': CachePolicy(ttl_seconds=ttl, clock=clock)}))
+
+
+def _scheduler_cache_never_expiring() -> None:
+    """Install a registry whose scheduler snapshot cache outlives any test."""
+    install_caches(CacheRegistry.build({'scheduler': CachePolicy(ttl_seconds=9999.0)}))
+
+
+@pytest.fixture(autouse=True)
+def _forget_scheduler_state():
+    """Each test reads its own scheduler state rather than one an earlier test cached."""
+    clear_scheduler_state()
+    yield
+    clear_scheduler_state()
 
 
 def _tasks_read(active=(), *, offline=(), degraded=()):
-    """A ``collect_tasks_with_counts`` result: ``(active_rows, snapshots_by_label)``.
-
-    Only the offline and degraded roots get a unit; the scheduler reads the
-    snapshots solely through ``task_snapshot.classify``, so a healthy root
-    needs none.
-    """
-    now = datetime(2026, 1, 1, tzinfo=UTC)
-
-    def unit(label, failure):
-        return unmeasured_snapshot(label, now=now, reason='test', failure=failure)
-
-    return list(active), {
-        **{label: unit(label, SnapshotFailure.UNREACHABLE) for label in offline},
-        **{label: unit(label, SnapshotFailure.BUDGET) for label in degraded},
-    }
+    """A ``collect_tasks_with_counts`` result: ``{label: unit}``, each carrying its root's rows."""
+    return units_by_label(active, offline=offline, degraded=degraded)
 
 
 # ---------------------------------------------------------------------------
@@ -97,9 +108,9 @@ def test_module_contention_counts_sorted_desc():
         {'task_id': 'T2', 'lock_set': ['b', 'c']},
         {'task_id': 'T3', 'lock_set': ['b', 'd']},
     ]
-    current_holders = {'b': 'T1'}  # T1 holds 'b'
+    snapshot = SchedulerStateSnapshot(current_holders={'b': 'T1'})  # T1 holds 'b'
 
-    result = _module_contention_counts(rows, current_holders)
+    result = _module_contention_counts(rows, snapshot)
 
     assert isinstance(result, list)
     assert len(result) == 4
@@ -108,11 +119,15 @@ def test_module_contention_counts_sorted_desc():
     assert result[0]['path'] == 'b'
     assert result[0]['contention'] == 3
     assert result[0]['holder'] == 'T1'
+    assert result[0]['holders'] == ['T1']
+    assert result[0]['at_holder_limit'] is True
 
     # a, c, d follow with contention 1 (alphabetical for ties), no holder
     assert [r['path'] for r in result[1:]] == ['a', 'c', 'd']
     assert all(r['contention'] == 1 for r in result[1:])
     assert all(r['holder'] is None for r in result[1:])
+    assert all(r['holders'] == [] for r in result[1:])
+    assert all(r['at_holder_limit'] is False for r in result[1:])
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +199,7 @@ def test_compose_rows_joins_active_tasks_with_snapshot():
         'task_id', 'title', 'declared_priority', 'effective_priority',
         'priority_differs', 'skip_count', 'park_state', 'age_seconds',
         'lock_set', 'pinned', 'reserve_now', 'boost_tier', 'ttl_until',
+        'pin_order',
     }
     for row in rows:
         assert required_fields <= set(row.keys()), (
@@ -218,6 +234,38 @@ def test_compose_rows_joins_active_tasks_with_snapshot():
     assert r2['pinned'] is False
     assert r2['reserve_now'] is False
     assert r2['boost_tier'] is None
+
+
+def test_compose_rows_shows_the_pinned_tier_and_its_order():
+    """A pin reaches its unfinished prerequisite: the row reads 'pinned' with the pin order (task 9939).
+
+    A is B's prerequisite with no override row of its own, so it is pinned-tier
+    by inheritance: ``pinned`` stays False (no own row) while ``pin_order``
+    carries B's order.  C, which no pin reaches, has no pin order.
+    """
+    from dashboard.data.scheduler import _compose_rows
+
+    active_tasks = [
+        {'id': f'proj/T-{tid}', 'task_id': tid, 'title': f'Task {tid}', 'priority': declared,
+         'status': 'pending', 'started': 1, 'meta_files': []}
+        for tid, declared in (('A', 'low'), ('B', 'medium'), ('C', 'low'))
+    ]
+    snapshot = _scheduler_snapshot(
+        effective_priorities={'A': 'pinned', 'B': 'pinned', 'C': 'low'},
+        pin_orders={'A': 2, 'B': 2},
+        base_tiers={'A': 'low', 'B': 'medium', 'C': 'low'},
+        pin_queue=[{'task_id': 'B', 'order': 2}],
+        overrides={'B': {'pinned': True}},
+    )
+
+    rows = {row['task_id']: row for row in _compose_rows(active_tasks, SchedulerStateSnapshot.from_json(snapshot))}
+
+    a, b, c = rows['A'], rows['B'], rows['C']
+    assert (a['effective_priority'], a['priority_differs'], a['pinned'], a['pin_order']) == (
+        'pinned', True, False, 2,
+    )
+    assert (b['effective_priority'], b['pinned'], b['pin_order']) == ('pinned', True, 2)
+    assert (c['effective_priority'], c['priority_differs'], c['pin_order']) == ('low', False, None)
 
 
 # ---------------------------------------------------------------------------
@@ -601,28 +649,24 @@ async def test_degraded_project_parks_are_never_reported_stranded(
 
 
 # ---------------------------------------------------------------------------
-# task-2218 step-3: guard the first_success + whole-pair-retry + None-sentinel
-# contract that the upcoming _one_project -> first_success conversion must
-# preserve.
+# The first_success + None-sentinel contract, and the two retry axes: the
+# scheduler state fails over inside its own access datum (task 6584), the
+# two event reads fail over together on their own.
 # ---------------------------------------------------------------------------
 
 
-async def test_collect_scheduler_state_retries_whole_pair_on_second_url_when_events_fail(
+async def test_collect_scheduler_state_fails_over_only_the_events_when_events_fail(
     dummy_client, two_url_config
 ):
-    """A mid-run failure on url1 re-issues EVERY call on url2, not just events.
+    """A failed events read on url1 re-issues the two event reads on url2, not the state.
 
-    url1's get_scheduler_state succeeds but get_scheduler_events raises; the
-    whole (state, skip-events, recovery-events) group is then re-issued against
-    url2 rather than reusing url1's already-successful snapshot. Distinguishes
-    the two URLs' snapshots (skip_counts 99 vs 7) so a stray use of url1's
-    snapshot would be caught, and asserts get_scheduler_state is called again
-    on url2 (total 2 calls) rather than only retrying the events leg (which
-    would be 1 state call + N events calls).
+    url1's get_scheduler_state succeeds but get_scheduler_events raises. The
+    state is ``acquire_scheduler_state``'s datum, answered once by url1; only
+    the events legs move to url2. Distinguishes the two URLs' snapshots
+    (skip_counts 99 vs 7), so a row reading url2's snapshot would be caught.
 
-    The two event classes are fetched with independent row budgets, so a
-    successful project issues THREE calls, not two — the retry axis is still
-    the whole group.
+    The two event classes are fetched with independent row budgets, so url2
+    answers TWO events calls.
     """
     from unittest.mock import AsyncMock, patch
 
@@ -676,9 +720,8 @@ async def test_collect_scheduler_state_retries_whole_pair_on_second_url_when_eve
 
     assert project not in offline_projects
     assert len(rows) == 1
-    assert rows[0]['skip_count'] == 7, (
-        'row must reflect url2 snapshot (7) — a stray url1 value (99) means '
-        'the pair was not fully re-issued on url2'
+    assert rows[0]['skip_count'] == 99, (
+        "row must reflect url1's snapshot (99), the state datum's one answer"
     )
 
     composite_key = f'{project}/1'
@@ -687,13 +730,12 @@ async def test_collect_scheduler_state_retries_whole_pair_on_second_url_when_eve
 
     state_calls = [c for c in calls if c[1] == 'get_scheduler_state']
     events_calls = [c for c in calls if c[1] == 'get_scheduler_events']
-    assert len(state_calls) == 2, (
-        'get_scheduler_state must be re-issued on url2, not reused from url1'
+    assert state_calls == [(url1, 'get_scheduler_state')], (
+        'get_scheduler_state is answered once, by url1, inside its own access datum'
     )
     # url1: the skip-events call raises before the recovery one is reached.
     # url2: both event classes are fetched (independent row budgets).
-    assert len(events_calls) == 3
-    assert [c[0] for c in calls] == [url1, url1, url2, url2, url2]
+    assert [c[0] for c in events_calls] == [url1, url2, url2]
 
 
 async def test_collect_scheduler_state_all_urls_fail_marks_project_offline(
@@ -751,156 +793,31 @@ async def test_collect_scheduler_state_all_urls_fail_marks_project_offline(
 
 
 # ---------------------------------------------------------------------------
-# step-1370-5: collect_scheduler_state surfaces paused_projects
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_collect_scheduler_state_surfaces_paused_projects(
-    dummy_client, dummy_config
-):
-    """collect_scheduler_state returns paused_projects in the 6th tuple element.
-
-    Mirrors test_collect_scheduler_state_surfaces_offline_when_mcp_unreachable.
-    A snapshot with is_paused=True must yield paused_projects=[{project, reason}].
-    A snapshot with is_paused absent or False must yield paused_projects=[].
-    """
-    from unittest.mock import AsyncMock, patch
-
-    from dashboard.data.scheduler import collect_scheduler_state
-
-    project = dummy_config.project_root.name
-    pause_reason = 'park-stop: 5 tasks parked in 1h'
-
-    # --- Snapshot with is_paused=True ---
-    paused_snapshot = _scheduler_snapshot(
-        is_paused=True,
-        pause_reason=pause_reason,
-        snapshot_at='2026-05-15T00:00:00+00:00',
-    )
-
-    # state, skip events, recovery events — three calls per project.
-    mock_mcp_paused = AsyncMock(side_effect=[paused_snapshot, [], []])
-    mock_active = AsyncMock(return_value=_tasks_read())
-
-    with (
-        patch('dashboard.data.scheduler.mcp_tool_call', mock_mcp_paused),
-        patch('dashboard.data.scheduler.collect_tasks_with_counts', mock_active),
-    ):
-        _, _, _, _, _, paused_projects, _recovery, _degraded = \
-            await collect_scheduler_state(dummy_client, dummy_config)
-
-    assert paused_projects == [{'project': project, 'reason': pause_reason}], (
-        f'Expected paused_projects with one entry; got {paused_projects!r}'
-    )
-
-    # --- Snapshot with is_paused=False (or absent) must yield empty list ---
-    not_paused_snapshot = _scheduler_snapshot(
-        is_paused=False,
-        pause_reason=None,
-        snapshot_at='2026-05-15T00:00:00+00:00',
-    )
-
-    mock_mcp_not_paused = AsyncMock(side_effect=[not_paused_snapshot, [], []])
-    mock_active2 = AsyncMock(return_value=_tasks_read())
-
-    with (
-        patch('dashboard.data.scheduler.mcp_tool_call', mock_mcp_not_paused),
-        patch('dashboard.data.scheduler.collect_tasks_with_counts', mock_active2),
-    ):
-        _, _, _, _, _, paused_projects_empty, _recovery, _degraded = \
-            await collect_scheduler_state(dummy_client, dummy_config)
-
-    assert paused_projects_empty == [], (
-        f'Expected empty paused_projects when not paused; got {paused_projects_empty!r}'
-    )
-
-    # --- Snapshot with is_paused absent (pre-upgrade on-disk) must yield empty list ---
-    legacy_snapshot = _scheduler_snapshot(
-        snapshot_at='2026-05-15T00:00:00+00:00',
-    )
-
-    mock_mcp_legacy = AsyncMock(side_effect=[legacy_snapshot, [], []])
-    mock_active3 = AsyncMock(return_value=_tasks_read())
-
-    with (
-        patch('dashboard.data.scheduler.mcp_tool_call', mock_mcp_legacy),
-        patch('dashboard.data.scheduler.collect_tasks_with_counts', mock_active3),
-    ):
-        _, _, _, _, _, paused_projects_legacy, _recovery, _degraded = \
-            await collect_scheduler_state(dummy_client, dummy_config)
-
-    assert paused_projects_legacy == [], (
-        f'Expected empty paused_projects for legacy snapshot; got {paused_projects_legacy!r}'
-    )
-
-
-async def test_collect_scheduler_state_isolates_paused_across_projects(
-    dummy_client, tmp_path,
-):
-    """Mixed two-project fleet: only the paused project appears in paused_projects.
-
-    Project A (p1) is paused; project B (p2) is not.  A single
-    collect_scheduler_state call must include A in paused_projects and must NOT
-    include B — exercising the per-project conditional append at
-    scheduler.py:391-395 with a mixed fleet.
-    """
-    from unittest.mock import AsyncMock, patch
-
-    from dashboard.config import DashboardConfig
-    from dashboard.data.scheduler import collect_scheduler_state
-
-    p1 = tmp_path / 'p1'
-    p2 = tmp_path / 'p2'
-    p1.mkdir()
-    p2.mkdir()
-
-    config = DashboardConfig(project_root=p1, known_project_roots=[p2])
-
-    pause_reason = 'park-stop: 5 tasks parked in 1h'
-    snap_A = _scheduler_snapshot(
-        is_paused=True,
-        pause_reason=pause_reason,
-        snapshot_at='2026-05-15T00:00:00+00:00',
-    )
-    snap_B = _scheduler_snapshot(
-        is_paused=False,
-        pause_reason=None,
-        snapshot_at='2026-05-15T00:00:00+00:00',
-    )
-    snapshots = {str(p1.resolve()): snap_A, str(p2.resolve()): snap_B}
-
-    async def mock_mcp_call(client, url, tool, args):
-        if tool == 'get_scheduler_state':
-            return snapshots[args.get('project_root')]
-        return []
-
-    mock_active = AsyncMock(return_value=_tasks_read())
-
-    with (
-        patch('dashboard.data.scheduler.mcp_tool_call', side_effect=mock_mcp_call),
-        patch('dashboard.data.scheduler.collect_tasks_with_counts', mock_active),
-    ):
-        _rows, _modules, _pins, _events, _offline, paused_projects, _recovery, _degraded = \
-            await collect_scheduler_state(dummy_client, config)
-
-    assert paused_projects == [{'project': p1.name, 'reason': pause_reason}], (
-        f'Expected paused_projects with only project A; got {paused_projects!r}'
-    )
-
-
-# ---------------------------------------------------------------------------
 # step-11: shape_scheduler envelope
 # ---------------------------------------------------------------------------
+
+
+def _locking_row(task_id, path='src/a.py'):
+    """proj-a's task *task_id*, wanting *path*."""
+    return scheduler_row(task_id, lock_set=[path])
+
+
+def _held_module(path, *, holder, contention):
+    """proj-a's *path*, held to its limit by a live *holder*."""
+    return scheduler_module(
+        path, holders=[holder], holder=holder, at_holder_limit=True, contention=contention,
+        holder_project='proj-a', holder_live=True,
+    )
 
 
 def test_shape_scheduler_envelope():
     """shape_scheduler wraps inputs in SCHEDULER key with offline and paused flags."""
     from dashboard.data.redux_api import shape_scheduler
+    from dashboard.data.scheduler_wire import compact_scheduler
 
-    rows = [{'task_id': '1', 'title': 'T1'}]
-    modules = [{'path': 'src/a.py', 'holder': '1', 'contention': 1}]
-    pin_queue = [{'task_id': '1', 'order': 0}]
+    rows = [_locking_row('1')]
+    modules = [_held_module('src/a.py', holder='1', contention=1)]
+    pin_queue = [scheduler_pin('1', 0)]
     events_by_task = {'1': {'labels': [], 'values': []}}
     snapshot_at = '2026-01-01T00:00:00+00:00'
     paused_entry = {'project': 'proj-a', 'reason': 'park-stop: 3 tasks'}
@@ -925,14 +842,16 @@ def test_shape_scheduler_envelope():
         'degraded', 'degraded_projects',
         'paused', 'paused_projects',
         'recovery_events', 'recovery_event_counts',
+        'paths', 'project_roots', 'row_defaults', 'module_defaults',
     }
     assert inner['offline'] is True
     assert inner['offline_projects'] == ['proj-a']
     assert inner['paused'] is True
     assert inner['paused_projects'] == [paused_entry]
-    assert inner['rows'] == rows
-    assert inner['modules'] == modules
-    assert inner['pin_queue'] == pin_queue
+    compact = compact_scheduler(rows=rows, modules=modules, pin_queue=pin_queue)
+    for key in ('rows', 'modules', 'pin_queue', 'paths', 'project_roots', 'row_defaults', 'module_defaults'):
+        assert inner[key] == compact[key], key
+    assert not [row for row in inner['rows'] if 'lock_set' in row or 'project_root' in row]
     assert inner['events_by_task'] == events_by_task
     assert inner['snapshot_at'] == snapshot_at
 
@@ -998,16 +917,16 @@ def test_shape_scheduler_projects_degraded_separately_from_offline():
 def test_shape_scheduler_top_level_lists_are_shallow_copies():
     """shape_scheduler shallow-copies top-level containers so callers can mutate.
 
-    Pins the docstring claim that `list(rows)` / `dict(events_by_task)` are
-    fresh containers — appending to the result must not affect the caller's
-    inputs.  Inner dicts and sparkline lists remain aliased (caveat in the
+    Pins the docstring claim that the served lists and ``dict(events_by_task)``
+    are fresh containers — appending to the result must not affect the
+    caller's inputs.  Sparkline lists remain aliased (caveat in the
     docstring), but that's by design and not under test here.
     """
     from dashboard.data.redux_api import shape_scheduler
 
-    rows = [{'task_id': '1'}]
-    modules = [{'path': 'src/a.py'}]
-    pin_queue = [{'task_id': '1', 'order': 0}]
+    rows = [_locking_row('1')]
+    modules = [scheduler_module('src/a.py')]
+    pin_queue = [scheduler_pin('1', 0)]
     events_by_task = {'1': {'labels': [], 'values': []}}
 
     paused_projects = [{'project': 'p1', 'reason': 'park-stop: x'}]
@@ -1033,11 +952,33 @@ def test_shape_scheduler_top_level_lists_are_shallow_copies():
     inner['offline_projects'].append('sentinel')
     inner['paused_projects'].append({'project': 'sentinel', 'reason': None})
 
-    assert rows == [{'task_id': '1'}], 'rows must not be mutated by caller'
-    assert modules == [{'path': 'src/a.py'}], 'modules must not be mutated'
-    assert pin_queue == [{'task_id': '1', 'order': 0}], 'pin_queue must not be mutated'
+    assert rows == [_locking_row('1')], 'rows must not be mutated by caller'
+    assert modules == [scheduler_module('src/a.py')], 'modules must not be mutated'
+    assert pin_queue == [scheduler_pin('1', 0)], 'pin_queue must not be mutated'
     assert 'sentinel' not in events_by_task, 'events_by_task must be a copy'
     assert len(paused_projects) == 1, 'paused_projects must not be mutated by caller'
+
+
+def test_shape_scheduler_compacts_one_snapshots_lists_once():
+    """Every poll inside one snapshot-cache fill gets the same lists, and is served one compaction."""
+    from dashboard.data.redux_api import shape_scheduler
+
+    rows = [_locking_row('1'), _locking_row('2', 'src/b.py')]
+    modules = [scheduler_module('src/a.py')]
+    pin_queue = [scheduler_pin('1', 0)]
+
+    def served():
+        return shape_scheduler(
+            rows=rows, modules=modules, pin_queue=pin_queue, events_by_task={},
+            offline_projects=[], degraded_projects=[], paused_projects=[],
+            recovery_events={}, snapshot_at=None,
+        )['SCHEDULER']
+
+    first, second = served(), served()
+
+    assert first == second
+    assert all(a is b for a, b in zip(first['rows'], second['rows'], strict=True))
+    assert first['rows'] is not second['rows']
 
 
 # ---------------------------------------------------------------------------
@@ -1055,7 +996,7 @@ def test_scheduler_endpoint_returns_envelope_shape(client):
 
     empty_state_tuple = ([], [], [], {}, [], [], {}, [])
     with patch(
-        'dashboard.app.get_scheduler_snapshot',
+        'dashboard.api.scheduler.get_scheduler_snapshot',
         new=AsyncMock(return_value=(empty_state_tuple, None)),
     ):
         resp = client.get('/api/v2/dashboard/scheduler')
@@ -1093,7 +1034,7 @@ def test_scheduler_endpoint_keeps_offline_and_degraded_apart(client):
 
     state = ([], [], [], {}, ['down'], [], {}, ['slow'])
     with patch(
-        'dashboard.app.get_scheduler_snapshot',
+        'dashboard.api.scheduler.get_scheduler_snapshot',
         new=AsyncMock(return_value=(state, None)),
     ):
         inner = client.get('/api/v2/dashboard/scheduler').json()['SCHEDULER']
@@ -1104,13 +1045,35 @@ def test_scheduler_endpoint_keeps_offline_and_degraded_apart(client):
     assert inner['degraded'] is True
 
 
+def test_scheduler_endpoint_serves_each_path_and_root_once(client):
+    """The route serves the compact wire: a shared lock path and a project root cross once."""
+    from unittest.mock import AsyncMock, patch
+
+    rows = [_locking_row('1'), _locking_row('2')]
+    state = (
+        rows, [_held_module('src/a.py', holder='1', contention=2)], [scheduler_pin('2', 0)],
+        {}, [], [], {}, [],
+    )
+    with patch(
+        'dashboard.api.scheduler.get_scheduler_snapshot',
+        new=AsyncMock(return_value=(state, None)),
+    ):
+        inner = client.get('/api/v2/dashboard/scheduler').json()['SCHEDULER']
+
+    assert inner['paths'] == ['src/a.py']
+    assert [row['lock_ix'] for row in inner['rows']] == [[0], [0]]
+    assert not [row for row in inner['rows'] if 'lock_set' in row or 'project_root' in row]
+    assert 'project_root' not in inner['pin_queue'][0]
+    assert inner['project_roots'] == {'proj-a': '/srv/proj-a'}
+
+
 # ---------------------------------------------------------------------------
 # task-1569 step-1: get_scheduler_snapshot — TTL cache and expiry
 # ---------------------------------------------------------------------------
 
 
 async def test_get_scheduler_snapshot_caches_within_ttl_and_refetches_after_expiry(
-    dummy_client, dummy_config, monkeypatch
+    dummy_client, dummy_config, fake_clock
 ):
     """get_scheduler_snapshot returns cached result within TTL and re-fetches after expiry.
 
@@ -1118,8 +1081,9 @@ async def test_get_scheduler_snapshot_caches_within_ttl_and_refetches_after_expi
     both calls must return identical (state_tuple, snapshot_at), the state_tuple must
     equal the empty 6-tuple, and snapshot_at must be a non-None ISO-8601 string.
 
-    Part (b) Expiry: after _scheduler_cache_clear() + TTL set to 0.0, two calls
-    should each invoke the inner collector (counter == 2).
+    Part (b) Expiry: on a scheduler cache installed on fake time, a call, then
+    the clock advanced by the TTL, then a second call should each invoke the
+    inner collector (counter == 2).
     """
     from unittest.mock import AsyncMock, patch
 
@@ -1147,16 +1111,16 @@ async def test_get_scheduler_snapshot_caches_within_ttl_and_refetches_after_expi
     from datetime import datetime as _dt
     _dt.fromisoformat(snapshot_at1)  # raises ValueError if not valid ISO
 
-    # Part (b): expiry — reset cache and TTL
-    sched._scheduler_cache_clear()
-    monkeypatch.setattr(sched, '_SCHEDULER_TTL_SECONDS', 0.0)
+    # Part (b): expiry — a cache on fake time, advanced past its TTL
+    _scheduler_cache_on(fake_clock)
     mock_collector2 = AsyncMock(return_value=empty_state_tuple)
     with patch('dashboard.data.scheduler.collect_scheduler_state', new=mock_collector2):
         await sched.get_scheduler_snapshot(dummy_client, dummy_config)
+        fake_clock.advance(SNAPSHOT_TTL)
         await sched.get_scheduler_snapshot(dummy_client, dummy_config)
 
     assert mock_collector2.call_count == 2, (
-        f'expected 2 calls after TTL=0.0, got {mock_collector2.call_count}'
+        f'expected 2 calls across an expired TTL, got {mock_collector2.call_count}'
     )
 
 
@@ -1166,7 +1130,7 @@ async def test_get_scheduler_snapshot_caches_within_ttl_and_refetches_after_expi
 
 
 async def test_get_scheduler_snapshot_single_flight_collapses_concurrent_misses(
-    dummy_client, dummy_config, monkeypatch
+    dummy_client, dummy_config
 ):
     """Concurrent cache misses collapse to a single underlying collection.
 
@@ -1180,9 +1144,8 @@ async def test_get_scheduler_snapshot_single_flight_collapses_concurrent_misses(
 
     import dashboard.data.scheduler as sched
 
-    sched._scheduler_cache_clear()
-    # Disable TTL expiry so the test doesn't race against monotonic time
-    monkeypatch.setattr(sched, '_SCHEDULER_TTL_SECONDS', 9999.0)
+    # A TTL no test outlives, so the test doesn't race against monotonic time
+    _scheduler_cache_never_expiring()
 
     empty_state_tuple = ([], [], [], {}, [], [], {}, [])
     counter = 0
@@ -1219,25 +1182,26 @@ async def test_get_scheduler_snapshot_single_flight_collapses_concurrent_misses(
 
 # ---------------------------------------------------------------------------
 # task-2218 step-5: guard the TTLCache swap — hooks (_scheduler_cache_clear,
-# runtime-monkeypatchable _SCHEDULER_TTL_SECONDS) and single-flight must
-# survive get_scheduler_snapshot's cache moving onto mcp_fanout.TTLCache.
+# an installed CachePolicy's TTL and clock) and single-flight must survive
+# get_scheduler_snapshot's cache moving onto the app's CacheRegistry.
 # ---------------------------------------------------------------------------
 
 
 async def test_get_scheduler_snapshot_ttlcache_preserves_hooks_and_single_flight(
-    dummy_client, dummy_config, monkeypatch
+    dummy_client, dummy_config, fake_clock
 ):
     """One test exercising all three TTLCache-backed seams together.
 
     (a) Within TTL: two sequential calls invoke the collector once and return
         an identical (state_tuple, snapshot_at) pair.
-    (b) After _scheduler_cache_clear() + monkeypatching _SCHEDULER_TTL_SECONDS
-        to 0.0: two calls each invoke the collector (the callable/monkeypatched
-        TTL must still be honored, not a value captured once at construction).
-    (c) After _scheduler_cache_clear() + TTL 9999.0: three concurrent callers
-        on a cold cache (gated by an asyncio.Event) collapse onto exactly one
-        collector invocation and all three receive the same snapshot_at
-        (single-flight is preserved by TTLCache.get_or_refresh).
+    (b) On a registry whose scheduler policy runs on fake time: a call, the
+        clock advanced by that policy's TTL, then a second call each invoke
+        the collector (the installed policy's TTL and clock are the ones
+        honored, read from ``caches()`` at each call).
+    (c) On a cold cache whose TTL is 9999.0: three concurrent callers
+        (gated by an asyncio.Event) collapse onto exactly one collector
+        invocation and all three receive the same snapshot_at (single-flight
+        is preserved by TTLCache.get_or_refresh).
 
     Complements (rather than replaces) the pre-existing dedicated cache and
     single-flight tests above — this test's job is specifically to guard that
@@ -1262,21 +1226,20 @@ async def test_get_scheduler_snapshot_ttlcache_preserves_hooks_and_single_flight
     assert result1 == result2
     assert result1[1] is not None
 
-    # (b) TTL=0.0 monkeypatch — still honored after clear
-    sched._scheduler_cache_clear()
-    monkeypatch.setattr(sched, '_SCHEDULER_TTL_SECONDS', 0.0)
+    # (b) an installed policy on fake time — its TTL and clock are honored
+    _scheduler_cache_on(fake_clock)
     mock_collector_b = AsyncMock(return_value=empty_state_tuple)
     with patch('dashboard.data.scheduler.collect_scheduler_state', new=mock_collector_b):
         await sched.get_scheduler_snapshot(dummy_client, dummy_config)
+        fake_clock.advance(SNAPSHOT_TTL)
         await sched.get_scheduler_snapshot(dummy_client, dummy_config)
 
     assert mock_collector_b.call_count == 2, (
-        'callable/monkeypatched TTL=0.0 must force a re-fetch on every call'
+        "the installed policy's TTL, passed on its clock, must force a re-fetch"
     )
 
-    # (c) single-flight on a cold cache with TTL restored to a large value
-    sched._scheduler_cache_clear()
-    monkeypatch.setattr(sched, '_SCHEDULER_TTL_SECONDS', 9999.0)
+    # (c) single-flight on a cold cache whose TTL is a large value
+    _scheduler_cache_never_expiring()
     counter = 0
     started = asyncio.Event()
     release = asyncio.Event()
@@ -1323,7 +1286,7 @@ def test_scheduler_endpoint_threads_snapshot_at_through_envelope(client):
     empty_state_tuple = ([], [], [], {}, [], [], {}, [])
 
     with patch(
-        'dashboard.app.get_scheduler_snapshot',
+        'dashboard.api.scheduler.get_scheduler_snapshot',
         new=AsyncMock(return_value=(empty_state_tuple, known_snapshot_at)),
     ):
         resp = client.get('/api/v2/dashboard/scheduler')
@@ -1409,338 +1372,6 @@ async def test_scheduler_events_fetch_passes_explicit_limit(dummy_client, dummy_
 
 
 # ---------------------------------------------------------------------------
-# step-15: POST /scheduler/override — validation → 400
-# ---------------------------------------------------------------------------
-
-_PATCH_TARGET = 'dashboard.data.memory.mcp_tool_call'
-
-_OVERRIDE_INVALID_BODIES = [
-    pytest.param(None, None, id='non-dict-body'),
-    pytest.param({}, None, id='missing-task_id'),
-    pytest.param({'task_id': 123}, None, id='task_id-not-string'),
-    pytest.param({'task_id': ''}, None, id='task_id-empty'),
-    # project_root must be present so validation reaches the named branches below
-    pytest.param({'task_id': 'T1', 'project_root': '/proj', 'boost_tier': 'invalid_tier'}, 'invalid_boost_tier', id='bad-boost_tier'),
-    pytest.param({'task_id': 'T1', 'project_root': '/proj', 'pin_order': 5}, 'invalid_pin_order', id='pin_order-without-pinned'),
-    # Type checks: forwarding non-bool/non-int verbatim is inconsistent with strict validation
-    pytest.param({'task_id': 'T1', 'project_root': '/proj', 'pinned': 'yes'}, 'invalid_pinned', id='pinned-not-bool'),
-    pytest.param({'task_id': 'T1', 'project_root': '/proj', 'reserve_now': 1}, 'invalid_reserve_now', id='reserve_now-not-bool'),
-    pytest.param({'task_id': 'T1', 'project_root': '/proj', 'pinned': True, 'pin_order': '5'}, 'invalid_pin_order', id='pin_order-not-int'),
-]
-
-
-@pytest.mark.parametrize('body,expected_error', _OVERRIDE_INVALID_BODIES)
-def test_override_endpoint_rejects_invalid_body(client, body, expected_error):
-    """Invalid body → 400 with no MCP call.
-
-    For cases that reach named validation branches (boost_tier, pin_order),
-    also assert the specific error code so the branch is actually exercised.
-    """
-    from unittest.mock import AsyncMock, patch
-
-    with patch(_PATCH_TARGET, new=AsyncMock()) as mock_mcp:
-        if body is None:
-            resp = client.post(
-                '/api/v2/dashboard/scheduler/override',
-                content=b'not json',
-                headers={'Content-Type': 'application/json'},
-            )
-        else:
-            resp = client.post('/api/v2/dashboard/scheduler/override', json=body)
-
-    assert resp.status_code == 400
-    # Background monitoring tasks call mcp_tool_call via get_memory_status /
-    # get_queue_stats (both defined in memory.py, so they resolve through the
-    # patched module attribute).  Build a robust tool-name extractor that handles
-    # both positional and kwarg-style invocations, then assert an explicit
-    # allowlist: only the two known background tools are permitted; anything else
-    # (including 'set_task_priority_override') signals a regression where the
-    # override endpoint is invoking MCP before validation completes.
-    _BACKGROUND_MCP_TOOLS = frozenset({'get_status', 'get_queue_stats'})
-
-    def _tool_name(c):
-        return c.kwargs.get('tool_name') or (c.args[2] if len(c.args) >= 3 else None)
-
-    unexpected = {_tool_name(c) for c in mock_mcp.call_args_list} - _BACKGROUND_MCP_TOOLS - {None}
-    assert not unexpected, (
-        f'Unexpected MCP tool call(s) on 400 path: {unexpected!r}. '
-        f'Full call list: {mock_mcp.call_args_list}'
-    )
-    if expected_error is not None:
-        assert resp.json().get('error') == expected_error
-
-
-# ---------------------------------------------------------------------------
-# step-17: POST /scheduler/override — happy path and 502
-# ---------------------------------------------------------------------------
-
-
-def test_override_endpoint_proxies_verbatim_on_success(client):
-    """Valid body → 200 with MCP result forwarded verbatim."""
-    from unittest.mock import AsyncMock, patch
-
-    mcp_result = {'status': 'ok', 'task_id': 'T1'}
-    with patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)) as mock_mcp:
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/override',
-            json={'task_id': 'T1', 'project_root': '/proj', 'boost_tier': 'high'},
-        )
-
-    assert resp.status_code == 200
-    assert resp.json() == mcp_result
-    mock_mcp.assert_called_once()
-    _client, _url, tool_arg, _args = mock_mcp.call_args.args
-    assert tool_arg == 'set_task_priority_override'
-
-
-def test_override_endpoint_returns_502_when_all_unreachable(client):
-    """All URLs unreachable → 502."""
-    from unittest.mock import AsyncMock, patch
-
-    import httpx
-
-    with patch(_PATCH_TARGET, new=AsyncMock(side_effect=httpx.ConnectError('refused'))):
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/override',
-            json={'task_id': 'T1', 'project_root': '/proj'},
-        )
-
-    assert resp.status_code == 502
-    assert resp.json().get('error') == 'fused_memory_unreachable'
-
-
-# ---------------------------------------------------------------------------
-# step-19: POST /scheduler/clear-override — validation, proxy, 404, 502
-# ---------------------------------------------------------------------------
-
-_CLEAR_INVALID_BODIES = [
-    pytest.param(None, id='non-dict-body'),
-    pytest.param({}, id='missing-task_id'),
-    pytest.param({'task_id': ''}, id='empty-task_id'),
-    pytest.param({'task_id': 'T1', 'fields': 'not-a-list'}, id='fields-not-list'),
-    pytest.param({'task_id': 'T1', 'fields': ['bad_field']}, id='invalid-field'),
-]
-
-
-@pytest.mark.parametrize('body', _CLEAR_INVALID_BODIES)
-def test_clear_override_rejects_invalid_body(client, body):
-    """Invalid body → 400 with no MCP call."""
-    from unittest.mock import AsyncMock, patch
-
-    with patch(_PATCH_TARGET, new=AsyncMock()) as mock_mcp:
-        if body is None:
-            resp = client.post(
-                '/api/v2/dashboard/scheduler/clear-override',
-                content=b'not json',
-                headers={'Content-Type': 'application/json'},
-            )
-        else:
-            resp = client.post('/api/v2/dashboard/scheduler/clear-override', json=body)
-
-    assert resp.status_code == 400
-    assert mock_mcp.call_count == 0
-
-
-def test_clear_override_proxies_verbatim_on_success(client):
-    """Valid body → 200, tool name is clear_task_priority_override."""
-    from unittest.mock import AsyncMock, patch
-
-    mcp_result = {'status': 'ok', 'task_id': 'T1'}
-    with patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)) as mock_mcp:
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/clear-override',
-            json={'task_id': 'T1', 'project_root': '/proj', 'fields': ['boost_tier']},
-        )
-
-    assert resp.status_code == 200
-    assert resp.json() == mcp_result
-    _client, _url, tool_arg, _args = mock_mcp.call_args.args
-    assert tool_arg == 'clear_task_priority_override'
-
-
-def test_clear_override_returns_404_on_not_found(client):
-    """MCP returns not_found → 404 verbatim."""
-    from unittest.mock import AsyncMock, patch
-
-    mcp_result = {'error': 'not_found', 'task_id': 'T1'}
-    with patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)):
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/clear-override',
-            json={'task_id': 'T1', 'project_root': '/proj'},
-        )
-
-    assert resp.status_code == 404
-    assert resp.json() == mcp_result
-
-
-def test_clear_override_returns_502_when_all_unreachable(client):
-    """All URLs unreachable → 502."""
-    from unittest.mock import AsyncMock, patch
-
-    import httpx
-
-    with patch(_PATCH_TARGET, new=AsyncMock(side_effect=httpx.ConnectError('refused'))):
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/clear-override',
-            json={'task_id': 'T1', 'project_root': '/proj'},
-        )
-
-    assert resp.status_code == 502
-
-
-# ---------------------------------------------------------------------------
-# step-21: POST /scheduler/reorder-pin-queue — validation, proxy, 502
-# ---------------------------------------------------------------------------
-
-_REORDER_INVALID_BODIES = [
-    pytest.param(None, id='non-dict-body'),
-    pytest.param({}, id='missing-task_ids'),
-    pytest.param({'task_ids': 'not-a-list'}, id='task_ids-not-list'),
-    pytest.param({'task_ids': ['T1', 'T1'], 'project_root': '/proj'}, id='duplicate-task_ids'),
-    # Element-type validation — match the strict checking on the override
-    # endpoint so junk values fail fast at the boundary rather than at MCP.
-    pytest.param({'task_ids': [1, '1'], 'project_root': '/proj'}, id='task_ids-non-string-element'),
-    pytest.param({'task_ids': [None], 'project_root': '/proj'}, id='task_ids-null-element'),
-    pytest.param({'task_ids': [''], 'project_root': '/proj'}, id='task_ids-empty-element'),
-    pytest.param({'task_ids': [{}, []], 'project_root': '/proj'}, id='task_ids-junk-elements'),
-]
-
-
-@pytest.mark.parametrize('body', _REORDER_INVALID_BODIES)
-def test_reorder_pin_queue_rejects_invalid_body(client, body):
-    """Invalid body → 400 with no MCP call."""
-    from unittest.mock import AsyncMock, patch
-
-    with patch(_PATCH_TARGET, new=AsyncMock()) as mock_mcp:
-        if body is None:
-            resp = client.post(
-                '/api/v2/dashboard/scheduler/reorder-pin-queue',
-                content=b'not json',
-                headers={'Content-Type': 'application/json'},
-            )
-        else:
-            resp = client.post('/api/v2/dashboard/scheduler/reorder-pin-queue', json=body)
-
-    assert resp.status_code == 400
-    assert mock_mcp.call_count == 0
-
-
-def test_reorder_pin_queue_proxies_verbatim_on_success(client):
-    """Valid body → 200, tool name is reorder_pin_queue."""
-    from unittest.mock import AsyncMock, patch
-
-    mcp_result = {'status': 'ok'}
-    with patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)) as mock_mcp:
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/reorder-pin-queue',
-            json={'task_ids': ['T1', 'T2'], 'project_root': '/proj'},
-        )
-
-    assert resp.status_code == 200
-    assert resp.json() == mcp_result
-    _client, _url, tool_arg, args = mock_mcp.call_args.args
-    assert tool_arg == 'reorder_pin_queue'
-    assert args['task_ids'] == ['T1', 'T2']
-    assert args['project_root'] == '/proj'
-
-
-def test_reorder_pin_queue_returns_502_when_all_unreachable(client):
-    """All URLs unreachable → 502."""
-    from unittest.mock import AsyncMock, patch
-
-    import httpx
-
-    with patch(_PATCH_TARGET, new=AsyncMock(side_effect=httpx.ConnectError('refused'))):
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/reorder-pin-queue',
-            json={'task_ids': ['T1'], 'project_root': '/proj'},
-        )
-
-    assert resp.status_code == 502
-
-
-# ---------------------------------------------------------------------------
-# step-1 (task 1873): POST /scheduler/evict-park — validation, proxy, 502
-# ---------------------------------------------------------------------------
-
-_EVICT_PARK_INVALID_BODIES = [
-    pytest.param(None, 'invalid_body', id='non-dict-body'),
-    pytest.param({}, 'invalid_task_id', id='missing-task_id'),
-    pytest.param({'task_id': ''}, 'invalid_task_id', id='empty-task_id'),
-    pytest.param({'task_id': 123}, 'invalid_task_id', id='task_id-not-string'),
-    pytest.param({'task_id': 'T1'}, 'invalid_project_root', id='missing-project_root'),
-    pytest.param({'task_id': 'T1', 'project_root': ''}, 'invalid_project_root', id='empty-project_root'),
-    pytest.param({'task_id': 'T1', 'project_root': 42}, 'invalid_project_root', id='project_root-not-string'),
-]
-
-
-@pytest.mark.parametrize('body,expected_error', _EVICT_PARK_INVALID_BODIES)
-def test_evict_park_endpoint_rejects_invalid_body(client, body, expected_error):
-    """Invalid body → 400 with no request_park_eviction MCP call."""
-    from unittest.mock import AsyncMock, patch
-
-    with patch(_PATCH_TARGET, new=AsyncMock()) as mock_mcp:
-        if body is None:
-            resp = client.post(
-                '/api/v2/dashboard/scheduler/evict-park',
-                content=b'not json',
-                headers={'Content-Type': 'application/json'},
-            )
-        else:
-            resp = client.post('/api/v2/dashboard/scheduler/evict-park', json=body)
-
-    assert resp.status_code == 400
-    assert resp.json().get('error') == expected_error
-
-    _BACKGROUND_MCP_TOOLS = frozenset({'get_status', 'get_queue_stats'})
-
-    def _tool_name(c):
-        return c.kwargs.get('tool_name') or (c.args[2] if len(c.args) >= 3 else None)
-
-    unexpected = {_tool_name(c) for c in mock_mcp.call_args_list} - _BACKGROUND_MCP_TOOLS - {None}
-    assert not unexpected, (
-        f'Unexpected MCP tool call(s) on 400 path: {unexpected!r}. '
-        f'Full call list: {mock_mcp.call_args_list}'
-    )
-
-
-def test_evict_park_endpoint_proxies_verbatim_on_success(client):
-    """Valid body → 200 with MCP result forwarded verbatim; tool == request_park_eviction."""
-    from unittest.mock import AsyncMock, patch
-
-    mcp_result = {'requested': True, 'task_id': '42'}
-    with patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)) as mock_mcp:
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/evict-park',
-            json={'task_id': '42', 'project_root': '/proj'},
-        )
-
-    assert resp.status_code == 200
-    assert resp.json() == mcp_result
-    mock_mcp.assert_called_once()
-    _client, _url, tool_arg, args = mock_mcp.call_args.args
-    assert tool_arg == 'request_park_eviction'
-    assert args['task_id'] == '42'
-    assert args['project_root'] == '/proj'
-
-
-def test_evict_park_endpoint_returns_502_when_all_unreachable(client):
-    """All URLs unreachable → 502 fused_memory_unreachable."""
-    from unittest.mock import AsyncMock, patch
-
-    import httpx
-
-    with patch(_PATCH_TARGET, new=AsyncMock(side_effect=httpx.ConnectError('refused'))):
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/evict-park',
-            json={'task_id': '42', 'project_root': '/proj'},
-        )
-
-    assert resp.status_code == 502
-    assert resp.json().get('error') == 'fused_memory_unreachable'
-
-
-# ---------------------------------------------------------------------------
 # step-32: _compose_rows propagates project and project_root fields
 # ---------------------------------------------------------------------------
 
@@ -1749,8 +1380,8 @@ def test_compose_rows_propagates_project_and_project_root():
     """_compose_rows copies project and project_root from input tasks verbatim.
 
     Without these fields the React drawer's ActionsPanel.submit and
-    ActivePinsStrip unpin handlers send empty project_root, causing every
-    override/unpin call to 400 with invalid_project_root.
+    ActivePinsStrip unpin handlers send empty project_root, so every
+    override/unpin call is refused with 422 at ('body', 'project_root').
     """
     from dashboard.data.scheduler import _compose_rows
 
@@ -1797,8 +1428,8 @@ async def test_collect_scheduler_state_enriches_active_tasks_with_project_root(
     """collect_scheduler_state must populate project_root and project on every row.
 
     Regression: the enrichment loop only added task_id; rows were missing
-    project_root and project, causing override/unpin calls to 400 with
-    invalid_project_root.
+    project_root and project, so override/unpin calls were refused for an
+    invalid project_root (now 422 at ('body', 'project_root')).
     """
     from unittest.mock import AsyncMock, patch
 
@@ -1939,164 +1570,18 @@ def test_compose_rows_supports_project_filter_isolation():
 
 
 # ---------------------------------------------------------------------------
-# step-37: clear-override boundary uses ttl_until (not raw MCP ttl wire name)
-# ---------------------------------------------------------------------------
-
-
-def test_clear_override_whitelist_uses_ttl_until_not_ttl(client):
-    """clear-override: fields=['ttl_until'] valid (200); fields=['ttl'] invalid (400).
-
-    The dashboard boundary speaks 'ttl_until' (matching the row shape);
-    the MCP wire name 'ttl' must NOT be accepted at the dashboard layer.
-    """
-    from unittest.mock import AsyncMock, patch
-
-    mcp_result = {'status': 'ok', 'task_id': 'T1'}
-
-    # ttl_until is the canonical dashboard name → accepted
-    with patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)):
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/clear-override',
-            json={'task_id': 'T1', 'project_root': '/p', 'fields': ['ttl_until']},
-        )
-    assert resp.status_code == 200, (
-        f"Expected 200 for fields=['ttl_until'], got {resp.status_code}: {resp.text}"
-    )
-
-    # 'ttl' is the MCP wire name — it must be rejected at the dashboard boundary
-    with patch(_PATCH_TARGET, new=AsyncMock()) as mock_mcp:
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/clear-override',
-            json={'task_id': 'T1', 'project_root': '/p', 'fields': ['ttl']},
-        )
-    assert resp.status_code == 400, (
-        f"Expected 400 for fields=['ttl'], got {resp.status_code}: {resp.text}"
-    )
-    assert mock_mcp.call_count == 0
-
-
-def test_clear_override_translates_ttl_until_to_mcp_ttl(client):
-    """Dashboard translates fields=['ttl_until'] → fields=['ttl'] before calling MCP.
-
-    Keeps dashboard boundary speaking 'ttl_until' while the MCP tool
-    receives its expected 'ttl' key. Add a comment in the impl so future
-    maintainers don't re-invert the mapping.
-    """
-    from unittest.mock import AsyncMock, patch
-
-    mcp_result = {'status': 'ok', 'task_id': 'T1'}
-    with patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)) as mock_mcp:
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/clear-override',
-            json={'task_id': 'T1', 'project_root': '/p', 'fields': ['ttl_until']},
-        )
-
-    assert resp.status_code == 200
-    _client, _url, tool_arg, args = mock_mcp.call_args.args
-    assert tool_arg == 'clear_task_priority_override'
-    # Dashboard must translate 'ttl_until' → 'ttl' before forwarding to MCP
-    assert args.get('fields') == ['ttl'], (
-        f"Expected MCP fields=['ttl'], got {args.get('fields')!r}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# step-39: override endpoint accepts ttl_minutes and translates to ttl_secs
-# ---------------------------------------------------------------------------
-
-
-def test_override_endpoint_accepts_ttl_minutes_and_translates_to_ttl_secs(client):
-    """POST /override with ttl_minutes=60 → MCP receives ttl_secs=3600.
-
-    Client sends ttl_minutes (matching the drawer UI input field); dashboard
-    translates to MCP's ttl_secs. The user-facing name must NOT leak to MCP.
-    Verified against fused-memory tool signature (tools.py:2380).
-    """
-    from unittest.mock import AsyncMock, patch
-
-    mcp_result = {'status': 'ok', 'task_id': 'T1'}
-    with patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)) as mock_mcp:
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/override',
-            json={
-                'task_id': 'T1',
-                'project_root': '/proj',
-                'pinned': True,
-                'ttl_minutes': 60,
-            },
-        )
-
-    assert resp.status_code == 200
-    _client, _url, tool_arg, args = mock_mcp.call_args.args
-    assert 'ttl_secs' in args, f'Expected ttl_secs in MCP args, got: {args}'
-    assert args['ttl_secs'] == 3600, f'Expected 3600, got {args["ttl_secs"]}'
-    assert 'ttl_minutes' not in args, (
-        f'ttl_minutes must not leak to MCP, got args={args}'
-    )
-
-
-@pytest.mark.parametrize('bad_ttl', [
-    pytest.param(0, id='ttl_minutes-zero'),
-    pytest.param(-5, id='ttl_minutes-negative'),
-    pytest.param(1441, id='ttl_minutes-too-large'),
-    pytest.param('one-hour', id='ttl_minutes-string'),
-    pytest.param(None, id='ttl_minutes-null'),
-])
-def test_override_endpoint_rejects_invalid_ttl_minutes(client, bad_ttl):
-    """POST /override with invalid ttl_minutes → 400 invalid_ttl_minutes, no MCP call."""
-    from unittest.mock import AsyncMock, patch
-
-    with patch(_PATCH_TARGET, new=AsyncMock()) as mock_mcp:
-        resp = client.post(
-            '/api/v2/dashboard/scheduler/override',
-            json={
-                'task_id': 'T1',
-                'project_root': '/proj',
-                'ttl_minutes': bad_ttl,
-            },
-        )
-
-    assert resp.status_code == 400, (
-        f'Expected 400 for ttl_minutes={bad_ttl!r}, got {resp.status_code}: {resp.text}'
-    )
-    assert mock_mcp.call_count == 0
-
-
-# ---------------------------------------------------------------------------
-# step-23: index.html references new scheduler JSX files + cache-buster floor
+# step-23: index.html references new scheduler JSX files
 # ---------------------------------------------------------------------------
 
 
 def test_index_html_references_new_scheduler_jsx_files(client):
-    """index.html must include script tags for the three new scheduler JSX files.
-
-    Also pins every ?v= cache-buster on /static/redux/* assets at or above the
-    floor the scheduler jsx registration landed at.
-
-    That pin is ANTI-REVERT, not a live bump check: index.html is far past 10
-    today, so it fails only if someone rolls the cache-busters back below what
-    scheduler jsx registration needed. Whether the versions are UNIFORM, and
-    whether the newest bump landed, are both asserted in test_index_html.py.
-    """
-    import re
-
+    """index.html must include script tags for the three new scheduler JSX files."""
     resp = client.get('/static/redux/index.html')
     assert resp.status_code == 200
     body = resp.text
 
     for jsx in ('tab_scheduler.jsx', 'scheduler_heatmap.jsx', 'scheduler_drawer.jsx'):
         assert jsx in body, f'index.html missing script tag for {jsx}'
-
-    # Extract all ?v=NNN suffixes from /static/redux/ asset URLs
-    versions = {int(v) for v in re.findall(r'/static/redux/[^"\']+\?v=(\d+)', body)}
-    assert versions, (
-        'index.html carries no /static/redux/*?v=<n> asset tags at all — the '
-        'cache-buster convention has been dropped or the URLs were rewritten.'
-    )
-    assert min(versions) >= 10, (
-        f'the oldest index.html cache-buster version is {min(versions)}, '
-        'expected >= 10 (the floor scheduler jsx registration landed at).'
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -2119,7 +1604,7 @@ def test_module_contention_counts_tags_project_and_holder_project():
 
     rows = [{'task_id': '1', 'lock_set': ['src/a.py']}]
     result = _module_contention_counts(
-        rows, {'src/a.py': '1'}, project='proj-a',
+        rows, SchedulerStateSnapshot(current_holders={'src/a.py': '1'}), project='proj-a',
     )
 
     assert len(result) == 1
@@ -2129,7 +1614,7 @@ def test_module_contention_counts_tags_project_and_holder_project():
 
     # When no holder is present, holder_project must be None
     result2 = _module_contention_counts(
-        rows, {}, project='proj-a',
+        rows, SchedulerStateSnapshot(), project='proj-a',
     )
     assert result2[0]['project'] == 'proj-a'
     assert result2[0]['holder_project'] is None
@@ -2148,8 +1633,10 @@ def test_holder_project_set_iff_holder_set_jsx_contract():
     from dashboard.data.scheduler import _module_contention_counts
 
     rows = [{'task_id': '1', 'lock_set': ['src/a.py']}]
-    with_holder = _module_contention_counts(rows, {'src/a.py': '1'}, project='proj-a')
-    without_holder = _module_contention_counts(rows, {}, project='proj-a')
+    with_holder = _module_contention_counts(
+        rows, SchedulerStateSnapshot(current_holders={'src/a.py': '1'}), project='proj-a',
+    )
+    without_holder = _module_contention_counts(rows, SchedulerStateSnapshot(), project='proj-a')
 
     # Bi-conditional: set together or not at all
     assert (with_holder[0]['holder'] is not None) == (with_holder[0]['holder_project'] is not None), (
@@ -2376,8 +1863,43 @@ async def test_collect_scheduler_state_refuses_a_malformed_reply_at_the_parse_bo
     assert pin_queue == []
     assert any(
         r.levelno == logging.WARNING and r.name == 'dashboard.data.scheduler'
+        and 'is not a scheduler snapshot' in r.getMessage()
         for r in caplog.records
     ), [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize('has_unit', [False, True], ids=['missing', 'present'])
+async def test_collect_scheduler_state_names_a_root_the_collector_gave_no_unit(
+    dummy_client, dummy_config, caplog, has_unit,
+):
+    """A configured root with no unit is a broken collector, said by name.
+
+    ``collect_tasks_with_counts`` promises a unit for every configured root.
+    The root still shows no active tasks either way, but only a MISSING unit
+    is logged, so a broken promise does not pass for a quiet project.
+    """
+    from unittest.mock import AsyncMock, patch
+
+    from dashboard.data.scheduler import collect_scheduler_state
+
+    label = dummy_config.project_root.name
+    units = {label: measured_unit()} if has_unit else {}
+    mock_mcp = AsyncMock(side_effect=[_scheduler_snapshot(), [], []])
+
+    with (
+        patch('dashboard.data.scheduler.mcp_tool_call', mock_mcp),
+        patch(
+            'dashboard.data.scheduler.collect_tasks_with_counts',
+            AsyncMock(return_value=units),
+        ),
+        caplog.at_level(logging.WARNING, logger='dashboard.data.scheduler'),
+    ):
+        rows, *_ = await collect_scheduler_state(dummy_client, dummy_config)
+
+    messages = [r.getMessage() for r in caplog.records]
+    named = [m for m in messages if 'no unit for' in m and label in m]
+    assert rows == []
+    assert len(named) == (0 if has_unit else 1), messages
 
 
 async def test_collect_scheduler_state_ignores_an_unknown_key_from_a_newer_producer(
@@ -2389,8 +1911,6 @@ async def test_collect_scheduler_state_ignores_an_unknown_key_from_a_newer_produ
 
     fixed = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
     reply = _scheduler_snapshot(
-        is_paused=True,
-        pause_reason='park-stop: test',
         pin_queue=[{'task_id': '1', 'order': 1}],
         park_stacks={'src/a': [{'owner': '9', 'rank': 2, 'shadowed': False,
                                 'installed_at': '', 'source': 'fairness', 'tier': 'medium'}]},
@@ -2406,9 +1926,7 @@ async def test_collect_scheduler_state_ignores_an_unknown_key_from_a_newer_produ
             return await collect_scheduler_state(dummy_client, dummy_config, now=fixed)
 
     baseline = await collect(reply)
-    _rows, modules, pin_queue, _events, _offline, paused, _recovery, _degraded = baseline
-    project = dummy_config.project_root.name
-    assert paused == [{'project': project, 'reason': 'park-stop: test'}]
+    _rows, modules, pin_queue, _events, _offline, _paused, _recovery, _degraded = baseline
     assert [pin['task_id'] for pin in pin_queue] == ['1']
     assert [(m['path'], m['parked_by']) for m in modules] == [('src/a', '9')]
 
@@ -2567,8 +2085,9 @@ def test_compose_rows_deep_path_holder_resolves_in_module_contention():
     ]
     snapshot = _scheduler_snapshot(current_holders={'orchestrator/src': '7'})
 
-    rows = _compose_rows(active_tasks, SchedulerStateSnapshot.from_json(snapshot), depth=2)
-    modules = _module_contention_counts(rows, snapshot['current_holders'], project='orch')
+    parsed = SchedulerStateSnapshot.from_json(snapshot)
+    rows = _compose_rows(active_tasks, parsed, depth=2)
+    modules = _module_contention_counts(rows, parsed, project='orch')
 
     assert len(modules) == 1
     assert modules[0]['path'] == 'orchestrator/src'
@@ -2588,7 +2107,9 @@ def test_module_contention_counts_resolves_sub_lock_depth_parent_holder():
 
     rows = [{'task_id': '1', 'lock_set': ['foo/bar']}]
     # Holder is keyed at the parent 'foo' (fewer than lock_depth components).
-    result = _module_contention_counts(rows, {'foo': 'T-9'}, project='p')
+    result = _module_contention_counts(
+        rows, SchedulerStateSnapshot(current_holders={'foo': 'T-9'}), project='p',
+    )
 
     assert len(result) == 1
     assert result[0]['path'] == 'foo/bar'
@@ -2686,7 +2207,7 @@ def test_module_contention_counts_attaches_parked_by_and_stack():
     live_task_ids = {'low', 'high'}
 
     result = _module_contention_counts(
-        rows, {}, project='p',
+        rows, SchedulerStateSnapshot(), project='p',
         park_stacks=park_stacks,
         live_task_ids=live_task_ids,
     )
@@ -2781,7 +2302,7 @@ def test_module_contention_counts_mixed_liveness_stack():
     rows = [{'task_id': 'alive', 'lock_set': ['m']}]
 
     result = _module_contention_counts(
-        rows, {}, project='p',
+        rows, SchedulerStateSnapshot(), project='p',
         park_stacks=park_stacks,
         live_task_ids=live_task_ids,
     )

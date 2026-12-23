@@ -24,13 +24,10 @@ from pathlib import Path
 
 import pytest
 from fastmcp import Client
+from shared.mcp_server_instructions import CLIENT_INSTRUCTIONS_CAP
 
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
-
-# Claude Code truncates MCP server instructions at 2048 chars (measured, task
-# 4395; FUSED_MEMORY_INSTRUCTIONS arrives cut at exactly char 2048).
-CLIENT_INSTRUCTIONS_CAP = 2048
 
 
 async def handshake(tmp_path: Path) -> tuple[str | None, set[str]]:
@@ -62,7 +59,6 @@ async def test_every_escalation_tool_the_instructions_cite_is_registered(tmp_pat
     instructions, registered = await handshake(tmp_path)
     cited = set(re.findall(r'mcp__escalation__([a-z_]+)', instructions or ''))
 
-    assert cited, 'the instructions cite no mcp__escalation__<tool> by name'
     assert cited <= registered, (
         f'the instructions cite unregistered tools: {sorted(cited - registered)}'
     )

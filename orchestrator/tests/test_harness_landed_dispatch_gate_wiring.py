@@ -20,12 +20,32 @@ assertion style, same patch-the-module-fn convention.
 from __future__ import annotations
 
 import logging
+import time
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from escalation.queue import EscalationQueue
 
-from orchestrator.config import DeliveredChecksConfig
+from orchestrator.config import DeliveredChecksConfig, LandedOutboxConfig
 from orchestrator.harness import Harness
+
+
+def _landed_report(counts: dict[str, int], parked: tuple = ()) -> SimpleNamespace:
+    """Stands in for ``merge_lane/worker.py::LandedReconcileReport``.
+
+    Importing the real class would make this file lane-importing, so the
+    merge-lane ratchet would start counting its Harness private reads.
+    """
+    return SimpleNamespace(counts=counts, parked=parked)
+
+
+def _parked_row(task_id: str, landed_at: float) -> SimpleNamespace:
+    """Stands in for ``merge_lane/landed_outbox.py::LandedRow``, for the same reason."""
+    return SimpleNamespace(
+        task_id=task_id, branch_tip_sha='a' * 40, advanced_sha='b' * 40, landed_at=landed_at,
+    )
 
 
 def _build_harness(mock_orch_config) -> Harness:
@@ -163,7 +183,7 @@ class TestHarnessArmsDeliveredChecksGuard:
 
         with patch(
             'orchestrator.harness.reconcile_landed_outbox',
-            new=AsyncMock(return_value={}),
+            new=AsyncMock(return_value=_landed_report({})),
         ) as mock_reconcile:
             await h._reconcile_landed_outbox()
 
@@ -208,7 +228,7 @@ class TestHarnessArmsDeliveredChecksGuard:
 
         with patch(
             f'orchestrator.harness.{module_fn}',
-            new=AsyncMock(return_value={} if not args else False),
+            new=AsyncMock(return_value=_landed_report({}) if not args else False),
         ) as mock_reconcile:
             await getattr(h, method)(*args)
 
@@ -218,6 +238,15 @@ class TestHarnessArmsDeliveredChecksGuard:
         # path must stay wired rather than falling back to the None default.
         assert mock_reconcile.await_args.kwargs['project_root'] is not None
         assert mock_reconcile.await_args.kwargs['check_timeout_secs'] == 11.0
+
+
+async def _reconcile_with(h: Harness, counts: dict[str, int], parked: tuple) -> None:
+    with patch(
+        'orchestrator.harness.reconcile_landed_outbox',
+        new=AsyncMock(return_value=_landed_report(counts, parked)),
+    ):
+        await h._reconcile_landed_outbox()
+
 
 
 @pytest.mark.asyncio
@@ -236,18 +265,37 @@ class TestReconcileLandedOutboxSummaryVisibility:
 
         with caplog.at_level(logging.INFO, logger='orchestrator.harness'), patch(
             'orchestrator.harness.reconcile_landed_outbox',
-            new=AsyncMock(return_value=report),
+            new=AsyncMock(return_value=_landed_report(report)),
         ):
             await h._reconcile_landed_outbox()
 
         assert 'delivered_checks_withheld=3' in caplog.text
+
+    async def test_summary_includes_the_pruned_stale_evidence_count(
+        self, mock_orch_config, caplog,
+    ) -> None:
+        """Task 13178: a disposed-of proven-stale row is counted, not silent."""
+        h, _worker = _armed_harness(mock_orch_config)
+        report = {
+            'pruned_not_landed': 0, 'marked_done': 0, 'already_done_pruned': 0,
+            'skipped': 0, 'stale_conflict': 0, 'pruned_stale_evidence': 2,
+            'delivered_checks_withheld': 0, 'errors': 0,
+        }
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'), patch(
+            'orchestrator.harness.reconcile_landed_outbox',
+            new=AsyncMock(return_value=_landed_report(report)),
+        ):
+            await h._reconcile_landed_outbox()
+
+        assert 'pruned_stale_evidence=2' in caplog.text
 
     async def test_report_missing_the_new_key_still_logs(
         self, mock_orch_config, caplog,
     ) -> None:
         """An older/foreign reconciler's report dict must not raise.
 
-        Preserves the existing ``report.get(key, 0)`` idiom for the new key —
+        Preserves the existing ``report.counts.get(key, 0)`` idiom for the new key —
         a KeyError here would abort startup reconciliation over a telemetry
         field.
         """
@@ -255,8 +303,70 @@ class TestReconcileLandedOutboxSummaryVisibility:
 
         with caplog.at_level(logging.INFO, logger='orchestrator.harness'), patch(
             'orchestrator.harness.reconcile_landed_outbox',
-            new=AsyncMock(return_value={'marked_done': 1}),
+            new=AsyncMock(return_value=_landed_report({'marked_done': 1})),
         ):
             await h._reconcile_landed_outbox()
 
         assert 'delivered_checks_withheld=0' in caplog.text
+        assert 'pruned_stale_evidence=0' in caplog.text
+        assert 'skipped_parked=0' in caplog.text
+        assert 'parked_ages=none' in caplog.text
+
+    # Task 4646: a parked task's kept row is counted and aged, and one L1 bounds the hold.
+    async def test_summary_shows_the_count_and_each_kept_row_age(
+        self, mock_orch_config, caplog,
+    ) -> None:
+        h, _worker = _armed_harness(mock_orch_config)
+        h.config.landed_outbox = LandedOutboxConfig()
+        landed_at = time.time() - 2 * 3600
+        parked = (_parked_row('P1', landed_at), _parked_row('P2', landed_at))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+            await _reconcile_with(h, {'skipped_parked': 2}, parked)
+
+        assert 'skipped_parked=2' in caplog.text
+        assert 'parked_ages=P1=2.' in caplog.text
+        assert ' P2=2.' in caplog.text
+
+    async def test_a_row_past_the_bound_files_one_l1(
+        self, mock_orch_config, tmp_path: Path,
+    ) -> None:
+        # OLD is 2h old: past the configured 1h bound, within the 24h default,
+        # so only a harness that reads the operator's bound files it.
+        h, _worker = _armed_harness(mock_orch_config)
+        queue = EscalationQueue(tmp_path / 'esc')
+        h._escalation_queue = queue
+        h.config.landed_outbox = LandedOutboxConfig(parked_row_max_age_secs=3600)
+        parked = (_parked_row('OLD', time.time() - 2 * 3600), _parked_row('NEW', time.time()))
+
+        await _reconcile_with(h, {'skipped_parked': 2}, parked)
+
+        pending = queue.get_pending()
+        assert len(pending) == 1
+        assert pending[0].category == 'landed_row_parked_overdue'
+        assert 'OLD' in pending[0].detail
+        assert 'NEW' not in pending[0].detail
+
+    async def test_a_row_within_the_default_bound_files_nothing(
+        self, mock_orch_config, tmp_path: Path,
+    ) -> None:
+        h, _worker = _armed_harness(mock_orch_config)
+        queue = EscalationQueue(tmp_path / 'esc')
+        h._escalation_queue = queue
+        h.config.landed_outbox = LandedOutboxConfig()
+
+        await _reconcile_with(h, {'skipped_parked': 1}, (_parked_row('OLD', time.time() - 2 * 3600),))
+
+        assert queue.get_pending() == []
+
+    async def test_only_fresh_kept_rows_file_nothing(
+        self, mock_orch_config, tmp_path: Path,
+    ) -> None:
+        h, _worker = _armed_harness(mock_orch_config)
+        queue = EscalationQueue(tmp_path / 'esc')
+        h._escalation_queue = queue
+        h.config.landed_outbox = LandedOutboxConfig(parked_row_max_age_secs=3600)
+
+        await _reconcile_with(h, {'skipped_parked': 1}, (_parked_row('NEW', time.time()),))
+
+        assert queue.get_pending() == []

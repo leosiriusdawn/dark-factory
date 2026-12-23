@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import inspect
 import json
 import logging
 import os
+import sys
 import threading
 import time
 import types
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
@@ -27,9 +29,11 @@ import pytest
 from pydantic import BaseModel
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.psi import PsiSample
+from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
-from orchestrator.config import ModuleConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
+from orchestrator.dispatch_row import FreshRow
 
 if TYPE_CHECKING:
     from shared.prompt_artifact import PromptArtifactStore
@@ -110,7 +114,9 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     This wires real implementations closing over the mock's own mutable
     state, so tests may still freely reassign ``scheduler_mock._dispatched``
     (a plain set) or ``scheduler_mock.lock_table`` (use :func:`mock_lock_table`)
-    and have the accessors reflect it.
+    and have the accessors reflect it. As on the real Scheduler, a task in
+    ``scheduler_mock._unconfirmed_claims`` counts for ``is_actively_held`` but
+    not for ``held_task_ids``.
 
     It also pins ``is_paused=False`` / ``pause_reason=None`` (task 5311): a
     bare MagicMock attribute is truthy, so every re-pend would otherwise read
@@ -121,6 +127,7 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     scheduler_mock._dispatched = set()
     scheduler_mock.lock_table = mock_lock_table()
     scheduler_mock._workflow_cancel_at = {}
+    scheduler_mock._unconfirmed_claims = set()
     scheduler_mock._RECONCILE_CANCEL_GRACE_S = 30.0
     scheduler_mock.is_dispatched = lambda tid: tid in scheduler_mock._dispatched
     scheduler_mock.note_workflow_cancelled = lambda tid: (
@@ -143,6 +150,11 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
         or scheduler_mock.lock_table.is_held(tid)
         or scheduler_mock.workflow_cancel_recent(tid)
     )
+    scheduler_mock.held_task_ids = lambda: frozenset(
+        tid
+        for tid in {*scheduler_mock._dispatched, *scheduler_mock.lock_table._held, *scheduler_mock._workflow_cancel_at}
+        if scheduler_mock.is_actively_held(tid)
+    ) - scheduler_mock._unconfirmed_claims
 
 
 def wire_clear_claim_then_set_status(scheduler_mock: MagicMock) -> None:
@@ -194,97 +206,6 @@ def wire_live_status_from_get_task(scheduler_mock: MagicMock) -> None:
 # add a second copy -- import this one.
 PYPROJECT_DEFAULT_TIMEOUT = 420
 
-# task 4215: per-test ceiling for the family of guard tests that sweep the
-# WHOLE tree -- `rglob('*.py')` over ~500 files, `ast.parse` on each -- and so
-# cannot be sized by the ordinary 60s default.  This comment is the SINGLE
-# home of that rationale: the ~13 modules that carry the mark point HERE
-# instead of repeating it, so switching `timeout_method`, retuning the
-# ceiling, or revising the measurements is one edit rather than fourteen.
-#
-# It is the pyproject's own sanctioned escape hatch -- "Slow tests opt out
-# with `@pytest.mark.timeout(N)`", the comment on
-# `[tool.pytest.ini_options].timeout` in orchestrator/pyproject.toml -- applied
-# at MODULE level, which is the only form that is a sound LOWER bound on every
-# collected item (a per-test decorator leaves any test added later at the
-# default).  A tighter decorator still WINS where one is present, so the
-# module mark narrows nothing.  Coverage of the family is ENFORCED, not
-# sprinkled: test_whole_tree_scan_timeout_guard.py recomputes the census from
-# source on every run and fails a scanner that lacks the mark OR pins it below
-# this ceiling.
-#
-# MECHANISM -- what a breach here costs:
-#   * until task 6354, `[tool.pytest.ini_options].timeout_method = "thread"`
-#     meant pytest-timeout answered a breach by `os._exit()`ing the whole xdist
-#     worker ("node down: Not properly terminated"), NOT by failing the
-#     offending test, and `--max-worker-restart=0` (in
-#     `[tool.pytest.ini_options].addopts`, task 1907) then declined to replace
-#     that worker, degrading the run to a TRUNCATED whole-suite session whose
-#     surviving failure named some innocent guard that merely shared the dead
-#     worker.  One slow tree-scan cost a whole verify run AND misattributed the
-#     blame; the measured history below is from that era;
-#   * since task 6354 the method is `signal`: a breach is one false red on the
-#     scanner itself, and the worker lives on.  The ceiling still prevents that
-#     false red.  A breach inside a C or Rust call (complexipy's analysis)
-#     surfaces only once that call returns.
-#
-# MEASURED history of the family:
-#   * unloaded and serial (`-n0`) on a 32-core box: 8.25s/call
-#     (test_merge_queue_reachback_patch_guard), 6.70s
-#     (test_event_loop_antipattern_guard), 6.46s
-#     (the serial-worker import guard, deleted with its fixture by task 5034);
-#   * the SAME serial-worker guard measured 17.85 / 21.32 / 30.75s per
-#     call at loadavg 120-176 under `-n auto` -- ~4.8x load inflation;
-#   * xdist worker deaths were then observed at loadavg 250-423, one further
-#     inflation step past the 60s default THEN IN FORCE (esc-3980-1 on branch
-#     task/3980, esc-3787-1 on branch task/3787).
-#   THREE members crashed that way -- test_event_loop_antipattern_guard.py,
-#   test_merge_queue_reachback_patch_guard.py and the serial-worker import
-#   guard -- which is what makes this a
-#   FAMILY defect rather than three accidents, and why the rest are marked
-#   preemptively: a marked-but-fast test costs nothing, while an
-#   unmarked-and-slow one cost a whole session then, and costs a false red now.
-# The current anchor is
-# test_whole_tree_scan_timeout_guard.py::_MEASURED_UNDER_LOAD_WORST_CASE, which
-# floors the family at test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS.
-# Derivation: plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-#
-# WAS `5 * PYPROJECT_DEFAULT_TIMEOUT` until 2026-09-12, when that ini default
-# was raised 60 -> 300 to stop CPU starvation on a loaded host false-redding a
-# shifting victim (shared/pyproject.toml carries the rationale).  The multiple
-# existed to TRACK the hazard: when the default was 60 it was the binding
-# constraint on this family, so deriving from it kept the ceiling clear of it
-# automatically.  The default has now overtaken the family's own measured
-# requirement, and carrying the multiple forward would have set this to 1500s
-# -- a 5x widening of the ceiling for the ~13 marked modules that no
-# measurement asks for, and one that would silently let a genuinely hung tree
-# scan burn 25 minutes.  So the two knobs are now what they always were
-# SEMANTICALLY -- orthogonal, one sized by host contention and one by the cost
-# of an AST sweep -- and this one is floored at the figure its own measurements
-# justify.  test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS
-# encodes that independence; it has since been re-anchored, but its role is
-# unchanged.
-#
-# It must clear BOTH the floor and PYPROJECT_DEFAULT_TIMEOUT (pinned by
-# test_whole_tree_scan_timeout_guard.py); which of the two binds is value
-# history, recorded in plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-#
-# Deliberately NOT taken from HEAVY_BARRIER_TEST_TIMEOUT: that one bounds a
-# different hazard, sized by merge-barrier waits, and an AST sweep performs
-# zero merge waits, so borrowing it would let a future merge-timing retune
-# silently move this ceiling.  Never-narrow: it must also
-# never fall below PYPROJECT_DEFAULT_TIMEOUT, or a module-level mark meant as
-# a FLOOR would start narrowing its module below the global default (pinned by
-# test_whole_tree_scan_timeout_guard.py).
-WHOLE_TREE_SCAN_TEST_TIMEOUT = 1200
-
-# Headroom a per-test ceiling must keep over its family's measured-under-load
-# worst case.  8x rather than 2x: the breaches these ceilings exist to prevent
-# (xdist worker deaths, in the thread era before task 6354) were observed at
-# loadavg 250-423, one inflation step past the load at which any measurement
-# has been taken.  Rationale and corpus:
-# plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-UNDER_LOAD_HEADROOM_FACTOR = 8
-
 # task 5147: the per-test budget VERIFY passes -- the `--timeout` token in
 # orchestrator/orchestrator.yaml's `test_command`.  A slow test loosens safely
 # by spelling `@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)`; the band it
@@ -294,9 +215,10 @@ UNDER_LOAD_HEADROOM_FACTOR = 8
 # runs tighter than a bare local `pytest` -- and a slow test's marker must
 # clear the one that gates its merge.
 #
-# A LITERAL: marks read it at import, and the guard's _SANCTIONED_TIMEOUT_NAMES
-# and TestSanctionedNameMirrors resolve it only through literal arithmetic.
-# Held to the yaml by
+# A LITERAL: marks read it at import,
+# _sanctioned_timeout_names.py::SANCTIONED_TIMEOUT_NAMES imports it, and
+# test_timeout_marker_inversion_guard.py::TestSanctionedNameMirrors re-derives
+# it from this line through literal arithmetic only.  Held to the yaml by
 # test_timeout_marker_inversion_guard.py::TestVerifyCliBudgetConstant, whose
 # docstring records why that pin is deliberately loud on a retune.
 VERIFY_CLI_PER_TEST_TIMEOUT = 300
@@ -331,7 +253,7 @@ VERIFY_CLI_PER_TEST_TIMEOUT = 300
 # the same arithmetic in test_merge_queue_deep_integration_gate.py -- a module
 # that cannot import a test module without coupling the two suites' collection
 # order.  Pinned, along with a guard against a second copy growing back, by
-# test_timeout_marker_inversion_guard.py::TestSpawnBoundSizingModel.
+# test_spawn_budget_guard.py::TestSpawnBoundSizingModel.
 MEASURED_SPAWN_LATENCY_SECS = 4.71
 
 
@@ -394,14 +316,14 @@ class SpawnBudget(NamedTuple):
 
     A BUNDLE, never a second definition: every number here is read from the
     module-level scalar that defines it.  Those scalars stay the single home
-    of each value, so a marker, ``_SANCTIONED_TIMEOUT_NAMES`` and this
+    of each value, so a marker, ``_sanctioned_timeout_names.py::SANCTIONED_TIMEOUT_NAMES`` and this
     descriptor cannot drift into three readings of one figure.  The constant
     names are spelled as strings because a name cannot refer to itself.
 
     THE STRINGS ARE RESOLVED BACK, so a rename cannot leave a stale name in a
     failure message: every descriptor's two names are looked up on this module
     and compared against the scalars it carries
-    (test_timeout_marker_inversion_guard.py::TestSpawnBudgetVerdict::
+    (test_spawn_budget_guard.py::TestSpawnBudgetVerdict::
     test_each_descriptors_constant_names_resolve_to_its_numbers).  Also pinned
     there is the property the messages depend on -- that each caller's verdict
     names ITS OWN pair and neither of the other's
@@ -418,7 +340,7 @@ class SpawnBudget(NamedTuple):
 # (test_merge_queue_deep_integration_gate.py) is ALLOWED to cost, and the
 # per-test timeout derived from it.  This comment is the SINGLE home of that
 # derivation; the class points HERE rather than restating it, and
-# test_timeout_marker_inversion_guard.py::TestDeepGateSceneBudget re-derives
+# test_spawn_budget_guard.py::TestDeepGateSceneBudget re-derives
 # the second constant from the first at runtime so neither literal can drift.
 #
 # MEASURED, 2026-09-14 at main 99ab62335a, by counting
@@ -442,7 +364,7 @@ class SpawnBudget(NamedTuple):
 # asyncio.  pytest-timeout then ended the worker AT THIS MARKER, which is why no
 # widening could close it.  The scene now runs with the probe switched off
 # (`escalate_preexisting_main_break=False` in `_make_config`), and conftest's
-# `_drain_leaked_tasks` delivers the first cancel before any loop closes.
+# `_drain_leaked_tasks` fails any test that leaks a task, draining it first.
 # Why the `+++ Timeout +++` banner's absence from a log proved nothing, and
 # what now reaches the log instead: test_whole_tree_scan_timeout_guard.py::
 # TestTimeoutConstants.
@@ -530,7 +452,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # test_merge_queue_deep_landing.py are ALLOWED to cost, and the per-test
 # timeout derived from it.  This comment is the SINGLE home of that
 # derivation; those classes point HERE rather than restating it, and
-# test_timeout_marker_inversion_guard.py::TestDeepLandingSceneBudget
+# test_spawn_budget_guard.py::TestDeepLandingSceneBudget
 # re-derives the third constant from the first two at runtime so no literal
 # can drift from its inputs.
 #
@@ -608,8 +530,8 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # different module and its own comment says outright "do not read 1260 as a
 # claim about what this class costs", so borrowing it would let a Row 7
 # re-measurement silently move this module's ceiling -- the identical hazard
-# WHOLE_TREE_SCAN_TEST_TIMEOUT cites when it declines to borrow
-# HEAVY_BARRIER_TEST_TIMEOUT.  The two
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
+# cites when it declines to borrow HEAVY_BARRIER_TEST_TIMEOUT.  The two
 # scenes are sized by different arithmetic anyway: Row 7 is 234 spawns with
 # zero bounded waits, this is 169 spawns plus a 180s bounded-wait path.
 #
@@ -617,8 +539,9 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # TestDeepLandingSceneBudget:
 #   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1080 is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
-#   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule this file
-#     states a few constants above, at WHOLE_TREE_SCAN_TEST_TIMEOUT: a mark
+#   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule
+#     shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
+#     states: a mark
 #     meant as a FLOOR must never fall below the ambient ini default, or it
 #     starts narrowing its own module.  Until 2026-09-17 these first two were
 #     the SAME number and one check covered both; task 5442 raised the ini
@@ -860,15 +783,18 @@ RESPONSIVE_WAIT_WALL_CAP = int(RESPONSIVE_WAIT_STRETCH * MERGE_RESULT_TIMEOUT)  
 # THIS process is scheduled normally but its child `git`/verify subprocesses
 # are starved, the stretch buys a gate barrier nothing at all (see the helper's
 # "Limitation" section), so is 15 still right?  Yes, on two grounds:
-#   1. No gate-barrier failure has ever been MEASURED.  All three archived
-#      failures were result-future waits (45s, 45s, 25s).  Raising a nominal
-#      that has not been observed to fail is a plain widening, which this repo
-#      forbids as a flake fix (plans/flake-ledger-prd.md:216-223).
+#   1. A bigger number fixes no measured failure.  The three archived failures
+#      were result-future waits (45s, 45s, 25s), not gate barriers.  The one
+#      measured gate-barrier failure (task 12518) was a wait on child-process
+#      work that the wall cap ended while the lane was healthy; a bigger cap
+#      only makes that rarer, a plain widening, which this repo forbids as a
+#      flake fix (plans/flake-ledger-prd.md §5.5).
 #   2. It is not tight.  Every barrier in the LateArrival suite resolves inside
 #      a test that completes in ~5s end to end, against a 15s nominal and a 30s
 #      ceiling.
-# If a gate-barrier flake is ever measured, the fix is to make child-process
-# progress observable to the accounting, not to grow this number.  Never-narrow.
+# When a gate barrier's progress is child-process work, the fix is to wait on
+# lane state with no clock (`_merge_lane_fakes.py::LaneRun.reaches`), not to
+# grow this number.  Never-narrow.
 MERGE_GATE_BARRIER_TIMEOUT = MERGE_RESULT_TIMEOUT // 3  # 15s
 
 # Default worker-task join of _merge_worker_drive.py::stop_merge_worker,
@@ -1002,7 +928,9 @@ async def wait_responsive(
     and children alike, so the proxy does fire there.  Load-independence is
     therefore real for whole-host oversubscription and absent for starvation
     confined to child processes.  Closing the latter needs child-progress
-    observability, not a bigger number.
+    observability, not a bigger number.  Where the awaited progress is a
+    lane's own state, a wait that reads no clock closes it instead
+    (``_merge_lane_fakes.py::LaneRun.reaches``, task 12518).
 
     COUPLED OBLIGATION
     ------------------
@@ -1137,6 +1065,15 @@ def idle_psi_sample(*, project_id: str | None = None) -> PsiSample:
     )
 
 
+async def unchanged_dispatch_row(source: object, row: dict) -> FreshRow:
+    """The hermetic store re-read of a dispatch winner: no concurrent writer, so the row is unchanged.
+
+    Installed suite-wide by conftest's autouse ``_hermetic_dispatch_row`` in
+    place of ``orchestrator.dispatch_row.refresh_dispatch_row`` (task 11430).
+    """
+    return FreshRow(task=row, dep_statuses={})
+
+
 class HostDiskUsage(NamedTuple):
     """The ``(total, used, free)`` shape ``shutil.disk_usage`` returns."""
 
@@ -1238,8 +1175,8 @@ class HermeticMcpSession:
 
         Supported tools: ``get_tasks``, ``get_statuses``,
         ``get_external_statuses``, ``set_task_claimant``, ``set_task_status``,
-        ``get_task``, ``update_task``. Unknown tool names raise
-        ``NotImplementedError``.
+        ``get_task``, ``update_task``, ``find_tasks_by_metadata`` (an empty
+        page). Unknown tool names raise ``NotImplementedError``.
         """
         if name == 'get_tasks':
             return self._envelope(json.dumps({'tasks': self._tasks}))
@@ -1272,6 +1209,8 @@ class HermeticMcpSession:
             return self._envelope(json.dumps({'id': arguments.get('id')}))
         if name == 'update_task':
             return self._envelope(json.dumps({'id': arguments.get('id')}))
+        if name == 'find_tasks_by_metadata':
+            return self._envelope(json.dumps({'results': [], 'pagination': {'has_more': False}}))
         raise NotImplementedError(
             f'HermeticMcpSession: unknown tool {name!r} — add a branch in '
             'call_tool if this tool is needed by the test'
@@ -1385,61 +1324,6 @@ async def reap_leaked_aiosqlite_connections() -> int:
     return closed
 
 
-async def reap_leaked_claimant_heartbeats() -> int:
-    """Cancel + drain any orphaned TaskWorkflow._claimant_heartbeat_loop task.
-
-    Task 2780 — fix for the orchestrator merge-queue/workflow xdist load-flake.
-    ``TaskWorkflow._setup_worktree_and_artifacts`` starts a background asyncio
-    task running ``_claimant_heartbeat_loop``; production ``run()``'s finally
-    stops it via ``_stop_claimant_heartbeat``. A co-scheduled TaskWorkflow test
-    that raises before its own inline ``_stop_claimant_heartbeat`` (or never
-    starts one) orphans that loop onto the shared per-worker event loop, where
-    it is either destroyed-while-pending at loop teardown, or — if the
-    workflow's config is fully mocked and its
-    ``claimant_heartbeat_interval_secs`` is a bare ``MagicMock`` — raises an
-    un-retrieved ``TypeError`` from ``asyncio.sleep(<MagicMock>)`` onto the
-    shared loop. Either way pytest attributes the fallout to a later, innocent
-    test (observed victim: ``TestB7SingleHostNewPath``'s serial-order
-    assertion, which sees a spurious extra ``_dispatch_item`` call).
-
-    Like ``reap_leaked_ticket_workers`` (task 2737) — and unlike
-    ``MergeWorker.run`` (task 1907) — the loop just blocks on ``asyncio.sleep``
-    and owns no subprocess/child-loop machinery, so a bare ``task.cancel()`` +
-    bounded await is sufficient. Best-effort and bounded, and a cheap no-op for
-    the (vast majority of) tests that leak no loop. Only the
-    ``asyncio.wait_for`` timeout is suppressed (``asyncio.TimeoutError``): the
-    cancelled loop's own exceptions are already captured as results by
-    ``return_exceptions=True`` in the ``gather``, so nothing else needs
-    catching. A genuine bug inside the reaper itself — or a ``CancelledError``
-    targeting the reaper's own task rather than the loop it is draining — is
-    deliberately left to propagate rather than masked by a broad ``Exception``
-    / ``BaseException`` suppress (loud-over-silent-degradation), matching the
-    sibling ``reap_leaked_aiosqlite_connections`` above.
-
-    Returns:
-        The number of orphaned heartbeat-loop tasks actually cancelled and
-        drained (``task.done()`` confirmed post-drain) — a loop that fails to
-        unwind within the bounded timeout is not counted, even though it was
-        ``cancel()``-requested.
-    """
-    reaped = 0
-    for task in list(asyncio.all_tasks()):
-        if task.done():
-            continue
-        coro = task.get_coro()
-        if not getattr(coro, '__qualname__', '').endswith('TaskWorkflow._claimant_heartbeat_loop'):
-            continue
-        task.cancel()
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(
-                asyncio.gather(task, return_exceptions=True),
-                timeout=10.0,
-            )
-        if task.done():
-            reaped += 1
-    return reaped
-
-
 def _init_harness_state_for_test(h: Harness) -> None:
     """Initialise task-1327 AFK-hardening digest counters on a __new__-built Harness.
 
@@ -1459,6 +1343,32 @@ def _init_harness_state_for_test(h: Harness) -> None:
     """
     # task 1449: delegates to canonical method so no values are duplicated here
     h._init_digest_state()
+
+
+_LANE_TIMING_INPUTS = (
+    'verify_command_timeout_secs',
+    'verify_cold_command_timeout_secs',
+    'merge_verify_cold_command_timeout_secs',
+    'merge_verify_progress',
+    'orchestrator_restart_min_interval_secs',
+)
+
+
+@functools.cache
+def _package_defaults() -> OrchestratorConfig:
+    return package_defaults_config()
+
+
+def give_lane_timing_inputs(config: MagicMock) -> None:
+    """Give a mock config the package defaults of every field the lane timing derivation reads.
+
+    ``Harness._start_merge_worker`` derives the lane timing budgets (task 9140,
+    INV-16) outside any non-fatal guard, so a mock value there fails the start.
+    """
+    defaults = _package_defaults()
+    for name in _LANE_TIMING_INPUTS:
+        setattr(config, name, getattr(defaults, name))
+    config.module_configs_or_empty = {}
 
 
 def pydantic_spec(model: type[BaseModel]) -> type:
@@ -1515,12 +1425,12 @@ def pydantic_spec(model: type[BaseModel]) -> type:
     # between BaseModel and the target model) are also included.  This is
     # intentional: spec_set should permit access to any non-BaseModel callable
     # the real object exposes, including helpers inherited from mixins.
-    for name, _ in inspect.getmembers(model, callable):
+    for name, value in inspect.getmembers(model, callable):
         if name.startswith('_'):
             continue
         if name in _BASEMODEL_ATTRS:
             continue
-        if isinstance(getattr(model, name, None), property):
+        if isinstance(value, property):
             # Belt-and-braces: plain properties fail callable() and are already
             # excluded by the predicate above.  This guard catches exotic
             # descriptors that subclass property AND implement __call__, which
@@ -1543,8 +1453,8 @@ def pydantic_spec(model: type[BaseModel]) -> type:
 def stamp_stock_routing_config(cfg, *, rules=None):
     """Stamp real (non-MagicMock) stock ``routing.*`` values onto a mock config.
 
-    Every out-of-band dispatch site (steward main + inner triage,
-    deep_reviewer, module_tagger, unblock_auto) now resolves its route through
+    Every out-of-band dispatch site (steward main,
+    deep_reviewer, unblock_auto) now resolves its route through
     ``orchestrator.routing.resolve_route`` (task η, plans/adaptive-model-
     routing-prd.md).  ``resolve_route`` does real membership/dict ops
     (``candidate not in config.routing.allowed_models``,
@@ -1625,6 +1535,7 @@ _GATE_PROPERTY_DEFAULTS: dict[str, object] = {
     'is_paused': False,
     'project_id': None,
     'run_id': None,
+    'reserve_waits': (),
 }
 # Guard: catch stale keys in _GATE_PROPERTY_DEFAULTS (e.g. renamed @property).
 # Runs at import time so a typo or post-rename ghost key surfaces immediately.
@@ -1772,6 +1683,7 @@ def build_usage_gate(
     session_budget_usd: float | None = None,
     probe_interval_secs: int = 300,
     max_probe_interval_secs: int = 1800,
+    probe: Callable[[AccountState], Awaitable[bool]] | None = None,
 ) -> UsageGate:
     """Create a UsageGate with tokens pre-injected (no os.environ lookup).
 
@@ -1796,6 +1708,9 @@ def build_usage_gate(
         Forwarded to UsageCapConfig.
     max_probe_interval_secs:
         Forwarded to UsageCapConfig.
+    probe:
+        The account resume probe the gate fires; ``None`` keeps the default,
+        which finds every account open at once.
 
     Raises
     ------
@@ -1837,8 +1752,7 @@ def build_usage_gate(
     gate._run_id = None
     gate._last_account_name = None
     gate._background_tasks = set()
-    gate._probe_config_dir = MagicMock()
-    gate._run_probe = AsyncMock(return_value=True)
+    gate._run_probe = probe if probe is not None else AsyncMock(return_value=True)
     gate._accounts = [
         AccountState(name=cfg.name, token=tok)
         for cfg, tok in zip(account_configs, tokens, strict=True)
@@ -1919,13 +1833,12 @@ THE THREE MEASUREMENTS (task 4389, on this branch):
    task 3551 hit does not reach these modules.
 2. NOTHING HAS EVER WRITTEN THROUGH THEM.  ``/tmp/non-existent-for-test``,
    ``/tmp/non-existent`` and ``/tmp/pr`` were all ABSENT from the machine's
-   ``/tmp`` despite a long history of suite runs.  Four ``config.project_root``
+   ``/tmp`` despite a long history of suite runs.  Three ``config.project_root``
    reads can ``mkdir(parents=True)``:
    ``workflow.py::TaskWorkflow._archive_then_cleanup_config_dir`` and
-   ``workflow.py::TaskWorkflow._invoke`` (transcript archive),
+   ``workflow.py::TaskWorkflow._invoke`` (transcript archive), and
    ``workflow.py::TaskWorkflow._run_scoped_verification_with_infra_retry``
-   (verify archive), and ``workflow.py::TaskWorkflow._maybe_file_chronic_flakes``
-   (chronic-flake ledger).  Their absence on disk is direct evidence those paths
+   (verify archive).  Their absence on disk is direct evidence those paths
    are never reached under these mocks.  There is no file leak to fix — and that
    claim is not left to age, it is TRIPWIRED by
    ``TestMockWorkflowProjectRootContract`` in test_steward_scaffolding_guards.py,
@@ -2200,6 +2113,24 @@ def git_env_with_ceiling(cwd: Path) -> dict[str, str]:
     return env
 
 
+def env_resolving_running_interpreter(environ: Mapping[str, str]) -> dict[str, str]:
+    """*environ* with a bare ``python3`` / ``pytest`` bound to THIS test's interpreter.
+
+    A child that names a tool by bare name (a copied hook's ``python3``, a
+    ``LaneCommand``'s ``pytest``) resolves it through PATH. ``uv run`` and the
+    orchestrator daemon both put their venv's ``bin`` on PATH, so the merge gate
+    finds the workspace's interpreter there; ``.venv/bin/python -m pytest`` from a
+    plain shell does not, and the child silently gets the system interpreter,
+    which cannot import ``shared`` and has no ``pytest``. Scrubbed of the caller's
+    own selection first (``shared/src/shared/python_env.py::
+    without_python_env_selection``) so the result does not depend on which venv
+    the launching shell had active.
+    """
+    env = without_python_env_selection(environ)
+    env['PATH'] = os.pathsep.join(filter(None, (str(Path(sys.executable).parent), env.get('PATH'))))
+    return env
+
+
 # ===========================================================================
 # Pytest-invocation helpers: subproject paths, probe environments, inifile
 # guards (task 4075 review amendment)
@@ -2226,6 +2157,10 @@ def git_env_with_ceiling(cwd: Path) -> dict[str, str]:
 #: pinned against either path must hold identically under both.
 ORCH_DIR = Path(__file__).resolve().parents[1]
 ORCH_PYPROJECT = ORCH_DIR / 'pyproject.toml'
+#: The per-module merge-verify config whose ``test_command`` and
+#: ``verify_command_timeout_secs`` the timeout guards read, resolved like its
+#: siblings from this file and never from the CWD.
+ORCH_YAML = ORCH_DIR / 'orchestrator.yaml'
 
 #: Environment keys stripped from a pytest/git subprocess probe by
 #: :func:`sanitized_probe_env`. Each one can silently turn a probe's result

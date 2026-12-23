@@ -1,0 +1,24 @@
+{
+  "task_id": "13115",
+  "reason": "seed lane-lock timeout on a _spec- lane becomes its own typed shortfall carrying the settled kernel holder facts (pid, pgid, cmdline), so the next occurrence is root-causable (Leo's ruling 2026-12-07); net-additive",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1579,
+      "current": 1580
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::_ready_spec_lane",
+      "baseline": 9,
+      "current": 10
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5821,
+      "current": 5822
+    }
+  ]
+}

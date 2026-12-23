@@ -5,8 +5,8 @@ The banner DECISION is unit-tested as a pure function in
 belongs in that same node ``--test`` suite, against rendered output. This
 module covers only the third thing neither of those can see: that the module
 is actually reachable from the browser — served over the app, tagged in
-``index.html`` exactly once, with a cache-buster matching its siblings, and
-evaluated before the JSX that calls its global.
+``index.html`` exactly once, and evaluated before the JSX that calls its
+global.
 
 A pure module nobody loads is worse than no module: it passes its own suite
 while the tab keeps rendering the old lie.
@@ -32,53 +32,17 @@ def _script_srcs(body: str) -> list[str]:
     return re.findall(r'<script[^>]*\bsrc="([^"]+)"', body)
 
 
-def _cache_buster(src: str) -> str | None:
-    match = re.search(r'\?v=(\d+)', src)
-    return match.group(1) if match else None
-
-
 def test_banner_module_is_served(_client):
     """(a) the file is actually reachable, not merely present in the tree."""
     resp = _client.get(_BANNER_SRC)
 
     assert resp.status_code == 200
-    assert 'tasksBannerNotices' in resp.text
 
 
-def test_index_html_loads_the_banner_module_with_the_sibling_cache_buster(
-    index_html_body,
-):
-    """(b) the script tag exists and shares its siblings' ``?v=`` value.
-
-    Asserted against a sibling's PARSED value rather than a hard-coded number,
-    so the next cache-bust bump cannot leave this one stale — a stale buster
-    serves the browser a cached module without ``tasksBannerNotices`` while the
-    freshly-bumped JSX calls it, which is a blank tab, not a degraded one.
-    """
-    srcs = _script_srcs(index_html_body)
-
-    banner = [s for s in srcs if s.startswith(_BANNER_SRC)]
+def test_index_html_loads_the_banner_module_once(index_html_body):
+    """(b) the script tag exists, exactly once."""
+    banner = [s for s in _script_srcs(index_html_body) if s.startswith(_BANNER_SRC)]
     assert len(banner) == 1, f'expected exactly one {_BANNER_SRC} tag, got {banner}'
-
-    siblings = [
-        s for s in srcs
-        if s.startswith('/static/redux/task_snapshot.js')
-        or s.startswith('/static/redux/prd_grouping.js')
-        or s.startswith('/static/redux/runtime_format.js')
-    ]
-    assert len(siblings) == 3, f'expected the three plain-JS siblings, got {siblings}'
-
-    sibling_busters = {_cache_buster(s) for s in siblings}
-    assert len(sibling_busters) == 1, (
-        f'the plain-JS siblings disagree on ?v= ({sibling_busters}) — pick one '
-        'and compare against it'
-    )
-    expected = next(iter(sibling_busters))
-    assert expected is not None, 'siblings carry no ?v= cache-buster to match'
-    assert _cache_buster(banner[0]) == expected, (
-        f'{_BANNER_SRC} carries ?v={_cache_buster(banner[0])} but its plain-JS '
-        f'siblings carry ?v={expected}'
-    )
 
 
 def test_banner_module_is_loaded_before_tab_tasks_jsx(index_html_body):

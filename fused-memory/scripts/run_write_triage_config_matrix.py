@@ -48,7 +48,8 @@ illustration::
 An unrated or tied pair, an arm file or snapshot that differs from what π2
 published, or a population artifact that lacks a key μ reads exits 1 with the
 reason on stderr and writes neither artifact. A failure writing them exits 1
-too.
+too: both bodies are staged before either file is replaced, so a body that
+cannot be written replaces neither (``shared.safe_io.write_staged_texts``).
 """
 from __future__ import annotations
 
@@ -64,10 +65,10 @@ from datetime import datetime
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
-from shared.safe_io import atomic_write_text
+from shared.safe_io import write_staged_texts
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.server.write_triage_judge import (
@@ -86,12 +87,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _scorer = load_script(_SCRIPTS / 'score_write_triage_pairs.py', 'score_write_triage_pairs')
 _wording = load_script(_SCRIPTS / 'write_triage_judge_wording.py', 'write_triage_judge_wording')
-_freeze = load_script(
-    _SCRIPTS / 'freeze_write_triage_population.py', 'freeze_write_triage_population',
-)
-_arms = load_script(
-    _SCRIPTS / 'run_write_triage_population_arms.py', 'run_write_triage_population_arms',
-)
+if TYPE_CHECKING:
+    import freeze_write_triage_population as _freeze
+else:
+    _freeze = load_script(
+        _SCRIPTS / 'freeze_write_triage_population.py', 'freeze_write_triage_population',
+    )
 _gate = load_script(
     _REPO_ROOT / 'scripts' / 'check_write_triage_readiness_gate.py',
     'check_write_triage_readiness_gate',
@@ -190,10 +191,10 @@ class Population:
                 f'the population artifact is not shaped as π publishes it: {malformed}'
             ) from None
         slates = block.get('slates')
-        if slates != _arms.Slates.WRITE_TIME:
+        if slates != _freeze.Slates.WRITE_TIME:
             raise MatrixInputError(
                 'μ scores write-time slates (PRD §12 D19); this artifact\'s population.slates'
-                f' is {slates!r}, not {_arms.Slates.WRITE_TIME.value!r}'
+                f' is {slates!r}, not {_freeze.Slates.WRITE_TIME.value!r}'
             )
         absent = [
             key for key in (*_C2_SOURCE_KEYS.values(), 'snapshot_path') if key not in block
@@ -250,7 +251,7 @@ def _read_arm(arm: PiArm, population: Population, data_root: Path) -> list[dict[
     rows = _read_jsonl(path)
     _refuse_foreign_rows(arm, path, rows, 'arm', arm.name)
     _refuse_foreign_rows(arm, path, rows, 'snapshot_sha256', population.block['snapshot_sha256'])
-    _refuse_foreign_rows(arm, path, rows, 'slates', _arms.Slates.WRITE_TIME.value)
+    _refuse_foreign_rows(arm, path, rows, 'slates', _freeze.Slates.WRITE_TIME.value)
     return rows
 
 
@@ -633,17 +634,6 @@ def _json_body(doc: Mapping[str, Any]) -> str:
     return json.dumps(doc, indent=2, ensure_ascii=False) + '\n'
 
 
-def _write_artifacts(bodies: Mapping[Path, str]) -> None:
-    """Write each body atomically, one file after another.
-
-    Each file is either wholly replaced or left as it was. A write that fails
-    after the first leaves the earlier files replaced and the later ones not:
-    the artifacts then disagree until the next successful run.
-    """
-    for path, body in bodies.items():
-        atomic_write_text(path, body)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
@@ -655,7 +645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     best_out = args.out_dir / BEST_CONFIG_NAME
     try:
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        _write_artifacts({matrix_out: _json_body(matrix), best_out: _json_body(best)})
+        write_staged_texts({matrix_out: _json_body(matrix), best_out: _json_body(best)})
     except OSError as failure:
         print(f'cannot write the artifacts under {args.out_dir}: {failure}', file=sys.stderr)
         return 1

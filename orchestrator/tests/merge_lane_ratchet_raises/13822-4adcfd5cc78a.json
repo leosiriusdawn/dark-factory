@@ -1,0 +1,24 @@
+{
+  "task_id": "13822",
+  "reason": "Net-additive. (1) git_ops.py cognitive and the cluster total:cognitive rise by 1: GitOps.head_carries_changes_of is a new one-check predicate (git cherry, one rc branch) that lets a restart rejoin recognise its stamped work by patch content after the start-time rebase; no existing code was refactored. (2) cluster total:private_reads rises by 1 only because orchestrator/tests/_rejoin_workflow_rig.py now imports orchestrator.git_ops (its real-git mode), which brings the file into the cluster's measured tests; its one counted read is the AsyncMock(wraps=wf._merge_and_finalise) seam already on main, so no private access was added.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1607,
+      "current": 1608
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6418,
+      "current": 6419
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6073,
+      "current": 6074
+    }
+  ]
+}

@@ -21,6 +21,8 @@ from systemd_unit_invariants import (
     parse_sections,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 SCRIPTS = REPO_ROOT / "scripts"
 HOOK = "ExecStopPost=-/home/leo/src/dark-factory/scripts/stop-socket-unless-restarting.sh %n"
 

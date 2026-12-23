@@ -8,14 +8,18 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import anyio
 import httpx
-from shared.jcodemunch_launch import jcodemunch_server_config
+from escalation.models import IDENTITY_HEADER, parse_caller_identity
+from shared.mcp_envelope import (  # noqa: F401 — re-exported for agents/memory_recall.py  # debt: task 7688
+    tool_error_text,
+    tool_text_blocks,
+)
 from shared.mcp_session import McpSession
 from shared.proc_group import terminate_process_group
 
@@ -23,36 +27,6 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.fm_retry import fm_retry_backoffs, is_fm_null_sentinel
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# MCP startup-timeout constant and helper (bounded drop-on-fail)
-# ---------------------------------------------------------------------------
-
-# Generous for the prebuilt pinned stdio launcher (starts in <1s) and
-# already-running HTTP MCPs (connect near-instantly), yet ~40x faster than
-# the 1200s SIGTERM wall for a hung/incompatible server.
-# The Claude Code CLI drops any MCP server that doesn't become ready within
-# MCP_TIMEOUT ms; the agent still reaches turn 1 with that server absent.
-MCP_STARTUP_TIMEOUT_MS: str = '30000'
-
-
-def apply_mcp_startup_env(
-    env_overrides: dict[str, str] | None,
-) -> dict[str, str]:
-    """Return a copy of *env_overrides* with MCP_TIMEOUT set as a default.
-
-    Injects the Claude Code CLI MCP-server startup-timeout env var so that a
-    slow, hung, or incompatible stdio MCP is dropped within a bounded time and
-    the agent still reaches turn 1 — instead of hanging to the 1200s SIGTERM
-    wall (the 0-turn MCP-startup wedge, reify esc-4415-232).
-
-    Uses ``setdefault`` so an explicit caller value wins (e.g. a test or
-    per-invocation override that passes ``{'MCP_TIMEOUT': '5000'}``).
-    """
-    merged: dict[str, str] = dict(env_overrides or {})
-    merged.setdefault('MCP_TIMEOUT', MCP_STARTUP_TIMEOUT_MS)
-    return merged
-
 
 # ---------------------------------------------------------------------------
 # plan-tools stdio MCP launch contract (single source of truth)
@@ -65,8 +39,6 @@ def apply_mcp_startup_env(
 # task venvs.  Skipping the implicit pre-run sync (--no-sync) and lockfile
 # re-resolution (--frozen) eliminates the resolve/build stall that caused the
 # 0-turn MCP-startup wedge under load (reify esc-4415-240, esc-4437-123).
-# This is the plan_tools analog of the jcodemunch "don't re-resolve/rebuild
-# per launch" durable fix.
 _PLAN_TOOLS_FAST_START_FLAGS: tuple[str, ...] = ('--no-sync', '--frozen')
 
 
@@ -96,13 +68,15 @@ def _stdio_mcp_server(
     worktree: Path,
     python_executable: str | None = None,
     meta_root: Path | None = None,
+    task_root: Path | None = None,
     extra_args: tuple[str, ...] = (),
 ) -> dict:
     """Shared launch-dict factory for stdio MCP servers (task 2482 amendment).
 
     :func:`plan_tools_mcp_server` and :func:`verdict_tools_mcp_server` both
-    delegate here — they differ only by *module_path* and an optional
-    *extra_args* tail (verdict-tools' ``('--verdict-role', role)``), so the
+    delegate here — they differ only by *module_path* and their *extra_args*
+    tail (plan-tools' ``--grants-enforced`` marker and ``--grant`` pairs,
+    verdict-tools' ``('--verdict-role', role)``), so the
     no-uv hot path vs. ``uv --no-sync --frozen`` fallback branch and the
     ``meta_root`` passthrough now live in exactly one place instead of two
     near-identical copies.
@@ -133,14 +107,19 @@ def _stdio_mcp_server(
             ``--meta-root``.  When ``None`` (default), no ``--meta-root``
             flag is emitted and args are byte-identical to before this
             parameter existed.
+        task_root: Optional task-lifetime root (see
+            ``TaskArtifacts.task_root_for``), passed as ``--task-root``
+            right after the ``--meta-root`` pair; ``None`` emits nothing.
         extra_args: Additional tokens appended after the ``--worktree``/
-            ``--meta-root`` args (e.g. verdict-tools' ``--verdict-role``
-            pair).  Empty by default — exactly plan-tools' shape.
+            ``--meta-root``/``--task-root`` args: plan-tools'
+            ``--grants-enforced`` marker and ``--grant`` pairs, or
+            verdict-tools' ``--verdict-role`` pair.  Empty by default.
 
     Returns:
         Claude Code MCP server config dict with ``command`` and ``args``.
     """
     meta_root_args = ['--meta-root', str(meta_root)] if meta_root is not None else []
+    task_root_args = ['--task-root', str(task_root)] if task_root is not None else []
     if python_executable:
         # Direct-interpreter no-uv hot path: eliminates the uv futex wedge.
         return {
@@ -148,6 +127,7 @@ def _stdio_mcp_server(
             'args': [
                 '-m', module_path, '--worktree', str(worktree),
                 *meta_root_args,
+                *task_root_args,
                 *extra_args,
             ],
             # Suppress FastMCP's banner + synchronous PyPI update-check so the
@@ -166,6 +146,7 @@ def _stdio_mcp_server(
             'python', '-m', module_path,
             '--worktree', str(worktree),
             *meta_root_args,
+            *task_root_args,
             *extra_args,
         ],
         # Same FastMCP banner/update-check suppression as the hot path above;
@@ -179,6 +160,10 @@ def plan_tools_mcp_server(
     worktree: Path,
     python_executable: str | None = None,
     meta_root: Path | None = None,
+    task_root: Path | None = None,
+    granted_tools: Iterable[str] = (),
+    caller_role: str | None = None,
+    markup_outbox: bool = False,
 ) -> dict:
     """Return a stdio MCP server config dict for the plan-tools server.
 
@@ -186,7 +171,7 @@ def plan_tools_mcp_server(
     supplied, the config launches plan-tools directly via that interpreter
     without involving ``uv`` at all::
 
-        <python_executable> -m orchestrator.mcp.plan_tools --worktree <wt>
+        <python_executable> -m orchestrator.mcp.plan_tools --worktree <wt> [root args] --grants-enforced [--grant <name> ...]
 
     This eliminates the ``uv``-induced startup stalls that caused 0-turn
     ``error_empty_output`` failures under load: ``uv run`` acquires a
@@ -201,15 +186,16 @@ def plan_tools_mcp_server(
 
     **uv fallback (backward-compat, tasks 1775/this):** When
     *python_executable* is ``None`` (default), the existing fast-start form is
-    returned unchanged::
+    returned, with the same arguments after ``-m``::
 
-        uv run --project <orch> --no-sync --frozen python -m orchestrator.mcp.plan_tools --worktree <wt>
+        uv run --project <orch> --no-sync --frozen python -m orchestrator.mcp.plan_tools --worktree <wt> ...
 
     The fallback preserves task 1775's ``TestPlanToolsLaunchFastStart``
     regression tests and serves any caller that cannot supply an interpreter.
 
-    Task 1771's ``MCP_TIMEOUT`` backstop (``apply_mcp_startup_env``) is
-    retained as defense-in-depth for both paths.
+    Task 1771's ``MCP_TIMEOUT`` backstop
+    (``orchestrator/src/orchestrator/mcp_connect_limit.py::apply_mcp_startup_env``)
+    is retained as defense-in-depth for both paths.
 
     Implementation note (task 2482 amendment): delegates to the shared
     ``_stdio_mcp_server`` helper — also used by ``verdict_tools_mcp_server``
@@ -229,15 +215,33 @@ def plan_tools_mcp_server(
             plan-tools server as ``--meta-root``, so the agent-side plan.json
             writer targets the same relocated artifacts root as the
             orchestrator (worktree-lane-lifecycle PRD task ε1). When
-            ``None`` (default), no ``--meta-root`` flag is emitted and args
-            are byte-identical to before this parameter existed.
+            ``None`` (default), no ``--meta-root`` flag is emitted.
+        task_root: Optional task-lifetime root passed as ``--task-root``.
+        granted_tools: The tool names the launched server exposes. The
+            ``--grants-enforced`` marker is always emitted after the root
+            args, so the default exposes no tool
+            (``orchestrator.mcp.plan_tools.server_from_argv``). One
+            ``--grant <name>`` pair per name follows it, sorted.
+        caller_role: The role the launched server serves, emitted as
+            ``--caller-role <role>`` after the grants. Attribution on markup
+            records only (task 5055); ``None`` (default) emits no flag.
+        markup_outbox: Emit ``--markup-outbox`` after the caller role, so the
+            server spools its markup escalation records under the task root
+            rather than filing them. For a sandboxed invocation, whose server
+            cannot write the main checkout's escalation queue (task 7927).
 
     Returns:
         Claude Code MCP server config dict with ``command`` and ``args``.
     """
     return _stdio_mcp_server(
         'orchestrator.mcp.plan_tools', orch_project_dir, worktree,
-        python_executable=python_executable, meta_root=meta_root,
+        python_executable=python_executable, meta_root=meta_root, task_root=task_root,
+        extra_args=(
+            '--grants-enforced',
+            *(token for name in sorted(set(granted_tools)) for token in ('--grant', name)),
+            *(() if caller_role is None else ('--caller-role', caller_role)),
+            *(('--markup-outbox',) if markup_outbox else ()),
+        ),
     )
 
 
@@ -247,12 +251,14 @@ def verdict_tools_mcp_server(
     role: str,
     python_executable: str | None = None,
     meta_root: Path | None = None,
+    task_root: Path | None = None,
+    markup_outbox: bool = False,
 ) -> dict:
     """Return a stdio MCP server config dict for the verdict-tools server.
 
     Launch target is α's ``orchestrator.mcp.verdict_tools`` CLI (task 2481):
     ``<interpreter> -m orchestrator.mcp.verdict_tools --worktree <wt>
-    [--meta-root <mr>] --verdict-role <role>``. *role* is the
+    [--meta-root <mr>] [--task-root <tr>] --verdict-role <role>``. *role* is the
     ``--verdict-role`` value — the authoritative selector for both which
     single tool the server registers (judge/merger/reviewer-name, see
     ``verdict_tools.create_server``) and the ``verdicts/<role>.json``
@@ -261,8 +267,8 @@ def verdict_tools_mcp_server(
     Delegates to the shared :func:`_stdio_mcp_server` helper (task 2482
     amendment) — same direct-interpreter no-uv hot path vs. ``uv --no-sync
     --frozen`` fallback branch, same ``meta_root`` passthrough as
-    :func:`plan_tools_mcp_server`, differing only by module path and the
-    added ``('--verdict-role', role)`` extra-args tail.
+    :func:`plan_tools_mcp_server`, differing only by module path and its
+    ``('--verdict-role', role)`` extra-args tail.
 
     The returned dict carries the shared ``_FASTMCP_STDIO_QUIET_ENV``
     (``FASTMCP_SHOW_SERVER_BANNER='false'`` / ``FASTMCP_CHECK_FOR_UPDATES=
@@ -270,8 +276,9 @@ def verdict_tools_mcp_server(
     ``plan_tools_mcp_server`` — suppressing FastMCP 3.x's startup banner and
     its synchronous PyPI update-check so the stdio server makes no network
     call before serving (task 2942).  ``MCP_TIMEOUT`` is still injected
-    process-wide for every claude subprocess by ``apply_mcp_startup_env``
-    (invoke.py) and inherited by all stdio MCP servers it spawns; the CLI
+    process-wide for every claude subprocess by
+    ``orchestrator/src/orchestrator/mcp_connect_limit.py::apply_mcp_startup_env``
+    (called from invoke.py) and inherited by all stdio MCP servers it spawns; the CLI
     merges (does not replace) this per-server ``env`` into that inherited
     environment, so both coexist.
 
@@ -301,14 +308,22 @@ def verdict_tools_mcp_server(
             ``--meta-root``, so the agent-side verdict-tools server targets
             the same relocated artifacts root as the orchestrator. When
             ``None`` (default), no ``--meta-root`` flag is emitted.
+        task_root: Optional task-lifetime root passed as ``--task-root``.
+        markup_outbox: Emit ``--markup-outbox`` after the verdict role, so the
+            server spools its markup escalation records under the task root
+            rather than filing them. For a sandboxed invocation, whose server
+            cannot write the main checkout's escalation queue (task 3262).
 
     Returns:
         Claude Code MCP server config dict with ``command`` and ``args``.
     """
     return _stdio_mcp_server(
         'orchestrator.mcp.verdict_tools', orch_project_dir, worktree,
-        python_executable=python_executable, meta_root=meta_root,
-        extra_args=('--verdict-role', role),
+        python_executable=python_executable, meta_root=meta_root, task_root=task_root,
+        extra_args=(
+            '--verdict-role', role,
+            *(('--markup-outbox',) if markup_outbox else ()),
+        ),
     )
 
 
@@ -453,35 +468,6 @@ async def verify_plan_tools_startup(
     return PlanToolsStartupReport(probes=probes)
 
 
-def tool_error_text(reply: Mapping[str, Any]) -> str | None:
-    """The error prose of a tool-level failure, or None if the tool succeeded.
-
-    An MCP tool reports its own failure in the response body, as a
-    well-formed envelope carrying ``isError``, not by breaking the transport.
-    Nothing about that envelope's shape says it failed, so a reader that
-    checks only the shape would take the error prose for a result.
-    """
-    if not reply.get('isError'):
-        return None
-    texts = tool_text_blocks(reply)
-    return texts[0] if texts else ''
-
-
-def tool_text_blocks(reply: Mapping[str, Any]) -> tuple[str, ...]:
-    """The text of each ``text`` content block of a tool result, in order.
-
-    An envelope whose ``content`` is missing, null or not a list carries no text.
-    """
-    content = reply.get('content')
-    if not isinstance(content, list):
-        return ()
-    return tuple(
-        str(block.get('text', ''))
-        for block in content
-        if isinstance(block, dict) and block.get('type') == 'text'
-    )
-
-
 # The orchestrator's one self-identification spelling. clientInfo reaches only
 # a stateful session; a stateless-HTTP server sees this identity only when a
 # tool call's arguments carry it (Scheduler.set_task_status does).
@@ -592,6 +578,42 @@ def managed_runtime_data_dirs(project_id: str) -> tuple[Path, Path]:
             base = Path(tempfile.gettempdir())
     root = base / 'dark-factory' / project_id
     return root / 'queue', root / 'reconciliation'
+
+
+# The variable the tracked .mcp.json files expand into their escalation
+# identity header, and that every orchestrator spawn sets to its agent id.
+ESCALATION_IDENTITY_ENV = 'ESCALATION_IDENTITY'
+
+
+def _server_read_identity(value: str | None) -> str | None:
+    """*value* as the escalation server reads an identity header; None when it asserts none."""
+    if value is None:
+        return None
+    return parse_caller_identity({IDENTITY_HEADER.lower(): value}, in_request=True).identity
+
+
+def _identified_escalation_headers(
+    url: str, headers: Mapping[str, str], identity: str | None,
+) -> dict[str, str]:
+    """headers plus exactly one IDENTITY_HEADER entry, or ValueError if none or two differ."""
+    # HTTP header names are case-insensitive; the server lower-cases them.
+    identity_keys = [k for k in headers if k.lower() == IDENTITY_HEADER.lower()]
+    claimed = [*(headers[k] for k in identity_keys), identity]
+    candidates = {read for read in map(_server_read_identity, claimed) if read is not None}
+    if not candidates:
+        raise ValueError(
+            f'mcp_config_json: escalation_url {url!r} given without escalation_identity '
+            f'(nor a non-blank {IDENTITY_HEADER} in escalation_headers); an escalation '
+            'entry without an identity is an unidentified connection',
+        )
+    if len(candidates) > 1:
+        raise ValueError(
+            f'mcp_config_json: conflicting escalation identities {sorted(candidates)!r} '
+            f'from escalation_identity and escalation_headers[{IDENTITY_HEADER!r}]',
+        )
+    out = {k: v for k, v in headers.items() if k not in identity_keys}
+    out[IDENTITY_HEADER] = candidates.pop()
+    return out
 
 
 class McpLifecycle:
@@ -711,20 +733,16 @@ class McpLifecycle:
     def mcp_config_json(
         self,
         escalation_url: str | None = None,
-        escalation_headers: dict | None = None,
+        escalation_headers: Mapping[str, str] | None = None,
+        *,
+        escalation_identity: str | None = None,
     ) -> dict:
         """Return MCP server config dict suitable for --mcp-config.
 
-        escalation_headers, when provided ALONGSIDE escalation_url, is copied
-        into the escalation server block as 'headers' (e.g. the connection
-        -capability X-Escalation-Levels / X-Escalation-Identity headers the
-        supervised watcher rotation attaches — see
-        plans/escalation-connection-capability-guard-prd.md task beta). It is
-        a no-op when escalation_url is absent, and the default (None) leaves
-        the escalation block — and this method's output overall — byte-for
-        -byte unchanged, so every other caller (steward, review-checkpoint,
-        workflow, dry-run-unblock) keeps full-authority, header-less
-        connections.
+        With escalation_url, the escalation block always carries an
+        IDENTITY_HEADER, taken from escalation_identity or from
+        escalation_headers (plans/review-all-s2-typed-escalation-record-facts-prd.md
+        C6); without one this raises ValueError.
         """
         config = {
             'mcpServers': {
@@ -732,15 +750,15 @@ class McpLifecycle:
                     'type': 'http',
                     'url': f'{self.config.url}/mcp',
                 },
-                'jcodemunch': jcodemunch_server_config(),
             },
         }
         if escalation_url:
             escalation_block: dict = {
                 'type': 'http',
                 'url': escalation_url,
+                'headers': _identified_escalation_headers(
+                    escalation_url, escalation_headers or {}, escalation_identity,
+                ),
             }
-            if escalation_headers:
-                escalation_block['headers'] = dict(escalation_headers)
             config['mcpServers']['escalation'] = escalation_block
         return config

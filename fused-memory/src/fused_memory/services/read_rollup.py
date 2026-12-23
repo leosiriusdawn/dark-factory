@@ -37,20 +37,29 @@ COUNT_READ_SQL = (
 )
 
 # Consumers of per-row search detail: leaf eta/theta (WriteJournalConfig.search_retention_days),
-# scripts/harvest_production_queries.py, and WriteJournal.get_ops_by_causation.
-READ_OPERATIONS_KEPT_PER_ROW = frozenset({'search'})
+# scripts/harvest_production_queries.py, and WriteJournal.get_ops_by_causation. search_tasks
+# rows are read by leaf pi and gate theta of plans/fused-recall-relations-and-routes-prd.md C4.
+# The retention horizon covers every operation listed here, search_tasks included. Neither of
+# the other two readers sees search_tasks rows: the harvest script filters on
+# operation = 'search' exactly, and get_ops_by_causation keys on causation_id, which a
+# search_tasks row never carries.
+READ_OPERATIONS_KEPT_PER_ROW = frozenset({'search', 'search_tasks'})
 
 
 def keeps_read_row(*, operation: str | None, success: bool) -> bool:
     return operation in READ_OPERATIONS_KEPT_PER_ROW or not success
 
 
-_KEPT_OPERATIONS_SQL = ', '.join(f"'{op}'" for op in sorted(READ_OPERATIONS_KEPT_PER_ROW))
+_PER_ROW_OPERATIONS_SQL = ', '.join(f"'{op}'" for op in sorted(READ_OPERATIONS_KEPT_PER_ROW))
 
-COUNT_ONLY_READ_PREDICATE = (
-    "kind = 'read' AND success = 1 "
-    f'AND (operation IS NULL OR operation NOT IN ({_KEPT_OPERATIONS_SQL}))'
+# The write_ops search and read retention horizons: reads whose operation is, or is
+# not, in READ_OPERATIONS_KEPT_PER_ROW. Together they partition kind = 'read' rows.
+PER_ROW_OPERATION_READ_PREDICATE = f"kind = 'read' AND operation IN ({_PER_ROW_OPERATIONS_SQL})"
+NON_PER_ROW_OPERATION_READ_PREDICATE = (
+    f"kind = 'read' AND (operation IS NULL OR operation NOT IN ({_PER_ROW_OPERATIONS_SQL}))"
 )
+
+COUNT_ONLY_READ_PREDICATE = f'{NON_PER_ROW_OPERATION_READ_PREDICATE} AND success = 1'
 
 # History migration (fused-memory/scripts/roll_up_journal_reads.py). Parameters
 # for both: a rowid window (lo, hi), half-open. NOT INDEXED pins the plan to the

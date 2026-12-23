@@ -3,10 +3,10 @@
 
 READ-ONLY / DETECTION-ONLY: this module and its CLI never mutate task text.
 Every database connection it opens goes through
-``_task_db_scan.py::connect_ro``, a read-only SQLite URI (``mode=ro``),
-so the sweep is structurally incapable of the auto-mutation this tool is
-explicitly forbidden from doing. Remediation of any match this tool finds is
-a separate, manual, individually-reviewed follow-up (matching the
+``shared/src/shared/tasks_db_readonly.py::connect_ro``, a read-only SQLite URI
+(``mode=ro``), so the sweep is structurally incapable of the auto-mutation this
+tool is explicitly forbidden from doing. Remediation of any match this tool
+finds is a separate, manual, individually-reviewed follow-up (matching the
 safe-vs-irreversible handling already applied to tasks 2080 and 2865) —
 never bulk-edited by this script.
 
@@ -61,13 +61,13 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 from typing import NamedTuple
 
+import _checkout as _checkout
 from _task_db_scan import (
     SCAN_EXIT_CODE_EPILOG,
+    ScanExit,
     add_db_discovery_args,
-    connect_ro,
     format_json,
     group_matches_by_db,
     run_scan_cli,
@@ -80,46 +80,12 @@ from _task_db_scan import (
 # ambiguity the promotion closed. See that module's docstring for the
 # discriminator's rationale and the root-cause finding. Fix any import problem
 # here rather than re-inlining the pattern.
-#
-# This is a standalone CLI: it must import cleanly when run by a bare
-# interpreter with no fused-memory venv active (the documented read-only sweep
-# is invoked straight from a shell), and it must resolve `fused_memory` to THIS
-# checkout rather than to whatever editable install happens to be on the path —
-# otherwise a worktree run silently tests the main checkout's copy of the
-# detector. Prepending our own src/ satisfies both: the fused-memory editable
-# install is an ordinary .pth path entry, so sys.path order decides the winner.
-# Mirrors the bootstrap convention in scripts/reviewer_redundancy_diagnostic.py.
-_FM_SRC = Path(__file__).resolve().parent.parent / "fused-memory" / "src"
-if str(_FM_SRC) not in sys.path:
-    sys.path.insert(0, str(_FM_SRC))
-
-# ...and shared/src alongside it, same idiom and same precedence argument:
-# toolcall_xml_leak now imports the envelope-literal enumeration from
-# shared.toolcall_markup (INV-5, task 3688), so without this entry the import
-# below fails outright, and with a hardcoded or install-provided one a worktree
-# run would resolve `shared` to the MAIN checkout's copy of the literals.
-#
-# NOTE the cost, so the "bare interpreter" claim above is not read too strongly:
-# shared/__init__.py imports the whole package eagerly, so
-# `import shared.toolcall_markup` drags in shared's third-party dependencies
-# (aiosqlite and friends) even though toolcall_markup is itself pure and
-# stdlib-only. A dependency-free system python can therefore no longer run this
-# script; an interpreter that has the project's dependencies — the repo venv,
-# `uv run` — still can. That is not a new class of constraint here:
-# scripts/repair_wiped_metadata_files.py and
-# scripts/audit_combine_gate_marker_loss.py already import `shared` through this
-# identical bootstrap and already pay it. Making a leaf importable without the
-# package init would be a shared-wide change and is deliberately not one this
-# task takes on.
-_SHARED_SRC = Path(__file__).resolve().parent.parent / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from fused_memory.utils.toolcall_xml_leak import (  # noqa: E402
+from fused_memory.utils.toolcall_xml_leak import (
     LEAK_TAIL,
     SCANNED_COLUMNS,
     detect_leak,
 )
+from shared.tasks_db_readonly import connect_ro
 
 # LEAK_TAIL, SCANNED_COLUMNS and detect_leak are re-exported deliberately: this
 # module's public surface predates their promotion into fused_memory, and
@@ -149,9 +115,10 @@ class LeakMatch(NamedTuple):
 def scan_db(db_path: str) -> list[LeakMatch]:
     """Scan *db_path* read-only for leaked tool-call fragments.
 
-    Opens through ``_task_db_scan.py::connect_ro`` (read-only; see there for
-    refusals). Applies :func:`detect_leak` to each of ``SCANNED_COLUMNS`` per
-    row; ``metadata`` is deliberately never read (see module docstring).
+    Opens through ``shared/src/shared/tasks_db_readonly.py::connect_ro``
+    (read-only; see there for refusals). Applies :func:`detect_leak` to each of
+    ``SCANNED_COLUMNS`` per row; ``metadata`` is deliberately never read (see
+    module docstring).
     """
     matches: list[LeakMatch] = []
     conn = connect_ro(db_path)
@@ -213,13 +180,8 @@ def _build_parser() -> argparse.ArgumentParser:
             'serialized \x3cparameter name="..."> tool-call fragment). '
             "Detection/reporting only -- never mutates task text."
         ),
-        # The 0/1/2/3 codes are RETURNED BY run_scan_cli() in _task_db_scan.py,
-        # not by anything in this file -- SCAN_EXIT_CODE_EPILOG (defined there,
-        # beside NO_DB_RESOLVED_MESSAGE) is just a --help-visible copy of that
-        # contract, shared with scan_provenance_note_log_leaks.py so the two
-        # scanners' epilogs cannot drift apart (task 3744, follow-up to 3547).
-        # main()'s docstring below restates the same numbers in its own prose,
-        # and nothing keeps the two in lockstep -- change them together.
+        # Rendered from _task_db_scan.SCAN_EXIT_MEANINGS; run_scan_cli() returns
+        # the matching _task_db_scan.ScanExit member.
         epilog=SCAN_EXIT_CODE_EPILOG,
     )
     add_db_discovery_args(
@@ -234,13 +196,11 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> ScanExit:
     """CLI entry point.
 
-    Exit codes: 0 = clean, 1 = at least one leak found, 2 = no tasks.db
-    could be resolved from --db / --project-root / DASHBOARD_KNOWN_PROJECT_ROOTS
-    / the dark-factory default, 3 = every resolved tasks.db was unreadable, so
-    NOTHING was scanned (never treat 3 as a clean run).
+    Exit codes: :class:`_task_db_scan.ScanExit`, with their meanings in
+    :data:`_task_db_scan.SCAN_EXIT_MEANINGS` (rendered into --help).
 
     A single unreadable database (e.g. a stale/corrupt file, or a transient
     "database is locked"/"file is not a database" condition) does not abort

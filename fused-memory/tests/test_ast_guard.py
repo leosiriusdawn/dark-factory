@@ -5,6 +5,9 @@ import pathlib
 
 import pytest
 from _ast_guard import calls_named, imported_names_from, parse_python_module
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Tests for the shared AST migration-guard machinery (task 3502 / 3574)

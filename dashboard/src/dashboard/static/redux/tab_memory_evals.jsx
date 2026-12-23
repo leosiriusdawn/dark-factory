@@ -1,13 +1,10 @@
 /* tab_memory_evals.jsx — memory-eval monitoring section, rendered INSIDE the
    Memory tab (PRD DD3: not a thirteenth top-level tab, no Rail entry).
 
-   The JSX/React wiring here is verified via Python source-assertion tests in
-   dashboard/tests/test_tab_memory_evals.py — no JSX runner exists (this file
-   is transformed by CDN Babel at runtime and the repo has no node_modules).
+   Render behaviour is covered by dashboard/tests/js/render_memory_tabs.test.mjs.
    The pure, JSX-free logic that used to live here was moved to
-   /static/redux/memory_evals_fmt.js (task 3481) so it could escape that
-   limitation; WHY, in full, is in that file's header, which is the one place
-   that account is kept.
+   /static/redux/memory_evals_fmt.js (task 3481); WHY, in full, is in that
+   file's header, which is the one place that account is kept.
 
    LOAD ORDER IS THE CONTRACT, in both directions.
 
@@ -61,6 +58,7 @@ const {
   dash,
   ageText,
   verdictBadge,
+  splitVerdicts,
   unmatchedReasonText,
 } = window.DF_MEMORY_EVALS_FMT;
 
@@ -103,10 +101,50 @@ function EscalationLink({ escalation, onOpenEscalation }) {
   );
 }
 
-// ── One metric row ──
-function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
+// ── One verdict entry ──
+//
+// One fingerprint identity's judgement: its badge, then why it has no link
+// (a storm) or the link itself, then its fingerprint when the payload carries
+// one.  A quiet tripwire item ships neither verdict_detail nor fingerprint, so
+// both simply render nothing.
+function MemoryEvalVerdict({ entry, onOpenEscalation }) {
+  const badge = verdictBadge(entry);
+  return (
+    <div>
+      {/* verdict_detail carries the evaluator's own words, untranslated. */}
+      <span className={badge.cls} title={entry.verdict_detail || undefined}>
+        {badge.label}
+      </span>
+      {/* Under storm the per-metric escalations were deliberately collapsed
+          into the one aggregate, so the absence of a link here is explained
+          rather than left looking like a missing link. */}
+      {entry.parity === 'storm_collapsed'
+        ? (
+          <div className="mono" style={{ fontSize: 10, color: 'var(--fg-3)' }}>
+            link suppressed — storm aggregate
+          </div>
+        )
+        : entry.escalation && (
+          <div style={{ marginTop: 4 }}>
+            <EscalationLink escalation={entry.escalation} onOpenEscalation={onOpenEscalation} />
+          </div>
+        )}
+      {/* Fingerprints are rendered whole — never parsed. They are the
+          producer's private construction
+          (memory_evals._escalation_projection()). */}
+      {entry.fingerprint && (
+        <div className="mono" style={{ fontSize: 10, color: 'var(--fg-3)' }}>
+          fp {entry.fingerprint}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── One metric: its own row, then one row per item verdict ──
+function MemoryEvalMetricRow({ metric, runStamps, onOpenEscalation }) {
   const m = metric;
-  const trend = m.trend || { labels: [], values: [] };
+  const trend = m.trend || { values: [] };
   const Chart = ME_CHART_BY_TAG[chartForKind(m.kind)] || null;
   // `gaps` counts the runs this metric has NO USABLE SAMPLE for, which is two
   // kinds of thing at once, and every sentence below has to be true of both:
@@ -137,19 +175,19 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
   //
   // `points` is the ONE series count in this row — the chart gate, the gap
   // disclosure and the footer all read it.  Measuring the state from
-  // trend.values and the footer from trend.labels would let a payload where
-  // they disagree render the contradictory pair "no runs yet" next to "N pts",
+  // trend.values and the footer from the eval's run_stamps would let a payload
+  // where they disagree render the contradictory pair "no runs yet" next to "N pts",
   // which is exactly the reads-as-a-bug outcome the no-runs state was added to
   // prevent, one line further down.
-  const labels = trend.labels || [];
   const points = (trend.values || []).length;
-  // labels and values are PARALLEL arrays — one entry per run, both built from
-  // the same `runs` list server-side (memory_evals.py:955,993).  A payload
-  // where they disagree cannot be reconciled here: neither length is more
-  // authoritative, the chart would be drawn against a `span` title derived from
-  // the other array, and the gap message would print "1 of 0 runs".  It gets
-  // its own named state rather than a silently-picked winner.
-  const seriesMismatch = labels.length !== points;
+  // The eval's run_stamps and this metric's values are index-aligned — one
+  // entry per run, both built from one runs list server-side
+  // (memory_evals.py::_build_eval, ::_metric_fields).  A payload where they
+  // disagree cannot be reconciled here: neither length is more authoritative,
+  // the chart would be drawn against a `span` title derived from the other
+  // array, and the gap message would print "1 of 0 runs".  It gets its own
+  // named state rather than a silently-picked winner.
+  const seriesMismatch = runStamps.length !== points;
   // A holed series IS drawn (task 3490).  charts.jsx delegates its scale and
   // path math to spark_path.js, which excludes non-finite samples from the
   // extrema, keeps index-based x positions so the axis does not shift under a
@@ -177,11 +215,14 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
   // into a ratio.
   const plotted = points - gaps;
   const plottable = Chart && plotted > 0 && !seriesMismatch;
-  const span = labels.length
-    ? `${labels[0]} → ${labels[labels.length - 1]}`
+  const span = runStamps.length
+    ? `${runStamps[0]} → ${runStamps[runStamps.length - 1]}`
     : 'no runs';
-  const badge = verdictBadge(m);
+  // `own` judges the metric as a whole and renders in this row; each of
+  // `items` judges one tripwire item and gets a row of its own below.
+  const { own, items } = splitVerdicts(m.verdicts);
   return (
+    <>
     <tr>
       <td className="mono" style={{ color: 'var(--fg-1)' }}>{m.metric_id}</td>
       <td className="mono" style={{ fontSize: 11, color: 'var(--fg-2)' }}>
@@ -189,35 +230,12 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
         <div style={{ fontSize: 10, color: 'var(--fg-3)' }}>{m.rule_kind}</div>
       </td>
       <td>
-        {/* verdict_detail carries the evaluator's own words, untranslated. */}
-        <span className={badge.cls} title={m.verdict_detail || undefined}>
-          {badge.label}
-        </span>
+        {own.map((entry, i) => (
+          <MemoryEvalVerdict key={i} entry={entry} onOpenEscalation={onOpenEscalation} />
+        ))}
         {m.limit_ref && (
           <div className="mono" style={{ fontSize: 10, color: 'var(--fg-3)' }}>
             {m.limit_ref}
-          </div>
-        )}
-        {/* Under storm the per-metric escalations were deliberately collapsed
-            into the one aggregate, so the absence of a link here is explained
-            rather than left looking like a missing link. */}
-        {m.parity === 'storm_collapsed'
-          ? (
-            <div className="mono" style={{ fontSize: 10, color: 'var(--fg-3)' }}>
-              link suppressed — storm aggregate
-            </div>
-          )
-          : m.escalation && (
-            <div style={{ marginTop: 4 }}>
-              <EscalationLink escalation={m.escalation} onOpenEscalation={onOpenEscalation} />
-            </div>
-          )}
-        {/* Fingerprints are rendered whole — never parsed. They are the
-            producer's private construction
-            (memory_evals._escalation_projection()). */}
-        {m.fingerprint && (
-          <div className="mono" style={{ fontSize: 10, color: 'var(--fg-3)' }}>
-            fp {m.fingerprint}
           </div>
         )}
       </td>
@@ -242,9 +260,10 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
                 (task 3490).
               * unknown kind — a RENDERING gap; the payload passes the value
                 through verbatim and files an `unknown_kind` issue for it.
-              * length disagreement — a MALFORMED payload: labels and values are
-                parallel arrays, so nothing else this cell could say about the
-                series would be trustworthy. Named, never silently reconciled
+              * length disagreement — a MALFORMED payload: the eval's
+                run_stamps and this metric's values are index-aligned, so
+                nothing else this cell could say about the series would be
+                trustworthy. Named, never silently reconciled
                 by picking one length over the other.
               * no runs — the metric simply has NOT BEEN MEASURED yet.
               * not one usable sample — the metric HAS run, but no run came
@@ -265,7 +284,7 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
         {plottable
           ? (
             /* The title accounts for the BREAKS in the drawn line, where they
-               appear. `span` (the labels-derived first→last range) is what it
+               appear. `span` (the run_stamps-derived first→last range) is what it
                says on its own; a holed series adds how many of those runs
                produced no USABLE sample, so the discontinuities are explained
                on hover rather than left to read as a rendering fault. "Usable"
@@ -298,7 +317,7 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
                   style={{ fontSize: 10, color: 'var(--fg-3)' }}
                   data-testid="memory-eval-trend-mismatch"
                 >
-                  no chart — {labels.length} run labels but {points} samples
+                  no chart — {runStamps.length} run labels but {points} samples
                 </span>
               )
               : points === 0
@@ -331,7 +350,7 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
                   )
                   : null}
         {/* Footer count reads `points`, the SAME local the states above are
-            derived from — never the labels array's own length, which would
+            derived from — never the run_stamps array's own length, which would
             contradict the no-runs state whenever the two arrays disagree.
 
             The footer states COUNTS, not verdicts about the chart. The states
@@ -349,6 +368,17 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
         </div>
       </td>
     </tr>
+    {items.map(entry => (
+      <tr key={entry.item}>
+        <td className="mono" style={{ fontSize: 10, color: 'var(--fg-3)', paddingLeft: 16 }}>
+          item {entry.item}
+        </td>
+        <td />
+        <td><MemoryEvalVerdict entry={entry} onOpenEscalation={onOpenEscalation} /></td>
+        <td colSpan={6} />
+      </tr>
+    ))}
+    </>
   );
 }
 
@@ -574,7 +604,12 @@ function MemoryEvalCard({ ev, onOpenEscalation }) {
           </thead>
           <tbody>
             {metrics.map(m => (
-              <MemoryEvalMetricRow key={m.metric_id} metric={m} onOpenEscalation={onOpenEscalation} />
+              <MemoryEvalMetricRow
+                key={m.metric_id}
+                metric={m}
+                runStamps={ev.run_stamps || []}
+                onOpenEscalation={onOpenEscalation}
+              />
             ))}
           </tbody>
         </table>

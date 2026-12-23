@@ -11,6 +11,9 @@ Verifies that:
            recover_pending_merges with harness._merge_store, harness._merge_queue,
            harness.git_ops, harness.config, harness.event_store, and
            main_branch/branch_prefix from harness.config.git.
+
+(task 4839) Test 4: a request enqueued on the harness's merge queue is in the
+           harness's journal at acceptance, before any merger drains it.
 """
 
 from __future__ import annotations
@@ -25,7 +28,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from orchestrator.harness import Harness
+from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.queue_store import MergeQueueStore, PersistedMergeRequest
+from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 
 # ---------------------------------------------------------------------------
 # Shared harness builder — mirrors test_harness_merge_registry_wiring
@@ -121,10 +127,10 @@ class TestStartMergeWorkerInjectsMergeStore:
         mock_worker = MagicMock()
         mock_worker.run = AsyncMock(return_value=None)
 
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker',
+        with patch('orchestrator.harness.SpeculativeMergeWorker',
                    return_value=mock_worker) as mock_cls, \
-             patch('orchestrator.merge_lane.liveness.enforce_merge_liveness_margin'), \
-             patch('orchestrator.merge_lane.liveness.enforce_persistent_worktree_serial_lane'), \
+             patch('orchestrator.harness.enforce_merge_liveness_margin'), \
+             patch('orchestrator.harness.enforce_persistent_worktree_serial_lane'), \
              patch('orchestrator.harness.StaleServiceRestartCoordinator'), \
              patch('orchestrator.harness.build_train_callback_factory',
                    return_value=MagicMock()):
@@ -155,6 +161,17 @@ class TestStartMergeWorkerInjectsMergeStore:
 # ---------------------------------------------------------------------------
 
 
+async def _recover_through_spy(h: Harness) -> AsyncMock:
+    """Run *h*'s startup recovery against a spied ``recover_pending_merges``."""
+    with patch('orchestrator.harness.recover_pending_merges',
+               new=AsyncMock(return_value={
+                   'recovered': 0, 'dropped': 0, 'coalesced': 0, 'requests': [],
+               }),
+               ) as mock_recover:
+        await h._recover_pending_merges()
+    return mock_recover
+
+
 @pytest.mark.asyncio
 class TestRecoverPendingMergesDelegates:
     """harness._recover_pending_merges() delegates to recover_pending_merges."""
@@ -175,10 +192,7 @@ class TestRecoverPendingMergesDelegates:
         h = _build_harness(mock_orch_config)
         h.event_store = None
 
-        with patch('orchestrator.harness.recover_pending_merges',
-                   new=AsyncMock(return_value={'recovered': 0, 'dropped': 0, 'requests': []}),
-                   ) as mock_recover:
-            await h._recover_pending_merges()
+        mock_recover = await _recover_through_spy(h)
 
         assert mock_recover.called, '_recover_pending_merges did not call recover_pending_merges'
         call_args = mock_recover.call_args
@@ -228,12 +242,7 @@ class TestRecoverPendingMergesDelegates:
         h = _build_harness(mock_orch_config)
         h.event_store = None
 
-        with patch('orchestrator.harness.recover_pending_merges',
-                   new=AsyncMock(return_value={
-                       'recovered': 0, 'dropped': 0, 'coalesced': 0, 'requests': [],
-                   }),
-                   ) as mock_recover:
-            await h._recover_pending_merges()
+        mock_recover = await _recover_through_spy(h)
 
         assert mock_recover.called, (
             '_recover_pending_merges did not call recover_pending_merges'
@@ -244,3 +253,83 @@ class TestRecoverPendingMergesDelegates:
             'shared in-flight registry the live submit path uses); '
             f'got {kw.get("registry")!r}'
         )
+
+    async def test_recovery_reads_the_workers_landed_outbox(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        """Startup recovery reads landed rows through MergeProvenance (task 7810),
+        so a journaled request already on main whose row proves it advanced main
+        is finalized.  conftest's autouse ``_isolated_merge_provenance`` rebinds
+        a fresh outbox for every test, so this binding does not leak."""
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+        row = LandedRow(
+            task_id='7810', branch_tip_sha='sha-tip', advanced_sha='sha-adv',
+            landed_at=0.0, request_id='mr-7810',
+        )
+        outbox = LandedOutbox(tmp_path / 'landed_outbox.json')
+        outbox.record(row)
+        MergeProvenance.bind(outbox)
+
+        lookup = (await _recover_through_spy(h)).call_args.kwargs.get('landed_lookup')
+
+        assert callable(lookup), (
+            f'wrapper must forward landed_lookup=MergeProvenance.lookup; got {lookup!r}'
+        )
+        assert lookup('7810') == row
+        assert lookup('unknown') is None
+
+    async def test_recovery_forwards_the_live_worker_s_pipeline_depth(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        """Recovered requests' merge_queued rows read the merge worker's depth
+        (task 5622): the worker is started at step 1b, before recovery (1c0a)."""
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+        worker = MagicMock()
+        h._merge_worker = worker
+
+        kw = (await _recover_through_spy(h)).call_args.kwargs
+
+        assert kw.get('pipeline_depth') == worker.pipeline_depth
+
+    async def test_recovery_without_a_worker_forwards_no_depth(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+
+        kw = (await _recover_through_spy(h)).call_args.kwargs
+
+        assert 'pipeline_depth' in kw and kw['pipeline_depth'] is None
+
+
+# ---------------------------------------------------------------------------
+# Test 4 — the harness's merge queue journals each request at acceptance
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestHarnessMergeQueueJournalsAtAcceptance:
+    """The harness's one merge queue writes into the harness's journal (task 4839)."""
+
+    async def test_an_enqueued_request_is_journaled_before_any_merger_runs(
+        self, mock_orch_config, tmp_path: Path,
+    ):
+        h = _build_harness(mock_orch_config)
+        # Off, so the queue's lane assignment reads no git for the request.
+        mock_orch_config.narrow_merge_gate.enabled = False
+        req = MergeRequest(
+            task_id='4839',
+            branch=QueuedBranch.parse('4839', mock_orch_config.git.branch_prefix),
+            worktree=tmp_path / 'wt',
+            pre_rebased=False,
+            task_files=None,
+            module_configs=[],
+            config=mock_orch_config,
+            result=asyncio.get_running_loop().create_future(),
+        )
+
+        await enqueue_merge_request(h._merge_queue, req, None)
+
+        assert [r.request_id for r in h._merge_store.load()] == [req.request_id]

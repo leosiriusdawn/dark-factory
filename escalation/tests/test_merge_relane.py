@@ -17,17 +17,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _merge_tool_calls import call_get_merge_queue
+from _tool_calls import call_tool
 
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
 worker_mod = pytest.importorskip('orchestrator.merge_lane.worker')
 config_mod = pytest.importorskip('orchestrator.config')
+assignment_mod = pytest.importorskip('orchestrator.merge_lane.lane_assignment')
 
 pytestmark = pytest.mark.asyncio
 
 
-def _request(tmp_path: Path, task_id: str) -> Any:
+def _request(tmp_path: Path, task_id: str, **fields: Any) -> Any:
     return worker_mod.MergeRequest(
         task_id=task_id,
         branch=worker_mod.QueuedBranch.parse(task_id, 'task/'),
@@ -37,6 +39,7 @@ def _request(tmp_path: Path, task_id: str) -> Any:
         module_configs=[],
         config=config_mod.OrchestratorConfig(project_root=tmp_path / 'repo'),
         result=asyncio.get_running_loop().create_future(),
+        **fields,
     )
 
 
@@ -86,8 +89,7 @@ def _server(tmp_path: Path, queued: list[Any], *, scheduler: Any = None):
 
 
 async def _relane(server, **kwargs: Any) -> dict[str, Any]:
-    tool = await server.get_tool('merge_relane')
-    return await tool.fn(**kwargs)
+    return await call_tool(server, 'merge_relane', **kwargs)
 
 
 async def test_relaned_request_is_listed_first_in_the_high_lane(tmp_path: Path) -> None:
@@ -160,6 +162,30 @@ async def test_demoting_back_to_normal_is_allowed(tmp_path: Path) -> None:
     answer = await _relane(server, lane='normal', task_id='demote')
 
     assert (answer['relaned'], answer['from_lane'], answer['lane']) == (True, 'high', 'normal')
+
+
+async def test_a_docs_only_request_moves_into_docs_and_durably_reads_normal(tmp_path: Path) -> None:
+    docs_only = assignment_mod.LaneAssignment(submitted='normal', docs_only=True)
+    req = _request(tmp_path, 'doc', lane='high', lane_assignment=docs_only)
+    scheduler = _scheduler()
+    server = _server(tmp_path, [req], scheduler=scheduler)
+
+    answer = await _relane(server, lane='docs', task_id='doc')
+
+    assert (answer['relaned'], answer['from_lane'], answer['lane']) == (True, 'high', 'docs')
+    scheduler.update_task.assert_awaited_once_with('doc', {'merge_lane': 'normal'}, metadata_mode='merge')
+
+
+async def test_a_request_that_is_not_docs_only_is_refused_the_docs_lane(tmp_path: Path) -> None:
+    scheduler = _scheduler()
+    server = _server(tmp_path, [_request(tmp_path, 'code')], scheduler=scheduler)
+
+    answer = await _relane(server, lane='docs', task_id='code')
+
+    assert (answer['relaned'], answer['refusal'], answer['from_lane']) == (False, 'not_docs_only', 'normal')
+    scheduler.update_task.assert_not_awaited()
+    entries = (await call_get_merge_queue(server))['entries']
+    assert [e['lane'] for e in entries] == ['normal']
 
 
 async def test_an_unknown_request_is_refused_and_nothing_moves(tmp_path: Path) -> None:

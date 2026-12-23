@@ -21,13 +21,15 @@ Graphiti write still executing for the project began
   sample, so its ``created_at`` is later than the sample, which is later than
   ``run.started_at``; or it was executing at the sample, so its ``created_at``
   is no earlier than the recorded start.
-- Live. With nothing executing the cursor is exactly ``run.started_at``. A
-  write executes for at most the queue's ``write_timeout_seconds``, so the
-  cursor lags only by in-flight writes and never freezes on an empty cycle.
+- Live. With nothing executing the cursor is exactly ``run.started_at``. The
+  queue's attempt budget, which escalates per overrun but never past
+  ``write_timeout_max_seconds``, bounds a write until it lands, and its
+  post-landing tail is bounded by that tail's own I/O budgets. The executing
+  window still spans the tail, which only makes the cursor more conservative.
+  So the cursor lags only by in-flight writes and never freezes on an empty
+  cycle.
 
-The sample travels in Stage 1's report stats, which persist with the run, so a
-resumed run (task sigma) whose Stage 1 had already finished anchors on what
-that fetch saw.
+The sample travels in Stage 1's report stats.
 
 ``last_memory_timestamp`` is deliberately NOT lowered: mem0 stamps a memory's
 ``created_at`` immediately before inserting it, so a memory is readable as soon
@@ -39,7 +41,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from fused_memory.models.reconciliation import ReconciliationRun, StageId, StageReport
+from fused_memory.models.reconciliation import ReconciliationRun, StageId
 
 UNFINISHED_WRITE_START_STAT = 'stage1_unfinished_graphiti_write_start'
 
@@ -75,8 +77,8 @@ def recorded_unfinished_write_start(run: ReconciliationRun) -> datetime | None:
     ``unfinished_write_start_stat`` encodes: ignoring it would anchor at
     ``run.started_at`` and silently drop the episode it was recorded to keep.
     """
-    report = run.stage_reports.get(StageId.memory_consolidator.value)
-    if not isinstance(report, StageReport):
+    report = run.stage_reports.get(StageId.memory_consolidator)
+    if report is None:
         return None
     encoded = report.stats.get(UNFINISHED_WRITE_START_STAT)
     if encoded is None:

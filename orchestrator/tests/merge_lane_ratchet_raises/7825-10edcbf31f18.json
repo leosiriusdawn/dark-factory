@@ -1,0 +1,24 @@
+{
+  "task_id": "7825",
+  "reason": "merge_deep.chain_tip_hosts (task 7825): one host-locality guard in _deep_chain_placement, after the kill switch and before the queue scan; the policy itself is MergeDeepConfig.allows_chain_tip in config.py, outside the cluster",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1550,
+      "current": 1551
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_deep_chain_placement",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6483,
+      "current": 6484
+    }
+  ]
+}

@@ -47,6 +47,8 @@ import pytest
 import verify_command_invariants as vci
 import yaml
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
 # The canonical root config filename. Loading it by this exact path means the

@@ -16,8 +16,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from orchestrator.session_registry import fleet_root
 from shared import safe_io
+from shared.session.fleet_files import fleet_root
 
 logger = logging.getLogger(__name__)
 

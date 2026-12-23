@@ -1,29 +1,28 @@
-"""Regression + characterization tests for /healthz's whole-handler deadline.
+"""Regression + characterization tests for /healthz's whole-check deadline.
 
-``/healthz`` probes three SQLite databases per request (``dashboard/src/
-dashboard/app.py``). Before task 3309, only ``cursor.fetchone()`` carried a
-timeout — the connection acquire (``pool.get``), the query execute itself,
-and cursor cleanup on cancellation were all unbounded, so a single wedged
-connection could hang the whole endpoint indefinitely (measured: a 503
-arriving at 50.6s against a ``curl --max-time 5`` caller — see
-``plans/dashboard-availability-prd.md`` task epsilon).
+``/healthz`` probes three SQLite databases per request
+(``dashboard/src/dashboard/api/health.py::HealthProbe``). Before task 3309,
+only ``cursor.fetchone()`` carried a timeout — the connection acquire
+(``pool.get``), the query execute itself, and cursor cleanup on cancellation
+were all unbounded, so a single wedged connection could hang the whole
+endpoint indefinitely (measured: a 503 arriving at 50.6s against a
+``curl --max-time 5`` caller — see ``plans/dashboard-availability-prd.md``
+task epsilon).
 
-Every test in this module calls ``dashboard.app.healthz(request)`` directly
-through :func:`_call_healthz`, which wraps the call in ``asyncio.wait_for``
-and turns expiry into an explicit ``pytest.fail``. This is deliberate: the
-house route-test pattern (the synchronous ``TestClient`` fixture in
-conftest.py) cannot be wrapped in ``asyncio.wait_for``, so a RED test against
-a hanging handler would wedge the whole suite instead of failing fast.
+Every test in this module builds a :class:`HealthProbe` with fakes and calls
+``probe.check()`` through :func:`_call_check`, which wraps the call in
+``asyncio.wait_for`` and turns expiry into an explicit ``pytest.fail``. This
+is deliberate: the house route-test pattern (the synchronous ``TestClient``
+fixture in conftest.py) cannot be wrapped in ``asyncio.wait_for``, so a RED
+test against a hanging probe would wedge the whole suite instead of failing
+fast.
 
-The step-13/14 cancellation tests at the end of this module are a deliberate
-exception to that convention: they call ``asyncio.create_task(healthz(...))``
-directly and ``await`` the task themselves instead of going through
-:func:`_call_healthz`, because they must own the task object to ``.cancel()``
-it — ``_call_healthz`` does not expose the task it awaits. This is still
-bounded: every DB target in those tests blocks for at most the probe budget
-before yielding, and the module-wide ``pytest-timeout`` (60s, see
-``pyproject.toml``) kills the process outright if that assumption is ever
-wrong, so a hang there still fails the suite rather than wedging it silently.
+The cancellation test is a deliberate exception: it runs
+``asyncio.create_task(probe.check())`` itself, because it must own the task
+object to ``.cancel()`` it. This is still bounded: every DB target there
+blocks for at most the probe budget before yielding, and the module-wide
+``pytest-timeout`` (60s, see ``pyproject.toml``) kills the process outright if
+that assumption is ever wrong.
 
 The fakes below (``_BlockingConn``, ``_BlockingCursorCtx``, ``_BlockingPool``)
 model aiosqlite 0.22.1's actual shape, verified via ``inspect``:
@@ -34,29 +33,156 @@ happens inside ``__aenter__`` (or the awaited coroutine), not at call time.
 Exiting the ``async with`` form always closes the cursor, including when an
 exception (such as a cancellation) propagates through the block — that close
 is a *new* ``await``, which is why a deadline wrapped around the ``async
-with`` block alone does not make it hang-free (see steps 7/8 below).
+with`` block alone does not make it hang-free.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import sqlite3
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock, patch
 
+import aiosqlite
 import pytest
-from fastapi import Request
-from fastapi.responses import JSONResponse
+from _dashboard_helpers import apply_isolated_env
+from fastapi import FastAPI
 
-import dashboard.app as app_module
 import dashboard.data.tasks as tasks_module
-from dashboard.app import healthz
+from dashboard.api.health import (
+    DEFAULT_HEALTH_BUDGET,
+    HealthBudget,
+    HealthProbe,
+    HealthReport,
+    ProbeConnection,
+    ProbePool,
+    ProbeVerdict,
+    app_health,
+    db_targets,
+    install_health,
+)
+from dashboard.app import lifespan
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
+
+pytestmark = pytest.mark.medium
+
+# ---------------------------------------------------------------------------
+# HealthBudget and ProbeVerdict: the contract the probe is built from
+# ---------------------------------------------------------------------------
+
+# A budget that fits: 0.25 * 2 + 0.5 == 1.0 exactly.
+_FITTING = {
+    'total_seconds': 1.0,
+    'db_probe_seconds': 0.25,
+    'db_probe_count': 2,
+    'mcp_probe_seconds': 0.5,
+    'mcp_ok_grace_seconds': 1.0,
+    'mcp_outstanding_limit_seconds': 1.0,
+}
+
+
+def test_a_budget_whose_probes_overrun_the_total_is_refused():
+    """Boundary row 16: per-probe timeouts that exceed the total -> ValueError.
+
+    0.4 * 3 + 0.1 = 1.3 > 1.0. The message names every term and its value,
+    so the refusal says what to change without reading the source.
+    """
+    with pytest.raises(ValueError) as excinfo:
+        HealthBudget(
+            total_seconds=1.0,
+            db_probe_seconds=0.4,
+            db_probe_count=3,
+            mcp_probe_seconds=0.1,
+            mcp_ok_grace_seconds=1.0,
+            mcp_outstanding_limit_seconds=1.0,
+        )
+    message = str(excinfo.value)
+    for term in ('db_probe_seconds', 'db_probe_count', 'mcp_probe_seconds', 'total_seconds'):
+        assert term in message, f'{term} missing from {message!r}'
+    for value in ('0.4', '3', '0.1', '1.0'):
+        assert value in message, f'{value} missing from {message!r}'
+
+
+def test_a_single_probe_longer_than_the_total_is_refused():
+    with pytest.raises(ValueError, match='db_probe_seconds'):
+        HealthBudget(**{**_FITTING, 'db_probe_seconds': 2.0, 'db_probe_count': 1})
+
+
+def test_an_exact_fit_is_accepted():
+    budget = HealthBudget(**_FITTING)
+    assert budget.db_probe_seconds * budget.db_probe_count + budget.mcp_probe_seconds == (
+        budget.total_seconds
+    )
+
+
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [
+        ('total_seconds', 0.0),
+        ('total_seconds', -1.0),
+        ('db_probe_seconds', 0.0),
+        ('mcp_probe_seconds', 0.0),
+        ('db_probe_count', -1),
+        ('mcp_ok_grace_seconds', -1.0),
+        ('mcp_outstanding_limit_seconds', -1.0),
+    ],
+)
+def test_a_budget_field_out_of_range_is_refused(field, value):
+    """Probe budgets must be > 0 (a zero one makes the fit vacuous); counts,
+    grace and the outstanding limit must be >= 0 (zero is legal and used)."""
+    with pytest.raises(ValueError) as excinfo:
+        HealthBudget(**{**_FITTING, field: value})
+    message = str(excinfo.value)
+    assert field in message
+    assert str(value) in message
+
+
+def test_zero_grace_and_zero_outstanding_limit_are_legal():
+    budget = HealthBudget(
+        **{**_FITTING, 'mcp_ok_grace_seconds': 0.0, 'mcp_outstanding_limit_seconds': 0.0}
+    )
+    assert budget.mcp_ok_grace_seconds == 0.0
+    assert budget.mcp_outstanding_limit_seconds == 0.0
+
+
+def test_budget_validation_cannot_be_bypassed_after_construction():
+    with pytest.raises(ValueError):
+        dataclasses.replace(DEFAULT_HEALTH_BUDGET, db_probe_seconds=5.0)
+    pytest.raises(
+        dataclasses.FrozenInstanceError, setattr, DEFAULT_HEALTH_BUDGET, 'total_seconds', 10.0,
+    )
+
+
+def test_the_default_budget_is_the_shipped_one():
+    shipped = HealthBudget(
+        total_seconds=3.0,
+        db_probe_seconds=0.9,
+        db_probe_count=3,
+        mcp_probe_seconds=0.2,
+        mcp_ok_grace_seconds=30.0,
+        mcp_outstanding_limit_seconds=20.0,
+    )
+    assert shipped == DEFAULT_HEALTH_BUDGET
+
+
+def test_probe_verdict_values_and_folds():
+    assert {v.value for v in ProbeVerdict} == {
+        'ok', 'failed', 'timeout', 'error', 'unavailable', 'probing', 'deadline_exceeded',
+    }
+    assert {v for v in ProbeVerdict if v.is_healthy} == {
+        ProbeVerdict.OK, ProbeVerdict.UNAVAILABLE, ProbeVerdict.PROBING,
+    }
+    assert {v for v in ProbeVerdict if v.is_deadline} == {
+        ProbeVerdict.TIMEOUT, ProbeVerdict.DEADLINE_EXCEEDED,
+    }
+    # The payload stays byte-identical: a verdict serialises as its string.
+    assert json.dumps({'v': ProbeVerdict.TIMEOUT}) == '{"v": "timeout"}'
 
 # ---------------------------------------------------------------------------
 # Shared harness
@@ -204,86 +330,136 @@ class _BlockingPool:
         self._behaviors = behaviors or {}
         self.open_count = open_count
 
-    async def get(self, db_path: Path) -> object:
+    async def get(self, db_path: Path) -> ProbeConnection | None:
         behavior = self._behaviors.get(db_path)
         if behavior is _BLOCK_IN_GET:
             await asyncio.sleep(_BLOCK_SECONDS)
             return None  # pragma: no cover — a real caller cap always fires first
         if isinstance(behavior, BaseException):
             raise behavior
+        assert behavior is None or isinstance(behavior, _FAKE_CONNECTIONS), behavior
         return behavior
 
 
-def _make_healthz_request(
-    config: DashboardConfig,
-    pool: object,
-    *,
-    start_time: float | None = None,
-) -> Request:
-    """Build a minimal stand-in for the Request ``healthz()`` receives.
+class _SwallowingConn:
+    """Fake aiosqlite.Connection whose execute waits on *gate* and absorbs the
+    FIRST cancellation, so an abandoned probe outlives abandon_task's cancel.
 
-    ``healthz`` touches exactly three attributes: ``request.app.state.db``,
-    ``request.app.state.config``, ``request.app.state.start_time``.
+    ``absorbed_cancel`` records that the cancel ARRIVED: the task finishing
+    normally afterwards would otherwise hide whether expiry cancelled it at all.
     """
-    state = SimpleNamespace(
-        db=pool,
-        config=config,
-        start_time=start_time if start_time is not None else time.monotonic(),
-        # Read by the data-plane check (task 4884). Every test in this module
-        # runs under `stub_mcp_fanout_probe` below, which never touches it.
-        http_client=None,
-    )
-    app = SimpleNamespace(state=state)
-    return cast(Request, SimpleNamespace(app=app))
+
+    def __init__(self, gate: asyncio.Event) -> None:
+        self.gate = gate
+        self.absorbed_cancel = False
+
+    def execute(self, sql: str, parameters: object = None) -> _SwallowingCursorCtx:
+        return _SwallowingCursorCtx(self)
 
 
-@pytest.fixture(autouse=True)
-def stub_mcp_fanout_probe(monkeypatch):
-    """Hold /healthz's MCP fan-out check at 'ok' for this whole module.
+class _SwallowingCursorCtx:
+    def __init__(self, conn: _SwallowingConn) -> None:
+        self._conn = conn
 
-    This module is about the DB-probe deadline; the data-plane probe task 4884
-    added has its own acceptance module (``test_healthz_data_plane.py``). Two
-    reasons this stub is required rather than merely tidy:
+    async def _open(self) -> _BlockingCursor:
+        try:
+            await self._conn.gate.wait()
+        except asyncio.CancelledError:
+            self._conn.absorbed_cancel = True
+            await self._conn.gate.wait()
+        return _BlockingCursor(None)
 
-    * HERMETICITY — the real probe issues a task read against
-      ``config.fused_memory_urls``, which defaults to ``http://localhost:8002``.
-      On a developer machine that server is frequently RUNNING, so without this
-      the module's assertions would depend on live infrastructure.
-    * SEMANTICS — a cold probe against a tmp_path project root cannot complete
-      inside ``_MCP_PROBE_TIMEOUT``, so every case here would exercise the
-      probe's cold path (``'probing'`` until its background fetch is older than
-      ``_MCP_PROBE_OUTSTANDING_LIMIT``, then ``'timeout'``) rather than the
-      deadline arithmetic these tests are about — and the later cases would
-      flip to 503 for a reason that has nothing to do with what they test.
+    def __await__(self):
+        return self._open().__await__()
+
+
+@pytest.mark.timing(
+    reason='a synchronous loop stall spends the whole check deadline; '
+    'the remaining<=0 backstop is the behaviour under test'
+)
+class _StallingPool(_BlockingPool):
+    """A pool whose get() for *stalled* blocks the LOOP synchronously, the
+    honest model of overhead that spends the total before any await."""
+
+    def __init__(self, stalled: Path, stall_seconds: float) -> None:
+        super().__init__()
+        self._stalled = stalled
+        self._stall_seconds = stall_seconds
+
+    async def get(self, db_path: Path) -> ProbeConnection | None:
+        if db_path == self._stalled:
+            time.sleep(self._stall_seconds)
+        return None
+
+
+# Every connection double _BlockingPool may hand out, plus the real thing.
+_FAKE_CONNECTIONS = (_BlockingConn, _RaisingConn, _SwallowingConn, aiosqlite.Connection)
+
+
+async def _completes() -> None:
+    """A fan-out traversal that completes at once: these tests are about the
+    DB legs, and the fan-out has its own module (test_healthz_data_plane.py)."""
+
+
+# Small budgets that still satisfy the constructor, so a blocked probe costs a
+# fraction of the shipped 0.9 s. Fakes only: every probe under _SMALL is pure
+# asyncio. _ROOMY leaves real aiosqlite work room to finish under load.
+_SMALL = HealthBudget(
+    total_seconds=1.0,
+    db_probe_seconds=0.25,
+    db_probe_count=3,
+    mcp_probe_seconds=0.05,
+    mcp_ok_grace_seconds=30.0,
+    mcp_outstanding_limit_seconds=20.0,
+)
+_ROOMY = dataclasses.replace(_SMALL, total_seconds=2.0, db_probe_seconds=0.6)
+
+
+@pytest.fixture
+async def make_probe():
+    """Build HealthProbes for one test; aclose every one of them at teardown.
+
+    A fresh probe per test is the isolation: all probe state is the instance's.
     """
-    async def _ok(_client, _config, _budget):
-        return 'ok'
+    probes: list[HealthProbe] = []
 
-    monkeypatch.setattr(app_module, '_probe_mcp_fanout', _ok)
-    app_module._mcp_probe_state_clear()
-    yield
-    app_module._mcp_probe_state_clear()
+    def _make(
+        config: DashboardConfig,
+        pool: ProbePool,
+        budget: HealthBudget = DEFAULT_HEALTH_BUDGET,
+        *,
+        traverse=_completes,
+    ) -> HealthProbe:
+        probe = HealthProbe(
+            budget, pool=pool, db_targets=db_targets(config), traverse=traverse,
+        )
+        probes.append(probe)
+        return probe
+
+    yield _make
+    for probe in probes:
+        await probe.aclose()
 
 
-async def _call_healthz(request: Request, *, hard_cap: float) -> tuple[JSONResponse, float]:
-    """Call ``healthz(request)`` under a hard external cap; fail fast+loud on hang.
+async def _call_check(probe: HealthProbe, *, hard_cap: float) -> tuple[HealthReport, float]:
+    """Run ``probe.check()`` under a hard external cap; fail fast+loud on hang.
 
     Every test in this module goes through this wrapper rather than awaiting
-    ``healthz()`` directly, so a RED test against a hung handler fails within
+    ``check()`` directly, so a RED test against a hung probe fails within
     *hard_cap* seconds with an explicit diagnosis instead of wedging the suite.
 
-    Returns ``(response, elapsed_seconds)`` so tests can assert the budget was
-    honoured, not just that a response eventually came back.
+    Returns ``(report, elapsed_seconds)`` so tests can assert the budget was
+    honoured, not just that a report eventually came back.
     """
     start = time.monotonic()
     try:
-        resp = await asyncio.wait_for(healthz(request), timeout=hard_cap)
+        report = await asyncio.wait_for(probe.check(), timeout=hard_cap)
     except TimeoutError:
         pytest.fail(
-            f'/healthz did not return within {hard_cap}s — the handler has no '
-            'whole-handler deadline and hung instead of returning a verdict'
+            f'/healthz did not return within {hard_cap}s — the probe has no '
+            'whole-check deadline and hung instead of returning a verdict'
         )
-    return resp, time.monotonic() - start
+    return report, time.monotonic() - start
 
 
 def _make_real_dbs(config: DashboardConfig) -> None:
@@ -300,132 +476,55 @@ def _make_real_dbs(config: DashboardConfig) -> None:
         conn.close()
 
 
-def _body(resp: JSONResponse) -> dict:
-    return json.loads(bytes(resp.body))
-
-
 # ---------------------------------------------------------------------------
-# pre-2: happy-path characterization (must stay green through every step below)
-# ---------------------------------------------------------------------------
-
-
-async def test_healthz_reports_healthy_when_all_dbs_respond(dashboard_config):
-    """Baseline characterization: all three DBs responsive -> 200 healthy.
-
-    Pins the response contract the deadline refactor must not break: the
-    per-DB ``checks`` keys, the ``threads``/``connections``/``uptime_seconds``
-    shape, and the 200/``healthy`` mapping. Not a RED — this must stay green
-    through every impl step in this plan.
-    """
-    config = dashboard_config
-    _make_real_dbs(config)
-    pool = DbPool()
-    try:
-        request = _make_healthz_request(config, pool)
-
-        resp, _elapsed = await _call_healthz(request, hard_cap=8.0)
-        body = _body(resp)
-
-        assert resp.status_code == 200
-        assert body['status'] == 'healthy'
-        checks = body['checks']
-        assert checks['db_reconciliation'] == 'ok'
-        assert checks['db_write_journal'] == 'ok'
-        assert checks['db_runs'] == 'ok'
-        assert set(checks['threads']) == {'count', 'limit', 'ok'}
-        assert 'open' in checks['connections']
-        assert 'uptime_seconds' in checks
-        assert checks['budget_seconds'] == app_module._HEALTHZ_TOTAL_BUDGET
-        assert checks['deadline_exceeded'] is False
-    finally:
-        # A real DbPool's aiosqlite connections each own a non-daemon worker
-        # thread — without this in a `finally`, an assertion failure above
-        # (e.g. the new-key RED before step-10 lands) leaks those threads and
-        # hangs process/session teardown rather than just failing the test.
-        await pool.close_all()
-
-
-# ---------------------------------------------------------------------------
-# step-1 / step-2: budget must be structurally deliverable to the tightest
+# The shipped budget must be structurally deliverable to the tightest
 # real caller (`curl -sf --max-time 5`, dark-factory-dashboard-watchdog.service:6)
 # ---------------------------------------------------------------------------
 
 
 def test_healthz_budget_is_structurally_deliverable(tmp_path):
-    """The shipped budget constants must fit under the tightest real caller.
+    """The shipped budget must fit under the tightest real caller.
 
     dark-factory-dashboard-watchdog.service:6 calls `curl -sf --max-time 5`.
-    _HEALTHZ_TOTAL_BUDGET must stay strictly below that ceiling, and the SUM
-    of per-DB budgets (_DB_PROBE_TIMEOUT * probe count) must fit inside the
-    whole-handler budget — otherwise the 15s-behind-a-5s-caller arithmetic
-    bug (measured: 503 delivered at 50.6s) can silently return. The probe
-    count is derived from _healthz_db_targets(), not hard-coded, so adding a
-    4th database without raising the budget fails here too.
+    The total must stay strictly below that ceiling, or the
+    15s-behind-a-5s-caller bug (measured: 503 delivered at 50.6s) can
+    silently return. The parts-fit-the-whole arithmetic is the constructor's
+    (HealthBudget.require_fits); this pins only that the shipped budget
+    declares as many DB probes as are actually probed, so adding a 4th
+    database without re-budgeting fails here too.
     """
-    config = DashboardConfig(project_root=tmp_path)
-    targets = app_module._healthz_db_targets(config)
+    budget = DEFAULT_HEALTH_BUDGET
 
-    assert app_module._HEALTHZ_TOTAL_BUDGET < 5.0, (
+    assert budget.total_seconds < 5.0, (
         'the whole-handler budget must stay strictly below the tightest real '
         "caller's ceiling (curl -sf --max-time 5, "
         'dark-factory-dashboard-watchdog.service:6) or its degraded verdict '
         'is undeliverable'
     )
-    assert app_module._DB_PROBE_TIMEOUT * len(targets) <= app_module._HEALTHZ_TOTAL_BUDGET, (
-        f'{app_module._DB_PROBE_TIMEOUT} * {len(targets)} probes exceeds the '
-        f'whole-handler budget of {app_module._HEALTHZ_TOTAL_BUDGET}s'
-    )
+    assert budget.db_probe_count == len(db_targets(DashboardConfig(project_root=tmp_path)))
 
 
 def test_healthz_data_plane_budget_is_structurally_deliverable(tmp_path):
     """The MCP fan-out probe must fit INSIDE the existing /healthz envelope.
 
-    Sibling of :func:`test_healthz_budget_is_structurally_deliverable`, same
-    idiom: SHIPPED constants only, no fakes, no event loop, and the DB count
-    DERIVED from ``_healthz_db_targets`` rather than hard-coded, so adding a
-    fourth database fails here too.
-
-    The point of this test is that task 4884 adds a data-plane check by FITTING
-    it into the budget that already exists, never by widening one.
+    Sibling of :func:`test_healthz_budget_is_structurally_deliverable`: the
+    SHIPPED budget only, no fakes, no event loop. Task 4884 added a
+    data-plane check by FITTING it into the budget that already existed,
+    never by widening one; these are the standing guards against widening.
     """
-    config = DashboardConfig(project_root=tmp_path)
-    targets = app_module._healthz_db_targets(config)
+    budget = DEFAULT_HEALTH_BUDGET
 
-    # (b) NON-VACUITY first: an invariant over a zero-valued or empty term is
-    # arithmetically true and checks nothing.
-    assert app_module._MCP_PROBE_TIMEOUT > 0, (
-        '_MCP_PROBE_TIMEOUT must be a real positive budget; a zero probe '
-        'budget would make the sum below trivially satisfiable while the '
-        'probe itself could never observe anything'
-    )
-    assert len(targets) > 0, (
-        '_healthz_db_targets returned nothing, so the DB term below is vacuous'
-    )
-
-    # (a) The whole arithmetic, with the data-plane term included.
-    total = app_module._DB_PROBE_TIMEOUT * len(targets) + app_module._MCP_PROBE_TIMEOUT
-    assert total <= app_module._HEALTHZ_TOTAL_BUDGET, (
-        f'{app_module._DB_PROBE_TIMEOUT} * {len(targets)} DB probes + '
-        f'{app_module._MCP_PROBE_TIMEOUT} MCP fan-out probe = {total}s exceeds '
-        f'the whole-handler budget of {app_module._HEALTHZ_TOTAL_BUDGET}s. '
-        'As shipped: 0.9*3 + 0.2 = 2.9 <= 3.0, leaving 0.1s of slack so the '
-        'total stays a real backstop for non-probe overhead (JSON '
-        'serialisation, event-loop scheduling) rather than a bound that '
-        'coincides exactly with the sum of its parts.'
-    )
-
-    # (c) STANDING GUARD: this work may not buy its headroom by widening.
-    assert app_module._HEALTHZ_TOTAL_BUDGET <= 3.0, (
-        f'_HEALTHZ_TOTAL_BUDGET was widened to '
-        f'{app_module._HEALTHZ_TOTAL_BUDGET}. The /healthz envelope is not a '
-        'free knob: the whole-handler budget exists because a degraded verdict '
-        'must be DELIVERABLE to `curl -sf --max-time 5` '
+    # STANDING GUARD: this work may not buy its headroom by widening.
+    assert budget.total_seconds <= 3.0, (
+        f'total_seconds was widened to {budget.total_seconds}. The /healthz '
+        'envelope is not a free knob: the whole-handler budget exists because '
+        'a degraded verdict must be DELIVERABLE to `curl -sf --max-time 5` '
         '(dark-factory-dashboard-watchdog.service:6), measured arriving at '
         '50.6s before it existed. Task 4884 added the MCP fan-out probe by '
         'fitting it inside this envelope; a later probe must do the same.'
     )
-    assert app_module._DB_PROBE_TIMEOUT <= 0.9, (
-        f'_DB_PROBE_TIMEOUT was widened to {app_module._DB_PROBE_TIMEOUT}. '
+    assert budget.db_probe_seconds <= 0.9, (
+        f'db_probe_seconds was widened to {budget.db_probe_seconds}. '
         'Widening a per-probe budget spends the same headroom the total '
         'guards. See the 2026-07-30 incident (192 dashboard restarts in 3 '
         'hours, ~27% downtime, from a service that was serving throughout) '
@@ -433,13 +532,11 @@ def test_healthz_data_plane_budget_is_structurally_deliverable(tmp_path):
         'diagnostic.'
     )
 
-    # (d) A probe younger than the outstanding limit reports 'probing'; it
+    # A probe younger than the outstanding limit reports 'probing'; it
     # must outlive one healthy task read, or a cold-but-healthy fetch
     # is reported as a wedge.
-    assert (
-        app_module._MCP_PROBE_OUTSTANDING_LIMIT >= tasks_module.DEFAULT_WHOLE_OPERATION_BUDGET
-    ), (
-        f'_MCP_PROBE_OUTSTANDING_LIMIT ({app_module._MCP_PROBE_OUTSTANDING_LIMIT}) '
+    assert budget.mcp_outstanding_limit_seconds >= tasks_module.DEFAULT_WHOLE_OPERATION_BUDGET, (
+        f'mcp_outstanding_limit_seconds ({budget.mcp_outstanding_limit_seconds}) '
         f'is below tasks.DEFAULT_WHOLE_OPERATION_BUDGET '
         f'({tasks_module.DEFAULT_WHOLE_OPERATION_BUDGET}), the bound on one '
         'healthy task read. The invariant is limit >= budget: a '
@@ -448,21 +545,61 @@ def test_healthz_data_plane_budget_is_structurally_deliverable(tmp_path):
     )
 
 
+
+
 # ---------------------------------------------------------------------------
-# step-3 / step-4: TIMEOUT SCOPE BUG — conn.execute(...) itself blocking (not
-# just cursor.fetchone()) must not hang the handler
+# Happy-path characterization
 # ---------------------------------------------------------------------------
 
 
-async def test_healthz_returns_degraded_when_execute_blocks(dashboard_config):
+async def test_healthz_reports_healthy_when_all_dbs_respond(dashboard_config, make_probe):
+    """Baseline characterization: all three DBs responsive -> 200 healthy.
+
+    Pins the response contract: the per-DB ``checks`` keys, the
+    ``threads``/``connections``/``uptime_seconds`` shape, and the
+    200/``healthy`` mapping.
+    """
+    config = dashboard_config
+    _make_real_dbs(config)
+    pool = DbPool()
+    try:
+        probe = make_probe(config, pool)
+
+        report, _elapsed = await _call_check(probe, hard_cap=8.0)
+        body = report.body
+
+        assert report.status_code == 200
+        assert body['status'] == 'healthy'
+        checks = body['checks']
+        assert checks['db_reconciliation'] == 'ok'
+        assert checks['db_write_journal'] == 'ok'
+        assert checks['db_runs'] == 'ok'
+        assert checks['mcp_fanout'] == 'ok'
+        assert set(checks['threads']) == {'count', 'limit', 'ok'}
+        assert 'open' in checks['connections']
+        assert 'uptime_seconds' in checks
+        assert checks['budget_seconds'] == probe.budget.total_seconds
+        assert checks['deadline_exceeded'] is False
+    finally:
+        # A real DbPool's aiosqlite connections each own a non-daemon worker
+        # thread — without this in a `finally`, an assertion failure above
+        # leaks those threads and hangs process/session teardown rather than
+        # just failing the test.
+        await pool.close_all()
+
+
+# ---------------------------------------------------------------------------
+# conn.execute(...) itself blocking (not just cursor.fetchone()) must not hang
+# the check
+# ---------------------------------------------------------------------------
+
+
+async def test_healthz_returns_degraded_when_execute_blocks(dashboard_config, make_probe):
     """conn.execute('SELECT 1') blocking in __aenter__ must not hang /healthz.
 
-    Today's code wraps only `cursor.fetchone()` in `asyncio.wait_for` — the
-    `async with conn.execute(...)` statement's own `__aenter__` (where
-    aiosqlite's real execute-the-query work happens) carries no deadline at
-    all. All three DB targets block there. Uses the DEFAULT shipped
-    constants (no monkeypatching) so this asserts the real user-observable
-    signal from the PRD, not an artificially shrunk one.
+    All three DB targets block there. Uses the SHIPPED budget so this asserts
+    the real user-observable signal from the PRD, not an artificially shrunk
+    one.
     """
     config = dashboard_config
     pool = _BlockingPool(
@@ -472,16 +609,15 @@ async def test_healthz_returns_degraded_when_execute_blocks(dashboard_config):
             config.runs_db: _BlockingConn(block_on='execute'),
         }
     )
-    request = _make_healthz_request(config, pool)
+    probe = make_probe(config, pool)
 
-    resp, elapsed = await _call_healthz(request, hard_cap=8.0)
-    body = _body(resp)
+    report, elapsed = await _call_check(probe, hard_cap=8.0)
+    body = report.body
 
-    assert resp.status_code == 503
+    assert report.status_code == 503
     assert body['status'] == 'degraded'
-    # The handler is bounded at _HEALTHZ_TOTAL_BUDGET (3.0s); ~2.0s of slack
-    # below the 5.0s curl --max-time ceiling absorbs event-loop scheduling
-    # and JSON serialisation (same convention as test_metrics_curator.py:924).
+    # The check is bounded at the 3.0 s total; ~2.0 s of slack below the 5.0 s
+    # curl --max-time ceiling absorbs event-loop scheduling and serialisation.
     assert elapsed < 5.0, (
         f'elapsed {elapsed:.3f}s >= 5.0s — verdict undeliverable to curl --max-time 5'
     )
@@ -492,20 +628,18 @@ async def test_healthz_returns_degraded_when_execute_blocks(dashboard_config):
 
 
 # ---------------------------------------------------------------------------
-# step-5 / step-6: the deadline must also cover the connection-acquire step
-# (pool.get), not just execute + fetch
+# The deadline must also cover the connection-acquire step (pool.get)
 # ---------------------------------------------------------------------------
 
 
-async def test_healthz_deadline_covers_the_connection_acquire_step(dashboard_config):
-    """A stalled pool.get(db_path) must not hang the handler either.
+async def test_healthz_deadline_covers_the_connection_acquire_step(dashboard_config, make_probe):
+    """A stalled pool.get(db_path) must not hang the check either.
 
-    DbPool.get (dashboard/src/dashboard/data/db.py:66-119) has two unbounded
-    awaits of its own: the per-path open-lock, and aiosqlite.connect(). Under
-    contention or a stalled filesystem, acquire alone hangs the handler even
-    though step-4 already bounds every query. Only the `reconciliation`
-    target's acquire blocks; the other two targets are promptly-responsive,
-    so one wedged acquire must not starve its neighbours of a real verdict.
+    DbPool.get (dashboard/src/dashboard/data/db.py::DbPool.get) has two
+    unbounded awaits of its own: the per-path open-lock, and
+    aiosqlite.connect(). Only the `reconciliation` target's acquire blocks; the
+    other two targets are promptly-responsive, so one wedged acquire must not
+    starve its neighbours of a real verdict.
     """
     config = dashboard_config
     pool = _BlockingPool(
@@ -515,16 +649,14 @@ async def test_healthz_deadline_covers_the_connection_acquire_step(dashboard_con
             config.runs_db: _BlockingConn(),
         }
     )
-    request = _make_healthz_request(config, pool)
+    probe = make_probe(config, pool, _SMALL)
 
-    resp, elapsed = await _call_healthz(request, hard_cap=8.0)
-    body = _body(resp)
+    report, elapsed = await _call_check(probe, hard_cap=8.0)
+    body = report.body
 
-    assert resp.status_code == 503
+    assert report.status_code == 503
     assert body['status'] == 'degraded'
-    assert elapsed < 5.0, (
-        f'elapsed {elapsed:.3f}s >= 5.0s — verdict undeliverable to curl --max-time 5'
-    )
+    assert elapsed < 5.0, f'elapsed {elapsed:.3f}s against a {_SMALL.total_seconds}s total'
     checks = body['checks']
     assert checks['db_reconciliation'] == 'timeout'
     assert checks['db_write_journal'] == 'ok'
@@ -532,24 +664,21 @@ async def test_healthz_deadline_covers_the_connection_acquire_step(dashboard_con
 
 
 # ---------------------------------------------------------------------------
-# step-7 / step-8: the deepest trap — asyncio.timeout around `async with
-# conn.execute(...)` is not hang-free, because cancellation-triggered cursor
-# cleanup issues a NEW, uncancelled await
+# The deepest trap — a deadline around `async with conn.execute(...)` is not
+# hang-free, because cancellation-triggered cursor cleanup issues a NEW,
+# uncancelled await
 # ---------------------------------------------------------------------------
 
 
-async def test_healthz_returns_verdict_when_cursor_cleanup_blocks(dashboard_config):
+async def test_healthz_returns_verdict_when_cursor_cleanup_blocks(dashboard_config, make_probe):
     """Cursor cleanup blocking on cancellation must not hang /healthz.
 
-    When asyncio.timeout's deadline fires, CancelledError is raised at
-    whatever await is in progress. If that's `fetchone()`, the exception
-    unwinds through the `async with conn.execute(...) as cursor:` block's
-    `__aexit__`, which issues a NEW `await cursor.close()` — a fresh await
-    that the ALREADY-FIRED (one-shot) timeout will not cancel again. Using
-    `block_on='fetch_and_close'` reproduces this precisely: fetchone() blocks
-    long enough for the deadline to fire *during* the with-block (consuming
-    the one cancellation), and close() then blocks with nothing left to
-    interrupt it — hanging step-6's implementation despite its deadline.
+    When a deadline fires, CancelledError is raised at whatever await is in
+    progress. If that's `fetchone()`, the exception unwinds through the
+    `async with conn.execute(...) as cursor:` block's `__aexit__`, which
+    issues a NEW `await cursor.close()` — a fresh await that the
+    ALREADY-FIRED (one-shot) timeout will not cancel again.
+    `block_on='fetch_and_close'` reproduces this precisely.
     """
     config = dashboard_config
     pool = _BlockingPool(
@@ -559,16 +688,14 @@ async def test_healthz_returns_verdict_when_cursor_cleanup_blocks(dashboard_conf
             config.runs_db: _BlockingConn(block_on='fetch_and_close'),
         }
     )
-    request = _make_healthz_request(config, pool)
+    probe = make_probe(config, pool, _SMALL)
 
-    resp, elapsed = await _call_healthz(request, hard_cap=8.0)
-    body = _body(resp)
+    report, elapsed = await _call_check(probe, hard_cap=8.0)
+    body = report.body
 
-    assert resp.status_code == 503
+    assert report.status_code == 503
     assert body['status'] == 'degraded'
-    assert elapsed < 5.0, (
-        f'elapsed {elapsed:.3f}s >= 5.0s — verdict undeliverable to curl --max-time 5'
-    )
+    assert elapsed < 5.0, f'elapsed {elapsed:.3f}s against a {_SMALL.total_seconds}s total'
     checks = body['checks']
     assert checks['db_reconciliation'] == 'timeout'
     assert checks['db_write_journal'] == 'timeout'
@@ -576,19 +703,18 @@ async def test_healthz_returns_verdict_when_cursor_cleanup_blocks(dashboard_conf
 
 
 # ---------------------------------------------------------------------------
-# step-9 / step-10: /healthz must STATE its budget and flag deadline expiry,
-# not just enforce it silently
+# /healthz must STATE its budget and flag deadline expiry, not just enforce it
 # ---------------------------------------------------------------------------
 
 
-async def test_healthz_states_its_budget_and_flags_deadline_expiry(dashboard_config):
+async def test_healthz_states_its_budget_and_flags_deadline_expiry(dashboard_config, make_probe):
     """An operator reading a 503 must be able to see the budget, not just infer it.
 
     `checks['db_x'] == 'timeout'` alone cannot distinguish "this DB is slow"
-    from "the handler ran out of its own budget", nor reveal what that
-    budget was — a fact the handler already has in a variable. Mixed
-    scenario (one blocking DB, two real responsive temp DBs via a hybrid
-    pool) also re-confirms a blown probe does not poison its neighbours.
+    from "the check ran out of its own budget", nor reveal what that budget
+    was. Mixed scenario (one blocking DB, two real responsive temp DBs via a
+    hybrid pool) also re-confirms a blown probe does not poison its
+    neighbours.
     """
     config = dashboard_config
     _make_real_dbs(config)
@@ -603,64 +729,53 @@ async def test_healthz_states_its_budget_and_flags_deadline_expiry(dashboard_con
                 config.runs_db: runs_conn,
             }
         )
-        request = _make_healthz_request(config, pool)
+        probe = make_probe(config, pool, _ROOMY)
 
-        resp, elapsed = await _call_healthz(request, hard_cap=8.0)
-        body = _body(resp)
+        report, elapsed = await _call_check(probe, hard_cap=8.0)
+        body = report.body
 
-        assert resp.status_code == 503
+        assert report.status_code == 503
         assert body['status'] == 'degraded'
-        assert elapsed < 5.0, (
-            f'elapsed {elapsed:.3f}s >= 5.0s — verdict undeliverable to curl --max-time 5'
-        )
+        assert elapsed < 5.0, f'elapsed {elapsed:.3f}s against a {_ROOMY.total_seconds}s total'
         checks = body['checks']
         assert checks['db_reconciliation'] == 'timeout'
         assert checks['db_write_journal'] == 'ok'
         assert checks['db_runs'] == 'ok'
-        assert checks['budget_seconds'] == app_module._HEALTHZ_TOTAL_BUDGET
+        assert checks['budget_seconds'] == _ROOMY.total_seconds
         assert checks['deadline_exceeded'] is True
     finally:
-        # Same rationale as the pre-2 characterization test above: real_pool
-        # owns two real aiosqlite connections, each a non-daemon worker
-        # thread. Skipping close_all() on assertion failure (e.g. the
-        # pre-step-10 RED) leaks those threads and hangs process teardown.
+        # real_pool owns two real aiosqlite connections, each a non-daemon
+        # worker thread; skipping close_all() on assertion failure leaks them
+        # and hangs process teardown.
         await real_pool.close_all()
 
 
 # ---------------------------------------------------------------------------
-# step-11 / step-12: a probe that fails FAST by raising is an 'error', not a
-# 'timeout' — and must not claim the handler blew its budget
+# A probe that fails FAST by raising is an 'error', not a 'timeout' — and must
+# not claim the check blew its budget
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize('inject_at', ['acquire', 'execute'])
 async def test_healthz_reports_error_not_timeout_when_probe_raises(
-    dashboard_config, caplog, inject_at
+    dashboard_config, make_probe, caplog, inject_at
 ):
     """A probe that RAISES must report 'error', not a budget expiry.
 
-    ``_probe_db`` maps every exception to ``'timeout'``, and the handler keys
-    ``checks['deadline_exceeded']`` on exactly that string. So a corrupt DB
-    (``sqlite3.DatabaseError: database disk image is malformed``), a
-    connection closed under us, or a disk I/O error — all of which return in
-    ~0ms — are reported to the operator as the handler having blown its
-    deadline. That points them at latency and budgets when the fact in hand
-    was an exception, inverting the very purpose ``deadline_exceeded`` was
-    added for in step-9/step-10. The exception is also swallowed with no
-    logging, so the real cause is unrecoverable anywhere (INV-2
+    A corrupt DB (``sqlite3.DatabaseError: database disk image is
+    malformed``), a connection closed under us, or a disk I/O error all
+    return in ~0ms. Reporting them as 'timeout' would point the operator at
+    latency and budgets when the fact in hand was an exception; swallowing the
+    exception unlogged would make the real cause unrecoverable anywhere (INV-2
     ``structured-facts-at-failure``, docs/legibility/design-invariants.md).
 
     Both failure-injection sites are covered: raising during the connection
-    acquire (``aiosqlite.connect`` failing) and raising during the query
-    execute (the worker thread surfacing a sqlite error at the await point).
+    acquire and raising during the query execute.
 
-    The ``elapsed`` bound is chosen structurally, not guessed: it is strictly
-    below ONE per-DB budget, so if it holds, no probe can possibly have
-    reached its deadline — which is what makes ``deadline_exceeded is False``
-    a fact about the code rather than a coincidence. Three probes that raise
-    immediately return in ~0ms, so the margin is ~3 orders of magnitude,
-    ample for event-loop scheduling and JSON serialisation (the same headroom
-    convention as the ``elapsed < 5.0`` assertions above).
+    The ``elapsed`` bound is structural: strictly below ONE per-DB budget of
+    the shipped budget, so if it holds no probe can have reached its deadline,
+    which makes ``deadline_exceeded is False`` a fact about the code rather
+    than a coincidence.
     """
     config = dashboard_config
     targets = (config.reconciliation_db, config.write_journal_db, config.runs_db)
@@ -676,12 +791,11 @@ async def test_healthz_reports_error_not_timeout_when_probe_raises(
     else:
         behaviors = {path: _RaisingConn(_make_exc()) for path in targets}
 
-    pool = _BlockingPool(behaviors)
-    request = _make_healthz_request(config, pool)
+    probe = make_probe(config, _BlockingPool(behaviors))
 
-    with caplog.at_level(logging.WARNING, logger='dashboard.app'):
-        resp, elapsed = await _call_healthz(request, hard_cap=8.0)
-    body = _body(resp)
+    with caplog.at_level(logging.WARNING, logger='dashboard.api.health'):
+        report, elapsed = await _call_check(probe, hard_cap=8.0)
+    body = report.body
 
     checks = body['checks']
     assert checks['db_reconciliation'] == 'error'
@@ -689,21 +803,21 @@ async def test_healthz_reports_error_not_timeout_when_probe_raises(
     assert checks['db_runs'] == 'error'
     assert checks['deadline_exceeded'] is False, (
         'a probe that failed fast by raising must not be reported as the '
-        'handler having exceeded its budget — that sends the operator to look '
+        'check having exceeded its budget — that sends the operator to look '
         'at latency when the fact in hand was an exception'
     )
     # An errored probe must STILL flip healthy: a corrupt DB is not healthy.
-    # Guards against the fix over-correcting into a fail-soft.
-    assert resp.status_code == 503
+    assert report.status_code == 503
     assert body['status'] == 'degraded'
-    assert elapsed < app_module._DB_PROBE_TIMEOUT, (
+    assert elapsed < DEFAULT_HEALTH_BUDGET.db_probe_seconds, (
         f'elapsed {elapsed:.3f}s >= one per-DB budget '
-        f'({app_module._DB_PROBE_TIMEOUT}s) — a raising probe returns '
+        f'({DEFAULT_HEALTH_BUDGET.db_probe_seconds}s) — a raising probe returns '
         'immediately, so deadline_exceeded being False must be provable'
     )
 
     warning_records = [
-        r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'dashboard.app'
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and r.name == 'dashboard.api.health'
     ]
     assert len(warning_records) == len(targets), (
         f'expected one WARNING per failing probe ({len(targets)}), got '
@@ -721,105 +835,96 @@ async def test_healthz_reports_error_not_timeout_when_probe_raises(
 
 
 # ---------------------------------------------------------------------------
-# step-13 / step-14: caller/handler cancellation must not strand an
-# untracked probe task (task 4089 — reopens the task-leak class task 3466
-# already closed once, this time via CALLER cancellation rather than budget
-# expiry)
+# The total is enforced at run time, and no exit path strands a probe task
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture()
-async def _drained_probe_registry():
-    """Yield ``_ABANDONED_PROBES``; on teardown, cancel + drain whatever remains.
-
-    Teardown-ONLY: deliberately does not ``.clear()`` the registry at setup.
-    Clearing would drop the strong reference to a task left in-flight by an
-    earlier test, which would GC it mid-flight — exactly the hazard this
-    registry exists to prevent (see the module comment at app.py:540-543).
-    Same hygiene rationale as the ``finally: await pool.close_all()`` blocks
-    above (lines 298-303 / 509-514): a RED assertion failure here must fail
-    loudly, not leak a pending task into the rest of the suite.
-    """
-    registry = app_module._ABANDONED_PROBES
-    yield registry
-    pending = set(registry)
-    if pending:
-        for task in pending:
-            task.cancel()
-        await asyncio.wait(pending, timeout=5.0)
-
-
-@pytest.mark.parametrize('trigger', ['budget_expiry', 'caller_cancelled'])
-async def test_probe_db_abandons_and_tracks_on_every_exit_path(
-    dashboard_config, _drained_probe_registry, trigger
+async def test_a_stalled_loop_spends_the_budget_and_launches_no_probe(
+    dashboard_config, make_probe,
 ):
-    """No exit path out of ``_probe_db`` may leave its inner task untracked.
+    """With the total spent, later checks report the miss and start NO work.
 
-    ``budget_expiry`` (budget=0.05) characterizes the pre-existing task-3466
-    fix: the inner task blocks past the budget, so ``_probe_db`` abandons +
-    tracks it on the ``if task not in done`` branch. This must stay green
-    through this change.
+    The first target's acquire stalls the whole loop past the total, so every
+    later check finds nothing remaining. Launching a probe it has no time left
+    to observe would cost an MCP round trip per watchdog tick and still report
+    nothing. Load can only lengthen the stall, so the test is one-directional.
+    """
+    budget = HealthBudget(
+        total_seconds=0.3,
+        db_probe_seconds=0.08,
+        db_probe_count=3,
+        mcp_probe_seconds=0.05,
+        mcp_ok_grace_seconds=30.0,
+        mcp_outstanding_limit_seconds=20.0,
+    )
+    config = dashboard_config
 
-    ``caller_cancelled`` uses budget=60.0 — chosen STRUCTURALLY, not tuned.
-    60.0s is far beyond any wall-clock this test can reach (and beyond the
-    60s pytest-timeout), so the outer ``probe`` task's own ``.cancel()`` is
-    provably the ONLY thing that can end the probe; the budget itself cannot
-    have expired. Before this change, cancelling the caller propagates
-    ``CancelledError`` straight out of ``_probe_db``'s ``asyncio.wait``,
-    jumping over the abandon+track call entirely — the inner task is then
-    referenced only by the event loop's WEAK set, the exact GC hazard
-    ``_ABANDONED_PROBES`` exists to prevent.
+    async def _must_not_traverse() -> None:
+        pytest.fail(
+            '/healthz launched an MCP probe with none of its budget left — '
+            'the remaining<=0 branch must report the miss, not start work it '
+            'cannot wait for'
+        )
 
-    The inner task is identified by diffing ``asyncio.all_tasks()`` across
-    task creation, not by reading ``_ABANDONED_PROBES`` membership — the
-    registry is a module-level global that other tests in this module also
-    populate, so counting its members would be order- and timing-dependent.
+    pool = _StallingPool(config.reconciliation_db, budget.total_seconds + 0.05)
+    probe = make_probe(config, pool, budget, traverse=_must_not_traverse)
+
+    report, _elapsed = await _call_check(probe, hard_cap=8.0)
+    checks = report.body['checks']
+
+    assert checks['db_write_journal'] == 'deadline_exceeded'
+    assert checks['db_runs'] == 'deadline_exceeded'
+    assert checks['mcp_fanout'] == 'deadline_exceeded'
+    assert checks['deadline_exceeded'] is True
+    assert report.status_code == 503
+
+
+async def test_a_db_probe_abandoned_at_expiry_is_tracked_until_it_ends(
+    dashboard_config, make_probe,
+):
+    """Budget expiry abandons the probe task, and the probe holds it until it ends.
+
+    The event loop holds only a WEAK reference to a Task, so an abandoned
+    probe that nothing references can be garbage-collected mid-flight. This
+    fake absorbs abandon_task's cancel, so the task outlives the check, and
+    records that the cancel arrived, so expiry is proven to cancel, not only track.
     """
     config = dashboard_config
-    registry = _drained_probe_registry
-    pool = _BlockingPool({config.reconciliation_db: _BlockingConn(block_on='execute')})
-    budget = 0.05 if trigger == 'budget_expiry' else 60.0
+    gate = asyncio.Event()
+    conn = _SwallowingConn(gate)
+    pool = _BlockingPool({config.reconciliation_db: conn})
+    probe = make_probe(config, pool, _SMALL)
 
-    before = asyncio.all_tasks()
-    probe = asyncio.create_task(
-        app_module._probe_db(cast(DbPool, pool), config.reconciliation_db, budget)
+    report, _elapsed = await _call_check(probe, hard_cap=8.0)
+    assert report.body['checks']['db_reconciliation'] == 'timeout'
+    assert conn.absorbed_cancel, (
+        'budget expiry must CANCEL the abandoned probe (abandon_task), not '
+        'merely track it: an uncancelled probe stays live per /healthz call '
+        'against a wedged connection (tasks 3466 and 4089)'
     )
-    await asyncio.sleep(0.01)
-    new_tasks = (asyncio.all_tasks() - before) - {probe}
-    assert len(new_tasks) == 1, f'expected exactly one new inner task, got {new_tasks}'
-    inner = next(iter(new_tasks))
 
-    if trigger == 'budget_expiry':
-        assert await probe == 'timeout'
-    else:
-        probe.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await probe
+    pending = probe.pending_tasks
+    assert len(pending) == 1, f'expected the one abandoned DB probe, got {pending}'
+    (abandoned,) = pending
+    assert not abandoned.done()
 
-    assert inner in registry, 'inner probe task was not tracked in _ABANDONED_PROBES'
-    await asyncio.wait({inner}, timeout=5.0)
-    assert inner.cancelled(), 'inner probe task was tracked but never actually cancelled'
-    assert inner not in registry, (
-        'inner probe task leaked: still in _ABANDONED_PROBES after it finished'
+    gate.set()
+    await asyncio.wait({abandoned}, timeout=5.0)
+    assert abandoned.done()
+    assert abandoned not in probe.pending_tasks, (
+        'the abandoned probe task leaked: still held after it finished'
     )
 
 
-async def test_healthz_handler_cancellation_strands_no_probe_task(
-    dashboard_config, _drained_probe_registry
-):
-    """Cancelling the whole ``/healthz`` handler must not strand a probe task.
+async def test_cancelling_a_running_check_strands_no_probe_task(dashboard_config, make_probe):
+    """Cancelling the whole check must not strand a probe task (task 4089).
 
     The production trigger: uvicorn's ``--timeout-graceful-shutdown`` force-
-    cancels remaining request tasks at every restart (the dashboard watchdog
-    restarts this unit routinely), and a client disconnect reaches the same
-    path. All three DB targets block in ``execute()`` so the handler is
-    guaranteed to still be parked inside ``_probe_db``'s ``asyncio.wait``
-    (on the FIRST target) when cancellation lands — only one inner task is
-    ever in flight at a time because ``healthz`` awaits ``_probe_db``
-    sequentially per DB target.
+    cancels remaining request tasks at every restart, and a client disconnect
+    reaches the same path. All three DB targets block in ``execute()`` so the
+    check is still parked on the FIRST target's probe when cancellation lands.
     """
     config = dashboard_config
-    registry = _drained_probe_registry
     pool = _BlockingPool(
         {
             config.reconciliation_db: _BlockingConn(block_on='execute'),
@@ -827,24 +932,115 @@ async def test_healthz_handler_cancellation_strands_no_probe_task(
             config.runs_db: _BlockingConn(block_on='execute'),
         }
     )
-    request = _make_healthz_request(config, pool)
+    probe = make_probe(config, pool)
 
     before = asyncio.all_tasks()
-    handler = asyncio.create_task(healthz(request))
+    running = asyncio.create_task(probe.check())
     await asyncio.sleep(0.01)
-    new_tasks = (asyncio.all_tasks() - before) - {handler}
-    assert len(new_tasks) == 1, (
-        f'expected exactly one in-flight inner probe task, got {new_tasks}'
-    )
+    new_tasks = (asyncio.all_tasks() - before) - {running}
+    assert len(new_tasks) == 1, f'expected exactly one in-flight inner probe task, got {new_tasks}'
     inner = next(iter(new_tasks))
 
-    handler.cancel()
+    running.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await handler
+        await running
 
-    assert inner in registry, 'handler cancellation stranded an untracked probe task'
+    assert inner in probe.pending_tasks, 'cancelling the check stranded an untracked probe task'
     await asyncio.wait({inner}, timeout=5.0)
     assert inner.cancelled(), 'stranded probe task was tracked but never actually cancelled'
-    assert inner not in registry, (
-        'inner probe task leaked: still in _ABANDONED_PROBES after it finished'
+    assert inner not in probe.pending_tasks, (
+        'inner probe task leaked: still held after it finished'
     )
+
+
+def test_a_probe_whose_targets_overrun_its_budget_is_refused(dashboard_config):
+    """The fit is checked again at use, against the targets actually probed.
+
+    The budget declares one DB probe and fits; three targets do not
+    (0.4 * 3 + 0.1 = 1.3 > 0.6).
+    """
+    budget = HealthBudget(
+        total_seconds=0.6,
+        db_probe_seconds=0.4,
+        db_probe_count=1,
+        mcp_probe_seconds=0.1,
+        mcp_ok_grace_seconds=30.0,
+        mcp_outstanding_limit_seconds=20.0,
+    )
+    with pytest.raises(ValueError) as excinfo:
+        HealthProbe(
+            budget,
+            pool=_BlockingPool(),
+            db_targets=db_targets(dashboard_config),
+            traverse=_completes,
+        )
+    message = str(excinfo.value)
+    for value in ('0.4', '3', '0.1', '0.6'):
+        assert value in message, f'{value} missing from {message!r}'
+
+
+async def test_aclose_cancels_a_live_fanout_probe(dashboard_config, make_probe):
+    """A fan-out probe still in flight does not outlive aclose()."""
+    gate = asyncio.Event()
+
+    async def _hangs() -> None:
+        await gate.wait()
+
+    probe = make_probe(dashboard_config, _BlockingPool(), traverse=_hangs)
+
+    report, _elapsed = await _call_check(probe, hard_cap=8.0)
+    assert report.body['checks']['mcp_fanout'] == 'probing'
+    live = set(probe.pending_tasks)
+    assert live, 'the probing fan-out task must be held by the probe'
+
+    await probe.aclose()
+
+    assert all(task.cancelled() for task in live)
+    assert probe.pending_tasks == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# Wiring: the lifespan installs the probe the route serves
+# ---------------------------------------------------------------------------
+
+
+async def test_the_lifespan_installs_a_probe_on_the_default_budget(tmp_path, monkeypatch):
+    apply_isolated_env(monkeypatch, tmp_path)
+    app = FastAPI(lifespan=lifespan)
+
+    with (
+        patch('dashboard.loops.collect_snapshot', new=AsyncMock(return_value=None)),
+        patch('dashboard.loops.collect_metrics_snapshot', new=AsyncMock(return_value=None)),
+    ):
+        async with lifespan(app):
+            probe = app_health(app)
+            assert isinstance(probe, HealthProbe)
+            assert probe.budget == DEFAULT_HEALTH_BUDGET
+
+
+def test_get_healthz_serves_the_installed_probe(client):
+    """The route reads app.state.health rather than building its own probe."""
+    app = cast(FastAPI, client.app)
+    install_health(
+        app,
+        HealthProbe(
+            _SMALL,
+            pool=_BlockingPool({}),
+            db_targets=db_targets(app.state.config),
+            traverse=_completes,
+        ),
+    )
+
+    resp = client.get('/healthz')
+
+    assert resp.status_code == 200, resp.text
+    checks = resp.json()['checks']
+    assert checks['budget_seconds'] == _SMALL.total_seconds
+    assert checks['db_reconciliation'] == 'unavailable'
+    assert checks['db_write_journal'] == 'unavailable'
+    assert checks['db_runs'] == 'unavailable'
+    assert checks['mcp_fanout'] == 'ok'
+    assert set(checks) == {
+        'threads', 'connections', 'db_reconciliation', 'db_write_journal', 'db_runs',
+        'mcp_fanout', 'uptime_seconds', 'budget_seconds', 'deadline_exceeded',
+    }

@@ -6,7 +6,9 @@
       "status": "pending",
       "priority": "high",
       "updatedAt": "2026-10-19T09:00:00.000Z",
-      "dependencies": [],
+      "dependencies": [
+        114
+      ],
       "metadata": {
         "source": "review-all",
         "x_finding_key": [
@@ -297,7 +299,8 @@
       "priority": "high",
       "updatedAt": "2026-10-19T09:00:00.000Z",
       "dependencies": [
-        101
+        101,
+        115
       ],
       "metadata": {
         "source": "review-all",
@@ -419,6 +422,40 @@
           ],
           "contract_as_delivered": "C2: beta.contract() returns a frozen view"
         }
+      }
+    },
+    {
+      "id": 114,
+      "title": "Land the review-all-fixture-s1-prd PRD family",
+      "status": "merge-deferred",
+      "priority": "medium",
+      "updatedAt": "2026-10-19T09:00:00.000Z",
+      "dependencies": [],
+      "metadata": {
+        "source": "review-all",
+        "files": [
+          "plans/review-all-fixture-s1-prd.md",
+          "plans/review-all-fixture-s1-prd.capability-manifest.md",
+          "plans/review-all-fixture-s1-prd.capability-manifest.yaml"
+        ],
+        "merge_carrier_hold": true
+      }
+    },
+    {
+      "id": 115,
+      "title": "Land the review-all-fixture-s2-prd PRD family",
+      "status": "merge-deferred",
+      "priority": "medium",
+      "updatedAt": "2026-10-19T09:00:00.000Z",
+      "dependencies": [],
+      "metadata": {
+        "source": "review-all",
+        "files": [
+          "plans/review-all-fixture-s2-prd.md",
+          "plans/review-all-fixture-s2-prd.capability-manifest.md",
+          "plans/review-all-fixture-s2-prd.capability-manifest.yaml"
+        ],
+        "merge_carrier_hold": true
       }
     },
     {

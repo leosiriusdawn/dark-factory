@@ -39,7 +39,7 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
     sweep_resolved_curator_gates,
 )
-from fused_memory.reconciliation.flag_dedup import compute_flag_signature
+from fused_memory.reconciliation.flag_identity import compute_flag_signature
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
 
@@ -90,8 +90,10 @@ class TestExtractOpenGateTaskIds:
     ``extract_stalled_gate_backlog_task_ids`` is exercised — that helper is
     the live proof that ``task['metadata']`` is reachable as a dict on those
     dicts.  Restricting to ``active_tasks`` excludes done/cancelled gates for
-    free.  The match is deliberately value-sensitive and exact, mirroring
-    ``TaskInterceptor._is_gate_metadata``.
+    free.  The match is deliberately value-sensitive and exact: the selector is
+    ``GateDeclaration.carries_curator_resolution_mode``
+    (``shared/src/shared/gate_declaration.py``), the population whose
+    ``curator_gate_<id>`` Mem0 key exists, never a gate test.
 
     The traversal contract (malformed shapes, id coercion, sort/dedup, empty
     input) is pinned once in ``test_task_metadata_selection.py``; this class
@@ -139,7 +141,7 @@ class TestExtractOpenGateTaskIds:
 
         assert result == [], (
             'the operational_mode comparison must be an exact == "gate" match '
-            f'(mirroring TaskInterceptor._is_gate_metadata), got {result!r}'
+            f'(GateDeclaration.carries_curator_resolution_mode), got {result!r}'
         )
 
     def test_always_escalates_without_gate_mode_is_not_selected(self):

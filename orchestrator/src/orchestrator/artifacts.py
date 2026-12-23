@@ -1,49 +1,441 @@
-"""Manages the .task/ directory structure in each worktree."""
+"""A task's artifacts, routed to their lane or task ``.task-meta`` root by
+``ARTIFACT_ROOTS``, and the worktree ``.task/`` links
+(``LANE_SYMLINKED_ARTIFACTS``) that expose some of them to agents.
+"""
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
 import stat
-from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field, replace
+from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime
+from enum import Enum, StrEnum
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any, ClassVar, Literal, TypeGuard
 
 from shared import safe_io
+from shared.defects import issue_kind_of
 from shared.plan_deviation import DeviationRecord
 
 from orchestrator import file_mutex
 from orchestrator.config import TASK_META_DIRNAME
-from orchestrator.review_payload import Verdict, normalize_review
+from orchestrator.review_issue_contract import REVIEW_ISSUE_OFF_CONTRACT_FACT, check_issues
+from orchestrator.review_payload import DefectRuling, NoteDisposition, Verdict, normalize_review
+from orchestrator.scope_drift import InvalidScopeRequest, ScopeDriftReport, ScopeRequest
 
 logger = logging.getLogger(__name__)
 
 PLAN_SCHEMA_VERSION = 1
 PLAN_TASK_TEXT_FP_KEY = '_task_text_fp'
+PLAN_BASE_COMMIT_KEY = '_base_commit'
 
 # Must exceed the longest legitimate critical section: plan_tools._mark_step_done's two timeout=10 git probes.
 PLAN_MUTEX_TIMEOUT_SECS = 60.0
 
 ORCHESTRATOR_ITERATION_SOURCES: frozenset[str] = frozenset({'orchestrator', 'amendment'})
-"""The only ``source`` values :meth:`TaskArtifacts.append_iteration_log` writes."""
+"""The only ``source`` values :meth:`TaskArtifacts.append_iteration_entry` writes.
+
+The parser's provenance gate: a line carrying any other ``source`` (or none)
+was appended by an agent (task 5726) and parses as ``AgentAuthored``.
+"""
 
 
-def iteration_entry_written_by_orchestrator(entry: object) -> bool:
-    """Whether an iterations.jsonl entry went through ``TaskArtifacts.append_iteration_log``.
+# --- iterations.jsonl entries (task 9178) ------------------------------------
+#
+# Every line the orchestrator writes is one of the kinds below, and each kind
+# decides ``is_work`` (does this line evidence prior implementation work?)
+# from its own fields. ``TaskArtifacts.append_iteration_entry`` is the only
+# writer and ``TaskArtifacts.read_iteration_entries`` the only reader; any
+# line the orchestrator did not write parses as ``AgentAuthored``.
 
-    Agents also append to iterations.jsonl by hand from their own shell
-    (task 5726); only entries passing this check are orchestrator-written.
-    Total over arbitrary JSON: any non-dict entry or non-str source is False.
+
+@dataclass(frozen=True, kw_only=True)
+class _EntryBase:
+    """What every orchestrator-written iterations.jsonl line carries.
+
+    ``is_work`` is derived in ``__post_init__`` from the kind's own fields and
+    is never a constructor argument. It is written to disk for readers
+    outside this module (agents, post-mortems) and derived again on read, so
+    a hand-edited ``is_work`` on disk never counts. ``kind`` and ``source``
+    are per-class constants, so an entry cannot disagree with its own class.
     """
-    if not isinstance(entry, dict):
+
+    kind: ClassVar[str]
+    source: ClassVar[str] = 'orchestrator'
+
+    summary: str
+    timestamp: str | None = None
+    is_work: bool = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'is_work', self._derive_is_work())
+
+    def _derive_is_work(self) -> bool:
         return False
-    source = entry.get('source')
-    return isinstance(source, str) and source in ORCHESTRATOR_ITERATION_SOURCES
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommitProvenance:
+    """What an agent round's writer measured about HEAD across the round (task 2759).
+
+    ``committed`` is True when HEAD advanced, ``commit`` then being the new
+    HEAD; otherwise ``commit`` is None and ``dirty`` says whether the round
+    left uncommitted changes. The writer passes these three fields to its
+    ``_AgentRound`` kind.
+    """
+
+    commit: str | None
+    committed: bool
+    dirty: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class _AgentRound(_EntryBase):
+    """An agent writer round, with the commit provenance its writer measured.
+
+    ``committed is False`` (task 2759) means HEAD did not advance: the round
+    ended before any durable commit, so it is not work. ``None`` is a legacy
+    line written before the flag existed.
+    """
+
+    commit: str | None = None
+    committed: bool | None = None
+    dirty: bool = False
+
+    def _derive_is_work(self) -> bool:
+        return self.committed is not False
+
+
+@dataclass(frozen=True, kw_only=True)
+class ImplementerIteration(_AgentRound):
+    """One implementer session in EXECUTE, or the contested-scope follow-up.
+
+    Work only when it committed and completed at least one plan step: the
+    zero-step implementer round is the false-DONE signature of tasks
+    2125/2315/2340 (task 2372, Layer A).
+    """
+
+    kind: ClassVar[str] = 'implementer'
+
+    iteration: int
+    steps_attempted: tuple[str, ...] = ()
+    steps_completed: tuple[str, ...] = ()
+
+    def _derive_is_work(self) -> bool:
+        return super()._derive_is_work() and bool(self.steps_completed)
+
+
+@dataclass(frozen=True, kw_only=True)
+class DebuggerAttempt(_AgentRound):
+    """One debugger pass after a failed verify; a debug pass is work whatever the plan says."""
+
+    kind: ClassVar[str] = 'debugger'
+
+    verify_attempt: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class Amendment(_AgentRound):
+    """One amendment pass on review findings.
+
+    ``findings`` is the ``AmendmentFindings`` value string, so this module
+    does not import from ``orchestrator.agents``.
+    """
+
+    kind: ClassVar[str] = 'amendment'
+    source: ClassVar[str] = 'amendment'
+
+    iteration: int
+    amendment_round: int
+    findings: str
+    suggestions_count: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class JudgeEarlyExit(_EntryBase):
+    """The completion judge ended EXECUTE early.
+
+    Work only with ``substantive_work``: a judge may legitimately declare the
+    plan satisfied with zero steps marked done.
+    """
+
+    kind: ClassVar[str] = 'judge_early_exit'
+
+    iteration: int
+    complete: bool
+    substantive_work: bool
+    uncovered_plan_steps: tuple[str, ...] = ()
+
+    def _derive_is_work(self) -> bool:
+        return self.substantive_work
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExecuteSkipped(_EntryBase):
+    """EXECUTE ran no implementer because every plan step already carried a commit.
+
+    The writer names only step ids whose commits are members of
+    ``base_commit..HEAD`` at write time, so a non-empty ``steps_completed`` is
+    itself the evidence of work beyond base (task 3033, PRD §A1).
+    """
+
+    kind: ClassVar[str] = 'execute_skipped'
+
+    iteration: int
+    steps_completed: tuple[str, ...]
+
+    def _derive_is_work(self) -> bool:
+        return bool(self.steps_completed)
+
+
+@dataclass(frozen=True, kw_only=True)
+class InterIterationRebase(_EntryBase):
+    """The orchestrator rebased the branch onto main; bookkeeping, never work.
+
+    ``event_label`` tells an execute-phase rebase from a verify-phase one.
+    """
+
+    kind: ClassVar[str] = 'inter_iteration_rebase'
+
+    iteration: int
+    event_label: Literal['rebase', 'verify_phase_rebase']
+    old_base: str
+    new_base: str
+    files_changed_on_main: tuple[str, ...] = ()
+    distance_commits: int
+    cohort: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class PlanStepRederive(_EntryBase):
+    """The orchestrator re-derived plan step status from branch state; never work."""
+
+    kind: ClassVar[str] = 'plan_step_rederive'
+
+    iteration: int
+    rederived_steps: tuple[str, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class StaleBaseReverify(_EntryBase):
+    """Verify re-runs on a rebased base because main changed harness files; never work."""
+
+    kind: ClassVar[str] = 'stale_base_reverify'
+
+    verify_attempt: int
+    old_base: str
+    main: str
+    distance_commits: int
+    harness_files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class AgentAuthored:
+    """A line the orchestrator did not write: agents append to the log by hand (task 5726).
+
+    Never work, and never written by ``append_iteration_entry``. ``raw`` is
+    the decoded JSON value, kept for anyone who wants to show it. An
+    orchestrator line, tagged or legacy, that does not parse as its kind also
+    reads as ``AgentAuthored``, with a WARNING naming the kind and the reason.
+    """
+
+    kind: ClassVar[str] = 'agent_authored'
+
+    raw: object
+    is_work: bool = field(init=False, default=False)
+
+
+OrchestratorEntry = (
+    ImplementerIteration
+    | DebuggerAttempt
+    | JudgeEarlyExit
+    | ExecuteSkipped
+    | Amendment
+    | InterIterationRebase
+    | PlanStepRederive
+    | StaleBaseReverify
+)
+"""An iterations.jsonl line the orchestrator wrote."""
+
+IterationEntry = OrchestratorEntry | AgentAuthored
+"""One parsed iterations.jsonl line: orchestrator-written, or not (``AgentAuthored``)."""
+
+_ORCHESTRATOR_KINDS: Mapping[str, type[OrchestratorEntry]] = MappingProxyType({
+    cls.kind: cls
+    for cls in (
+        ImplementerIteration, DebuggerAttempt, JudgeEarlyExit, ExecuteSkipped,
+        Amendment, InterIterationRebase, PlanStepRederive, StaleBaseReverify,
+    )
+})
+
+# An untagged orchestrator line's ``event`` when its ``agent`` is 'orchestrator'.
+_LEGACY_ORCHESTRATOR_EVENTS: Mapping[str, type[OrchestratorEntry]] = MappingProxyType({
+    'plan_step_rederive': PlanStepRederive,
+    'stale_base_reverify': StaleBaseReverify,
+    'rebase': InterIterationRebase,
+    'verify_phase_rebase': InterIterationRebase,
+})
+
+# Values for keys an older writer may have left out. Each one gives the routed
+# kind the is_work the pre-9178 label classifier gave the line.
+_LEGACY_FIELD_DEFAULTS: Mapping[str, object] = MappingProxyType({
+    'summary': '',
+    'iteration': 0,
+    'amendment_round': 0,
+    'findings': '',
+    'suggestions_count': 0,
+    'complete': False,
+    'substantive_work': False,
+    'steps_completed': (),
+    'rederived_steps': (),
+})
+
+
+def _tuple_if_list(value: Any) -> Any:
+    return tuple(value) if isinstance(value, list) else value
+
+
+# The value shape each field annotation that can decide ``is_work`` accepts.
+# Python does not check a dataclass field's type, and ``bool('x')`` is True,
+# so without this a line carrying ``steps_completed: "step-1"`` would build a
+# kind that counts as work.
+_FIELD_SHAPES: Mapping[str, Callable[[object], bool]] = MappingProxyType({
+    'tuple[str, ...]': lambda v: isinstance(v, tuple) and all(isinstance(i, str) for i in v),
+    'bool': lambda v: isinstance(v, bool),
+    'bool | None': lambda v: v is None or isinstance(v, bool),
+})
+
+
+class _OrchestratorLineRejected(Exception):
+    """An orchestrator-source line that does not parse as its kind.
+
+    ``tag`` names the kind: for a tagged line, its ``kind`` value as written;
+    for an untagged line written before task 9178 (``legacy``), the kind its
+    labels routed it to. ``reason`` says why it was rejected.
+    ``read_iteration_entries`` reports it and reads the line as
+    ``AgentAuthored``.
+    """
+
+    def __init__(self, tag: object, reason: str, *, legacy: bool = False) -> None:
+        super().__init__(f'kind {tag!r}: {reason}')
+        self.tag = tag
+        self.reason = reason
+        self.legacy = legacy
+
+
+def _construct_kind(
+    cls: type[OrchestratorEntry], raw: Mapping[str, Any], **overrides: Any,
+) -> OrchestratorEntry:
+    """Construct *cls* from the keys of *raw* and *overrides* that name its init fields.
+
+    Every other key is dropped: the ``kind``/``source``/``is_work`` envelope
+    (``is_work`` is derived again, never read back), and any key a later
+    writer added. Lists become tuples. Raises ``TypeError`` when a required
+    field is missing, or when a sequence or bool field holds a value of
+    another shape (``_FIELD_SHAPES``).
+    """
+    init_fields = {f.name: f for f in dataclass_fields(cls) if f.init}
+    values = {
+        k: _tuple_if_list(v) for k, v in {**raw, **overrides}.items() if k in init_fields
+    }
+    for name, value in values.items():
+        accepts = _FIELD_SHAPES.get(str(init_fields[name].type))
+        if accepts is not None and not accepts(value):
+            raise TypeError(
+                f'{cls.__name__} field {name!r} must be {init_fields[name].type}, '
+                f'got {type(value).__name__} {value!r:.80}'
+            )
+    return cls(**values)
+
+
+_WARNED_REJECTED_LINES: set[tuple[str, str]] = set()
+"""``(log path, line digest)`` of each rejected line already WARNED about in this process.
+
+``read_iteration_entries`` runs on every EXECUTE iteration and on every
+dashboard runtime snapshot, and a rejected line stays in its log, so it is
+WARNED about on its first read and logged at DEBUG on every later one.
+"""
+
+
+def _parse_iteration_line(raw: object) -> tuple[IterationEntry, bool]:
+    """Parse one decoded line; the bool says it was an untagged legacy orchestrator line.
+
+    Raises ``_OrchestratorLineRejected`` for an orchestrator-source line,
+    tagged or legacy, that does not parse as its kind.
+    """
+    if not isinstance(raw, dict):
+        return AgentAuthored(raw=raw), False
+    source = raw.get('source')
+    if not isinstance(source, str) or source not in ORCHESTRATOR_ITERATION_SOURCES:
+        return AgentAuthored(raw=raw), False
+    if 'kind' in raw:
+        return _parse_tagged_line(raw), False
+    entry = _parse_legacy_line(raw)
+    return entry, not isinstance(entry, AgentAuthored)
+
+
+def _parse_tagged_line(raw: dict[str, Any]) -> OrchestratorEntry:
+    """Construct a tagged orchestrator line's kind, or raise ``_OrchestratorLineRejected``."""
+    tag = raw['kind']
+    cls = _ORCHESTRATOR_KINDS.get(tag) if isinstance(tag, str) else None
+    if cls is None:
+        raise _OrchestratorLineRejected(tag, 'unknown kind')
+    if raw['source'] != cls.source:
+        raise _OrchestratorLineRejected(
+            tag, f"source {raw['source']!r} does not match kind's source {cls.source!r}",
+        )
+    try:
+        return _construct_kind(cls, raw)
+    except TypeError as exc:
+        raise _OrchestratorLineRejected(tag, str(exc)) from exc
+
+
+def _parse_legacy_line(raw: dict[str, Any]) -> IterationEntry:
+    """Route an untagged orchestrator line, written before task 9178, to its kind.
+
+    The branches are the pre-9178 label classifier's (``agent``, ``event`` and,
+    for amendments, ``source``), so the routed kind's own ``is_work`` gives
+    that classifier's answer. A line no branch accepts was never written by an
+    orchestrator writer and parses as ``AgentAuthored``. So does a
+    ``committed: false`` line routed to a kind with no ``committed`` field:
+    the old classifier refused it, and the kind could not. A line a branch
+    routes but its kind cannot be built from raises
+    ``_OrchestratorLineRejected``, as a tagged line's failure does.
+    """
+    agent, event = raw.get('agent'), raw.get('event')
+    cls: type[OrchestratorEntry] | None = None
+    if agent == 'implementer':
+        cls = Amendment if raw['source'] == 'amendment' else ImplementerIteration
+    elif agent == 'debugger':
+        cls = DebuggerAttempt
+    elif agent == 'judge' and event == 'early_exit':
+        cls = JudgeEarlyExit
+    elif agent == 'architect' and event == 'execute_skipped':
+        cls = ExecuteSkipped
+    elif agent == 'orchestrator' and isinstance(event, str):
+        cls = _LEGACY_ORCHESTRATOR_EVENTS.get(event)
+    if cls is None or (raw.get('committed') is False and not issubclass(cls, _AgentRound)):
+        return AgentAuthored(raw=raw)
+    try:
+        # A legacy debugger or stale-base line wrote its verify attempt as
+        # 'iteration', and a legacy rebase line its label as 'event'; each
+        # override reaches only the kind that has the field.
+        return _construct_kind(
+            cls, {**_LEGACY_FIELD_DEFAULTS, **raw},
+            verify_attempt=raw.get('iteration', 0), event_label=event,
+        )
+    except TypeError as exc:
+        raise _OrchestratorLineRejected(cls.kind, str(exc), legacy=True) from exc
 
 
 class ArtifactWriteError(OSError):
@@ -64,6 +456,23 @@ class ArtifactWriteError(OSError):
     working, and is a DISTINCT type so ``_write_json``'s vanished-root
     ``except FileNotFoundError`` tolerance cannot accidentally swallow it.
     """
+
+
+class ReviewsRootMissing(FileNotFoundError):
+    """A review could not be written because the root holding reviews/ is gone.
+
+    Built from a single message, so ``errno`` stays None and
+    ``workflow_types.py::classify_failure`` blocks the task, as it does
+    ``git_ops.py::WorktreeMissing``.
+    """
+
+    def __init__(self, reviewer_name: str, root: Path):
+        self.reviewer_name = reviewer_name
+        self.root = root
+        super().__init__(
+            f'review {reviewer_name!r} cannot reach the review gate: '
+            f'its root {root} no longer exists'
+        )
 
 
 class PlanMutexNotHeld(RuntimeError):
@@ -232,7 +641,7 @@ def _normalize_plan(plan: dict) -> tuple[dict, bool]:
     if 'steps' not in plan:
         for alias in _STEPS_ALIASES:
             if alias in plan and isinstance(plan[alias], list):
-                logger.warning('Normalizing plan: renaming %r → "steps"', alias)
+                logger.debug('Normalizing plan: renaming %r → "steps"', alias)
                 plan['steps'] = plan.pop(alias)
                 modified = True
                 break
@@ -241,7 +650,7 @@ def _normalize_plan(plan: dict) -> tuple[dict, bool]:
     if 'steps' not in plan and _NESTED_PLAN_KEY in plan:
         nested = plan[_NESTED_PLAN_KEY]
         if isinstance(nested, dict):
-            logger.warning(
+            logger.debug(
                 'Normalizing plan: flattening %s phases from %r',
                 len(nested), _NESTED_PLAN_KEY,
             )
@@ -257,12 +666,359 @@ def _normalize_plan(plan: dict) -> tuple[dict, bool]:
     if isinstance(steps, list):
         new_steps, changed = _wrap_string_items(steps, 'step')
         if changed:
-            logger.warning('Normalizing plan: wrapping %d string steps as dicts',
-                           sum(1 for s in steps if isinstance(s, str)))
+            logger.debug('Normalizing plan: wrapping %d string steps as dicts',
+                         sum(1 for s in steps if isinstance(s, str)))
             plan['steps'] = new_steps
             modified = True
 
     return plan, modified
+
+
+class PlanState(StrEnum):
+    SHELL = 'shell'
+    PARTIAL = 'partial'
+    CONFIRMED = 'confirmed'
+    STAMPED = 'stamped'
+
+
+# The states workflow.py::TaskWorkflow._plan resumes rather than plans afresh:
+# PARTIAL through its completion pass, STAMPED through revalidation. Crash
+# recovery (harness.py) preserves a zero-done plan in one of them and cleans
+# any other (PRD S9 open question 1). test_workflow_plan_lifecycle.py ties
+# this set to what _plan does with each state.
+RESUMED_PLAN_STATES: frozenset[PlanState] = frozenset({PlanState.PARTIAL, PlanState.STAMPED})
+
+
+class PlanConfirmation(StrEnum):
+    ARCHITECT = 'architect'
+    INJECTED = 'injected'
+
+
+_LIFECYCLE_KEYS: Mapping[str, str] = MappingProxyType({
+    'session_id': '_session_id',
+    'created_at': '_created_at',
+    'confirmed_at': '_finalized_at',
+    'confirmed_by': '_confirmed_by',
+    'revalidated_at': '_revalidated_at',
+    'revalidated_by_session': '_revalidated_by_session',
+    'task_text_fp': PLAN_TASK_TEXT_FP_KEY,
+    'base_commit': PLAN_BASE_COMMIT_KEY,
+    'schema_version': '_schema_version',
+})
+_LIFECYCLE_DISK_KEYS = frozenset(_LIFECYCLE_KEYS.values())
+_CONFIRMER_VALUES = frozenset(confirmer.value for confirmer in PlanConfirmation)
+_LIFECYCLE_REQUIREMENTS: Mapping[str, str] = MappingProxyType({
+    'confirmed_by': 'must be a PlanConfirmation or None',
+    'schema_version': 'must be an int (not a bool) or None',
+})
+_STR_LIFECYCLE_REQUIREMENT = 'must be a non-empty str or None'
+
+
+def _well_formed(name: str, value: object) -> bool:
+    """Whether *value* may be held by the set PlanLifecycle field *name*: the one definition parse and construction share."""
+    if name == 'confirmed_by':
+        return isinstance(value, PlanConfirmation)
+    if name == 'schema_version':
+        return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, str) and bool(value)
+
+
+def _unpaired_confirmer(confirmed_by: object, confirmed_at: object) -> bool:
+    return confirmed_by is not None and confirmed_at is None
+
+
+def _malformed_lifecycle(name: str, value: object, requirement: str) -> ValueError:
+    return ValueError(f'PlanLifecycle.{name} {requirement}; got {value!r}')
+
+
+@dataclass(frozen=True)
+class PlanLifecycle:
+    """The typed lifecycle markers of a plan document; a field is None when absent on disk."""
+
+    session_id: str | None = None
+    created_at: str | None = None
+    confirmed_at: str | None = None
+    confirmed_by: PlanConfirmation | None = None
+    revalidated_at: str | None = None
+    revalidated_by_session: str | None = None
+    task_text_fp: str | None = None
+    base_commit: str | None = None
+    schema_version: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in _LIFECYCLE_KEYS:
+            value = getattr(self, name)
+            if value is not None and not _well_formed(name, value):
+                raise _malformed_lifecycle(name, value, _LIFECYCLE_REQUIREMENTS.get(name, _STR_LIFECYCLE_REQUIREMENT))
+        if _unpaired_confirmer(self.confirmed_by, self.confirmed_at):
+            raise _malformed_lifecycle('confirmed_by', self.confirmed_by, 'is set without confirmed_at')
+
+    @property
+    def confirmation(self) -> PlanConfirmation | None:
+        """Who confirmed the plan; a legacy marker with no confirmer reads as the architect."""
+        if self.confirmed_at is None:
+            return None
+        return self.confirmed_by or PlanConfirmation.ARCHITECT
+
+    def confirmed_at_utc(self) -> datetime | None:
+        """When the plan was last confirmed, as an aware datetime; None if unconfirmed or not ISO 8601.
+
+        A naive stamp reads as UTC, as
+        ``escalation_rulings.py::plan_confirmed_at`` reads the raw marker.
+        """
+        if self.confirmed_at is None:
+            return None
+        try:
+            parsed = datetime.fromisoformat(self.confirmed_at)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+    def owned_by(self, session_id: str) -> bool:
+        """Whether *session_id* planned this plan or last revalidated it."""
+        return session_id in (self.session_id, self.revalidated_by_session)
+
+    def markers_present(self) -> tuple[str, ...]:
+        """The on-disk keys of the fields that are set, sorted."""
+        return tuple(sorted(key for name, key in _LIFECYCLE_KEYS.items() if getattr(self, name) is not None))
+
+
+def _decoded_marker(name: str, value: object) -> object:
+    if name == 'confirmed_by' and isinstance(value, str) and value in _CONFIRMER_VALUES:
+        return PlanConfirmation(value)
+    return value
+
+
+def _parse_lifecycle(data: Mapping[str, object]) -> tuple[PlanLifecycle, frozenset[str]]:
+    """The typed lifecycle of *data*, and the lifecycle-named keys whose values are malformed."""
+    fields: dict[str, Any] = {}
+    malformed: set[str] = set()
+    for name, key in _LIFECYCLE_KEYS.items():
+        if key not in data:
+            continue
+        value = _decoded_marker(name, data[key])
+        if _well_formed(name, value):
+            fields[name] = value
+        else:
+            malformed.add(key)
+    if _unpaired_confirmer(fields.get('confirmed_by'), fields.get('confirmed_at')):
+        del fields['confirmed_by']
+        malformed.add(_LIFECYCLE_KEYS['confirmed_by'])
+    return PlanLifecycle(**fields), frozenset(malformed)
+
+
+def _frozen(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _frozen(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_frozen(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _thawed(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _thawed(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thawed(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def drops_not_redeclared(drops: object, declared: Collection[str]) -> list:
+    """The drop records of *drops* whose path *declared* does not re-declare; a non-sequence holds none."""
+    if not isinstance(drops, (list, tuple)):
+        return []
+    return [entry for entry in drops if not (isinstance(entry, Mapping) and entry.get('path') in declared)]
+
+
+def _is_step_list(value: object) -> bool:
+    return isinstance(value, (list, tuple)) and all(isinstance(step, Mapping) for step in value)
+
+
+def _freeze_steps(steps: list | tuple) -> tuple[Mapping[str, Any], ...]:
+    return tuple(_frozen(step) for step in steps)
+
+
+def _freeze_body(body: Mapping[str, Any]) -> Mapping[str, Any]:
+    return MappingProxyType({key: _frozen(value) for key, value in body.items()})
+
+
+class PlanNotConfirmed(ValueError):
+    """A lifecycle move that needs a confirmed plan met a plan in another state."""
+
+    def __init__(self, *, task_id: object, state: PlanState, markers: tuple[str, ...], action: str) -> None:
+        self.task_id = task_id
+        self.state = state
+        self.markers = markers
+        self.action = action
+        super().__init__(
+            f'cannot {action} the plan of task {task_id!r} in state {state.value!r}; '
+            f'lifecycle markers present: {list(markers)}'
+        )
+
+
+@dataclass(frozen=True)
+class Plan:
+    """One plan.json document: the typed lifecycle, the steps, and every other key verbatim.
+
+    Immutable all the way down: nested mappings are read-only proxies and
+    lists are tuples. :meth:`to_json` hands back a fresh, editable document.
+    """
+
+    lifecycle: PlanLifecycle
+    steps: tuple[Mapping[str, Any], ...]
+    body: Mapping[str, Any]
+    key_order: tuple[str, ...] = field(default=(), compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        shadowed = sorted(set(self.lifecycle.markers_present()) & set(self.body))
+        if shadowed:
+            raise ValueError(f'Plan body repeats lifecycle keys its lifecycle sets: {shadowed}')
+        if 'steps' in self.body and (self.steps or _is_step_list(self.body['steps'])):
+            raise ValueError("Plan body holds 'steps' that belong in the steps tuple")
+
+    @property
+    def state(self) -> PlanState:
+        if not self.steps:
+            return PlanState.SHELL
+        if self.lifecycle.confirmed_at is None:
+            return PlanState.PARTIAL
+        if self.lifecycle.session_id is None:
+            return PlanState.CONFIRMED
+        return PlanState.STAMPED
+
+    @classmethod
+    def from_json(cls, data: object) -> Plan:
+        if not isinstance(data, Mapping):
+            raise TypeError(f'a plan document must be a mapping, not {type(data).__name__}')
+        lifecycle, malformed = _parse_lifecycle(data)
+        typed_steps = _is_step_list(data.get('steps'))
+        body = {
+            key: value for key, value in data.items()
+            if (key not in _LIFECYCLE_DISK_KEYS or key in malformed) and not (key == 'steps' and typed_steps)
+        }
+        return cls(
+            lifecycle=lifecycle,
+            steps=_freeze_steps(data['steps']) if typed_steps else (),
+            body=_freeze_body(body),
+            key_order=tuple(data),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        fresh = {key: _thawed(value) for key, value in self.body.items()}
+        if 'steps' not in fresh and (self.steps or 'steps' in self.key_order):
+            fresh['steps'] = [_thawed(step) for step in self.steps]
+        for name, key in _LIFECYCLE_KEYS.items():
+            value = getattr(self.lifecycle, name)
+            if value is not None:
+                fresh[key] = value.value if isinstance(value, PlanConfirmation) else value
+        document = {key: fresh[key] for key in self.key_order if key in fresh}
+        document.update(fresh)
+        return document
+
+    def recreated(
+        self, *, task_id: str, title: str, analysis: str, files: list[str], carried: Mapping[str, Any],
+    ) -> Plan:
+        """The fresh create_plan shell that replaces this plan wholesale, carrying *carried* keys.
+
+        Nothing of this plan survives, its lifecycle included.
+        """
+        refused = sorted((_LIFECYCLE_DISK_KEYS | {'steps'}) & set(carried))
+        if refused:
+            raise ValueError(f'create_plan cannot carry lifecycle keys or steps: {refused}')
+        return Plan.from_json({
+            'task_id': task_id, 'title': title, 'analysis': analysis, 'files': files,
+            'prerequisites': [], 'steps': [], 'design_decisions': [], 'reuse': [], 'dropped_files': [], **carried,
+        })
+
+    def restructured(self, **changes: Any) -> Plan:
+        """A step-set edit: *changes* applied and confirmation cleared."""
+        return self._with_body(changes)._with_markers(confirmed_at=None, confirmed_by=None)
+
+    def confirmed(self, *, at: str, by: PlanConfirmation) -> Plan:
+        """Confirmed at *at* by *by*, which dates the LATEST confirm, never the first.
+
+        Also sets ``revalidated_at``, the fallback after ``created_at`` that
+        ``workflow.py::TaskWorkflow._can_skip_revalidation`` ages the plan by.
+        Only :meth:`restructured` and :meth:`recreated` clear a confirmation.
+        """
+        if not self.steps:
+            raise self._refusal('confirm')
+        return self._with_markers(confirmed_at=at, confirmed_by=by, revalidated_at=at)
+
+    def stamped(self, *, session_id: str, at: str, task_text_fp: str | None, base_commit: str | None) -> Plan:
+        if self.state not in (PlanState.CONFIRMED, PlanState.STAMPED):
+            raise self._refusal('stamp')
+        markers: dict[str, str] = {'session_id': session_id, 'created_at': at}
+        if task_text_fp:
+            markers['task_text_fp'] = task_text_fp
+        if base_commit:
+            markers['base_commit'] = base_commit
+        return self._with_markers(**markers)
+
+    def with_files(self, files: list[str], *, owner: str, at: str) -> Plan:
+        """A files-only edit that keeps confirmation, makes *owner* own the plan, and forgets the drop record of any path it re-declares."""
+        changes: dict[str, Any] = {'files': files}
+        drops = self.body.get('dropped_files')
+        if isinstance(drops, (list, tuple)):
+            kept = drops_not_redeclared(drops, set(files))
+            if len(kept) < len(drops):
+                changes['dropped_files'] = _thawed(kept)
+        edited = self._with_body(changes)
+        if self.lifecycle.owned_by(owner):
+            return edited
+        return edited._with_markers(session_id=owner, created_at=self.lifecycle.created_at or at)
+
+    def revalidated(self, *, at: str, by_session: str, base_commit: str | None) -> Plan:
+        markers: dict[str, str] = {'revalidated_at': at, 'revalidated_by_session': by_session}
+        if base_commit:
+            markers['base_commit'] = base_commit
+        return self._with_markers(**markers)
+
+    def confirmed_since(self, pre: Plan) -> bool:
+        """Whether this plan carries a confirmation *pre* did not."""
+        confirmed_at = self.lifecycle.confirmed_at
+        return confirmed_at is not None and confirmed_at != pre.lifecycle.confirmed_at
+
+    def with_lifecycle(self, lifecycle: PlanLifecycle) -> Plan:
+        return self._under(lifecycle, stripped=frozenset(lifecycle.markers_present()))
+
+    def _with_markers(self, **fields: Any) -> Plan:
+        return self._under(
+            replace(self.lifecycle, **fields), stripped=frozenset(_LIFECYCLE_KEYS[name] for name in fields),
+        )
+
+    def _under(self, lifecycle: PlanLifecycle, *, stripped: frozenset[str]) -> Plan:
+        body = MappingProxyType({key: value for key, value in self.body.items() if key not in stripped})
+        return Plan(lifecycle=lifecycle, steps=self.steps, body=body, key_order=self.key_order)
+
+    def _with_body(self, changes: Mapping[str, Any]) -> Plan:
+        refused = sorted(_LIFECYCLE_DISK_KEYS & set(changes))
+        if refused:
+            raise ValueError(f'lifecycle keys cannot change through a body edit: {refused}')
+        body = dict(self.body)
+        steps = self.steps
+        key_order = self.key_order
+        if 'steps' in changes:
+            body.pop('steps', None)
+            if _is_step_list(changes['steps']):
+                steps = _freeze_steps(changes['steps'])
+                if 'steps' not in key_order:
+                    key_order = (*key_order, 'steps')
+            else:
+                steps = ()
+                body['steps'] = changes['steps']
+        body.update((key, value) for key, value in changes.items() if key != 'steps')
+        return Plan(lifecycle=self.lifecycle, steps=steps, body=_freeze_body(body), key_order=key_order)
+
+    def _refusal(self, action: str) -> PlanNotConfirmed:
+        return PlanNotConfirmed(
+            task_id=self.body.get('task_id'), state=self.state,
+            markers=self.lifecycle.markers_present(), action=action,
+        )
+
+
+def _at_current_schema(plan: Plan) -> Plan:
+    return plan.with_lifecycle(replace(plan.lifecycle, schema_version=PLAN_SCHEMA_VERSION))
 
 
 _VALID_VERDICT_ROLE_RE = re.compile(r'^[A-Za-z0-9_-]+$')
@@ -288,6 +1044,143 @@ def _validate_verdict_role(role: str) -> None:
         )
 
 
+_VALID_TASK_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_TASK_ROOT_PREFIX = 'task-'
+
+
+def _validate_task_id(task_id: str) -> None:
+    """Guard ``.task-meta/task-<id>`` against naming anything but one dir.
+
+    The ``task-`` prefix means even ``.`` or ``..`` can only produce a literal
+    ``task-..`` directory name, never a traversal; a separator, whitespace or
+    a non-str id is refused outright.
+
+    Raises:
+        ValueError: if *task_id* is not a str of letters, digits, dots,
+            underscores, or hyphens.
+    """
+    if not isinstance(task_id, str) or not _VALID_TASK_ID_RE.fullmatch(task_id):
+        raise ValueError(
+            f'invalid task id {task_id!r}: must be a str matching '
+            f'{_VALID_TASK_ID_RE.pattern!r}'
+        )
+
+
+class ArtifactRoot(Enum):
+    """Which `.task-meta` root an artifact lives under.
+
+    LANE is per-dispatch (``TaskArtifacts.meta_root_for``); TASK follows the
+    task across lanes (``TaskArtifacts.task_root_for``).
+    """
+
+    LANE = 'lane'
+    TASK = 'task'
+
+
+_REVIEW_ARCHIVE_PREFIX = 'reviews-'
+_REVIEW_ARCHIVE_FAMILY = f'{_REVIEW_ARCHIVE_PREFIX}<label>/'
+_RETIRED_LINEAGES_KEY = 'retired_lineages'
+#: Every task-lifetime allowance counter in review_state.json; a fresh allowance zeroes them all.
+_LIFETIME_COUNTER_KEYS = ('amendment_rounds_total', 'review_cycles_total', 'defect_plan_repairs_total')
+_RETIRED_REVIEWS_DIR = 'retired-reviews'
+
+
+class ZeroOutputEvidencePhase(StrEnum):
+    """Which workflow phase a zero-output timeout happened in; the value is its file-name token."""
+
+    EXECUTE = 'iter'
+    PLAN = 'plan'
+
+
+_ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-{phase}{n}.json'
+_ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='<phase>', n='<n>')
+
+#: Where a sandboxed plan-tools spools the escalation records it cannot file,
+#: for the orchestrator to deliver (orchestrator/src/orchestrator/mcp/markup_outbox.py).
+MARKUP_OUTBOX = 'markup_outbox'
+
+ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
+    'metadata.json': ArtifactRoot.LANE,
+    'agent_session.json': ArtifactRoot.LANE,
+    'interactive.json': ArtifactRoot.LANE,
+    'blocking_dependency.json': ArtifactRoot.LANE,
+    'already_done.json': ArtifactRoot.LANE,
+    'ready_to_merge.json': ArtifactRoot.LANE,
+    'false_premise.json': ArtifactRoot.LANE,
+    'unactionable_task.json': ArtifactRoot.LANE,
+    'scope_requests.json': ArtifactRoot.LANE,
+    'scope_drift_brief.json': ArtifactRoot.TASK,
+    'plan.json': ArtifactRoot.TASK,
+    'plan.lock': ArtifactRoot.TASK,
+    'iterations.jsonl': ArtifactRoot.TASK,
+    'reviews': ArtifactRoot.TASK,
+    'verdicts': ArtifactRoot.TASK,
+    'review_state.json': ArtifactRoot.TASK,
+    'deferred_suggestions.json': ArtifactRoot.TASK,
+    'reconcile_state.json': ArtifactRoot.TASK,
+    _REVIEW_ARCHIVE_FAMILY: ArtifactRoot.TASK,
+    _RETIRED_REVIEWS_DIR: ArtifactRoot.TASK,
+    _ZERO_OUTPUT_EVIDENCE_FAMILY: ArtifactRoot.TASK,
+    MARKUP_OUTBOX: ArtifactRoot.TASK,
+})
+"""The single routing table: artifact name (or family key) -> owning root.
+
+PRD ``plans/task-meta-task-keying-prd.md`` §Artifact routing, plus the
+architect's ``ready_to_merge.json`` exit and the review-archive and
+zero-output-evidence families. ``plan.json.mutex`` is deliberately absent: it
+is derived from the resolved plan.json, so it always sits beside that plan.
+"""
+
+LANE_SYMLINKED_ARTIFACTS: tuple[str, ...] = ('plan.json', 'iterations.jsonl')
+"""The task-root artifacts the lane ``.task/`` exposes to agents."""
+
+
+class LanePlanFaultKind(Enum):
+    """How the lane ``.task/plan.json`` fails to read this task's plan."""
+
+    NOT_A_LINK = 'not_a_link'
+    WRONG_TARGET = 'wrong_target'
+    EMPTY = 'empty'
+
+
+_LANE_PLAN_FAULT_MEANINGS: Mapping[LanePlanFaultKind, str] = MappingProxyType({
+    LanePlanFaultKind.NOT_A_LINK: 'is not a symlink (absent, a regular file or a directory)',
+    LanePlanFaultKind.WRONG_TARGET: "is a symlink to something other than this task's plan",
+    LanePlanFaultKind.EMPTY: "reaches this task's plan, which is absent, empty or not a regular file",
+})
+
+
+@dataclass(frozen=True)
+class LanePlanOccupant:
+    """The regular file a lane ``.task/plan.json`` holds in place of its link, fingerprinted before a relink discards it."""
+
+    size: int
+    sha256: str
+    matches_plan: bool
+
+    def describe(self) -> str:
+        sameness = 'identical to' if self.matches_plan else 'different from'
+        return f'a regular file of {self.size} bytes, sha256 {self.sha256}, {sameness} the task plan'
+
+
+@dataclass(frozen=True)
+class LanePlanFault:
+    """Why the lane ``.task/plan.json`` does not read this task's plan, and the paths involved."""
+
+    kind: LanePlanFaultKind
+    lane_path: Path
+    resolved_path: Path
+    plan_path: Path
+    occupant: LanePlanOccupant | None = None
+
+    def describe(self) -> str:
+        held = '' if self.occupant is None else f'; the lane entry is {self.occupant.describe()}'
+        return (
+            f'lane plan {self.lane_path} {_LANE_PLAN_FAULT_MEANINGS[self.kind]}: '
+            f'it resolves to {self.resolved_path}; the task plan is {self.plan_path}{held}'
+        )
+
+
 @dataclass
 class ReviewAggregation:
     """Aggregated review results from all reviewers."""
@@ -298,6 +1191,8 @@ class ReviewAggregation:
     reviews: dict[str, dict]
     reviewer_errors: list[str] = field(default_factory=list)
     errored_reviews: dict[str, dict] = field(default_factory=dict)
+    note_dispositions: tuple[NoteDisposition, ...] = ()
+    defect_rulings: tuple[DefectRuling, ...] = ()
 
     @property
     def all_reviewers_errored(self) -> bool:
@@ -306,17 +1201,33 @@ class ReviewAggregation:
 
     def format_for_replan(self) -> str:
         """Blocking issues only — the architect's input (TaskWorkflow._replan)."""
-        return _format_issue_section('# Review Feedback — Blocking Issues\n', self.blocking_issues)
+        return format_issue_section('# Review Feedback — Blocking Issues\n', self.blocking_issues)
 
     def format_for_escalation(self) -> str:
         """Blocking issues then suggestions — the steward's review_issues detail (TaskWorkflow._escalate_review_issues)."""
         text = self.format_for_replan()
         if self.suggestions:
-            text += '\n' + _format_issue_section('# Review Feedback — Suggestions\n', self.suggestions)
+            text += '\n' + format_issue_section('# Review Feedback — Suggestions\n', self.suggestions)
         return text
 
 
-def _format_issue_section(heading: str, issues: list[dict]) -> str:
+def _warn_off_contract_issues(reviewer_name: str, issues: tuple[dict, ...]) -> None:
+    deviations = check_issues(issues).deviations
+    if deviations:
+        logger.warning(
+            'review from %s carries %d deviation(s) from the reviewer issue contract',
+            reviewer_name, len(deviations),
+            extra={
+                'event': REVIEW_ISSUE_OFF_CONTRACT_FACT,
+                'reviewer': reviewer_name,
+                'deviations': [d.describe() for d in deviations],
+            },
+        )
+
+
+def format_issue_section(heading: str, issues: Iterable[Mapping[str, Any]], *, issue_level: int = 2) -> str:
+    """*heading*, then each review issue under a level-*issue_level* heading: reviewer, category, kind, location, issue and suggested fix."""
+    issue_heading = '#' * issue_level
     lines = [heading]
     for issue in issues:
         reviewer = issue.get('reviewer', 'unknown')
@@ -324,7 +1235,12 @@ def _format_issue_section(heading: str, issues: list[dict]) -> str:
         category = issue.get('category', '')
         description = issue.get('description', '')
         fix = issue.get('suggested_fix', '')
-        lines.append(f'## [{reviewer}] {category}')
+        reading = issue_kind_of(issue)
+        lines.append(f'{issue_heading} [{reviewer}] {category}')
+        lines.append(
+            f'**Kind:** {reading.kind}'
+            + (f' (read fail-closed: kind {reading.flag})' if reading.flagged else '')
+        )
         if location:
             lines.append(f'**Location:** {location}')
         lines.append(f'**Issue:** {description}')
@@ -334,49 +1250,220 @@ def _format_issue_section(heading: str, issues: list[dict]) -> str:
     return '\n'.join(lines)
 
 
-class TaskArtifacts:
-    """Manages .task/ directory in a worktree."""
+def _replace_with_symlink(link: Path, target: Path) -> None:
+    if link.is_dir() and not link.is_symlink():
+        shutil.rmtree(link)
+    else:
+        link.unlink(missing_ok=True)
+    os.symlink(target, link)
 
-    def __init__(self, worktree: Path, meta_root: Path | None = None):
+
+def _regular_file_occupant(lane: Path, plan: Path) -> LanePlanOccupant | None:
+    """Fingerprint *lane* when it is a readable regular file rather than a link, else None."""
+    if lane.is_symlink() or not lane.is_file():
+        return None
+    try:
+        content = lane.read_bytes()
+        matches_plan = plan.is_file() and plan.read_bytes() == content
+    except OSError:
+        return None
+    return LanePlanOccupant(len(content), hashlib.sha256(content).hexdigest(), matches_plan)
+
+
+def _is_nonempty_file(path: Path) -> bool:
+    """Whether *path*, followed through any symlink, is a regular file of at least one byte."""
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(status.st_mode) and status.st_size > 0
+
+
+_CACHEABLE_VERDICTS = frozenset({'PASS', 'suggestions_only'})
+
+
+def verdict_minted_under(
+    record: object, reviewer_fingerprint: str | None,
+) -> TypeGuard[dict[str, Any]]:
+    """Whether a cached verdict *record* (``TaskArtifacts.get_cached_verdict``) is a
+    passing verdict minted under *reviewer_fingerprint*, the only proof that today's
+    reviewers passed that tree. An unknown fingerprint (``None``) never matches, so the
+    caller re-reviews.
+    """
+    return (
+        reviewer_fingerprint is not None
+        and isinstance(record, dict)
+        and record.get('verdict') in _CACHEABLE_VERDICTS
+        and recorded_reviewer_fingerprint(record) == reviewer_fingerprint
+    )
+
+
+def recorded_reviewer_fingerprint(record: object) -> str | None:
+    """The reviewer fingerprint a cached verdict *record* was minted under, if any."""
+    if not isinstance(record, dict):
+        return None
+    fingerprint = record.get('reviewer_fingerprint')
+    return fingerprint if isinstance(fingerprint, str) else None
+
+
+def _zero_lifetime_counters(state: dict[str, Any]) -> None:
+    for key in _LIFETIME_COUNTER_KEYS:
+        state[key] = 0
+
+
+class TaskArtifacts:
+    """A task's artifacts, each resolved to its root through ``ARTIFACT_ROOTS``."""
+
+    def __init__(
+        self,
+        worktree: Path,
+        meta_root: Path | None = None,
+        task_root: Path | None = None,
+    ):
         """
         Args:
             worktree: The task's git worktree.
-            meta_root: Optional `.task-meta` root (see ``meta_root_for``).
-                When omitted (``None``), ``self.root`` falls back to the
-                legacy ``<worktree>/.task`` path and this class behaves
-                byte-identically to before this argument existed. When
-                supplied, all reads and writes target ``meta_root`` only —
-                the legacy path is never consulted.
+            meta_root: The LANE root (see ``meta_root_for``). ``None`` means
+                the legacy ``<worktree>/.task``.
+            task_root: The TASK root (see ``task_root_for``). ``None`` means
+                the lane root, so omitting it keeps one single root for
+                every artifact. Production dual-root construction goes
+                through ``for_task``.
         """
         self.worktree = worktree
-        self.root = meta_root if meta_root is not None else worktree / '.task'
+        self._lane_root = meta_root if meta_root is not None else worktree / '.task'
+        self._task_root = task_root if task_root is not None else self._lane_root
+
+    @classmethod
+    def for_task(cls, worktree: Path, task_id: str) -> TaskArtifacts:
+        """Both roots of *task_id* dispatched into *worktree*.
+
+        Raises:
+            ValueError: *task_id* fails ``_validate_task_id``.
+        """
+        base = worktree.parent
+        return cls(worktree, cls.meta_root_for(base, worktree.name), cls.task_root_for(base, task_id))
+
+    @property
+    def lane_root(self) -> Path:
+        return self._lane_root
+
+    @property
+    def task_root(self) -> Path:
+        return self._task_root
+
+    def _root_for(self, key: str) -> Path:
+        owner = ARTIFACT_ROOTS.get(key)
+        if owner is None:
+            raise ValueError(
+                f'unknown task artifact {key!r}: known keys are {sorted(ARTIFACT_ROOTS)}'
+            )
+        return self._task_root if owner is ArtifactRoot.TASK else self._lane_root
+
+    def artifact_path(self, name: str) -> Path:
+        """Where artifact *name* (``'plan.json'``, ``'reviews/merge.json'``)
+        lives, routed on its first path component.
+
+        Raises:
+            ValueError: that component is not a key of ``ARTIFACT_ROOTS``.
+        """
+        return self._root_for(Path(name).parts[0]) / name
+
+    @property
+    def review_archives_root(self) -> Path:
+        """The directory holding every ``reviews-<label>`` archive."""
+        return self._root_for(_REVIEW_ARCHIVE_FAMILY)
+
+    def review_archive_dir(self, label: str) -> Path:
+        """The archive of one review round, e.g. ``label='amend-1'``."""
+        return self.review_archives_root / f'{_REVIEW_ARCHIVE_PREFIX}{label}'
+
+    def review_archive_dirs(self) -> tuple[Path, ...]:
+        """Every ``reviews-<label>`` archive directly under ``review_archives_root``, sorted."""
+        root = self.review_archives_root
+        if not root.is_dir():
+            return ()
+        return tuple(sorted(p for p in root.glob(f'{_REVIEW_ARCHIVE_PREFIX}*') if p.is_dir()))
+
+    def retired_review_dir(self, parking_name: str) -> Path:
+        """Where the round archives of the lineage parked as *parking_name* were retired to."""
+        return self._root_for(_RETIRED_REVIEWS_DIR) / _RETIRED_REVIEWS_DIR / parking_name
+
+    def zero_output_evidence_path(
+        self, iteration: int, *, phase: ZeroOutputEvidencePhase = ZeroOutputEvidencePhase.EXECUTE
+    ) -> Path:
+        name = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase=phase.value, n=iteration)
+        return self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / name
+
+    def zero_output_evidence_glob(self) -> str:
+        """Every phase's and iteration's ``zero_output_evidence_path``, as one glob, for operator-facing text."""
+        name = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='', n='*')
+        return str(self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / name)
+
+    def read_title(self) -> str | None:
+        """metadata.json's title, else plan.json's; None unless a non-blank str."""
+        for name in ('metadata.json', 'plan.json'):
+            data = self._read_json_object(name)
+            title = data.get('title') if data is not None else None
+            if isinstance(title, str) and title.strip():
+                return title
+        return None
 
     @staticmethod
     def meta_root_for(worktree_base: Path, worktree_name: str) -> Path:
-        """Derive the `.task-meta` root for a worktree — the single owner of
-        this path shape (PRD `.task-meta path-derivation contract`,
-        worktree-lane-lifecycle W11-β).
+        """Derive the LANE (per-dispatch) `.task-meta` root for a worktree —
+        the single owner of this path shape. Its task-lifetime counterpart is
+        ``task_root_for`` (PRD ``plans/task-meta-task-keying-prd.md``
+        §Path-derivation contract).
 
         Returns ``<worktree_base>/.task-meta/<worktree_name>`` — a SIBLING
         of the worktree itself (``<worktree_base>/<worktree_name>``), not
-        nested inside it like the legacy ``<worktree>/.task``.  Callers
-        (γ/ε1/ε2/δ) must call this instead of joining ``'.task'`` (or
-        ``'.task-meta'``) by hand.
+        nested inside it like the legacy ``<worktree>/.task``. Callers must
+        call this instead of joining ``'.task'`` (or ``'.task-meta'``) by
+        hand.
 
-        Lane-reuse note for whichever of γ/ε1/ε2/δ first constructs
-        ``TaskArtifacts`` with a real ``meta_root``: because this path lives
-        OUTSIDE the worktree, it survives a worktree reset/``git clean`` that
-        would wipe a legacy ``<worktree>/.task``. With a pooled/reused lane
-        (e.g. the ``_lane-0``-style names used in this module's tests), a new
-        task assigned a previously-used lane name could otherwise see the
-        PRIOR task's leftover ``.task-meta/<name>`` artifacts directly (a
-        stale ``blocking_dependency``/``already_done``/``false_premise``
-        report). Nothing in β triggers this today (no caller passes
-        ``meta_root`` yet); the first caller that does so for a pooled lane
-        is responsible for clearing/re-initializing ``.task-meta/<name>`` on
+        Because this path lives OUTSIDE the worktree, it survives a worktree
+        reset/``git clean``; a pooled lane reused by a new task can therefore
+        hold the PRIOR dispatch's lane-keyed exits until they are cleared on
         lane acquisition. See ``plans/worktree-lane-lifecycle-prd.md``.
         """
         return worktree_base / TASK_META_DIRNAME / worktree_name
+
+    @staticmethod
+    def task_root_for(worktree_base: Path, task_id: str) -> Path:
+        """Derive the TASK-lifetime `.task-meta` root: the single owner of the
+        ``<worktree_base>/.task-meta/task-<task_id>`` shape that holds the
+        artifacts which follow a task across lanes (PRD
+        ``plans/task-meta-task-keying-prd.md`` §Path-derivation contract).
+
+        Raises:
+            ValueError: *task_id* fails ``_validate_task_id``.
+        """
+        _validate_task_id(task_id)
+        return worktree_base / TASK_META_DIRNAME / f'{_TASK_ROOT_PREFIX}{task_id}'
+
+    @staticmethod
+    def task_roots(worktree_base: Path) -> dict[str, Path]:
+        """Existing TASK roots by task id: the inverse of ``task_root_for``.
+
+        Raises:
+            OSError: ``.task-meta`` exists but cannot be listed. A missing one
+                is ``{}``.
+        """
+        try:
+            entries = list(os.scandir(worktree_base / TASK_META_DIRNAME))
+        except FileNotFoundError:
+            return {}
+        roots: dict[str, Path] = {}
+        for entry in entries:
+            task_id = entry.name.removeprefix(_TASK_ROOT_PREFIX)
+            if (
+                entry.name.startswith(_TASK_ROOT_PREFIX)
+                and _VALID_TASK_ID_RE.fullmatch(task_id)
+                and entry.is_dir(follow_symlinks=False)
+            ):
+                roots[task_id] = Path(entry.path)
+        return dict(sorted(roots.items()))
 
     @staticmethod
     def read_lane_task_id(meta_root: Path) -> str | None:
@@ -411,14 +1498,15 @@ class TaskArtifacts:
         task_description: str,
         base_commit: str | None = None,
     ) -> None:
-        """Create .task/ with initial metadata.json.
+        """Create both roots, the reviews/ and verdicts/ dirs, and metadata.json.
 
-        IMPORTANT: This method is safe to call when .task/ already exists
+        IMPORTANT: This method is safe to call when the roots already exist
         (e.g. inherited from a contaminated main).
         """
-        self.root.mkdir(parents=True, exist_ok=True)
-        (self.root / 'reviews').mkdir(exist_ok=True)
-        (self.root / 'verdicts').mkdir(exist_ok=True)
+        self.lane_root.mkdir(parents=True, exist_ok=True)
+        self._task_root.mkdir(parents=True, exist_ok=True)
+        self.artifact_path('reviews').mkdir(exist_ok=True)
+        self.artifact_path('verdicts').mkdir(exist_ok=True)
 
         metadata = {
             'task_id': task_id,
@@ -428,11 +1516,11 @@ class TaskArtifacts:
         }
         if base_commit:
             metadata['base_commit'] = base_commit
-        self._write_json(self.root / 'metadata.json', metadata)
+        self._write_json('metadata.json', metadata)
 
     def read_base_commit(self) -> str | None:
         """Read the base commit SHA stored at init time."""
-        meta_path = self._read_path('metadata.json')
+        meta_path = self.artifact_path('metadata.json')
         if not meta_path.exists():
             return None
         metadata = json.loads(meta_path.read_text())
@@ -452,12 +1540,12 @@ class TaskArtifacts:
 
     def update_base_commit(self, new_base: str) -> None:
         """Update the base_commit in metadata.json after a rebase."""
-        meta_path = self._read_path('metadata.json')
+        meta_path = self.artifact_path('metadata.json')
         if not meta_path.exists():
             return
         metadata = json.loads(meta_path.read_text())
         metadata['base_commit'] = new_base
-        self._write_json(self.root / 'metadata.json', metadata)
+        self._write_json('metadata.json', metadata)
 
     @contextmanager
     def plan_mutex(self) -> Iterator[None]:
@@ -476,74 +1564,92 @@ class TaskArtifacts:
         workflow in the orchestrator stalls. Keep critical sections short, and
         never hold one across a subprocess the plan does not depend on.
         """
-        lock_path = self._plan_mutex_path()
+        with self._artifact_mutex('plan.json'):
+            yield
+
+    @contextmanager
+    def _artifact_mutex(self, name: str) -> Iterator[None]:
+        """The cross-process lock for a read-modify-write of artifact *name*.
+
+        The policy :meth:`plan_mutex` documents, for any artifact: keyed on
+        the RESOLVED path, and no lock once the root is gone.
+        """
+        lock_path = self._artifact_mutex_path(name)
         if lock_path is None:
             yield
             return
         with file_mutex.exclusive(lock_path, timeout=PLAN_MUTEX_TIMEOUT_SECS):
             yield
 
-    def _plan_mutex_path(self) -> Path | None:
-        lock_path = Path(os.path.realpath(self.root / 'plan.json')).with_name('plan.json.mutex')
+    def _artifact_mutex_path(self, name: str) -> Path | None:
+        lock_path = Path(os.path.realpath(self.artifact_path(name))).with_name(f'{name}.mutex')
         return lock_path if lock_path.parent.is_dir() else None
 
-    def write_plan(self, plan: dict, *, mutex_held: bool = False) -> None:
-        """Write .task/plan.json — the structured plan.
+    def write_plan_model(self, plan: Plan, *, mutex_held: bool = False) -> Plan:
+        """Write .task/plan.json, stamped with the current schema version: its only writer.
+
+        Returns the Plan as written, which is *plan* at the current schema version.
 
         A bare overwrite holds ``plan_mutex()`` for the write alone. The write
         that ends a read-modify-write passes ``mutex_held=True``, a claim that
         is VERIFIED: if the calling thread does not hold the mutex it raises
         :class:`PlanMutexNotHeld` and writes nothing.
         """
+        written = _at_current_schema(plan)
+        with nullcontext() if mutex_held else self.plan_mutex():
+            lock_path = self._artifact_mutex_path('plan.json')
+            if lock_path is not None and not file_mutex.held(lock_path):
+                raise PlanMutexNotHeld(
+                    f'{self.artifact_path("plan.json")} reached its write without {lock_path} held: '
+                    'run the whole read-modify-write inside plan_mutex()'
+                )
+            self._write_json('plan.json', written.to_json())
+        return written
+
+    def write_plan(self, plan: dict, *, mutex_held: bool = False) -> None:
+        """The dict adapter over :meth:`write_plan_model`; also stamps the schema version on *plan* itself."""
         plan['_schema_version'] = PLAN_SCHEMA_VERSION
-        if mutex_held:
-            self._write_held_plan(plan)
-            return
-        with self.plan_mutex():
-            self._write_held_plan(plan)
+        self.write_plan_model(Plan.from_json(plan), mutex_held=mutex_held)
 
-    def _write_held_plan(self, plan: dict) -> None:
-        lock_path = self._plan_mutex_path()
-        if lock_path is not None and not file_mutex.held(lock_path):
-            raise PlanMutexNotHeld(
-                f'{self.root / "plan.json"} reached its write without {lock_path} held: '
-                'run the whole read-modify-write inside plan_mutex()'
-            )
-        self._write_json(self.root / 'plan.json', plan)
+    def ensure_lane_symlinks(self) -> None:
+        """Expose each ``LANE_SYMLINKED_ARTIFACTS`` name in the lane ``.task/``.
 
-    def ensure_lane_plan_symlink(self) -> None:
-        """Single-source plan.json onto the durable meta-root copy.
+        Makes ``<worktree>/.task/<name>`` an ABSOLUTE symlink to
+        ``artifact_path(<name>)``, so an agent reading or appending through the
+        lane path reaches the durable file and the lane copy can never diverge
+        from it (the esc-5205-9 stale trap: steps appended to a regular-FILE
+        lane plan that ``mark_step_done`` then rejected).
 
-        Makes the lane copy ``<worktree>/.task/plan.json`` an ABSOLUTE symlink
-        to ``self.root / 'plan.json'`` (the durable meta-root plan). Any
-        residual reader of the lane path then transparently resolves to the
-        meta-root file, so the lane copy can never diverge from the meta-root —
-        the esc-5205-9 stale trap (a remediation agent appended steps to a
-        regular-FILE lane copy that ``mark_step_done`` then rejected) becomes
-        impossible because the lane path IS the meta-root file.
-
-        Idempotent and recreated each dispatch: replaces a pre-existing regular
-        file, a stale/broken symlink, or a pathological stray directory. No-op
-        in legacy ``meta_root=None`` mode, where the lane path already IS the
-        durable copy (``self.root == <worktree>/.task``) so a self-referential
-        symlink would be broken/nonsensical.
+        Idempotent and recreated each dispatch: replaces a regular file, a
+        stale or broken symlink, or a stray directory. Skips a name whose
+        durable path already IS the lane path (legacy single-root mode), where
+        a self-referential symlink would be broken.
         """
-        if self.root == self.worktree / '.task':
-            # Legacy meta_root=None mode: the lane path already IS the durable
-            # copy — a self-referential symlink would be broken/nonsensical.
-            return
-        lane_task = self.worktree / '.task'
-        # meta_root mode's init() never creates <worktree>/.task, so make it.
-        lane_task.mkdir(parents=True, exist_ok=True)
-        lane_plan = lane_task / 'plan.json'
-        # Clear any occupant: a regular file (the esc-5205-9 stale trap), a
-        # stale/broken symlink, or the pathological stray directory.
-        if lane_plan.is_symlink() or lane_plan.exists():
-            if lane_plan.is_dir() and not lane_plan.is_symlink():
-                shutil.rmtree(lane_plan)
-            else:
-                lane_plan.unlink(missing_ok=True)
-        os.symlink(self.root / 'plan.json', lane_plan)
+        (self.worktree / '.task').mkdir(parents=True, exist_ok=True)
+        for name in LANE_SYMLINKED_ARTIFACTS:
+            link = self._lane_link(name)
+            if link is not None:
+                _replace_with_symlink(link, self.artifact_path(name))
+
+    def _lane_link(self, name: str) -> Path | None:
+        """``<worktree>/.task/<name>``, or None where that path IS ``artifact_path(name)`` (legacy single-root)."""
+        lane = self.worktree / '.task' / name
+        return None if lane == self.artifact_path(name) else lane
+
+    def lane_plan_fault(self) -> LanePlanFault | None:
+        """Why the agent-facing ``.task/plan.json`` does not read this task's non-empty plan, else None; changes nothing."""
+        plan = self.artifact_path('plan.json')
+        lane = self._lane_link('plan.json') or plan
+        resolved = Path(os.path.realpath(lane))
+        if lane != plan and not lane.is_symlink():
+            return LanePlanFault(
+                LanePlanFaultKind.NOT_A_LINK, lane, resolved, plan, _regular_file_occupant(lane, plan),
+            )
+        if resolved != Path(os.path.realpath(plan)):
+            return LanePlanFault(LanePlanFaultKind.WRONG_TARGET, lane, resolved, plan)
+        if not _is_nonempty_file(lane):
+            return LanePlanFault(LanePlanFaultKind.EMPTY, lane, resolved, plan)
+        return None
 
     def write_blocking_dependency(
         self,
@@ -565,13 +1671,13 @@ class TaskArtifacts:
             'main_sha_at_report': main_sha_at_report,
             'reported_at': datetime.now(UTC).isoformat(),
         }
-        self._write_json(self.root / 'blocking_dependency.json', data)
+        self._write_json('blocking_dependency.json', data)
 
     def read_blocking_dependency(self) -> dict | None:
         """Return the parsed ``.task/blocking_dependency.json`` artifact if
         present, else ``None``.
         """
-        path = self._read_path('blocking_dependency.json')
+        path = self.artifact_path('blocking_dependency.json')
         if not path.exists():
             return None
         return json.loads(path.read_text())
@@ -584,6 +1690,76 @@ class TaskArtifacts:
         subsequent architect invocation does not see a stale report.
         """
         self._clear_path('blocking_dependency.json')
+
+    def write_scope_request(self, request: ScopeRequest) -> int:
+        """Record a writer agent's request to add an existing file to its scope.
+
+        One entry per path: a repeat replaces the earlier entry and moves to
+        the end. Returns how many requests are now pending. The plan-tools
+        server runs concurrent tool calls on threads, so the read-modify-write
+        holds its :meth:`_artifact_mutex`. The workflow applies and removes
+        them at each writer boundary
+        (``workflow.py::TaskWorkflow._apply_scope_requests``).
+        """
+        with self._artifact_mutex('scope_requests.json'):
+            kept = [r for r in self.read_scope_requests() if r.path != request.path]
+            entries = [r.to_mapping() for r in (*kept, request)]
+            self._write_json('scope_requests.json', {'requests': entries})
+            return len(entries)
+
+    def read_scope_requests(self) -> tuple[ScopeRequest, ...]:
+        """The recorded scope requests in write order; each invalid entry is dropped with a warning."""
+        data = self._read_json_object('scope_requests.json') or {}
+        entries = data.get('requests', [])
+        if not isinstance(entries, list):
+            logger.warning('Malformed scope_requests.json: requests is %r', entries)
+            return ()
+        requests: list[ScopeRequest] = []
+        for entry in entries:
+            try:
+                requests.append(ScopeRequest.from_mapping(entry))
+            except InvalidScopeRequest as exc:
+                logger.warning('Dropping scope request %r from scope_requests.json: %s', entry, exc)
+        return tuple(requests)
+
+    def clear_scope_requests(self, applied: Iterable[ScopeRequest]) -> None:
+        """Remove the *applied* requests, keeping any filed since they were read.
+
+        The artifact goes once nothing is left in it.
+        """
+        done = set(applied)
+        with self._artifact_mutex('scope_requests.json'):
+            remaining = [r for r in self.read_scope_requests() if r not in done]
+            if remaining:
+                self._write_json(
+                    'scope_requests.json', {'requests': [r.to_mapping() for r in remaining]},
+                )
+            else:
+                self._clear_path('scope_requests.json')
+
+    def read_scope_drift_brief(self) -> ScopeDriftReport | None:
+        """The scope-drift report no writer session has received yet, or None.
+
+        TASK-rooted, so a brief outlives the dispatch that recorded it: a
+        requeue or restart before the next writer session still briefs it.
+        Only the workflow writes it, and reads it once per dispatch
+        (``workflow.py::TaskWorkflow._hold_scope_drift_brief``). A malformed
+        file reads as None with a warning.
+        """
+        data = self._read_json_object('scope_drift_brief.json')
+        if data is None:
+            return None
+        try:
+            return ScopeDriftReport.from_event_data(data)
+        except ValueError as exc:
+            logger.warning('Ignoring malformed scope_drift_brief.json: %s', exc)
+            return None
+
+    def write_scope_drift_brief(self, report: ScopeDriftReport) -> None:
+        self._write_json('scope_drift_brief.json', report.event_data())
+
+    def clear_scope_drift_brief(self) -> None:
+        self._clear_path('scope_drift_brief.json')
 
     # ──────────────────────────────────────────────────────────────────
     # Architect task-rejection artifacts (paired with plan-tools MCP)
@@ -606,13 +1782,13 @@ class TaskArtifacts:
             'evidence': evidence,
             'reported_at': datetime.now(UTC).isoformat(),
         }
-        self._write_json(self.root / 'already_done.json', data)
+        self._write_json('already_done.json', data)
 
     def read_already_done(self) -> dict | None:
         """Return the parsed ``.task/already_done.json`` artifact if present,
         else ``None``.
         """
-        path = self._read_path('already_done.json')
+        path = self.artifact_path('already_done.json')
         if not path.exists():
             return None
         return json.loads(path.read_text())
@@ -637,13 +1813,13 @@ class TaskArtifacts:
             'evidence': evidence,
             'reported_at': datetime.now(UTC).isoformat(),
         }
-        self._write_json(self.root / 'ready_to_merge.json', data)
+        self._write_json('ready_to_merge.json', data)
 
     def read_ready_to_merge(self) -> dict | None:
         """Return the parsed ``.task/ready_to_merge.json`` artifact if
         present, else ``None``.
         """
-        path = self._read_path('ready_to_merge.json')
+        path = self.artifact_path('ready_to_merge.json')
         if not path.exists():
             return None
         return json.loads(path.read_text())
@@ -665,13 +1841,13 @@ class TaskArtifacts:
             'evidence': evidence,
             'reported_at': datetime.now(UTC).isoformat(),
         }
-        self._write_json(self.root / 'unactionable_task.json', data)
+        self._write_json('unactionable_task.json', data)
 
     def read_unactionable_task(self) -> dict | None:
         """Return the parsed ``.task/unactionable_task.json`` artifact if
         present, else ``None``.
         """
-        path = self._read_path('unactionable_task.json')
+        path = self.artifact_path('unactionable_task.json')
         if not path.exists():
             return None
         return json.loads(path.read_text())
@@ -700,13 +1876,13 @@ class TaskArtifacts:
             'proposed_resolution': proposed_resolution,
             'reported_at': datetime.now(UTC).isoformat(),
         }
-        self._write_json(self.root / 'false_premise.json', data)
+        self._write_json('false_premise.json', data)
 
     def read_false_premise(self) -> dict | None:
         """Return the parsed ``.task/false_premise.json`` artifact if present,
         else ``None``.
         """
-        path = self._read_path('false_premise.json')
+        path = self.artifact_path('false_premise.json')
         if not path.exists():
             return None
         return json.loads(path.read_text())
@@ -763,20 +1939,24 @@ class TaskArtifacts:
 
         Read-modify-write of ``review_state.json`` that preserves the
         lifetime counters and any other recorded verdicts.  Only PASS /
-        suggestions_only verdicts are ever recorded by the caller — a
-        cache hit therefore unconditionally short-circuits REVIEW to DONE.
+        suggestions_only verdicts are recorded (any other raises
+        ``ValueError``), and :func:`verdict_minted_under` honours only those,
+        so a cache hit is always proof of a passing review.
 
         ``reviewer_fingerprint`` (optional) captures the identity of the
         review inputs — the active reviewer roster and their resolved
-        models — at the moment the verdict was minted.  The cache reader
-        (``workflow._execute_verify_review_loop``) only honours a hit when
-        this fingerprint still matches, so a reviewer-roster or per-role
-        model-config change forces a fresh review even on a byte-identical
-        committed tree (task 2749 amendment).  ``None`` is stored when the
-        caller could not compute a fingerprint; such a record can never
-        satisfy the reader's positive-match requirement, so it fails safe
+        config — at the moment the verdict was minted.  Readers honour a hit
+        only through :func:`verdict_minted_under`, so a reviewer-config
+        change forces a fresh review even on a byte-identical committed tree
+        (task 2749 amendment).  ``None`` is stored when the caller could not
+        compute a fingerprint; such a record never matches, so it fails safe
         to a full review rather than a stale skip.
         """
+        if verdict not in _CACHEABLE_VERDICTS:
+            raise ValueError(
+                f'only a passing review verdict is cacheable, got {verdict!r} '
+                f'(cacheable: {sorted(_CACHEABLE_VERDICTS)})'
+            )
         state = self.read_review_state()
         state['verdicts'][tree_hash] = {
             'verdict': verdict,
@@ -784,7 +1964,7 @@ class TaskArtifacts:
             'reviewer_fingerprint': reviewer_fingerprint,
             'ts': datetime.now(UTC).isoformat(),
         }
-        self._write_json(self.root / 'review_state.json', state)
+        self._write_json('review_state.json', state)
 
     def get_cached_verdict(self, tree_hash: str) -> dict | None:
         """Return the recorded verdict record for ``tree_hash``, else ``None``."""
@@ -804,27 +1984,38 @@ class TaskArtifacts:
         except (TypeError, ValueError):
             return 0
 
+    def get_defect_plan_repairs_total(self) -> int:
+        """Return the persisted task-lifetime defect plan-repair count (0 default)."""
+        try:
+            return int(self.read_review_state().get('defect_plan_repairs_total', 0))
+        except (TypeError, ValueError):
+            return 0
+
     def set_review_counters(
         self,
         *,
         amendment_rounds_total: int | None = None,
         review_cycles_total: int | None = None,
+        defect_plan_repairs_total: int | None = None,
     ) -> None:
         """Persist the task-lifetime review counters (read-modify-write).
 
         Updates only the provided keys, preserving the verdicts map and the
-        other counter, so ``max_amendment_rounds`` / ``max_review_cycles``
-        can bound the whole task lifetime rather than each dispatch.
+        other counters, so ``max_amendment_rounds`` / ``max_review_cycles`` /
+        ``defect_tests.max_plan_repairs`` bound the whole task lifetime rather
+        than each dispatch.
         """
         state = self.read_review_state()
         if amendment_rounds_total is not None:
             state['amendment_rounds_total'] = int(amendment_rounds_total)
         if review_cycles_total is not None:
             state['review_cycles_total'] = int(review_cycles_total)
-        self._write_json(self.root / 'review_state.json', state)
+        if defect_plan_repairs_total is not None:
+            state['defect_plan_repairs_total'] = int(defect_plan_repairs_total)
+        self._write_json('review_state.json', state)
 
     def clear_review_counters(self) -> None:
-        """Reset the task-lifetime amendment/review counters to zero.
+        """Reset the task-lifetime amendment, review and defect plan-repair counters to zero.
 
         The operator/resume-path reset hook (task 2749 amendment).  The
         lifetime counters intentionally survive re-dispatches so restart
@@ -835,10 +2026,14 @@ class TaskArtifacts:
         re-pend: on the next blocking review the seeded local is already at
         the cap, so the loop re-escalates WITHOUT attempting a replan.
 
-        Deliberately NOT auto-cleared on re-dispatch — the loop cannot tell
-        churn (must keep the counters) from a legitimate operator re-pend
-        (should reset them) without an out-of-band signal, so granting a
-        fresh allowance is an EXPLICIT operator action, never inferred.
+        Deliberately NOT auto-cleared on an ordinary re-dispatch — the loop
+        cannot tell churn (must keep the counters) from a legitimate operator
+        re-pend (should reset them) without an out-of-band signal, so granting
+        a fresh allowance is an EXPLICIT operator action, never inferred. The
+        one such signal is a branch-swapping quarantine, which ends the
+        reviewed branch's lineage:
+        ``orchestrator/src/orchestrator/review_lineage.py::retire_quarantined_lineages``
+        retires the counters through :meth:`record_retired_lineage`.
         When an operator resolves the review escalation and re-pends the
         task to make replan progress, call this hook (e.g. from the
         resume/re-pend path, or manually against the ``.task-meta/<name>/``
@@ -846,15 +2041,55 @@ class TaskArtifacts:
         left intact — a genuine re-pend that changed the tree misses it
         anyway, and an unchanged tree with an unchanged config legitimately
         still skips.
+
+        The ``defect_tests.max_plan_repairs`` allowance resets with the other
+        two: an operator re-pend is the one explicit grant of a fresh task
+        lifetime, and a re-pended task whose plan the I5 gate refused would
+        otherwise block again without a repair pass. The quarantine retires
+        it too, because the fresh branch is planned afresh.
         """
         state = self.read_review_state()
-        state['amendment_rounds_total'] = 0
-        state['review_cycles_total'] = 0
-        self._write_json(self.root / 'review_state.json', state)
+        _zero_lifetime_counters(state)
+        self._write_json('review_state.json', state)
 
-    def _read_path(self, name: str) -> Path:
-        """Resolve *name* under ``self.root``."""
-        return self.root / name
+    def record_retired_lineage(self, record: Mapping[str, Any], *, zero_counters: bool) -> None:
+        """Append *record* to ``retired_lineages`` and, when *zero_counters*, zero every lifetime counter, in one write.
+
+        The verdict cache is preserved. A non-list ``retired_lineages`` is
+        replaced.
+        """
+        state = self.read_review_state()
+        if zero_counters:
+            _zero_lifetime_counters(state)
+        existing = state.get(_RETIRED_LINEAGES_KEY)
+        state[_RETIRED_LINEAGES_KEY] = [*(existing if isinstance(existing, list) else []), dict(record)]
+        self._write_json('review_state.json', state)
+
+    def retired_review_records(self) -> tuple[dict, ...]:
+        """The ``retired_lineages`` entries that are dicts; () when absent or malformed."""
+        records = self.read_review_state().get(_RETIRED_LINEAGES_KEY)
+        if not isinstance(records, list):
+            return ()
+        return tuple(record for record in records if isinstance(record, dict))
+
+    def read_deferred_suggestions(self) -> list[dict]:
+        """The queued review-suggestion records, oldest first; [] when absent or malformed.
+
+        The records are opaque here: their schema is owned by
+        ``orchestrator/src/orchestrator/review_suggestions/deferral.py::DeferredSuggestion``.
+        """
+        data = self._read_json_object('deferred_suggestions.json')
+        entries = data.get('entries') if data is not None else None
+        if not isinstance(entries, list):
+            return []
+        return [entry for entry in entries if isinstance(entry, dict)]
+
+    def append_deferred_suggestions(self, records: Sequence[Mapping[str, Any]]) -> None:
+        entries = [*self.read_deferred_suggestions(), *(dict(record) for record in records)]
+        self._write_json('deferred_suggestions.json', {'entries': entries})
+
+    def clear_deferred_suggestions(self) -> None:
+        self._clear_path('deferred_suggestions.json')
 
     def _read_json_object(self, name: str) -> dict | None:
         """The single fail-safe read seam for the whole-file JSON-object
@@ -864,7 +2099,7 @@ class TaskArtifacts:
         non-object file, logging a warning for every case except absent.
         Decodes as UTF-8 to match ``shared.safe_io.atomic_write_text``.
         """
-        path = self._read_path(name)
+        path = self.artifact_path(name)
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -878,28 +2113,58 @@ class TaskArtifacts:
         return data
 
     def _clear_path(self, name: str) -> None:
-        """Remove *name* from ``self.root`` if present."""
-        (self.root / name).unlink(missing_ok=True)
+        """Remove artifact *name* if present."""
+        self.artifact_path(name).unlink(missing_ok=True)
 
     def read_plan(self) -> dict:
         """Read current plan state, auto-normalizing malformed shapes."""
-        plan, modified = self._read_normalized_plan()
-        if not modified:
-            return plan
-        with self.plan_mutex():
-            plan, modified = self._read_normalized_plan()
-            if modified:
-                logger.warning(
-                    'Plan normalization applied — writing corrected plan to %s',
-                    self.root / 'plan.json',
-                )
-                self._write_held_plan(plan)
-        return plan
+        plan = self.read_plan_model()
+        return plan.to_json() if plan is not None else {}
 
-    def _read_normalized_plan(self) -> tuple[dict, bool]:
-        plan_path = self._read_path('plan.json')
+    def peek_plan(self) -> dict:
+        """Return the plan exactly as :meth:`read_plan` would, but never repair it on disk."""
+        plan = self.peek_plan_model()
+        return plan.to_json() if plan is not None else {}
+
+    def read_plan_model(self) -> Plan | None:
+        """The plan, None iff plan.json is absent; a malformed shape is repaired on disk and returned as written."""
+        document, modified = self._read_normalized_plan()
+        if modified:
+            with self.plan_mutex():
+                document, modified = self._read_normalized_plan()
+                if modified and document is not None:
+                    logger.warning(
+                        'Plan normalization applied — writing corrected plan to %s',
+                        self.artifact_path('plan.json'),
+                    )
+                    return self.write_plan_model(Plan.from_json(document), mutex_held=True)
+        return Plan.from_json(document) if document is not None else None
+
+    def reopen_plan(self) -> None:
+        """Clear the plan's confirmation, so only a fresh ``confirm_plan`` completes it again; a no-op without a plan."""
+        with self.plan_mutex():
+            document, _ = self._read_normalized_plan()
+            if document is not None:
+                self.write_plan_model(Plan.from_json(document).restructured(), mutex_held=True)
+
+    def peek_plan_model(self) -> Plan | None:
+        """The plan exactly as :meth:`read_plan_model` would return it, but never repaired on disk.
+
+        No ``plan_mutex`` is taken and nothing is written. For observers that
+        poll a live task's plan (such as
+        ``orchestrator/task_runtime.py::_read_task_entry``) and must not
+        rewrite it under the agent that owns it.
+        """
+        document, needs_repair = self._read_normalized_plan()
+        if document is None:
+            return None
+        plan = Plan.from_json(document)
+        return _at_current_schema(plan) if needs_repair else plan
+
+    def _read_normalized_plan(self) -> tuple[dict | None, bool]:
+        plan_path = self.artifact_path('plan.json')
         if not plan_path.exists():
-            return {}, False
+            return None, False
         return _normalize_plan(json.loads(plan_path.read_text()))
 
     def update_step_status(
@@ -923,7 +2188,7 @@ class TaskArtifacts:
                         item['status'] = status
                         if commit is not None:
                             item['commit'] = commit
-                        self._write_held_plan(plan)
+                        self.write_plan_model(Plan.from_json(plan), mutex_held=True)
                         return
 
         logger.warning(f'Step {step_id} not found in plan')
@@ -956,7 +2221,7 @@ class TaskArtifacts:
                             *(existing if isinstance(existing, list) else []),
                             record.to_dict(),
                         ]
-                        self.write_plan(plan, mutex_held=True)
+                        self.write_plan_model(Plan.from_json(plan), mutex_held=True)
                         return len(item['deviations'])
 
         logger.warning(f'Step {step_id} not found in plan')
@@ -1000,7 +2265,7 @@ class TaskArtifacts:
                         # with a different sha.
                         description = _COMMITTED_TAG_RE.sub('', item.get('description') or '')
                         item['description'] = f'{tag} {description}'
-                        self.write_plan(plan, mutex_held=True)
+                        self.write_plan_model(Plan.from_json(plan), mutex_held=True)
                         return True
 
         logger.warning(f'Step {step_id} not found in plan')
@@ -1026,44 +2291,107 @@ class TaskArtifacts:
                     completed.append(item)
         return completed
 
-    def append_iteration_log(self, entry: dict) -> None:
-        """Append to iterations.jsonl — one JSON object per line.
+    def append_iteration_entry(self, entry: IterationEntry) -> None:
+        """Append one orchestrator entry to iterations.jsonl as one JSON line.
 
-        A missing ``source`` is stamped ``'orchestrator'``; any source outside
-        :data:`ORCHESTRATOR_ITERATION_SOURCES` is refused before writing.
+        The line carries ``kind``, ``source``, ``is_work``, a UTC ``timestamp``
+        and the kind's fields; any ``timestamp`` on *entry* is replaced.
+        ``AgentAuthored`` is refused (INV-2): it is what the parser makes of a
+        line the orchestrator did not write, and writing one would claim
+        orchestrator provenance for it.
         """
-        entry.setdefault('source', 'orchestrator')
-        if not iteration_entry_written_by_orchestrator(entry):
-            raise ValueError(
-                f'iteration-log source must be one of '
-                f'{sorted(ORCHESTRATOR_ITERATION_SOURCES)}, got {entry["source"]!r}'
+        if isinstance(entry, AgentAuthored):
+            raise TypeError(
+                f'append_iteration_entry refuses kind {entry.kind!r} (AgentAuthored): '
+                'it stands for a line the orchestrator did not write, so the '
+                'orchestrator cannot write one'
             )
-        entry['timestamp'] = datetime.now(UTC).isoformat()
-        log_path = self.root / 'iterations.jsonl'
-        with open(log_path, 'a') as f:
-            f.write(json.dumps(entry) + '\n')
+        entry_fields = asdict(entry)
+        del entry_fields['is_work'], entry_fields['timestamp']
+        line = {
+            'kind': entry.kind,
+            'source': entry.source,
+            'is_work': entry.is_work,
+            'timestamp': datetime.now(UTC).isoformat(),
+            **entry_fields,
+        }
+        with open(self.artifact_path('iterations.jsonl'), 'a') as f:
+            f.write(json.dumps(line) + '\n')
 
-    def read_iteration_log(self) -> tuple[list[dict], list[str]]:
-        """Read all iteration log entries, skipping corrupted lines.
+    def read_iteration_entries(self) -> tuple[list[IterationEntry], list[str]]:
+        """Every iterations.jsonl line as a typed entry, and the lines that are not JSON.
 
-        Returns (entries, corrupted) where corrupted contains raw lines that
-        failed JSON parsing.
+        Each line is parsed once. A tagged orchestrator line becomes its kind,
+        with ``is_work`` derived again rather than read back. An untagged
+        orchestrator line (written before task 9178) is routed to its kind by
+        its ``agent``/``event`` labels. Anything else, including every line an
+        agent appended by hand, is ``AgentAuthored``. Lines that are not JSON
+        come back in the second list, in file order, and are not entries.
+
+        An orchestrator line that does not parse as its kind also reads as
+        ``AgentAuthored``, and is WARNED about the first time this process
+        reads it (``_WARNED_REJECTED_LINES``); later reads log it at DEBUG.
+        Each read logs its counts of legacy and rejected lines at DEBUG, and
+        the rejected count at WARNING when the read warned about a line.
         """
-        log_path = self._read_path('iterations.jsonl')
+        decoded, corrupted = self._decode_iteration_lines()
+        log_path = str(self.artifact_path('iterations.jsonl'))
+        entries: list[IterationEntry] = []
+        legacy = 0
+        rejected_count = 0
+        warned = 0
+        for raw in decoded:
+            try:
+                entry, was_legacy = _parse_iteration_line(raw)
+            except _OrchestratorLineRejected as rejected:
+                # Fails closed for work evidence, but never silently: an
+                # orchestrator line that does not parse is a writer/reader skew.
+                line = json.dumps(raw)
+                seen = (log_path, hashlib.sha256(line.encode()).hexdigest())
+                first_read = seen not in _WARNED_REJECTED_LINES
+                _WARNED_REJECTED_LINES.add(seen)
+                warned += first_read
+                logger.log(
+                    logging.WARNING if first_read else logging.DEBUG,
+                    'iterations.jsonl: %s orchestrator line of kind %r does not '
+                    'parse as its kind (%s); reading it as AgentAuthored: %s',
+                    'untagged legacy' if rejected.legacy else 'tagged',
+                    rejected.tag, rejected.reason, line[:200],
+                )
+                entry, was_legacy = AgentAuthored(raw=raw), False
+                rejected_count += 1
+            entries.append(entry)
+            legacy += was_legacy
+        if legacy:
+            logger.debug(
+                'iterations.jsonl: classified %d untagged legacy orchestrator '
+                'line(s) by their agent/event labels', legacy,
+            )
+        if rejected_count:
+            logger.log(
+                logging.WARNING if warned else logging.DEBUG,
+                'iterations.jsonl: %d orchestrator line(s) did not parse as '
+                'their kind and read as AgentAuthored', rejected_count,
+            )
+        return entries, corrupted
+
+    def _decode_iteration_lines(self) -> tuple[list[Any], list[str]]:
+        """JSON-decode each non-blank iterations.jsonl line; non-JSON lines are returned apart."""
+        log_path = self.artifact_path('iterations.jsonl')
         if not log_path.exists():
             return [], []
-        entries = []
-        corrupted = []
+        decoded: list[Any] = []
+        corrupted: list[str] = []
         for line in log_path.read_text().splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
-                entries.append(json.loads(line))
+                decoded.append(json.loads(line))
             except json.JSONDecodeError:
                 logger.warning('Skipping corrupted iteration log line: %s', line[:120])
                 corrupted.append(line)
-        return entries, corrupted
+        return decoded, corrupted
 
     def clear_iteration_log(self) -> None:
         """Remove ``iterations.jsonl`` if present.
@@ -1075,49 +2403,66 @@ class TaskArtifacts:
         self._clear_path('iterations.jsonl')
 
     def write_review(self, reviewer_name: str, review: dict) -> None:
-        """Write .task/reviews/{name}.json.
+        """Write ``reviews/{reviewer_name}.json``.
 
-        Best-effort: if the artifacts root has been removed (worktree gone
-        out-of-band), skip the write rather than raising — the review JSON
-        is a debugging aid, not load-bearing for workflow correctness. This
-        method assumes ``init()`` has already created ``self.root``:
-        reviews are a post-implementation workflow phase, so init() has
-        always run by the time a reviewer's output is written.
+        reviews/ is load-bearing: ``aggregate_reviews()`` is the review gate's
+        only input. A skipped write would leave an aggregation with no
+        blocking issues and no errors, which the gate reads as PASS, so a
+        vanished root raises instead. The root is never recreated.
+
+        Raises:
+            ReviewsRootMissing: the root holding reviews/ no longer exists.
         """
-        if not self.root.is_dir():
-            logger.info(
-                'TaskArtifacts: skipping write_review %r — root %s no longer exists',
-                reviewer_name, self.root,
-            )
-            return
-        review_path = self.root / 'reviews' / f'{reviewer_name}.json'
-        self._write_json(review_path, review)
+        self._write_json(
+            f'reviews/{reviewer_name}.json', review,
+            on_root_gone=lambda root: ReviewsRootMissing(reviewer_name, root),
+        )
 
     def read_reviews(self) -> dict[str, dict]:
         """Read all reviews from the reviews/ directory."""
         reviews: dict[str, dict] = {}
-        reviews_dir = self.root / 'reviews'
+        reviews_dir = self.artifact_path('reviews')
         if reviews_dir.is_dir():
             for path in reviews_dir.glob('*.json'):
                 reviews[path.stem] = json.loads(path.read_text())
         return reviews
+
+    def clear_reviews(self) -> None:
+        """Remove every review so the next aggregation holds only reviews written after this call."""
+        reviews_dir = self.artifact_path('reviews')
+        if not reviews_dir.is_dir():
+            return
+        removed = []
+        for entry in reviews_dir.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink(missing_ok=True)
+                removed.append(entry.name)
+        if removed:
+            logger.info('TaskArtifacts: cleared reviews %s from %s', sorted(removed), reviews_dir)
 
     def aggregate_reviews(self) -> ReviewAggregation:
         """Aggregate every review as ``orchestrator/review_payload.py::normalize_review`` reads it.
 
         ERROR reviews are kept out of ``reviews`` and returned verbatim in
         ``errored_reviews`` (``reviewer_errors`` is its names), so the review
-        arm can read each errored reviewer's failure record.
+        arm can read each errored reviewer's failure record. Issues outside the
+        reviewer issue contract are flagged by a WARNING, never rewritten.
         """
         reviews = self.read_reviews()
         blocking = []
         suggestions = []
         errored_reviews = {}
+        note_dispositions: list[NoteDisposition] = []
+        defect_rulings: list[DefectRuling] = []
 
         for reviewer_name, review in reviews.items():
             payload = normalize_review(review)
             if payload.verdict is Verdict.ERROR:
                 errored_reviews[reviewer_name] = review
+            else:
+                _warn_off_contract_issues(reviewer_name, payload.issues)
+            note_dispositions.extend(payload.note_dispositions)
+            defect_rulings.extend(payload.defect_rulings)
             blocking.extend(
                 {**issue, 'reviewer': reviewer_name} for issue in payload.blocking_issues
             )
@@ -1133,6 +2478,8 @@ class TaskArtifacts:
             reviews=clean,
             reviewer_errors=list(errored_reviews),
             errored_reviews=errored_reviews,
+            note_dispositions=tuple(note_dispositions),
+            defect_rulings=tuple(defect_rulings),
         )
 
     def validate_plan_prerequisites(self) -> None:
@@ -1176,71 +2523,102 @@ class TaskArtifacts:
     def bump_revalidation_stamp(
         self, session_id: str, base_commit: str | None = None,
     ) -> None:
-        """Stamp ``_revalidated_at`` on plan.json and update metadata.json's
-        ``base_commit`` to *base_commit*. Mirrors the write semantics of the
+        """Stamp ``_revalidated_at`` on plan.json and advance the plan's own
+        ``_base_commit`` to *base_commit*. Mirrors the write semantics of the
         ``confirm_plan`` plan-tools MCP call but is invoked by orchestrator
         code (Lever B — overlap=0 revalidation skip) rather than by an
-        architect tool call.
+        architect tool call. metadata.json is never written here: its
+        ``base_commit`` is this dispatch's worktree fork point, owned by
+        ``init``/``update_base_commit`` alone (PRD task-meta-task-keying §M2).
 
         Args:
             session_id: Current orchestrator session id, written into
                 ``_revalidated_by_session`` for telemetry / audit. The
                 plan.json's existing ``_session_id`` (the original planner)
                 is preserved.
-            base_commit: New main SHA the plan is now tracked against. When
-                ``None``, metadata.json is left untouched (typical for tests
-                that exercise only the plan.json side-effect).
+            base_commit: The main SHA the plan has now been validated
+                against. A falsy value leaves an existing stamp untouched.
 
         Raises:
             ValueError: if plan.json is missing or has no ``steps`` —
                 callers should never invoke this on an empty plan.
         """
         with self.plan_mutex():
-            plan = self.read_plan()
-            if not plan.get('steps'):
+            plan = self.read_plan_model()
+            if plan is None or not plan.steps:
                 raise ValueError(
                     'bump_revalidation_stamp called before plan.json contains a '
                     'valid plan (missing or empty steps).'
                 )
-            plan['_revalidated_at'] = datetime.now(UTC).isoformat()
-            plan['_revalidated_by_session'] = session_id
-            self._write_held_plan(plan)
-        if base_commit is not None:
-            self.update_base_commit(base_commit)
+            revalidated = plan.revalidated(
+                at=datetime.now(UTC).isoformat(), by_session=session_id, base_commit=base_commit,
+            )
+            self.write_plan_model(revalidated, mutex_held=True)
 
     def stamp_plan_provenance(
         self, session_id: str, *, task_text_fp: str | None = None,
-    ) -> None:
-        """Stamp _session_id and _created_at into plan.json.
+        base_commit: str | None = None,
+    ) -> Plan:
+        """Stamp _session_id and _created_at into plan.json, and return the Plan written.
 
-        Reads current plan.json, adds provenance fields, writes back.
-        ``task_text_fp=None`` leaves an existing fingerprint untouched (the
-        per-iteration and recovered-plan stamps rely on this).
+        Only a confirmed plan (CONFIRMED or STAMPED) is stamped: finalization
+        is a precondition of every stamp site, never something a stamp supplies
+        (plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D3).
+        An orchestrator-injected plan is confirmed first by
+        :meth:`confirm_injected_plan`.
+
+        A falsy ``task_text_fp`` leaves an existing fingerprint untouched (the
+        per-iteration and recovered-plan stamps rely on this); a falsy
+        ``base_commit`` likewise leaves an existing ``_base_commit`` untouched.
 
         Raises:
             ValueError: if plan.json is missing or does not contain a 'steps' list.
                 This prevents silently creating a provenance-only stub that passes
                 bool() checks but has no actual plan content.
+            PlanNotConfirmed: if the plan is PARTIAL; plan.json is left unchanged.
         """
+        now = datetime.now(UTC).isoformat()
         with self.plan_mutex():
-            plan = self.read_plan()
-            if not plan.get('steps'):
+            plan = self.read_plan_model()
+            if plan is None or not plan.steps:
                 raise ValueError(
                     'stamp_plan_provenance called before plan.json contains a valid plan '
                     '(missing or empty steps). '
                     'Ensure the architect has written a complete plan before stamping provenance.'
                 )
-            plan['_session_id'] = session_id
-            plan['_created_at'] = datetime.now(UTC).isoformat()
-            # Invariant: a provenance-stamped plan is a complete plan, so it must
-            # carry the completeness marker.  The architect's confirm_plan normally
-            # sets this already (idempotent setdefault); paths that inject a
-            # ready-made plan (eval initial_plan, SIMPLE_TASK) rely on this so the
-            # plan is not mistaken for an interrupted partial on a later requeue.
-            plan.setdefault('_finalized_at', plan['_created_at'])
-            if task_text_fp is not None:
-                plan[PLAN_TASK_TEXT_FP_KEY] = task_text_fp
-            self._write_held_plan(plan)
+            stamped = plan.stamped(
+                session_id=session_id, at=now, task_text_fp=task_text_fp, base_commit=base_commit,
+            )
+            return self.write_plan_model(stamped, mutex_held=True)
+
+    def confirm_injected_plan(self) -> Plan:
+        """Confirm a PARTIAL plan.json as INJECTED, and return the confirmed Plan.
+
+        The single INJECTED confirmer: a plan the orchestrator handed in
+        rather than one an architect confirmed (plans/review-all-s9-workflow-phase-spine-and-recovery-ledger-prd.md D3).
+        A plan that is already confirmed is returned unwritten, so its
+        confirmer and every byte on disk stay as they were.
+
+        Raises:
+            ValueError: if plan.json is missing or does not contain a 'steps' list.
+        """
+        with self.plan_mutex():
+            plan = self.read_plan_model()
+            if plan is None or not plan.steps:
+                raise ValueError(
+                    'confirm_injected_plan called before plan.json contains a valid plan '
+                    '(missing or empty steps). '
+                    'Ensure a complete plan is written before confirming it.'
+                )
+            if plan.state is not PlanState.PARTIAL:
+                return plan
+            confirmed = plan.confirmed(at=datetime.now(UTC).isoformat(), by=PlanConfirmation.INJECTED)
+            logger.info(
+                'confirm_injected_plan: confirmed the %s plan of task %r as %s (lifecycle markers present: %s)',
+                plan.state.value, plan.body.get('task_id'), PlanConfirmation.INJECTED.value,
+                list(plan.lifecycle.markers_present()),
+            )
+            return self.write_plan_model(confirmed, mutex_held=True)
 
     def validate_plan_owner(self, session_id: str) -> bool:
         """Return True if *session_id* owns plan.json.
@@ -1256,11 +2634,9 @@ class TaskArtifacts:
         escalation path rather than a generic BLOCKED error.
         """
         try:
-            plan_path = self._read_path('plan.json')
+            plan_path = self.artifact_path('plan.json')
             data = json.loads(plan_path.read_text())
-            if data.get('_session_id') == session_id:
-                return True
-            return data.get('_revalidated_by_session') == session_id
+            return Plan.from_json(data).lifecycle.owned_by(session_id)
         except Exception as exc:
             logger.warning(
                 'validate_plan_owner: failed to read/parse plan.json — treating as mismatch: %s',
@@ -1288,25 +2664,19 @@ class TaskArtifacts:
         for audit rather than being promoted.
         """
         with self.plan_mutex():
-            plan = self.read_plan()
-            plan['files'] = files
-            already_owner = (
-                plan.get('_session_id') == session_id
-                or plan.get('_revalidated_by_session') == session_id
-            )
-            if not already_owner:
-                plan['_session_id'] = session_id
-                plan.setdefault('_created_at', datetime.now(UTC).isoformat())
-            self._write_held_plan(plan)
+            plan = self.read_plan_model() or Plan.from_json({})
+            edited = plan.with_files(files, owner=session_id, at=datetime.now(UTC).isoformat())
+            self.write_plan_model(edited, mutex_held=True)
 
     # ──────────────────────────────────────────────────────────────────
     # Agent-session sidecar — marker for "an agent subprocess is in flight".
     #
-    # Written before _invoke spawns the subprocess and deleted in the
-    # invocation's finally block.  Presence after an orchestrator restart
-    # signals that the prior orchestrator died mid-invocation; the harness
-    # uses this to preserve the worktree and resume the same Claude session
-    # via --resume rather than spawning a fresh agent.
+    # When it is written and cleared:
+    # orchestrator/src/orchestrator/invocation_sidecar.py::InvocationSidecar.
+    # Presence after an orchestrator restart signals that the prior
+    # orchestrator died mid-invocation; the harness uses this to preserve the
+    # worktree and resume the same Claude session via --resume rather than
+    # spawning a fresh agent.
     # ──────────────────────────────────────────────────────────────────
 
     def write_agent_session(
@@ -1329,7 +2699,7 @@ class TaskArtifacts:
             resume_count=resume_count,
             schema_version=AGENT_SESSION_SCHEMA_VERSION,
         )
-        self._write_json(self.root / 'agent_session.json', session.to_dict())
+        self._write_json('agent_session.json', session.to_dict())
 
     def clear_agent_session(self) -> None:
         """Remove ``.task/agent_session.json`` if present (idempotent)."""
@@ -1358,7 +2728,7 @@ class TaskArtifacts:
             # fail-safe None as any other corruption rather than propagating.
             logger.warning(
                 'Malformed %s at %s: unparseable field (%s)',
-                name, self._read_path(name), exc,
+                name, self.artifact_path(name), exc,
             )
             return None
 
@@ -1382,8 +2752,8 @@ class TaskArtifacts:
         """Return the set of ``(step_id, stale_commit)`` orphaned-done-step
         escalation keys already filed for this task, persisted across restarts.
 
-        Stored at ``self.root/reconcile_state.json`` (beside plan.json in the
-        meta-root).  JSON has no set/tuple types, so the on-disk shape is
+        Stored at ``artifact_path('reconcile_state.json')`` (beside plan.json
+        in the task root).  JSON has no set/tuple types, so the on-disk shape is
         ``{"emitted_done_step_escalations": [[step_id, commit], ...]}``; each
         2-element list of strings is re-tupled here; any other entry is
         skipped, with one warning counting the skipped entries.
@@ -1402,7 +2772,7 @@ class TaskArtifacts:
         if not isinstance(entries, list):
             logger.warning(
                 'Malformed %s at %s: %s is not a list',
-                name, self._read_path(name), key,
+                name, self.artifact_path(name), key,
             )
             return set()
         pairs = [
@@ -1415,7 +2785,7 @@ class TaskArtifacts:
         if len(pairs) < len(entries):
             logger.warning(
                 'Malformed %s at %s: skipped %d malformed %s entries',
-                name, self._read_path(name), len(entries) - len(pairs), key,
+                name, self.artifact_path(name), len(entries) - len(pairs), key,
             )
         return set(pairs)
 
@@ -1443,7 +2813,7 @@ class TaskArtifacts:
             return
         keys.add((step_id, stale_commit))
         self._write_json(
-            self.root / self._RECONCILE_STATE_NAME,
+            self._RECONCILE_STATE_NAME,
             {
                 self._EMITTED_STEP_ESCALATIONS_KEY: sorted(
                     [k[0], k[1]] for k in keys
@@ -1459,25 +2829,18 @@ class TaskArtifacts:
     # ──────────────────────────────────────────────────────────────────
 
     def write_verdict(self, role: str, envelope: dict) -> None:
-        """Write ``.task/verdicts/{role}.json``.
+        """Write ``verdicts/{role}.json``.
 
-        Best-effort: if the artifacts root has been removed (worktree gone
-        out-of-band), skip the write rather than raising — mirrors
-        ``write_review``'s root-gone guard. This method assumes ``init()``
-        has already created ``self.root``.
+        Best-effort through ``_write_json``'s default root-gone no-op: a
+        vanished root (worktree gone out-of-band) skips the write and is never
+        recreated. Skipping fails closed, because ``_run_reviewer`` treats a
+        missing verdict as ERROR.
 
         Raises:
             ValueError: if *role* is invalid — see ``_validate_verdict_role``.
         """
         _validate_verdict_role(role)
-        if not self.root.is_dir():
-            logger.info(
-                'TaskArtifacts: skipping write_verdict %r — root %s no longer exists',
-                role, self.root,
-            )
-            return
-        verdict_path = self.root / 'verdicts' / f'{role}.json'
-        self._write_json(verdict_path, envelope)
+        self._write_json(f'verdicts/{role}.json', envelope)
 
     def read_verdict(self, role: str) -> dict | None:
         """Return parsed ``.task/verdicts/{role}.json``, or ``None`` if the
@@ -1501,31 +2864,14 @@ class TaskArtifacts:
         _validate_verdict_role(role)
         self._clear_path(f'verdicts/{role}.json')
 
-    def lock_plan(self, session_id: str, *, run_id: str | None = None) -> bool:
+    def lock_plan(self, session_id: str) -> bool:
         """Atomically acquire the plan lock.
 
         Uses O_CREAT|O_EXCL for atomic exclusive creation (POSIX).
         Returns True if the lock was acquired, False if already locked.
         Raises ValueError if os.getpid() returns a non-int (unexpected env).
-
-        *run_id* is the PROCESS-level run id (``Harness._run_id``, threaded
-        through as ``TaskWorkflow._process_run_id``).  Recording it lets
-        ``TaskGroundTruth._resolve_live_claimant`` compose a full
-        ``shared.task_claimant.compose_claimant_run_id`` identity from the
-        lock — byte-identical to the DB claimant stamp that this same
-        incarnation writes, since ``owner_pid`` below is this same process's
-        pid and the caller passes this same ``session_id`` (task 3563).
-
-        The ``run_id`` key is written ONLY when it is known and non-blank, so
-        its ABSENCE unambiguously means "unknown" — the state of every legacy
-        lock already on disk and of harness-less (test/eval) workflows, whose
-        ``_process_run_id`` is None.  TaskGroundTruth reads that as an unknown
-        claimant identity (``Claimant.run_id is None``) rather than composing
-        a partial one: a well-shaped-but-wrong identity would string-mismatch
-        the DB-composed filing identity and be read downstream as "a DIFFERENT
-        incarnation is live", which is the unsafe direction.
         """
-        lock_path = self.root / 'plan.lock'
+        lock_path = self.artifact_path('plan.lock')
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
@@ -1536,15 +2882,11 @@ class TaskArtifacts:
                 raise ValueError(
                     f'plan.lock owner_pid must be a non-null int, got {owner_pid!r}'
                 )
-            payload = {
+            data = json.dumps({
                 'session_id': session_id,
                 'locked_at': datetime.now(UTC).isoformat(),
                 'owner_pid': owner_pid,
-            }
-            # Omit entirely when unknown — never write '' (see docstring).
-            if isinstance(run_id, str) and run_id.strip():
-                payload['run_id'] = run_id
-            data = json.dumps(payload)
+            })
             os.write(fd, data.encode())
         except Exception:
             # Clean up the empty file created by O_CREAT|O_EXCL so a subsequent
@@ -1557,11 +2899,11 @@ class TaskArtifacts:
 
     def is_plan_locked(self) -> bool:
         """Return True if plan.lock exists."""
-        return (self.root / 'plan.lock').exists()
+        return self.artifact_path('plan.lock').exists()
 
     def read_plan_lock(self) -> dict | None:
         """Read plan.lock contents. Returns dict or None if not locked."""
-        lock_path = self.root / 'plan.lock'
+        lock_path = self.artifact_path('plan.lock')
         if not lock_path.exists():
             return None
         return json.loads(lock_path.read_text())
@@ -1591,7 +2933,7 @@ class TaskArtifacts:
                 lock_session,
                 current_task_id,
             )
-            (self.root / 'plan.lock').unlink(missing_ok=True)
+            self.artifact_path('plan.lock').unlink(missing_ok=True)
             return True
 
         # Age-based stale detection
@@ -1605,25 +2947,37 @@ class TaskArtifacts:
                     age_secs,
                     stale_threshold_secs,
                 )
-                (self.root / 'plan.lock').unlink(missing_ok=True)
+                self.artifact_path('plan.lock').unlink(missing_ok=True)
                 return True
         except (ValueError, TypeError):
             # Unparseable timestamp — treat as stale
             logger.warning(
                 'Clearing plan.lock with unparseable timestamp: %r', locked_at_str
             )
-            (self.root / 'plan.lock').unlink(missing_ok=True)
+            self.artifact_path('plan.lock').unlink(missing_ok=True)
             return True
 
         return False
 
-    def _write_json(self, path: Path, data: dict) -> None:
-        """Write *data* to *path* as JSON, ATOMICALLY and DURABLY.
+    def _write_json(
+        self, name: str, data: dict,
+        *, on_root_gone: Callable[[Path], FileNotFoundError] | None = None,
+    ) -> None:
+        """Write *data* to artifact *name* (routed by ``artifact_path``) as
+        JSON, ATOMICALLY and DURABLY.
 
         The single write seam behind every whole-file `.task-meta` artifact
         (metadata, plan, review_state, reviews, verdicts, agent_session,
         reconcile_state, the architect's report artifacts), and therefore the
         single owner of their byte format and their durability guarantees.
+
+        It is also the single owner of what a vanished root (the worktree
+        deleted out-of-band) means for a write. A write never recreates its
+        root: only ``init()`` creates roots, so the write creates just the
+        artifact's own directory directly below the root. A root found gone,
+        before or during the write, makes the write a logged no-op. A caller
+        whose artifact must not be lost passes *on_root_gone*, and the write
+        raises ``on_root_gone(root)`` instead.
 
         What a concurrent reader may rely on: it observes either the complete
         OLD contents or the complete NEW contents — never a truncated file,
@@ -1669,7 +3023,7 @@ class TaskArtifacts:
         and no current site has a defensible reason to opt out.  Should a
         future caller genuinely write in a loop, give THAT caller the flag
         rather than flipping the default underneath the recovery artifacts.
-        The kwargs this contract turns on are pinned by
+        The ``fsync`` kwarg this contract turns on is pinned by
         ``TestWriteJsonDelegatesToSharedSafeIo``.
 
         An EXISTING target keeps its own permission bits across the swap (see
@@ -1678,8 +3032,8 @@ class TaskArtifacts:
         umask-derived mode ``write_text`` would have given it.
 
         A SYMLINKED target is written THROUGH, as ``write_text`` wrote through
-        it: *path* is resolved first and the real file is what gets replaced.
-        This is load-bearing, not hygiene — ``ensure_lane_plan_symlink`` makes
+        it: the path is resolved first and the real file is what gets replaced.
+        This is load-bearing, not hygiene — ``ensure_lane_symlinks`` makes
         ``<worktree>/.task/plan.json`` a symlink onto the meta-root plan, and
         a bare replace onto the link path would swap it for a regular file,
         silently re-forking the lane and meta-root copies (the esc-5205-9
@@ -1697,19 +3051,18 @@ class TaskArtifacts:
         by ``TestNoRegrownAtomicWriters`` in
         ``tests/scripts/test_atomic_write_regrowth.py``.
 
-        ``append_iteration_log`` is deliberately NOT routed through here: it
+        ``append_iteration_entry`` is deliberately NOT routed through here: it
         is genuinely append-only, and tmp+rename would turn an O(1) append
         into an O(n) rewrite while destroying the partial-read tolerance that
         makes a truncated log still usable line-by-line.
         """
-        # Tolerate a vanished worktree.  Callers that care about durability
-        # (init, plan, base_commit, etc.) check ``self.root`` themselves; the
-        # opportunistic writes (reviews, iteration log) just want a no-op
-        # when the worktree has been deleted out-of-band.
+        path = self.artifact_path(name)
+        root = self._root_for(Path(name).parts[0])
         try:
             # Resolve FIRST — write through a symlink, never onto it.  Order
             # inside this block is deliberate: the refusal must precede any
-            # filesystem mutation, so dangling check → mode lookup → write.
+            # filesystem mutation, so dangling check → directory creation →
+            # mode lookup → write.
             target = Path(os.path.realpath(path))
             if path.is_symlink() and not target.parent.is_dir():
                 raise ArtifactWriteError(
@@ -1718,28 +3071,64 @@ class TaskArtifacts:
                     'dangling symlink?) — refusing to materialise a stray '
                     'file at the link path'
                 )
+            if path.parent != root:
+                path.parent.mkdir(exist_ok=True)
             # ``_existing_mode`` is inside the try so a NON-FileNotFoundError
             # stat failure (EACCES/ELOOP/ENAMETOOLONG) surfaces through the
             # same path as any other write failure.  It swallows
             # FileNotFoundError ITSELF and reports the target as new, so a
             # vanished target does NOT short-circuit here — it reaches
-            # ``atomic_write_text``, which re-creates the parent chain under
-            # ``mkdir=True``, exactly as the superseded
-            # ``path.parent.mkdir(parents=True)`` did.  The tolerated no-op
-            # branch below is therefore reached from the WRITE, never from
-            # the mode lookup.
+            # ``atomic_write_text``, whose temp-file create raises
+            # FileNotFoundError when the root is gone.  The root-gone branch
+            # below is therefore reached from the directory creation or the
+            # WRITE, never from the mode lookup.
             safe_io.atomic_write_text(
                 target,
                 json.dumps(data, indent=2) + '\n',  # byte format UNCHANGED
                 mode=_existing_mode(target),
                 fsync=True,
-                mkdir=True,
             )
-        except FileNotFoundError:
-            if not self.root.is_dir():
-                logger.info(
-                    'TaskArtifacts: skipping _write_json to %s — root %s no longer exists',
-                    path, self.root,
-                )
-                return
-            raise
+        except FileNotFoundError as exc:
+            if root.is_dir():
+                raise
+            if on_root_gone is not None:
+                raise on_root_gone(root) from exc
+            logger.info(
+                'TaskArtifacts: skipping _write_json to %s — root %s no longer exists',
+                path, root,
+            )
+
+
+def meta_root_for_worktree(worktree: Path) -> Path:
+    """The lane `.task-meta` root that both the orchestrator-side roots and the agent-side MCP injections use."""
+    return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
+
+
+class TaskRootArtifacts(TaskArtifacts):
+    """The TASK-rooted artifacts of a task whose dispatch lane is unknown.
+
+    Its TASK root is the task's wherever it ran. It has no lane, so every
+    LANE-rooted access raises ``LookupError`` rather than reading a guessed lane.
+    """
+
+    @classmethod
+    def of(cls, worktree_base: Path, task_id: str) -> TaskRootArtifacts:
+        """
+        Raises:
+            ValueError: *task_id* fails ``_validate_task_id``.
+        """
+        return cls(worktree_base / task_id, task_root=cls.task_root_for(worktree_base, task_id))
+
+    @property
+    def lane_root(self) -> Path:
+        raise LookupError(f'{self.task_root}: this task\'s dispatch lane is unknown')
+
+    def _root_for(self, key: str) -> Path:
+        if ARTIFACT_ROOTS.get(key) is ArtifactRoot.LANE:
+            raise LookupError(
+                f'{key!r} is LANE-rooted, and the dispatch lane of {self.task_root} is unknown'
+            )
+        return super()._root_for(key)
+
+    def ensure_lane_symlinks(self) -> None:
+        raise LookupError(f'{self.task_root}: this task\'s dispatch lane is unknown')

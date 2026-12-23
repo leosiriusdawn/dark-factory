@@ -1,0 +1,18 @@
+{
+  "task_id": "6310",
+  "reason": "net-additive (review amendment): intake.py::_is_suspended wraps the shutdown classification in the done-callback's fail-open try, so a malformed settle is logged as a warning instead of escaping to the event loop",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake.py",
+      "baseline": 106,
+      "current": 108
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6524,
+      "current": 6526
+    }
+  ]
+}

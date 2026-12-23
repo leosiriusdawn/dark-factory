@@ -2,8 +2,8 @@
 plans/adaptive-model-routing-prd.md).
 
 ``orchestrator.routing_dispatch.resolve_and_record_route`` centralizes, for
-the five out-of-band LLM dispatch sites (steward main + inner triage,
-deep_reviewer, module_tagger, unblock_auto), the same resolve → emit → mirror
+the three out-of-band LLM dispatch sites (steward main, deep_reviewer,
+unblock_auto), the same resolve → emit → mirror
 telemetry that ``TaskWorkflow._invoke``/``_record_routing_decision`` do inline
 (workflow.py, task ε/γ — out of this task's locked scope). It:
 
@@ -21,20 +21,38 @@ every test below fails at import.
 
 from __future__ import annotations
 
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
+from _scripts_loader import load_script
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
+from shared.task_metadata import RoutingDecisionMirror
 
+from orchestrator.agents.prompt_digest import digest_for_role, digest_for_role_or_none
+from orchestrator.agents.roles import STEWARD
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventType
-from orchestrator.routing import RoleDefaults, RoutingDecision
-from orchestrator.routing_dispatch import resolve_and_record_route
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.routing import PlanShape, RoleDefaults, RouteInputs, RoutingDecision
+from orchestrator.routing_dispatch import (
+    ceiling_spend_by_model,
+    plan_shape_fields,
+    resolve_and_record_route,
+    route_inputs_for,
+    routing_decision_event_data,
+)
+from orchestrator.workflow_types import WorkflowState
 
 _HELPER = 'orchestrator.routing_dispatch'
 
 _STEWARD_DEFAULTS = RoleDefaults(model='opus', effort='high', budget_usd=5.0, max_turns=100)
+_SYSTEM_PROMPT = 'You are a test role.'
+# A lone surrogate cannot be UTF-8 encoded, so digesting this prompt raises.
+_UNENCODABLE_PROMPT = 'You are a test role.\ud800'
 
 
 def _mk_cfg(*, ceilings: dict | None = None):
@@ -62,12 +80,51 @@ def _fake_decision(*, model: str = 'haiku') -> RoutingDecision:
         max_turns=17,
         source_layer='config',
         rule_id=None,
-        rejected=(),
     )
 
 
 def _routing_entries(rec: _RecordingEventStore) -> list[dict]:
     return [entry for (etype, entry) in rec.events if etype == EventType.routing_decision]
+
+
+class TestRouteInputsFor:
+    """The one derivation of an out-of-band invocation's ``RouteInputs``."""
+
+    def test_tier_and_dispatch_count_come_from_the_metadata(self) -> None:
+        metadata = {'routing': {'routing_tier': 3}, 'dispatch_count': 5}
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, task_id='2537',
+            task_metadata=metadata,
+        )
+        assert inputs == RouteInputs(
+            role_name='steward',
+            task_id='2537',
+            task_metadata=metadata,
+            plan_shape=None,
+            routing_tier=3,
+            dispatch_count=5,
+            role_defaults=_STEWARD_DEFAULTS,
+            spend_by_model={},
+        )
+
+    def test_no_task_degrades_to_an_empty_id_and_metadata(self) -> None:
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, task_id=None, task_metadata=None,
+        )
+        assert inputs.task_id == ''
+        assert inputs.task_metadata == {}
+        assert inputs.routing_tier == 0
+        assert inputs.dispatch_count == 0
+
+    def test_a_plan_shape_and_spend_pass_through(self) -> None:
+        shape = PlanShape(step_count=12, module_paths=('a/x.py', 'b/y.py'))
+        spend = {'opus': 4.5}
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, plan_shape=shape,
+            spend_by_model=spend,
+        )
+        assert inputs.plan_shape is shape
+        assert inputs.spend_by_model == spend
 
 
 @pytest.mark.asyncio
@@ -81,6 +138,7 @@ class TestReturnsDecisionAndBuildsInputs:
         with patch(f'{_HELPER}.resolve_route', return_value=fake) as mock_resolve:
             decision = await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -96,6 +154,13 @@ class TestReturnsDecisionAndBuildsInputs:
         assert route_inputs.role_defaults == _STEWARD_DEFAULTS
         assert route_inputs.spend_by_model == {}
         assert mock_resolve.call_args.args[1] is cfg
+        assert route_inputs == route_inputs_for(
+            role_name='steward',
+            role_defaults=_STEWARD_DEFAULTS,
+            task_id='2537',
+            task_metadata={'routing': {'routing_tier': 3}, 'dispatch_count': 5},
+            spend_by_model={},
+        )
 
 
 @pytest.mark.asyncio
@@ -110,6 +175,7 @@ class TestEmitsRoutingDecisionEvent:
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -134,6 +200,7 @@ class TestEmitsRoutingDecisionEvent:
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             decision = await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -141,6 +208,44 @@ class TestEmitsRoutingDecisionEvent:
                 event_store=None,
             )
         assert decision is fake
+
+
+@pytest.mark.asyncio
+class TestRecordsPlanShape:
+    """The event and the in-memory mirror carry the plan shape the caller
+    passed: step and module counts, null when there is none."""
+
+    async def _record(self, plan_shape: PlanShape | None) -> tuple[dict, dict]:
+        rec = _RecordingEventStore()
+        task: dict = {}
+        with patch(f'{_HELPER}.resolve_route', return_value=_fake_decision()):
+            await resolve_and_record_route(
+                role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
+                role_defaults=_STEWARD_DEFAULTS,
+                config=_mk_cfg(),
+                task_id='2537',
+                task_metadata={},
+                plan_shape=plan_shape,
+                event_store=rec,
+                in_memory_task=task,
+            )
+        (entry,) = _routing_entries(rec)
+        return entry['data'], task['metadata']['routing']['latest']
+
+    async def test_plan_shape_is_recorded(self) -> None:
+        data, latest = await self._record(PlanShape(step_count=5, module_paths=('a', 'b', 'c')))
+
+        assert (data['plan_steps'], data['plan_modules']) == (5, 3)
+        assert (latest['plan_steps'], latest['plan_modules']) == (5, 3)
+
+    async def test_no_plan_shape_records_nulls(self) -> None:
+        data, latest = await self._record(None)
+
+        for record in (data, latest):
+            assert 'plan_steps' in record and 'plan_modules' in record
+            assert record['plan_steps'] is None
+            assert record['plan_modules'] is None
 
 
 @pytest.mark.asyncio
@@ -159,6 +264,7 @@ class TestAppliedBudgetAnnotation:
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             decision = await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -182,6 +288,7 @@ class TestAppliedBudgetAnnotation:
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -195,6 +302,45 @@ class TestAppliedBudgetAnnotation:
 
 
 @pytest.mark.asyncio
+class TestEmitsPhase:
+    """A per-task caller's workflow phase lands on the persisted
+    routing_decision row's phase column, matching the site's own
+    invocation_end row; project-level/batch callers pass none and the column
+    stays NULL (task 5350)."""
+
+    async def _emit(
+        self, store: EventStore, phase: WorkflowState | None = None,
+    ) -> None:
+        with patch(f'{_HELPER}.resolve_route', return_value=_fake_decision()):
+            await resolve_and_record_route(
+                role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
+                role_defaults=_STEWARD_DEFAULTS,
+                config=_mk_cfg(),
+                task_id='5350',
+                task_metadata={},
+                event_store=store,
+                phase=phase,
+            )
+
+    async def test_phase_is_stamped_on_the_event_row(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-test')
+        await self._emit(store, phase=WorkflowState.BLOCKED)
+
+        rows = store.fetch_events_by_type(EventType.routing_decision)
+        assert len(rows) == 1, rows
+        assert rows[0]['phase'] == 'blocked'
+
+    async def test_no_phase_leaves_column_null(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-test')
+        await self._emit(store)
+
+        rows = store.fetch_events_by_type(EventType.routing_decision)
+        assert len(rows) == 1, rows
+        assert rows[0]['phase'] is None
+
+
+@pytest.mark.asyncio
 class TestHonorsModelOverride:
     """(d) a model_overrides entry in the supplied task_metadata wins via the
     real resolve_route path."""
@@ -204,6 +350,7 @@ class TestHonorsModelOverride:
         rec = _RecordingEventStore()
         decision = await resolve_and_record_route(
             role_name='steward',
+            system_prompt=_SYSTEM_PROMPT,
             role_defaults=_STEWARD_DEFAULTS,
             config=cfg,
             task_id='2537',
@@ -229,6 +376,7 @@ class TestMirrorsMetadata:
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -249,6 +397,7 @@ class TestMirrorsMetadata:
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -258,14 +407,15 @@ class TestMirrorsMetadata:
         assert task['metadata']['routing']['latest']['model'] == 'haiku'
 
     async def test_no_scheduler_mirror_without_task_id(self) -> None:
-        """module_tagger's batch shape: scheduler present but task_id None → no mirror."""
+        """A project-level call: scheduler present but task_id None → no mirror."""
         cfg = _mk_cfg()
         fake = _fake_decision()
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             await resolve_and_record_route(
-                role_name='module_tagger',
+                role_name='deep_reviewer',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id=None,
@@ -289,6 +439,7 @@ class TestGracefulDegradation:
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             decision = await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -310,6 +461,7 @@ class TestGracefulDegradation:
         ):
             decision = await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -336,6 +488,7 @@ class TestCeilingSpendQuery:
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -352,6 +505,7 @@ class TestCeilingSpendQuery:
         with patch(f'{_HELPER}.resolve_route', return_value=fake) as mock_resolve:
             await resolve_and_record_route(
                 role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
                 task_id='2537',
@@ -363,16 +517,194 @@ class TestCeilingSpendQuery:
         # The gathered spend flows into RouteInputs.spend_by_model.
         assert mock_resolve.call_args.args[0].spend_by_model == {'opus': 0.0}
 
-    async def test_no_cost_store_fires_zero_queries(self) -> None:
+    async def test_no_cost_store_leaves_every_ceiling_unevaluated(self) -> None:
         cfg = _mk_cfg(ceilings={'opus': 50.0})
-        fake = _fake_decision()
-        with patch(f'{_HELPER}.resolve_route', return_value=fake) as mock_resolve:
-            await resolve_and_record_route(
-                role_name='steward',
-                role_defaults=_STEWARD_DEFAULTS,
-                config=cfg,
-                task_id='2537',
-                task_metadata={},
-                cost_store=None,
+        assert await ceiling_spend_by_model(cfg, None) == {'opus': None}
+
+    async def test_a_failed_spend_read_is_unevaluated(self) -> None:
+        async def _spend(model: str, *_args) -> float:
+            if model == 'sonnet':
+                raise RuntimeError('cost store down')
+            return 3.0
+
+        cost_store = MagicMock()
+        cost_store.model_cost_in_window = AsyncMock(side_effect=_spend)
+        cfg = _mk_cfg(ceilings={'opus': 50.0, 'sonnet': 50.0})
+        assert await ceiling_spend_by_model(cfg, cost_store) == {'opus': 3.0, 'sonnet': None}
+
+    async def test_an_unreadable_ceiling_refuses_the_model_on_the_event(self) -> None:
+        cfg = _mk_cfg(ceilings={'sonnet': 50.0})
+        cost_store = MagicMock()
+        cost_store.model_cost_in_window = AsyncMock(side_effect=RuntimeError('cost store down'))
+        rec = _RecordingEventStore()
+
+        decision = await resolve_and_record_route(
+            role_name='steward',
+            system_prompt=_SYSTEM_PROMPT,
+            role_defaults=_STEWARD_DEFAULTS,
+            config=cfg,
+            task_id='2537',
+            task_metadata={},
+            event_store=rec,
+            cost_store=cost_store,
+        )
+
+        assert decision.model != 'sonnet'
+        assert decision.model == _STEWARD_DEFAULTS.model
+        assert 'config:model-ceiling-unevaluated' in decision.rejected
+        (entry,) = _routing_entries(rec)
+        assert 'config:model-ceiling-unevaluated' in entry['data']['rejected']
+        assert entry['data']['rejections'] == [
+            {'layer': 'config', 'reason': 'model-ceiling-unevaluated', 'model': 'sonnet'},
+        ]
+
+
+_CEILING = RouteRejection(RejectionLayer.CONFIG, RejectionReason.CEILING_EXHAUSTED, 'sonnet')
+_OVERRIDE = RouteRejection(
+    RejectionLayer.METADATA_OVERRIDE, RejectionReason.NOT_IN_ALLOWLIST, 'claude-fable-5',
+)
+
+
+def _mirror(rejected: list[str]) -> RoutingDecisionMirror:
+    return RoutingDecisionMirror(
+        role='steward', model='opus', effort='high', budget_usd=5.0, max_turns=100,
+        source_layer='role_default', rule_id=None, rejected=rejected, routing_tier=0,
+        decided_at='2026-12-21T00:00:00+00:00', **plan_shape_fields(None),
+    )
+
+
+class TestRoutingDecisionEventData:
+    """The one routing_decision payload builder both emitters call: the mirror's
+    fields plus the event-only rejections and digests (S25 λ D7), refusing a
+    mirror whose rendered rejections disagree with the values (C4)."""
+
+    def test_the_payload_is_the_mirror_plus_the_event_only_fields(self) -> None:
+        rejections = (_CEILING, _OVERRIDE)
+        mirror = _mirror([r.render() for r in rejections])
+
+        data = routing_decision_event_data(
+            mirror, rejections, inputs_digest='abc123', system_prompt=_SYSTEM_PROMPT,
+        )
+
+        assert data == {
+            **mirror.model_dump(),
+            'rejections': [r.to_dict() for r in rejections],
+            'inputs_digest': 'abc123',
+            'prompt_digest': digest_for_role_or_none('steward', _SYSTEM_PROMPT),
+        }
+
+    @pytest.mark.parametrize(
+        'rejected',
+        [
+            pytest.param(['config:model-ceiling-exhausted'], id='count'),
+            pytest.param(
+                ['metadata_override:model-not-in-allowlist', 'config:model-ceiling-exhausted'],
+                id='order',
+            ),
+        ],
+    )
+    def test_a_mirror_that_disagrees_with_the_values_is_refused(
+        self, rejected: list[str],
+    ) -> None:
+        with pytest.raises(ValueError) as refused:
+            routing_decision_event_data(
+                _mirror(rejected), (_CEILING, _OVERRIDE),
+                inputs_digest='abc123', system_prompt=_SYSTEM_PROMPT,
             )
-        assert mock_resolve.call_args.args[0].spend_by_model == {}
+
+        message = str(refused.value)
+        assert repr(rejected) in message
+        assert repr([_CEILING.render(), _OVERRIDE.render()]) in message
+
+
+@pytest.mark.asyncio
+class TestStructuredRejectionEndToEnd:
+    """B8 (plans/review-all-s25-scripts-instruments-prd.md): a real config-layer
+    ceiling rejection travels resolver -> event row -> audit, and the audit
+    attributes it to the model the resolver refused."""
+
+    async def test_a_ceiling_rejection_is_attributed_to_the_refused_model(
+        self, tmp_path: Path,
+    ) -> None:
+        cost_store = MagicMock()
+        cost_store.model_cost_in_window = AsyncMock(return_value=60.0)
+        db = tmp_path / 'runs.db'
+        store = EventStore(db, 'run-b8')
+        since = datetime.now(UTC) - timedelta(minutes=1)
+
+        decision = await resolve_and_record_route(
+            role_name='steward',
+            system_prompt=_SYSTEM_PROMPT,
+            role_defaults=_STEWARD_DEFAULTS,
+            config=_mk_cfg(ceilings={'sonnet': 50.0}),
+            task_id='6766',
+            task_metadata={},
+            event_store=store,
+            cost_store=cost_store,
+        )
+
+        assert decision.model == 'opus'
+        (row,) = store.fetch_events_by_type(EventType.routing_decision)
+        assert row['data']['rejections'] == [
+            {'layer': 'config', 'reason': 'model-ceiling-exhausted', 'model': 'sonnet'},
+        ]
+        assert row['data']['rejected'] == ['config:model-ceiling-exhausted']
+
+        audit = load_script('audit_model_admission.py', '_audit_model_admission_b8')
+        conn = audit.connect_ro(db)
+        try:
+            refused = audit.scan_routing_decisions(conn, model='sonnet', since=since)
+            served = audit.scan_routing_decisions(conn, model='opus', since=since)
+        finally:
+            conn.close()
+        (rejection,) = refused.rejections
+        assert rejection.rejections[0].model == 'sonnet'
+        assert rejection.legacy is False
+        assert refused.legacy_rows == 0
+        assert served.rejections == ()
+
+
+@pytest.mark.asyncio
+class TestEventCarriesPromptDigest:
+    """The routing_decision event carries the digest of the role's constant
+    prompt text (plans/quality-dashboard-prd.md decision 10)."""
+
+    async def _digest(
+        self, system_prompt: str, *, in_memory_task: dict | None = None,
+    ) -> str | None:
+        rec = _RecordingEventStore()
+        await resolve_and_record_route(
+            role_name='steward',
+            system_prompt=system_prompt,
+            role_defaults=_STEWARD_DEFAULTS,
+            config=_mk_cfg(),
+            task_id='2537',
+            task_metadata={},
+            in_memory_task=in_memory_task,
+            event_store=rec,
+        )
+        (entry,) = _routing_entries(rec)
+        return entry['data']['prompt_digest']
+
+    async def test_same_prompt_gives_the_role_digest(self) -> None:
+        first = await self._digest(STEWARD.system_prompt)
+        second = await self._digest(STEWARD.system_prompt)
+
+        assert first == second
+        assert first is not None
+        assert re.fullmatch(r'[0-9a-f]{64}', first)
+        assert first == digest_for_role('steward', STEWARD.system_prompt)
+
+    async def test_a_different_prompt_moves_the_digest(self) -> None:
+        stock = await self._digest(STEWARD.system_prompt)
+        edited = await self._digest(STEWARD.system_prompt + '\nchanged rule')
+
+        assert stock != edited
+
+    async def test_a_digest_failure_still_records_the_decision(self) -> None:
+        task: dict = {'metadata': {}}
+
+        digest = await self._digest(_UNENCODABLE_PROMPT, in_memory_task=task)
+
+        assert digest is None
+        assert task['metadata']['routing']['history']

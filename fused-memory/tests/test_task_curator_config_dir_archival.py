@@ -14,11 +14,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _curator_helpers import agent_result, empty_corpus, escalator_double, make_config
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state, sweep_stale_pid_dirs
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.usage_gate import UsageGate
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.task_curator import CandidateTask, TaskCurator
 from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _CURATOR_MODULE = 'fused_memory.middleware.task_curator'
 _SWEEP = f'{_CURATOR_MODULE}.sweep_stale_pid_dirs'
@@ -282,7 +285,7 @@ class TestCloseArchivesThisProcessesDir:
         gated = _gated_curator(tmp_path / 'tmp', config)
         kwargs = await _curate_and_sweep(gated)
         transcript = _plant_live_transcript(kwargs)
-        kwargs['config_dir'].write_credentials('secret')
+        (kwargs['config_dir'].path / '.credentials.json').write_text('{"token": "secret"}')
         _make_archive_root_unreachable(config)
 
         await gated.curator.close()

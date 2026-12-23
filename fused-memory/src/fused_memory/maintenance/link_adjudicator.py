@@ -14,15 +14,24 @@ source cannot reach the model. Of the maintenance package, it imports only
 The seam is :class:`ShardAsker`: a structured :class:`Shard` in, a
 :class:`ShardReply` out. :func:`adjudicate_links` owns sharding, id validation,
 parsing and the failed-shard streak, so every asker, fake or real, runs through
-them. :class:`ClaudeShardAsker` is the production asker, in the shape of
+them. :func:`configured_adjudicator` reads the brief once and binds it, with
+the ``link_heal`` leaves, into a :class:`ConfiguredAdjudicator` that names its
+model and prompt version (:func:`prompt_sha256`), so every verdict of a run is
+attributable to the one prompt it was asked under. The model is named as
+``link_heal.adjudicator_model`` spells it: an alias such as ``opus`` names the
+same adjudicator after the CLI moves it to a newer model.
+:class:`ClaudeShardAsker` is the production asker, in the shape of
 ``middleware/path_scope_adjudicator.py::PathScopeAdjudicator.adjudicate`` and
-``reconciliation/judge.py::Judge._call_judge_cli``: the Claude CLI over OAuth,
-schema-bound output, every tool denied, no MCP servers, a neutral cwd.
+``reconciliation/judge.py::Judge._call_judge_cli``: the Claude CLI,
+schema-bound output, every tool denied, no MCP servers, a neutral cwd. A
+production call runs on the account-pool gate its caller passes (task 10768);
+an asker built without a gate dispatches with no token of its own.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -31,13 +40,19 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry, no_mcp_servers_config
+from shared.account_reserve import WorkClass, WorkKind
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.streak import KeyedStreaks
 
 from fused_memory.maintenance.link_heal import Verdict
+from fused_memory.models.invocation_ledger import InvocationLedger, ledger_invoke_kwargs
 
 if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
     from fused_memory.config.schema import LinkHealConfig
 
 RATER_BRIEF_PATH = (
@@ -154,6 +169,14 @@ def render_system_prompt(brief_text: str) -> str:
     return f'{brief_text.rstrip()}\n\n## Protocol for this call\n\n{_PROTOCOL}\n'
 
 
+def prompt_sha256(brief_text: str, field_chars: int) -> str:
+    """The prompt version: the sha256 of everything besides the model that decides what
+    the model is asked, the system prompt *brief_text* renders and the *field_chars*
+    cap its pair texts are cut to."""
+    identity = {'system_prompt': render_system_prompt(brief_text), 'field_chars': field_chars}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode('utf-8')).hexdigest()
+
+
 def render_user_prompt(shard: Shard) -> str:
     return '\n\n'.join(
         f'ITEM {item.item_id}\nCHILD: {item.child_text}\nPARENT: {item.parent_text}'
@@ -258,7 +281,7 @@ async def _judge_chunk(
 async def _ask(ask: ShardAsker, shard: Shard) -> ShardReply:
     try:
         return await ask(shard)
-    except Exception as exc:  # noqa: BLE001 — any asker fault fails its shard, never the run
+    except Exception as exc:  # any asker fault fails its shard, never the run
         return ShardReply(success=False, detail=f'{type(exc).__name__}: {exc}')
 
 
@@ -349,33 +372,47 @@ _SHARD_TIMEOUT_SECONDS = 900.0
 _SHARD_MAX_BUDGET_USD = 5.0
 #: An operator-run script waits out a usage cap for at most this long per shard.
 _CAP_WAIT_SANITY_SECONDS = 3600.0
+#: The call site's class for the allowance reserve: background work, kept off the
+#: reserve account unless the roster's ``reserve.admit_background_roles`` lists the role.
+WORK_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='link_adjudicator')
 
 Invoke: TypeAlias = Callable[..., Awaitable[AgentResult]]
 
 
 class ClaudeShardAsker:
-    """Asks one shard of the Claude CLI, with the rater brief read afresh as its instructions."""
+    """Asks one shard of the Claude CLI with the rater brief as its instructions:
+    *brief_text* when given, else the brief at *brief_path* read afresh per shard.
+    Each shard's call writes one row to *ledger*; None writes none. The call runs
+    on *usage_gate*, the account pool; None dispatches with no token of its own."""
 
     def __init__(
         self,
         *,
+        brief_text: str | None = None,
         brief_path: Path = RATER_BRIEF_PATH,
         invoke: Invoke = invoke_with_cap_retry,
         timeout_seconds: float = _SHARD_TIMEOUT_SECONDS,
         max_budget_usd: float = _SHARD_MAX_BUDGET_USD,
         max_turns: int = _MAX_TURNS,
+        ledger: InvocationLedger | None = None,
+        usage_gate: UsageGate | None = None,
     ) -> None:
+        self._brief_text = brief_text
         self._brief_path = brief_path
         self._invoke = invoke
         self._timeout_seconds = timeout_seconds
         self._max_budget_usd = max_budget_usd
         self._max_turns = max_turns
+        self._ledger = ledger
+        self._usage_gate = usage_gate
 
     async def __call__(self, shard: Shard) -> ShardReply:
         try:
-            brief = await asyncio.to_thread(self._brief_path.read_text, encoding='utf-8')
+            brief = self._brief_text
+            if brief is None:
+                brief = await asyncio.to_thread(self._brief_path.read_text, encoding='utf-8')
             result = await self._invoke(
-                usage_gate=None,
+                usage_gate=self._usage_gate,
                 label=f'link-adjudicator[{shard.model}]',
                 prompt=render_user_prompt(shard),
                 system_prompt=render_system_prompt(brief),
@@ -390,8 +427,10 @@ class ClaudeShardAsker:
                 permission_mode='bypassPermissions',
                 timeout_seconds=self._timeout_seconds,
                 cap_wait_sanity_secs=_CAP_WAIT_SANITY_SECONDS,
+                work_class=WORK_CLASS,
+                **ledger_invoke_kwargs(self._ledger),
             )
-        except Exception as exc:  # noqa: BLE001 — a failed call is a failed shard
+        except Exception as exc:  # a failed call is a failed shard
             return ShardReply(success=False, detail=f'{type(exc).__name__}: {exc}')
         return _shard_reply(result)
 
@@ -413,27 +452,81 @@ def _shard_reply(result: AgentResult) -> ShardReply:
 
 
 class LinkAdjudicator(Protocol):
+    """Judges pairs, naming the model and the prompt version its verdicts come from, and the
+    invocations-ledger run its calls are written under, or None when they are written nowhere."""
+
+    @property
+    def model(self) -> str: ...
+
+    @property
+    def prompt_sha256(self) -> str: ...
+
+    @property
+    def invocation_run_id(self) -> str | None: ...
+
     async def __call__(
         self, pairs: Sequence[LinkPair], *, on_failure_storm: StormHook | None = None,
     ) -> list[LinkVerdict]: ...
 
 
-def configured_adjudicator(
-    config: LinkHealConfig, *, ask: ShardAsker | None = None,
-) -> LinkAdjudicator:
-    """:func:`adjudicate_links` with the ``link_heal`` leaves bound, as read now."""
+@dataclass(frozen=True)
+class ConfiguredAdjudicator:
+    """:func:`adjudicate_links` with its leaves and one rendered prompt bound."""
 
-    async def adjudicate(
-        pairs: Sequence[LinkPair], *, on_failure_storm: StormHook | None = None,
+    model: str
+    prompt_sha256: str
+    shard_size: int
+    field_chars: int
+    failure_streak: int
+    ask: ShardAsker
+    invocation_run_id: str | None
+
+    async def __call__(
+        self, pairs: Sequence[LinkPair], *, on_failure_storm: StormHook | None = None,
     ) -> list[LinkVerdict]:
         return await adjudicate_links(
             pairs,
-            model=config.adjudicator_model,
-            shard_size=config.shard_size,
-            field_chars=config.field_chars,
-            failure_streak=config.shard_failure_streak,
-            ask=ask,
+            model=self.model,
+            shard_size=self.shard_size,
+            field_chars=self.field_chars,
+            failure_streak=self.failure_streak,
+            ask=self.ask,
             on_failure_storm=on_failure_storm,
         )
 
-    return adjudicate
+
+def configured_adjudicator(
+    config: LinkHealConfig,
+    *,
+    ask: ShardAsker | None = None,
+    brief_text: str | None = None,
+    brief_path: Path = RATER_BRIEF_PATH,
+    invoke: Invoke = invoke_with_cap_retry,
+    ledger: InvocationLedger | None = None,
+    usage_gate: UsageGate | None = None,
+) -> ConfiguredAdjudicator:
+    """The ``link_heal`` leaves and the brief, both read now, bound for a run.
+
+    *brief_text* defaults to the brief at *brief_path*, read once here; *ask*
+    defaults to a :class:`ClaudeShardAsker` over that same text, calling the CLI
+    through *invoke* on *usage_gate* and writing each call's row to *ledger*, whose
+    ``run_id`` the adjudicator then names as its ``invocation_run_id`` (*ledger*
+    and *usage_gate* are unused with *ask*).
+    """
+    brief = brief_path.read_text(encoding='utf-8') if brief_text is None else brief_text
+    if ask is None:
+        ask = ClaudeShardAsker(
+            brief_text=brief, invoke=invoke, ledger=ledger, usage_gate=usage_gate,
+        )
+        invocation_run_id = None if ledger is None else ledger.run_id
+    else:
+        invocation_run_id = None
+    return ConfiguredAdjudicator(
+        model=config.adjudicator_model,
+        prompt_sha256=prompt_sha256(brief, config.field_chars),
+        shard_size=config.shard_size,
+        field_chars=config.field_chars,
+        failure_streak=config.shard_failure_streak,
+        ask=ask,
+        invocation_run_id=invocation_run_id,
+    )

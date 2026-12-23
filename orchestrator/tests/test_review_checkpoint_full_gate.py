@@ -1,114 +1,125 @@
-"""Tests for ReviewCheckpoint.should_run_full — the run-forever full-review ceiling.
+"""The full review's two gates, read off run events through ReviewCheckpoint.due_review.
 
-Step 2 of the run-forever orchestrator: the per-idle-cycle full review is gated by
-a true AND of a wall-clock interval and a completed-task count, so a queue that
-drains and refills repeatedly can't trigger a fresh (expensive) full review on
-every idle cycle.  ``run_full()`` records both trackers so the gate re-closes.
+A full review is due only when BOTH gates are open: at least
+``full_review_min_interval_secs`` since the last full review that ran (the
+first full review is unconstrained on time) AND at least
+``full_review_min_tasks`` landings since it.  A full review that ran closes
+both gates again, and also covers the focused backlog.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _orch_helpers import pydantic_spec, stamp_stock_routing_config
-from _recording_event_store import _RecordingEventStore
+from _review_checkpoint_root import review_scratch_root
+from _review_landings import record_landing
+from shared.cli_result import AgentResult
 
-from orchestrator.config import OrchestratorConfig
-from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
+from orchestrator.config import OrchestratorConfig, ReviewConfig
+from orchestrator.event_store import EventStore
+from orchestrator.review_cadence import ReviewMode
+from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.verify import VerifyResult
 
-_PHASE1 = VerifyResult(
-    passed=True, summary='OK', test_output='', lint_output='', type_output=''
-)
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
+
+_MIN_INTERVAL = timedelta(seconds=86400)
 
 
-def _make_checkpoint(
-    min_interval: float = 86400.0, min_tasks: int = 20
-) -> ReviewCheckpoint:
-    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-    config.project_root = Path('/tmp')
-    config.review.full_review_min_interval_secs = min_interval
-    config.review.full_review_min_tasks = min_tasks
-    # deep_reviewer resolves via resolve_route (task η) — real config.routing.*.
-    stamp_stock_routing_config(config)
-    mcp = MagicMock()
-    mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    cp = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
-    # _RecordingEventStore is a duck-typed double, not an EventStore subclass
-    # (repo-wide pattern — see test_delivered_check_gate_e2e.py).
-    cp.event_store = _RecordingEventStore()  # type: ignore[assignment]
-    return cp
+@pytest.fixture
+def store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / 'runs.db', 'run-A')
 
 
-class TestShouldRunFullGate:
-    def test_first_review_time_gate_open_but_task_gate_requires_20(self):
-        """last_time=None opens the time gate, but the 20-task gate still blocks."""
-        cp = _make_checkpoint()
-        assert cp._last_full_review_time is None
-
-        # 0 merges → task gate closed even though time gate is open.
-        assert cp.should_run_full(now=1000.0) is False
-
-        # 19 merges → still one short.
-        cp._merge_count = 19
-        assert cp.should_run_full(now=1000.0) is False
-
-        # 20 merges → both gates open.
-        cp._merge_count = 20
-        assert cp.should_run_full(now=1000.0) is True
-
-    def test_time_gate_blocks_until_interval_elapses(self):
-        """After a full review, the time gate stays closed until the interval passes."""
-        cp = _make_checkpoint(min_interval=86400.0, min_tasks=20)
-        # Simulate a prior full review at t=1000 after 20 merges, then 25 more.
-        cp._last_full_review_time = 1000.0
-        cp._last_full_review_at_merge = 20
-        cp._merge_count = 45  # 25 merges since → task gate wide open
-
-        # Only 100s elapsed → time gate closed → AND is False despite task gate.
-        assert cp.should_run_full(now=1100.0) is False
-
-        # Exactly the interval elapsed → time gate opens → both open.
-        assert cp.should_run_full(now=1000.0 + 86400.0) is True
-
-    def test_task_gate_blocks_even_when_time_gate_open(self):
-        """Time gate open (interval long past) but <20 merges since → still False."""
-        cp = _make_checkpoint(min_interval=86400.0, min_tasks=20)
-        cp._last_full_review_time = 1000.0
-        cp._last_full_review_at_merge = 20
-        cp._merge_count = 30  # only 10 merges since
-
-        # A full day later — time gate open, task gate closed (10 < 20).
-        assert cp.should_run_full(now=1000.0 + 200000.0) is False
-
-
-@pytest.mark.asyncio
-class TestRunFullRecordsTrackers:
-    async def test_run_full_records_time_and_merge(self, monkeypatch):
-        """run_full() stamps both full-review trackers (separate from focused)."""
-        cp = _make_checkpoint()
-        cp._merge_count = 25
-
-        cp._run_review = AsyncMock(  # type: ignore[method-assign]
-            return_value=ReviewReport(
-                review_id='x', mode='full', changed_modules=[], phase1=_PHASE1,
-                outcome=ReviewOutcome.RAN, briefing_missing=False,
-            )
+@pytest.fixture
+def checkpoint(store: EventStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[ReviewCheckpoint]:
+    monkeypatch.setattr(
+        'orchestrator.review_checkpoint.invoke_with_cap_retry',
+        AsyncMock(return_value=AgentResult(
+            success=True, output='', subtype='success',
+            structured_output={'findings': [], 'summary': 'ok'},
+        )),
+    )
+    monkeypatch.setattr(
+        'orchestrator.review_checkpoint.run_full_verification',
+        AsyncMock(return_value=VerifyResult(
+            passed=True, summary='OK', test_output='', lint_output='', type_output='',
+        )),
+    )
+    with review_scratch_root('df-review-full-gate-') as root:
+        config = OrchestratorConfig(
+            project_root=root,
+            review=ReviewConfig(
+                interval=5,
+                full_review_on_complete=True,
+                full_review_min_interval_secs=_MIN_INTERVAL.total_seconds(),
+                full_review_min_tasks=20,
+                reports_dir=str(tmp_path / 'reports'),
+            ),
         )
+        mcp = MagicMock()
+        mcp.mcp_config_json.return_value = {'mcpServers': {}}
+        checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+        checkpoint.event_store = store
+        yield checkpoint
 
-        monkeypatch.setattr(
-            'orchestrator.review_checkpoint.time.monotonic', lambda: 5000.0
-        )
 
-        await cp.run_full()
+def _land(store: EventStore, count: int) -> None:
+    for n in range(count):
+        record_landing(store, f't{n}', None)
 
-        # Full-review trackers recorded.
-        assert cp._last_full_review_time == 5000.0
-        assert cp._last_full_review_at_merge == 25
-        # Existing focused-cadence reset is preserved (not perturbed).
-        assert cp._last_review_at_merge == 25
 
-        # The gate now re-closes: no new merges, no elapsed time → False.
-        assert cp.should_run_full(now=5000.0) is False
+async def _full_review_that_ran(checkpoint: ReviewCheckpoint) -> datetime:
+    """Run a full review and return a time no earlier than its review_checkpoint_run row."""
+    assert (await checkpoint.run_full()).ran
+    return datetime.now(UTC)
+
+
+async def test_the_first_full_review_waits_only_for_enough_landings(
+    store: EventStore, checkpoint: ReviewCheckpoint,
+) -> None:
+    checkpoint.config.review.interval = 100
+    _land(store, 19)
+    assert checkpoint.due_review(datetime.now(UTC)) is None
+
+    _land(store, 1)
+
+    assert checkpoint.due_review(datetime.now(UTC)) is ReviewMode.FULL
+
+
+async def test_the_time_gate_is_closed_after_a_full_review_until_the_interval_passes(
+    store: EventStore, checkpoint: ReviewCheckpoint,
+) -> None:
+    _land(store, 20)
+    finished = await _full_review_that_ran(checkpoint)
+    _land(store, 25)
+
+    assert checkpoint.due_review(finished) is ReviewMode.FOCUSED
+    assert checkpoint.due_review(finished + _MIN_INTERVAL) is ReviewMode.FULL
+
+
+async def test_the_task_gate_stays_closed_with_too_few_landings_since_the_full_review(
+    store: EventStore, checkpoint: ReviewCheckpoint,
+) -> None:
+    checkpoint.config.review.interval = 100
+    _land(store, 20)
+    finished = await _full_review_that_ran(checkpoint)
+    _land(store, 10)
+
+    assert checkpoint.due_review(finished + 3 * _MIN_INTERVAL) is None
+
+
+async def test_a_full_review_closes_the_full_gate_and_the_focused_trigger(
+    store: EventStore, checkpoint: ReviewCheckpoint,
+) -> None:
+    _land(store, 25)
+    assert checkpoint.due_review(datetime.now(UTC)) is ReviewMode.FULL
+
+    finished = await _full_review_that_ran(checkpoint)
+
+    assert checkpoint.due_review(finished) is None
+    assert checkpoint.due_review(finished + 10 * _MIN_INTERVAL) is None

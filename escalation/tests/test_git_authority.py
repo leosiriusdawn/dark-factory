@@ -19,12 +19,27 @@ import dataclasses
 import enum
 import logging
 import types
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _landing_commit_shape import merge_marker_net_diff
+from _landing_verdicts import stub_landing_producer
+from _rebased_landing_git import (
+    add_main_merged_branch,
+    add_net_empty_branch,
+    add_unlanded_branch,
+    build_rebased_solo_landing,
+    new_repo,
+    reapply_tip_on_main,
+)
+from _rebased_landing_git import commit as landing_commit
+from _rebased_landing_git import git as landing_git
+from df_pytest_child_env import workspace_child_env
 from shared.merge_state import MergeState
+from shared.task_read import TaskAbsent, TaskFound, TaskReadFailed
 
 from escalation.git_authority import (
     GitAuthorityArm,
@@ -35,6 +50,8 @@ from escalation.git_authority import (
     probe_landing,
     task_metadata,
 )
+
+pytestmark = pytest.mark.medium
 
 
 class TestFoundOnMainResponse:
@@ -123,13 +140,15 @@ class TestGitAuthorityArm:
     def test_is_a_str_enum(self) -> None:
         assert issubclass(GitAuthorityArm, enum.StrEnum)
 
-    def test_has_exactly_two_members(self) -> None:
-        """There are two git signals and no third: the branch ref still
-        exists and its tip is an ancestor of main, or the ref is gone and a
-        merge marker was found.  A third arm must not appear without a
-        reviewer seeing this move.
+    def test_has_exactly_three_members(self) -> None:
+        """There are three git signals and no fourth: the branch ref still
+        exists and its tip is an ancestor of main; the ref is gone and a
+        merge marker was found; or the ref still exists, its tip is NOT an
+        ancestor of main, and every one of its commits is patch-equivalent
+        on main — the worker-rebased landing.  A fourth arm must not appear
+        without a reviewer seeing this move.
         """
-        assert {m.value for m in GitAuthorityArm} == {'ancestor', 'marker'}
+        assert {m.value for m in GitAuthorityArm} == {'ancestor', 'marker', 'patch_id'}
 
     def test_members_round_trip_as_their_plain_spelling(self) -> None:
         """``arm`` was a bare ``str`` before, and every existing pin compares
@@ -139,24 +158,32 @@ class TestGitAuthorityArm:
         """
         assert GitAuthorityArm.ancestor == 'ancestor'
         assert GitAuthorityArm.marker == 'marker'
+        assert GitAuthorityArm.patch_id == 'patch_id'
         assert isinstance(GitAuthorityArm.ancestor, str)
 
 
+_BACKEND_FAULT_REASON = "get_task error='boom', error_type='BackendUnavailable'"
+
+
+_NO_SUCH_TASK = TaskAbsent()
+
+
 def _harness(
-    *, task: Any = None, raises: bool = False, with_scheduler: bool = True,
+    *, read: Any = _NO_SUCH_TASK, raises: bool = False, with_scheduler: bool = True,
 ) -> types.SimpleNamespace:
     """Build the minimal duck-typed harness ``task_metadata`` reads.
 
-    The function touches nothing but ``harness.scheduler.get_task``, which is
+    The function touches nothing but ``harness.scheduler.read_task``, which is
     why it can be exercised with a two-attribute SimpleNamespace and no MCP
-    server anywhere in sight.
+    server anywhere in sight.  *read* is what ``read_task`` answers: a
+    ``shared.task_read`` outcome, by default the healthy "no such task".
     """
     harness = types.SimpleNamespace()
     if with_scheduler:
         harness.scheduler = types.SimpleNamespace(
-            get_task=(
+            read_task=(
                 AsyncMock(side_effect=RuntimeError('scheduler unreachable'))
-                if raises else AsyncMock(return_value=task)
+                if raises else AsyncMock(return_value=read)
             ),
         )
     return harness
@@ -177,7 +204,7 @@ class TestTaskMetadata:
 
     async def test_healthy_read_with_metadata(self) -> None:
         result = await task_metadata(
-            _harness(task={'metadata': {'branch_base_sha': 'b' * 40}}),
+            _harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}})),
             '4887', site='merge_status',
         )
 
@@ -198,7 +225,7 @@ class TestTaskMetadata:
         the FAULT cases — otherwise ``{}`` is exactly as uninformative as it
         was before the extraction.
         """
-        result = await task_metadata(_harness(task=task), '4887', site='merge_status')
+        result = await task_metadata(_harness(read=TaskFound(task)), '4887', site='merge_status')
 
         assert result.metadata == {}
         assert result.unavailable is False
@@ -208,18 +235,37 @@ class TestTaskMetadata:
         [
             (None, 'harness absent'),
             (_harness(with_scheduler=False), 'no .scheduler attribute'),
-            (_harness(raises=True), 'get_task raised'),
+            (_harness(raises=True), 'read_task raised'),
+            (
+                _harness(read=TaskReadFailed(_BACKEND_FAULT_REASON)),
+                'read_task reported a failed read',
+            ),
+            (_harness(read={'metadata': {}}), 'read_task answered an unexpected value'),
+            (
+                types.SimpleNamespace(
+                    scheduler=types.SimpleNamespace(
+                        get_task=AsyncMock(return_value={'metadata': {}}),
+                    ),
+                ),
+                'scheduler has no read_task',
+            ),
         ],
-        ids=['no_harness', 'no_scheduler', 'get_task_raises'],
+        ids=[
+            'no_harness', 'no_scheduler', 'read_task_raises',
+            'read_task_reports_failure', 'read_task_unexpected_value',
+            'scheduler_without_read_task',
+        ],
     )
     async def test_fault_modes_are_flagged_unavailable(
         self, harness: Any, label: str
     ) -> None:
         """The twin: ``{}`` here means "we could not read", not "nothing there".
 
-        All three must ALSO honour the never-raises guarantee — a fault in
-        the task store must degrade a single guard, not swallow the whole
-        probe.
+        ``read_task_reports_failure`` is the live fault in production: the
+        real ``Scheduler.read_task`` never raises, so a fused-memory error
+        reply arrives as a ``TaskReadFailed``, not as an exception.  Every
+        mode must ALSO honour the never-raises guarantee — a fault in the
+        task store must degrade a single guard, not swallow the whole probe.
         """
         result = await task_metadata(harness, '4887', site='merge_status')
 
@@ -227,7 +273,7 @@ class TestTaskMetadata:
         assert result.unavailable is True, f'{label}: must be flagged unavailable'
 
     async def test_absent_task_is_a_fact_not_a_fault(self) -> None:
-        """THE ONE GENUINELY ARGUABLE CELL — ``get_task`` answering None.
+        """THE ONE GENUINELY ARGUABLE CELL — ``read_task`` answering TaskAbsent.
 
         Decided as ``unavailable is False``, i.e. "no such task" is a FACT.
 
@@ -246,7 +292,7 @@ class TestTaskMetadata:
         conflation this flag exists to remove, and it would leave η unable to
         tell them apart. The module docstring states the same rule.
         """
-        result = await task_metadata(_harness(task=None), '4887', site='merge_status')
+        result = await task_metadata(_harness(read=TaskAbsent()), '4887', site='merge_status')
 
         assert result.metadata == {}
         assert result.unavailable is False
@@ -265,6 +311,22 @@ class TestTaskMetadata:
             f'the site label must be interpolated into the warning, got: {caplog.text!r}'
         )
         assert 'merge_status' not in caplog.text
+
+    async def test_failed_read_is_logged_with_the_site_label_not_the_reason(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``Scheduler.read_task`` owns the reason's WARNING; repeating it here
+        logged one fault twice.
+        """
+        with caplog.at_level(logging.WARNING):
+            await task_metadata(
+                _harness(read=TaskReadFailed(_BACKEND_FAULT_REASON)),
+                '4887', site='merge_request',
+            )
+
+        assert 'merge_request' in caplog.text
+        assert '4887' in caplog.text
+        assert 'BackendUnavailable' not in caplog.text
 
 
 class TestTaskMetadataResult:
@@ -309,34 +371,38 @@ def _probe_git_ops(**overrides: Any) -> types.SimpleNamespace:
         is_ancestor=AsyncMock(return_value=False),
         find_merge_marker=AsyncMock(return_value=None),
         find_task_citation_commit=AsyncMock(return_value=None),
-        commit_effect_present_in_main=AsyncMock(return_value=True),
+        net_diff_is_empty=merge_marker_net_diff(),
+        is_ancestor_checked=AsyncMock(return_value=True),
     )
     for name, fn in overrides.items():
         setattr(stub, name, fn)
     return stub
 
 
-def _ancestor_git_ops(
-    *, tip: str, citation: str | None = None, effect_present: bool = True,
-) -> types.SimpleNamespace:
+def _ancestor_git_ops(*, tip: str) -> types.SimpleNamespace:
+    """A live ref whose tip is an ancestor of main.
+
+    Past its own guards the ancestor arm asks ``branch_work_landed``, which a
+    stub cannot answer; pair this with
+    :func:`_landing_verdicts.stub_landing_producer`.
+    """
     return _probe_git_ops(
         resolve_branch_sha=AsyncMock(
             side_effect=lambda b: tip if b.startswith('task/') else _MAIN
         ),
         is_ancestor=AsyncMock(return_value=True),
-        find_task_citation_commit=AsyncMock(return_value=citation),
-        commit_effect_present_in_main=AsyncMock(return_value=effect_present),
     )
 
 
 def _marker_git_ops(
-    *, marker: str | None, predates_base: bool = False, effect_present: bool = True,
+    *, marker: str | None, predates_base: bool = False, net_diff_empty: bool | None = False,
 ) -> types.SimpleNamespace:
+    """A gone ref whose merge marker's own change is *net_diff_empty* (None: unreadable)."""
     return _probe_git_ops(
         resolve_branch_sha=AsyncMock(return_value=None),   # branch ref gone
         is_ancestor=AsyncMock(return_value=predates_base),
         find_merge_marker=AsyncMock(return_value=marker),
-        commit_effect_present_in_main=AsyncMock(return_value=effect_present),
+        net_diff_is_empty=merge_marker_net_diff(net_diff_empty),
     )
 
 
@@ -359,11 +425,8 @@ def _config(tmp_path: Path, *, commit_citation_pattern: str | None = None) -> An
 def _task_declaring_checks() -> dict[str, Any]:
     """A task record whose metadata declares a delivered check.
 
-    Non-empty is the whole point: ``_evidence_verdict`` forwards
-    ``metadata.delivered_checks or []``, and ``validate_landing_evidence``
-    guards its second accept path on that list being TRUTHY, so an empty
-    list leaves the path unreachable — today's behaviour for every task
-    that declares nothing.
+    Non-empty is the whole point: a differential guarded on that list being
+    TRUTHY would be unreachable for a task that declares nothing.
     """
     return {
         'metadata': {
@@ -378,15 +441,11 @@ def _task_declaring_checks() -> dict[str, Any]:
 def _force_differential_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the three-leg delivered-checks differential confirm.
 
-    Patches the DEFINING module — ``validate_landing_evidence`` resolves
-    ``_delivered_checks_differential`` as a module global, and
-    ``_evidence_verdict``'s own import is per-call — so the REAL accept/reject
-    decision logic is exercised and only the leg-running subprocess work is
-    replaced.  The stub writes the same ``probe`` key the real function
-    writes on a confirmation
-    (``orchestrator/src/orchestrator/landing_evidence.py::_delivered_checks_differential``)
-    and takes ``**kwargs`` because the DISCOVERY arm passes an extra
-    ``anchor_is_branch_tip`` keyword the CANDIDATE arm does not.
+    Patches the DEFINING module, which resolves
+    ``_delivered_checks_differential`` as a module global, so a producer that
+    consulted it would see it confirm.  The stub writes the same ``probe``
+    key the real function writes on a confirmation
+    (``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_delivered_checks_differential``).
     """
     async def _confirm(
         git_ops: Any, effect_check_sha: str, delivered_checks: Any,
@@ -405,15 +464,19 @@ def _force_differential_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
 class TestProbeLanding:
     """The tier, called directly — no MCP server, no request_id."""
 
-    async def test_ancestor_arm_accept(self, tmp_path: Path) -> None:
+    async def test_ancestor_arm_accept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        stub_landing_producer(monkeypatch, 'landed', evidence_sha='c' * 40)
+
         verdict = await probe_landing(
-            _ancestor_git_ops(tip='a' * 40, citation='c' * 40), '900',
+            _ancestor_git_ops(tip='a' * 40), '900',
             orch_config=_config(tmp_path),
-            harness=_harness(task={'metadata': {'branch_base_sha': 'b' * 40}}),
+            harness=_harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}})),
         )
 
         assert verdict.outcome is GitAuthorityOutcome.found_on_main
-        assert verdict.merge_sha == 'c' * 40, 'merge_sha is the CITATION commit on main'
+        assert verdict.merge_sha == 'c' * 40, "merge_sha is the producer's evidence on main"
         assert verdict.arm is GitAuthorityArm.ancestor
         assert verdict.citation_gate_skipped is False, (
             'the gate RAN here — the flag is the discriminator a provenance '
@@ -424,7 +487,7 @@ class TestProbeLanding:
         verdict = await probe_landing(
             _marker_git_ops(marker='d' * 40), '801',
             orch_config=_config(tmp_path),
-            harness=_harness(task={'metadata': {'branch_base_sha': 'b' * 40}}),
+            harness=_harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}})),
         )
 
         assert verdict.outcome is GitAuthorityOutcome.found_on_main
@@ -435,6 +498,29 @@ class TestProbeLanding:
             'must not claim the gate was SKIPPED — that flag means the '
             'commit_citation_pattern opt-out weakened merge_sha'
         )
+
+    @pytest.mark.parametrize('make_git_ops', [
+        pytest.param(lambda: _marker_git_ops(marker='d' * 40), id='marker'),
+        pytest.param(
+            lambda: _ancestor_git_ops(tip='a' * 40), id='ancestor',
+        ),
+    ])
+    @pytest.mark.parametrize('key', ['801', 'task/801'], ids=['bare', 'prefixed'])
+    async def test_metadata_is_read_by_the_bare_task_id_for_either_key_shape(
+        self, tmp_path: Path, key: str, monkeypatch: pytest.MonkeyPatch,
+        make_git_ops: Callable[[], types.SimpleNamespace],
+    ) -> None:
+        """probe_landing derives the task id it reads metadata by from either key shape."""
+        stub_landing_producer(monkeypatch, 'landed', evidence_sha='c' * 40)
+        git_ops = make_git_ops()
+        harness = _harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}}))
+
+        verdict = await probe_landing(
+            git_ops, key, orch_config=_config(tmp_path), harness=harness,
+        )
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main
+        harness.scheduler.read_task.assert_awaited_once_with('801')
 
     async def test_citation_gate_opt_out_arm(self, tmp_path: Path) -> None:
         """``commit_citation_pattern == ''`` — the ONLY path that answers
@@ -452,11 +538,11 @@ class TestProbeLanding:
         stamps.
         """
         tip = 'a' * 40
-        git_ops = _ancestor_git_ops(tip=tip, citation=None)
+        git_ops = _ancestor_git_ops(tip=tip)
 
         verdict = await probe_landing(
             git_ops, '904', orch_config=_config(tmp_path, commit_citation_pattern=''),
-            harness=_harness(task={'metadata': {'branch_base_sha': 'b' * 40}}),
+            harness=_harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}})),
         )
 
         assert verdict.outcome is GitAuthorityOutcome.found_on_main
@@ -470,194 +556,144 @@ class TestProbeLanding:
         assert verdict.reason is None
         git_ops.find_task_citation_commit.assert_not_called()
 
-    async def test_ancestor_effect_absent_is_landed_unconfirmed(
-        self, tmp_path: Path
+    async def test_ancestor_no_attribution_is_landed_unconfirmed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """THE MEASURED 95.4% COMMON CASE, and the reason both outcomes exist.
+        """The reason both outcomes exist.
 
-        A citing commit was FOUND on main — git positively established this
-        branch's work landed — and only effect-survival failed.  Reporting
-        that as ``no_signal`` would claim we know nothing, which is false.
+        The producer proved the branch's work is on main and could not
+        attribute it to the task.  Reporting that as ``no_signal`` would
+        claim we know nothing, which is false.
         """
+        stub_landing_producer(monkeypatch, 'no_attribution')
+
         verdict = await probe_landing(
-            _ancestor_git_ops(tip='a' * 40, citation='c' * 40, effect_present=False),
-            '901', orch_config=_config(tmp_path),
-            harness=_harness(task={'metadata': {'branch_base_sha': 'b' * 40}}),
+            _ancestor_git_ops(tip='a' * 40), '3031',
+            orch_config=_config(tmp_path),
+            harness=_harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}})),
         )
 
         assert verdict.outcome is GitAuthorityOutcome.landed_unconfirmed
-        assert verdict.reason == 'effect_absent'
-        assert verdict.evidence_sha == 'c' * 40
+        assert verdict.arm is GitAuthorityArm.ancestor
+        assert verdict.reason == 'no_attribution'
+        assert verdict.evidence_sha is None
         assert verdict.merge_sha is None, 'merge_sha is for ACCEPTED landings only'
 
-    async def test_ancestor_no_citation_is_landed_unconfirmed(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(('reason', 'outcome'), [
+        ('not_landed', GitAuthorityOutcome.no_signal),
+        ('no_op_landing', GitAuthorityOutcome.no_signal),
+        ('degenerate_branch', GitAuthorityOutcome.no_signal),
+        ('git_error', GitAuthorityOutcome.probe_failed),
+    ])
+    async def test_ancestor_arm_maps_every_other_reject(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        reason: str, outcome: GitAuthorityOutcome,
     ) -> None:
+        """No landing established is ``no_signal``; a detector that could not
+        look is ``probe_failed``, never a negative."""
+        stub_landing_producer(monkeypatch, reason)
+
         verdict = await probe_landing(
-            _ancestor_git_ops(tip='a' * 40, citation=None), '3031',
+            _ancestor_git_ops(tip='a' * 40), '3031',
             orch_config=_config(tmp_path),
-            harness=_harness(task={'metadata': {'branch_base_sha': 'b' * 40}}),
+            harness=_harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}})),
         )
 
-        assert verdict.outcome is GitAuthorityOutcome.landed_unconfirmed
-        assert verdict.reason == 'no_citation'
-        assert verdict.evidence_sha is None
-        assert verdict.merge_sha is None
-
-    async def test_marker_effect_absent_is_landed_unconfirmed(
-        self, tmp_path: Path
-    ) -> None:
-        verdict = await probe_landing(
-            _marker_git_ops(marker='d' * 40, effect_present=False), '803',
-            orch_config=_config(tmp_path),
-            harness=_harness(task={'metadata': {'branch_base_sha': 'b' * 40}}),
-        )
-
-        assert verdict.outcome is GitAuthorityOutcome.landed_unconfirmed
-        assert verdict.arm is GitAuthorityArm.marker
-        assert verdict.evidence_sha == 'd' * 40
-        assert verdict.merge_sha is None
-
-    # ---------------------------------------------------------------
-    # The delivered-checks rescue — the SECOND way ``merge_sha``'s
-    # guarantee can be weakened, and the one THIS module's own wiring
-    # made reachable for the first time.
-    #
-    # ``_evidence_verdict`` passes ``delivered_checks=`` into
-    # ``validate_landing_evidence``; it is the only production call site
-    # that has ever done so.  That activates the SECOND ACCEPT PATH which
-    # sits INSIDE the ``commit_effect_present_in_main(...) is False``
-    # branch in BOTH modes, so a ``found_on_main`` with a populated
-    # ``merge_sha`` can now name a landing whose effect is ABSENT at main
-    # HEAD — the task-1175 reverted-landing shape the FIX 1' guard exists
-    # to catch.
-    #
-    # The differential is forced through the DEFINING module
-    # (``orchestrator.merge_lane.landing_evidence``), the same way
-    # ``test_merge_status_git_authority.py``'s
-    # ``_record_validate_landing_evidence`` patches its own target, so the
-    # REAL ``validate_landing_evidence`` decision logic stays in the loop.
-    # That is the point: these pin that the second accept path is
-    # REACHABLE FROM HERE, which a stubbed-out ``validate_landing_evidence``
-    # returning a hand-built accepted verdict would not.
-    # ---------------------------------------------------------------
-
-    async def test_ancestor_arm_accept_rescued_by_delivered_checks(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Effect ABSENT, accepted anyway — and the verdict says which.
-
-        Same git facts as
-        ``test_ancestor_effect_absent_is_landed_unconfirmed`` above; the
-        ONLY differences are a task that declares delivered_checks and a
-        differential that confirms.  Without
-        ``rescued_by_delivered_checks`` this verdict is byte-identical to
-        the fully-guarded accept two tests up, and a provenance writer
-        stamping ``merge_sha`` cannot tell a live landing from a reverted
-        one.
-        """
-        _force_differential_confirm(monkeypatch)
-
-        verdict = await probe_landing(
-            _ancestor_git_ops(tip='a' * 40, citation='c' * 40, effect_present=False),
-            '907', orch_config=_config(tmp_path),
-            harness=_harness(task=_task_declaring_checks()),
-        )
-
-        assert verdict.outcome is GitAuthorityOutcome.found_on_main, (
-            'precondition: the differential must actually rescue the reject, '
-            'otherwise this pins nothing'
-        )
-        assert verdict.merge_sha == 'c' * 40
+        assert verdict.outcome is outcome
         assert verdict.arm is GitAuthorityArm.ancestor
-        assert verdict.rescued_by_delivered_checks is True
-        assert verdict.citation_gate_skipped is False, (
-            'the two weakenings are INDEPENDENT — the citation gate ran and '
-            'passed here; only the effect-present guarantee was traded away'
-        )
-        assert verdict.merge_sha_fully_guarded is False
+        assert verdict.reason == reason
+        assert verdict.merge_sha is None
 
-    async def test_marker_arm_accept_rescued_by_delivered_checks(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(('net_diff_empty', 'reason', 'outcome'), [
+        pytest.param(True, 'no_op_landing', GitAuthorityOutcome.no_signal, id='empty_marker'),
+        pytest.param(None, 'git_error', GitAuthorityOutcome.probe_failed, id='unreadable'),
+    ])
+    async def test_a_marker_reject_maps_as_the_live_arms_do(
+        self, tmp_path: Path, net_diff_empty: bool | None, reason: str,
+        outcome: GitAuthorityOutcome,
     ) -> None:
-        """The CANDIDATE-mode half of the same rescue.
-
-        Both arms are pinned because the two ``_accept`` calls are at
-        different lines in different modes of ``validate_landing_evidence``
-        — a fix that carries the signal through one does not imply the
-        other.
-        """
-        _force_differential_confirm(monkeypatch)
-
+        """An empty marker establishes no landing; one git cannot read is ``probe_failed``."""
         verdict = await probe_landing(
-            _marker_git_ops(marker='d' * 40, effect_present=False), '908',
+            _marker_git_ops(marker='d' * 40, net_diff_empty=net_diff_empty), '803',
             orch_config=_config(tmp_path),
-            harness=_harness(task=_task_declaring_checks()),
+            harness=_harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}})),
         )
 
-        assert verdict.outcome is GitAuthorityOutcome.found_on_main, (
-            'precondition: the differential must actually rescue the reject'
-        )
-        assert verdict.merge_sha == 'd' * 40
+        assert verdict.outcome is outcome
         assert verdict.arm is GitAuthorityArm.marker
-        assert verdict.rescued_by_delivered_checks is True
-        assert verdict.merge_sha_fully_guarded is False
+        assert verdict.reason == reason
+        assert verdict.merge_sha is None
 
-    async def test_declaring_checks_does_not_by_itself_set_the_flag(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    # ---------------------------------------------------------------
+    # No arm consults the task's delivered checks: the live-ref arms are
+    # decided by ``branch_work_landed`` (task 4648) and the marker arm by
+    # ``validate_attributed_landing`` (task 12742), neither of which runs the
+    # differential.  These force the differential to confirm and pin that
+    # it changes nothing.
+    # ---------------------------------------------------------------
+
+    @pytest.mark.parametrize(('reason', 'outcome'), [
+        ('landed', GitAuthorityOutcome.found_on_main),
+        ('no_attribution', GitAuthorityOutcome.landed_unconfirmed),
+    ])
+    async def test_the_ancestor_arm_is_never_rescued_by_delivered_checks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        reason: str, outcome: GitAuthorityOutcome,
     ) -> None:
-        """NEGATIVE CONTROL: the flag reports the PROBE OUTCOME, not the
-        task's declaration.
+        """A task declaring checks, and a differential that WOULD confirm.
 
-        Identical task metadata to the rescued case; the only change is
-        that the effect-present guard ACCEPTS, so the differential is never
-        consulted at all (``landing_evidence.py``'s consumer documents the
-        absent ``delivered_checks_outcome`` as "the survival check
-        accepted, so there was nothing to rescue").  A flag that merely
-        echoed ``metadata.delivered_checks`` would fail here — and would
-        wrongly warn about every capability task's fully-guarded landing.
+        The ancestor arm's producer never consults the checks, so its accept
+        stays fully guarded and its reject stays a reject.
         """
+        _force_differential_confirm(monkeypatch)
+        stub_landing_producer(
+            monkeypatch, reason, evidence_sha='c' * 40 if reason == 'landed' else None,
+        )
+
+        verdict = await probe_landing(
+            _ancestor_git_ops(tip='a' * 40), '907', orch_config=_config(tmp_path),
+            harness=_harness(read=TaskFound(_task_declaring_checks())),
+        )
+
+        assert verdict.outcome is outcome
+        assert verdict.arm is GitAuthorityArm.ancestor
+        assert verdict.merge_sha_fully_guarded is (outcome is GitAuthorityOutcome.found_on_main)
+
+    async def test_an_empty_marker_is_never_rescued_by_delivered_checks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A check passing at main does not make an empty marker deliver anything."""
         _force_differential_confirm(monkeypatch)
 
         verdict = await probe_landing(
-            _ancestor_git_ops(tip='a' * 40, citation='c' * 40, effect_present=True),
-            '909', orch_config=_config(tmp_path),
-            harness=_harness(task=_task_declaring_checks()),
+            _marker_git_ops(marker='d' * 40, net_diff_empty=True), '908',
+            orch_config=_config(tmp_path),
+            harness=_harness(read=TaskFound(_task_declaring_checks())),
         )
 
-        assert verdict.outcome is GitAuthorityOutcome.found_on_main
-        assert verdict.merge_sha == 'c' * 40
-        assert verdict.rescued_by_delivered_checks is False
-        assert verdict.merge_sha_fully_guarded is True
+        assert verdict.outcome is GitAuthorityOutcome.no_signal
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.merge_sha is None
 
-    async def test_citation_gate_opt_out_leaves_the_rescue_flag_clear(
+    async def test_citation_gate_opt_out_is_not_fully_guarded(
         self, tmp_path: Path
     ) -> None:
-        """The two weakenings stay independent in the other direction too.
-
-        The opt-out path returns straight out of ``probe_landing`` without
-        reaching ``_evidence_verdict``, so no differential can have run —
-        claiming a rescue here would be a fabricated provenance fact.
-        """
+        """The opt-out returns the raw branch tip, so it may not be stamped as-is."""
         verdict = await probe_landing(
-            _ancestor_git_ops(tip='a' * 40, citation=None), '910',
+            _ancestor_git_ops(tip='a' * 40), '910',
             orch_config=_config(tmp_path, commit_citation_pattern=''),
-            harness=_harness(task=_task_declaring_checks()),
+            harness=_harness(read=TaskFound(_task_declaring_checks())),
         )
 
         assert verdict.outcome is GitAuthorityOutcome.found_on_main
         assert verdict.citation_gate_skipped is True
-        assert verdict.rescued_by_delivered_checks is False
-        assert verdict.merge_sha_fully_guarded is False, (
-            'either weakening alone is enough to disqualify merge_sha from '
-            'being stamped as-is'
-        )
+        assert verdict.merge_sha_fully_guarded is False
 
     @pytest.mark.parametrize(
         'git_ops,task,label',
         [
             (
-                _ancestor_git_ops(tip='b' * 40, citation='c' * 40),
+                _ancestor_git_ops(tip='b' * 40),
                 {'metadata': {'branch_base_sha': 'b' * 40}},
                 'degenerate branch — tip still at its creation point',
             ),
@@ -700,7 +736,7 @@ class TestProbeLanding:
         """
         verdict = await probe_landing(
             git_ops, '800',
-            orch_config=_config(tmp_path), harness=_harness(task=task),
+            orch_config=_config(tmp_path), harness=_harness(read=TaskFound(task)),
         )
 
         assert verdict.outcome is GitAuthorityOutcome.no_signal, label
@@ -719,7 +755,7 @@ class TestProbeLanding:
                 resolve_branch_sha=AsyncMock(side_effect=RuntimeError('git exploded')),
             ),
             '905', orch_config=_config(tmp_path),
-            harness=_harness(task={'metadata': {}}),
+            harness=_harness(read=TaskFound({'metadata': {}})),
         )
 
         assert verdict.outcome is GitAuthorityOutcome.probe_failed
@@ -734,7 +770,7 @@ class TestProbeLanding:
                 is_ancestor=AsyncMock(side_effect=RuntimeError('git exploded')),
             ),
             '905', orch_config=_config(tmp_path),
-            harness=_harness(task={'metadata': {}}),
+            harness=_harness(read=TaskFound({'metadata': {}})),
         )
 
         assert verdict.outcome is GitAuthorityOutcome.probe_failed
@@ -771,28 +807,30 @@ class TestProbeLanding:
         assert 'merge_status' not in caplog.text
 
     async def test_site_reaches_the_metadata_fetch(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The label is threaded THROUGH to ``task_metadata``, not just used
         by the wrapper — a scheduler fault under a reconciler probe is logged
         against the reconciler.
         """
+        stub_landing_producer(monkeypatch, 'landed', evidence_sha='c' * 40)
         with caplog.at_level(logging.WARNING):
             verdict = await probe_landing(
-                _ancestor_git_ops(tip='a' * 40, citation='c' * 40), '4651',
+                _ancestor_git_ops(tip='a' * 40), '4651',
                 orch_config=_config(tmp_path), harness=_harness(raises=True),
                 site='landed_reconciler',
             )
 
         assert verdict.metadata_unavailable is True, 'precondition: the fetch faulted'
-        assert 'scheduler.get_task' in caplog.text
+        assert 'scheduler.read_task' in caplog.text
         assert 'landed_reconciler' in caplog.text, (
             f'the metadata degradation must name the CALLER, got: {caplog.text!r}'
         )
         assert 'merge_status' not in caplog.text
 
     async def test_metadata_unavailable_is_threaded_onto_the_verdict(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """THE G7 PAYLOAD, and it can only be pinned here.
 
@@ -802,20 +840,676 @@ class TestProbeLanding:
         that one's scheduler raises: the outcome is identical and the flag is
         not.
         """
+        stub_landing_producer(monkeypatch, 'landed', evidence_sha='c' * 40)
         healthy = await probe_landing(
-            _ancestor_git_ops(tip='a' * 40, citation='c' * 40), '906',
-            orch_config=_config(tmp_path), harness=_harness(task={'metadata': {}}),
+            _ancestor_git_ops(tip='a' * 40), '906',
+            orch_config=_config(tmp_path), harness=_harness(read=TaskFound({'metadata': {}})),
         )
         faulted = await probe_landing(
-            _ancestor_git_ops(tip='a' * 40, citation='c' * 40), '906',
+            _ancestor_git_ops(tip='a' * 40), '906',
             orch_config=_config(tmp_path), harness=_harness(raises=True),
         )
 
-        assert healthy.outcome is faulted.outcome, (
+        assert healthy.outcome is faulted.outcome is GitAuthorityOutcome.found_on_main, (
             'precondition: the fault must not change the OUTCOME, only the flag'
         )
         assert healthy.metadata_unavailable is False
         assert faulted.metadata_unavailable is True
+
+
+@pytest.fixture
+def fresh_landing_tally(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Charge the real producer's verdicts to a throwaway tally.
+
+    ``branch_work_landed`` charges the process-lifetime
+    ``orchestrator.merge_lane.landing_evidence.LANDING_TALLY`` on every
+    verdict; that attribute's own comment says tests replace it for isolation.
+    """
+    from orchestrator.merge_lane.landing_evidence import LandingTally
+    monkeypatch.setattr(
+        'orchestrator.merge_lane.landing_evidence.LANDING_TALLY', LandingTally(),
+    )
+
+
+async def _probe_repo(
+    repo: Path, tid: str, *, metadata: dict[str, Any] | None = None, read_raises: bool = False,
+    commit_citation_pattern: str | None = None, harness: Any = None,
+) -> GitAuthorityVerdict:
+    """Probe *tid*'s branch in the real repo at *repo*.
+
+    The task read answers *metadata* (none by default), or raises when
+    *read_raises*.  A prebuilt *harness* replaces that one, for a test that
+    asserts on the read itself.  *commit_citation_pattern* is the project's
+    ``git.commit_citation_pattern``.
+    """
+    from orchestrator.git_ops import GitOps
+    config = _config(repo, commit_citation_pattern=commit_citation_pattern)
+    if harness is None:
+        harness = _harness(read=TaskFound({'metadata': metadata or {}}), raises=read_raises)
+    return await probe_landing(
+        GitOps(config.git, repo), tid, orch_config=config, harness=harness,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('fresh_landing_tally')
+class TestProbeLandingPatchIdArm:
+    """A live ref that is NOT an ancestor of main, decided in real git.
+
+    ``GitOps.advance_main``'s rebased path leaves exactly this: every branch
+    commit rewritten onto main, the ref retained at its pre-rebase tip.  The
+    arm delegates the decision to the real ``branch_work_landed``, so these
+    run real git rather than stubs.
+    """
+
+    async def test_cited_rebased_landing_is_found_on_main_at_the_citing_commit(
+        self, tmp_path: Path,
+    ) -> None:
+        landing = build_rebased_solo_landing(tmp_path / 'repo', '6978', cited=True)
+
+        verdict = await _probe_repo(landing.repo, '6978')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.merge_sha == verdict.evidence_sha == landing.citing_sha, (
+            'merge_sha is the rebased CITING commit on main, never the retained '
+            'pre-rebase tip and never main HEAD'
+        )
+        assert verdict.reason == 'landed'
+        assert verdict.citation_gate_skipped is False
+        assert verdict.merge_sha_fully_guarded is True
+
+    async def test_uncited_rebased_landing_is_found_on_main_at_the_tips_patch_id_twin(
+        self, tmp_path: Path,
+    ) -> None:
+        landing = build_rebased_solo_landing(tmp_path / 'repo', '6978', cited=False)
+
+        verdict = await _probe_repo(landing.repo, '6978')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.merge_sha == landing.main_tip, (
+            "with no citing commit, merge_sha is the branch tip's patch-id twin on main"
+        )
+        assert verdict.merge_sha != landing.branch_tip
+
+    async def test_unlanded_live_branch_is_no_signal(self, tmp_path: Path) -> None:
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        add_unlanded_branch(repo, '6978')
+
+        verdict = await _probe_repo(repo, '6978')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.merge_sha is None
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.reason == 'not_landed'
+
+    async def test_commit_added_after_the_landing_is_no_signal(self, tmp_path: Path) -> None:
+        """A branch commit main lacks keeps the arm from answering found_on_main.
+
+        Such a commit reads '+' in ``git cherry``, and so does a genuine
+        landing whose context drifted (task 6936).  Either way the answer is
+        ``no_signal``: here the arm under-reports.
+        """
+        landing = build_rebased_solo_landing(tmp_path / 'repo', '6978', cited=True)
+        landing_git(landing.repo, 'checkout', 'task/6978')
+        landing_commit(landing.repo, 'amend: after the landing', 'after.txt')
+        landing_git(landing.repo, 'checkout', 'main')
+
+        verdict = await _probe_repo(landing.repo, '6978')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.merge_sha is None
+        assert verdict.reason == 'not_landed'
+
+    async def test_contained_but_unattributable_is_landed_unconfirmed(
+        self, tmp_path: Path,
+    ) -> None:
+        """Containment proven, attribution refused: a landing, not a miss.
+
+        Main holds two commits sharing the tip's patch-id and subject, so
+        ``git cherry`` reports every branch commit contained while the twin
+        lookup refuses to guess between them.
+        """
+        landing = build_rebased_solo_landing(tmp_path / 'repo', '6978', cited=False)
+        reapply_tip_on_main(landing)
+
+        verdict = await _probe_repo(landing.repo, '6978')
+
+        assert verdict.outcome is GitAuthorityOutcome.landed_unconfirmed, verdict
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.reason == 'no_attribution'
+        assert verdict.merge_sha is None
+        assert verdict.merge_sha_fully_guarded is False
+
+    async def test_a_detector_that_cannot_look_is_probe_failed_and_names_the_site(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """``git_error`` is a claim about the detector, never a negative.
+
+        The stub answers the two calls the dispatch makes and nothing else,
+        so the real ``branch_work_landed`` hits a missing primitive and
+        contains it as ``git_error``.
+        """
+        git_ops = types.SimpleNamespace(
+            resolve_branch_sha=AsyncMock(
+                side_effect=lambda b: 'a' * 40 if b.startswith('task/') else _MAIN,
+            ),
+            is_ancestor=AsyncMock(return_value=False),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            verdict = await probe_landing(
+                git_ops, '6978', orch_config=_config(tmp_path),
+                harness=_harness(read=TaskFound({'metadata': {}})), site='landed_reconciler',
+            )
+
+        assert verdict.outcome is GitAuthorityOutcome.probe_failed, verdict
+        assert verdict.merge_sha is None
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.reason == 'git_error'
+        assert 'landed_reconciler' in caplog.text
+        assert 'merge_status' not in caplog.text
+
+    async def test_a_metadata_fault_reaches_accept_and_reject_verdicts(
+        self, tmp_path: Path,
+    ) -> None:
+        landed = build_rebased_solo_landing(tmp_path / 'landed', '6978', cited=True)
+        unlanded = tmp_path / 'unlanded'
+        new_repo(unlanded)
+        add_unlanded_branch(unlanded, '6978')
+
+        accepted = await _probe_repo(landed.repo, '6978', read_raises=True)
+        rejected = await _probe_repo(unlanded, '6978', read_raises=True)
+
+        assert accepted.outcome is GitAuthorityOutcome.found_on_main, accepted
+        assert rejected.outcome is GitAuthorityOutcome.no_signal, rejected
+        assert accepted.arm is rejected.arm is GitAuthorityArm.patch_id
+        assert accepted.metadata_unavailable is True
+        assert rejected.metadata_unavailable is True
+
+    async def test_a_net_empty_branch_is_a_no_op_landing_and_no_signal(
+        self, tmp_path: Path,
+    ) -> None:
+        """The empty-net-diff guard stands between vacuous containment and ``done``."""
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        add_net_empty_branch(repo, '6978')
+
+        verdict = await _probe_repo(repo, '6978')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.reason == 'no_op_landing'
+        assert verdict.merge_sha is None
+
+    async def test_a_degenerate_branch_is_no_signal(self, tmp_path: Path) -> None:
+        """A tip still equal to the recorded ``branch_base_sha`` delivered nothing."""
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        tip = add_unlanded_branch(repo, '6978')
+
+        verdict = await _probe_repo(repo, '6978', metadata={'branch_base_sha': tip})
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.reason == 'degenerate_branch'
+
+    async def test_main_merged_into_branch_without_recorded_base_is_a_no_op_landing(
+        self, tmp_path: Path,
+    ) -> None:
+        """``git cherry`` prints nothing here, and the no-op guard catches it.
+
+        With no recorded base the guard measures from merge-base(main, tip),
+        which is main's tip, and the branch adds nothing beyond it.
+        """
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        add_main_merged_branch(repo, '6978', earlier_citation=True)
+
+        verdict = await _probe_repo(repo, '6978')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.reason == 'no_op_landing'
+
+    async def test_main_merged_into_branch_with_recorded_base_is_not_a_landing(
+        self, tmp_path: Path,
+    ) -> None:
+        """The same branch, with the creation point every dispatched task records.
+
+        Empty ``git cherry`` output carries no content proof: the branch has
+        no non-merge commit beyond main, so nothing of its own is shown to be
+        on main and it is not a landing, whatever an earlier round cited.
+        """
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        base = add_main_merged_branch(repo, '6978', earlier_citation=True)
+
+        verdict = await _probe_repo(repo, '6978', metadata={'branch_base_sha': base})
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.reason == 'not_landed'
+        assert verdict.merge_sha is None
+
+    async def test_an_opted_out_project_answers_at_the_patch_id_twin_not_the_citing_commit(
+        self, tmp_path: Path,
+    ) -> None:
+        landing = build_rebased_solo_landing(tmp_path / 'repo', '6978', cited=True)
+
+        verdict = await _probe_repo(landing.repo, '6978', commit_citation_pattern='')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.merge_sha == landing.main_tip
+        assert verdict.merge_sha != landing.citing_sha
+        assert verdict.merge_sha_fully_guarded is True
+        assert verdict.citation_gate_skipped is False
+
+    async def test_a_project_override_pattern_decides_the_patch_id_arms_citation(
+        self, tmp_path: Path,
+    ) -> None:
+        landing = build_rebased_solo_landing(tmp_path / 'repo', '6978', cited=False)
+        squash = landing_commit(landing.repo, 'Fix an unrelated thing (#6978)', 'squash.txt')
+
+        overridden = await _probe_repo(
+            landing.repo, '6978', commit_citation_pattern=r'^\[{tid}\]',
+        )
+        default = await _probe_repo(landing.repo, '6978')
+
+        assert overridden.merge_sha == landing.main_tip, overridden
+        assert default.merge_sha == squash, default
+
+
+def _write_and_commit(root: Path, subject: str, files: dict[str, str]) -> str:
+    for name, body in files.items():
+        (root / name).write_text(body)
+    landing_git(root, 'add', *files)
+    landing_git(root, 'commit', '-m', subject)
+    return landing_git(root, 'rev-parse', 'HEAD')
+
+
+def _lines(stem: str, count: int) -> str:
+    return ''.join(f'{stem} line {n}\n' for n in range(count))
+
+
+def _merged_landing_then_same_path_churn(root: Path, task_id: str) -> tuple[str, str]:
+    """``task/<task_id>`` merged ``--no-ff`` into main, then main rewrites its paths.
+
+    Three later main commits each replace every line the task added, which is
+    the churn a decaying effect-present check reads as "reverted".  Returns
+    ``(merge_sha, branch_base_sha)``.
+    """
+    branch = f'task/{task_id}'
+    new_repo(root)
+    base = landing_git(root, 'rev-parse', 'main')
+    landing_git(root, 'checkout', '-b', branch)
+    _write_and_commit(root, f'feat({task_id}): add the module', {'work.py': _lines('feature', 40)})
+    _write_and_commit(root, f'test({task_id}): cover the module', {'helper.py': _lines('helper', 30)})
+    landing_git(root, 'checkout', 'main')
+    landing_git(root, 'merge', '--no-ff', '-m', f'Merge {branch} into main', branch)
+    merge_sha = landing_git(root, 'rev-parse', 'main')
+    for n in range(3):
+        _write_and_commit(root, f'refactor: churn {n}', {
+            'work.py': _lines(f'churn {n}', 40), 'helper.py': _lines(f'churn {n}', 30),
+        })
+    return merge_sha, base
+
+
+def _spy_on_landing_producers(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
+    """Delegating spies on the DEFINING module's two landing producers.
+
+    ``git_authority`` imports both per call, so patching
+    ``orchestrator.merge_lane.landing_evidence`` is what its arms resolve.
+    Returns ``(branch_work_landed, validate_attributed_landing)``.
+    """
+    from orchestrator.merge_lane import landing_evidence
+    work_landed = AsyncMock(wraps=landing_evidence.branch_work_landed)
+    attributed = AsyncMock(wraps=landing_evidence.validate_attributed_landing)
+    monkeypatch.setattr(landing_evidence, 'branch_work_landed', work_landed)
+    monkeypatch.setattr(landing_evidence, 'validate_attributed_landing', attributed)
+    return work_landed, attributed
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('fresh_landing_tally')
+class TestProbeLandingAncestorArmDecidesByBranchWorkLanded:
+    """A live tip that IS an ancestor of main, decided by the non-decaying producer.
+
+    Task 4648 repoints the ancestor arm from ``validate_landing_evidence``'s
+    effect-present DISCOVERY policy to ``branch_work_landed``, the same
+    producer the patch-id arm uses.  Its degeneracy guard and the ``''``
+    citation opt-out still run first.  Which policy each landing-detection
+    site keeps is recorded in
+    ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
+    """
+
+    async def test_a_merged_landing_survives_same_path_churn(self, tmp_path: Path) -> None:
+        merge_sha, base = _merged_landing_then_same_path_churn(tmp_path / 'repo', '4648')
+
+        verdict = await _probe_repo(tmp_path / 'repo', '4648', metadata={'branch_base_sha': base})
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.ancestor
+        assert verdict.merge_sha == merge_sha
+        assert verdict.merge_sha_fully_guarded is True
+
+    async def test_a_reseeded_tip_matched_only_by_a_later_subject_is_unconfirmed(
+        self, tmp_path: Path,
+    ) -> None:
+        """esc-4648-5: a later main commit repeating the tip's subject is not its landing."""
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        base = landing_git(repo, 'rev-parse', 'main')
+        foreign = landing_commit(repo, 'chore: tidy the census', 'census.md')
+        landing_git(repo, 'branch', 'task/77', foreign)
+        landing_commit(repo, 'chore: tidy the census', 'census-next.md')
+
+        verdict = await _probe_repo(repo, '77', metadata={'branch_base_sha': base})
+
+        assert verdict.outcome is GitAuthorityOutcome.landed_unconfirmed, verdict
+        assert verdict.arm is GitAuthorityArm.ancestor
+        assert verdict.merge_sha is None
+
+    async def test_the_ancestor_arm_asks_branch_work_landed_not_the_marker_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _merge_sha, base = _merged_landing_then_same_path_churn(tmp_path / 'repo', '4648')
+        metadata = {'branch_base_sha': base}
+        work_landed, attributed = _spy_on_landing_producers(monkeypatch)
+
+        await _probe_repo(tmp_path / 'repo', '4648', metadata=metadata)
+
+        work_landed.assert_awaited_once()
+        assert work_landed.await_args is not None
+        assert work_landed.await_args.kwargs['pattern_template'] is None, (
+            "the project's git.commit_citation_pattern, None here, is forwarded as-is"
+        )
+        assert work_landed.await_args.kwargs['metadata'] == metadata
+        attributed.assert_not_awaited()
+
+    async def test_the_citation_opt_out_still_answers_at_the_tip_without_the_producer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _merge_sha, base = _merged_landing_then_same_path_churn(tmp_path / 'repo', '4648')
+        tip = landing_git(tmp_path / 'repo', 'rev-parse', 'task/4648')
+        work_landed, _attributed = _spy_on_landing_producers(monkeypatch)
+
+        verdict = await _probe_repo(
+            tmp_path / 'repo', '4648', metadata={'branch_base_sha': base},
+            commit_citation_pattern='',
+        )
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.ancestor
+        assert verdict.merge_sha == tip
+        assert verdict.citation_gate_skipped is True
+        work_landed.assert_not_awaited()
+
+    async def test_a_degenerate_ancestor_tip_is_no_signal(self, tmp_path: Path) -> None:
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        base = landing_git(repo, 'rev-parse', 'main')
+        landing_git(repo, 'branch', 'task/4648', base)
+        landing_commit(repo, 'chore: main moves on', 'later.txt')
+
+        verdict = await _probe_repo(repo, '4648', metadata={'branch_base_sha': base})
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.merge_sha is None
+
+    async def test_a_raising_producer_degrades_to_probe_failed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _merge_sha, base = _merged_landing_then_same_path_churn(tmp_path / 'repo', '4648')
+        monkeypatch.setattr(
+            'orchestrator.merge_lane.landing_evidence.branch_work_landed',
+            AsyncMock(side_effect=RuntimeError('producer exploded')),
+        )
+
+        verdict = await _probe_repo(tmp_path / 'repo', '4648', metadata={'branch_base_sha': base})
+
+        assert verdict.outcome is GitAuthorityOutcome.probe_failed, verdict
+        assert verdict.merge_sha is None
+
+
+def _merged_landing_then_ref_deleted(root: Path, task_id: str) -> tuple[str, str]:
+    """``task/<task_id>`` merged ``--no-ff`` into main, then its ref deleted.
+
+    Only the ``Merge task/<task_id> into main`` marker is left to find.
+    Returns ``(merge_sha, branch_base_sha)``.
+    """
+    branch = f'task/{task_id}'
+    new_repo(root)
+    base = landing_git(root, 'rev-parse', 'main')
+    landing_git(root, 'checkout', '-b', branch)
+    _write_and_commit(root, f'feat({task_id}): add the module', {'work.py': _lines('feature', 40)})
+    landing_git(root, 'checkout', 'main')
+    landing_git(root, 'merge', '--no-ff', '-m', f'Merge {branch} into main', branch)
+    landing_git(root, 'branch', '-D', branch)
+    return landing_git(root, 'rev-parse', 'main'), base
+
+
+def _empty_marker_then_ref_deleted(root: Path, task_id: str) -> str:
+    """``task/<task_id>`` adds a file, removes it, merges ``--no-ff``; its ref is deleted.
+
+    The task-1175 shape: the marker's own change is empty.  Returns the merge sha.
+    """
+    branch = f'task/{task_id}'
+    new_repo(root)
+    landing_git(root, 'checkout', '-b', branch)
+    _write_and_commit(root, f'feat({task_id}): add a scratch file', {'scratch.py': _lines('tmp', 5)})
+    landing_git(root, 'rm', '-q', 'scratch.py')
+    landing_git(root, 'commit', '-m', f'revert({task_id}): drop the scratch file')
+    landing_git(root, 'checkout', 'main')
+    landing_git(root, 'merge', '--no-ff', '-m', f'Merge {branch} into main', branch)
+    landing_git(root, 'branch', '-D', branch)
+    return landing_git(root, 'rev-parse', 'main')
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('fresh_landing_tally')
+class TestProbeLandingMarkerArmDecidesByThePatchIdCommitCheck:
+    async def test_a_deleted_ref_marker_is_judged_by_the_attributed_landing_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The marker arm judges the marker by ``validate_attributed_landing`` (task 12742).
+
+        A deleted ref leaves no live tip for ``branch_work_landed`` to judge,
+        so the marker itself is the commit judged, and the producer the
+        live-ref arms use is never asked.  The ruling is recorded in
+        ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
+        """
+        merge_sha, base = _merged_landing_then_ref_deleted(tmp_path / 'repo', '4648')
+        work_landed, attributed = _spy_on_landing_producers(monkeypatch)
+
+        verdict = await _probe_repo(tmp_path / 'repo', '4648', metadata={'branch_base_sha': base})
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.reason == 'landed'
+        assert verdict.merge_sha == merge_sha
+        attributed.assert_awaited_once()
+        assert attributed.await_args is not None
+        assert attributed.await_args.kwargs['landing_sha'] == merge_sha
+        work_landed.assert_not_awaited()
+
+    async def test_a_marker_whose_lines_main_rewrote_is_still_found_on_main(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / 'repo'
+        merge_sha, base = _merged_landing_then_ref_deleted(repo, '4648')
+        _write_and_commit(repo, 'refactor: rewrite the module', {'work.py': _lines('churn', 40)})
+
+        verdict = await _probe_repo(repo, '4648', metadata={'branch_base_sha': base})
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.merge_sha == merge_sha
+        assert verdict.merge_sha_fully_guarded is True
+
+    async def test_an_empty_marker_is_no_signal(self, tmp_path: Path) -> None:
+        """The same mapping the live arms give a no-op landing."""
+        repo = tmp_path / 'repo'
+        _empty_marker_then_ref_deleted(repo, '1175')
+
+        verdict = await _probe_repo(repo, '1175')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.reason == 'no_op_landing'
+        assert verdict.merge_sha is None
+
+
+def _merged_foreign_branch(root: Path, branch: str) -> tuple[str, str]:
+    """*branch*, outside the ``task/`` namespace, merged ``--no-ff`` into main.
+
+    The marker subject is the one ``GitOps._run_no_ff_merge`` writes over the
+    RESOLVED ref.  Returns ``(merge_sha, branch_tip)``.
+    """
+    new_repo(root)
+    landing_git(root, 'checkout', '-b', branch)
+    tip = _write_and_commit(root, 'feat: add the prd', {'prd.md': _lines('prd', 20)})
+    landing_git(root, 'checkout', 'main')
+    landing_git(root, 'merge', '--no-ff', '-m', f'Merge {branch} into main', branch)
+    return landing_git(root, 'rev-parse', 'main'), tip
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('fresh_landing_tally')
+class TestProbeLandingForeignRef:
+    """A key naming a branch outside the ``task/`` namespace (task 7657).
+
+    The key is resolved through
+    ``shared/src/shared/branch_names.py::resolve_queued_ref``, so ``prd/foo``
+    is probed as itself once ``task/prd/foo`` does not exist.  No task names
+    such a ref, so its probe reads no task metadata: the harness here answers
+    a task with a recorded base, which a stray read would apply.
+    """
+
+    @staticmethod
+    async def _probe(
+        repo: Path, key: str, *, metadata: dict[str, Any] | None = None,
+    ) -> tuple[GitAuthorityVerdict, Any]:
+        """Probe *key*, handing back the harness so a test can assert on the task read."""
+        harness = _harness(read=TaskFound({
+            'metadata': {'branch_base_sha': 'b' * 40} if metadata is None else metadata,
+        }))
+        return await _probe_repo(repo, key, harness=harness), harness
+
+    async def test_a_deleted_foreign_ref_is_found_on_main_at_its_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / 'repo'
+        merge_sha, _tip = _merged_foreign_branch(repo, 'prd/foo')
+        landing_git(repo, 'branch', '-D', 'prd/foo')
+
+        verdict, harness = await self._probe(repo, 'prd/foo')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.merge_sha == verdict.evidence_sha == merge_sha
+        assert verdict.merge_sha_fully_guarded is True
+        harness.scheduler.read_task.assert_not_awaited()
+
+    async def test_a_rebased_foreign_landing_is_found_on_main_by_the_patch_id_arm(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        landing_git(repo, 'checkout', '-b', 'prd/bar')
+        landing_commit(repo, 'docs: first', 'first.md')
+        landing_commit(repo, 'docs: second', 'second.md')
+        landing_git(repo, 'checkout', 'main')
+        landing_commit(repo, 'docs: direct-to-main', 'direct.md')
+        landing_git(repo, 'checkout', '-b', 'scratch', 'prd/bar')
+        landing_git(repo, 'rebase', 'main')
+        landing_git(repo, 'checkout', 'main')
+        landing_git(repo, 'merge', '--ff-only', 'scratch')
+        landing_git(repo, 'branch', '-D', 'scratch')
+        main_tip = landing_git(repo, 'rev-parse', 'main')
+
+        verdict, harness = await self._probe(repo, 'prd/bar')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.patch_id
+        assert verdict.merge_sha == main_tip
+        harness.scheduler.read_task.assert_not_awaited()
+
+    async def test_a_retained_foreign_ref_is_found_on_main_at_its_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        """No commit can cite a non-task branch, so its own merge marker attributes it."""
+        repo = tmp_path / 'repo'
+        merge_sha, _tip = _merged_foreign_branch(repo, 'prd/foo')
+
+        verdict, harness = await self._probe(repo, 'prd/foo')
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.merge_sha == merge_sha
+        assert verdict.merge_sha_fully_guarded is True
+        harness.scheduler.read_task.assert_not_awaited()
+
+    async def test_a_foreign_tip_moved_past_its_marker_is_no_signal(
+        self, tmp_path: Path,
+    ) -> None:
+        """An old marker must not vouch for work it did not bring onto main."""
+        repo = tmp_path / 'repo'
+        _merged_foreign_branch(repo, 'prd/foo')
+        landing_git(repo, 'checkout', 'prd/foo')
+        landing_commit(repo, 'docs: more after the landing', 'more.md')
+        landing_git(repo, 'checkout', 'main')
+
+        verdict, _harness = await self._probe(repo, 'prd/foo')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.merge_sha is None
+
+    async def test_a_live_canonical_ref_wins_over_a_live_foreign_ref_of_the_same_key(
+        self, tmp_path: Path,
+    ) -> None:
+        """Probe-order pin: ``task/<key>`` first, as the merge lane resolves it.
+
+        ``prd/foo`` landed by its marker, but ``task/prd/foo`` also exists and
+        carries unlanded work.  The probe answers for the canonical ref, so it
+        reads that task's metadata and never consults the foreign marker.
+        """
+        repo = tmp_path / 'repo'
+        _merged_foreign_branch(repo, 'prd/foo')
+        landing_git(repo, 'checkout', '-b', 'task/prd/foo')
+        landing_commit(repo, 'feat: unlanded task work', 'task.md')
+        landing_git(repo, 'checkout', 'main')
+
+        verdict, harness = await self._probe(repo, 'prd/foo', metadata={})
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.merge_sha is None
+        harness.scheduler.read_task.assert_awaited_once_with('prd/foo')
+
+    async def test_a_live_literal_ref_wins_over_a_deleted_task_ref_of_the_same_key(
+        self, tmp_path: Path,
+    ) -> None:
+        """Probe-order pin: a live candidate beats the gone-ref marker search.
+
+        ``task/7000`` landed by its marker and was deleted; an unrelated live
+        branch is literally named ``7000``.  The resolver returns the live
+        ref, so the probe answers for that branch (outside the task namespace,
+        so no task read) and ``task/7000``'s marker is never consulted, the
+        precedence the merge lane applies through the same shared resolver.
+        """
+        repo = tmp_path / 'repo'
+        _merged_foreign_branch(repo, 'task/7000')
+        landing_git(repo, 'branch', '-D', 'task/7000')
+        landing_git(repo, 'checkout', '-b', '7000')
+        landing_commit(repo, 'feat: unrelated unlanded work', 'other.md')
+        landing_git(repo, 'checkout', 'main')
+
+        verdict, harness = await self._probe(repo, '7000')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.merge_sha is None
+        harness.scheduler.read_task.assert_not_awaited()
 
 
 class TestGitAuthorityVerdict:
@@ -834,7 +1528,25 @@ class TestGitAuthorityVerdict:
                     merge_sha='c' * 40, arm=GitAuthorityArm.ancestor,
                 ),
                 True,
-                'found_on_main with neither weakening — the only stampable case',
+                'found_on_main without the weakening — the only stampable case',
+            ),
+            (
+                GitAuthorityVerdict(
+                    outcome=GitAuthorityOutcome.found_on_main,
+                    merge_sha='d' * 40, arm=GitAuthorityArm.marker,
+                ),
+                True,
+                'marker path: the patch-id commit check does not decay — not a '
+                'weakening',
+            ),
+            (
+                GitAuthorityVerdict(
+                    outcome=GitAuthorityOutcome.found_on_main,
+                    merge_sha='c' * 40, arm=GitAuthorityArm.patch_id,
+                ),
+                True,
+                'patch-id path: the PRD D1 contract checks containment and '
+                'deliberately not effect survival — not a weakening',
             ),
             (
                 GitAuthorityVerdict(
@@ -844,24 +1556,6 @@ class TestGitAuthorityVerdict:
                 ),
                 False,
                 'merge_sha is a raw branch tip, never discovered on main',
-            ),
-            (
-                GitAuthorityVerdict(
-                    outcome=GitAuthorityOutcome.found_on_main,
-                    merge_sha='c' * 40, arm=GitAuthorityArm.ancestor,
-                    rescued_by_delivered_checks=True,
-                ),
-                False,
-                "merge_sha is on main but its effect is absent at main HEAD",
-            ),
-            (
-                GitAuthorityVerdict(
-                    outcome=GitAuthorityOutcome.found_on_main,
-                    merge_sha='a' * 40, arm=GitAuthorityArm.ancestor,
-                    citation_gate_skipped=True, rescued_by_delivered_checks=True,
-                ),
-                False,
-                'both weakenings at once',
             ),
             (
                 GitAuthorityVerdict(
@@ -883,8 +1577,8 @@ class TestGitAuthorityVerdict:
             ),
         ],
         ids=[
-            'fully_guarded', 'citation_gate_skipped', 'rescued',
-            'both_weakenings', 'landed_unconfirmed', 'no_signal', 'probe_failed',
+            'fully_guarded', 'marker_arm', 'patch_id_arm', 'citation_gate_skipped',
+            'landed_unconfirmed', 'no_signal', 'probe_failed',
         ],
     )
     def test_merge_sha_fully_guarded(
@@ -903,7 +1597,7 @@ class TestGitAuthorityVerdict:
         assert verdict.merge_sha_fully_guarded is expected, label
 
     def test_weakening_flags_default_to_the_fully_guarded_reading(self) -> None:
-        """Polarity pin: both flags mean A GUARANTEE WAS WEAKENED.
+        """Polarity pin: the flag means A GUARANTEE WAS WEAKENED.
 
         So a hand-constructed verdict — leaf eta's writer, task 4831's
         mapper — is SAFE by default, and a future field spelled with the
@@ -913,7 +1607,6 @@ class TestGitAuthorityVerdict:
         verdict = GitAuthorityVerdict(outcome=GitAuthorityOutcome.found_on_main)
 
         assert verdict.citation_gate_skipped is False
-        assert verdict.rescued_by_delivered_checks is False
 
 
 def test_module_does_not_statically_import_orchestrator() -> None:
@@ -939,7 +1632,7 @@ def test_module_does_not_statically_import_orchestrator() -> None:
     )
     out = subprocess.run(
         [sys.executable, '-c', probe],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, env=workspace_child_env(),
     )
 
     assert out.stdout.strip() == 'False', (

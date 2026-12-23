@@ -21,51 +21,41 @@ for an invocation that produced no usable reply, and its subclass
 ``NoHeadroom`` for one that no pool account could take.
 
 THE PACKAGE SPELLING, ``from legibility import session_runner``, is the only
-way consumers reach this module, and that is what makes the exception classes
-unique. scripts/legibility/ sits on sys.path beside scripts/, so census's bare
-``import coder`` and nightly's ``from legibility import coder`` build two coder
-module objects. Defined here rather than in coder, the classes exist once
-however coder itself was imported, so ``coder.code_digest`` catches exactly
-what the invoker raises (task 6042).
+way consumers reach this module, as it is for every sibling, so its exception
+classes exist once and ``coder.code_digest`` catches exactly what the invoker
+raises (task 6042). scripts/tests/test_legibility_import_spelling.py enforces
+the one spelling.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute -- same reasoning and same form as coder.py
-# and census.py (tasks 2881/2882/3329). An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy running from a worktree would invoke through the MAIN checkout's runner.
-_SHARED_SRC = Path(__file__).resolve().parents[2] / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from legibility import account_pool  # noqa: E402
-from shared.cli_invoke import (  # noqa: E402
-    AgentResult,
-    AllAccountsCappedException,
-    invoke_with_cap_retry,
-    no_mcp_servers_config,
-)
-from shared.config_dir import (  # noqa: E402
+import _checkout as _checkout
+from legibility import account_pool
+from shared.account_reserve import WorkClass, WorkKind
+from shared.account_state import PoolFrozen
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
     sweep_stale_pid_dirs,
     sweep_stale_pid_dirs_once,
 )
-from shared.neutral_cwd import neutral_cli_cwd  # noqa: E402
-from shared.usage_gate import PoolFrozen  # noqa: E402
+from shared.neutral_cwd import neutral_cli_cwd
 
 logger = logging.getLogger("legibility.session_runner")
 
 _CONFIG_DIR_TASK_PREFIX = "legibility-session-"
+
+_LEGIBILITY_WORK_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role="legibility")
 
 _ERROR_STREAM_TAIL_CHARS = 2000
 """How much of EACH output stream an ``InvocationFailed`` carries. One bound
@@ -107,7 +97,15 @@ class NoHeadroom(InvocationFailed):
     — is task 5947's table.
 
     Never fabricated into a verdict: a capped digest yields no record at all.
+
+    ``clears_at`` is the instant the pool promised this exhaustion lifts by
+    itself, typed, so no consumer parses it back out of the message; ``None``
+    when the pool named none.
     """
+
+    def __init__(self, message: str, *, clears_at: datetime | None = None) -> None:
+        super().__init__(message)
+        self.clears_at = clears_at
 
 
 @dataclass(frozen=True)
@@ -227,6 +225,7 @@ class SessionRunner:
                 config_dir=self._config_dir,
                 max_cap_retries=self._gate.account_count,
                 park_on_frozen_pool=False,
+                work_class=_LEGIBILITY_WORK_CLASS,
                 prompt=prompt,
                 model=model,
                 cwd=cwd,
@@ -293,16 +292,23 @@ def _exhaustion_error(gate, label: str, *, frozen: PoolFrozen | None = None) -> 
     """The exception for a pool with no account left — typed as well as
     worded, because each exhaustion needs a different operator response.
 
-    ====================================  ================  =======================
+    ====================================  ================  ===========================
     pool state                            raised            clears on its own?
-    ====================================  ================  =======================
+    ====================================  ================  ===========================
     no accounts resolved                  NoHeadroom        no — config fault
+    refused the reserve                   NoHeadroom        yes — the reserve's release,
+                                                            but not any auth-failed one
     a model scope exhausted everywhere    NoHeadroom        yes — the scope's reset
     retries spent, an account still live  NoHeadroom        no — not a cap at all
     every account auth-failed             InvocationFailed  no — operator action
     some auth-failed, rest capped         NoHeadroom        only the capped ones
     all capped                            NoHeadroom        yes — weekly reset
-    ====================================  ================  =======================
+    ====================================  ================  ===========================
+
+    Only the reserve row names its release as an instant, so only it sets
+    ``NoHeadroom.clears_at``, and only when it names no rejected credentials:
+    those stay rejected after the release, so such a refusal is only partly
+    self-clearing and, like the mixed row, carries no promise.
 
     The all-auth-failed pool must NOT be a ``NoHeadroom``:
     ``coder.is_cap_deferral`` would turn a majority of those into an exit-0
@@ -324,6 +330,11 @@ def _exhaustion_error(gate, label: str, *, frozen: PoolFrozen | None = None) -> 
             "config/usage-accounts.yaml",
         )
     if frozen is not None:
+        if frozen.reserved_account is not None:
+            return _pool_exhausted(
+                label, f"{frozen} — background work waits for the reserve until its release",
+                clears_at=None if frozen.auth_failed_account_names else frozen.release_at,
+            )
         if frozen.scope is not None:
             return _scope_exhausted_error(label, frozen)
         return _unavailable_pool_error(
@@ -381,8 +392,10 @@ def _rejected_credentials(auth_failed: tuple[str, ...]) -> str:
     )
 
 
-def _pool_exhausted(label: str, reason: str) -> NoHeadroom:
-    return NoHeadroom(f"{label}: {reason}")
+def _pool_exhausted(
+    label: str, reason: str, *, clears_at: datetime | None = None,
+) -> NoHeadroom:
+    return NoHeadroom(f"{label}: {reason}", clears_at=clears_at)
 
 
 def open_pooled_runner(label: str, *, accounts_file=None, env_file=None) -> SessionRunner:

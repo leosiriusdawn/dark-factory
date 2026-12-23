@@ -38,7 +38,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from shared.cli_invoke import (
+from shared.transcript import (
     detect_resumable_progress,
     resumable_progress_for_session,
 )
@@ -77,7 +77,7 @@ def _user(text: str = 'do the task') -> dict:
 def _write_transcript(base: Path, session_id: str, records: list) -> Path:
     """Write *records* as a JSONL transcript under
     base/projects/<slug>/<session_id>.jsonl — the layout
-    ``_resolve_transcript_path`` globs for."""
+    ``shared.transcript.transcript_path`` globs for."""
     slug_dir = base / 'projects' / 'myproject'
     slug_dir.mkdir(parents=True, exist_ok=True)
     transcript = slug_dir / f'{session_id}.jsonl'
@@ -203,7 +203,7 @@ class TestDetectResumableProgress:
         emptiness.  'thinking' is NOT a future shape -- it is present in all 89
         measured orchestrator transcripts -- so this arm is live today; see the
         block-classification comment in
-        ``shared/src/shared/cli_invoke.py::detect_resumable_progress``."""
+        ``shared/src/shared/transcript.py::detect_resumable_progress``."""
         assert detect_resumable_progress(
             [_assistant([{'type': 'server_tool_use', 'name': 'WebSearch'}])]
         ) is True

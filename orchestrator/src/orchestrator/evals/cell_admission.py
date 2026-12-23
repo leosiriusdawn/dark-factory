@@ -124,19 +124,43 @@ def plan_quality_score(
 def is_unmeasurable(metrics: dict[str, Any]) -> bool:
     """Did this trial measure NOTHING — so it must leave EVERY pool?
 
-    True only for a PLAN-ONLY cell with no admissible θ score
-    (:func:`has_plan_quality_score`): the architect was refused, so the cell has
-    no quality, and its recorded ``cost_usd`` / ``workflow_duration_ms`` are the
-    $0.00 / 0 ms of a run that never happened rather than a measurement.
-
-    Averaging those zeros into the row's cost/latency means was the MIRROR IMAGE
-    of the defect task 3118 removed from ``mean_plan_quality``: it handed a
-    schedule-attributable "2x cheaper, 2x faster" bonus to whichever candidate
-    happened to be scheduled inside a cap window — on the very table task 3099
-    makes the operator's ranking surface. A WORKFLOW trial is never unmeasurable
-    here: a failing run really did burn its cost and latency.
+    A PLAN-ONLY cell with no admissible θ score (:func:`has_plan_quality_score`),
+    or a ``cap_tainted`` cell of any other role. A refused cell's quality, cost
+    and latency measure the provider's quota window, not the candidate: counting
+    them hands a schedule-attributable bonus or penalty to whichever candidate
+    ran inside a cap window (task 3118). A workflow cell that failed on content
+    stays: it really did burn its cost and latency. See
+    docs/plan-scoring-and-judge.md, "Workflow cells: refusals and the outcome
+    gate (task 9919)".
     """
-    return is_plan_only(metrics) and not has_plan_quality_score(metrics)
+    if is_plan_only(metrics):
+        return not has_plan_quality_score(metrics)
+    return bool(metrics.get('cap_tainted'))
+
+
+def candidate_cost_usd(metrics: dict[str, Any], *, where: str = '?') -> float:
+    """The spend attributable to the candidate under test in one cell.
+
+    A plan-only cell nets out ``judge_cost_usd``: its plan judge is a fixed
+    harness pin, identical for every architect candidate. The netting is
+    vintage-invariant because cells written before task 3629 persisted
+    ``judge_cost_usd=0.0`` beside an architect-only ``cost_usd``. A workflow
+    cell's ``cost_usd`` is returned unchanged.
+
+    Raises ``ValueError`` naming *where* when a plan-only cell's judge spend
+    exceeds its ``cost_usd``. Rationale: docs/plan-scoring-and-judge.md, "A
+    plan-only cell's cost is its candidate's spend (task 3848)".
+    """
+    cost = float(metrics.get('cost_usd', 0.0) or 0.0)
+    if not is_plan_only(metrics):
+        return cost
+    judge = float(metrics.get('judge_cost_usd', 0.0) or 0.0)
+    if judge > cost:
+        raise ValueError(
+            f'judge_cost_usd {judge} exceeds cost_usd {cost} for {where}: '
+            "judge spend is a subset of the cell's cost_usd"
+        )
+    return cost - judge
 
 
 # The σ validity marker's key, spelled ONCE (task 3628). The sibling

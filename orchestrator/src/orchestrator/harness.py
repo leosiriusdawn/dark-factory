@@ -12,143 +12,295 @@ import json
 import logging
 import os
 import time
+import uuid
+import weakref
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
+from escalation.abandon_children import AbandonDispositions, PreflightVerdict, TaskCancelArgs
+from escalation.action_effects import WORKFLOW_NONE, WORKFLOW_RESUME, effect_for
+from escalation.actionable_l1 import actionable_l1s
+from escalation.authority import watcher_connection_headers
 from escalation.categories import EscalationCategory
-from escalation.classify import is_done_step_commit_orphan
 from escalation.disposition import ExitKind
+from escalation.file_or_refresh import RefreshableAlarm, file_or_refresh
 from escalation.grant_delivery import (
     GRANT_NOT_DELIVERED_MARKER,
     GrantDelivery,
     shortfall_reason,
 )
-from escalation.models import DeliveredCheckOwner, Escalation
+from escalation.models import (
+    DeliveredCheckOwner,
+    Escalation,
+    EwaRateTripFacts,
+    ParkStopTripFacts,
+    ResolutionEvent,
+    ResolveAction,
+    Sentinel,
+)
 from escalation.pins import classify_pins
+from escalation.ruling_target import ruling_target
 from shared import delivered_check_polarity
-from shared.asyncio_tasks import abandon_task
+from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
+from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
+from shared.chain_telemetry import ChainTelemetry
 from shared.cli_invoke import (
-    AllAccountsCappedException,
     invoke_with_cap_retry,
     transcript_exists,
 )
-from shared.config_dir import CONFIG_DIR_PREFIX
+from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
-from shared.elision import elide_at_word
+from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
-from shared.project_layout import escalation_queue_dir, orchestrator_data_dir, runs_db
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pending_stamp
+from shared.project_layout import (
+    escalation_queue_dir,
+    orchestrator_data_dir,
+    runs_db,
+    startup_failures_json,
+)
+from shared.psi import resolve_own_cgroup
 from shared.repo_paths import (
     rejected_dark_factory_root_override,
     resolve_dark_factory_root,
 )
+from shared.scheduler_overrides import OverrideStore, ParkEvictionRequestStore
 from shared.storm_counter import StormCounter
 from shared.systemd_listeners import take_systemd_listeners
-from shared.task_claimant import (
-    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
-    compose_claimant_run_id,
-    has_live_claimant,
-)
+from shared.task_claimant import compose_claimant_run_id, has_live_claimant
+from shared.task_fields import is_deterministic
 from shared.task_metadata import RoutingState
+from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_statuses import TaskStatus
 from shared.task_submit import SubmittedTask
-from shared.timestamps import parse_timestamp_or_warn
 from shared.transcript_archive import (
     archive_task_transcripts,
     durable_archive_path,
     set_archival_failure_hook,
 )
+from shared.usage_gate import UsageGate
 
-from orchestrator import delivered_check_owner, recovery_pins, recut_ruling
+from orchestrator import (
+    abandon_cascade,
+    critical_gate,
+    cross_repo_gate,
+    delivered_check_owner,
+    pure_gate_resolution,
+    queued_work_later_start,
+    recovery_pins,
+    recut_ruling,
+    spawn_t3_lane,
+    substrate_gate,
+)
 from orchestrator import digest as digest_mod
+from orchestrator import verify as verify_mod
+from orchestrator.agent_session_reaper import (
+    ReapTally,
+    ReapVerdict,
+    SessionSidecarClaim,
+    owner_alive,
+    read_sidecar_claim,
+    reap_verdict,
+)
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.sandbox_dispatch import set_backend
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
+from orchestrator.agents.tool_surface import declare_surface
 from orchestrator.agents.watcher_rearm_outcome_guidance import WATCHER_REARM_OUTCOME_GUIDANCE
+from orchestrator.already_landed_abstain_memo import SilentAbstainMemo, silent_abstain_key
 from orchestrator.already_landed_tick_view import (
     AlreadyLandedTickView,
     PendingEscalationsByTask,
     branch_absent_and_unmarked,
     read_already_landed_tick_view,
 )
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import RESUMED_PLAN_STATES, Plan, TaskArtifacts
+from orchestrator.attempt_register import MergeRequestAttempts
+from orchestrator.auto_eval_pair import (
+    AutoEvalPairGate,
+    ResumeHold,
+    branch_adds_nothing,
+    commit_committed_at,
+)
+from orchestrator.auto_eval_redo import redo_submit_text
+from orchestrator.auto_eval_trigger import (
+    AutoEvalSkip,
+    AutoEvalSkipReason,
+    OptimisticBlock,
+    optimistic_block,
+)
 from orchestrator.background_service import (
     DEFAULT_BACKOFF_SECS,
     BackgroundService,
     BackoffPolicy,
     LifecycleRegistry,
+    LifecycleService,
     ManagedService,
 )
-from orchestrator.chain_telemetry import ChainTelemetry
+from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
+from orchestrator.build_cache_observer import (
+    BuildCacheObserver,
+    bind_process_observer,
+    unbind_process_observer,
+)
+from orchestrator.carrier_landing import CarrierLandingCloser
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+from orchestrator.claimant_lease import ClaimantLease, Ownership, lease_claimant_run_id
+from orchestrator.cold_fallback import ColdFallbackReporter
 from orchestrator.config import (
     OrchestratorConfig,
     apply_reload,
     config_unknown_keys_signature,
     load_config,
 )
+from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS, run_recovery_pass
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     gate_mark_done_on_delivered_checks,
 )
+from orchestrator.dep_capability_premise import StalePremiseSweep
 from orchestrator.deploy_state import DeployPhase, DeployState
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.deterministic_runner import (
     DETERMINISTIC_AGENT_ROLE,
     DeterministicRunner,
-    build_milestone_gate_escalation_fields,
+    build_gate_escalation,
+    read_human_gate_facts,
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
+from orchestrator.escalation_moot import (
+    MOOTING_STATES,
+    MootClass,
+    SubjectState,
+    moot_class,
+    subject_state,
+)
+from orchestrator.escalation_moot_sweep import MootSweep, SchedulerMootEvidence
 from orchestrator.escalation_router import InfoL0Sweep, RouterPorts, read_hold, router_owns
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.flake_debt_drain import DRAIN_INTERVAL_SECS, run_drain_pass
+from orchestrator.flake_debt_drain import (
+    DRAIN_INTERVAL_SECS,
+    RESOLUTION_INTERVAL_SECS,
+    DebtResolutionSweep,
+    run_drain_pass,
+)
+from orchestrator.flake_health import HEALTH_TICK_SECS, FlakeHealthSweep
 from orchestrator.flake_ledger import ledger_db_path
 from orchestrator.fleet_drain import DrainIdentity, DrainParticipant, FleetDrainEvent
-from orchestrator.fleet_heartbeat import build_heartbeat_payload, resolve_fleet_dir, write_heartbeat
-from orchestrator.git_ops import GitOps, classify_worktree_entry
+from orchestrator.fleet_heartbeat import (
+    build_heartbeat_payload,
+    is_bare_unit_name,
+    resolve_fleet_dir,
+    verify_host_benches,
+    write_heartbeat,
+)
+from orchestrator.fm_retry import is_fm_null_sentinel
+from orchestrator.git_ops import GitOps, _run, classify_worktree_entry
+from orchestrator.grant_edits import scope_grants
+from orchestrator.idle_workflow_reaper import IDLE_REAPER_INTERVAL_SECS, IdleWorkflowReaper
+from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
+from orchestrator.l0_promotion import promote_l0_to_l1
+from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
+from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
 from orchestrator.lane_lifecycle import LaneRecord
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
+from orchestrator.lane_record_divergence import (
+    STREAKS_FILENAME,
+    LaneDivergence,
+    advance_lane_record_divergence,
+    file_persistent_divergence_alarm,
+)
+from orchestrator.main_health_fix_owner import MainFixTaskFiler, ensure_fix_owner_for_escalation
 from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedMode
+from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES, PollingWorkflowSlots, register_ops_tools
 from orchestrator.mcp_lifecycle import McpLifecycle
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
+from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
+from orchestrator.merge_halt_rehydration import rehydrate_merge_halt
+from orchestrator.merge_hold_intake import MergeHoldIntake
 from orchestrator.merge_lane import enqueue_merge_request
+from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER
+from orchestrator.merge_lane.known_red import KnownRedBook, task_owner_status, unknown_ancestry
+from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingEvidenceVerdict,
+    LandingReason,
     branch_is_degenerate,
+    branch_tip_landed,
+    branch_work_landed,
     file_unattributed_landing_escalation,
+    found_on_main_note,
     is_valid_sha_40,
-    validate_landing_evidence,
+    validate_attributed_landing,
 )
-from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.liveness import (
+    MergeLivenessConfigError,
+    enforce_merge_liveness_margin,
+    enforce_persistent_worktree_serial_lane,
+)
+from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK, VerifyPort
+from orchestrator.merge_lane.queue_store import (
+    JournaledMergeQueue,
+    MergeQueueStore,
+    recover_pending_merges,
+)
+from orchestrator.merge_lane.scan_lane import CulpritScanRunner
+from orchestrator.merge_lane.screen import MergeScreen
 from orchestrator.merge_lane.skew_tripwire import emit_pipeline_landing_tripwire
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
+from orchestrator.merge_lane.types import (
+    IntakeHold,
+    LaneTimingBudgets,
+    MergeOutcome,
+    MergeRoute,
+    QueuedBranch,
+    TrainCallbacks,
+)
 from orchestrator.merge_lane.worker import (
+    PRODUCTION_VERIFIER,
+    InFlightMergeRegistry,
+    NoLandingsCircuitBreaker,
+    SpeculativeMergeWorker,
     reconcile_landed_outbox,
+    reconcile_landed_row,
     reconcile_landed_task,
 )
+from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecovery, StrandSources
+from orchestrator.merge_rejoin import pending_stamps
+from orchestrator.merge_test_schedule import record as schedule_record
+from orchestrator.merge_test_schedule.fit_service import model_fit_background_service
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
-from orchestrator.module_tagger_prompt import (
-    TAGGER_SCHEMA,
-    TAGGER_SYSTEM_PROMPT,
-    build_tagger_prompt,
-)
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
-from orchestrator.overrides import OverrideStore
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalation
+from orchestrator.parked_landed_rows import parked_row_ages, sync_parked_rows_l1
 from orchestrator.pause_policy import (
-    STORED_EWA_PREDICATE_CLASSES,
     HaltNotPermittedError,
     PauseClass,
+    classes_released_by_pause_escalation,
     policy_for,
 )
 from orchestrator.proc_supervision import EscalationSpec
+from orchestrator.progress_age import HeldSlot, ProgressAgeDetector
+from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
+from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
+from orchestrator.quarantine_provenance import QuarantineOutcome
+from orchestrator.queued_work_launch import launch_for
+from orchestrator.queued_work_settle import close_settle_alarms
+from orchestrator.queued_work_view import queued_work_lookup
+from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
+from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (
     STREAK_CHARGING_SITES,
     LeaveReason,
@@ -161,6 +313,8 @@ from orchestrator.recovery_emission import (
     emit_recovery_event,
     emit_recovery_veto_streak_escalation,
     escalation_ages_secs,
+    inherit_veto_streak_alarms,
+    pending_holder_candidates,
     pin_buckets,
     render_shape,
     resolve_recovery_veto_streak_escalation,
@@ -168,31 +322,83 @@ from orchestrator.recovery_emission import (
     veto_signature,
 )
 from orchestrator.recovery_pins import records_pin_recovery
+from orchestrator.rejoin_wait import RejoinWaitPass
+from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick, reserve_refusal
+from orchestrator.reserve_slot_wait import (
+    SLOT_WAIT_SENTINEL,
+    SlotWait,
+    SlotWaitOutcome,
+    slot_wait_escalation,
+    slot_wait_event_data,
+    slot_wait_root_cause,
+)
+from orchestrator.reserve_wait_floor import reserve_waits_by_task
+from orchestrator.reserve_work_class import (
+    RESERVE_TIER_GUARD_ROLE,
+    RESERVE_TIER_NAMES_SENTINEL,
+    admit_tiers_problem,
+    reserve_tier_names_escalation,
+    reserve_tier_names_root_cause,
+)
+from orchestrator.resume_record import ResumeRecord
+from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
-from orchestrator.routing import RoleDefaults
-from orchestrator.routing_dispatch import resolve_and_record_route
-from orchestrator.run_store import RunStore
+from orchestrator.review_trigger import ReviewTrigger
+from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
+from orchestrator.run_reports import HarnessReport, TaskReport
+from orchestrator.run_slots import DispatchScope, RunSlots
+from orchestrator.run_store import RunExitReason, RunStore
+from orchestrator.scheduled_deploy_settle import ScheduledDeploySettler
 from orchestrator.scheduler import (
+    CancelChildrenRejection,
     Scheduler,
     SchedulerCallbacks,
     SetTaskStatusRejected,
     StaleEvidenceRejection,
+    TaskAssignment,
 )
+from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
 from orchestrator.service_restart import (
     FLEET_DEPLOY_CLOCK_RELPATH,
     FLEET_LEASE_RELPATH,
     StaleServiceRestartCoordinator,
     schedule_detached_systemd_restart,
 )
+from orchestrator.shadow_eval import ShadowCoordinator
+from orchestrator.shadow_storm_escalation import answer_storm_resolution, is_storm_record
+from orchestrator.shadow_wiring import SHADOW_SETTLE_INTERVAL_SECS, build_shadow_coordinator
+from orchestrator.slot_exception_backstop import (
+    SlotExceptionStreaks,
+    block_repeated_slot_failure,
+)
 from orchestrator.slot_lease import (
     SlotLease,
-    SuspendedTask,
     culprit,
     suspended_slot_tasks,
     wedged_slot_escalation,
 )
-from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
+from orchestrator.stale_l0_strand_identity import (
+    STALE_L0_STRAND_ROLE,
+    STALE_L0_STRAND_ROOT_CAUSE,
+    STALE_L0_STRAND_SENTINEL,
+)
+from orchestrator.stale_l0_strands import (
+    StaleL0Strand,
+    StaleL0SurfaceSweep,
+    find_stale_l0_strands,
+)
+from orchestrator.startup_steps import (
+    EntryFailures,
+    StartupJournal,
+    StartupStep,
+    StepOutcome,
+    StepStatus,
+    page_crash_loop,
+    run_startup_step,
+)
+from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE, HaltedLaneWaiter
 from orchestrator.strand_conversion import record_strand_conversion
+from orchestrator.stranded_landing_git_error import StrandedLandingGitErrorEscalator
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
     MERGE_REQUEST_RESUBMIT_GRACE_S,
@@ -201,6 +407,7 @@ from orchestrator.stranded_verified_green import (
     merge_request_marker_is_fresh,
     submit_verified_green_merge_request,
 )
+from orchestrator.streaks import StreakCounter
 from orchestrator.systemd_inspect import (
     _INSPECT_TIMEOUT_SECS,
     _deterministic_deploy_health_verdict,
@@ -209,7 +416,6 @@ from orchestrator.systemd_inspect import (
 from orchestrator.task_ground_truth import (
     ON_MAIN_BRANCH_KINDS,
     BranchStateKind,
-    ClaimantSource,
     RecoveryAction,
     TaskGroundTruth,
     leave_reason,
@@ -220,37 +426,85 @@ from orchestrator.task_ground_truth import (
     report_pins_recovery,
     report_would_duplicate_a_handoff,
 )
+from orchestrator.task_meta_gc import TaskMetaGc
+from orchestrator.task_priority import TaskPriority
 from orchestrator.task_runtime import TaskRuntimeState, build_task_runtime_snapshot
 from orchestrator.task_status import (
     ACTIVE_TASK_STATUSES,
     TERMINAL_STATUSES,
     is_infra_held,
 )
-from orchestrator.usage_gate import UsageGate
+from orchestrator.task_verify_dispatch import TaskVerifyDispatcher, policy_from_config
+from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
+from orchestrator.triage_text import clip_cause, clip_summary
+from orchestrator.trip_escalation import (
+    TripEscalationGate,
+    TripEscalationSpec,
+    TripFiling,
+    TripVerdict,
+)
+from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
+from orchestrator.verify import IncarnationStart, redispatch_admission
+from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
+from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import FailureCategory
+from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_verify_hosts
+from orchestrator.verify_runner import RunnerUnavailable
+from orchestrator.watcher_rotation_exit import (
+    WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
+    WATCHER_DRAINED_EXIT_STORM_ALARM,
+    WATCHER_EXIT_SCHEMA,
+    WATCHER_SUPERVISOR_ROLE,
+    WATCHER_SUPERVISOR_SENTINEL,
+    DrainCorroboration,
+    DrainVerdict,
+    RotationExit,
+    WatcherExitReason,
+    claimed_exit_reason,
+    classify_rotation_exit,
+    corroborate_drained_claim,
+)
 from orchestrator.workflow import (
     ResumeFailure,
+    TaskWorkflow,
     TerminalReport,
+    WorkflowMetrics,
     WorkflowOutcome,
     build_workflow,
 )
+from orchestrator.workflow_eviction import (
+    EvictionCause,
+    EvictionRefusal,
+    EvictionResult,
+    EvictionStage,
+    EvictionTarget,
+    evicted_slot_escalation,
+    parks_for_a_human,
+    wedged_l1_due,
+)
+from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON, WorkflowState
 from orchestrator.worktree_identity import identities_match, read_worktree_title
 from orchestrator.zero_progress_requeue import (
     ZeroProgressRequeueTracker,
     emit_zero_progress_requeue_alert,
+    inherit_zero_progress_alarms,
     resolve_zero_progress_requeue_alert,
 )
 
 if TYPE_CHECKING:
+    from shared.uuid_prefix_guard import PrefixResolver
+
+    from orchestrator.merge_lane.halt import AdmissionHalt, OperatorHalt
     from orchestrator.merge_lane.worker import (
         BreakerTrip,
-        SpeculativeMergeWorker,
         TrainCallbackFactory,
     )
-    from orchestrator.warm_lane_pool import WarmLanePoolCensus
+    from orchestrator.verify import VerifyScopeReapReport
+    from orchestrator.warm_lane_pool import WarmLanePool, WarmLanePoolCensus
 
 try:
+    from escalation.prefix_resolver_client import PrefixResolverClient
     from escalation.queue import EscalationQueue
     from escalation.server import create_server
     from escalation.store_identity import StoreIdentity
@@ -266,8 +520,10 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Force-release claimant clears that outlived their bound, kept referenced until they unwind.
-_UNDRAINED_CLAIMANT_CLEARS: set[asyncio.Task] = set()
+# Bounded claimant lease reconciles that outlived their bound, kept referenced until they unwind.
+_UNDRAINED_CLAIMANT_RECONCILES: set[asyncio.Task] = set()
+# Workflow tasks that outlived the shutdown drain, kept referenced until they unwind.
+_UNDRAINED_SHUTDOWN_WORKFLOWS: set[asyncio.Task] = set()
 
 # Maximum number of same-signature blocked→pending re-pends allowed before the
 # 4th flip is withheld and a born-at-L2 human escalation is filed.  A module
@@ -275,21 +531,9 @@ _UNDRAINED_CLAIMANT_CLEARS: set[asyncio.Task] = set()
 # touching config.py / defaults.yaml.
 _REBLOCK_GUARD_THRESHOLD: int = 3
 
-# Kill switch for the LLM module tagger.  Retirement was ratified 2026-08-20
-# (plans/module-tagger-retirement-prd.md); task 4523 deletes
-# ``_tag_task_modules`` end-to-end once task 3122 lands.  Until then this stops
-# every production call site while leaving the method, its prompt module and
-# its tests intact, so 4523's deletion diff is unchanged.  A module constant
-# rather than a config field for the same reason as _REBLOCK_GUARD_THRESHOLD
-# above, and because PRD decision 7 deletes the ``module_tagger`` config
-# surface -- new config here would only be more for 4523 to remove.
-#
-# Untagged tasks fall back to the synthetic ``task-<id>`` lock until the plan
-# boundary's ``_reconcile_scope_locks`` derives real scope from author-declared
-# files.  The PRD's measured basis for accepting that: the tagger's lock was
-# the sole blocker 0 times ever, against 416/240 blocked pairs from
-# author-declared files.
-_MODULE_TAGGER_ENABLED: bool = False
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _bumped_routing_dump(metadata: Any, by: int = 1) -> dict[str, Any]:
@@ -317,6 +561,15 @@ def _bumped_routing_dump(metadata: Any, by: int = 1) -> dict[str, Any]:
 # waits on this sentinel, so dispatch is never blocked. A stable sentinel
 # also gives get_by_task(..., level=2) a durable dedup key across restarts.
 _DIRTY_TREE_ESCALATION_SENTINEL: str = 'dirty-project-root-startup'
+_DIRTY_TREE_ALARM = RefreshableAlarm(
+    task_id=_DIRTY_TREE_ESCALATION_SENTINEL,
+    level=2,
+    agent_role='orchestrator-dirty-tree-guard',
+    severity='critical',
+    category=EscalationCategory.CLEANUP_NEEDED,
+    suggested_action='Commit or stash the dirty files listed above in project_root.',
+)
+_DIRTY_TREE_SUMMARY = 'dirty project_root at startup - commit or stash WIP'
 
 # Sentinel task_id for the unknown-config-key born-at-L2 filer (task 2989),
 # mirroring _DIRTY_TREE_ESCALATION_SENTINEL: a stable synthetic task_id that no
@@ -341,6 +594,15 @@ _HARNESS_FILING_SESSION_ID: str = 'harness'
 # The explicit merge-deferred early-return in _reconcile_one_stranded mirrors
 # the open-L1 /unblock veto guard (harness.py _reconcile_one_stranded:~1598).
 _RECONCILE_SWEEP_STATUSES: frozenset[str] = frozenset({'in-progress', 'blocked'})
+
+# The veto-streak charging sites each sweep's end-of-pass release stands down
+# (Harness._release_recovery_veto_streaks).  Startup adoption of inherited
+# alarms (Harness._inherit_pending_streak_alarms) reads the same definitions.
+_RECONCILE_RELEASE_SITES: tuple[RecoverySite, ...] = (RecoverySite.reconcile_sweep,)
+_DETERMINISTIC_RECON_RELEASE_SITES: tuple[RecoverySite, ...] = (
+    RecoverySite.deterministic_recon_sweep,
+    RecoverySite.deterministic_recon_deploy,
+)
 
 # Statuses a resolution-driven `resume` may re-pend (task 3540 / PRD
 # `plans/task-escalation-state-graph-prd.md` D8, spec E9).  Deliberately an
@@ -411,7 +673,7 @@ _STRANDED_MERGE_RESUBMIT_GRACE_S: float = MERGE_REQUEST_RESUBMIT_GRACE_S
 #                       cancelling mid-review discards that work.
 #   'merge-deferred' — train-parked (PRD § 9.8); its worktree is owned by
 #                       the group-merge worker, not safe to reclaim here.
-# This narrower set gates the actual cancel dispatch in _maybe_auto_eval via
+# This narrower set gates the actual cancel dispatch in _dispatch_auto_eval_redo via
 # _filter_cancellable_redos, which re-checks each candidate's CURRENT status
 # immediately before cancelling — closing the race window between the
 # initial _find_prior_auto_eval_redos snapshot and the cancel loop (a
@@ -419,17 +681,17 @@ _STRANDED_MERGE_RESUBMIT_GRACE_S: float = MERGE_REQUEST_RESUBMIT_GRACE_S
 # excluded by that re-check and left alone).
 _AUTO_EVAL_SUPERSEDE_SAFE_STATUSES: frozenset[str] = frozenset({'pending'})
 
-# Block categories that never trigger an auto-eval redo whatever their phase:
-# they report the worktree, the host or the run's wall clock, not the plan, so
-# a full-path redo would meet the same failure. The WorktreeConflictError,
-# BranchResetError and VerifyInfraError rows of
-# orchestrator/src/orchestrator/workflow_types.py::_disposition_table route to
-# three of them; see _maybe_auto_eval.
-_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES: frozenset[str] = frozenset(
-    {'wip_conflict', 'infra_issue', 'branch_reset'},
-)
+# Every auto-eval cancel says why (task 8264; docs/task-authoring.md §9).
+_AUTO_EVAL_FLIP_FAILED_NOTE = 'auto-eval redo cancelled: its deferred -> pending flip failed'
+_AUTO_EVAL_UNNAMED_SUPERSEDER_NOTE = 'auto-eval redo superseded by a newer redo'
 
-_REDO_TITLE_MAX = 200
+
+def _auto_eval_supersede_cancel_args(new_task_id: str) -> dict[str, Any]:
+    """The cancel arguments naming the new redo as each prior redo's superseder; a
+    non-decimal id cannot be a superseded_by entry, so it is recorded as moot instead."""
+    if new_task_id.isdecimal():
+        return {'cancel_reason': {'kind': 'superseded_by'}, 'superseded_by': [int(new_task_id)]}
+    return {'cancel_reason': {'kind': 'moot', 'note': _AUTO_EVAL_UNNAMED_SUPERSEDER_NOTE}}
 
 # Grace period added to the watcher rotation timeout on top of
 # watcher_rotation_hours*3600.  Gives the agent time to emit its digest and
@@ -438,6 +700,64 @@ _WATCHER_TIMEOUT_GRACE_SECS: float = 300.0
 
 # Maximum backoff between unclean watcher exits (seconds).
 _WATCHER_MAX_BACKOFF_SECS: float = 3600.0
+
+
+class WatcherRecoveryEvidence(StrEnum):
+    """What the supervisor observed when it clears the watcher-outage L2; the value is the recorded resolution."""
+
+    HEALTHY_ROTATION = 'watcher recovered: a watcher rotation ran its full course and exited clean'
+    DRAINED_QUEUE = 'watcher recovered: supervisor loop alive and no actionable L1 queued; no rotation ran'
+    DRAINED_ROTATION = (
+        'watcher recovered: a watcher rotation drained the L1 queue and exited with a '
+        'corroborated exit_reason=drained'
+    )
+
+
+# How a running supervisor loop clears the outage L2
+# (Harness._resolve_watcher_outage_l2); each cause below says when that applies.
+_WATCHER_OUTAGE_SELF_RESOLVES = (
+    'this escalation resolves itself at the next healthy rotation, drained rotation '
+    'or drained poll while no pause holds'
+)
+
+
+class WatcherOutageCause(StrEnum):
+    """Why no watcher rotation runs; the value is what the outage alarm says stopped and how it recovers."""
+
+    GUARD_TRIP = (
+        'A watcher-guard trip (watcher_crashloop / watcher_misconfigured) stopped the '
+        'supervisor: no rotation launches, and the digest, which the supervisor loop '
+        'writes, stops until the orchestrator restarts.  Fix the cause named in the '
+        'reason, then restart the orchestrator; once the supervisor runs again, '
+        f'{_WATCHER_OUTAGE_SELF_RESOLVES}.'
+    )
+    DISABLED = (
+        'The supervisor is disabled by config (watcher_supervisor_enabled=false): no '
+        'rotation launches and no digest is written.  Re-enable it and restart the '
+        f'orchestrator; once the supervisor runs again, {_WATCHER_OUTAGE_SELF_RESOLVES}.  '
+        'Nothing resolves it while the supervisor stays disabled, so dismiss it if the '
+        'disable is intended.'
+    )
+    COST_CEILING = (
+        'The watcher cost ceiling suspended rotations: none launches while the '
+        'trailing-24h escalation-watcher spend is at or above '
+        'watcher_daily_cost_ceiling_usd.  Only the watcher waits: the digest is still '
+        'written and task dispatch is not paused by it.  Rotations resume by themselves '
+        f'once the spend falls under the ceiling, and then {_WATCHER_OUTAGE_SELF_RESOLVES}; '
+        'to resume sooner, raise watcher_daily_cost_ceiling_usd and reload the config '
+        '(mcp__escalation__reload_config).'
+    )
+
+
+def _last_stated_outage_cause(esc: Escalation) -> WatcherOutageCause | None:
+    """The cause the watcher-outage L2 *esc* states last: its newest amendment
+    naming one, else its own detail; None for text that names none."""
+    for text in [*(a.get('detail', '') for a in reversed(esc.amendments)), esc.detail]:
+        for cause in WatcherOutageCause:
+            if cause.value in text:
+                return cause
+    return None
+
 
 # Cap-retry bound for one rotation; past it the supervisor's fresh relaunch and
 # crashloop guard own recovery (mirrors steward.py::_MAX_CAP_RETRIES).
@@ -467,7 +787,15 @@ _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 # worker's SpeculativeMergeWorker.stop() already self-bounds at 5s
 # internally, so 15s leaves headroom above that.
 _LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS: float = 10.0
+#: How often the known-red book ticks: expiry, owner liveness, due filings, operator clears (task 12435).
+_KNOWN_RED_TICK_SECS: float = 60.0
 _LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS: float = 15.0
+
+_T3_STARTUP_SWEEP_BUDGET_SECS: float = 10.0
+"""How long startup waits on the T3 session sweep. Unbounded, a T3 that hangs
+its MCP endpoint would hold startup for the client's handshake and call
+timeouts, 90 s and more. A sweep still running at the budget finishes in its
+worker thread, unawaited."""
 
 # Bounded-failure-log cap shared by every migrated BackgroundService sweep
 # (task 1907's bounded-logging discipline is now a BackgroundService
@@ -482,28 +810,14 @@ _BG_LOOP_MAX_FAILURE_LOGS: int = 5
 # plus this sweep's own role so a previously-unconfirmed L1 it filed self-heals
 # once the unit recovers.  Any other role (or category != 'infra_issue') is left
 # untouched — in particular milestone_gate escalations are NEVER auto-resolved
-# by Source B while the subject task remains live.  (Source C — task 2114,
-# see _revalidate_open_l2 below — is a separate, later mechanism that DOES
-# close a milestone_gate/design_concern/etc. L2 once its SUBJECT task goes
-# terminal; that is a deliberate, category-agnostic broadening, not a
-# contradiction of this guarantee.)
+# by Source B while the subject task remains live.  (Source C, the moot
+# sweep, is a separate mechanism that can close a milestone_gate record once
+# its subject task is terminal; which records it closes is decided by
+# orchestrator/src/orchestrator/escalation_moot.py::judge, not by role.)
 _DETERMINISTIC_ESCALATION_SENTINEL_ROLES: frozenset[str] = frozenset({
     'orchestrator-deterministic',
     'harness-deterministic-recon-sweep',
 })
-
-# resolved_by sentinel for the generalized escalation-revalidation sweep
-# (task 2114): terminal-subject L2 closures (Source C, hosted inside
-# _run_deterministic_recon_sweep) are attributed to this role in the audit
-# trail, distinguishing them from a human/steward resolve.
-_ESCALATION_REVALIDATION_SWEEP_ROLE: str = 'harness-escalation-revalidation-sweep'
-
-# resolution_class stamped on a terminal-subject sweep close (task 2724). A
-# DISTINCT, non-benign value (it must be a member of
-# escalation.models.RESOLUTION_CLASSES) so swept records stay auditable rather
-# than being mis-labelled 'benign' by the reaper-sweep resolver default. Passed
-# explicitly to queue.resolve(), overriding that per-resolver default.
-_ESCALATION_REVALIDATION_RESOLUTION_CLASS: str = 'moot-terminal-subject'
 
 # resolved_by sentinel for the main-tip-sweep self-heal (task 2114): closes a
 # pending orchestrator-main-sweep escalation once a later full-verify PASS
@@ -537,7 +851,7 @@ _IDLE_POLL_LOG_SECS: float = 180.0
 # Scoped to what escalation triage actually needs: file reads, foreground
 # escalation.watcher subprocess, safe git reads, and the MCP tools for
 # autonomous dispatch (update_task, add_dependency, resolve_issue), plus the
-# submit_task/resolve_ticket filing pair.
+# submit_task/resolve_ticket filing pair and the ticket_failure probe reads.
 # Defence-in-depth mirrors the unblock-auto precedent (dry_run_unblock.py).
 #
 # NOTE — this allowlist is ADVISORY, not the durable enforcement boundary.
@@ -545,11 +859,12 @@ _IDLE_POLL_LOG_SECS: float = 180.0
 # (task 1326), so a hard boundary cannot live in a client-side tool
 # allowlist. The durable enforcement of the watcher's escalation scope is
 # now SERVER-SIDE: the escalation MCP server reads the connection-capability
-# headers in _WATCHER_ESCALATION_HEADERS (X-Escalation-Levels/-Identity) and
+# headers built by escalation/src/escalation/authority.py::watcher_connection_headers and
 # denies (level_forbidden) any resolve_issue/promote_to_l2 outside the
 # granted level set, regardless of which tools the client attempted to call.
 # See plans/escalation-connection-capability-guard-prd.md task alpha (2041,
 # server-side enforcement) and task beta (2042, this header wiring).
+# invoke_agent denies the uncalled built-ins (shared/src/shared/uncalled_builtins.py::UNCALLED_BUILTIN_TOOLS) for every spawn.
 _WATCHER_ALLOWED_TOOLS: list[str] = [
     'Read',
     'Glob',
@@ -561,18 +876,14 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     'Bash(git diff:*)',
     'Bash(git status:*)',
     'Bash(git show:*)',
+    # Existence (`-e`) / type (`-t`) probes of an object or a <ref>:<path>,
+    # backing SKILL.md's orphan-reaper investigation step and close
+    # conditions 2 and 3. Covered by
+    # TestWatcherAllowedTools.test_required_tool_is_granted_and_not_disallowed.
+    'Bash(git cat-file:*)',
     'Bash(git rev-parse:*)',
     'Bash(git branch:*)',
     'Bash(git ls-files:*)',
-    # Subagent delegation for deep RCA on hard/investigation-class items
-    # (task 2629): the sonnet top-level rotation spawns an opus subagent via
-    # the Task tool for read-only deep-dive investigation feeding
-    # promote_to_l2 (see SKILL.md "Delegating deep RCA to an opus subagent").
-    # The spawned subagent inherits this same allowed/disallowed-tools
-    # posture, so it cannot edit code or touch main regardless of its prompt.
-    # Covered by TestWatcherAllowedTools.test_task_in_allowed_tools — keep in
-    # lockstep with that test if this entry ever moves or is removed.
-    'Task',
     # Escalation MCP: read + autonomous resolve + L1→L2 promotion
     # (promote_to_l2 is needed by the consumer-per-level contract so the
     # watcher can escalate out-of-scope L1s directly to a human L2 stream)
@@ -585,10 +896,28 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     # pending L1/L2 it assessed (task 2555) so future rotations can skip
     # re-deriving the same disposition every rotation.
     'mcp__escalation__stamp_triage',
+    # Read-only escalation-record and merge-state reads the skill's Read-only
+    # investigation toolset lists (task 3176); its merge-queue constraint
+    # forbids mutation only. declare_pin is deliberately absent:
+    # skills/escalation-watcher-auto/SKILL.md "Declared pins".
+    'mcp__escalation__get_escalation',
+    'mcp__escalation__get_task_escalation_history',
+    'mcp__escalation__merge_status',
+    'mcp__escalation__get_merge_queue',
     # Fused-memory MCP: read + autonomous dispatch (scope_violation/dependency/cleanup) + filing
     'mcp__fused-memory__get_task',
     'mcp__fused-memory__get_tasks',
     'mcp__fused-memory__search',
+    # Read-only existence lookup for dependency_discovered and workflow_slot_wedged (task 10426)
+    'mcp__fused-memory__search_tasks',
+    # Read-only status batch read; 9 of 295 rotations called it (PRD
+    # tool-surface-slimming D2).
+    'mcp__fused-memory__get_statuses',
+    # Read-only ticket_failure probe (task 5255): the failed ticket's
+    # candidate_json payload, and an exact metadata lookup that also sees
+    # deferred and cancelled tasks, which search_tasks does not.
+    'mcp__fused-memory__get_ticket',
+    'mcp__fused-memory__find_tasks_by_metadata',
     'mcp__fused-memory__update_task',
     'mcp__fused-memory__add_dependency',
     # Convert-to-tracked-work filing (task 3726): submit_task files the
@@ -596,28 +925,9 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__submit_task',
     'mcp__fused-memory__resolve_ticket',
 ]
-# Connection-capability headers for the escalation-watcher-auto rotation's
-# escalation MCP connection (plans/escalation-connection-capability-guard-prd.md
-# task beta, consuming the server-side enforcement landed by task alpha/2041).
-# X-Escalation-Levels='0,1' scopes resolve_issue/promote_to_l2 to L0/L1 only —
-# the server denies (level_forbidden) any attempt to resolve an L2 directly.
-# X-Escalation-Identity pins the server-stamped resolved_by so a watcher
-# can't spoof attribution via a tool argument.
-#
-# CONTRACT: must stay in lockstep with escalation/src/escalation/server.py —
-# header names match its _LEVELS_HEADER/_IDENTITY_HEADER (HTTP header names
-# are case-insensitive on the wire, so title-case here is fine); the levels
-# value must parse under its _parse_levels() (comma-separated non-negative
-# ints, fail-closed on anything else). No test in this repo exercises this
-# constant against the live server parser — escalation/tests/
-# test_capability_guard_http.py covers the server side only. If either
-# contract changes, update both sides together.
-_WATCHER_ESCALATION_HEADERS: dict[str, str] = {
-    'X-Escalation-Levels': '0,1',
-    'X-Escalation-Identity': 'orchestrator-escalation-watcher-auto',
-}
-# Mutating tools blocked — no code edits, no destructive git, no infra commands.
-_WATCHER_DISALLOWED_TOOLS: list[str] = [
+# Mutating tools blocked — no code edits, no destructive git, no infra commands —
+# then every catalogue tool the allow list omits (orchestrator/src/orchestrator/agents/tool_surface.py).
+_WATCHER_DISALLOWED_TOOLS: list[str] = declare_surface('watcher', visible=_WATCHER_ALLOWED_TOOLS, declared=[
     'Edit',
     'Write',
     'Bash(git commit:*)',
@@ -628,34 +938,7 @@ _WATCHER_DISALLOWED_TOOLS: list[str] = [
     'Bash(git clean:*)',
     'Bash(git merge:*)',
     'Bash(git rebase:*)',
-    # Unscoped on purpose: removes the tool from the CLI registry, so no skill loads; SKILL.md invokes none.
-    'Skill',
-]
-
-
-def _pid_alive(pid: int) -> bool:
-    """Return True if the process identified by *pid* is alive.
-
-    Mirrors the semantics of
-    fused-memory/src/fused_memory/services/orchestrator_detector.py:58-72
-    without introducing a cross-package import edge.
-
-    - Returns False for pid <= 0 (invalid).
-    - Uses os.kill(pid, 0): success → alive; ProcessLookupError → dead;
-      PermissionError → alive (we can see it but lack permission to signal it);
-      other OSError → treat as dead.
-    """
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+])
 
 
 # _deterministic_deploy_health_verdict is now defined in systemd_inspect.py
@@ -737,7 +1020,7 @@ def _deterministic_gate_stranded(metadata: dict | None) -> bool:
     was supposed to be filed) but whose escalation record never landed or was
     lost across a restart.  ``gate_escalated_at`` is written ONLY by the
     gate-filing paths (``DeterministicRunner._file_milestone_gate_and_block`` /
-    ``_file_milestone_check_failed_and_block`` / the predicate leg), so it is
+    ``_file_predicate_escalation_and_block`` / the predicate leg), so it is
     the sole reliable "a gate was supposed to be filed" signal.
 
     Metadata-only predicate — the archive-inclusive empty-escalation-queue
@@ -774,27 +1057,16 @@ def _deterministic_gate_stranded(metadata: dict | None) -> bool:
     )
 
 
-# The "merged family" of done_provenance.kind values that positively confirm
-# a done task's content actually landed on main (task 2725). Deliberately
-# EXCLUDES:
-#   'found_on_main'                 — the class this reaper's skip must NOT
-#                                      mask (a done task whose content did
-#                                      not land); it already has its own
-#                                      dedicated landing guards (PRD
-#                                      5dd39a4c42, batch 2674-2683), so this
-#                                      reaper is not that safety net.
-#   'dispatch-gate-already-on-main' — not in the Leo-ratified list; left out
-#                                      to avoid scope creep.
-#   commitless kinds (e.g. 'operational-verified', 'deterministic-deploy',
-#   'deterministic-deploy-scheduled', 'deterministic-milestone') — these
-#   never had a step commit to orphan in the first place.
-# Used only by _is_terminal_merged to gate the orphan-L0 reaper's
-# done-step-commit dismiss branch.
-_MERGED_DONE_PROVENANCE_KINDS: frozenset[str] = frozenset({
-    'merged',
-    'dispatch-gate-marker-found',
-    'dispatch-gate-content-equivalent',
-})
+# How the orphan reaper's dismissal note words each subject state that moots a
+# landing-keyed L0.  The gate is
+# ``orchestrator/src/orchestrator/escalation_moot.py::MOOTING_STATES``; this
+# dict only words the note, so widening that table needs no edit here.
+_REAPER_LANDED_SUBJECT_REASONS: dict[SubjectState, str] = {
+    SubjectState.DONE_MERGED: (
+        'its content landed on main under a new SHA via the merge (rebase-superseded)'
+    ),
+    SubjectState.CANCELLED: 'its content will never land',
+}
 
 
 # Session-resume reasons that are BY DESIGN and therefore excluded from the
@@ -897,181 +1169,6 @@ _MAX_RECORDED_RESUME_FAILURES: int = 20
 
 
 
-def _is_terminal_merged(task: dict | None) -> bool:
-    """Return True iff *task* is a done task whose content is confirmed merged.
-
-    Task 2725: used by the orphan-L0 reaper to recognise a
-    rebase-superseded done-step-commit orphan as benign — the step's
-    recorded commit SHA is a pre-rebase intermediate no longer reachable
-    from main, but its content landed on main under a new SHA via the
-    merge. True iff ``task['status'] == 'done'`` AND
-    ``task['metadata']['done_provenance']`` is a dict whose ``kind`` is in
-    :data:`_MERGED_DONE_PROVENANCE_KINDS`.
-
-    Fail-safe: a ``None`` *task* (``get_task`` failure or absence), a
-    missing/non-dict ``metadata``, and a missing/non-dict
-    ``done_provenance`` are all treated as non-matching rather than
-    raising — the caller promotes (surfaces) instead of silently
-    dismissing whenever terminal+merged cannot be positively confirmed.
-    """
-    if task is None:
-        return False
-    if task.get('status') != 'done':
-        return False
-    metadata = task.get('metadata')
-    if not isinstance(metadata, dict):
-        return False
-    provenance = metadata.get('done_provenance')
-    if not isinstance(provenance, dict):
-        return False
-    return provenance.get('kind') in _MERGED_DONE_PROVENANCE_KINDS
-
-
-def _is_scope_divergence_orphan(esc: Escalation) -> bool:
-    """Return True iff *esc* is the plan.files/metadata.files divergence
-    orphan class filed by ``TaskWorkflow._escalate_scope_invariant_violation``
-    (workflow.py:11277).
-
-    Task 2931: this class recurred as a false positive post-2878
-    (esc-2865-19, esc-2869-10) because the lock-free
-    ``reviewer_comprehensive`` / ``resettled_adjudicator`` stages hold no
-    module locks and are absent from ``_dispatched``, so
-    ``Scheduler.is_actively_held`` returns False for a task that is genuinely
-    live mid-dispatch (its ``metadata.files`` legitimately lagging
-    ``plan.files`` during in-flight scope reconciliation). The reaper gates
-    this specific class on ``routing.latest`` freshness — see
-    :func:`_has_fresh_dispatch`.
-
-    Unlike the done-step-commit class, ``suggested_action`` is NOT a unique
-    discriminator here — ``'investigate_and_retry'`` is shared by several
-    other filing sites (scheduler.py, workflow.py). The distinctive summary
-    substring ``'plan.files/metadata.files divergence detected'`` is
-    grep-confirmed unique to that one filing site, so it is the robust
-    discriminator (plus ``agent_role``/``category``).
-    """
-    return (
-        esc.agent_role == 'orchestrator'
-        and esc.category == 'infra_issue'
-        and 'plan.files/metadata.files divergence detected'
-        in (esc.summary or '')
-    )
-
-
-def _has_fresh_stamp(
-    task: dict | None, now: datetime, grace_secs: float, *path: str,
-) -> bool:
-    """Return True iff ``task['metadata']`` carries an ISO-8601 timestamp at
-    *path* that is within *grace_secs* of *now*.
-
-    Shared implementation behind the orphan-L0 reaper's two liveness gates,
-    :func:`_has_fresh_dispatch` (``routing.latest.decided_at``, task 2931)
-    and :func:`_has_fresh_merge_phase` (``merge_phase_liveness.entered_at``,
-    task 2991). They differ ONLY in that key path, so keeping ONE
-    implementation keeps their fail-safe semantics — and any future
-    refinement of them (e.g. assuming UTC for a tz-naive stamp instead of
-    failing open, or clamping negative deltas) — from silently applying to
-    one gate but not the other.
-
-    Args:
-        task: The task dict as returned by ``scheduler.get_task`` (or
-            ``None`` when it could not be read).
-        now: The sweep snapshot instant to measure staleness against.
-        grace_secs: Freshness window; a stamp younger than this is "fresh".
-        path: Key path INSIDE ``task['metadata']``, ending at the timestamp
-            leaf — e.g. ``('routing', 'latest', 'decided_at')``.
-
-    Fail-safe (mirrors :func:`_is_terminal_merged`): a ``None`` *task*, a
-    missing/non-dict ``metadata`` or intermediate path segment, an
-    absent/non-str leaf, and an unparseable or tz-mismatched timestamp are
-    all treated as "not fresh" (return False) rather than raising — the
-    caller then promotes (surfaces) instead of silently suppressing whenever
-    liveness cannot be positively confirmed, preserving task 2878's boundary
-    guard and the loud-over-silent-degradation norm. A stamp NEWER than *now*
-    (written after the sweep snapshot) yields a negative delta
-    ``< grace_secs`` -> True (fresh), matching the "newer than the sweep
-    snapshot" wording.
-    """
-    if task is None or not path:
-        return False
-    node: object = task.get('metadata')
-    for key in path[:-1]:
-        if not isinstance(node, dict):
-            return False
-        node = node.get(key)
-    if not isinstance(node, dict):
-        return False
-    stamped_at = node.get(path[-1])
-    if not isinstance(stamped_at, str):
-        return False
-    try:
-        stamped_dt = datetime.fromisoformat(stamped_at)
-        delta_secs = (now - stamped_dt).total_seconds()
-    except (ValueError, TypeError):
-        return False
-    return delta_secs < grace_secs
-
-
-def _has_fresh_dispatch(
-    task: dict | None, now: datetime, grace_secs: float,
-) -> bool:
-    """Return True iff *task* has a routing decision stamped within
-    *grace_secs* of *now* — i.e. a live in-flight LLM dispatch.
-
-    Task 2931: the lock-free reviewer/adjudicator stages leave no lock or
-    ``_dispatched`` trace, but they DO stamp
-    ``metadata.routing.latest.decided_at`` fresh per LLM invocation
-    (``RoutingDecisionMirror``, shared/task_metadata.py). The orphan-L0
-    reaper reads it as the missing liveness dimension ``is_actively_held``
-    lacks, to defer (not drop) the divergence class while a dispatch is
-    genuinely live.
-
-    Fail-safe: shared with :func:`_has_fresh_merge_phase` via
-    :func:`_has_fresh_stamp` — a ``None`` *task*, a missing/non-dict
-    ``metadata``/``routing``/``latest``, an absent/non-str ``decided_at``,
-    and an unparseable or tz-mismatched timestamp are all treated as "not
-    fresh" (return False) rather than raising, so the caller promotes
-    (surfaces) whenever liveness cannot be positively confirmed. See
-    :func:`_has_fresh_stamp` for the full contract.
-    """
-    return _has_fresh_stamp(
-        task, now, grace_secs, 'routing', 'latest', 'decided_at',
-    )
-
-
-def _has_fresh_merge_phase(
-    task: dict | None, now: datetime, grace_secs: float,
-) -> bool:
-    """Return True iff *task* entered the pre-enqueue MERGE phase within
-    *grace_secs* of *now* — i.e. a live merge-stage workflow.
-
-    Task 2991 (successor to task 2931's :func:`_has_fresh_dispatch`): the
-    pre-enqueue MERGE loop (rebase + scoped verify + queue submit) makes NO
-    LLM calls, so it never refreshes ``metadata.routing.latest.decided_at`` —
-    a legitimately-live merge-stage task therefore fails the
-    ``_has_fresh_dispatch`` gate and is false-promoted exactly like the
-    pre-2931 divergence bug (cluster esc-2789-22: esc-2789-21, esc-2885-7,
-    both ``workflow_state='merge'``). The durable liveness signal a merge
-    phase DOES leave is ``metadata.merge_phase_liveness.entered_at``, stamped
-    at merge entry (``TaskWorkflow._stamp_merge_phase_entered``) before the
-    scope-invariant escalation is filed and refreshed on every merge
-    (re-)entry. This is the restart-survivable analog of ``routing.latest``:
-    read from durable task metadata, it defers a live merge-stage divergence
-    L0 even immediately after an orchestrator restart, when the per-process
-    ``Scheduler._merge_phase_at`` is still empty.
-
-    Fail-safe: shared with :func:`_has_fresh_dispatch` via
-    :func:`_has_fresh_stamp` — a ``None`` *task*, a missing/non-dict
-    ``metadata``/``merge_phase_liveness``, an absent/non-str ``entered_at``,
-    and an unparseable or tz-mismatched timestamp are all treated as "not
-    fresh" (return False) rather than raising, so the caller promotes
-    (surfaces) whenever merge-phase liveness cannot be positively confirmed.
-    See :func:`_has_fresh_stamp` for the full contract.
-    """
-    return _has_fresh_stamp(
-        task, now, grace_secs, 'merge_phase_liveness', 'entered_at',
-    )
-
-
 def _acquire_project_lock(project_root: Path) -> IO:
     """Acquire an exclusive flock on a per-project lockfile.
 
@@ -1107,149 +1204,6 @@ def _acquire_project_lock(project_root: Path) -> IO:
     lock_file.write(f'PID {os.getpid()} started {datetime.now(UTC).isoformat()}')
     lock_file.flush()
     return lock_file
-
-
-@dataclass
-class TaskReport:
-    task_id: str
-    title: str
-    outcome: WorkflowOutcome
-    cost_usd: float = 0.0
-    duration_ms: int = 0
-    agent_invocations: int = 0
-    execute_iterations: int = 0
-    verify_attempts: int = 0
-    review_cycles: int = 0
-    steward_cost_usd: float = 0.0
-    steward_invocations: int = 0
-    completed_at: str = ''
-    # Block-context surfacing for the per-task retry cap.  Populated by
-    # _run_slot from the TerminalReport returned by workflow.run() (TR-1)
-    # when the outcome is REQUEUED (harmless/empty on DONE paths).
-    #
-    # Task 3068 made block_reason/block_phase DURABLE: both are now emitted on
-    # the EventType.task_completed payload AND persisted to runs.db's
-    # task_results (via both save_task_result and save_run).  block_detail
-    # remains purely in-memory — it carries unbounded raw agent/verify output,
-    # so it stays out of the two operationally-queried, rotated stores.
-    block_reason: str = ''
-    block_detail: str = ''
-    block_phase: str = ''
-    # ``TerminalReport.block_category``: the escalation taxonomy of a
-    # ``_mark_blocked`` exit, read by ``_maybe_auto_eval``'s trigger.
-    block_category: str = ''
-    # Task 2988 (PRD ε / W3): whether a REQUEUED outcome counts against the
-    # per-task requeue cap.  Mapped from ``TerminalReport.counts_against_
-    # requeue_cap`` in _run_slot and passed to
-    # ``scheduler.record_requeue(counts_against_cap=...)`` in _apply_retry_cap.
-    # Defaults True so DONE paths and any report built without it keep the
-    # pre-2988 counting behaviour.
-    counts_against_requeue_cap: bool = True
-    # Task 3315 (PRD contract C2): the STRUCTURED HTTP status of a
-    # server-side API failure, mapped from ``TerminalReport.api_error_status``
-    # in _run_slot and passed to
-    # ``scheduler.record_requeue(api_error_status=...)`` in _apply_retry_cap,
-    # where it is the PRIMARY transient-requeue routing signal (INV-1) —
-    # the ``agent API error: HTTP <n>`` marker regex over block_reason
-    # survives only as the legacy fallback.
-    #
-    # Like block_detail above, this is deliberately IN-MEMORY ONLY: it is
-    # neither persisted by run_store.save_task_result nor emitted on the
-    # EventType.task_completed payload.  The cap-exhaust forensics that would
-    # consume it (the transient breakdown / HTTP-status distribution) are PRD
-    # task θ's scope, and that is where the durability question belongs.
-    api_error_status: int | None = None
-
-
-@dataclass
-class HarnessReport:
-    started_at: str = ''
-    completed_at: str = ''
-    total_tasks: int = 0
-    completed: int = 0
-    blocked: int = 0
-    escalated: int = 0
-    total_cost_usd: float = 0.0
-    task_reports: list[TaskReport] = field(default_factory=list)
-    paused_for_cap: bool = False
-    cap_pause_duration_secs: float = 0.0
-    review_checkpoints: int = 0
-    review_checkpoints_skipped: int = 0
-    review_findings: int = 0
-    review_tasks_created: int = 0
-    review_cost_usd: float = 0.0
-
-    @property
-    def reviews_attempted(self) -> int:
-        return self.review_checkpoints + self.review_checkpoints_skipped
-
-    def record_review(self, review: ReviewReport) -> None:
-        if not review.ran:
-            self.review_checkpoints_skipped += 1
-            return
-        self.review_checkpoints += 1
-        self.review_findings += review.findings_count
-        self.review_tasks_created += len(review.tasks_created)
-        self.review_cost_usd += review.cost_usd
-
-    def to_dict(self) -> dict:
-        return {
-            'started_at': self.started_at,
-            'completed_at': self.completed_at,
-            'total_tasks': self.total_tasks,
-            'completed': self.completed,
-            'blocked': self.blocked,
-            'escalated': self.escalated,
-            'total_cost_usd': self.total_cost_usd,
-            'paused_for_cap': self.paused_for_cap,
-            'cap_pause_duration_secs': self.cap_pause_duration_secs,
-            'review_checkpoints': self.review_checkpoints,
-            'review_checkpoints_skipped': self.review_checkpoints_skipped,
-            'review_findings': self.review_findings,
-            'review_tasks_created': self.review_tasks_created,
-            'review_cost_usd': self.review_cost_usd,
-            'task_reports': [
-                {
-                    'task_id': r.task_id,
-                    'title': r.title,
-                    'outcome': r.outcome.value,
-                    'cost_usd': r.cost_usd,
-                    'duration_ms': r.duration_ms,
-                    'agent_invocations': r.agent_invocations,
-                    'completed_at': r.completed_at,
-                }
-                for r in self.task_reports
-            ],
-        }
-
-    def summary(self) -> str:
-        lines = [
-            f'Orchestrator run complete: {self.completed}/{self.total_tasks} tasks done',
-            f'  Blocked: {self.blocked}',
-            f'  Escalated: {self.escalated}',
-            f'  Total cost: ${self.total_cost_usd:.2f}',
-            f'  Duration: {self.started_at} → {self.completed_at}',
-        ]
-        if self.paused_for_cap:
-            lines.append(f'  Cap pause: {self.cap_pause_duration_secs:.0f}s total')
-        if self.reviews_attempted > 0:
-            lines.append(
-                f'  Review checkpoints: {self.review_checkpoints} ran, '
-                f'{self.review_checkpoints_skipped} skipped '
-                f'({self.review_findings} findings, '
-                f'{self.review_tasks_created} tasks, '
-                f'${self.review_cost_usd:.2f})'
-            )
-        lines.extend([
-            '',
-            'Per-task results:',
-        ])
-        for r in self.task_reports:
-            lines.append(
-                f'  {r.task_id}: {r.outcome.value} '
-                f'(${r.cost_usd:.2f}, {r.agent_invocations} invocations)'
-            )
-        return '\n'.join(lines)
 
 
 def build_train_callback_factory(
@@ -1314,8 +1268,6 @@ def build_train_callback_factory(
     deliberately leaves unguarded, so even a permanently-ERRORing check
     descriptor cannot produce an infinite withhold/revert cycle.
     """
-    from orchestrator.merge_lane.types import TrainCallbacks
-
     async def _delivered_checks_withhold(
         mid: str, *, site: str,
     ) -> DeliveredChecksBlock | None:
@@ -1451,6 +1403,83 @@ def build_train_callback_factory(
             're-dispatch (LandedRow retained for the reconciler)',
             train_id, mid, site, reason,
         )
+
+    async def _stamp_resume_at_merge(mid: str, *, train_id: str) -> None:
+        """Stamp ``metadata.merge_retry_pending`` with *mid*'s branch tip (task 6658).
+
+        A member re-pended by ``redrive_member`` was merge-deferred, a status
+        entered only after a green verify and review, so its re-dispatch can
+        resume straight at the merge phase
+        (``workflow.py::TaskWorkflow._resume_merge_retry_if_pending``) while
+        its branch tip is unchanged and still merges cleanly onto main.
+        Called BEFORE the pending flip, so any dispatch that reads 'pending'
+        also reads the stamp.
+
+        "Unchanged" is measured AFTER the re-dispatch's worktree reuse, which
+        moves the branch before the guard compares HEAD
+        (``git_ops.py::GitOps._move_reused_branch_onto_base``):
+
+        - a member with no train, or a train's order-0 member, is rebased
+          onto current main, so it resumes at the merge phase only if main
+          has not moved since this stamp was written;
+        - a declared-train tip (order > 0) is rebased onto its predecessor's
+          tip, which leaves its SHA unchanged while the predecessors are
+          unchanged and the lane has not already rebased the tip onto main.
+
+        Otherwise the guard clears the stamp and the full pipeline runs, so
+        the stamp pays off mainly for a declared-train tip parked before any
+        lane rebase (TRAIN_INCOMPLETE, for one).
+
+        NEVER raises and never blocks the flip, which is the member's only
+        recovery edge: a missing stamp only costs a full-pipeline re-run.
+        """
+        if git_ops is None:
+            logger.debug(
+                'train %s: merge_retry_pending stamp skipped for %s — '
+                'factory built without git_ops (missing wiring?)',
+                train_id, mid,
+            )
+            return
+        try:
+            branch = f'{git_ops.config.branch_prefix}{mid}'
+            branch_head = await git_ops.resolve_branch_sha(branch)
+            if not branch_head:
+                logger.warning(
+                    'train %s: member %s — branch %s unresolvable; no '
+                    'merge_retry_pending stamp, the re-dispatch runs the full '
+                    'pipeline', train_id, mid, branch,
+                )
+                return
+            try:
+                base_sha = await git_ops.get_main_sha()
+            except Exception as exc:  # base_sha is advisory context only
+                logger.warning(
+                    'train %s: member %s — could not read main SHA for the '
+                    'merge_retry_pending stamp (stamping base_sha=""; the '
+                    'resume guard reads only branch_head): %s',
+                    train_id, mid, exc,
+                )
+                base_sha = ''
+            stamp = merge_retry_pending_stamp(
+                branch_head=branch_head.strip(), base_sha=base_sha,
+                recorded_at=datetime.now(UTC),
+            )
+            landed = await scheduler.update_task(
+                mid, metadata={MERGE_RETRY_PENDING_KEY: stamp},
+            )
+        except Exception:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp failed; the '
+                're-dispatch runs the full pipeline', train_id, mid,
+                exc_info=True,
+            )
+            return
+        if landed is False:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp not persisted '
+                '(update_task returned False); the re-dispatch runs the full '
+                'pipeline', train_id, mid,
+            )
 
     def factory(train_id: str) -> TrainCallbacks:
         async def status_check(ids: list[str]) -> dict[str, str]:
@@ -1630,8 +1659,11 @@ def build_train_callback_factory(
                         train_id, mid, current,
                     )
                     return
-                # Flip to pending so the scheduler re-dispatches a fresh solo
-                # merge workflow that will own the merge-deferred→done transition.
+                # Flip to pending so the scheduler re-dispatches the member,
+                # which owns the merge-deferred→done transition. The stamp
+                # written first lets that dispatch resume straight at the
+                # merge phase while the branch tip is unchanged (task 6658).
+                await _stamp_resume_at_merge(mid, train_id=train_id)
                 await scheduler.set_task_status(mid, 'pending')
                 scheduler.clear_requeue_count(mid)
 
@@ -1648,33 +1680,6 @@ def build_train_callback_factory(
 # scheduler task).  Must match the value accepted by the status pre-check in
 # SpeculativeMergeWorker._do_train_merge exactly; see merge_queue.py.
 _TRAIN_MEMBER_READY_STATUS: str = 'merge-deferred'
-
-
-def _extract_tagger_entries(payload: Any) -> list:
-    """Peel known StructuredOutput wrapper keys and return the entries list.
-
-    The module tagger's output_schema is object-rooted with a top-level
-    ``predictions`` key (renamed from ``tasks`` — task 2561 defect 3). When
-    the schema's sole key collides with the StructuredOutput tool's own
-    parameter name and the prompt's dominant domain noun, the model
-    sometimes double-wraps its answer. This accepts, in order: the current
-    flat ``{"predictions": [...]}`` shape, the legacy single-wrap
-    ``{"tasks": [...]}``, and the legacy double-wrap
-    ``{"tasks": {"tasks": [...]}}``. Bounded to a few iterations so
-    pathological nesting fails safe to ``[]`` — no tagging, no crash —
-    rather than looping, matching the existing bad-output early-return
-    semantics. Pure function, no side effects.
-    """
-    for _ in range(3):
-        if not isinstance(payload, dict):
-            break
-        if 'predictions' in payload:
-            payload = payload['predictions']
-        elif 'tasks' in payload:
-            payload = payload['tasks']
-        else:
-            break
-    return payload if isinstance(payload, list) else []
 
 
 def _already_landed_gate_shape(*, has_open_escalation: bool | None) -> str:
@@ -1699,16 +1704,88 @@ def _already_landed_gate_shape(*, has_open_escalation: bool | None) -> str:
     return render_shape('pending', None, None, has_open_escalation, None)
 
 
-def _ewa_trip_reason(ewa: float, storm: digest_mod.CategoryShare | None) -> str:
-    """The human-readable EWA pause reason: the tripping EWA, then the storm share."""
-    if storm is None:
-        return f'ewa_trip_{ewa:.4f}'
-    return f'ewa_trip_{ewa:.4f} · storm: {storm}'
+def _ewa_rate_trip_summary(facts: EwaRateTripFacts) -> str:
+    """The EWA trip record's one line: the tripping EWA, then the storm share."""
+    head = f"EWA rate trip: ewa {facts['ewa']:.4f} >= {facts['threshold']:g}, dispatch not paused"
+    share = facts['dominant_category']
+    if share is None:
+        return head
+    return f'{head} · storm: {digest_mod.CategoryShare.from_facts(share)}'
 
 
 REPEND_WHILE_PAUSED_MARKER = (
     '[!! RE-PENDED INTO A PAUSED SCHEDULER: WILL NOT DISPATCH UNTIL RESUMED !!]'
 )
+
+
+def _deterministic_report(task_id: str, task: dict, outcome: WorkflowOutcome) -> TaskReport:
+    """The TaskReport of a DeterministicRunner run, from a slot or at resolution."""
+    return TaskReport(
+        task_id=task_id,
+        title=task.get('title', ''),
+        outcome=outcome,
+        completed_at=datetime.now(UTC).isoformat(),
+        block_reason='deterministic_gate' if outcome == WorkflowOutcome.BLOCKED else '',
+    )
+
+
+def task_report_from_run(
+    assignment: TaskAssignment,
+    terminal_report: TerminalReport,
+    metrics: WorkflowMetrics,
+    review_cycles: int,
+    steward_cost: float,
+    steward_invocations: int,
+    *,
+    block_reason: str,
+    completed_at: str,
+) -> TaskReport:
+    """The TaskReport of a slot whose workflow run returned *terminal_report*."""
+    return TaskReport(
+        task_id=assignment.task_id,
+        title=assignment.task.get('title', ''),
+        outcome=terminal_report.outcome,
+        cost_usd=metrics.total_cost_usd,
+        duration_ms=metrics.total_duration_ms,
+        agent_invocations=metrics.agent_invocations,
+        execute_iterations=metrics.execute_iterations,
+        verify_attempts=metrics.verify_attempts,
+        review_cycles=review_cycles,
+        steward_cost_usd=steward_cost,
+        steward_invocations=steward_invocations,
+        completed_at=completed_at,
+        block_reason=block_reason,
+        block_detail=terminal_report.detail,
+        # REVIEW-CYCLE-1 fix: block_phase comes from blocked_from_phase
+        # (the PRE-block WORKING phase), NOT terminal_report.phase (the
+        # terminal machine.state — BLOCKED for a _mark_blocked exit).
+        # _maybe_auto_eval gates its optimistic-path redo on block_phase
+        # in config.auto_eval_phases = {plan,execute,verify,review};
+        # 'blocked' is never a member of that set, so mapping from the
+        # terminal phase would silently and permanently disable the
+        # Lever B/C auto-eval recovery. blocked_from_phase defaults to
+        # None on clean/non-block exits, mapped to '' here — matching
+        # the pre-2247 _last_block_phase default.
+        block_phase=(
+            terminal_report.blocked_from_phase.value
+            if terminal_report.blocked_from_phase is not None
+            else ''
+        ),
+        block_category=terminal_report.block_category,
+        # Task 2988: carry the disposition's cap-accounting policy
+        # through to _apply_retry_cap's record_requeue call.
+        counts_against_requeue_cap=terminal_report.counts_against_requeue_cap,
+        # Task 3315 (PRD C2): carry the structured 5xx evidence
+        # through to the same call, where it routes the requeue
+        # to the transient bucket (INV-1).
+        api_error_status=terminal_report.api_error_status,
+        requeue_cause=terminal_report.requeue_cause,
+        charter_class=terminal_report.charter_class,
+    )
+
+
+def _released_by_pause_escalation_names() -> str:
+    return ', '.join(c.value for c in classes_released_by_pause_escalation())
 
 
 def _repend_while_paused_note(task_id: str, pause_reason: str) -> str:
@@ -1718,31 +1795,109 @@ def _repend_while_paused_note(task_id: str, pause_reason: str) -> str:
     )
 
 
+def _halt_record_wire(
+    record: AdmissionHalt | OperatorHalt | None,
+) -> dict[str, str | float | None] | None:
+    """A halt record as ``{reason, holder, since_ts}``, or None (tasks 6451, 4838)."""
+    return None if record is None else record.to_wire()
+
+
+def _no_lane_halt_reason(admission: AdmissionHalt | None) -> str:
+    """Why ``force_unhalt_merge_queue`` lifts nothing when no lane halt holds (task 6451).
+
+    An admission halt is named, never lifted: the restart drain re-asserts it
+    on every heartbeat pass, so only its holder withdrawing it ends it.
+    """
+    if admission is None:
+        return 'queue not halted'
+    holder = admission.holder or 'an unattributed holder'
+    return (
+        f'no lane halt to lift, but merge admission is halted by {holder} '
+        f'(since_ts={admission.since_ts}, reason: {admission.reason}). unhalt_merge_queue '
+        'does not lift an admission halt: it lifts when its holder withdraws it. For the '
+        'restart drain that is when the drain request is removed, its sweep exits, or the '
+        'request ages out; see OPERATIONS.md §"Reading a drain".'
+    )
+
+
+class _WorktreeRecovery(Enum):
+    RECOVERED = 'recovered'
+    CLEANED = 'cleaned'
+    SKIPPED = 'skipped'
+
+
+class _OrphanDisposition(Enum):
+    REAPED = 'reaped'
+    QUARANTINED = 'quarantined'
+    KEPT = 'kept'
+
+
+@dataclass(frozen=True)
+class _StaleL0StrandSweep:
+    """The strands one startup sweep dismissed, tallied once for its WARNING line and its record."""
+
+    strands: tuple[StaleL0Strand, ...]
+
+    @property
+    def max_pending_secs(self) -> int:
+        return max(s.pending_secs for s in self.strands)
+
+    @property
+    def workflow_waiting(self) -> int:
+        return sum(1 for s in self.strands if s.workflow_blocked)
+
+    @property
+    def files_a_record(self) -> bool:
+        """Only a strand a workflow was waiting on earns a level-1 record (task 5200).
+
+        Leo's ruling (b) on esc-__stale_l0_strand_sweep__-4: an info-only
+        sweep's record is noise, so it keeps its telemetry and files nothing.
+        """
+        return self.workflow_waiting > 0
+
+
 class Harness:
     """Top-level orchestration loop."""
 
+    # Built by the 'shadow-eval' service; None until then, or when this run hosts none.
+    _shadow_coordinator: ShadowCoordinator | None = None
+
     def __init__(
         self, config: OrchestratorConfig, *, deployed_sha: DeployedSha | None = None,
+        merge_verifier: VerifyPort | None = None,
     ):
         self.config = config
         # Task 6565: the commit this process's wire path was imported from,
         # captured by cli.py::run around the import of this module.
         self._deployed_sha = deployed_sha
-        from orchestrator.agents.sandbox_dispatch import set_backend
+        # The verifier the merge lane is built on in the 'merge-worker' start
+        # phase (_start_merge_worker), so it is held until then. None, what
+        # production passes, is the production verifier joined to the verify
+        # cache; a test composition root hands its own port (task 5777).
+        self._merge_verifier = merge_verifier
         set_backend(config.sandbox.backend)
         self.mcp = McpLifecycle(config)
-        # Size the warm-lane pool from max_concurrent_tasks (D9: read once at startup,
-        # single source of truth). Pass 0 when the knob is off so GitOps leaves
+        # Size the warm-lane pool from every run slot, the main-health-fix reserve
+        # included (D9: read once at startup). Pass 0 when the knob is off so GitOps leaves
         # warm_lane_pool=None — non-dispatch call sites (cli.py verify-merge,
         # recover_main.py, evals/runner.py) default to size=0 and stay on cold path.
+        # One reporter for every warm-lane fallback site, bound once in
+        # _start_escalation_server (cold_fallback.py).
+        self._cold_fallbacks = ColdFallbackReporter(project_id=config.fused_memory.project_id)
+        self._build_cache_observer = BuildCacheObserver(project_root=config.project_root)
         self.git_ops = GitOps(
             config.git,
             config.project_root,
             warm_lane_pool_size=(
-                (config.max_concurrent_tasks + config.git.spare_warm_lanes)
+                (
+                    config.max_concurrent_tasks
+                    + config.main_health_fix_reserved_slots
+                    + config.git.spare_warm_lanes
+                )
                 if config.git.warm_lane_pool else 0
             ),
-            # Spec-pool size: K (same as speculation_depth) when knob on, else 0.
+            # Spec-pool size: K (same as speculation_depth), one warm lane per
+            # frontier entry, when the knob is on; else 0.
             # self._speculation_k is safe here — self.config is already set above.
             merge_spec_warm_lane_pool_size=(
                 self._speculation_k if config.git.merge_spec_warm_lane_pool else 0
@@ -1753,14 +1908,17 @@ class Harness:
             # The 3 non-dispatch construction sites (cli/recover/evals) omit this
             # kwarg and stay inert — byte-identical to before.
             transcript_archive=config.transcript_archive,
+            cold_fallbacks=self._cold_fallbacks,
         )
         # Constructor-injected callback bundle (task 2235, W10-α): all nine
         # Harness↔Scheduler hooks are wired in ONE SchedulerCallbacks(...) at
         # construction time — no post-construction install window where the
         # Scheduler exists but a subset of its callbacks are still unset.
-        #   - on_park_stop_trip: Scheduler trips → Harness.pause_scheduler, the
-        #     full pause bundle (persistence + event + log).  Sibling tasks
-        #     (cost-ceiling 1323, EWA digest 1327) call pause_scheduler() directly.
+        #   - on_park_stop_trip: Scheduler trips → Harness._escalate_park_stop_trip,
+        #     which files a park_stop_exceeded escalation and never pauses
+        #     (task 4688).  The cost-ceiling sibling (task 1323) calls
+        #     pause_scheduler() directly; the EWA digest (task 1327) escalates
+        #     and never pauses (task 4687).
         #   - on_external_dep_block: an external dep is cancelled or persistently
         #     unresolvable → Harness._block_and_escalate_external_dep (needs the
         #     harness's EscalationQueue and set_task_status).
@@ -1787,10 +1945,21 @@ class Harness:
         #   - read_pending_escalations_by_task (task 8073): one pending
         #     escalation-store read per consult, through the bound method so
         #     the late-wired self._escalation_queue is honoured.
+        #   - allowance_reserve_refusal (task 10431): the usage gate's reserve
+        #     refusal of a task's class, through the bound method so the gate
+        #     built below (and a test-replaced self.usage_gate) is honoured.
+        #   - auto_eval_pair_gate (task 12768): withholds a paired auto-eval task
+        #     while its partner runs, and closes it once the partner landed,
+        #     through the bound method so self._auto_eval_pair_gate (built
+        #     below) is resolved at call time; see
+        #     orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.
+        #   - halted_lane_merge_waiter (task 12013): whether a lock holder's merge
+        #     request waits in a halted lane, through the bound method so the
+        #     merge worker built later in run() is resolved at call time.
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
-                on_park_stop_trip=self.pause_scheduler,
+                on_park_stop_trip=self._escalate_park_stop_trip,
                 on_external_dep_block=self._block_and_escalate_external_dep,
                 on_delivered_check_block=self._block_and_escalate_delivered_check,
                 on_starvation_warn=self._file_starvation_info,
@@ -1802,10 +1971,14 @@ class Harness:
                 suppress_blocked_write=self._is_action_teardown_task,
                 read_already_landed_tick_view=self._read_already_landed_tick_view,
                 read_pending_escalations_by_task=self._read_pending_escalations_by_task,
+                allowance_reserve_refusal=self._allowance_reserve_refusal,
+                auto_eval_pair_gate=self._auto_eval_pair_dispatch_hold,
+                halted_lane_merge_waiter=self._halted_lane_merge_waiter,
             ),
-            override_store=OverrideStore.from_config(config),
-            park_eviction_store=ParkEvictionRequestStore.from_config(config),
+            override_store=OverrideStore(config.overrides_db_path),
+            park_eviction_store=ParkEvictionRequestStore(config.park_eviction_requests_db_path),
             eligibility_clock_store=EligibilityClockStore.from_config(config),
+            resume_record=ResumeRecord.from_config(config),
         )
         # --- Action-teardown suppression (task 1620, β Pair F / C3.2) ---
         # Counter of task_ids currently undergoing action-teardown (park/restart/abandon).
@@ -1833,6 +2006,21 @@ class Harness:
         # pattern as the adjacent _landed_outbox_gate, but OUT OF SCOPE for
         # task 2235's constructor-seam migration (see task 2313).
         self.scheduler._already_landed_gate = self._already_landed_dispatch_gate
+        # The auto-eval pair rule's ports are late-bound through self, so a
+        # test-replaced self.scheduler or self.git_ops is honoured.
+        self._auto_eval_pair_gate = AutoEvalPairGate(
+            read_task=lambda tid: self.scheduler.get_task(tid),
+            main_sha=lambda: self.git_ops.resolve_branch_sha(self.git_ops.config.main_branch),
+            commit_committed_at=lambda sha: commit_committed_at(self.git_ops, sha),
+            branch_adds_nothing=lambda tid: branch_adds_nothing(
+                self.git_ops, f'{self.git_ops.config.branch_prefix}{tid}',
+            ),
+            delivered_checks_block=lambda tid, md: self._delivered_checks_block(
+                tid, md, site='auto-eval-partner-landed',
+            ),
+            done_flip_vetoed=self._escalation_vetoes_done_flip,
+            mark_found_on_main=self._mark_in_progress_done,
+        )
         # Wire the reclaim-on-exhaustion safety valve callbacks (task 1933).
         # Declared on git_ops with default None (byte-identical when not wired);
         # installed here when the knob is on — mirrors the _on_park_stop_trip /
@@ -1893,6 +2081,14 @@ class Harness:
         # by the number of distinct errnos, not by the number of failures.
         self._archival_failure_errnos: Counter[str] = Counter()
         set_archival_failure_hook(self._on_archival_failure)
+        # The EWA trip's open-L1 dedup and streak cap (task 4687).
+        self._ewa_rate_trip_gate = TripEscalationGate(TripEscalationSpec(
+            sentinel=self._EWA_RATE_SENTINEL,
+            streak_sentinel=self._EWA_RATE_STREAK_SENTINEL,
+            category=self._EWA_RATE_CATEGORY,
+        ))
+        # The park-stop trip's open-L1 dedup and streak cap (task 4688).
+        self._park_stop_trip_gate = TripEscalationGate(PARK_STOP_TRIP_SPEC)
         # In-memory hint gating the orphan-reaper's per-tick resolve scan
         # (task 2099 review-fix, efficiency). MUST default True ("maybe
         # pending") rather than False ("never filed") — a fresh process
@@ -1906,14 +2102,14 @@ class Harness:
         self._pool_storage_absent_maybe_pending: bool = True
         self.briefing = BriefingAssembler(config)
         self.report = HarnessReport()
+        # Plans with completed steps, handed to the next workflow as its
+        # initial_plan (origin 'recovered', so they keep their own lifecycle).
         self._recovered_plans: dict[str, dict] = {}
-        # Worktrees that survived crash recovery with a stamped pre-EXECUTE
-        # plan (no completed steps) but were NOT pre-loaded into
-        # _recovered_plans — we want _plan() to re-run revalidation against
-        # the existing stamped plan rather than skipping straight to EXECUTE
-        # via initial_plan.  Membership protects them from the
-        # _reconcile_stranded_in_progress sweep, which otherwise wipes any
-        # worktree not in _recovered_plans.
+        # Worktrees that survived crash recovery with a zero-done plan in a
+        # state _plan() resumes (RESUMED_PLAN_STATES) and were deliberately
+        # NOT pre-loaded into _recovered_plans, which would skip _plan().
+        # Membership protects them from the _reconcile_stranded_in_progress
+        # sweep, which otherwise wipes any worktree not in _recovered_plans.
         self._preserved_worktrees: set[str] = set()
         # Worktrees whose agent_session.json sidecar survived a crash with
         # no plan.json — the next workflow for that task resumes the prior
@@ -1947,8 +2143,9 @@ class Harness:
         # MONOTONIC clock — 'stale' is itself produced by clock skew, so a
         # wall-clock decay would be corrupted by the very failure it detects.
         # None means "no run in progress" (boot, or after a surviving resume
-        # retired one).
-        self._session_resume_fallback_streak: int = 0
+        # retired one). Keyed None; the threshold is caller-owned, read live
+        # from session_resume.fallback_storm_threshold (green tier).
+        self._session_resume_failures = StreakCounter()
         self._last_session_resume_fallback_at: float | None = None
         # The EVIDENCE behind that streak (task ε/3733): the genuine
         # eligible-but-FAILED resumes of the run currently in progress, in
@@ -1992,15 +2189,16 @@ class Harness:
             ReviewCheckpoint(config, self.mcp, self.usage_gate)
             if config.review.enabled else None
         )
-        # The running focused review checkpoint, if any; dispatch pauses while set.
-        self._review_task: asyncio.Task | None = None
+        # Starts the review checkpoint a merge landing makes due, one at a time.
+        self._review_trigger = ReviewTrigger(self._account_review)
         # Slot and review-checkpoint tasks still running.  Each task removes
         # itself from its done-callback, so the set is never rebound.
         self._live_tasks: set[asyncio.Task] = set()
-        # True only while the run-forever idle branch sleeps between polls:
-        # the one quiet window a polite service restart may use.
+        # True only while the run loop idles with nothing to start: the
+        # run-forever idle branch between polls, or a poll in which the
+        # allowance reserve holds every task back.  The one quiet window a
+        # polite service restart may use.
         self._idle_poll_sleeping = False
-        self._task_modules: dict[str, list[str]] = {}  # task_id -> modules
 
         # Escalation support
         self._escalation_queue: EscalationQueue | None = None
@@ -2040,9 +2238,11 @@ class Harness:
         # Mirrors the active-set + add_done_callback(discard) idiom at line ~856.
         self._background_tasks: set[asyncio.Task] = set()
         # The orchestrator's event loop, captured in run() once we're inside
-        # asyncio.run().  Lets callbacks that may fire OFF the loop (the sync
-        # escalation MCP tool resolve_issue runs on a FastMCP threadpool worker)
-        # schedule coroutines back onto it via run_coroutine_threadsafe — see
+        # asyncio.run().  The escalation queue callbacks are registered with
+        # deliver_on this loop, so they arrive ON it; work entered from another
+        # thread (pre_increment_routing_tier, called by the sync MCP tool
+        # resolve_issue on a FastMCP threadpool worker) schedules coroutines
+        # back onto it via run_coroutine_threadsafe — see
         # _schedule_coro_threadsafe.  None until run() starts.
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -2053,9 +2253,20 @@ class Harness:
         # "Idle — polling" INFO emitted when a drained queue produced no work.
         self._until_idle: bool = False
         self._last_idle_poll_log: float = 0.0
+        # Allowance-reserve throttle (task 10431): the "dispatch held" INFO.
+        self._last_reserve_hold_log: float = float('-inf')
+        # The wall clock that times the loop's wait for a run slot behind
+        # reserve waiters (reserve_slot_wait.py); tests set the reserve's clock.
+        self.slot_wait_clock: Callable[[], datetime] = functools.partial(datetime.now, UTC)
+        # Why this process made the gate's reserve inert at startup, or None
+        # (set in run(), filed by the '1c0-reserve-tiers' startup step).
+        self._reserve_tier_problem: str | None = None
         # Reason captured by _load_persisted_scheduler_pause() at run() startup,
         # filed as a (deduped) L1 escalation once the escalation queue exists.
         self._restored_pause_reason: str | None = None
+        # Classes of persisted holds that startup declined, whose prior run's
+        # pause L1 is dismissed once the escalation queue exists.
+        self._declined_pause_classes: tuple[PauseClass, ...] = ()
 
         # Digest + EWA trip counters (task 1327 AFK hardening).
         # Delegated to _init_digest_state() so test helpers can call the same
@@ -2110,6 +2321,9 @@ class Harness:
         # popped on any progress, so this stays proportional to the number of
         # tasks CURRENTLY looping rather than growing over a weeks-long run.
         self._zero_progress_tracker = ZeroProgressRequeueTracker()
+        # Consecutive unhandled slot exceptions per task (task 11685); outlives
+        # one _run_slot call, so it is instance state.
+        self._slot_exception_streaks = SlotExceptionStreaks()
         # task_id -> streak at the last time we asked the escalation queue
         # whether an alert was already open.  Keeps has_open_l1's full
         # pending-queue glob+parse off the dispatch hot path: without it, every
@@ -2129,6 +2343,17 @@ class Harness:
         # exact bound each one buys — so this stays proportional to the number
         # of CURRENTLY-held tasks rather than growing over a weeks-long run.
         self._recovery_veto_tracker = RecoveryVetoStreakTracker()
+        # Released at dispatch in _launch_slot; bound and counting unit in the
+        # orchestrator/src/orchestrator/landing_reject_emission.py docstring.
+        self._landing_rejects = LandingRejectRecorder()
+        # Released at dispatch in _launch_slot; see
+        # orchestrator/src/orchestrator/stranded_landing_git_error.py.
+        self._stranded_landing_git_errors = StrandedLandingGitErrorEscalator(
+            main_branch=self.config.git.main_branch,
+        )
+        # Released at dispatch in _launch_slot; bound and WHY in the
+        # orchestrator/src/orchestrator/already_landed_abstain_memo.py docstring.
+        self._silent_abstains = SilentAbstainMemo()
         # task_id -> streak at the last time we asked the escalation queue
         # whether a veto-streak alarm was already open (same memo contract as
         # _zero_progress_filed_at above: keeps has_open_l1's pending-queue
@@ -2154,7 +2379,9 @@ class Harness:
         # Escalation-watcher-auto subprocess supervisor (task 1326).
         # Keeps a fresh escalation-watcher-auto agent alive via invoke_with_cap_retry
         # across multi-day AFK windows with rotation, exponential backoff, and a
-        # crashloop→pause_scheduler guard.
+        # crashloop guard that stops only the supervisor (task 6473).  The watcher
+        # cost ceiling suspends its rotations, never dispatch, until trailing-24h
+        # watcher spend falls under the ceiling (task 14413).
         self._watcher_supervisor_task: asyncio.Task | None = None
         # Monotonic timestamps of unclean watcher exits; used by the crashloop guard
         # to count failures within watcher_crashloop_window_secs.
@@ -2181,15 +2408,15 @@ class Harness:
         # constructor-injected unit_inspector); None uses the module-level
         # default _recon_inspect_unit.  Injected in tests to avoid real systemd.
         self._recon_unit_inspector: Callable[[str], Awaitable[dict]] | None = None
+        # One Harness is built per orchestrator process, so this is this
+        # incarnation's start: the scheduled-deploy settler's restart evidence.
+        self._process_started_at = datetime.now(UTC)
 
         # No-landings circuit-breaker — θ=1893, PRD §5.5.
         # Pure detection logic lives in merge_queue.NoLandingsCircuitBreaker;
         # I/O wiring (disk-stat, halt/resume, escalation file/resolve) lives
         # here, in a periodic loop mirroring the main-tip-sweep lifecycle.
-        from orchestrator.merge_lane.worker import (
-            NoLandingsCircuitBreaker as _NLCB,
-        )
-        self._no_landings_breaker: _NLCB = _NLCB(
+        self._no_landings_breaker: NoLandingsCircuitBreaker = NoLandingsCircuitBreaker(
             window_samples=config.no_landings_breaker_window_samples,
             disk_free_floor_bytes=config.no_landings_breaker_disk_free_floor_bytes,
         )
@@ -2209,15 +2436,55 @@ class Harness:
         # and ``_workflow_cancel_recent`` method below are thin back-compat
         # shims that forward to the Scheduler.
 
-        # Merge queue — single worker owns all main-branch advancement
-        self._merge_queue: asyncio.Queue = asyncio.Queue()
+        # Durable journal for in-flight merge requests (task 1772).
+        # Recovered on restart by _recover_pending_merges (called from run()
+        # after _rehydrate_merge_halt).
+        self._merge_store: MergeQueueStore = MergeQueueStore(
+            orchestrator_data_dir(config.project_root) / 'merge_queue.json'
+        )
+        # Merge queue — single worker owns all main-branch advancement.  It
+        # journals each request it accepts into _merge_store (task 4839), and
+        # the worker re-admits into the same store, so both share its one
+        # record of which Future owns each request's journal entry.
+        self._merge_queue: asyncio.Queue = JournaledMergeQueue(self._merge_store)
         # Single shared registry injected into both the escalation server and
         # every TaskWorkflow so the MCP coalesce gate sees workflow-path merges.
-        from orchestrator.merge_lane.worker import InFlightMergeRegistry
-        self._merge_inflight_registry: InFlightMergeRegistry = InFlightMergeRegistry()
+        # Its entries opening and closing seal and reopen attempts (start on queued work, PRD 5.2).
+        self._merge_inflight_registry: InFlightMergeRegistry = InFlightMergeRegistry(
+            observer=MergeRequestAttempts(lambda: self.scheduler),
+        )
         self._merge_worker: SpeculativeMergeWorker | None = None
         self._merge_worker_task: asyncio.Task | None = None
+        # The one known-red book (task 12435), built beside the merge worker and ticked by 'known-red-tick'.
+        self._known_red_book: KnownRedBook | None = None
+        # Built at startup step 1c0a; the rejoin-wait pass reads the holds, and
+        # merge_request and the stranded reaper take merge holds through the intake.
+        self._recovered_merge_holds: RecoveredMergeHolds | None = None
+        self._merge_hold_intake: MergeHoldIntake | None = None
+        self._rejoin_wait: RejoinWaitPass | None = None
+        # Remote verify host health for the PROCESS lifetime (task 6670, PRD
+        # plans/remote-task-leg-verify-prd.md §5.6): one quarantine set, shared
+        # by reference with every merge worker built below, and the task path's
+        # pool and dispatcher over it, whether or not a merge worker starts.
+        self._runner_quarantine: set[str] = set()
+        self._host_pool = HostPool(
+            task_verify_hosts(config, deployed_sha=deployed_sha),
+            runner_for=remote_runner_factory(
+                config, config.project_root, deployed_sha=deployed_sha,
+            ),
+            quarantine=self._runner_quarantine,
+            on_unavailable=self._bench_verify_host,
+        )
+        self._verify_cache = CacheAccess.on_dispatcher(config.project_root, deployed=deployed_sha)
+        self._task_verify_lane_alarm = DegradedLaneAlarm(self._cold_fallbacks)
+        self._task_verify_dispatcher = TaskVerifyDispatcher(
+            self._host_pool, self.git_ops, policy_of=policy_from_config,
+            verify_cache=self._verify_cache,
+            priority_wiring=self._verify_admission_priority_wiring(),
+            lane_alarm=self._task_verify_lane_alarm,
+        )
         self._abandoned_member_sweep = AbandonedMemberSweep()
+        self._merge_phase_strand_sweep = MergePhaseStrandSweep()
         # This unit's side of the restart drain (task 5371): steers the merge
         # worker's admission from the heartbeat pass, reports at stop.
         self._drain_participant = DrainParticipant(
@@ -2228,12 +2495,6 @@ class Harness:
                 max_age_secs=self.config.orchestrator_restart_lease_max_age_secs,
             ),
             emit=self._emit_fleet_drain,
-        )
-        # Durable journal for in-flight merge requests (task 1772).
-        # Recovered on restart by _recover_pending_merges (called from run()
-        # after _rehydrate_merge_halt).
-        self._merge_store: MergeQueueStore = MergeQueueStore(
-            orchestrator_data_dir(config.project_root) / 'merge_queue.json'
         )
 
         # Post-merge staleness hook — restart services when a landed diff
@@ -2270,11 +2531,42 @@ class Harness:
         self.cost_store: CostStore | None = None
 
         # Auto-eval — process-local set of redo task ids dispatched during
-        # this run. Used by the daily-budget query in ``_maybe_auto_eval``.
+        # this run. Used by the daily-budget query in ``_dispatch_auto_eval_redo``.
         self._auto_eval_redo_task_ids: set[str] = set()
 
         # Singleton lock — held for the duration of run()
         self._lock_file: IO | None = None
+
+    @property
+    def draining(self) -> bool:
+        """True once run()'s finally has begun draining in-flight slots: the host is stopping.
+
+        The one read of the drain fact for a component that must tell the host's own stop
+        from any other cause, such as a child a signal ended (task 11974).
+        """
+        return self._draining
+
+    def lifecycle_services(self) -> tuple[LifecycleService, ...]:
+        """This run's lifecycle services in start order, building the registry on first call."""
+        self._build_lifecycle_registry()
+        if self._lifecycle is None:
+            raise RuntimeError('_build_lifecycle_registry must leave a lifecycle registry set')
+        return tuple(self._lifecycle.services)
+
+    @property
+    def shadow_coordinator(self) -> ShadowCoordinator | None:
+        """This run's coordinator, None until 'shadow-eval' starts or when the run hosts none."""
+        return self._shadow_coordinator
+
+    @property
+    def _merge_pipeline_depth(self) -> Callable[[], int] | None:
+        """The merge worker's pipeline-depth accessor the harness's own enqueues
+        (startup recovery, the stranded reaper) hand to merge_queued (task 5622).
+
+        None without a worker. Recovery (startup step 1c0a) runs after the
+        'merge-worker' service starts at step 1b, so it gets the live worker.
+        """
+        return self._merge_worker.pipeline_depth if self._merge_worker is not None else None
 
     @property
     def _filing_claimant_run_id(self) -> str | None:
@@ -2299,8 +2591,10 @@ class Harness:
            session id.  A harness-filed L0 can never be mistaken for a
            workflow handoff, whatever task id a workflow carries.
         3. Unlike ``TaskWorkflow``'s property there is no DB claimant
-           counterpart this must stay byte-identical to — that constraint
-           comes from the dispatch stamp, which the harness does not write.
+           counterpart this must stay byte-identical to: the harness writes
+           no stamp under THIS identity, since the claimant lease stamps a
+           distinct one
+           (``orchestrator/src/orchestrator/claimant_lease.py::lease_claimant_run_id``).
            So an unknown ``_run_id`` (the pre-:meth:`run` startup window,
            where ``__init__`` has only declared it ``None``) degrades to a
            fail-safe ``None`` rather than emitting the well-shaped-but-wrong
@@ -2343,17 +2637,25 @@ class Harness:
         return tid in self._action_teardown_tasks
 
     @property
-    def _speculation_k(self) -> int:
-        """Single shared K source: 1 + len(enabled_verify_runners).
+    def _verify_hosts(self) -> int:
+        """Verify hosts the merge lane's allocator manages, one lease slot each.
 
-        Used by BOTH GitOps spec-pool sizing (harness.__init__) and
-        _start_merge_worker (speculation_depth + enforce_persistent_worktree_serial_lane)
-        so the spec pool size and the worker cap cannot drift as verify_runners grows.
-
-        Mirrors the invariant comment at _start_merge_worker: all three Lever-C knobs
-        derive from ONE expression.
+        The local trust-anchor plus every enabled remote verify runner.  It
+        bounds concurrently leased verifies, so it is what the persistent
+        merge worktree's serial-lane guard is fed in _start_merge_worker.
         """
         return 1 + len(self.config.enabled_verify_runners)
+
+    @property
+    def _speculation_k(self) -> int:
+        """The merge lane's speculation depth K = verify hosts + 1.
+
+        The frontier holds one verified entry awaiting landing beyond the
+        hosts verifying (plans/merge-lane-policy-prd.md D4).  K sizes both the
+        GitOps spec warm-lane pool (harness.__init__) and the worker's
+        speculation_depth (_start_merge_worker), so the two cannot drift.
+        """
+        return self._verify_hosts + 1
 
     def _init_digest_state(self) -> None:
         """Initialise task-1327 AFK-hardening digest counters.
@@ -2384,11 +2686,14 @@ class Harness:
         _last_digest_submit_count:
             Snapshot of the submissions count at the last digest write.
         _ewa_value:
-            Current EWA state.  Persisted on the scheduler_state pause row and
-            restored on startup (task 4559); otherwise process-local.
+            Current EWA state, process-local, 0.0 on process start.  Recorded
+            on the scheduler_state pause row as evidence only; never restored
+            (task 4687).
         _last_digest_window_end_iso:
-            ISO timestamp of the last digest window's end; set to start time
-            on first run.  Note: done_count comes from EventStore
+            ISO timestamp of the last digest window's end.  '' here; seeded at
+            startup from runs.db digest_window by _restore_digest_window_end
+            (task 8560).  '' means the first digest looks back 24 h (a store
+            with no row).  Note: done_count comes from EventStore
             (count_done_in_window) as the single source of truth — no
             scheduler-delta counter needed (task 1421).
         """
@@ -2399,6 +2704,31 @@ class Harness:
         self._ewa_value: float = 0.0
         self._last_digest_window_end_iso: str = ''
 
+    def _restore_digest_window_end(self) -> None:
+        """Seed the digest window start from runs.db so a restart does not reopen at 24 h ago (task 8560)."""
+        if not self._run_store:
+            return
+        try:
+            window_end = self._run_store.load_digest_window_end()
+        except Exception:
+            logger.warning(
+                'Failed to restore the last digest window end from runs.db; '
+                'the first digest falls back to the 24 h lookback',
+                exc_info=True,
+            )
+            return
+        if window_end is not None:
+            self._last_digest_window_end_iso = window_end.isoformat()
+
+    def _record_cap_pause(self) -> None:
+        """Copy the usage gate's pause seconds onto the report; run() calls it before finish_run (task 8560)."""
+        if not self.usage_gate:
+            return
+        total_pause_secs = self.usage_gate.total_pause_secs
+        if total_pause_secs > 0:
+            self.report.paused_for_cap = True
+            self.report.cap_pause_duration_secs = total_pause_secs
+
     def _build_lifecycle_registry(self) -> None:
         """Build ``self._lifecycle`` in the canonical service order.
 
@@ -2408,21 +2738,37 @@ class Harness:
         W10-η — PRD §5.3 LR-1/2/3).
 
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
-        loop-stall-monitor, escalation-server, merge-worker, offline-lane,
-        orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
-        stranded-reconcile, main-tip-sweep, no-landings-breaker,
-        deterministic-recon-sweep, warm-lane-gc, stale-service-restart,
-        merge-heartbeat, verify-admission-watch, flake-debt-drain.
+        loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
+        orphan-l0-reaper, stale-l0-surface, terminal-status-watcher,
+        watcher-supervisor, stranded-reconcile, rejoin-wait, main-tip-sweep,
+        no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
+        warm-lane-gc, ptodo-liveness-sweep, deferred-suggestion-recovery,
+        task-meta-gc, stale-service-restart, merge-heartbeat,
+        verify-admission-watch, flake-debt-drain, flake-debt-resolution,
+        flake-ledger-health, progress-age, idle-workflow-reaper,
+        merge-test-schedule-fit, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
-        merge-worker start next so the recovery block (which runs immediately
-        after ``start_all()`` returns) can depend on both being live. The
-        seven sweeps are conditionally registered on their own
-        ``config.X_enabled`` gate — ``BackgroundService`` itself has no
+        merge-worker start next: the recovery block (which runs immediately
+        after ``start_all()`` returns) needs the escalation server live and the
+        merge worker CONSTRUCTED, not running; ``_launch_merge_worker_loop``
+        runs its loop after ``scheduler.finish_startup()``. shadow-eval
+        precedes merge-worker because the worker is built with its
+        coordinator as the finalized sink (task 5388). claimant-lease follows
+        merge-worker so it stops first and freezes the claims of the merge
+        requests still queued at shutdown (task 10941). Each sweep
+        that has a config enable gate is registered only when that gate is
+        on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
-        absent from the registry. The last four always run: they must keep
+        absent from the registry. deferred-suggestion-recovery always runs,
+        with no enable gate (task 12181). The last eight always run: they must keep
         their cadence whatever the dispatch loop is doing (task 5344; the
-        verify-admission watch, task 5628; the flake-debt drain, task 6934).
+        verify-admission watch, task 5628; the flake-debt drain, task 6934;
+        the flake-debt resolution sweep, task 8409; the flake-ledger health
+        sweep, task 3792, whose kill switch is read per tick; the progress-age
+        detector, task 3171, and the idle-workflow reaper, task 5153, whose
+        kill switches are read per pass). merge-test-schedule-fit is always
+        registered and reads its mode per pass (task 12429).
         """
         if self._lifecycle is not None:
             return
@@ -2443,11 +2789,18 @@ class Harness:
             stop_timeout_secs=_LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS,
         ))
         registry.register(ManagedService(
+            name='shadow-eval',
+            start_fn=self._start_shadow_eval,
+            stop_fn=self._stop_shadow_eval,
+            stop_timeout_secs=_LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS,
+        ))
+        registry.register(ManagedService(
             name='merge-worker',
             start_fn=self._start_merge_worker,
             stop_fn=self._stop_merge_worker,
             stop_timeout_secs=_LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS,
         ))
+        registry.register(self._claimant_lease())
         registry.register(ManagedService(
             name='offline-lane',
             start_fn=self._start_offline_lane,
@@ -2459,6 +2812,15 @@ class Harness:
                 name='orphan-l0-reaper',
                 pass_fn=self._run_orphan_l0_reaper_pass,
                 interval_secs=self.config.orphan_l0_check_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            ))
+        if self.config.stale_l0_surface_enabled:
+            registry.register(BackgroundService(
+                name='stale-l0-surface',
+                pass_fn=functools.partial(self._run_stale_l0_surface_pass, StaleL0SurfaceSweep()),
+                interval_secs=self.config.stale_l0_surface_interval_secs,
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -2487,6 +2849,14 @@ class Harness:
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             ))
+        registry.register(BackgroundService(
+            name='rejoin-wait',
+            pass_fn=self._run_rejoin_wait_pass,
+            interval_secs=self.config.stranded_reconcile_interval_secs,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
         if self.config.main_tip_sweep_enabled:
             registry.register(BackgroundService(
                 name='main-tip-sweep',
@@ -2505,10 +2875,18 @@ class Harness:
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             ))
-        if self.config.deterministic_recon_sweep_enabled:
+        if self._deterministic_recon_sweep_runs():
             registry.register(BackgroundService(
                 name='deterministic-recon-sweep',
                 pass_fn=self._run_deterministic_recon_sweep,
+                interval_secs=self.config.deterministic_recon_sweep_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            ))
+            registry.register(BackgroundService(
+                name='scheduled-deploy-settle',
+                pass_fn=self._run_scheduled_deploy_settle_pass,
                 interval_secs=self.config.deterministic_recon_sweep_interval_secs,
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
@@ -2523,6 +2901,25 @@ class Harness:
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             ))
+        if self.config.ptodo_liveness_sweep_enabled:
+            registry.register(BackgroundService(
+                name='ptodo-liveness-sweep',
+                pass_fn=self._run_ptodo_liveness_sweep_pass,
+                interval_secs=self.config.ptodo_liveness_sweep_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            ))
+        registry.register(BackgroundService(
+            name='deferred-suggestion-recovery',
+            pass_fn=self._run_deferred_suggestion_recovery_pass,
+            interval_secs=RECOVERY_INTERVAL_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
+        if self.config.task_meta_gc.enabled:
+            registry.register(self._task_meta_gc_service(sweep_backoff))
         registry.register(BackgroundService(
             name='stale-service-restart',
             pass_fn=self._run_stale_service_restart_pass,
@@ -2547,16 +2944,181 @@ class Harness:
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
-        drain_client = SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root)
+        ledger_client = SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root)
         registry.register(BackgroundService(
             name='flake-debt-drain',
-            pass_fn=functools.partial(self._run_flake_debt_drain_pass, drain_client),
+            pass_fn=functools.partial(self._run_flake_debt_drain_pass, ledger_client),
             interval_secs=DRAIN_INTERVAL_SECS,
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
+        registry.register(BackgroundService(
+            name='flake-debt-resolution',
+            pass_fn=functools.partial(
+                self._run_flake_debt_resolution_pass, ledger_client, DebtResolutionSweep(),
+            ),
+            interval_secs=RESOLUTION_INTERVAL_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
+        registry.register(BackgroundService(
+            name='flake-ledger-health',
+            pass_fn=functools.partial(
+                self._run_flake_ledger_health_tick, ledger_client, FlakeHealthSweep(),
+            ),
+            interval_secs=HEALTH_TICK_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
+        registry.register(self._progress_age_service(sweep_backoff))
+        registry.register(self._idle_workflow_reaper_service(sweep_backoff))
+        registry.register(model_fit_background_service(
+            lambda: self.config, lambda: self.event_store, backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
+        registry.register(BackgroundService(
+            name='known-red-tick',
+            pass_fn=self._run_known_red_tick_pass,
+            interval_secs=_KNOWN_RED_TICK_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
+        registry.register(BackgroundService(
+            name='shadow-settle',
+            pass_fn=self._run_shadow_settle_pass,
+            interval_secs=SHADOW_SETTLE_INTERVAL_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
         self._lifecycle = registry
+
+    def _task_meta_gc_service(self, backoff: BackoffPolicy) -> BackgroundService:
+        """The 'task-meta-gc' sweep, whose closures read the scheduler and the escalation
+        queue when a pass runs, because the queue is created after the registry is built."""
+        settings = self.config.task_meta_gc
+        gc = TaskMetaGc(
+            self.git_ops.worktree_base,
+            read_statuses=lambda ids: self.scheduler.get_statuses(ids),
+            grace_secs=settings.grace_secs,
+            failure_threshold=settings.failure_streak_threshold,
+            escalate=lambda l1: file_sentinel_l1(self._escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(
+                self._escalation_queue, sentinel, resolution,
+            ),
+        )
+        return BackgroundService(
+            name='task-meta-gc',
+            pass_fn=gc.run_pass,
+            interval_secs=settings.interval_secs,
+            backoff=backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        )
+
+    async def _run_deferred_suggestion_recovery_pass(self) -> None:
+        """One pass of orchestrator/src/orchestrator/deferred_suggestion_recovery.py, with
+        collaborators read when it runs."""
+        await run_recovery_pass(
+            self.git_ops.worktree_base,
+            read_statuses=self.scheduler.get_statuses,
+            is_live=self.scheduler.is_actively_held,
+            flush=self._flush_landed_review_suggestions,
+        )
+
+    async def _flush_landed_review_suggestions(self, task_id: str) -> bool:
+        """File a done task's deferred review-suggestion queue through a never-run workflow
+        (orchestrator/src/orchestrator/deferred_suggestion_recovery.py); whether it drained."""
+        task = await self.scheduler.get_task(task_id)
+        if task is None:
+            logger.warning(
+                'Task %s: could not read the task to flush its deferred review '
+                'suggestions; the queue stays for the next recovery pass',
+                task_id,
+            )
+            return False
+        workflow = build_workflow(
+            assignment=TaskAssignment(task_id=task_id, task=task, modules=[]),
+            config=self.config,
+            git_ops=self.git_ops,
+            scheduler=self.scheduler,
+            briefing=self.briefing,
+            mcp=self.mcp,
+            escalation_queue=self._escalation_queue,
+            event_store=self.event_store,
+            run_id=self._run_id,
+        )
+        return await workflow.flush_review_suggestions_after_landing()
+
+    def _held_workflow_slots(self) -> dict[str, HeldSlot]:
+        """Each live TaskWorkflow slot that holds a lease, from when its permit was granted."""
+        leases = self._slot_lease_registry()
+        return {
+            task_id: HeldSlot(leases[task_id].granted_at, task)
+            for task_id, task in self._workflow_slot_tasks.items()
+            if not task.done() and task_id in leases
+        }
+
+    def _reserve_waits_by_task(self) -> dict[str, ReserveRefusal]:
+        """The allowance-reserve refusal each of this project's tasks waits under in the usage gate now."""
+        waits = self.usage_gate.reserve_waits if self.usage_gate is not None else ()
+        return reserve_waits_by_task(waits, self.config.fused_memory.project_id)
+
+    def _progress_age_service(
+        self, backoff: BackoffPolicy, *, clock: Callable[[], datetime] = _utc_now,
+    ) -> BackgroundService:
+        """The 'progress-age' detector, whose closures read the event store, the escalation
+        queue, the usage gate (its pause and its reserve waits) and the config when a pass
+        runs (task 3171)."""
+        detector = ProgressAgeDetector(
+            slots=self._held_workflow_slots,
+            event_store=lambda: self.event_store,
+            queue=lambda: self._escalation_queue,
+            fleet_paused=self._fleet_usage_paused,
+            reserve_waits=self._reserve_waits_by_task,
+            settings=lambda: self.config.progress_age,
+            clock=clock,
+        )
+        return BackgroundService(
+            name='progress-age',
+            pass_fn=detector.run_pass,
+            interval_secs=self.config.progress_age.interval_secs,
+            backoff=backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        )
+
+    def _idle_workflow_reaper_service(
+        self, backoff: BackoffPolicy, *, clock: Callable[[], datetime] = _utc_now,
+    ) -> BackgroundService:
+        """The 'idle-workflow-reaper' (task 5153), whose closures read its collaborators and config when a pass runs."""
+        reaper = IdleWorkflowReaper(
+            slots=self._held_workflow_slots,
+            event_store=lambda: self.event_store,
+            queue=lambda: self._escalation_queue,
+            attempts=lambda: self.scheduler.attempts,
+            edges=self.scheduler.built_on_of,
+            fleet_paused=self._fleet_usage_paused,
+            reserve_waits=self._reserve_waits_by_task,
+            thresholds=lambda: self.config.progress_age,
+            settings=lambda: self.config.idle_workflow_reaper,
+            clock=clock,
+            evict=lambda tid, target, idle_secs: self.evict_workflow(
+                tid, target=target, cause=EvictionCause.IDLE, idle_secs=idle_secs,
+            ),
+        )
+        return BackgroundService(
+            name='idle-workflow-reaper',
+            pass_fn=reaper.run_pass,
+            interval_secs=IDLE_REAPER_INTERVAL_SECS,
+            backoff=backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        )
 
     async def _run_flake_debt_drain_pass(
         self, task_client: SchedulerChronicFlakeTaskClient,
@@ -2577,6 +3139,48 @@ class Harness:
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
 
+    async def _run_ptodo_liveness_sweep_pass(self) -> None:
+        """One PTODO liveness sweep pass (task 5796); the queue is read when the pass runs, as the drain's is."""
+        await run_ptodo_liveness_pass(
+            Path(self.config.project_root),
+            task_client=SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root),
+            escalation_queue=self._escalation_queue,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
+
+    async def _run_flake_debt_resolution_pass(
+        self, task_client: SchedulerChronicFlakeTaskClient, sweep: DebtResolutionSweep,
+    ) -> None:
+        """One pass of the flake ledger's eager resolution sweep (plans/flake-ledger-prd.md
+        task θ, task 8409), recorded as one ``flake_debt_resolution_pass`` event."""
+        report = await sweep.run_pass(
+            ledger_db_path(Path(self.config.project_root)),
+            self.config.fused_memory.project_id,
+            task_client=task_client,
+        )
+        if self.event_store is not None:
+            await asyncio.to_thread(
+                self.event_store.emit,
+                EventType.flake_debt_resolution_pass,
+                data=report.event_data(),
+            )
+
+    async def _run_flake_ledger_health_tick(
+        self, task_client: SchedulerChronicFlakeTaskClient, sweep: FlakeHealthSweep,
+    ) -> None:
+        """One tick of the flake-ledger health sweep (task 3792); config, queue and claimant
+        are read when it runs, as :meth:`_run_flake_debt_drain_pass` explains.  So is the
+        rerun's reach (task 13157), which a reloaded config therefore changes."""
+        await sweep.run_tick(
+            ledger_db_path(Path(self.config.project_root)),
+            self.config.fused_memory.project_id,
+            self.config.flake_ledger,
+            task_client=task_client,
+            escalation_queue=self._escalation_queue,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site(self.config),
+        )
+
     async def _run_verify_admission_watch_pass(self) -> None:
         """One tick of the task-verify admission watch on this process's gate.
 
@@ -2595,12 +3199,31 @@ class Harness:
         """Async ``pass_fn`` wrapper for the orphan-L0 pass.
 
         ``_reap_orphan_l0_escalations`` is itself async (task 2725 — it
-        needs to ``await scheduler.get_task`` to check for a
-        terminal+merged subject task on the done-step-commit orphan
-        class); ``BackgroundService`` requires an ``Awaitable[None]``
+        needs to ``await scheduler.get_task`` to check for a merged or
+        cancelled subject task on a landing-keyed record);
+        ``BackgroundService`` requires an ``Awaitable[None]``
         pass_fn (task 2241, W10-η).
         """
         await self._reap_orphan_l0_escalations()
+
+    async def _run_stale_l0_surface_pass(self, sweep: StaleL0SurfaceSweep) -> None:
+        """A mid-run pass that surfaces long-pending L0s and never dismisses them (task 5543;
+        ``_dismiss_stale_escalations`` is safe only at startup).
+
+        The queue is read when the pass runs: the registry is built before the
+        escalation server creates it.
+        """
+        if self._escalation_queue is None:
+            return
+        sweep.run_pass(
+            self._escalation_queue,
+            now=datetime.now(UTC),
+            threshold_secs=self.config.stale_l0_surface_threshold_secs,
+            router_enabled=self.config.info_l0_router_enabled,
+            attended=self._has_live_workflow_signal,
+            event_store=self.event_store,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
     async def _run_terminal_status_watcher_pass(self) -> None:
         """Async ``pass_fn`` wrapper discarding the terminal-scan cancelled count.
@@ -2611,17 +3234,34 @@ class Harness:
         """
         await self._scan_for_terminal_active_tasks()
 
+    async def _run_rejoin_wait_pass(self) -> None:
+        """The rejoin-wait ``pass_fn``: ``rejoin_wait.py::RejoinWaitPass`` over step 1c0a's holds, a no-op before it."""
+        if self._recovered_merge_holds is None:
+            return
+        if self._rejoin_wait is None:
+            self._rejoin_wait = RejoinWaitPass(
+                holds=self._recovered_merge_holds,
+                tasks=self.scheduler,
+                escalations=self._escalation_queue,
+                event_store=self.event_store,
+                max_wait_secs=lambda: self.config.merge_rejoin.max_wait_secs,
+                clock=lambda: datetime.now(UTC),
+            )
+        await self._rejoin_wait.run_pass()
+
     async def _run_stranded_reconcile_pass(self) -> None:
-        """Async ``pass_fn`` wrapper folding the three-step stranded pass.
+        """Async ``pass_fn`` wrapper folding the four-step stranded pass.
 
         Hoisted from the deleted ``_stranded_reconcile_loop`` body (task 2241,
         W10-η): the mid-run stranded-in-progress reconcile, then the periodic
         terminal-lane sweep (Diff 7 layer-A backstop), then the abandoned
-        merge-deferred recovery (task 4737).
+        merge-deferred recovery (task 4737), then the merge-phase strand
+        recovery (task 4589).
         """
         await self._reconcile_stranded_in_progress(mid_run=True)
         await self._reconcile_terminal_lanes()
         await self._recover_abandoned_merge_deferred()
+        await self._recover_stranded_merge_phases()
 
     async def _recover_abandoned_merge_deferred(self) -> None:
         """Re-drive merge-deferred members nothing owns any more (task 4737).
@@ -2641,12 +3281,49 @@ class Harness:
         except Exception:
             logger.warning('Abandoned merge-deferred sweep failed', exc_info=True)
 
+    async def _recover_stranded_merge_phases(self) -> None:
+        """Restart, or on a repeat park, live workflows stranded before enqueue (task 4589); a fault is logged, never raised."""
+        try:
+            await self._merge_phase_strand_sweep.run_pass(
+                settings=self.config.merge_phase_strand,
+                reverify_in_window=self.config.pre_merge_reverify,
+                fleet_paused=self._fleet_usage_paused(),
+                now=datetime.now(UTC),
+                sources=StrandSources(
+                    stamps=self.scheduler,
+                    status_of=self.scheduler.get_status,
+                    lane_held=self._merge_lane_held_task_ids,
+                    workflows=self,
+                    escalations=self._escalation_queue,
+                    recover=self._recover_merge_phase_strand,
+                ),
+            )
+        except Exception:
+            logger.warning('Merge-phase strand sweep failed', exc_info=True)
+
+    def _fleet_usage_paused(self) -> bool:
+        return self.usage_gate is not None and self.usage_gate.is_paused
+
+    def _merge_lane_held_task_ids(self) -> frozenset[str]:
+        """Every task a merge request or a train in the merge lane holds."""
+        held = self._merge_inflight_registry.task_ids_in_flight()
+        if self._merge_worker is not None:
+            held |= self._merge_worker.train_member_ids_in_custody()
+        return held
+
+    async def _recover_merge_phase_strand(self, task_id: str, recovery: StrandRecovery, escalation_id: str) -> None:
+        """Route a strand's restart or park through the status-precedes-kill teardown."""
+        await self._action_teardown_and_set_status(
+            task_id, recovery.target_status, recovery.value, escalation_id=escalation_id,
+        )
+
     async def _run_stale_service_restart_pass(self) -> None:
         """``pass_fn`` for the stale-service-restart service.
 
-        ``agents_idle`` is True only while the idle branch sleeps with nothing
-        live — never during startup recovery, a full review, a dispatch tick
-        or a mid-run reconcile.  An owed force-fire ignores it (see
+        ``agents_idle`` is True only while the loop idles with nothing live
+        (``_idle_poll_sleeping``) — never during startup recovery, a full
+        review, a dispatch tick or a mid-run reconcile.  An owed force-fire
+        ignores it (see
         ``StaleServiceRestartCoordinator.maybe_restart``).  Nothing fires once
         shutdown has begun.
         """
@@ -2655,14 +3332,56 @@ class Harness:
         agents_idle = self._idle_poll_sleeping and not self._live_tasks
         await self._maybe_restart_stale_service(agents_idle=agents_idle)
 
+    async def _start_lifecycle_services(self) -> None:
+        self._build_lifecycle_registry()
+        assert self._lifecycle is not None
+        await self._lifecycle.start_all()
+
+    async def _prewarm_warm_lane_pool(self) -> None:
+        if not (
+            self.config.git.warm_lane_pool
+            and self.config.git.warm_lane_prewarm
+            and self.git_ops.warm_lane_pool is not None
+        ):
+            return
+        # Resolve current-main SHA as the neutral detached start_ref for every
+        # materialized lane; fall back to the symbolic branch name if
+        # rev-parse returns None so prewarm still runs.
+        start_ref = await self.git_ops.resolve_branch_sha(self.config.git.main_branch)
+        if start_ref is None:
+            start_ref = self.config.git.main_branch
+            logger.warning(
+                'warm-lane prewarm: resolve_branch_sha returned None for %r — '
+                'falling back to the symbolic branch ref', self.config.git.main_branch,
+            )
+        logger.info(
+            'warm-lane prewarm enabled — eagerly materializing the warm-lane pool from %s',
+            start_ref,
+        )
+        await self.git_ops.prewarm_pool(start_ref)
+
+    async def _run_startup_steps(
+        self, steps: Sequence[StartupStep], journal: StartupJournal,
+    ) -> tuple[StepOutcome, ...]:
+        outcomes: list[StepOutcome] = []
+        for step in steps:
+            outcomes.append(await run_startup_step(
+                step,
+                journal=journal,
+                event_store=self.event_store,
+                escalation_queue=self._escalation_queue,
+                filing_claimant_run_id=self._filing_claimant_run_id,
+            ))
+        return tuple(outcomes)
+
     async def run(
         self,
         prd_path: Path | None = None,
         dry_run: bool = False,
         delay_secs: int = 0,
         force_dirty_start: bool = False,
-        retag_modules: bool = False,
         until_idle: bool = False,
+        apply_project_slice_weight: bool = False,
     ) -> HarnessReport:
         """Execute the full orchestration pipeline.
 
@@ -2672,15 +3391,21 @@ class Harness:
         If *until_idle* is True, exit when the task queue drains (legacy
         one-shot behavior); otherwise run forever, idling and polling for
         newly-scheduled tasks (the default, for long-lived systemd service use).
+        If *apply_project_slice_weight* is True, startup step 1c1i sets the
+        project slice's and its service's CPUWeights (``project_slice``
+        config); only ``cli.py::run``, the units' ExecStart,
+        passes it (docs/cgroup-slice-topology.md §Slice weight).
         """
         self._until_idle = until_idle
         self.report.started_at = datetime.now(UTC).isoformat()
 
-        # Capture the live event loop so off-loop callbacks (e.g. the sync
-        # escalation MCP tool resolve_issue, which FastMCP runs on a threadpool
-        # worker) can schedule coroutines back onto it.  Must be inside
-        # asyncio.run(); Harness is constructed in the sync body of cli.run()
-        # where no loop exists yet.
+        # Capture the live event loop: the escalation callbacks are delivered
+        # on it (deliver_on, registered in _start_escalation_server), and work
+        # entered off the loop (pre_increment_routing_tier, called by the sync
+        # escalation MCP tool resolve_issue on a FastMCP threadpool worker)
+        # schedules coroutines back onto it.  Must be inside asyncio.run();
+        # Harness is constructed in the sync body of cli.run() where no loop
+        # exists yet.
         self._loop = asyncio.get_running_loop()
 
         # Install the usage-gate SIGHUP handler now that we're inside
@@ -2694,6 +3419,7 @@ class Harness:
 
         # 0. Singleton lock — prevent concurrent orchestrators on same project
         self._lock_file = _acquire_project_lock(self.config.project_root)
+        incarnation_start = IncarnationStart.now()
 
         # 0-gc. Disable auto-gc/maintenance on the managed shared repo.
         # PRD os-sandbox α5 (D2 corollary): set gc.auto=0 / maintenance.auto=false
@@ -2746,8 +3472,9 @@ class Harness:
                 db_path, run_id, exc_info=True,
             )
 
-        # 0a-post. Restore scheduler pause state from prior run (if any).
+        # 0a-post. Restore scheduler pause state and the digest window end from prior run (if any).
         await self._load_persisted_scheduler_pause()
+        self._restore_digest_window_end()
 
         # 0b. Create cost store (shares runs.db with EventStore/RunStore)
         try:
@@ -2756,140 +3483,95 @@ class Harness:
         except Exception:
             logger.warning('Failed to create cost store', exc_info=True)
 
+        # Before the reserve_config row is written, so it records the state.
+        self._reserve_tier_problem = self._invalidate_reserve_on_unknown_tiers()
+
         # Wire cost store into usage gate for cap/failover/resume events
         if self.usage_gate and self.cost_store:
-            self.usage_gate._cost_store = self.cost_store
             self.usage_gate._project_id = self.config.fused_memory.project_id
             self.usage_gate._run_id = run_id
+            self.usage_gate.attach_cost_store(self.cost_store)
 
+        # The review cadence is read from the event store, and each review
+        # that ran is recorded to it, so wire it whenever reviews are on.
+        if self.review_checkpoint:
+            self.review_checkpoint.event_store = self.event_store
         # Wire cost store into review checkpoint for review invocation costs
         if self.review_checkpoint and self.cost_store:
             self.review_checkpoint.cost_store = self.cost_store
             self.review_checkpoint.run_id = run_id
-            # Wire the event store too (task η) so the deep_reviewer route
-            # resolution emits a routing_decision event, matching the
-            # post-construction attribute-wiring pattern above.
-            self.review_checkpoint.event_store = self.event_store
 
         # Hoisted out of the try block so the finally clause can tally the
         # reports of slots cancelled at shutdown.
         task_reports: list[TaskReport] = []
+        journal = StartupJournal.load(startup_failures_json(self.config.project_root))
+        startup_completed_at: datetime | None = None
+        exit_reason: RunExitReason | None = None
 
         try:
-            # 1. Start fused-memory HTTP server
             logger.info('Starting fused-memory HTTP server...')
             await self.mcp.start()
 
-            # 1b. Start every background-loop/service lifecycle in one
-            # ordered ladder (task 2241, W10-η — PRD §5.3 LR-1/2/3):
-            # escalation-server, merge-worker, offline-lane, then the
-            # sleep-first sweeps. escalation-server + merge-worker start
-            # first (canonical order), so the recovery block immediately
-            # below — which depends on both being live — is unaffected by
-            # collapsing the eleven scattered _start_* calls into this one
-            # seam. _build_lifecycle_registry() is idempotent: a test may
-            # have already pre-built (and monkeypatched) self._lifecycle.
-            self._build_lifecycle_registry()
-            assert self._lifecycle is not None
-            await self._lifecycle.start_all()
+            recovered_merges: list = []
 
-            # 1c. Dismiss stale escalations from prior runs (non-fatal)
-            try:
-                await self._dismiss_stale_escalations()
-            except Exception as e:
-                logger.warning(f'Failed to dismiss stale escalations: {e}')
+            async def recover_pending_merges() -> None:
+                report = await self._recover_pending_merges()
+                recovered_merges.extend(report.get('requests', []))
 
-            # 1c0-dirty. Dirty project_root no longer refuses to start (task
-            # 2380); file (or refresh) a deferred born-at-L2 escalation
-            # instead. Runs after _dismiss_stale_escalations, which only
-            # touches L0, so a prior run's L2 survives for dedup here.
-            # Own try/except (non-fatal), like every neighboring startup
-            # step, so a fault in the escalation path itself (e.g. a
-            # transient git subprocess/lock failure in
-            # has_dirty_working_tree(), or an fsync/rename OSError in
-            # _escalation_queue.submit()) never aborts startup and
-            # recreates the RCA 2026-07-08 crash-loop this task exists to
-            # eliminate.
-            try:
-                await self._file_dirty_tree_escalation(force_dirty_start)
-            except Exception as e:
-                logger.warning(f'Failed to file dirty-tree escalation: {e}')
-
-            # 1c0-config-keys. Surface the unknown-config-key census (task 2989)
-            # as a born-at-L2 escalation so a phantom key that pydantic's
-            # extra='ignore' silently dropped (the 2026-07-22 spare_warm_lanes
-            # incident) can never again vanish unnoticed.  Own try/except
-            # (non-fatal), like every neighboring startup step and matching the
-            # dirty-tree guard above, so a fault here never aborts startup.  The
-            # method is itself fail-open; this is defense in depth.
-            try:
-                await self._file_config_unknown_keys_escalation()
-            except Exception as e:
-                logger.warning(f'Failed to file config-unknown-keys escalation: {e}')
-
-            # 1c0. Rehydrate merge-halt state from preserved L1s (non-fatal).
-            # Must run after _dismiss_stale_escalations so we scan the
-            # settled post-dismissal queue (only real L1s remain).
-            try:
-                self._rehydrate_merge_halt()
-            except Exception as e:
-                logger.warning(f'Failed to rehydrate merge halt: {e}')
-
-            # 1c0a. Recover in-flight merge requests from the durable journal
-            # (task 1772). Runs after _rehydrate_merge_halt so a halted queue
-            # holds re-enqueued items rather than racing to merge them.
-            _recover_report: dict = {}
-            try:
-                _recover_report = await self._recover_pending_merges()
-            except Exception as e:
-                logger.warning(f'Failed to recover pending merges: {e}')
-
-            # 1c0a2. Reap orphaned _merge-* worktrees left by a mid-run SIGTERM
-            # or a restart that wiped the in-memory ledger (task 2060, I6 leak).
-            # Runs after recovery so a worktree still backing a recovered
-            # in-flight merge is re-adopted rather than reaped.  Own try/except
-            # so a reaper fault never blocks startup.
-            try:
-                await self._reap_orphaned_merge_worktrees(
-                    _recover_report.get('requests', []),
-                )
-            except Exception as e:
-                logger.warning(f'Failed to reap orphaned merge worktrees: {e}')
-
-            # 1c0a3. Reconcile the durable LandedOutbox (task 2155, W1 γ):
-            # closes the crash window between a merge advancing main and the
-            # task being marked done. Runs after the reap block so a worker
-            # (and its bound LandedOutbox) is fully settled first. Own
-            # try/except so a reconciler fault never blocks startup.
-            try:
-                await self._reconcile_landed_outbox()
-            except Exception as e:
-                logger.warning(f'Failed to reconcile landed outbox: {e}')
-
-            # 1c0b. File the L1 escalation for a pause restored from a prior
-            # run (deferred from _load_persisted_scheduler_pause, which ran
-            # before the escalation queue existed).  Placed after the stale-L0
-            # dismissal + merge-halt rehydration so the queue is settled;
-            # has_open_l1 dedups against a prior run's surviving L1, so the
-            # operator sees one persistent L1 across the restart loop.
-            self._file_restored_pause_escalation()
-
-            # 1c1g. Unconditional interactive-worktree (_iact-*) crash-safety
-            # sweep (task δ/2012). Runs once at every boot regardless of
-            # warm_lane_gc_enabled — crash recovery must not wait for (or
-            # depend on) the periodic cadence kill-switch. The pass is itself
-            # fail-soft, so a reaper fault can never break startup.
-            await self._run_interactive_worktree_reaper_pass()
-
-            # 1c1h. Unconditional leftover verify-scope (df-verify-{tag}-*.scope)
-            # crash-safety sweep (task 2829; companion to reify enabling
-            # verify_use_cgroup_scope). A crash/SIGKILL can strand a transient
-            # verify scope whose cgroup subtree keeps running; this reaps ONLY
-            # this project's tag-scoped leftovers. Placed beside the interactive
-            # reaper so it inherits the same ordering guarantee — it runs before
-            # scheduler.finish_startup() and the first acquire_next, i.e. before
-            # first dispatch, on every boot. The pass is itself fail-soft.
-            await self._run_leftover_verify_scope_reaper_pass()
+            # The gates between the two segments (the delay, the usage cap,
+            # task-tree reachability) are not steps: their raise is the
+            # intended outcome (plans/startup-hardening-prd.md §3.1).
+            service_steps = (
+                StartupStep('1b', self._start_lifecycle_services, fatal=True),
+                StartupStep('1b-crash-loop', lambda: page_crash_loop(
+                    journal, self._escalation_queue,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                )),
+                StartupStep('1c', self._dismiss_stale_escalations),
+                StartupStep('1c-settle-alarms', self._close_settle_alarms),
+                StartupStep(
+                    '1c0-dirty',
+                    functools.partial(self._file_dirty_tree_escalation, force_dirty_start),
+                ),
+                StartupStep('1c0-config-keys', self._file_config_unknown_keys_escalation),
+                StartupStep('1c0-reserve-tiers', self._file_reserve_tier_names_escalation),
+                StartupStep('1c0', self._rehydrate_merge_halt),
+                StartupStep('1c0a', recover_pending_merges),
+                StartupStep('1c0a1', self._reconcile_claimant_lease_at_startup),
+                StartupStep(
+                    '1c0a2', lambda: self._reap_orphaned_merge_worktrees(recovered_merges),
+                ),
+                StartupStep('1c0a3', self._reconcile_landed_outbox),
+                StartupStep('1c0b', self._file_restored_pause_escalation),
+                StartupStep('1c1g', self._run_interactive_worktree_reaper_pass),
+                StartupStep(
+                    '1c1h',
+                    functools.partial(
+                        self._run_leftover_verify_scope_reaper_pass, incarnation_start,
+                    ),
+                ),
+                StartupStep('1c1h-t3-sweep', self._sweep_t3_sessions),
+                StartupStep(
+                    '1c1i',
+                    functools.partial(
+                        self._ensure_project_slice_weight, apply_project_slice_weight,
+                    ),
+                ),
+            )
+            task_tree_steps = (
+                # First: 2d returns stranded in-progress tasks to pending, which would
+                # hide them from the seed's dispatched rule (plans/priority-at-later-gates-prd.md §6.2).
+                StartupStep('2c0-first-eligible-seed', self.scheduler.seed_first_eligible),
+                StartupStep('2c', self._recover_crashed_tasks),
+                StartupStep('2c2', self._reconcile_lane_checkouts),
+                StartupStep('2c3-streak-alarms', self._inherit_pending_streak_alarms),
+                StartupStep('2d', self._reconcile_stranded_at_startup),
+                StartupStep('2e', self._reap_orphan_worktrees),
+                StartupStep('diff7', self._reconcile_terminal_lanes),
+                StartupStep('2f', self._prewarm_warm_lane_pool),
+                StartupStep('2g', self._run_scheduled_deploy_settle_pass),
+            )
+            outcomes = await self._run_startup_steps(service_steps, journal)
 
             # 1c2. Delay before task execution (escalation server already running)
             if delay_secs > 0:
@@ -2964,95 +3646,23 @@ class Harness:
                     'idle; will pick up tasks as they are filed.'
                 )
 
-            # 2b. Tag tasks with code modules for concurrency locking
-            # (disabled -- see _MODULE_TAGGER_ENABLED)
-            if _MODULE_TAGGER_ENABLED:
-                logger.info('Tagging tasks with code modules...')
-                await self._tag_task_modules(force=retag_modules)
-
-            # 2c. Recover crashed tasks from surviving worktrees
-            await self._recover_crashed_tasks()
-
-            # 2c2. Reconcile stale branch checkouts left behind by recovery's
-            # skip branches (identity-guard defer, no-plan/corrupt-plan
-            # release) — runs while no task is yet dispatched, so it only
-            # repairs what _recover_crashed_tasks skipped and never races a
-            # live dispatch.  Own try/except (non-fatal): a startup repair
-            # sweep must never prevent startup.  A conflicted lane is already
-            # handled per lane inside
-            # git_ops.py::GitOps::detach_lane_checkout; this backstops the rest.
-            try:
-                await self._reconcile_lane_checkouts()
-            except Exception as e:
+            outcomes += await self._run_startup_steps(task_tree_steps, journal)
+            not_ok = [o for o in outcomes if o.status is not StepStatus.OK]
+            if not_ok:
                 logger.warning(
-                    'Failed to reconcile lane checkouts (non-fatal, startup '
-                    'continues): %s', e, exc_info=True,
+                    'startup steps not ok: %s',
+                    ', '.join(f'{o.step}={o.status}' for o in not_ok),
                 )
-
-            # 2d. Reconcile stranded in-progress tasks (live-claimant-aware)
-            await self._reconcile_stranded_in_progress()
-
-            # 2e. Reap/quarantine orphan worktrees (Fix B).  Runs here — after
-            # recovery + stranded-reconcile and before the first acquire_next —
-            # so no task is yet dispatched and no live workflow can race the
-            # sweep.  Self-gates on worktree_orphan_reaper_enabled.
-            await self._reap_orphan_worktrees()
-            # Diff 7: startup terminal-lane sweep (layer A backstop).
-            # Runs after the orphan reaper so no task is yet dispatched — no
-            # live workflow can race the release.
-            await self._reconcile_terminal_lanes()
-
-            # 2f. Eager warm-lane pool prewarm (task 2879).  Gated on BOTH
-            # git.warm_lane_pool AND the new default-off git.warm_lane_prewarm
-            # knob, and only when the pool actually exists.  Runs HERE — after
-            # every startup reconcile sweep (which have already restored the
-            # existing on-disk lanes, so prewarm's resident-skip will not
-            # double-create them) and BEFORE finish_startup()/the first
-            # acquire_next — so it can never race a live acquire/release.
-            # prewarm_pool is itself fail-open / never-raises / idempotent; the
-            # only thing that can fail on THIS side is resolving start_ref, so
-            # the whole block is best-effort: a start_ref lookup failure logs
-            # and continues, never wedging startup.
-            if (
-                self.config.git.warm_lane_pool
-                and self.config.git.warm_lane_prewarm
-                and self.git_ops.warm_lane_pool is not None
-            ):
-                try:
-                    # Resolve current-main SHA as the neutral detached start_ref
-                    # for every materialized lane (same idiom as the substrate
-                    # gate / dispatch paths; use the configured main_branch, not
-                    # a literal 'main').  Fall back to the symbolic branch name
-                    # if rev-parse returns None so prewarm still runs.
-                    start_ref = await self.git_ops.resolve_branch_sha(
-                        self.config.git.main_branch
-                    )
-                    if start_ref is None:
-                        start_ref = self.config.git.main_branch
-                        logger.warning(
-                            'warm-lane prewarm: resolve_branch_sha returned '
-                            'None for %r — falling back to the symbolic branch '
-                            'ref', self.config.git.main_branch,
-                        )
-                    logger.info(
-                        'warm-lane prewarm enabled — eagerly materializing the '
-                        'warm-lane pool from %s', start_ref,
-                    )
-                    await self.git_ops.prewarm_pool(start_ref)
-                except Exception:
-                    logger.warning(
-                        'warm-lane prewarm: unexpected error during startup '
-                        'prewarm — continuing startup (prewarm is best-effort)',
-                        exc_info=True,
-                    )
 
             # Startup reconcile sweeps above have all run; mark the Scheduler
             # started so acquire_next() may now proceed (task 2235's runtime
-            # enforcement of the "sweeps run before the first tick" invariant
-            # the comments above describe).  Set even under dry_run, which
+            # enforcement of the "sweeps run before the first tick"
+            # invariant).  Set even under dry_run, which
             # never reaches acquire_next but should still leave the Scheduler
             # in a consistent post-startup state.
             self.scheduler.finish_startup()
+            journal.clear()
+            startup_completed_at = self._stamp_startup_completed()
 
             statuses, _ = await self.scheduler.get_statuses()
             self.report.total_tasks = sum(1 for s in statuses.values() if s == 'pending')
@@ -3062,27 +3672,49 @@ class Harness:
                 logger.info('Dry run — stopping after task population')
                 return self.report
 
+            await self._launch_merge_worker_loop()
+
             # 3. Run workflow slots
-            sem = asyncio.Semaphore(self.config.max_concurrent_tasks)
+            slots = RunSlots(
+                self.config.max_concurrent_tasks,
+                self.config.main_health_fix_reserved_slots,
+            )
+
+            slot_wait: SlotWait | None = None
+            # The startup pass has just swept stranded tasks; a launched slot
+            # makes the next drained poll sweep again, and so does a drained
+            # sweep that aborted on a failed read.
+            drained_sweep_due = False
+
+            def rearm_drained_sweep() -> None:
+                nonlocal drained_sweep_due
+                drained_sweep_due = True
 
             while True:
-                # If a review checkpoint is running, don't acquire new tasks —
-                # wait for in-flight tasks (and the review, itself live) to end.
-                if self._review_task is not None:
-                    await asyncio.wait(
-                        set(self._live_tasks), return_when=asyncio.FIRST_COMPLETED,
-                    )
+                # A slot is taken before a task is picked, so no picked task
+                # holds its module locks while waiting for one (task 8480).
+                scope = slots.free_scope()
+                if scope is not DispatchScope.ANY:
+                    slot_wait = self._observe_slot_wait(slot_wait)
+                if scope is None:
+                    await self._wait_for_slot_turnover()
                     continue
 
-                # Check daily cost ceilings before dispatching the next task.
-                # On breach, pause_scheduler() is called and acquire_next()
-                # returns None (task-1322 machinery), draining in-flight work
-                # and exiting the run loop cleanly.  Task 1323.
-                await self._enforce_cost_ceilings()
+                # Check the orch-wide daily cost ceiling before dispatching the
+                # next task.  On breach, pause_scheduler() is called and
+                # acquire_next() returns None (task-1322 machinery), draining
+                # in-flight work and exiting the run loop cleanly.  Task 1323.
+                # The watcher ceiling never pauses dispatch: the supervisor
+                # loop suspends rotations instead (task 14413).
+                await self._enforce_orch_cost_ceiling()
 
-                assignment = await self.scheduler.acquire_next()
+                assignment = await self.scheduler.acquire_next(scope)
+                ended_wait = None
+                if scope is DispatchScope.ANY:
+                    ended_wait, slot_wait = slot_wait, None
 
                 if assignment is None:
+                    self._end_slot_wait(ended_wait, None, SlotWaitOutcome.NOTHING_PICKED)
                     if not self._live_tasks:
                         if self.scheduler.is_paused:
                             # Paused ≠ done.  acquire_next() returns None while
@@ -3100,28 +3732,41 @@ class Harness:
                             ):
                                 logger.warning(
                                     'Scheduler paused — idling (no active '
-                                    'tasks). reason=%r  Resolve the L1 '
-                                    'escalation / resume_scheduler() to '
-                                    'continue.',
+                                    'tasks). held=%s oldest reason=%r  '
+                                    'Resolving the scheduler-pause L1 '
+                                    'releases only the automatic holds (%s); '
+                                    'an operator hold needs '
+                                    "resume_scheduler(pause_class='operator').",
+                                    [c.value for c in self.scheduler.active_holds.classes()],
                                     self.scheduler.pause_reason,
+                                    _released_by_pause_escalation_names(),
                                 )
                                 self._last_paused_idle_log = now
                             await asyncio.sleep(_PAUSED_IDLE_POLL_SECS)
+                            continue
+                        if await self._idle_while_reserve_holds():
                             continue
                         # Before treating as "all done", sweep stranded
                         # in-progress.  Tasks stranded by transient backend
                         # failures may unblock pending dependents; a clean
                         # exit here would leave them for the next restart.
-                        # See Fix 4 — stuck-blocked recovery.
-                        changed = await self._reconcile_stranded_in_progress(
-                            mid_run=True,
-                        )
-                        if changed > 0:
-                            logger.info(
-                                'Mid-run reconcile freed %d task(s) '
-                                '— continuing main loop', changed,
+                        # See Fix 4 — stuck-blocked recovery.  Work ending
+                        # leaves the strands, so the sweep runs on the first
+                        # drained poll after a dispatch only, retried while it
+                        # aborts; dead-idle polls leave the periodic pass to
+                        # the stranded-reconcile service
+                        # (stranded_reconcile_interval_secs; task 6656).
+                        if drained_sweep_due:
+                            drained_sweep_due = False
+                            changed = await self._reconcile_stranded_in_progress(
+                                mid_run=True, on_abort=rearm_drained_sweep,
                             )
-                            continue
+                            if changed > 0:
+                                logger.info(
+                                    'Mid-run reconcile freed %d task(s) '
+                                    '— continuing main loop', changed,
+                                )
+                                continue
 
                         # Genuine empty queue (not paused, nothing freed).
                         if self._until_idle:
@@ -3131,27 +3776,19 @@ class Harness:
                         # Under systemd this service is long-lived; stop is via
                         # SIGTERM (→ CancelledError → exit 130), not queue drain.
                         # Idle and re-poll the tree so tasks scheduled after
-                        # startup get picked up.
-                        #
-                        # Invariant: this branch is only reachable with no slot
-                        # or focused review live, so a full-review-on-idle here
-                        # can't race a focused review.
+                        # startup get picked up.  This branch is only reachable
+                        # with no slot live.
                         now = time.monotonic()
                         self._compute_tallies(task_reports)
                         if self.report.completed > 0 or task_reports:
-                            # The cycle did work: emit a per-cycle summary, run a
-                            # rate-limited full review, then reset for next cycle.
-                            # (Dead-idle polls skip this so an empty tree doesn't
-                            # spam journald with 0/0 summaries + reconcile sweeps.)
+                            # The cycle did work: emit a per-cycle summary, then
+                            # reset for next cycle.  (Dead-idle polls skip this so
+                            # an empty tree doesn't spam journald with 0/0
+                            # summaries + reconcile sweeps.)
                             logger.info(self.report.summary())
-                            if (self.review_checkpoint
-                                    and self.config.review.full_review_on_complete
-                                    and self.report.completed > 0
-                                    and self.review_checkpoint.should_run_full(now)):
-                                await self._run_full_review_and_tag()
                             # Reset per-cycle aggregates.  Safe to drop the old
                             # task_reports list here: no live slot still holds
-                            # it (see invariant above).  Recompute
+                            # it.  Recompute
                             # total_tasks cheaply so completed/total stays honest.
                             task_reports = []
                             self.report = HarnessReport(
@@ -3174,29 +3811,55 @@ class Harness:
                         finally:
                             self._idle_poll_sleeping = False
                         continue
-                    # Wait for any live task to complete, then retry.
-                    # Timeout ensures newly-added tasks are discovered
-                    # within 15s even when no running task completes.
-                    await asyncio.wait(
-                        set(self._live_tasks), return_when=asyncio.FIRST_COMPLETED,
-                        timeout=15,
-                    )
+                    # A general slot freed during a restricted tick widens the
+                    # scope: tick again now instead of waiting a poll.
+                    if slots.free_scope() is scope:
+                        await self._wait_for_slot_turnover()
                     continue
 
-                await sem.acquire()
-                self._launch_slot(assignment, sem, task_reports)
+                lease = SlotLease(
+                    assignment.task_id, self.scheduler, await slots.claim(scope, assignment.task),
+                )
+                put_back = self._put_back_if_reserve_holds(assignment, lease)
+                self._end_slot_wait(
+                    ended_wait, assignment,
+                    SlotWaitOutcome.PUT_BACK if put_back else SlotWaitOutcome.STARTED,
+                )
+                if put_back:
+                    continue
+                if scope is DispatchScope.MAIN_HEALTH_FIX:
+                    logger.info(
+                        'Task %s dispatched on the main-health-fix reserved run '
+                        'slot: every general run slot is held',
+                        assignment.task_id,
+                    )
+                self._launch_slot(assignment, lease, task_reports)
+                drained_sweep_due = True
 
             self._compute_tallies(task_reports)
 
-            # 3b. Optional full review after all tasks complete.  This is the
-            # exit / --until-idle path: the gate is unconditional (no
-            # should_run_full rate-limit — that ceiling applies only to the
-            # run-forever idle path, which can fire repeatedly).
+            # 3b. Optional full review after all tasks complete, on the exit /
+            # --until-idle path only, and unconditional there.  A run-forever
+            # orchestrator gets its full reviews from merge landings
+            # (review_trigger.py::ReviewTrigger), gated on landings and time.
             if (self.review_checkpoint
                     and self.config.review.full_review_on_complete
                     and self.report.completed > 0):
                 await self._run_full_review_and_tag()
 
+        except asyncio.CancelledError:
+            exit_reason = RunExitReason.cancelled()
+            raise
+        except BaseException as exc:
+            # A crash after startup completed is the main loop's, not a
+            # startup crash (plans/startup-hardening-prd.md §4).
+            if startup_completed_at is None:
+                exit_reason = RunExitReason.startup_crash(journal.record_crash(exc))
+                await page_crash_loop(
+                    journal, self._escalation_queue,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                )
+            raise
         finally:
             # Task 3172: set BEFORE the drain loop below (the primary route by
             # which a SIGTERM reaches a slot task) and before the straggler
@@ -3204,6 +3867,7 @@ class Harness:
             # attribute its cancel to the drain rather than falling into the
             # unattributed residue bucket.
             self._draining = True
+            self.scheduler.note_shutting_down()
             # 4. Shutdown
             # 4a. Cancel any in-flight workflow tasks BEFORE shutting down
             # usage_gate — otherwise a cap-hit in a still-running agent can
@@ -3211,18 +3875,7 @@ class Harness:
             # usage_gate.shutdown() has drained the existing ones, leaving
             # the event loop alive forever.  Each slot's done-callback
             # collects its synthetic CANCELLED report.
-            if self._live_tasks:
-                live = set(self._live_tasks)
-                logger.info(f'Cancelling {len(live)} active workflow task(s)')
-                for t in live:
-                    t.cancel()
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*live, return_exceptions=True),
-                        timeout=15.0,
-                    )
-                except TimeoutError:
-                    logger.error('Workflow tasks did not drain within 15s')
+            await self._drain_live_workflows()
             self._compute_tallies(task_reports)
 
             self.report.completed_at = datetime.now(UTC).isoformat()
@@ -3230,11 +3883,16 @@ class Harness:
             # Finalize run metrics in SQLite (task_results were written
             # incrementally by _collect_slot_report; this updates the
             # runs row with final aggregates).
+            self._record_cap_pause()
             if self._run_store and self._run_id:
                 try:
-                    self._run_store.finish_run(self._run_id, self.report)
+                    self._run_store.finish_run(
+                        self._run_id, self.report, exit_reason=exit_reason,
+                    )
                 except Exception as e:
                     logger.warning(f'Failed to finalize run metrics: {e}')
+
+            await self._flush_scheduler_snapshot()
 
             # Checkpoint all SQLite WAL files while the event loop is still
             # healthy — truncates the WAL so a subsequent crash cannot leave
@@ -3247,9 +3905,6 @@ class Harness:
                 self._save_harness_report()
 
             if self.usage_gate:
-                if self.usage_gate.total_pause_secs > 0:
-                    self.report.paused_for_cap = True
-                    self.report.cap_pause_duration_secs = self.usage_gate.total_pause_secs
                 try:
                     await self.usage_gate.shutdown()
                 except Exception as e:
@@ -3278,26 +3933,7 @@ class Harness:
             # 4b. Last-resort straggler sweep — catches any task the named
             # cleanup above missed (orphan probe tasks, cost-event
             # fire-and-forgets, sub-tasks spawned by merge/escalation stop).
-            current = asyncio.current_task()
-            stragglers = [
-                t for t in asyncio.all_tasks()
-                if t is not current and not t.done()
-            ]
-            if stragglers:
-                names = [t.get_name() for t in stragglers]
-                logger.warning(
-                    f'Cancelling {len(stragglers)} straggler task(s): {names}'
-                )
-                for t in stragglers:
-                    t.cancel()
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*stragglers, return_exceptions=True),
-                        timeout=5.0,
-                    )
-                except TimeoutError:
-                    still = [t.get_name() for t in stragglers if not t.done()]
-                    logger.error(f'Stragglers did not die within 5s: {still}')
+            await self._sweep_straggler_tasks()
 
             # Release singleton lock
             if self._lock_file is not None:
@@ -3306,6 +3942,51 @@ class Harness:
 
         logger.info(self.report.summary())
         return self.report
+
+    # How long shutdown waits for cancelled workflow slots to unwind (run()'s step 4a).
+    _SHUTDOWN_WORKFLOW_DRAIN_SECS: float = 15.0
+
+    async def _drain_live_workflows(self) -> None:
+        """Cancel every live workflow slot; detach those still running after ``_SHUTDOWN_WORKFLOW_DRAIN_SECS``.
+
+        A detached slot leaves ``_live_tasks`` and is tracked in
+        ``_UNDRAINED_SHUTDOWN_WORKFLOWS`` until it ends.
+        """
+        live = set(self._live_tasks)
+        if not live:
+            return
+        logger.info('Cancelling %d active workflow task(s)', len(live))
+        undrained = await cancel_all_within(live, timeout_secs=self._SHUTDOWN_WORKFLOW_DRAIN_SECS)
+        if not undrained:
+            return
+        self._live_tasks.difference_update(undrained)
+        for task in undrained:
+            track_task(task, _UNDRAINED_SHUTDOWN_WORKFLOWS)
+        logger.error(
+            '%d workflow task(s) did not end within %.0fs of their shutdown cancel; detached: %s',
+            len(undrained), self._SHUTDOWN_WORKFLOW_DRAIN_SECS,
+            sorted(t.get_name() for t in undrained),
+        )
+
+    # How long shutdown waits for cancelled straggler tasks to unwind (run()'s step 4b).
+    _SHUTDOWN_STRAGGLER_DRAIN_SECS: float = 5.0
+
+    async def _sweep_straggler_tasks(self) -> None:
+        """Cancel every other live task; never wait past ``_SHUTDOWN_STRAGGLER_DRAIN_SECS``."""
+        current = asyncio.current_task()
+        stragglers = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
+        if not stragglers:
+            return
+        logger.warning(
+            'Cancelling %d straggler task(s): %s',
+            len(stragglers), [t.get_name() for t in stragglers],
+        )
+        still = await cancel_all_within(stragglers, timeout_secs=self._SHUTDOWN_STRAGGLER_DRAIN_SECS)
+        if still:
+            logger.error(
+                'Stragglers did not die within %.0fs: %s',
+                self._SHUTDOWN_STRAGGLER_DRAIN_SECS, sorted(t.get_name() for t in still),
+            )
 
     async def _tag_prd_metadata(self, prd_path: Path, pre_parse_ids: set[str]) -> None:
         """Tag tasks with the PRD they were created from."""
@@ -3329,262 +4010,49 @@ class Harness:
         if tagged:
             logger.info(f'Tagged {tagged} tasks with PRD: {resolved_prd}')
 
-    async def _tag_task_modules(self, force: bool = False) -> None:
-        """Invoke a Claude agent to tag each task with the files it touches.
-
-        Uses structured output to get a JSON mapping of task_id → [files],
-        then persists via scheduler.update_task() as ``metadata.files``.
-
-        When *force* is ``True``, retag all non-done/cancelled tasks even if
-        they already have file metadata.
-        """
-        tasks = await self.scheduler.get_tasks(statuses=ACTIVE_TASK_STATUSES)
-
-        skip_statuses = {'done', 'cancelled'}
-        untagged = []
-        for t in tasks:
-            if t.get('status') in skip_statuses:
-                continue
-            metadata = t.get('metadata') or {}
-            if metadata.get('task_kind') == 'deterministic':
-                # Deterministic tasks carry no worktree and no code (CLAUDE.md
-                # "Deterministic task kind"), so a file-lock prediction is
-                # meaningless for them — exclude them in every mode, including
-                # a force-retag.
-                continue
-            if not force and (metadata.get('files') or metadata.get('files_tagged_at')):
-                continue
-            untagged.append(t)
-
-        if not untagged:
-            logger.info('No tasks to tag — skipping')
-            return
-
-        if force:
-            logger.info(f'Force-retagging {len(untagged)} tasks with file metadata')
-
-        # Get top-level directory listing for context
-        try:
-            entries = sorted(p.name for p in self.config.project_root.iterdir() if p.is_dir() and not p.name.startswith('.'))
-        except OSError:
-            entries = []
-
-        task_summaries = []
-        for t in untagged:
-            task_summaries.append({
-                'id': str(t.get('id', '')),
-                'title': t.get('title', ''),
-                # Fall back to details when description is empty so the
-                # tagger still has context to predict from.
-                'description': t.get('description') or t.get('details') or '',
-            })
-
-        # Prompt/schema/system-prompt live in the shared module_tagger_prompt
-        # module (task 2540) so the offline replay trial reuses byte-identical
-        # production inputs. Behavior-preserving extraction.
-        prompt = build_tagger_prompt(entries, task_summaries)
-
-        # Route resolution (task η): resolve model/max_turns/budget through the
-        # single layered resolver + emit a routing_decision event. This is a
-        # BATCH tag over many untagged tasks (task_id intentionally omitted), so
-        # no task_id/scheduler/in_memory_task is passed → event only, no
-        # metadata.routing mirror. effort is deliberately NOT wired into the
-        # invoke below: the site never passed it, and invoke_agent(effort=None)
-        # emits no model_reasoning_effort flag, so wiring config.effort.
-        # module_tagger would be a real behaviour change (plan design decision
-        # 4). decision.effort is still carried in the routing_decision event.
-        decision = await resolve_and_record_route(
-            role_name='module_tagger',
-            role_defaults=RoleDefaults(
-                self.config.models.module_tagger,
-                self.config.effort.module_tagger,
-                self.config.budgets.module_tagger,
-                self.config.max_turns.module_tagger,
-            ),
-            config=self.config,
-            event_store=self.event_store,
-            cost_store=self.cost_store,
-        )
-        try:
-            result = await invoke_with_cap_retry(
-                usage_gate=self.usage_gate,
-                label='Module tagging',
-                cost_store=self.cost_store,
-                run_id=self._run_id or '',
-                # task_id intentionally omitted: this invocation isn't
-                # scoped to one task, and invoke_with_cap_retry's own
-                # `task_id or None` normalization turns the default '' into
-                # a NULL invocations.task_id row, matching the module_tagger
-                # fixture in test_digest.py's rollup tests.
-                project_id=self.config.fused_memory.project_id,
-                role='module_tagger',
-                invoke_fn=invoke_agent,
-                prompt=prompt,
-                system_prompt=TAGGER_SYSTEM_PROMPT,
-                cwd=self.config.project_root,
-                model=decision.model,
-                max_turns=decision.max_turns,
-                max_budget_usd=decision.budget_usd,
-                output_schema=TAGGER_SCHEMA,
-            )
-        except AllAccountsCappedException as e:
-            logger.warning(
-                f'Module tagging skipped: all accounts capped '
-                f'({e.retries} retries in {e.elapsed_secs:.1f}s)'
-            )
-            return
-
-        if not result.success:
-            logger.warning(f'Module tagger agent failed: {result.output[:200]}')
-            return
-
-        # Parse the structured output. _extract_tagger_entries peels known
-        # StructuredOutput wrapper keys ('predictions', legacy 'tasks') up to
-        # a bounded depth, so it accepts the current flat {"predictions": [...]}
-        # shape, the legacy single-wrap {"tasks": [...]}, and the legacy
-        # double-wrap {"tasks": {"tasks": [...]}} produced when the tool
-        # param name collided with the schema's old 'tasks' key (defect 3).
-        payload = result.structured_output
-        if not payload:
-            try:
-                payload = json.loads(result.output)
-            except (json.JSONDecodeError, TypeError):
-                logger.warning('Module tagger produced no parseable output')
-                return
-
-        # Index predictions by task id. A missing/empty files list normalizes
-        # to [] so a task the agent predicted no files for is still
-        # indexable (defect 1) rather than absent from the mapping.
-        pred_by_id = {
-            str(e.get('id', '')): (e.get('files') or [])
-            for e in _extract_tagger_entries(payload)
-            if isinstance(e, dict) and e.get('id') is not None
-        }
-
-        # Stamp files_tagged_at for EVERY task in the untagged batch — not
-        # just the ones present in the agent's response — so a task the
-        # agent can't (or won't) predict files for still gets marked as
-        # processed and never re-enters the tagging batch on the next cycle
-        # (defect 1: an LLM-spend leak — 73 tagger sessions mined in one
-        # month). The 'files' key is written ONLY when the prediction
-        # sanitizes to a NON-EMPTY file-level list; otherwise the sentinel is
-        # written alone, and scheduler.update_task's default merge mode
-        # preserves any pre-existing real files rather than clobbering them.
-        # This covers three no-clobber cases: the agent omits the task
-        # (files == []), predicts an explicit empty list, OR predicts only
-        # directory-shaped paths (sanitize strips them to []) — the last of
-        # which is why the gate keys off the SANITIZED result, not the raw
-        # (possibly all-directory but truthy) prediction.
-        #
-        # THE EMPTY PREDICTION IS A SIGNAL, NOT AN ABSENCE (task 3122).
-        # Suppressing the 'files' key is a no-clobber measure, but it also
-        # used to discard the verdict entirely: the metadata recorded THAT
-        # the tagger ran (files_tagged_at) and never WHAT it concluded. The
-        # tagger is prompted with the project's own top-level directory
-        # listing and explicitly instructed to "include it with an empty
-        # files list rather than omitting it"
-        # (module_tagger_prompt.py::build_tagger_prompt), so an empty result
-        # is an AFFIRMATIVE verdict from a model that could see the whole
-        # layout. files_tagged_empty preserves it. It is NOT a gate on
-        # its own — it also fires for genuinely-new-file and vague tasks —
-        # but in conjunction with the submit-time soft scope signals it is
-        # strong evidence for the FILELESS misfile class.
-        #
-        # NOTHING READS IT, and task 3121 is NOT its consumer (an earlier
-        # draft of this comment said otherwise). 3121 landed (a66e6ae174)
-        # with exactly two blocking legs -- metadata.cross_repo truthy, and
-        # every declared file absolute and outside project_root -- and a
-        # docstring stating there is deliberately NO leg for
-        # possible_scope_mismatch. A fileless task carries neither, so
-        # cross_repo_gate.py::carries_cross_repo_signal never admits it to
-        # that gate at all. The submit-time soft signals' consumers today are
-        # fused-memory's soft_scope_lint.flagged census line and, under
-        # FUSED_SOFT_SCOPE_ENFORCE, the operator scope_violation escalation;
-        # re-opening 3121 to add a leg is follow-up work.
-        #
-        # INERT ON ARRIVAL, DELIBERATELY. _MODULE_TAGGER_ENABLED is False
-        # (task 4523, commit bdcd9f5eff, already in this branch's base) and
-        # it guards every production call site of _tag_task_modules, so the
-        # files_tagged_empty write below cannot execute in production and
-        # costs nothing -- there is no per-batch spend to weigh, sunk or
-        # otherwise. It lands anyway because
-        # plans/module-tagger-retirement-prd.md decision 4 (Leo, 2026-08-20)
-        # ratified exactly this ordering: 3122 lands the persistence, then
-        # task 4523 (pending, blocked on 3122) "deletes the
-        # files_tagged_empty write path along with the tagger". Deleting it
-        # here instead would break that ratified sequence, not shortcut it.
-        # The code is correct; it is simply waiting for a call site that has
-        # been switched off ahead of its own retirement.
-        tagged_at = datetime.now(UTC).isoformat()
-
-        tagged_count = 0
-        for t in untagged:
-            task_id = str(t.get('id', ''))
-            if not task_id:
-                continue
-            files = pred_by_id.get(task_id, [])
-            metadata_payload: dict[str, Any] = {'files_tagged_at': tagged_at}
-            # Persist file-level paths only: strip directory-shaped entries
-            # before writing so the lock-charter guard on update_task /
-            # task_interceptor.update_task accepts the write. Without this,
-            # any LLM-tagged directory entry makes update_task reject the
-            # ENTIRE payload (LockCharterViolation), silently dropping the
-            # valid file-level entries too. Consistent with the strip in
-            # _persist_files_metadata / _reconcile_metadata_files_for_done.
-            # An all-directory prediction sanitizes to [] and is treated
-            # exactly like an empty/omitted one (sentinel alone, no clobber).
-            sanitized = sanitize_files_for_persist(files) if files else []
-            # Written UNCONDITIONALLY as a bool, unlike its 'files' sibling
-            # above: scheduler.update_task's default merge is shallow
-            # last-write-wins, so a set-only-when-empty write would leave a
-            # stale True from an earlier cycle sitting beside the real files
-            # a force re-tag just predicted — a self-contradicting record
-            # in which an "empty verdict" flag sits beside a non-empty file
-            # list, for whatever eventually reads the pair.
-            metadata_payload['files_tagged_empty'] = not sanitized
-            if sanitized:
-                metadata_payload['files'] = sanitized
-            await self.scheduler.update_task(task_id, json.dumps(metadata_payload))
-            if sanitized:
-                # Populate in-memory cache via the single cache-writing seam.
-                # module_charter.derive_modules (called inside seed_modules)
-                # applies the α strip so a directory-only charter cannot
-                # poison the cache and bypass _get_modules' α strip on the
-                # next tick. Seed with the RAW predicted files (the α strip
-                # lives inside derive_modules); seeding is skipped whenever
-                # the sanitized result is empty, so tagged_count reflects only
-                # tasks that actually received file-level locks.
-                self.scheduler.seed_modules(task_id, files)
-                tagged_count += 1
-
-        logger.info(f'Tagged {tagged_count}/{len(untagged)} tasks with file metadata')
-        logger.info(f'Module cache has {len(self.scheduler._module_cache)} entries')
-        if self.scheduler._module_cache:
-            sample = dict(list(self.scheduler._module_cache.items())[:3])
-            logger.info(f'Module cache sample: {sample}')
-
     def _resolve_recovery_artifact(self, entry: Path, name: str) -> Path:
-        """Resolve a `.task` artifact path new-then-old (W11 delta relocation).
+        """Resolve a LANE-keyed artifact (``agent_session.json``) new-then-old.
 
         Prefers ``TaskArtifacts.meta_root_for(worktree_base, entry.name) /
-        name`` (the new ``.task-meta`` sibling location, W11 beta), falling
-        back to the legacy ``entry / '.task' / name`` when the new path is
-        absent.  Mirrors ``TaskArtifacts._read_path``'s new-then-old
-        contract, for the ``_recover_crashed_tasks`` reads that don't go
-        through a ``TaskArtifacts`` instance.
+        name`` (the ``.task-meta`` lane root, W11 beta), falling back to the
+        legacy ``entry / '.task' / name`` when that path is absent.
+        Task-scoped artifacts go through :meth:`_task_recovery_artifact`.
         """
         new_path = TaskArtifacts.meta_root_for(self.git_ops.worktree_base, entry.name) / name
         if new_path.exists():
             return new_path
         return entry / '.task' / name
 
+    def _task_recovery_artifact(self, entry: Path, task_id: str | None, name: str) -> Path | None:
+        """Where task-scoped *name* (plan.json, plan.lock) of *task_id* survives
+        for *entry*: the task root (``TaskArtifacts.for_task``), else the legacy
+        ``entry / '.task' / name`` (W11 compat).
+
+        ``None`` when *task_id* is None or ``task_root_for`` rejects it: there
+        is no task to read for, so the caller takes its no-plan branch.
+        """
+        if task_id is None:
+            return None
+        try:
+            task_path = TaskArtifacts.for_task(entry, task_id).artifact_path(name)
+        except ValueError as exc:
+            logger.warning(
+                'Recovery: %s names an unaddressable task id (%s) — no %s to read',
+                entry.name, exc, name,
+            )
+            return None
+        if task_path.exists():
+            return task_path
+        return entry / '.task' / name
+
     def _clear_recovery_artifact(self, entry: Path, name: str) -> None:
-        """Remove a `.task` artifact from BOTH the new and legacy roots.
+        """Remove a LANE-keyed artifact from BOTH the lane and legacy roots.
 
         The write-side mirror of :meth:`_resolve_recovery_artifact` — mirrors
         ``TaskArtifacts._clear_path``: clearing only the resolved path risks
         the OTHER root resurrecting it via the new-then-old read fallback on
-        a later call.  Idempotent (``missing_ok=True``); never raises.
+        a later call.  Idempotent (``missing_ok=True``); any other OSError
+        propagates.
         """
         (TaskArtifacts.meta_root_for(self.git_ops.worktree_base, entry.name) / name).unlink(
             missing_ok=True
@@ -3606,11 +4074,11 @@ class Harness:
         ``AgentSession`` through.
 
         Keying: when *task_id* is given (the plan-present sites, keyed by
-        the plan-derived recovery id) it is used directly — this covers both
+        the entry's recovery id) it is used directly — this covers both
         a v2 sidecar (whose own ``task_id`` should equal it) and a v1
         sidecar (which has no ``task_id`` of its own, B11 fallback). When
         *task_id* is ``None`` (the no-plan lane site, which has no
-        plan-derived id) falls back to the sidecar's own v2 ``task_id``. If
+        recovered plan) falls back to the sidecar's own v2 ``task_id``. If
         neither yields a usable key (a v1 sidecar on a no-plan lane) — or the
         sidecar is missing, unreadable, or parsed to something that is not a
         JSON OBJECT — nothing is adopted and ``None`` is returned. Never
@@ -3673,8 +4141,8 @@ class Harness:
         # ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow`` as
         # ``TaskConfigDir(self.task_id, base_dir=self.worktree / '.task')``.
         # And ``key`` above IS the real task id at every call arity (the
-        # plan-derived recovery id, the v2 sidecar's own ``task_id``, or the
-        # cold worktree's dir name — all the same identity).
+        # lane metadata's recovery id, the v2 sidecar's own ``task_id``, or
+        # the cold worktree's dir name — all the same identity).
         #
         # Nothing else is EVER stashed: the one other creator,
         # ``orchestrator/src/orchestrator/dry_run_unblock.py::dry_run_unblock``,
@@ -3747,6 +4215,93 @@ class Harness:
             key, session_data.get('role'), session_data.get('session_id'),
         )
         return key
+
+    def _surviving_sidecar_claims(
+        self, now: datetime,
+    ) -> tuple[list[SessionSidecarClaim], int]:
+        """Each surviving agent_session.json's claim, and how many name no readable task."""
+        claims: list[SessionSidecarClaim] = []
+        unresolvable = 0
+        for entry in sorted(self.git_ops.worktree_base.iterdir()):
+            try:
+                if not entry.is_dir():
+                    continue
+                sidecar_path = self._resolve_recovery_artifact(entry, 'agent_session.json')
+                if not sidecar_path.exists():
+                    continue
+            except OSError as exc:
+                logger.warning(
+                    'Sidecar reap: %s unreadable (%s) — counted unresolvable',
+                    entry, exc,
+                )
+                unresolvable += 1
+                continue
+            fallback = entry.name if classify_worktree_entry(entry.name) == 'task' else None
+            claim = read_sidecar_claim(
+                entry, sidecar_path, fallback_task_id=fallback, now=now,
+            )
+            if claim is None:
+                unresolvable += 1
+            else:
+                claims.append(claim)
+        return claims, unresolvable
+
+    async def _reap_zombie_sidecars(self) -> ReapTally:
+        """Clear each sidecar whose owner is dead and whose task is known and
+        not in-progress (plans/session-resume-eligibility-seam-prd.md D7).
+        """
+        claims, unresolvable = self._surviving_sidecar_claims(datetime.now(UTC))
+        liveness = [(claim, owner_alive(claim)) for claim in claims]
+        dead_ids = sorted({claim.task_id for claim, alive in liveness if not alive})
+        statuses: dict[str, str] = {}
+        err: Exception | None = None
+        if dead_ids:
+            statuses, err = await self.scheduler.get_statuses(dead_ids)
+        if err is not None:
+            logger.warning(
+                'Sidecar reap: task status read failed (%s) — keeping every '
+                'dead-owner sidecar this boot', err,
+            )
+            statuses = {}
+        verdicts: list[ReapVerdict] = []
+        clear_failed = 0
+        for claim, alive in liveness:
+            status = statuses.get(claim.task_id)
+            verdict = reap_verdict(owner_alive=alive, status=status)
+            verdicts.append(verdict)
+            if verdict is not ReapVerdict.REAP:
+                continue
+            try:
+                self._clear_recovery_artifact(claim.entry, 'agent_session.json')
+            except OSError as exc:
+                logger.warning(
+                    'Sidecar reap: could not clear %s (task %s): %s',
+                    claim.sidecar_path, claim.task_id, exc,
+                )
+                clear_failed += 1
+                continue
+            logger.info(
+                'Sidecar reap: cleared %s (task %s, status %s, dead owner_pid '
+                '%r, age %ss)',
+                claim.sidecar_path, claim.task_id, status, claim.owner_pid,
+                claim.age_secs,
+            )
+            if self.event_store:
+                self.event_store.emit(
+                    EventType.sidecar_reaped,
+                    task_id=claim.task_id,
+                    data={**claim.event_data(), 'status': status},
+                )
+        tally = ReapTally.from_verdicts(
+            verdicts,
+            clear_failed=clear_failed,
+            unresolvable=unresolvable,
+            status_read_error=None if err is None else f'{type(err).__name__}: {err}',
+        )
+        if self.event_store:
+            self.event_store.emit(EventType.sidecar_reap_summary, data=tally.event_data())
+        logger.info('Sidecar reap summary: %s', tally.event_data())
+        return tally
 
     def _sweep_orphaned_transcripts(self, *, deadline_secs: float = 30.0) -> int:
         """Archive transcripts left behind on surviving worktrees; return the count.
@@ -4232,7 +4787,7 @@ class Harness:
                 )
             return False
 
-    async def _recover_crashed_tasks(self) -> None:
+    async def _recover_crashed_tasks(self) -> EntryFailures:
         """Scan surviving worktrees and recover plans with completed work.
 
         For each worktree in the worktree base directory:
@@ -4243,9 +4798,10 @@ class Harness:
         Also resets any in-progress tasks to pending so acquire_next() picks
         them up.
         """
+        failures = EntryFailures('Recovery')
         worktree_base = self.git_ops.worktree_base
         if not worktree_base.exists():
-            return
+            return failures
 
         # Pool-storage guard (task 2099): worktree_base can EXIST as an
         # unmounted mountpoint dir, making every mount-resident worktree
@@ -4267,7 +4823,7 @@ class Harness:
                 worktree_base,
             )
             self._file_pool_storage_absent_escalation()
-            return
+            return failures
 
         # Orphaned-transcript sweep (task 3619, INV-7): archive whatever the
         # last process's SIGKILL — or a held, un-archivable transcript — left
@@ -4278,9 +4834,13 @@ class Harness:
         # finds nothing, and a "swept 0" tally would read as "no orphans"
         # rather than "not mounted".
         self._sweep_orphaned_transcripts()
-
-        recovered = 0
-        cleaned = 0
+        # Siting (plans/session-resume-eligibility-seam-prd.capability-manifest.md
+        # §F4): before 2d's re-pend, so 'in-progress' is still ground truth; and
+        # before the per-entry loop below, so no sidecar is adopted then cleared.
+        try:
+            await self._reap_zombie_sidecars()
+        except Exception as exc:
+            failures.record('agent-session-reaper', exc)
 
         # W11 delta: keep the durable LaneLifecycle record and the pool's
         # in-memory cache from ever drifting (PRD dec.3, I1) — every
@@ -4290,584 +4850,531 @@ class Harness:
         top_pool = self.git_ops.warm_lane_pool
         if top_pool is not None:
             top_pool.set_lane_lifecycle(self.git_ops._lane_lifecycle)
+        # Leaf δ: under the unit's KillMode=control-group no dark-factory
+        # child survives the restart that led here, so every IN_USE record is
+        # a crash fossil; left alone it would make its lane unreclaimable
+        # once ε lands. An orphan of an unmanaged kill (its agents run in
+        # their own sessions) is still guarded by γ's /proc gate.
+        self.git_ops.reset_stale_lane_in_use_records()
         self.git_ops.warn_on_warm_lane_pool_shrink()
 
+        dispositions: Counter[_WorktreeRecovery] = Counter()
         for entry in worktree_base.iterdir():
             if not entry.is_dir():
                 continue
-            pool = self.git_ops.warm_lane_pool
-            spec_pool = self.git_ops.spec_warm_lane_pool
-            # '_spec-' merge-speculation lanes are a SEPARATE pool: they have
-            # no '.task/plan.json' and their dir name is not a live task id,
-            # so without this they would hit the mid-crash cold cleanup branch
-            # and be removed.  Treat them as lanes too — they take the no-plan
-            # branch (no recoverable task identity) and route through
-            # cleanup_worktree, which now releases '_spec-' lanes back to the
-            # spec pool instead of removing them.
-            is_lane = (pool is not None and pool.is_lane(entry)) or (
-                spec_pool is not None and spec_pool.is_lane(entry)
-            )
-            task_id = entry.name
-
-            # ── C2 namespace invariant (task 2925, merge-worktree-lifecycle
-            # -integrity PRD §4) ───────────────────────────────────────────
-            # is_lane is checked FIRST above: adoptable warm/spec lanes are
-            # `_`-prefixed, so they MUST bypass the classifier (which would
-            # label them 'infra') and keep their adopt/release/quarantine
-            # handling below.  For every NON-lane entry, the positive-match
-            # classifier replaces the old NEGATIVE per-name exclusion lists
-            # (D7): only task-id-shaped names reach the plan.json/cleanup
-            # heuristic.  `_merge-*` and other `_`/`.`-prefixed infra bands
-            # are SKIPPED with an EXPLICIT journal line (never the silent
-            # 5326 "Cleaned up worktree _merge-verify" force-removal): the
-            # merge reaper (`_reap_orphaned_merge_worktrees`) owns the
-            # `_merge-*` disposition; every other infra band is left to its
-            # owner.  This subsumes the former dedicated `.lane-state`/
-            # `.task-meta` (LANE_STATE_DIRNAME/TASK_META_DIRNAME) skip —
-            # both are `.`-prefixed => classified 'infra'.  Over-cap lanes a
-            # pool shrink left behind are lanes too (see
-            # orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool.canonical_lane),
-            # so they reach the lane branch below, not the C2 'infra' skip.
-            if not is_lane:
-                worktree_class = classify_worktree_entry(entry.name)
-                if worktree_class == 'merge':
-                    logger.info(
-                        'Recovery: %s is a merge worktree (infra) — reporting '
-                        'to the merge reaper, never cleaned by the '
-                        'crash-recovery sweep',
-                        entry.name,
-                    )
-                    continue
-                if worktree_class == 'infra':
-                    logger.info(
-                        'Recovery: %s is infra-owned (C2 namespace) — left to '
-                        'its owner',
-                        entry.name,
-                    )
-                    continue
-                # 'task' falls through unchanged to the heuristic below.
-
-            # ── Record-driven recovery (W11 delta, PRD mechanism 1) ─────
-            # Consult the durable LaneLifecycle record FIRST, before any of
-            # the plan.json heuristics below: a record in ASSIGNED/IN_USE is
-            # the durable source of truth for "this lane belongs to this
-            # task". A terminal task releases the lane outright (see below).
-            # Otherwise adopt only on an EXACT git-reality match (still a
-            # registered worktree AND — when resolvable — its checked-out
-            # branch matches the record); ANY divergence (orphaned admin
-            # entry OR a stale-branch collision) quarantines instead — never
-            # adopt-on-doubt, never silently re-pin. ANY other rec.state
-            # (including no record at all — the pre-W11 compat case) falls
-            # through unchanged to the existing heuristic path below.
-            if is_lane and pool is not None:
-                rec = self.git_ops._lane_lifecycle.read(entry)
-                if rec is not None and rec.state == DurableLaneState.QUARANTINED:
-                    # Already quarantined (e.g. a previous quarantine move
-                    # failed partway and left the dir behind) — skip
-                    # entirely: no plan recovery, no cleanup, no re-adopt.
-                    logger.info(
-                        'Recovery: lane %s already QUARANTINED — skipping',
-                        entry.name,
-                    )
-                    continue
-                if (
-                    rec is not None
-                    and rec.state in (DurableLaneState.ASSIGNED, DurableLaneState.IN_USE)
-                    and rec.task_id is not None
-                ):
-                    # Terminal-task release (T10 amplifier fix, mirrored onto
-                    # the record-driven path): resolved BEFORE the
-                    # git-reality adopt/quarantine decision below, so a
-                    # terminal task's lane is released even when registration
-                    # and branch both still check out fine — otherwise every
-                    # restart would re-pin a dead task's lane forever,
-                    # shrinking the pool. A transient/None status falls
-                    # through to the git-reality check (safe default; layer A
-                    # self-heals the lane on the next reconcile interval).
-                    term_status = await self.scheduler.get_status(rec.task_id)
-                    if term_status in ('done', 'cancelled'):
-                        logger.info(
-                            'Recovery: lane %s record ASSIGNED for task %s '
-                            'but task is terminal (%s) — releasing, not '
-                            'adopting',
-                            entry.name, rec.task_id, term_status,
-                        )
-                        await self.git_ops.cleanup_worktree(entry, rec.task_id)
-                        # Guarded, not unconditional (step-16 review-fix): for
-                        # a warm lane, cleanup_worktree already routed through
-                        # release_warm_lane -> pool.release ->
-                        # _note_released_durable (task 2986, single writer),
-                        # which records the ASSIGNED/IN_USE -> RELEASED edge
-                        # itself (with the same guard). Re-issuing the
-                        # transition unconditionally would then attempt an
-                        # illegal RELEASED -> RELEASED edge and raise
-                        # IllegalLaneTransition uncaught, aborting recovery
-                        # for every remaining lane. Only finalize RELEASED
-                        # here when cleanup did NOT already write it (e.g. a
-                        # routing path other than release_warm_lane).
-                        rec2 = self.git_ops._lane_lifecycle.read(entry)
-                        if rec2 is not None and rec2.state in (
-                            DurableLaneState.ASSIGNED, DurableLaneState.IN_USE,
-                        ):
-                            self.git_ops._lane_lifecycle.transition(
-                                entry, DurableLaneState.RELEASED,
-                            )
-                        cleaned += 1
-                        continue
-
-                    try:
-                        is_registered = await self.git_ops._is_registered_worktree(entry)
-                    except OSError as e:
-                        # Fail-safe: an unreachable git command must not be
-                        # read as conclusively "orphaned" (mirrors the
-                        # transient-safe default used elsewhere in this
-                        # method).
-                        logger.warning(
-                            'Recovery: registration check raised for lane %s '
-                            'task %s (%s) — restoring pin as safe default',
-                            entry.name, rec.task_id, e,
-                        )
-                        is_registered = True
-                    registered_branch = None
-                    checkouts = await self.git_ops.lane_branch_checkouts()
-                    if checkouts:
-                        for bare_id, checkout_lane in checkouts.items():
-                            if checkout_lane == entry:
-                                registered_branch = (
-                                    f'{self.git_ops.config.branch_prefix}{bare_id}'
-                                )
-                                break
-                    # Fail-safe on an unresolvable read: lane_branch_checkouts()
-                    # returns None when the pool is disabled or `git worktree
-                    # list` errors (its documented contract — "never mass-mutate
-                    # on an unreliable read"). A transient git hiccup must NOT be
-                    # read as a branch divergence; otherwise every assigned lane
-                    # carrying a branch record (the normal case, `task/<id>`)
-                    # would be quarantined and its recovered plan dropped. Only
-                    # treat a branch mismatch as divergence when the checkout map
-                    # was actually obtained (checkouts is a dict — possibly empty,
-                    # which IS a genuine "lane absent from checkouts" divergence).
-                    # This mirrors the is_registered OSError fail-safe above.
-                    branch_ok = (
-                        rec.branch is None
-                        or checkouts is None
-                        or registered_branch == rec.branch
-                    )
-                    if is_registered and branch_ok:
-                        # ── Semantic identity guard (Fix C, mirrored) ─────
-                        # The checks above only prove this lane's admin entry
-                        # and checked-out branch still belong to rec.task_id.
-                        # For a RECYCLED id, a stale record could carry a
-                        # task_id/branch pair that happens to match current
-                        # git reality while the worktree's actual content
-                        # belongs to a different (deleted) task — exactly the
-                        # failure mode reify 3770 introduced this check to
-                        # catch on the heuristic path below (~2322). Run the
-                        # same check here, before pinning.
-                        if self.config.worktree_identity_guard_enabled:
-                            live = await self.scheduler.get_task(rec.task_id)
-                            if live is None:
-                                # get_task returns None for BOTH "deleted" and
-                                # transient error — defer (no adopt, no
-                                # destroy), same policy as the heuristic path.
-                                logger.warning(
-                                    'Recovery: lane %s record ASSIGNED for '
-                                    'task %s but no live DB task — deferring '
-                                    '(no adopt, no destroy)',
-                                    entry.name, rec.task_id,
-                                )
-                                continue
-                            stored_title = read_worktree_title(entry)
-                            if not identities_match(stored_title, live.get('title')):
-                                logger.warning(
-                                    'Recovery: lane %s record ASSIGNED for '
-                                    'task %s but identity MISMATCH — stored '
-                                    'title %r != live %r; quarantining',
-                                    entry.name, rec.task_id, stored_title,
-                                    live.get('title'),
-                                )
-                                dest = await self.git_ops.quarantine_worktree(
-                                    entry, rec.branch or rec.task_id,
-                                    'recovery-identity-mismatch',
-                                )
-                                self.git_ops._lane_lifecycle.transition(
-                                    entry, DurableLaneState.QUARANTINED,
-                                )
-                                if self.event_store:
-                                    self.event_store.emit(
-                                        EventType.worktree_quarantined,
-                                        task_id=rec.task_id,
-                                        data={
-                                            'reason': 'recovery-identity-mismatch',
-                                            'dest': str(dest) if dest else None,
-                                        },
-                                    )
-                                cleaned += 1
-                                continue
-
-                        pool.restore_assignment(rec.task_id, entry)
-                        rec_plan_path = self._resolve_recovery_artifact(
-                            entry, 'plan.json',
-                        )
-                        if rec_plan_path.exists():
-                            try:
-                                rec_plan = json.loads(rec_plan_path.read_text())
-                            except (json.JSONDecodeError, OSError) as e:
-                                rec_plan = None
-                                logger.warning(
-                                    'Recovery: lane %s record-adopted for task '
-                                    '%s but plan.json unreadable (%s)',
-                                    entry.name, rec.task_id, e,
-                                )
-                            if rec_plan is not None:
-                                # Mirror the heuristic path's completed-steps /
-                                # stamped-preservation decision (~2394-2434
-                                # below): only pre-load a plan that already
-                                # has completed work into _recovered_plans —
-                                # workflow.py treats a pre-loaded plan as
-                                # initial_plan and SKIPS _plan() entirely, so
-                                # a stale plan would never get revalidated
-                                # against a possibly-advanced main. A stamped
-                                # plan with zero completed steps (e.g. the
-                                # blast-radius lock-conflict requeue) is
-                                # preserved instead, so _plan() still takes
-                                # its revalidation-against-current-main
-                                # branch. An unstamped, zero-completed plan
-                                # has nothing usable to recover — leave both
-                                # dicts untouched, same as a missing plan.json.
-                                rec_completed = [
-                                    s for col in ('prerequisites', 'steps')
-                                    for s in rec_plan.get(col, [])
-                                    if isinstance(s, dict) and s.get('status') == 'done'
-                                ]
-                                if rec_completed:
-                                    self._recovered_plans[rec.task_id] = rec_plan
-                                    self._adopt_recovered_session(entry, rec.task_id)
-                                elif rec_plan.get('_session_id'):
-                                    logger.info(
-                                        'Recovery: lane %s record-adopted for '
-                                        'task %s has stamped plan with no '
-                                        'completed steps — preserving for '
-                                        'revalidation instead of pre-loading',
-                                        entry.name, rec.task_id,
-                                    )
-                                    self._preserved_worktrees.add(rec.task_id)
-                        rec_lock_path = self._resolve_recovery_artifact(
-                            entry, 'plan.lock',
-                        )
-                        if rec_lock_path.exists():
-                            rec_lock_path.unlink()
-                            logger.info(
-                                'Recovery: cleared stale plan.lock for '
-                                'record-adopted task %s', rec.task_id,
-                            )
-                        logger.info(
-                            'Recovery: lane %s record-adopted for task %s '
-                            '(durable state=%s)',
-                            entry.name, rec.task_id, rec.state.value,
-                        )
-                        recovered += 1
-                        continue
-                    else:
-                        # Divergence: the durable record says this lane
-                        # belongs to rec.task_id, but git reality disagrees
-                        # (orphaned admin entry — 2097/2098 — or, once
-                        # step-10 lands, a stale-branch collision — 2062).
-                        # ANY divergence quarantines; never adopt-on-doubt,
-                        # never silently re-pin (PRD dec.4/5, I3). Quarantine
-                        # is two explicit steps rather than
-                        # lane_lifecycle.quarantine(): git_ops captured
-                        # quarantine_worktree at construction time, and tests
-                        # (plus any post-construction rebind) replace the
-                        # LIVE git_ops.quarantine_worktree — calling through
-                        # lane_lifecycle would hit the stale original and
-                        # bypass it.
-                        reason = 'recovery-record-divergence'
-                        logger.warning(
-                            'Recovery: lane %s record ASSIGNED for task %s '
-                            'diverges from git reality (registered=%s, '
-                            'branch_ok=%s) — quarantining, not re-pinning',
-                            entry.name, rec.task_id, is_registered, branch_ok,
-                        )
-                        dest = await self.git_ops.quarantine_worktree(
-                            entry, rec.branch or rec.task_id, reason,
-                        )
-                        self.git_ops._lane_lifecycle.transition(
-                            entry, DurableLaneState.QUARANTINED,
-                        )
-                        if self.event_store:
-                            self.event_store.emit(
-                                EventType.worktree_quarantined,
-                                task_id=rec.task_id,
-                                data={
-                                    'reason': reason,
-                                    'dest': str(dest) if dest else None,
-                                },
-                            )
-                        cleaned += 1
-                        continue
-
-            plan_path = self._resolve_recovery_artifact(entry, 'plan.json')
-
-            if not plan_path.exists():
-                # Mid-invocation crash: an agent subprocess was in flight when
-                # the prior orchestrator died (no plan was written yet).  The
-                # sidecar pins the Claude session UUID so the next workflow
-                # can --resume it with a "continue" prompt instead of spawning
-                # a fresh agent.
-                #
-                # For lanes: a v1 sidecar carries session_id/role/owner_pid
-                # but NO task_id, and the in-memory assignment map is empty
-                # after a restart, so a v1-only lane still can't be mapped
-                # back to its real task -- nothing is adopted for it.  A v2
-                # sidecar (task 2772+) DOES carry its own task_id, though, so
-                # it CAN be adopted below -- keyed by that real task_id,
-                # never by the lane dir name ('_lane-k'), which sidesteps
-                # the dead-state concern this comment used to warn about.
-                # Either way the lane itself is always released back to the
-                # pool (cleanup_worktree routes lanes to release_warm_lane)
-                # -- see the adoption call just below for the current keying
-                # behavior and its narrow orphan-reaper interaction.
-                if is_lane:
-                    # Best-effort: adopt only if the sidecar is v2 (carries
-                    # its own task_id) — the only identity source available
-                    # on a no-plan lane (B3). Keying by the real task_id
-                    # (never the lane dir name) means the orphan reaper's
-                    # `name in self._recovered_sessions` skip (harness.py
-                    # ~3273) can only shield a worktree that happens to be
-                    # named exactly like that task_id (e.g. a stale
-                    # worktree literally named '73') -- narrow and
-                    # plausibly desired (that task's session is queued for
-                    # resume), not the lane itself. Disposition here is
-                    # UNCHANGED either way: the lane is still released back
-                    # to the pool below.
-                    self._adopt_recovered_session(entry, None)
-                    logger.info(
-                        f'Recovery: lane {task_id} has no plan — '
-                        f'releasing back to pool'
-                    )
-                    await self.git_ops.cleanup_worktree(entry, task_id)
-                    cleaned += 1
-                    continue
-
-                if self._adopt_recovered_session(entry, task_id) is not None:
-                    self._preserved_worktrees.add(task_id)
-                    recovered += 1
-                    continue
-                logger.info(
-                    f'Recovery: worktree {task_id} has no plan — cleaning up'
-                )
-                await self.git_ops.cleanup_worktree(entry, task_id)
-                cleaned += 1
-                continue
-
             try:
-                plan = json.loads(plan_path.read_text())
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning(
-                    f'Recovery: worktree {task_id} has corrupt plan — '
-                    f'cleaning up ({e})'
-                )
-                await self.git_ops.cleanup_worktree(entry, task_id)
-                cleaned += 1
-                continue
+                dispositions[await self._recover_worktree_entry(entry)] += 1
+            except Exception as exc:
+                failures.record(entry.name, exc)
 
-            # For lanes, derive the real task id from plan.json.  A lane dir
-            # name (e.g. '_lane-0') never equals the real task_id by design —
-            # the lane dir is named after the pool slot, not the task.
-            # Cold path: recovery_id == task_id (entry.name) — byte-identical.
-            # Normalize to str: plan.json could store task_id as int; dispatch
-            # and restore_assignment key off str (mirroring the str() coercion
-            # in the orphan-reaper live_ids set).
-            recovery_id = (
-                str(plan.get('task_id'))
-                if (is_lane and plan.get('task_id') is not None)
-                else task_id
-            )
-
-            # For lanes: if plan.json has no task_id there is no recoverable
-            # identity — release the lane back to the pool.
-            if is_lane and not recovery_id:
-                logger.warning(
-                    'Recovery: lane %s plan.json has no task_id — '
-                    'releasing back to pool',
-                    task_id,
-                )
-                await self.git_ops.cleanup_worktree(entry, task_id)
-                cleaned += 1
-                continue
-
-            # Validate plan belongs to this task (cold path only).
-            # Lanes skip this check: lane name != task_id is expected by
-            # design, so the cold numeric-mismatch cleanup must not fire.
-            if not is_lane:
-                plan_task_id = plan.get('task_id')
-                if plan_task_id and plan_task_id != task_id:
-                    logger.warning(
-                        f'Recovery: worktree {task_id} has plan for task '
-                        f'{plan_task_id} — task_id mismatch, cleaning up'
-                    )
-                    await self.git_ops.cleanup_worktree(entry, task_id)
-                    cleaned += 1
-                    continue
-
-            # ── Semantic identity guard (Fix C) ───────────────────────
-            # The numeric guard above only proves plan.task_id == dirname.
-            # For a RECYCLED id both equal the NEW task's id, so it passes
-            # even when the worktree's content belongs to the deleted task
-            # (reify task 3770 adopted a trajectory plan onto a cycle-breaker
-            # task).  Compare the worktree's stored title to the LIVE DB
-            # task's title and quarantine on a provable mismatch — this is the
-            # exact line that would have caught 3770.
-            # For lanes, recovery_id is the real task id read from plan.json.
-            if self.config.worktree_identity_guard_enabled:
-                live = await self.scheduler.get_task(recovery_id)
-                if live is None:
-                    # get_task returns None for BOTH "deleted" and transient
-                    # error — both safely handled by deferring: do not adopt,
-                    # do not destroy.  The orphan reaper (which fail-safes on
-                    # an empty task list) handles a genuinely-deleted task.
-                    logger.warning(
-                        'Recovery: worktree %s has no live DB task — deferring '
-                        '(no adopt, no destroy)', recovery_id,
-                    )
-                    continue
-                stored_title = read_worktree_title(entry)
-                if not identities_match(stored_title, live.get('title')):
-                    logger.warning(
-                        'Recovery: worktree %s identity MISMATCH — stored title '
-                        '%r != live %r; quarantining',
-                        recovery_id, stored_title, live.get('title'),
-                    )
-                    await self.git_ops.quarantine_worktree(
-                        entry, recovery_id, 'recovery-identity-mismatch',
-                    )
-                    if self.event_store:
-                        self.event_store.emit(
-                            EventType.worktree_quarantined,
-                            task_id=recovery_id,
-                            data={'reason': 'recovery-identity-mismatch'},
-                        )
-                    cleaned += 1
-                    continue
-
-            # For lanes: restore the in-memory pool assignment so the lane is
-            # reserved ASSIGNED before re-dispatch.  Both sets the map AND
-            # flips the lane FREE→ASSIGNED, preventing a concurrent fresh
-            # acquire from stealing the lane while the original task is queued.
-            #
-            # T10 amplifier fix: if the task is already terminal (done/cancelled),
-            # release the lane instead of restoring it.  Without this, every
-            # harness restart re-ASSIGNs a dead lane, shrinking the pool forever.
-            # On a transient None status, fall through to restore (safe default;
-            # layer A self-heals the lane on the next reconcile interval).
-            if pool is not None and is_lane and recovery_id:
-                term_status = await self.scheduler.get_status(recovery_id)
-                if term_status in ('done', 'cancelled'):
-                    logger.info(
-                        'Recovery: lane %s task %s terminal (%s) — '
-                        'releasing instead of restore',
-                        entry.name, recovery_id, term_status,
-                    )
-                    await self.git_ops.cleanup_worktree(entry, recovery_id)
-                    cleaned += 1
-                    continue
-                # W11 delta compat (PRD dec.5): by construction, any lane
-                # reaching this point has already been proven NOT to carry a
-                # live ASSIGNED/IN_USE durable record — the record-driven
-                # block above exhaustively handles that case (adopt /
-                # terminal-release / quarantine) and always `continue`s
-                # before falling through here.  So this lane is either a
-                # pre-W11 record-less lane or one whose record is
-                # SEED/REGISTERED/RELEASED.  Never silently re-pin from a
-                # stale plan.json heuristic — that was the old
-                # restore-from-any-plan.json default that re-poisoned lanes
-                # every restart (2097/2098).  Leave the lane FREE for the
-                # create-once self-heal; the plan is still recovered below
-                # via _recovered_plans, independent of the (skipped) pin.
-                logger.info(
-                    'Recovery: lane %s task %s has no live durable record — '
-                    'plan recovered but lane left FREE (never silently '
-                    're-pin a record-less lane)',
-                    entry.name, recovery_id,
-                )
-
-            # Check if plan has any completed steps
-            # Note: some plans have prerequisites as plain strings (not dicts)
-            completed = [
-                s for col in ('prerequisites', 'steps')
-                for s in plan.get(col, [])
-                if isinstance(s, dict) and s.get('status') == 'done'
-            ]
-
-            if not completed:
-                # Provenance-stamped plans deserve preservation: the architect
-                # ran successfully and wrote a plan that subsequently got the
-                # session_id stamp.  A common path here is the blast-radius
-                # lock-conflict requeue (workflow.py:1071-1088), which leaves
-                # a stamped pre-EXECUTE plan behind.  Wiping the worktree
-                # forces the next acquisition to call the architect again —
-                # 17-20 wasted Opus calls per 14d.  Keep the worktree, unlink
-                # plan.lock, and add to _preserved_worktrees so the next
-                # acquisition reuses it; _plan() will then take the
-                # revalidation branch via _old_plan_base.  We deliberately
-                # do NOT pre-load into _recovered_plans because that bypasses
-                # _plan() entirely.
-                if plan.get('_session_id'):
-                    logger.info(
-                        f'Recovery: worktree {recovery_id} has stamped plan with '
-                        f'no completed steps — preserving for revalidation'
-                    )
-                    lock_path = self._resolve_recovery_artifact(entry, 'plan.lock')
-                    if lock_path.exists():
-                        lock_path.unlink()
-                        logger.info(
-                            f'Recovery: cleared stale plan.lock for '
-                            f'preserved task {recovery_id}'
-                        )
-                    # The architect already produced a stamped plan; any
-                    # sidecar present is from a later (post-plan) invocation
-                    # that crashed and isn't meaningful here — clear it to
-                    # avoid confusing the next workflow on this task.
-                    self._clear_recovery_artifact(entry, 'agent_session.json')
-                    self._preserved_worktrees.add(recovery_id)
-                    recovered += 1
-                    continue
-                logger.info(
-                    f'Recovery: worktree {task_id} has unstamped plan with no '
-                    f'completed steps — cleaning up'
-                )
-                # For lanes, pass recovery_id (the real task branch name) so
-                # release_warm_lane deletes the actual task branch (e.g.
-                # 'task/42') rather than the nonexistent 'task/_lane-0'.
-                # Cold path: recovery_id == task_id, so behavior is unchanged.
-                await self.git_ops.cleanup_worktree(
-                    entry, recovery_id if is_lane else task_id
-                )
-                cleaned += 1
-                continue
-
-            total = sum(len(plan.get(col, [])) for col in ('prerequisites', 'steps'))
-            logger.info(
-                f'Recovery: worktree {recovery_id} has plan with '
-                f'{len(completed)}/{total} steps done — storing for resumption'
-            )
-            self._recovered_plans[recovery_id] = plan
-            self._adopt_recovered_session(entry, recovery_id)
-            # Clear stale plan.lock so the new session doesn't immediately requeue
-            lock_path = self._resolve_recovery_artifact(entry, 'plan.lock')
-            if lock_path.exists():
-                lock_path.unlink()
-                logger.info(f'Recovery: cleared stale plan.lock for task {recovery_id}')
-            recovered += 1
-
+        recovered = dispositions[_WorktreeRecovery.RECOVERED]
+        cleaned = dispositions[_WorktreeRecovery.CLEANED]
         if recovered or cleaned:
             logger.info(
                 f'Crash recovery: {recovered} plans recovered, '
                 f'{cleaned} worktrees cleaned'
             )
+        return failures
 
-    async def _reconcile_lane_checkouts(self) -> None:
+    async def _recover_worktree_entry(self, entry: Path) -> _WorktreeRecovery:
+        """Recover, clean up or skip one surviving worktree directory."""
+        pool = self.git_ops.warm_lane_pool
+        # '_spec-' lanes belong to the merge worker's spec pool, so they fall
+        # to the C2 'infra' skip below and are left to their owner
+        # (orchestrator/tests/test_recovery_spec_lane_hold.py).
+        is_lane = pool is not None and pool.is_lane(entry)
+        task_id = entry.name
+
+        # ── C2 namespace invariant (task 2925, merge-worktree-lifecycle
+        # -integrity PRD §4) ───────────────────────────────────────────
+        # is_lane is checked FIRST above: adoptable warm lanes are
+        # `_`-prefixed, so they MUST bypass the classifier (which would
+        # label them 'infra') and keep their adopt/release/quarantine
+        # handling below.  For every NON-lane entry, the positive-match
+        # classifier replaces the old NEGATIVE per-name exclusion lists
+        # (D7): only task-id-shaped names reach the plan.json/cleanup
+        # heuristic.  `_merge-*` and other `_`/`.`-prefixed infra bands
+        # are SKIPPED with an EXPLICIT journal line (never the silent
+        # 5326 "Cleaned up worktree _merge-verify" force-removal): the
+        # merge reaper (`_reap_orphaned_merge_worktrees`) owns the
+        # `_merge-*` disposition; every other infra band is left to its
+        # owner.  This subsumes the former dedicated `.lane-state`/
+        # `.task-meta` (LANE_STATE_DIRNAME/TASK_META_DIRNAME) skip —
+        # both are `.`-prefixed => classified 'infra'.  Over-cap lanes a
+        # pool shrink left behind are lanes too (see
+        # orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool.canonical_lane),
+        # so they reach the lane branch below, not the C2 'infra' skip.
+        if not is_lane:
+            worktree_class = classify_worktree_entry(entry.name)
+            if worktree_class == 'merge':
+                logger.info(
+                    'Recovery: %s is a merge worktree (infra) — reporting '
+                    'to the merge reaper, never cleaned by the '
+                    'crash-recovery sweep',
+                    entry.name,
+                )
+                return _WorktreeRecovery.SKIPPED
+            if worktree_class == 'infra':
+                logger.info(
+                    'Recovery: %s is infra-owned (C2 namespace) — left to '
+                    'its owner',
+                    entry.name,
+                )
+                return _WorktreeRecovery.SKIPPED
+            # 'task' falls through unchanged to the heuristic below.
+
+        # ── Record-driven recovery (W11 delta, PRD mechanism 1) ─────
+        # Consult the durable LaneLifecycle record FIRST, before any of
+        # the plan.json heuristics below: a record in ASSIGNED/IN_USE is
+        # the durable source of truth for "this lane belongs to this
+        # task". A terminal task releases the lane outright (see below).
+        # Otherwise adopt only on an EXACT git-reality match (still a
+        # registered worktree AND — when resolvable — its checked-out
+        # branch matches the record); ANY divergence (orphaned admin
+        # entry OR a stale-branch collision) quarantines instead — never
+        # adopt-on-doubt, never silently re-pin. ANY other rec.state
+        # (including no record at all — the pre-W11 compat case) falls
+        # through unchanged to the existing heuristic path below.
+        if is_lane and pool is not None:
+            rec = self.git_ops._lane_lifecycle.read(entry)
+            if rec is not None and rec.state == DurableLaneState.QUARANTINED:
+                # Already quarantined (e.g. a previous quarantine move
+                # failed partway and left the dir behind) — skip
+                # entirely: no plan recovery, no cleanup, no re-adopt.
+                logger.info(
+                    'Recovery: lane %s already QUARANTINED — skipping',
+                    entry.name,
+                )
+                return _WorktreeRecovery.SKIPPED
+            if (
+                rec is not None
+                and rec.state in (DurableLaneState.ASSIGNED, DurableLaneState.IN_USE)
+                and rec.task_id is not None
+            ):
+                # Terminal-task release (T10 amplifier fix, mirrored onto
+                # the record-driven path): resolved BEFORE the
+                # git-reality adopt/quarantine decision below, so a
+                # terminal task's lane is released even when registration
+                # and branch both still check out fine — otherwise every
+                # restart would re-pin a dead task's lane forever,
+                # shrinking the pool. A transient/None status falls
+                # through to the git-reality check (safe default; layer A
+                # self-heals the lane on the next reconcile interval).
+                term_status = await self.scheduler.get_status(rec.task_id)
+                if term_status in ('done', 'cancelled'):
+                    logger.info(
+                        'Recovery: lane %s record ASSIGNED for task %s '
+                        'but task is terminal (%s) — releasing, not '
+                        'adopting',
+                        entry.name, rec.task_id, term_status,
+                    )
+                    await self.git_ops.cleanup_worktree(entry, rec.task_id)
+                    # Guarded, not unconditional (step-16 review-fix): for
+                    # a warm lane, cleanup_worktree already routed through
+                    # release_warm_lane -> pool.release ->
+                    # _note_released_durable (task 2986, single writer),
+                    # which records the ASSIGNED/IN_USE -> RELEASED edge
+                    # itself (with the same guard). Re-issuing the
+                    # transition unconditionally would then attempt an
+                    # illegal RELEASED -> RELEASED edge and raise
+                    # IllegalLaneTransition uncaught, aborting recovery
+                    # for every remaining lane. Only finalize RELEASED
+                    # here when cleanup did NOT already write it (e.g. a
+                    # routing path other than release_warm_lane).
+                    rec2 = self.git_ops._lane_lifecycle.read(entry)
+                    if rec2 is not None and rec2.state in (
+                        DurableLaneState.ASSIGNED, DurableLaneState.IN_USE,
+                    ):
+                        self.git_ops._lane_lifecycle.transition(
+                            entry, DurableLaneState.RELEASED,
+                        )
+                    return _WorktreeRecovery.CLEANED
+
+                try:
+                    is_registered = await self.git_ops._is_registered_worktree(entry)
+                except OSError as e:
+                    # Fail-safe: an unreachable git command must not be
+                    # read as conclusively "orphaned" (mirrors the
+                    # transient-safe default used elsewhere in this
+                    # method).
+                    logger.warning(
+                        'Recovery: registration check raised for lane %s '
+                        'task %s (%s) — restoring pin as safe default',
+                        entry.name, rec.task_id, e,
+                    )
+                    is_registered = True
+                registered_branch = None
+                checkouts = await self.git_ops.lane_branch_checkouts()
+                if checkouts:
+                    for bare_id, checkout_lane in checkouts.items():
+                        if checkout_lane == entry:
+                            registered_branch = (
+                                f'{self.git_ops.config.branch_prefix}{bare_id}'
+                            )
+                            break
+                # Fail-safe on an unresolvable read: lane_branch_checkouts()
+                # returns None when the pool is disabled or `git worktree
+                # list` errors (its documented contract — "never mass-mutate
+                # on an unreliable read"). A transient git hiccup must NOT be
+                # read as a branch divergence; otherwise every assigned lane
+                # carrying a branch record (the normal case, `task/<id>`)
+                # would be quarantined and its recovered plan dropped. Only
+                # treat a branch mismatch as divergence when the checkout map
+                # was actually obtained (checkouts is a dict — possibly empty,
+                # which IS a genuine "lane absent from checkouts" divergence).
+                # This mirrors the is_registered OSError fail-safe above.
+                branch_ok = (
+                    rec.branch is None
+                    or checkouts is None
+                    or registered_branch == rec.branch
+                )
+                if is_registered and branch_ok:
+                    # ── Semantic identity guard (Fix C, mirrored) ─────
+                    # The checks above only prove this lane's admin entry
+                    # and checked-out branch still belong to rec.task_id.
+                    # For a RECYCLED id, a stale record could carry a
+                    # task_id/branch pair that happens to match current
+                    # git reality while the worktree's actual content
+                    # belongs to a different (deleted) task — exactly the
+                    # failure mode reify 3770 introduced this check to
+                    # catch on the heuristic path below (~2322). Run the
+                    # same check here, before pinning.
+                    if self.config.worktree_identity_guard_enabled:
+                        live = await self.scheduler.get_task(rec.task_id)
+                        if live is None:
+                            # get_task returns None for BOTH "deleted" and
+                            # transient error — defer (no adopt, no
+                            # destroy), same policy as the heuristic path.
+                            logger.warning(
+                                'Recovery: lane %s record ASSIGNED for '
+                                'task %s but no live DB task — deferring '
+                                '(no adopt, no destroy)',
+                                entry.name, rec.task_id,
+                            )
+                            return _WorktreeRecovery.SKIPPED
+                        stored_title = read_worktree_title(entry)
+                        if not identities_match(stored_title, live.get('title')):
+                            logger.warning(
+                                'Recovery: lane %s record ASSIGNED for '
+                                'task %s but identity MISMATCH — stored '
+                                'title %r != live %r; quarantining',
+                                entry.name, rec.task_id, stored_title,
+                                live.get('title'),
+                            )
+                            await self._quarantine_and_emit(
+                                entry, rec.task_id, 'recovery-identity-mismatch',
+                                stored_title=stored_title,
+                            )
+                            self.git_ops._lane_lifecycle.transition(
+                                entry, DurableLaneState.QUARANTINED,
+                            )
+                            return _WorktreeRecovery.CLEANED
+
+                    pool.restore_assignment(rec.task_id, entry)
+                    rec_plan_path = self._task_recovery_artifact(
+                        entry, rec.task_id, 'plan.json',
+                    )
+                    if rec_plan_path is not None and rec_plan_path.exists():
+                        try:
+                            rec_plan = json.loads(rec_plan_path.read_text())
+                            if not isinstance(rec_plan, dict):
+                                raise ValueError(f'plan.json holds a {type(rec_plan).__name__}, not an object')
+                        except (json.JSONDecodeError, OSError, ValueError) as e:
+                            rec_plan = None
+                            logger.warning(
+                                'Recovery: lane %s record-adopted for task '
+                                '%s but plan.json unreadable (%s)',
+                                entry.name, rec.task_id, e,
+                            )
+                        if rec_plan is not None:
+                            # The heuristic path's rule, applied to an
+                            # adopted lane: a plan with completed work is
+                            # pre-loaded into _recovered_plans; a zero-done
+                            # plan in a state _plan() resumes
+                            # (RESUMED_PLAN_STATES) is preserved for it;
+                            # any other zero-done plan leaves both dicts
+                            # untouched, as a missing plan.json does.
+                            rec_completed = [
+                                s for col in ('prerequisites', 'steps')
+                                for s in rec_plan.get(col, [])
+                                if isinstance(s, dict) and s.get('status') == 'done'
+                            ]
+                            if rec_completed:
+                                self._recovered_plans[rec.task_id] = rec_plan
+                                self._adopt_recovered_session(entry, rec.task_id)
+                            elif (rec_state := Plan.from_json(rec_plan).state) in RESUMED_PLAN_STATES:
+                                logger.info(
+                                    'Recovery: lane %s record-adopted for '
+                                    'task %s has a %s plan with no '
+                                    'completed steps — preserving it for '
+                                    '_plan() instead of pre-loading',
+                                    entry.name, rec.task_id, rec_state.value,
+                                )
+                                self._preserved_worktrees.add(rec.task_id)
+                    rec_lock_path = self._task_recovery_artifact(
+                        entry, rec.task_id, 'plan.lock',
+                    )
+                    if rec_lock_path is not None and rec_lock_path.exists():
+                        rec_lock_path.unlink()
+                        logger.info(
+                            'Recovery: cleared stale plan.lock for '
+                            'record-adopted task %s', rec.task_id,
+                        )
+                    logger.info(
+                        'Recovery: lane %s record-adopted for task %s '
+                        '(durable state=%s)',
+                        entry.name, rec.task_id, rec.state.value,
+                    )
+                    return _WorktreeRecovery.RECOVERED
+                else:
+                    # Divergence: the durable record says this lane
+                    # belongs to rec.task_id, but git reality disagrees
+                    # (orphaned admin entry — 2097/2098 — or, once
+                    # step-10 lands, a stale-branch collision — 2062).
+                    # ANY divergence quarantines; never adopt-on-doubt,
+                    # never silently re-pin (PRD dec.4/5, I3). Quarantine
+                    # is two explicit steps rather than
+                    # lane_lifecycle.quarantine(): git_ops captured
+                    # quarantine_worktree at construction time, and tests
+                    # (plus any post-construction rebind) replace the
+                    # LIVE git_ops.quarantine_worktree — calling through
+                    # lane_lifecycle would hit the stale original and
+                    # bypass it.
+                    reason = 'recovery-record-divergence'
+                    logger.warning(
+                        'Recovery: lane %s record ASSIGNED for task %s '
+                        'diverges from git reality (registered=%s, '
+                        'branch_ok=%s) — quarantining, not re-pinning',
+                        entry.name, rec.task_id, is_registered, branch_ok,
+                    )
+                    await self._quarantine_and_emit(entry, rec.task_id, reason)
+                    self.git_ops._lane_lifecycle.transition(
+                        entry, DurableLaneState.QUARANTINED,
+                    )
+                    return _WorktreeRecovery.CLEANED
+
+        # The task this entry was dispatched for. A cold worktree is named
+        # for it; a lane is named for its pool slot, so its id comes from
+        # the lane root's metadata.json — never from a plan.json, which is
+        # task-scoped and lives in the task root that id names.
+        recovery_id = (
+            TaskArtifacts.read_lane_task_id(
+                TaskArtifacts.meta_root_for(self.git_ops.worktree_base, entry.name),
+            )
+            if is_lane else task_id
+        )
+        plan_path = self._task_recovery_artifact(entry, recovery_id, 'plan.json')
+
+        if recovery_id is None or plan_path is None or not plan_path.exists():
+            # Mid-invocation crash: an agent subprocess was in flight when
+            # the prior orchestrator died (no plan was written yet).  The
+            # sidecar pins the Claude session UUID so the next workflow
+            # can --resume it with a "continue" prompt instead of spawning
+            # a fresh agent.
+            #
+            # For lanes this also covers a lane whose metadata names no
+            # task.  A v1 sidecar carries session_id/role/owner_pid
+            # but NO task_id, and the in-memory assignment map is empty
+            # after a restart, so a v1-only lane still can't be mapped
+            # back to its real task -- nothing is adopted for it.  A v2
+            # sidecar (task 2772+) DOES carry its own task_id, though, so
+            # it CAN be adopted below -- keyed by that real task_id,
+            # never by the lane dir name ('_lane-k'), which sidesteps
+            # the dead-state concern this comment used to warn about.
+            # Either way the lane itself is always released back to the
+            # pool (cleanup_worktree routes lanes to release_warm_lane)
+            # -- see the adoption call just below for the current keying
+            # behavior and its narrow orphan-reaper interaction.
+            if is_lane:
+                # Best-effort: adopt only if the sidecar is v2 (carries
+                # its own task_id) — the only identity source available
+                # on a no-plan lane (B3). Keying by the real task_id
+                # (never the lane dir name) means the orphan reaper's
+                # `name in self._recovered_sessions` skip (harness.py
+                # ~3273) can only shield a worktree that happens to be
+                # named exactly like that task_id (e.g. a stale
+                # worktree literally named '73') -- narrow and
+                # plausibly desired (that task's session is queued for
+                # resume), not the lane itself. Disposition here is
+                # UNCHANGED either way: the lane is still released back
+                # to the pool below.
+                self._adopt_recovered_session(entry, None)
+                logger.info(
+                    f'Recovery: lane {task_id} has no plan — '
+                    f'releasing back to pool'
+                )
+                await self.git_ops.cleanup_worktree(entry, task_id)
+                return _WorktreeRecovery.CLEANED
+
+            if self._adopt_recovered_session(entry, task_id) is not None:
+                self._preserved_worktrees.add(task_id)
+                return _WorktreeRecovery.RECOVERED
+            logger.info(
+                f'Recovery: worktree {task_id} has no plan — cleaning up'
+            )
+            await self.git_ops.cleanup_worktree(entry, task_id)
+            return _WorktreeRecovery.CLEANED
+
+        try:
+            plan = json.loads(plan_path.read_text())
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning(
+                f'Recovery: worktree {task_id} has corrupt plan — '
+                f'cleaning up ({e})'
+            )
+            await self.git_ops.cleanup_worktree(entry, task_id)
+            return _WorktreeRecovery.CLEANED
+
+        # Validate plan belongs to this task (cold path only).
+        # Lanes skip this check: lane name != task_id is expected by
+        # design, so the cold numeric-mismatch cleanup must not fire.
+        if not is_lane:
+            plan_task_id = plan.get('task_id')
+            if plan_task_id and plan_task_id != task_id:
+                logger.warning(
+                    f'Recovery: worktree {task_id} has plan for task '
+                    f'{plan_task_id} — task_id mismatch, cleaning up'
+                )
+                await self.git_ops.cleanup_worktree(entry, task_id)
+                return _WorktreeRecovery.CLEANED
+
+        # ── Semantic identity guard (Fix C) ───────────────────────
+        # The numeric guard above only proves plan.task_id == dirname.
+        # For a RECYCLED id both equal the NEW task's id, so it passes
+        # even when the worktree's content belongs to the deleted task
+        # (reify task 3770 adopted a trajectory plan onto a cycle-breaker
+        # task).  Compare the worktree's stored title to the LIVE DB
+        # task's title and quarantine on a provable mismatch — this is the
+        # exact line that would have caught 3770.
+        # For lanes, recovery_id is the real task id from lane metadata.
+        if self.config.worktree_identity_guard_enabled:
+            live = await self.scheduler.get_task(recovery_id)
+            if live is None:
+                # get_task returns None for BOTH "deleted" and transient
+                # error — both safely handled by deferring: do not adopt,
+                # do not destroy.  The orphan reaper (which fail-safes on
+                # an empty task list) handles a genuinely-deleted task.
+                logger.warning(
+                    'Recovery: worktree %s has no live DB task — deferring '
+                    '(no adopt, no destroy)', recovery_id,
+                )
+                return _WorktreeRecovery.SKIPPED
+            stored_title = read_worktree_title(entry)
+            if not identities_match(stored_title, live.get('title')):
+                logger.warning(
+                    'Recovery: worktree %s identity MISMATCH — stored title '
+                    '%r != live %r; quarantining',
+                    recovery_id, stored_title, live.get('title'),
+                )
+                await self._quarantine_and_emit(
+                    entry, recovery_id, 'recovery-identity-mismatch',
+                    stored_title=stored_title,
+                )
+                return _WorktreeRecovery.CLEANED
+
+        # For lanes: restore the in-memory pool assignment so the lane is
+        # reserved ASSIGNED before re-dispatch.  Both sets the map AND
+        # flips the lane FREE→ASSIGNED, preventing a concurrent fresh
+        # acquire from stealing the lane while the original task is queued.
+        #
+        # T10 amplifier fix: if the task is already terminal (done/cancelled),
+        # release the lane instead of restoring it.  Without this, every
+        # harness restart re-ASSIGNs a dead lane, shrinking the pool forever.
+        # On a transient None status, fall through to restore (safe default;
+        # layer A self-heals the lane on the next reconcile interval).
+        if pool is not None and is_lane and recovery_id:
+            term_status = await self.scheduler.get_status(recovery_id)
+            if term_status in ('done', 'cancelled'):
+                logger.info(
+                    'Recovery: lane %s task %s terminal (%s) — '
+                    'releasing instead of restore',
+                    entry.name, recovery_id, term_status,
+                )
+                await self.git_ops.cleanup_worktree(entry, recovery_id)
+                return _WorktreeRecovery.CLEANED
+            # W11 delta compat (PRD dec.5): by construction, any lane
+            # reaching this point has already been proven NOT to carry a
+            # live ASSIGNED/IN_USE durable record — the record-driven
+            # block above exhaustively handles that case (adopt /
+            # terminal-release / quarantine) and always returns
+            # before falling through here.  So this lane is either a
+            # pre-W11 record-less lane or one whose record is
+            # SEED/REGISTERED/RELEASED.  Never silently re-pin from a
+            # stale plan.json heuristic — that was the old
+            # restore-from-any-plan.json default that re-poisoned lanes
+            # every restart (2097/2098).  Leave the lane FREE for the
+            # create-once self-heal; the plan is still recovered below
+            # via _recovered_plans, independent of the (skipped) pin.
+            logger.info(
+                'Recovery: lane %s task %s has no live durable record — '
+                'plan recovered but lane left FREE (never silently '
+                're-pin a record-less lane)',
+                entry.name, recovery_id,
+            )
+
+        # Check if plan has any completed steps
+        # Note: some plans have prerequisites as plain strings (not dicts)
+        completed = [
+            s for col in ('prerequisites', 'steps')
+            for s in plan.get(col, [])
+            if isinstance(s, dict) and s.get('status') == 'done'
+        ]
+
+        if not completed:
+            # A zero-done plan that _plan() resumes (RESUMED_PLAN_STATES)
+            # is preserved: the worktree is kept, plan.lock unlinked, and the
+            # task added to _preserved_worktrees, so the next acquisition
+            # hands it to _plan() rather than to a fresh architect. It is
+            # NOT pre-loaded into _recovered_plans, which would skip _plan()
+            # entirely. Any other zero-done plan is cleaned up.
+            state = Plan.from_json(plan).state
+            if state in RESUMED_PLAN_STATES:
+                logger.info(
+                    f'Recovery: worktree {recovery_id} has a {state.value} plan '
+                    f'with no completed steps — preserving it for _plan()'
+                )
+                lock_path = self._task_recovery_artifact(entry, recovery_id, 'plan.lock')
+                if lock_path is not None and lock_path.exists():
+                    lock_path.unlink()
+                    logger.info(
+                        f'Recovery: cleared stale plan.lock for '
+                        f'preserved task {recovery_id}'
+                    )
+                # The architect already wrote this plan; any sidecar present
+                # is from a later (post-plan) invocation that crashed and
+                # isn't meaningful here — clear it to avoid confusing the
+                # next workflow on this task.
+                self._clear_recovery_artifact(entry, 'agent_session.json')
+                self._preserved_worktrees.add(recovery_id)
+                return _WorktreeRecovery.RECOVERED
+            logger.info(
+                f'Recovery: worktree {task_id} has a {state.value} plan with no '
+                f'completed steps — cleaning up'
+            )
+            # For lanes, pass recovery_id (the real task branch name) so
+            # release_warm_lane deletes the actual task branch (e.g.
+            # 'task/42') rather than the nonexistent 'task/_lane-0'.
+            # Cold path: recovery_id == task_id, so behavior is unchanged.
+            await self.git_ops.cleanup_worktree(
+                entry, recovery_id if is_lane else task_id
+            )
+            return _WorktreeRecovery.CLEANED
+
+        total = sum(len(plan.get(col, [])) for col in ('prerequisites', 'steps'))
+        logger.info(
+            f'Recovery: worktree {recovery_id} has plan with '
+            f'{len(completed)}/{total} steps done — storing for resumption'
+        )
+        self._recovered_plans[recovery_id] = plan
+        self._adopt_recovered_session(entry, recovery_id)
+        # Clear stale plan.lock so the new session doesn't immediately requeue
+        lock_path = self._task_recovery_artifact(entry, recovery_id, 'plan.lock')
+        if lock_path is not None and lock_path.exists():
+            lock_path.unlink()
+            logger.info(f'Recovery: cleared stale plan.lock for task {recovery_id}')
+        return _WorktreeRecovery.RECOVERED
+
+    async def _reconcile_lane_checkouts(self) -> EntryFailures:
         """Reconcile stale `task/<id>` branch checkouts left behind by recovery.
 
         ``_recover_crashed_tasks`` re-pins ``id -> lane`` via
@@ -4896,11 +5403,18 @@ class Harness:
           ``git worktree list`` error) -> no-op entirely.
         - A DEGRADED ``get_statuses`` read (:func:`resolver_failed`) -> a
           degraded read never detaches based on task STATUS; only the
-          DB-independent dup-checkout/never-steal guards below may still
+          DB-independent dup-checkout/never-steal guards may still
           act.  Every checkout that reaches the status branch is instead
           RE-PINNED — re-pin is DB-independent and self-heals (a
           genuinely-terminal re-pinned lane is reclaimed by the next
           :meth:`_reconcile_terminal_lanes` pass).
+        - A lane whose reconcile raises (task 7701: a lane removed from disk
+          that git still lists) is recorded in the returned ``EntryFailures``
+          and re-pinned fail-safe unless a trusted pin exists; the next lane
+          is still reconciled.
+        - A deleted or terminal checkout whose detach is refused is re-pinned
+          and reported as one L1 per lane
+          (``orchestrator/src/orchestrator/lane_detach_refusal.py::file_lane_detach_refusal``).
 
         Precedence (consulting ``pool.assignments_snapshot()``, computed once
         per pass): (1) the id is already pinned to THIS exact lane -> skip,
@@ -4908,11 +5422,13 @@ class Harness:
         steal a lane recovery assigned to someone else; (3) the id is pinned
         to a DIFFERENT lane (a duplicate checkout) -> detach this un-pinned
         duplicate, keeping the original pin; (4) otherwise -> the
-        degraded/absent/terminal/live status logic below.
+        degraded/absent/terminal/live status branch.  Each checkout is
+        reconciled by :meth:`_reconcile_one_lane_checkout`.
         """
+        failures = EntryFailures('Lane-checkout reconciler')
         pool = self.git_ops.warm_lane_pool
         if pool is None:
-            return
+            return failures
 
         checkouts = await self.git_ops.lane_branch_checkouts()
         if checkouts is None:
@@ -4920,9 +5436,9 @@ class Harness:
                 'Lane-checkout reconciler: lane_branch_checkouts() returned '
                 'None (pool disabled or git error) — skipping reconcile',
             )
-            return
+            return failures
         if not checkouts:
-            return
+            return failures
 
         statuses, err = await self.scheduler.get_statuses()
         degraded = resolver_failed(statuses, err)
@@ -4943,101 +5459,129 @@ class Harness:
                 pool._match_lane(assigned[bare_id]) if bare_id in assigned else None
             )
             other_id = lane_to_id.get(lane)
-
-            if canon_pinned == lane:
-                # Idempotent skip: recovery already re-pinned this exact id
-                # to this exact lane (e.g. _recover_crashed_tasks fired) —
-                # nothing to do.
-                continue
-            if other_id is not None and other_id != bare_id:
-                # NEVER-STEAL: this lane is pinned to a DIFFERENT id already —
-                # never take a lane recovery assigned to someone else.
-                logger.warning(
-                    'Lane-checkout reconciler: lane %s is pinned to a '
-                    'DIFFERENT id %s (never-steal) — skipping checkout for %s',
-                    lane, other_id, bare_id,
+            try:
+                await self._reconcile_one_lane_checkout(
+                    pool, bare_id, lane,
+                    canon_pinned=canon_pinned, other_id=other_id,
+                    degraded=degraded, live=live,
                 )
-                continue
-            if canon_pinned is not None:
-                # DUP-CHECKOUT: bare_id is already pinned to a DIFFERENT lane
-                # — detach this un-pinned duplicate, keep the original pin.
-                logger.info(
-                    'Lane-checkout reconciler: %s is already pinned to a '
-                    'different lane (%s) — detaching duplicate checkout at %s',
-                    bare_id, canon_pinned, lane,
-                )
-                detached = await self.git_ops.detach_lane_checkout(lane, bare_id)
-                if not detached:
-                    # Do NOT fall back to pool.restore_assignment(bare_id, lane)
-                    # here: bare_id already has a TRUSTED pin at canon_pinned,
-                    # and restore_assignment would silently steal it onto this
-                    # unverified duplicate (and orphan canon_pinned as
-                    # ASSIGNED-but-unmapped).  Warn loudly instead so the
-                    # unrepaired duplicate is observable above git_ops' own
-                    # lower-level ERROR log.
-                    logger.warning(
-                        'Lane-checkout reconciler: FAILED to detach duplicate '
-                        'checkout of %s at %s — keeping the trusted pin at '
-                        '%s, but %s remains checked out at %s and a future '
-                        'reuse could still collide with "already used by '
-                        'worktree" if that trusted pin is ever lost',
-                        bare_id, lane, canon_pinned, bare_id, lane,
-                    )
-                continue
-
-            if degraded:
-                logger.warning(
-                    'Lane-checkout reconciler: DEGRADED status read — '
-                    're-pinning %s -> %s fail-safe (never detach on a bad read)',
-                    bare_id, lane,
-                )
-                pool.restore_assignment(bare_id, lane)
-            elif bare_id not in live:
-                logger.info(
-                    'Lane-checkout reconciler: %s absent from a healthy '
-                    'status read (task deleted) — detaching stale checkout '
-                    'at %s',
-                    bare_id, lane,
-                )
-                detached = await self.git_ops.detach_lane_checkout(lane, bare_id)
-                if not detached:
-                    # No existing pin to protect here (canon_pinned was None) —
-                    # fail-safe re-pin so the still-checked-out lane is not
-                    # handed to a fresh dispatch, mirroring the degraded-read
-                    # posture above.
-                    logger.warning(
-                        'Lane-checkout reconciler: FAILED to detach stale '
-                        'checkout of deleted task %s at %s — re-pinning '
-                        'fail-safe so the lane is not handed to a fresh '
-                        'dispatch while still holding this checkout',
-                        bare_id, lane,
-                    )
+            except Exception as exc:
+                failures.record(f'{bare_id}@{lane.name}', exc)
+                if canon_pinned is None and other_id is None:
                     pool.restore_assignment(bare_id, lane)
-            elif live[bare_id] in TERMINAL_STATUSES:
-                logger.info(
-                    'Lane-checkout reconciler: %s is terminal (%s) — '
-                    'detaching stale checkout at %s',
-                    bare_id, live[bare_id], lane,
-                )
-                detached = await self.git_ops.detach_lane_checkout(lane, bare_id)
-                if not detached:
-                    logger.warning(
-                        'Lane-checkout reconciler: FAILED to detach terminal '
-                        'checkout of %s (%s) at %s — re-pinning fail-safe so '
-                        'the lane is not handed to a fresh dispatch while '
-                        'still holding this checkout',
-                        bare_id, live[bare_id], lane,
-                    )
-                    pool.restore_assignment(bare_id, lane)
-            else:
-                logger.info(
-                    'Lane-checkout reconciler: re-pinning live task %s -> %s '
-                    '(recovery skipped this id)',
-                    bare_id, lane,
-                )
-                pool.restore_assignment(bare_id, lane)
+        return failures
 
-    async def _reap_orphan_worktrees(self) -> None:
+    async def _reconcile_one_lane_checkout(
+        self,
+        pool: WarmLanePool,
+        bare_id: str,
+        lane: Path,
+        *,
+        canon_pinned: Path | None,
+        other_id: str | None,
+        degraded: bool,
+        live: Mapping[str, str],
+    ) -> None:
+        """Apply :meth:`_reconcile_lane_checkouts`' precedence to one checkout."""
+        if canon_pinned == lane:
+            # Idempotent skip: recovery already re-pinned this exact id
+            # to this exact lane (e.g. _recover_crashed_tasks fired) —
+            # nothing to do.
+            return
+        if other_id is not None and other_id != bare_id:
+            # NEVER-STEAL: this lane is pinned to a DIFFERENT id already —
+            # never take a lane recovery assigned to someone else.
+            logger.warning(
+                'Lane-checkout reconciler: lane %s is pinned to a '
+                'DIFFERENT id %s (never-steal) — skipping checkout for %s',
+                lane, other_id, bare_id,
+            )
+            return
+        if canon_pinned is not None:
+            # DUP-CHECKOUT: bare_id is already pinned to a DIFFERENT lane
+            # — detach this un-pinned duplicate, keep the original pin.
+            logger.info(
+                'Lane-checkout reconciler: %s is already pinned to a '
+                'different lane (%s) — detaching duplicate checkout at %s',
+                bare_id, canon_pinned, lane,
+            )
+            detached = await self.git_ops.detach_lane_checkout(lane, bare_id)
+            if not detached:
+                # Do NOT fall back to pool.restore_assignment(bare_id, lane)
+                # here: bare_id already has a TRUSTED pin at canon_pinned,
+                # and restore_assignment would silently steal it onto this
+                # unverified duplicate (and orphan canon_pinned as
+                # ASSIGNED-but-unmapped).  Warn loudly instead so the
+                # unrepaired duplicate is observable above git_ops' own
+                # lower-level ERROR log.
+                logger.warning(
+                    'Lane-checkout reconciler: FAILED to detach duplicate '
+                    'checkout of %s at %s — keeping the trusted pin at '
+                    '%s, but %s remains checked out at %s and a future '
+                    'reuse could still collide with "already used by '
+                    'worktree" if that trusted pin is ever lost',
+                    bare_id, lane, canon_pinned, bare_id, lane,
+                )
+            return
+
+        if degraded:
+            logger.warning(
+                'Lane-checkout reconciler: DEGRADED status read — '
+                're-pinning %s -> %s fail-safe (never detach on a bad read)',
+                bare_id, lane,
+            )
+            pool.restore_assignment(bare_id, lane)
+        elif bare_id not in live:
+            logger.info(
+                'Lane-checkout reconciler: %s absent from a healthy '
+                'status read (task deleted) — detaching stale checkout '
+                'at %s',
+                bare_id, lane,
+            )
+            if not await self.git_ops.detach_lane_checkout(lane, bare_id):
+                self._hold_refused_lane_checkout(pool, bare_id, lane, None)
+        elif live[bare_id] in TERMINAL_STATUSES:
+            logger.info(
+                'Lane-checkout reconciler: %s is terminal (%s) — '
+                'detaching stale checkout at %s',
+                bare_id, live[bare_id], lane,
+            )
+            if not await self.git_ops.detach_lane_checkout(lane, bare_id):
+                self._hold_refused_lane_checkout(pool, bare_id, lane, live[bare_id])
+        else:
+            logger.info(
+                'Lane-checkout reconciler: re-pinning live task %s -> %s '
+                '(recovery skipped this id)',
+                bare_id, lane,
+            )
+            pool.restore_assignment(bare_id, lane)
+
+    def _hold_refused_lane_checkout(
+        self, pool: WarmLanePool, bare_id: str, lane: Path, task_status: str | None,
+    ) -> None:
+        """Re-pin a dead task's lane whose detach was refused, then hand it to a human.
+
+        No existing pin needs protecting here (the dup-checkout arm returned
+        earlier), so the still-checked-out lane is re-pinned fail-safe and is
+        not handed to a fresh dispatch.  The re-pin precedes the filing so a
+        filing problem can never skip it.
+        """
+        refusal = LaneDetachRefusal(bare_id, lane, task_status)
+        logger.warning(
+            'Lane-checkout reconciler: FAILED to detach checkout of %s task %s '
+            'at %s — re-pinning fail-safe so the lane is not handed to a fresh '
+            'dispatch while still holding this checkout',
+            refusal.status_phrase, bare_id, lane,
+        )
+        pool.restore_assignment(bare_id, lane)
+        file_lane_detach_refusal(
+            self._escalation_queue,
+            refusal,
+            branch_prefix=self.git_ops.config.branch_prefix,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
+
+    async def _reap_orphan_worktrees(self) -> EntryFailures:
         """Reap/quarantine worktrees whose id no longer maps to a live task.
 
         Worktrees are keyed purely on the numeric task id and are cleaned only
@@ -5058,12 +5602,13 @@ class Harness:
         Self-gates on ``worktree_orphan_reaper_enabled`` so the call site can
         stay unconditional and the flag is honoured from a direct invocation.
         """
+        failures = EntryFailures('Orphan reaper')
         if not self.config.worktree_orphan_reaper_enabled:
-            return
+            return failures
 
         worktree_base = self.git_ops.worktree_base
         if not worktree_base.exists():
-            return
+            return failures
 
         # Pool-storage guard (task 2099): worktree_base can EXIST as an
         # unmounted mountpoint dir, making every mount-resident worktree
@@ -5090,7 +5635,7 @@ class Harness:
                 worktree_base,
             )
             self._file_pool_storage_absent_escalation()
-            return
+            return failures
         if self._pool_storage_absent_maybe_pending:
             await self._resolve_pool_storage_absent_escalation()
 
@@ -5101,120 +5646,137 @@ class Harness:
                 '(fail-safe against transient DB failure or empty task tree)',
                 'error' if err is not None else 'empty',
             )
-            return
+            return failures
         live_ids = {str(k) for k in statuses}
 
-        reaped = 0
-        quarantined = 0
+        dispositions: Counter[_OrphanDisposition] = Counter()
         for entry in worktree_base.iterdir():
             if not entry.is_dir():
                 continue
-            name = entry.name
-            # Skip warm pool lanes.  quarantine_worktree is NOT pool-aware
-            # (it moves the dir), so moving a lane would leave the pool's
-            # registered path dangling.  Crash-recovery already handles
-            # lanes; the reaper must not undo a just-recovered lane.
-            # The merge-speculation pool ('_spec-' lanes) is a SEPARATE
-            # WarmLanePool instance — its lanes are not '_merge-*', not
-            # members of warm_lane_pool, and their names are not live task
-            # ids, so they would otherwise fall through to the orphan branch
-            # and get moved/removed mid-verify.  Protect them identically.
-            # Checked FIRST — before the C2 classifier below: adoptable
-            # '_lane-'/'_spec-' lanes are '_'-prefixed, so the classifier
-            # would mislabel them 'infra'; is_lane (actual pool registration)
-            # must win.
-            if (
-                self.git_ops.warm_lane_pool is not None
-                and self.git_ops.warm_lane_pool.is_lane(entry)
-            ):
-                continue
-            if (
-                self.git_ops.spec_warm_lane_pool is not None
-                and self.git_ops.spec_warm_lane_pool.is_lane(entry)
-            ):
-                continue
-            # Skip auto-eval '*-skip-attempt' worktrees: a SUFFIX namespace
-            # orthogonal to C2's prefix rule (these names are NOT '_'/'.'-
-            # prefixed, so the classifier would call them 'task').  Preserved
-            # exactly as before.
-            if name.endswith('-skip-attempt'):
-                continue
-            # ── C2 namespace invariant (task 2925, merge-worktree-lifecycle
-            # -integrity PRD §4) ───────────────────────────────────────────
-            # The positive-match classifier replaces the old '_merge-'
-            # per-name skip.  '_merge-*' is REPORTED to the merge reaper
-            # (_reap_orphaned_merge_worktrees owns its guarded readopt/
-            # age-grace disposition — the sweep NEVER reaps/quarantines a
-            # '_merge-*' directly); every OTHER '_'/'.'-prefixed infra band
-            # (_mainprobe-*, _offline-deep, _iact-*, .reseed-trash, ...) is
-            # left to its owner.  This closes the latent bug where those
-            # bands fell through to the orphan quarantine/reap branch below.
-            # Both dispositions are OBSERVED via an explicit journal line,
-            # never silence.
-            worktree_class = classify_worktree_entry(name)
-            if worktree_class == 'merge':
-                logger.info(
-                    'Orphan reaper: %s is a merge worktree — reporting to the '
-                    'merge reaper, never reaped here',
-                    name,
-                )
-                continue
-            if worktree_class == 'infra':
-                logger.info(
-                    'Orphan reaper: %s is infra-owned (C2) — left to its owner',
-                    name,
-                )
-                continue
-            # 'task' falls through to the live/recovered/preserved/session/
-            # dispatched checks and the orphan quarantine/reap branch below.
-            # Skip live, recovered, preserved, and in-flight worktrees.
-            if (
-                name in live_ids
-                or name in self._recovered_plans
-                or name in self._preserved_worktrees
-                or name in self._recovered_sessions
-                or self.scheduler.is_dispatched(name)
-            ):
-                continue
-
-            # Orphan: numeric id no longer maps to a live task.
-            if await self.git_ops.worktree_has_unsaved_work(entry, name):
-                dest = await self.git_ops.quarantine_worktree(
-                    entry, name, 'orphan-reaper',
-                )
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.worktree_quarantined,
-                        task_id=name,
-                        data={
-                            'reason': 'orphan-reaper',
-                            'dest': str(dest) if dest else None,
-                        },
-                    )
-                quarantined += 1
-                logger.info(
-                    'Orphan reaper: quarantined %s (had unsaved work)', name,
-                )
-            else:
-                await self.git_ops.cleanup_worktree(entry, name)
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.worktree_reaped,
-                        task_id=name,
-                        data={'reason': 'orphan-reaper'},
-                    )
-                reaped += 1
-                logger.info(
-                    'Orphan reaper: reaped %s (clean, no commits)', name,
-                )
+            try:
+                dispositions[await self._reap_orphan_entry(entry, live_ids)] += 1
+            except Exception as exc:
+                failures.record(entry.name, exc)
 
         # Clear stale .git/worktrees admin entries (best-effort, never raises).
         await self.git_ops.prune_worktrees()
 
+        reaped = dispositions[_OrphanDisposition.REAPED]
+        quarantined = dispositions[_OrphanDisposition.QUARANTINED]
         if reaped or quarantined:
             logger.info(
                 'Orphan reaper: %d reaped, %d quarantined', reaped, quarantined,
             )
+        return failures
+
+    async def _quarantine_and_emit(
+        self, entry: Path, task_id: str, reason: str, *, stored_title: str | None = None,
+    ) -> QuarantineOutcome:
+        """Quarantine *entry*, dispatched for *task_id*, for *reason*; emit ``worktree_quarantined`` with its payload.
+
+        *task_id* is also the branch id, bare: every lane and cold worktree
+        branch is ``<branch_prefix><task_id>``. *stored_title* is the title
+        *entry* recorded, stamped as identity evidence
+        (``GitOps.quarantine_worktree``).
+        """
+        outcome = await self.git_ops.quarantine_worktree(
+            entry, task_id, reason, stored_title=stored_title,
+        )
+        if self.event_store:
+            self.event_store.emit(
+                EventType.worktree_quarantined, task_id=task_id, data=outcome.event_data(reason),
+            )
+        return outcome
+
+    async def _reap_orphan_entry(
+        self, entry: Path, live_ids: set[str],
+    ) -> _OrphanDisposition:
+        """Quarantine, reap or keep one worktree directory against the live task ids."""
+        name = entry.name
+        # Skip warm pool lanes.  quarantine_worktree is NOT pool-aware
+        # (it moves the dir), so moving a lane would leave the pool's
+        # registered path dangling.  Crash-recovery already handles
+        # lanes; the reaper must not undo a just-recovered lane.
+        # The merge-speculation pool ('_spec-' lanes) is a SEPARATE
+        # WarmLanePool instance — its lanes are not '_merge-*', not
+        # members of warm_lane_pool, and their names are not live task
+        # ids, so they would otherwise fall through to the orphan branch
+        # and get moved/removed mid-verify.  Protect them identically.
+        # Checked FIRST — before the C2 classifier below: '_lane-' lanes
+        # are adoptable and '_'-prefixed, so the classifier would mislabel
+        # them 'infra'; '_spec-' lanes are skipped here by their pool too.
+        if (
+            self.git_ops.warm_lane_pool is not None
+            and self.git_ops.warm_lane_pool.is_lane(entry)
+        ):
+            return _OrphanDisposition.KEPT
+        if (
+            self.git_ops.spec_warm_lane_pool is not None
+            and self.git_ops.spec_warm_lane_pool.is_lane(entry)
+        ):
+            return _OrphanDisposition.KEPT
+        # Skip auto-eval '*-skip-attempt' worktrees: a SUFFIX namespace
+        # orthogonal to C2's prefix rule (these names are NOT '_'/'.'-
+        # prefixed, so the classifier would call them 'task').  Preserved
+        # exactly as before.
+        if name.endswith('-skip-attempt'):
+            return _OrphanDisposition.KEPT
+        # ── C2 namespace invariant (task 2925, merge-worktree-lifecycle
+        # -integrity PRD §4) ───────────────────────────────────────────
+        # The positive-match classifier replaces the old '_merge-'
+        # per-name skip.  '_merge-*' is REPORTED to the merge reaper
+        # (_reap_orphaned_merge_worktrees owns its guarded readopt/
+        # age-grace disposition — the sweep NEVER reaps/quarantines a
+        # '_merge-*' directly); every OTHER '_'/'.'-prefixed infra band
+        # (_mainprobe-*, _offline-deep, _iact-*, .reseed-trash, ...) is
+        # left to its owner.  This closes the latent bug where those
+        # bands fell through to the orphan quarantine/reap branch below.
+        # Both dispositions are OBSERVED via an explicit journal line,
+        # never silence.
+        worktree_class = classify_worktree_entry(name)
+        if worktree_class == 'merge':
+            logger.info(
+                'Orphan reaper: %s is a merge worktree — reporting to the '
+                'merge reaper, never reaped here',
+                name,
+            )
+            return _OrphanDisposition.KEPT
+        if worktree_class == 'infra':
+            logger.info(
+                'Orphan reaper: %s is infra-owned (C2) — left to its owner',
+                name,
+            )
+            return _OrphanDisposition.KEPT
+        # 'task' falls through to the live/recovered/preserved/session/
+        # dispatched checks and the orphan quarantine/reap branch below.
+        # Skip live, recovered, preserved, and in-flight worktrees.
+        if (
+            name in live_ids
+            or name in self._recovered_plans
+            or name in self._preserved_worktrees
+            or name in self._recovered_sessions
+            or self.scheduler.is_dispatched(name)
+        ):
+            return _OrphanDisposition.KEPT
+
+        # Orphan: numeric id no longer maps to a live task.
+        if await self.git_ops.worktree_has_unsaved_work(entry, name):
+            await self._quarantine_and_emit(entry, name, 'orphan-reaper')
+            logger.info(
+                'Orphan reaper: quarantined %s (had unsaved work)', name,
+            )
+            return _OrphanDisposition.QUARANTINED
+        await self.git_ops.cleanup_worktree(entry, name)
+        if self.event_store:
+            self.event_store.emit(
+                EventType.worktree_reaped,
+                task_id=name,
+                data={'reason': 'orphan-reaper'},
+            )
+        logger.info(
+            'Orphan reaper: reaped %s (clean, no commits)', name,
+        )
+        return _OrphanDisposition.REAPED
 
     def _workflow_cancel_recent(self, tid: str) -> bool:
         """Return True if *tid* has a workflow-cancel stamp within the grace window.
@@ -5431,8 +5993,8 @@ class Harness:
         Returns ``(assigned, statuses)`` where ``assigned`` is the list of
         ``(lane_name, record, task_id)`` triples (``task_id`` narrowed non-None)
         and ``statuses`` the batched status map; returns ``None`` as the single
-        abort sentinel when there is no pool, no assigned records, or the status
-        read failed. Factoring this here keeps the None-guard / ASSIGNED-IN_USE
+        abort sentinel when there is no pool, the durable records are unreadable
+        (``OSError``), no record is assigned, or the status read failed. Factoring this here keeps the None-guard / ASSIGNED-IN_USE
         filter / resolver_failed-abort semantics of the two passes identical by
         construction (they cannot drift apart).
         """
@@ -5440,7 +6002,14 @@ class Harness:
         if pool is None:
             return None
 
-        records = self.git_ops._lane_lifecycle.all_records()
+        try:
+            records = self.git_ops._lane_lifecycle.all_records()
+        except OSError:
+            logger.warning(
+                'Durable warm-lane pass: lane records unreadable — aborting',
+                exc_info=True,
+            )
+            return None
         assigned: list[tuple[str, LaneRecord, str]] = []
         for lane_name, rec in records.items():
             if (
@@ -5610,7 +6179,8 @@ class Harness:
 
         Rendered into the digest's ``## Stale lane assignments`` section via
         ``DigestInputs.stale_lane_census``. Fail-safe throughout: returns ``[]``
-        on a missing pool or a degraded ``get_statuses`` read; a record with an
+        on a missing pool, unreadable durable records or a degraded
+        ``get_statuses`` read; a record with an
         empty/unparseable ``updated_at`` is skipped (never counted). QUARANTINED
         and terminal records are excluded.
         """
@@ -5643,6 +6213,39 @@ class Harness:
                     f'stale {age.total_seconds() / 86400:.1f}d'
                 )
         return census
+
+    def _advance_lane_record_divergence_and_alarm(
+        self, digest_dir: Path, *, now: datetime,
+    ) -> tuple[LaneDivergence, ...] | None:
+        """Cross-check the warm-lane map against the durable records (task 2987 δ).
+
+        Each call counts as one digest: it persists the per-lane divergence
+        streaks under *digest_dir* and files the deduped L2 once a lane
+        diverges persistently. ``None`` means the durable records could not
+        be read. See :mod:`orchestrator.lane_record_divergence`.
+        """
+        pool = self.git_ops.warm_lane_pool
+        if pool is None:
+            return ()
+        try:
+            # No await between the two reads, so both see the same instant.
+            assignments = pool.assignments_snapshot()
+            records = self.git_ops._lane_lifecycle.all_records()
+        except OSError:
+            logger.warning(
+                'lane_record_divergence: durable lane records unreadable; '
+                'skipping this digest\'s cross-check', exc_info=True,
+            )
+            return None
+        divergences = advance_lane_record_divergence(
+            assignments, records, streaks_path=digest_dir / STREAKS_FILENAME, now=now,
+        )
+        file_persistent_divergence_alarm(
+            self._escalation_queue, divergences,
+            event_store=self.event_store,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
+        return divergences
 
     def _get_ground_truth(self) -> TaskGroundTruth:
         """Lazily build (and memoize) the ground-truth resolver (task 2243, W10-θ2).
@@ -5680,17 +6283,25 @@ class Harness:
                 self.scheduler,
                 self._escalation_queue,
                 self._resolve_task_worktree,
-                heartbeat_ttl=DEFAULT_CLAIMANT_HEARTBEAT_TTL,
             )
             self._ground_truth = existing
         return existing
 
-    async def _reconcile_stranded_in_progress(self, *, mid_run: bool = False) -> int:
+    async def _reconcile_stranded_at_startup(self) -> EntryFailures:
+        """The 2d startup entry point: the stranded sweep with per-task isolation."""
+        failures = EntryFailures('Reconcile')
+        await self._reconcile_stranded_in_progress(failures=failures)
+        return failures
+
+    async def _reconcile_stranded_in_progress(
+        self, *, mid_run: bool = False, failures: EntryFailures | None = None,
+        on_abort: Callable[[], None] | None = None,
+    ) -> int:
         """Sweep stranded in-progress tasks back to pending (or done).
 
         Examines every task that is currently in-progress and checks whether
-        it has a live claimant via plan.lock / owner_pid.  Any task without a
-        live claimant is reverted to pending so the scheduler can re-acquire it.
+        its row carries a live claimant (``TaskGroundTruth.recovery_for``).
+        Any task without a live claimant is reverted to pending so the scheduler can re-acquire it.
 
         At startup (``mid_run=False``) this is called AFTER
         ``_recover_crashed_tasks()`` (which may unlink plan.lock for recovered
@@ -5698,13 +6309,16 @@ class Harness:
         no task is yet ``scheduler.is_dispatched()``.
 
         When ``mid_run=True`` the harness has dispatched tasks during this
-        run; those are NOT stranded — they are actively held by the scheduler
-        — and must be filtered before any liveness check.  Without the filter
-        the sweep would race the workflow that legitimately holds the task.
+        run; those are NOT stranded — they are actively held by the scheduler.
+        In either mode ``_reconcile_one_stranded``'s ``_holds_task`` veto
+        leaves every task this process holds in memory before any liveness
+        check, so the sweep never races the workflow that holds the task.
 
         Returns the number of tasks reverted or marked done so the caller can
         decide whether to keep the main loop running (Fix 4: stuck-blocked
-        recovery).
+        recovery).  A pass that aborts on an unusable ``get_statuses`` read
+        (:func:`resolver_failed`) also returns 0; it calls *on_abort*, if
+        given, so a caller can tell it from a clean pass that changed nothing.
 
         **Ground-truth delegation** (task 2243, W10-θ2): per-candidate
         branch-state derivation and recovery classification are NOT performed
@@ -5736,7 +6350,18 @@ class Harness:
         skips the flip with a WARNING log so operators can spot the race and
         the next sweep retries; reconciliation is best-effort and must not
         abort on this edge case.
+
+        Before reading any row, in both modes, the sweep reconciles the
+        claimant lease (``claimant_lease.py::ClaimantLease``), bounded by
+        ``_CLAIMANT_RECONCILE_BOUND_SECS``.  For this sweep the reconcile's
+        stamps change nothing: ``_reconcile_one_stranded``'s ``_holds_task``
+        veto already leaves every task this process holds in memory, whatever
+        the row says.  What it buys is the clear: a hold released since the
+        last lease tick loses its lease stamp before the row is read, so the
+        same pass can recover the task instead of waiting a stranded TTL.  At
+        startup it also retries any stamp step 1c0a1 gave up on.
         """
+        await self._reconcile_claimant_bounded('stranded sweep')
         statuses, err = await self.scheduler.get_statuses()
         reverted = 0
         marked_done = 0
@@ -5762,6 +6387,8 @@ class Harness:
                     '%s: get_statuses() returned empty — aborting sweep (no tasks)',
                     log_prefix,
                 )
+            if on_abort is not None:
+                on_abort()
             return 0
 
         # R4: sweep both 'in-progress' AND 'blocked' so out-of-band-merged
@@ -5771,25 +6398,18 @@ class Harness:
         for tid, status in statuses.items():
             if status not in _RECONCILE_SWEEP_STATUSES:
                 continue
-            # task 2243, W10-θ2 step-12: the standalone `if mid_run and
-            # is_actively_held(tid): continue` race guard is retired —
-            # is_actively_held (dispatched / module-lock held / recent
-            # workflow-cancel stamp) is folded into recovery_for's
-            # report.live_claimant, and ANY live claimant collapses every
-            # _RECOVERY row to the LEAVE default (see
-            # _reconcile_one_stranded). is_actively_held is still consulted
-            # here (cheap, in-memory, no I/O) purely to decide whether the
-            # cancel-stamp prune below is safe right now — it no longer
-            # gates whether _reconcile_one_stranded runs at all.
+            # is_actively_held (cheap, in-memory, no I/O) decides only whether
+            # the cancel-stamp prune below is safe right now; it does not gate
+            # whether _reconcile_one_stranded runs.
             if mid_run and not self.scheduler.is_actively_held(tid):
                 # Grace window elapsed (or never set) — lazily prune so the
                 # dict stays bounded for tasks that exit terminal and are never
                 # re-dispatched (re-dispatch otherwise clears the stamp).
                 # Gated on is_actively_held being FALSE right now (not merely
                 # "reached this line") so a task still inside its cancel-grace
-                # window isn't pruned out from under recovery_for's own
-                # is_actively_held check a few lines down (which would read
-                # the cleared stamp and wrongly conclude no live claimant).
+                # window isn't pruned out from under the applier's _holds_task
+                # veto in _reconcile_one_stranded, nor from under the claimant
+                # lease, which holds the task's row while the grace lasts.
                 self.scheduler.clear_workflow_cancel(tid)
 
             try:
@@ -5800,9 +6420,7 @@ class Harness:
                 # Persistence layer refused a recovery write (mark-done or the
                 # pending revert) — escalate directly (task 2243, W10-θ2
                 # step-14: the per-tid strike counter is retired).  The log
-                # names the transition the refused write attempted.  Other
-                # (unexpected) exception types intentionally propagate so bugs
-                # in the sweep surface rather than being silently skipped.
+                # names the transition the refused write attempted.
                 logger.error(
                     '%s: reconcile write refused for task %s (%s) — %s: %s',
                     log_prefix, tid, exc.attempted_transition,
@@ -5810,6 +6428,13 @@ class Harness:
                 )
                 if self._escalation_queue:
                     self._escalate_reconcile_failure(tid, exc)
+                continue
+            except Exception as exc:
+                # Isolated only into a caller-supplied collector (startup); the
+                # mid-run callers pass none and keep the propagate policy (PRD §3.3).
+                if failures is None:
+                    raise
+                failures.record(tid, exc)
                 continue
 
             if outcome == 'marked_done':
@@ -5938,6 +6563,9 @@ class Harness:
             git_ops=self.git_ops,
             event_store=self.event_store,
             worktree_resolver=self._resolve_task_worktree,
+            reviewer_fingerprint=reviewer_config_fingerprint(
+                self.config, metadata, task_id=tid,
+            ),
         )
         if match is None:
             return False
@@ -5960,8 +6588,6 @@ class Harness:
             )
             return True
 
-        from orchestrator.merge_lane.types import QueuedBranch
-
         # Build + enqueue + stamp the durable race-guard marker (PRD leaf α §7)
         # via the shared submit primitive — the architect-desync exit (task
         # 3031 β) is its second caller, and the two differ ONLY in the source
@@ -5974,24 +6600,31 @@ class Harness:
         # Durable merge/verify FAILURE → born-at-L2 stranded_merge_failed; the
         # callback is a strict no-op for success / transient outcomes, so the
         # branch + lane are preserved by omission.
+        # A blocked task no workflow holds: the lane takes its free files at
+        # the enqueue, and the one recovered-merge owner ends that hold when
+        # the request resolves (task 10214).
+        branch = QueuedBranch.parse(tid, self.config.git.branch_prefix)
+        hold = await self.prepare_merge_hold(tid, branch)
         req = await submit_verified_green_merge_request(
             task_id=tid,
-            branch=QueuedBranch.parse(tid, self.config.git.branch_prefix),
+            branch=branch,
             worktree=match.worktree,
             tip_sha=match.tip_sha,
             config=self.config,
             module_configs=list(self.config.module_configs_or_empty.values()),
             merge_queue=self._merge_queue,
             event_store=self.event_store,
-            source='stranded-reaper',
+            route=MergeRoute.STRANDED_REAPER,
             marker_key='stranded_merge_request',
             done_callback=lambda fut: self._on_stranded_merge_done(fut, tid=tid),
             update_task=self.scheduler.update_task,
+            hold=hold,
+            pipeline_depth=self._merge_pipeline_depth,
         )
 
         # Record the action (PRD §2.1): file a stranded_blocked escalation and
         # IMMEDIATELY auto-resolve it with a close_only/dismiss disposition.
-        # dismiss=True → _resolve_escalation_action maps status='dismissed' to
+        # dismiss=True → the event's bare-close default maps status='dismissed' to
         # 'close_only' → _on_escalation_resolved's WORKFLOW_NONE branch → NO
         # blocked→pending flip (unlike a resume-resolution, which would trigger
         # the exact Fix #1a re-pend we are replacing).  The dismissed record
@@ -6004,18 +6637,16 @@ class Harness:
         # audit trail plus a zero-pending-escalation task is the honest state:
         # nothing here awaits a human.
         if self._escalation_queue is not None:
-            from escalation.models import Escalation  # noqa: PLC0415
-
             esc = Escalation(
                 id=self._escalation_queue.make_id(tid),
                 task_id=tid,
                 agent_role='harness-stranded-blocked-reaper',
                 severity='blocking',
                 category='stranded_blocked',
-                summary=(
+                summary=clip_summary(
                     f'Verified-green stranded remediation: task {tid} branch '
                     f'submitted directly to the merge queue (no re-pend).'
-                )[:200],
+                ),
                 detail=(
                     f'Task {tid} was blocked with verified-green, all-steps-done '
                     f'lane work (branch tip {match.tip_sha}) but no open '
@@ -6116,8 +6747,6 @@ class Harness:
         propagated (mirrors ``enqueue_merge_request._on_finalized``).
         """
         try:
-            from orchestrator.merge_lane.types import MergeOutcome
-
             if fut.cancelled():
                 return  # abandoned/superseded — transient, no-op
             exc = fut.exception()
@@ -6191,8 +6820,6 @@ class Harness:
             )
             return
 
-        from escalation.models import Escalation  # noqa: PLC0415
-
         status = getattr(outcome, 'status', 'unknown')
         reason = getattr(outcome, 'reason', '') or ''
         esc = Escalation(
@@ -6201,10 +6828,10 @@ class Harness:
             agent_role='harness-stranded-blocked-reaper',
             severity='critical',
             category='stranded_merge_failed',
-            summary=(
+            summary=clip_summary(
                 f'Verified-green stranded merge FAILED for task {tid} '
                 f'(status={status}) — manual intervention.'
-            )[:200],
+            ),
             detail=(
                 f'The verified-green stranded remediation submitted task {tid}\'s '
                 f'branch directly to the merge queue, but the merge/verify failed '
@@ -6282,17 +6909,16 @@ class Harness:
             (``report_pins_recovery`` -> ``escalation.pins.classify_pins``),
             not a local ``bool(report.open_escalations)`` re-derivation, so
             this applier and ``_shape`` cannot disagree about what pins
-            (E7/INV-5).  The two ``deploy_phase`` / ``is_actively_held``
-            guards beside it are NOT policy: they carry facts the
-            ``_RECOVERY`` table structurally cannot express, and are labelled
-            as such in-code.
+            (E7/INV-5).  The ``deploy_phase`` guard beside it is NOT policy:
+            it carries a fact the ``_RECOVERY`` table structurally cannot
+            express, and is labelled as such in-code.
           - merge-deferred guard (below): task is train-parked (PRD § 9.8);
             the worktree must survive intact for the train-merge worker.
             Mirrors the open-L1 veto pattern — explicit early-return as
             belt-and-suspenders on top of the _RECONCILE_SWEEP_STATUSES filter.
-          - mid-run actively-held short-circuit (below): cheap pre-check for
-            a task recovery_for would classify LEAVE anyway (review
-            amendment, task 2243 W10-θ2 reviewer_comprehensive #1).
+          - process-local hold veto (both modes, below): ``_holds_task``,
+            this process's veto over its own holds, taken before
+            recovery_for is paid for and re-checked once it returns.
         """
         # PRD § 9.8 — train-parked tasks must never be reverted or have their
         # worktree cleaned up; the train-merge worker owns their lifecycle.
@@ -6305,28 +6931,18 @@ class Harness:
             )
             return None
 
-        # Cheap in-memory short-circuit (review amendment, task 2243 W10-θ2
-        # reviewer_comprehensive #1): mid-run, an actively-held task (the
-        # scheduler's own dispatched / module-lock-held / recent-cancel
-        # bookkeeping — the exact signal recovery_for folds into
-        # report.live_claimant) is GUARANTEED to classify LEAVE — no
-        # _RECOVERY row (task_ground_truth.py) has live_claimant=True, so any
-        # live claimant always falls through to the LEAVE default, and
-        # neither sweep-side upgrade above can apply once one is established
-        # (both require report.live_claimant is None). The deep
-        # `is_actively_held` re-check below (kept as defense-in-depth for
-        # mid_run=False and TOCTOU races) would reach the same conclusion —
-        # but only AFTER paying for get_task + recovery_for's derive_truth
-        # (a MergeProvenance lookup and, on a journal miss, up to two git
-        # subprocess calls). This sweep runs periodically over every
-        # in-progress/blocked task, so that cost would otherwise scale with
-        # the number of concurrently-running (i.e. normal, not stranded)
-        # tasks. Outcome-identical to letting recovery_for run — this only
-        # changes WHERE the check happens, not what it decides. The driver
-        # (_reconcile_stranded_in_progress) still calls this function
-        # unconditionally for every candidate (task 2243 step-12 parity — no
-        # driver-level continue reintroduced).
-        if mid_run and self.scheduler.is_actively_held(tid):
+        # The process-local veto, in both modes, taken before recovery_for is
+        # paid for (get_task, a MergeProvenance lookup and, on a journal miss,
+        # up to two git subprocess calls). recovery_for reads liveness from
+        # the row alone, and the claimant lease's stamp of a hold onto that
+        # row is best effort: _reconcile_claimant_bounded gives up after
+        # _CLAIMANT_RECONCILE_BOUND_SECS, and ClaimantLease swallows a failed
+        # row call. A claim Scheduler._claim has taken is not stamped until
+        # its slot starts. So every hold this process has in memory is left,
+        # whatever the row says. The driver (_reconcile_stranded_in_progress)
+        # still calls this function unconditionally for every candidate
+        # (task 2243 step-12 parity — no driver-level continue reintroduced).
+        if self._holds_task(tid):
             return None
 
         branch = f'{self.git_ops.config.branch_prefix}{tid}'
@@ -6350,6 +6966,17 @@ class Harness:
         # (including the citation-guard and stale-marker/prior-incarnation
         # checks) that used to live here.
         report, action = await self._get_ground_truth().recovery_for(tid)
+
+        # The entry veto above, re-checked once get_task and recovery_for
+        # return, so no arm below DECIDES on a task whose hold (a merge
+        # request intake, a dispatch) was taken while they awaited.  It does
+        # not cover the awaits the arms make before they write: MARK_DONE's
+        # git probes and landing checks, RE_FILE's verified-green submit, and
+        # the revert's _orphan_has_commits, cleanup_worktree and get_status
+        # in _revert_in_progress_if_no_live_claimant.  A hold taken during
+        # those is not seen here.
+        if self._holds_task(tid):
+            return None
 
         # θ1's _RECOVERY table only maps ON_MAIN/GONE_WITH_MERGE_MARKER to
         # MARK_DONE for TaskStatus.IN_PROGRESS — it carries no row for a
@@ -6638,7 +7265,7 @@ class Harness:
                 ', '.join(str(ref.id) for ref in report.open_escalations) or '-',
             )
             try:
-                await self.scheduler.set_task_status(tid, 'blocked')
+                await self.scheduler.set_task_status(tid, TaskStatus.BLOCKED)
             except Exception:
                 # Fail-open, the shape used verbatim at every existing harness
                 # blocked-write: one refused conversion must never abort the
@@ -6660,6 +7287,39 @@ class Harness:
             return 'converted_to_blocked'
 
         if action == RecoveryAction.MARK_DONE_WITH_PROVENANCE:
+            # A branch never completes a deterministic task: docs/task-authoring.md §5 (task 13052).
+            # It takes the no-landing-evidence disposition, as a degenerate branch does below.
+            if task is not None and is_deterministic(task):
+                logger.warning(
+                    'Reconcile: task %s is deterministic (always_escalates=%s) and its '
+                    'branch %s has landed on main; not counting it as landing evidence — '
+                    "a deterministic task completes only through its runner or its gate's "
+                    "resolve, and a landed branch under a gate's id usually means a "
+                    'session named a fix branch after the gate',
+                    tid, metadata.get('always_escalates') is True, branch,
+                )
+                if status == 'in-progress':
+                    return await self._revert_in_progress_if_no_live_claimant(
+                        tid, mid_run=mid_run, metadata=metadata, status=status,
+                    )
+                return None
+            # BranchState docstring invariant (task_ground_truth.py): sha is
+            # always populated for ON_MAIN / GONE_WITH_MERGE_MARKER — the
+            # only variants that reach MARK_DONE_WITH_PROVENANCE. The one
+            # known way to reach sha=None is a TOCTOU in the git-archaeology
+            # fallback (_resolve_branch_state: the branch ref is deleted
+            # between the is_ancestor and resolve_branch_sha calls), so fail
+            # loud rather than judge no commit at all.
+            assert report.branch_state.sha is not None, (
+                f'BranchState invariant violated for task {tid}: kind='
+                f'{report.branch_state.kind!r} carries no sha'
+            )
+
+            # The live branch tip feeds both the degenerate veto below and
+            # the landing verdict's probe (diagnostic only), so it is
+            # resolved once, before a revert reaps the worktree.
+            branch_tip_sha = await self.git_ops.resolve_branch_sha(branch)
+
             # Degenerate-branch refinement (task 2243, W10-θ2; RESOLVER GAP
             # design decision): θ1's _RECOVERY table has no degenerate-branch
             # guard — a zero-commit branch (tip == branch_base_sha) that is
@@ -6667,13 +7327,22 @@ class Harness:
             # a genuinely merged branch. Extending θ1's resolver would mean
             # threading task metadata into _resolve_branch_state, undoing its
             # reviewed branch-state/task-row concurrency split — so this
-            # thin, sweep-side check downgrades the decision instead. Safe
-            # for journal hits: a genuinely merged branch is never
-            # degenerate, so this never fires for a real MergeProvenance
-            # journal row.
+            # thin, sweep-side check downgrades the decision instead. The
+            # warm-lane script judges a landed tip by its subject alone, so it
+            # can call a genuinely merged branch degenerate (reify 6828,
+            # uncited `amend:` tips). branch_tip_landed is the veto that still
+            # marks such a branch done; see its docstring. The landing it
+            # consults is BranchState.landing_sha, never a branch tip
+            # (orchestrator/src/orchestrator/task_ground_truth.py::BranchState.landing_sha).
             if (
                 await self._branch_is_degenerate(branch, metadata)
-                or await self.git_ops.warm_lane_ref_is_degenerate(tid)
+                or (
+                    await self.git_ops.warm_lane_ref_is_degenerate(tid)
+                    and not await branch_tip_landed(
+                        self.git_ops, branch, branch_tip_sha,
+                        landing_sha=report.branch_state.landing_sha,
+                    )
+                )
             ):
                 # A degenerate branch carries ZERO task work, so MARK_DONE
                 # would phantom-complete a task that never actually landed
@@ -6689,61 +7358,48 @@ class Harness:
                     )
                 return None
 
-            # BranchState docstring invariant (task_ground_truth.py): sha is
-            # always populated for ON_MAIN / GONE_WITH_MERGE_MARKER — the
-            # only variants that reach MARK_DONE_WITH_PROVENANCE. Guard it
-            # explicitly (review finding, task 2678 amendment): passing
-            # candidate_sha=None below would silently switch
-            # validate_landing_evidence from CANDIDATE to DISCOVERY mode
-            # instead of failing loudly on the violated invariant — a
-            # materially different code path (citation discovery + lineage
-            # against `branch`) than the effect-only check this call site
-            # intends. The one known way to reach sha=None is a TOCTOU in
-            # the git-archaeology fallback (_resolve_branch_state: the
-            # branch ref is deleted between the is_ancestor and
-            # resolve_branch_sha calls) — practically near-unreachable, so
-            # fail loud rather than silently degrade (project norm).
-            assert report.branch_state.sha is not None, (
-                f'BranchState invariant violated for task {tid}: kind='
-                f'{report.branch_state.kind!r} carries no sha'
-            )
-
             on_main = report.branch_state.kind == BranchStateKind.ON_MAIN
 
-            # FIX 1' effect-present refinement (task 2500/2678): a cited
-            # ON_MAIN commit or merge marker stays an ancestor of main
-            # forever — ancestry is immutable history — even after a LATER
-            # commit on main reverts exactly the paths it touched (the
-            # found_on_main post-hoc-revert blind spot; reify
-            # esc-5179-3/esc-5181-2). Sibling to the degenerate-branch
-            # refinement above: same downgrade shape, flip only on positive
-            # evidence. Delegates to the shared validate_landing_evidence
-            # helper (task 2678, INV-5) in CANDIDATE mode, applied
-            # UNIFORMLY to BOTH the on_main and marker sub-cases —
-            # attribution is already established by recovery_for's
-            # ground-truth report, so only the effect-present guard
-            # remains. Previously this check was gated on ``on_main`` only,
-            # so a branch-deleted merge marker whose effect had been
-            # reverted at current main HEAD skipped it entirely and was
-            # stamped done unconditionally (the task-1175 clobber,
-            # reproduced inside this sweep). No escalation on reject here
-            # (unlike the dispatch-gate marker/content-equivalence paths):
-            # the evidence is already ground-truth-attributed by
-            # recovery_for, and the existing revert-to-pending / leave-
-            # blocked recovery self-heals without a human (design decision,
-            # task 2678).
-            verdict = await validate_landing_evidence(
+            # The ground-truth report attributes the sha; the patch-id
+            # commit check judges that commit itself (non-empty, in main's
+            # history), uniformly for both sub-cases, refusing an empty
+            # marker (the task-1175 shape).  See the caller-enumeration doc's
+            # §7 (task 12742).  Every reject is recorded before any revert
+            # (task 4496).  A git_error that persists across sweeps is
+            # escalated on the task by the observe call below (see
+            # orchestrator/src/orchestrator/stranded_landing_git_error.py).
+            verdict = await validate_attributed_landing(
                 self.git_ops, tid, branch,
-                branch_tip_sha=None,
-                candidate_sha=report.branch_state.sha,
+                landing_sha=report.branch_state.sha,
+                branch_tip_sha=branch_tip_sha,
             )
-            if not verdict.accepted:
+            self._landing_rejects.observe(
+                verdict, event_store=self.event_store,
+                site=LandingRejectSite.reconcile_sweep,
+                task_id=tid, task_status=status,
+            )
+            self._stranded_landing_git_errors.observe(
+                verdict, task_id=tid, task_status=status,
+                escalation_queue=self._escalation_queue,
+            )
+            if verdict.reason == LandingReason.git_error:
+                # No claim either way, as for an 'errored' delivered-checks
+                # block below: no mark, no revert, retried next sweep, and
+                # escalated once it persists (stranded_landing_git_error.py).
                 logger.warning(
-                    'Reconcile: task %s %s evidence sha %s is an ancestor '
-                    'of main but its effect is not present at current HEAD '
-                    '(post-hoc revert) — not marking done',
+                    'Reconcile: task %s %s evidence sha %s could not be judged '
+                    '(git_error) — leaving it for the next sweep',
                     tid, 'ON_MAIN' if on_main else 'merge-marker',
                     report.branch_state.sha,
+                )
+                return None
+            if not verdict.accepted:
+                logger.warning(
+                    'Reconcile: task %s %s evidence sha %s rejected by the '
+                    'patch-id commit check (reason=%s) — not marking done '
+                    '(see the landing_evidence_rejected event)',
+                    tid, 'ON_MAIN' if on_main else 'merge-marker',
+                    report.branch_state.sha, verdict.reason,
                 )
                 if status == 'in-progress':
                     return await self._revert_in_progress_if_no_live_claimant(
@@ -6752,10 +7408,9 @@ class Harness:
                 return None
 
             # Delivered-capability ground-truth guard (task 2794, generalized
-            # by task 3057). Sibling to the effect-present refinement above
-            # (same downgrade shape): git attribution and the effect-present
-            # check prove a merge advanced main and that the cited commit's
-            # paths survive at HEAD — but NOT that THIS task's OWN declared
+            # by task 3057). Sibling to the landing commit check above (same
+            # downgrade shape): git attribution and that check prove a
+            # non-empty commit advanced main — but NOT that THIS task's OWN declared
             # capability (metadata.delivered_checks) is actually complete on
             # main. A journal row / citation / merge marker attributes a
             # landing; it does not certify the deliverable. So — AFTER all
@@ -6807,6 +7462,7 @@ class Harness:
                     if on_main
                     else 'reconcile: branch deleted but merge marker found on main'
                 )
+            note = found_on_main_note(note, verdict)
             reason = 'branch-already-on-main' if on_main else 'branch-deleted-marker-found'
             # task 2677: a prior sweep may have already had this exact
             # (task_id, reopen_at) rejected as done_evidence_stale — the
@@ -6870,7 +7526,7 @@ class Harness:
             #
             # Dispatch + dedup (task 2243, W10-θ2): action ==
             # RE_FILE_ESCALATION (recovery_for's row g) already means no live
-            # claimant (is_actively_held / db claimant / plan.lock) and no
+            # claimant on the row and no
             # escalation open at any level — both folded by the resolver in
             # place of the old in-sweep _escalation_events /
             # workflow_cancel_recent / get_by_task guards.  Once filed, the
@@ -6949,19 +7605,17 @@ class Harness:
                         )
                     return None
 
-                from escalation.models import Escalation
-
                 esc = Escalation(
                     id=self._escalation_queue.make_id(tid),
                     task_id=tid,
                     agent_role='harness-stranded-blocked-reaper',
                     severity='blocking',
                     category='stranded_blocked',
-                    summary=(
+                    summary=clip_summary(
                         f'Stranded blocked: task {tid} blocked with no open '
                         f'escalation and no active workflow — likely an orphaned '
                         f'recovery; needs re-pend or triage.'
-                    )[:200],
+                    ),
                     detail=(
                         f'Task {tid} is in status=blocked with no commit on '
                         f'main (no out-of-band merge), no pending escalation, '
@@ -7002,10 +7656,10 @@ class Harness:
         # that used to sit here indistinguishably.  What was removed is the
         # POLICY RE-DERIVATION (the `bool(report.open_escalations)` copy below,
         # now the resolver's own shared answer — E7/INV-5).  What stays, and
-        # why, is stated on each survivor: both are facts the `_RECOVERY` table
-        # structurally CANNOT express, not second opinions about its output.
+        # why, is stated on the survivor: a fact the `_RECOVERY` table
+        # structurally CANNOT express, not a second opinion about its output.
         #
-        # BELT AND BRACES #1 — a deploy phase the table deliberately leaves
+        # BELT AND BRACES — a deploy phase the table deliberately leaves
         # unmapped.  Deploy-phase-tracked in-progress tasks are never
         # auto-recovered by this generic reaper (review amendment, task 2243
         # W10-θ2 reviewer_comprehensive #2). θ1's _RECOVERY table (task_ground_truth.py)
@@ -7028,15 +7682,6 @@ class Harness:
         # task_kind != 'deterministic' exclusion on this path (unlike the
         # 'blocked' branch above).
         if report.deploy_phase is not None:
-            return None
-
-        # BELT AND BRACES #2 — the scheduler's IN-MEMORY dispatch bookkeeping,
-        # which no `TruthReport` field carries.  task 2243, W10-θ2 step-12:
-        # is_actively_held folds dispatched / module-lock held / recent
-        # workflow-cancel — unambiguous, and not something the applier below
-        # independently re-derives (that was the now-deleted driver-level
-        # guard's job). Trust it directly rather than falling through.
-        if self.scheduler.is_actively_held(tid):
             return None
 
         # THE VETO — and no longer a local re-derivation of it (task 3541,
@@ -7078,37 +7723,13 @@ class Harness:
                 )
             return None
 
-        # BELT AND BRACES #3 — R3, the applier-side fact `_shape` cannot
-        # carry.  `_shape` sees only `live_claimant is not None`; it cannot see
-        # that a PLAN_LOCK-sourced claimant proves nothing mid-run.
-        #
-        # A live claimant is a deliberate leave-alone (task 2243, W10-θ2
-        # step-16 — this blanket check replaces the applier's own owner_pid
-        # re-derivation, now retired), EXCEPT the R3 mid-run exception: a
-        # plan.lock's owner_pid is almost always the harness's OWN pid (it
-        # stamps the lock on behalf of whichever workflow it runs), so an
-        # alive owner_pid there proves nothing about whether that workflow
-        # is still running — is_actively_held (already checked above, and
-        # already False here) is the authoritative live signal mid-run, so a
-        # PLAN_LOCK-sourced claimant must still fall through to recovery
-        # mid-run (a workflow that exited without releasing the lock). A
-        # startup sweep (mid_run=False) has no such live-tracking fallback,
-        # so a fresh plan.lock is trusted at face value there. A DB- or
-        # in-memory-sourced claimant has no such false-positive mode and
-        # always leaves alone regardless of mid_run.
-        live_claimant = report.live_claimant
-        if live_claimant is not None:
-            plan_lock_mid_run_exception = (
-                mid_run and live_claimant.source == ClaimantSource.PLAN_LOCK
-            )
-            if not plan_lock_mid_run_exception:
-                return None
+        if report.live_claimant is not None:
+            return None
 
-        # 'in-progress', not on main, no live claimant (or the mid-run R3
-        # plan.lock exception above): revert to pending.  Shared with the
-        # is_ancestor==True degenerate-provisioning-branch guards above so a
-        # never-advanced branch (the 2992 strand) is recovered, not left to
-        # sit.
+        # 'in-progress', not on main, no live claimant: revert to pending.
+        # Shared with the is_ancestor==True degenerate-provisioning-branch
+        # guards above so a never-advanced branch (the 2992 strand) is
+        # recovered, not left to sit.
         return await self._revert_in_progress_if_no_live_claimant(
             tid, mid_run=mid_run, metadata=metadata, status=status,
         )
@@ -7151,16 +7772,12 @@ class Harness:
         whose DB claimant was fresh but whose plan.lock was stale or not
         visible cross-process, and reverted/un-claimed it out from under its
         own live owner. Task 2243 (W10-θ2) fixed this whole class by making
-        ``recovery_for``'s DB-claimant resolution (``_resolve_live_claimant``,
-        task_ground_truth.py:368-376) the primary cross-process liveness
-        signal, consulted BEFORE plan.lock — see the paragraph above. Guarded
-        by two regression pins so a future refactor cannot silently reorder
-        DB-claimant-vs-plan.lock precedence without tripping them:
-        ``test_task_ground_truth.py::TestDeriveTruthLiveClaimant::
-        test_fresh_db_claimant_precedes_stale_plan_lock`` (resolver-level)
-        and ``test_reconcile_stranded.py::TestReconcileStrandedInProgress::
-        test_stale_plan_lock_but_live_db_claimant_left_alone`` (sweep-level,
-        end-to-end through this function's caller).
+        ``recovery_for``'s DB-claimant resolution
+        (``task_ground_truth.py::TaskGroundTruth._resolve_live_claimant``) the
+        primary cross-process liveness signal; task 13140 made the row its
+        only signal. Pinned end-to-end through this function's caller by
+        ``test_reconcile_stranded.py::TestReconcileStrandedInProgress::
+        test_fresh_row_claimant_left_alone``.
 
         For warm tasks the real worktree is the assigned pool lane, not
         ``worktree_base/<tid>``.  ``_resolve_task_worktree`` handles both cases.
@@ -7287,7 +7904,7 @@ class Harness:
             )
             return None
         try:
-            await self.scheduler.clear_claim_then_set_status(tid, 'pending')
+            await self.scheduler.clear_claim_then_set_status(tid, TaskStatus.PENDING)
         except SetTaskStatusRejected as exc:
             if not exc.row_already_terminal:
                 raise
@@ -7424,7 +8041,8 @@ class Harness:
             # predates a later reopen_at, so completing the task now would
             # phantom-complete a stale claim (task 2677). Route to the
             # shared sink (dedupe-guarded born-at-L2) instead of the
-            # generic reconcile_persistent_rejection L1 escalation — this
+            # generic reconcile_persistent_rejection escalation
+            # (``_escalate_reconcile_failure``) — this
             # is NOT an unexpected persistence-layer contradiction, it is
             # the provenance-integrity gate doing its job.
             self._provenance_conflict_sink.record_from_rejection(
@@ -7457,19 +8075,17 @@ class Harness:
         tid: str,
         exc: SetTaskStatusRejected,
     ) -> None:
-        """Submit an L1 escalation for a persistent reconcile failure.
+        """File an L0 for a reconcile-sweep recovery write the persistence layer refused.
 
-        Fired directly on every recovery-write rejection the reconcile sweep
-        observes for *tid* — a mark-done on landing evidence or the pending
-        revert of a stranded task (task 2243, W10-θ2 step-14 — the per-tid
-        strike counter and its ``MAX_RECONCILE_FAILURES`` threshold gate are
-        retired): the persistence layer refusing the sweep's recovery is
-        L1-worthy on its own without waiting for a run of consecutive sweeps
-        to confirm it.
+        Fires on every refused write the sweep observes for *tid* — a
+        mark-done on landing evidence, or the pending revert of a stranded
+        task — with no dedup of its own; task 2243 retired the per-tid strike
+        counter.  Level 0 is deliberate: the orphan L0 reaper promotes the
+        first aged record to one L1 and dismisses later ones as covered.
+        See orchestrator/tests/test_harness_escalation_filing_identity.py::TestReconcileFailureReachesL1ThroughTheReaper.
         """
         if not self._escalation_queue:
             return
-        from escalation.models import Escalation
 
         esc = Escalation(
             id=self._escalation_queue.make_id(tid),
@@ -7477,10 +8093,10 @@ class Harness:
             agent_role='harness-reconcile',
             severity='blocking',
             category='reconcile_persistent_rejection',
-            summary=(
+            summary=clip_summary(
                 f'Reconcile sweep write refused for task {tid}: '
                 f'{exc.attempted_transition}'
-            )[:200],
+            ),
             detail=(
                 f'Reconcile sweep write for task {tid} was refused by '
                 f'fused-memory.\n\n'
@@ -7493,6 +8109,7 @@ class Harness:
                 f'name the gate that refused it. Manual investigation required.'
             ),
             suggested_action='investigate_persistence_layer_rejection',
+            level=0,
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
         self._escalation_queue.submit(esc)
@@ -7508,9 +8125,12 @@ class Harness:
         target_status: str,
         exc: BaseException,
         *,
-        resolved_by: str | None,
+        resolution_source: str,
     ) -> None:
         """Surface a refused cascade resume write instead of swallowing it (INV-4).
+
+        *resolution_source* says who closed the resolving escalation, as
+        :meth:`_resolution_source` words it; it is prose, not a resolver value.
 
         ``_cascade_unblock_member`` runs fire-and-forget after an escalation
         RESOLVES.  If its status write is refused and we only log, the outcome
@@ -7568,8 +8188,6 @@ class Harness:
                 )
                 return
 
-            from escalation.models import Escalation  # noqa: PLC0415
-
             error_code = getattr(exc, 'error_code', type(exc).__name__)
             raw = getattr(exc, 'raw', str(exc))
             esc = Escalation(
@@ -7579,16 +8197,16 @@ class Harness:
                 severity='blocking',
                 level=1,
                 category=EscalationCategory.CASCADE_STATUS_REJECTION,
-                summary=(
+                summary=clip_summary(
                     f'Cascade resume failed to set task {task_id} to '
                     f'{target_status!r}'
-                )[:200],
+                ),
                 detail=(
                     f'set_task_status({task_id!r}, {target_status!r}) was refused '
                     f'while resuming the task after an escalation resolved.\n\n'
                     f'error_code: {error_code}\n'
                     f'raw: {raw}\n'
-                    f'resolved_by: {resolved_by}\n\n'
+                    f'resolution source: {resolution_source}\n\n'
                     f'The resolving escalation is already closed, so NOTHING WILL '
                     f'RETRY this write — the task is left in whatever status it '
                     f'held and will not be dispatched. Manual investigation '
@@ -7682,6 +8300,13 @@ class Harness:
     _ARCHIVAL_STORM_SENTINEL: str = '__transcript_archival_storm__'
     _ARCHIVAL_STORM_ROLE: str = 'orchestrator-transcript-archival-storm'
 
+    # The EWA trip record and its streak cap (task 4687).  DEDICATED, never
+    # __scheduler__: resolving a __scheduler__ L1 auto-resumes whatever pause
+    # is held, and that sentinel's unscoped dedup would swallow real pause L1s.
+    _EWA_RATE_SENTINEL: str = '__ewa_rate__'
+    _EWA_RATE_STREAK_SENTINEL: str = '__ewa_rate_streak__'
+    _EWA_RATE_CATEGORY: str = 'ewa_rate_exceeded'
+
     # Synthetic task_id + agent_role for the recovered-config-dir ambiguity L1
     # (task 3620, INV-4).  DEDICATED, not shared with any sentinel above: a
     # shared sentinel lets a reap of one queue's resolved escalation close the
@@ -7774,7 +8399,6 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._ARCHIVAL_STORM_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation  # noqa: PLC0415
             ta = self.config.transcript_archive
             archive_root = Path(self.config.project_root) / ta.root
             labels = list(summary.get('labels') or ())
@@ -7793,13 +8417,13 @@ class Harness:
                 agent_role=self._ARCHIVAL_STORM_ROLE,
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     f'Transcript archival failing in bursts — '
                     f'{summary.get("count")} failures in '
                     f'{summary.get("window_seconds")}s (threshold '
                     f'{summary.get("threshold")}); transcripts are being held '
                     f'undeleted and --resume coverage is eroding'
-                )[:200],
+                ),
                 detail=(
                     f'{summary.get("count")} per-file transcript-archive '
                     f'failures occurred within '
@@ -7872,7 +8496,6 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._CONFIG_DIR_AMBIGUOUS_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation  # noqa: PLC0415
             shown = found[:20]
             more = len(found) - len(shown)
             candidates = '\n'.join(f'  - {p}' for p in shown)
@@ -7885,11 +8508,11 @@ class Harness:
                 agent_role=self._CONFIG_DIR_AMBIGUOUS_ROLE,
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     f'Recovered session for task {key} cannot be corroborated: '
                     f'{expected.parent} holds {len(found)} config dir(s) but '
                     f'not {expected.name} — the resume is lost'
-                )[:200],
+                ),
                 detail=(
                     f'Crash recovery adopted an agent session for task {key} '
                     f'(session_id={session_id}) from the surviving worktree '
@@ -7973,18 +8596,17 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._POOL_STORAGE_ABSENT_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation  # noqa: PLC0415
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._POOL_STORAGE_ABSENT_SENTINEL),
                 task_id=self._POOL_STORAGE_ABSENT_SENTINEL,
                 agent_role=self._POOL_STORAGE_ABSENT_ROLE,
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     'Pool storage absent — worktree_base exists but the '
                     '.pool-root sentinel is missing (suspected unmounted '
                     'mount); destructive worktree sweeps are suppressed'
-                )[:200],
+                ),
                 detail=(
                     'GitOps.pool_storage_present() returned False: '
                     'worktree_base exists on disk but its `.pool-root` '
@@ -8073,7 +8695,7 @@ class Harness:
         run being ended, and clearing it would leave the L1 able to report
         only zero.
         """
-        self._session_resume_fallback_streak = 0
+        self._session_resume_failures.clear(None)
         self._last_session_resume_fallback_at = None
         self._eligible_but_failed_resumes.clear()
 
@@ -8103,7 +8725,7 @@ class Harness:
         """
         try:
             self._session_resume_survivals += 1
-            interrupted = self._session_resume_fallback_streak
+            interrupted = self._session_resume_failures.value(None)
             self._retire_session_resume_run()
             if interrupted:
                 # Only when a run was actually in progress: a survival on an
@@ -8166,11 +8788,8 @@ class Harness:
             # The stamp is refreshed ONLY here, by a genuine feeder.
             self._eligible_but_failed_resumes.append(report)
             self._last_session_resume_fallback_at = now
-            self._session_resume_fallback_streak += 1
-            if (
-                self._session_resume_fallback_streak
-                >= self.config.session_resume.fallback_storm_threshold
-            ):
+            count = self._session_resume_failures.bump(None)
+            if count >= self.config.session_resume.fallback_storm_threshold:
                 self._file_session_resume_storm_escalation()
         except Exception:
             logger.warning(
@@ -8199,7 +8818,7 @@ class Harness:
     def _file_session_resume_storm_escalation(self) -> None:
         """File an L1 when eligible-but-FAILED resumes storm (task γ/ε, INV-4).
 
-        Called once ``_session_resume_fallback_streak`` reaches
+        Called on each genuine failure once ``_session_resume_failures`` reaches
         ``session_resume.fallback_storm_threshold``. A single isolated failure
         never trips this — only a RUN does, which is the signature of
         SYSTEMATIC breakage. Only UNEXPLAINED failures feed the streak: every
@@ -8227,7 +8846,6 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._SESSION_RESUME_STORM_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation  # noqa: PLC0415
             threshold = self.config.session_resume.fallback_storm_threshold
             rendered = '\n'.join(
                 self._render_resume_failure(failure)
@@ -8239,11 +8857,11 @@ class Harness:
                 agent_role=self._SESSION_RESUME_STORM_ROLE,
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     'Session-resume storm — '
                     f'{threshold}+ eligible-but-FAILED resumes in a row; '
                     'resume degraded to fresh dispatch for all'
-                )[:200],
+                ),
                 detail=(
                     f'{threshold} or more armed session resumes failed in a '
                     'chained run — each within '
@@ -8331,6 +8949,7 @@ class Harness:
                     esc.id,
                     'auto-resolved: pool storage is present again',
                     resolved_by=self._POOL_STORAGE_ABSENT_ROLE,
+                    resolution_class='benign',
                 )
                 logger.info(
                     'Pool-storage-absent: auto-resolved escalation %s', esc.id,
@@ -8345,9 +8964,13 @@ class Harness:
     def _file_scheduler_pause_escalation(self, reason: str) -> None:
         """File an L1 escalation when scheduler dispatch is paused.
 
-        Covers every pause path — park-stop, cost-ceiling (1323), EWA digest
-        (1327), watcher-crashloop — because all route through
-        ``pause_scheduler``.  Deduped by ``has_open_l1`` so a restored pause
+        Covers every automatic halt that files through ``pause_scheduler``, the
+        orch-wide cost ceiling (task 1323); the watcher cost ceiling suspends the
+        watcher supervisor and never pauses dispatch (task 14413).  The park-stop
+        and EWA trips never halt and
+        file their own records through ``_file_trip_escalation``; a watcher-guard
+        trip never halts either and files the born-at-L2 watcher-outage
+        escalation (``_file_watcher_outage_l2``, task 6473).  Deduped by ``has_open_l1`` so a restored pause
         re-filing (or a second sibling trip) does not stack duplicate L1s: the
         operator sees exactly one open scheduler-pause escalation at a time.
 
@@ -8359,22 +8982,23 @@ class Harness:
         try:
             if self._escalation_queue.has_open_l1(self._SCHEDULER_PAUSE_SENTINEL):
                 return                         # dedup: one open L1 at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._SCHEDULER_PAUSE_SENTINEL),
                 task_id=self._SCHEDULER_PAUSE_SENTINEL,
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category=self._SCHEDULER_PAUSE_CATEGORY,
-                summary=(f'Scheduler paused — dispatch halted: {reason}')[:200],
+                summary=clip_summary(f'Scheduler paused — dispatch halted: {reason}'),
                 detail=(
                     'The orchestrator scheduler is paused and will dispatch no '
                     'new tasks until a human resolves this.\n\n'
                     f'Reason: {reason}\n\n'
                     'The process stays alive and idles; the escalation MCP server '
                     'remains reachable. Investigate why work was parked, then '
-                    'resolve this escalation / call resume_scheduler() to resume '
-                    'dispatch in-process (no restart needed).'
+                    'resolve this escalation to release the automatic holds '
+                    f'({_released_by_pause_escalation_names()}) in-process (no '
+                    'restart needed). An operator hold is released only by '
+                    "resume_scheduler with pause_class='operator'."
                 ),
                 suggested_action='investigate_and_resume_scheduler',
                 level=1,
@@ -8384,6 +9008,112 @@ class Harness:
             logger.warning('Filed L1 scheduler-pause escalation %s', esc.id)
         except Exception:
             logger.warning('Failed to file scheduler-pause escalation', exc_info=True)
+
+    def _file_trip_escalation(
+        self,
+        gate: TripEscalationGate,
+        *,
+        label: str,
+        streak_threshold: int,
+        window_seconds: float,
+        build: Callable[[EscalationQueue, TripVerdict, str], Escalation],
+    ) -> None:
+        """File a non-halting trip's level-1 record, or nothing when *gate* suppresses it.
+
+        Synchronous, with no await, so the gate's check and the submit are
+        atomic on the loop.  Best-effort: a reporting failure is logged.
+        """
+        queue = self._escalation_queue
+        if queue is None:
+            return
+        try:
+            verdict = gate.judge(
+                queue, streak_threshold=streak_threshold, window_seconds=window_seconds,
+            )
+            task_id = verdict.task_id
+            if task_id is None:
+                return
+            esc_id = queue.submit(build(queue, verdict, task_id))
+            logger.warning(
+                'Filed %s %s escalation %s; dispatch continues',
+                label, verdict.filing, esc_id,
+            )
+        except Exception:
+            logger.warning('Failed to file the %s escalation', label, exc_info=True)
+
+    def _escalate_ewa_rate_trip(self, facts: EwaRateTripFacts) -> None:
+        self._file_trip_escalation(
+            self._ewa_rate_trip_gate,
+            label='EWA rate',
+            streak_threshold=self.config.digest_ewa_streak_threshold,
+            window_seconds=self.config.digest_ewa_streak_window_secs,
+            build=lambda queue, verdict, task_id: self._ewa_rate_escalation(
+                queue, verdict, task_id, facts,
+            ),
+        )
+
+    def _escalate_park_stop_trip(self, facts: ParkStopTripFacts) -> None:
+        self._file_trip_escalation(
+            self._park_stop_trip_gate,
+            label='park-stop',
+            streak_threshold=self.config.park_stop_streak_threshold,
+            window_seconds=self.config.park_stop_streak_window_secs,
+            build=lambda queue, verdict, task_id: park_stop_escalation(
+                escalation_id=queue.make_id(task_id),
+                verdict=verdict,
+                facts=facts,
+                filing_claimant_run_id=self._filing_claimant_run_id,
+            ),
+        )
+
+    def _ewa_rate_escalation(
+        self,
+        queue: EscalationQueue,
+        verdict: TripVerdict,
+        task_id: str,
+        facts: EwaRateTripFacts,
+    ) -> Escalation:
+        streak = verdict.filing is TripFiling.STREAK
+        summary = _ewa_rate_trip_summary(facts)
+        share = facts['dominant_category']
+        detail = [
+            'The EWA of escalation submissions per done run reached its '
+            'threshold. Dispatch was NOT paused: the EWA no longer halts '
+            '(plans/scheduler-pause-halt-retirement-prd.md decision 1).',
+            '',
+            f"EWA: {facts['ewa']:.4f} (threshold {facts['threshold']:g})",
+            f"Step ratio: {facts['ratio']:.4f} = {facts['submissions_in_step']} "
+            f"submissions / max({facts['dones_in_window']} done runs, 1)",
+            f"Window: {facts['window_secs']:.0f}s",
+            'Dominant category: '
+            + ('none (empty window)' if share is None
+               else str(digest_mod.CategoryShare.from_facts(share))),
+        ]
+        if streak:
+            detail += [
+                '',
+                f'{verdict.suppressed_in_window} further trips inside the streak '
+                f'window were suppressed while the first {self._EWA_RATE_SENTINEL} '
+                'record stayed open: the trips kept coming.',
+            ]
+        detail += [
+            '',
+            'Resolving this record changes nothing about dispatch. Triage the '
+            'dominant category via get_pending_escalations.',
+        ]
+        return Escalation(
+            id=queue.make_id(task_id),
+            task_id=task_id,
+            agent_role=digest_mod.EWA_RATE_TRIP_ROLE,
+            severity='blocking',
+            category=self._EWA_RATE_CATEGORY,
+            summary=clip_summary(f'streak: {summary}' if streak else summary),
+            detail='\n'.join(detail),
+            suggested_action='triage_escalation_storm',
+            level=1,
+            ewa_rate_trip=facts,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
     async def _block_and_escalate_external_dep(
         self,
@@ -8397,66 +9127,14 @@ class Harness:
 
         Wired as ``on_external_dep_block`` in the ``SchedulerCallbacks`` bundle
         passed to the Scheduler constructor, alongside ``on_park_stop_trip``.
-
-        Sets the task to ``blocked`` via ``scheduler.set_task_status`` and
-        submits a level-1 ``Escalation`` to the queue.  Deduped by
-        ``has_open_l1`` so repeated ticks for the same task do not stack
-        duplicate escalations.  No-ops gracefully when no escalation queue is
-        attached (bare-Harness unit tests stay green).
+        Blocks and files through ``_block_and_file_dispatch_gate_l1``.  Since
+        task 7170 the dedupe is scoped to the *category* the scheduler chose,
+        so its infra_issue filing (resolver degraded) and its
+        dependency_discovered filings (cancelled / unresolved) no longer hide
+        each other.
         """
-        # Set task to blocked regardless of queue state — the queue is only for
-        # human notification; the gate stays closed via the external-dep cache.
-        # Wrapped in try/except so a transient set_task_status failure (e.g.
-        # fused-memory temporarily unavailable) does not prevent the L1 escalation
-        # from being filed; the human must still be notified even if the status
-        # write failed so they can intervene and set it manually.
-        try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
-        except Exception:
-            logger.warning(
-                'External dep block for task %s — set_task_status raised; '
-                'will still attempt to file escalation',
-                task_id,
-                exc_info=True,
-            )
-
-        if not self._escalation_queue:
-            logger.warning(
-                'External dep block for task %s — no escalation queue, skipping L1 file',
-                task_id,
-            )
-            return
-
-        if self._escalation_queue.has_open_l1(task_id):
-            # Log at WARNING: the pre-existing L1 may be for an unrelated cause
-            # (e.g. an infra escalation), so the external-dep block reason could
-            # be masked.  The warning makes the suppression observable.
-            logger.warning(
-                'External dep block for task %s — open L1 already exists, suppressing '
-                'duplicate; pre-existing L1 may be for an unrelated cause',
-                task_id,
-            )
-            return
-
-        from escalation.models import Escalation
-
-        esc = Escalation(
-            id=self._escalation_queue.make_id(task_id),
-            task_id=task_id,
-            agent_role='orchestrator-scheduler',
-            severity='blocking',
-            category=category,
-            summary=summary[:200],
-            detail=detail,
-            suggested_action='manual_intervention',
-            level=1,
-            filing_claimant_run_id=self._filing_claimant_run_id,
-        )
-        self._escalation_queue.submit(esc)
-        logger.warning(
-            'Filed L1 external-dep escalation %s for task %s',
-            esc.id,
-            task_id,
+        await self._block_and_file_dispatch_gate_l1(
+            task_id, category=category, summary=summary, detail=detail,
         )
 
     # ── task 3500: authoring-defect diagnosis for a failed delivered check ──
@@ -8524,8 +9202,8 @@ class Harness:
 
         Wired as ``on_delivered_check_block`` in the ``SchedulerCallbacks``
         bundle passed to the Scheduler constructor, alongside
-        ``on_external_dep_block``. Structurally mirrors
-        ``_block_and_escalate_external_dep`` but files with
+        ``on_external_dep_block``. Mirrors the dispatch-gate policy in
+        ``_block_and_file_dispatch_gate_l1`` but files with
         ``severity='critical'`` and ``level=2`` explicitly — combined with
         ``agent_role='orchestrator-scheduler'`` (a harness-sentinel role,
         ``escalation/server.py`` ``_is_harness_sentinel_role``), the record
@@ -8562,7 +9240,7 @@ class Harness:
         # Set task to blocked regardless of queue state — the queue is only for
         # human notification; the gate stays closed via the delivered-check cache.
         try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
+            await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
         except Exception:
             logger.warning(
                 'Delivered-check block for task %s — set_task_status raised; '
@@ -8643,10 +9321,8 @@ class Harness:
             agent_role='orchestrator-scheduler',
             severity='critical',
             category=category,
-            # `summary` is deliberately UNTOUCHED: it is truncated to 200
-            # chars and existing e2e tests assert its contents, so the
-            # diagnosis and the owner block are additive to `detail` alone.
-            summary=summary[:200],
+            # The diagnosis and the owner block are additive to `detail` alone.
+            summary=clip_summary(summary),
             detail=detail,
             suggested_action='manual_intervention',
             level=2,
@@ -8705,15 +9381,13 @@ class Harness:
             )
             return
 
-        from escalation.models import Escalation
-
         esc = Escalation(
             id=self._escalation_queue.make_id(task_id),
             task_id=task_id,
             agent_role=STARVATION_WATCHDOG_ROLE,
             severity='info',
             category='risk_identified',
-            summary=summary[:200],
+            summary=clip_summary(summary),
             detail=detail,
             suggested_action='manual_investigation',
             level=level,
@@ -8790,10 +9464,12 @@ class Harness:
         open notice already exists (pending, level=0, this role), this is a
         no-op.  Best-effort: any submit failure is swallowed and logged.
 
-        **Routing note:** ``severity='info', level=0``.  Level-0 INFO is
-        surfaced via the steward's pending-escalation view and external
-        monitors/dashboards/webhooks; it does NOT auto-promote and does NOT
-        additionally halt the scheduler (the watchdog's own latch already did).
+        **Routing note:** ``severity='info', level=0``, against a sentinel
+        task no steward serves; ``_WARM_BASE_HARD_DOWN_ROLE`` is listed in
+        ``escalation.classify.INFO_L0_MECHANICAL_ROLES``.  Filing it never
+        halts the scheduler; the watchdog's own latch already halted dispatch.
+        How the orphan reaper routes it:
+        orchestrator/tests/test_info_l0_router_harness.py::TestHarnessSentinelNoticesAreRoutedNotLeftPending.
         """
         if not self._escalation_queue:
             return
@@ -8807,14 +9483,13 @@ class Harness:
             ]
             if existing:
                 return  # dedup: one open notice at a time
-            from escalation.models import Escalation  # noqa: PLC0415
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._WARM_BASE_HARD_DOWN_SENTINEL),
                 task_id=self._WARM_BASE_HARD_DOWN_SENTINEL,
                 agent_role=self._WARM_BASE_HARD_DOWN_ROLE,
                 severity='info',
                 category='infra_issue',
-                summary=summary[:200],
+                summary=clip_summary(summary),
                 detail=detail,
                 suggested_action='Run reify/scripts/ensure-warm-base.sh',
                 level=0,
@@ -8857,14 +9532,13 @@ class Harness:
             ]
             if existing:
                 return  # dedup: one open L2 at a time
-            from escalation.models import Escalation  # noqa: PLC0415
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._WARM_BASE_HARD_DOWN_SENTINEL),
                 task_id=self._WARM_BASE_HARD_DOWN_SENTINEL,
                 agent_role=self._WARM_BASE_HARD_DOWN_ROLE,
                 severity='critical',
                 category='infra_issue',
-                summary=summary[:200],
+                summary=clip_summary(summary),
                 detail=detail,
                 suggested_action='Run reify/scripts/ensure-warm-base.sh',
                 level=2,
@@ -8908,6 +9582,7 @@ class Harness:
                     esc.id,
                     'auto-resolved: warm-lane base is healthy again',
                     resolved_by=self._WARM_BASE_HARD_DOWN_ROLE,
+                    resolution_class='benign',
                 )
                 logger.info(
                     'Warm-base hard-down: auto-resolved escalation %s', esc.id,
@@ -8923,7 +9598,7 @@ class Harness:
     def _file_no_landings_info_escalation(self, trip: BreakerTrip) -> None:
         """File a non-blocking INFO escalation for the no-landings circuit-breaker.
 
-        Mirrors ``_file_starvation_info`` (pure operator-signal INFO, level=0)
+        Mirrors ``_file_starvation_info`` (pure operator-signal INFO)
         and uses the ``_NO_LANDINGS_SENTINEL`` sentinel task_id (mirroring
         ``_SCHEDULER_PAUSE_SENTINEL``) so the escalation is global / not tied
         to a specific task.
@@ -8932,12 +9607,14 @@ class Harness:
         agent_role=``orchestrator-no-landings-breaker``), this is a no-op.
         Best-effort: any submit failure is swallowed and logged.
 
-        **Routing note:** ``severity='info', level=0``.  Level-0 INFO is
-        surfaced via the steward's pending-escalation view and external monitors/
-        dashboards/webhooks.  Does NOT auto-promote and does NOT additionally
-        halt the scheduler (``force_halt_scheduler`` already handles the halt;
-        ``file_escalation=False`` was passed there to avoid the auto-watcher
-        resolving the scheduler-pause L1 and silently undoing the halt).
+        **Routing note:** ``severity='info', level=0``, against a sentinel
+        task no steward serves; ``orchestrator-no-landings-breaker`` is listed
+        in ``escalation.classify.INFO_L0_MECHANICAL_ROLES``.  Filing it never
+        halts the scheduler (``force_halt_scheduler`` already handles the
+        halt; ``file_escalation=False`` was passed there to avoid the
+        auto-watcher resolving the scheduler-pause L1 and silently undoing
+        the halt).  How the orphan reaper routes it:
+        orchestrator/tests/test_info_l0_router_harness.py::TestHarnessSentinelNoticesAreRoutedNotLeftPending.
         """
         if not self._escalation_queue:
             return
@@ -8951,18 +9628,17 @@ class Harness:
             ]
             if existing:
                 return  # dedup: one open INFO at a time
-            from escalation.models import Escalation  # noqa: PLC0415
             esc = Escalation(
                 id=self._escalation_queue.make_id(self._NO_LANDINGS_SENTINEL),
                 task_id=self._NO_LANDINGS_SENTINEL,
                 agent_role='orchestrator-no-landings-breaker',
                 severity='info',
                 category='risk_identified',
-                summary=(
+                summary=clip_summary(
                     f'No-landings circuit-breaker tripped: '
                     f'{trip.window_samples} samples, 0 landings, '
                     f'disk {trip.free_start:,}→{trip.free_end:,} bytes'
-                )[:200],
+                ),
                 detail=(
                     'The merge-queue no-landings circuit-breaker detected a '
                     'potential churn spiral and has halted scheduler dispatch.\n\n'
@@ -8977,7 +9653,8 @@ class Harness:
                     f'= {self._no_landings_breaker.disk_free_floor_bytes // (1024**3)} GiB).  '
                     'Anti-flap: after auto-resume a fresh full window of flat+falling '
                     'samples is required to re-trip.\n\n'
-                    'force_resume_scheduler() remains the manual override if neither '
+                    "force_resume_scheduler(pause_class='no_landings') remains the "
+                    'manual override if neither '
                     'condition fires (e.g. disk is recovering slowly but has not yet '
                     'crossed the floor, and no new landings are occurring).'
                 ),
@@ -9028,6 +9705,7 @@ class Harness:
                     esc.id,
                     resolution_reason,
                     resolved_by='orchestrator-no-landings-breaker',
+                    resolution_class='benign',
                 )
                 logger.info(
                     'No-landings breaker: auto-resolved INFO escalation %s', esc.id
@@ -9047,8 +9725,9 @@ class Harness:
 
         * ``action='halt'``:  ``force_halt_scheduler(reason,
           PauseClass.NO_LANDINGS)`` + ``_file_no_landings_info_escalation(trip)``
-        * ``action='resume'``: ``force_resume_scheduler(reason)`` +
-          ``_resolve_no_landings_info_escalation(trip)``
+        * ``action='resume'``: ``force_resume_scheduler(reason,
+          PauseClass.NO_LANDINGS)`` + ``_resolve_no_landings_info_escalation(trip)``,
+          which releases only the breaker's own hold
 
         No-op when ``_merge_worker`` is None (bare harness / unit tests).
         Fail-open on ``OSError`` from ``shutil.disk_usage`` so a transient
@@ -9056,9 +9735,9 @@ class Harness:
         Mirrors ``_run_main_tip_sweep`` as the single-pass testable entry point.
 
         **Reconciliation (suggestion 2):** if the breaker thinks it is tripped
-        but the scheduler is no longer paused (an operator or another path
-        resumed it externally), the breaker is reset so it re-arms trip
-        detection rather than silently stopping guard.
+        but its NO_LANDINGS hold is gone (an operator or another path released
+        it, whatever other holds remain), the breaker is reset so it re-arms
+        trip detection rather than silently stopping guard.
 
         **Idle-queue guard (suggestion 3):** when the merge queue is confirmed
         empty (``snapshot['depth'] == 0``) and the breaker is not already
@@ -9067,7 +9746,7 @@ class Harness:
         The key defaults to 1 (active) when absent, preserving backward
         compatibility with test mocks that omit ``'depth'``.
         """
-        import shutil as _shutil  # noqa: PLC0415
+        import shutil as _shutil
 
         if self._merge_worker is None:
             return
@@ -9080,14 +9759,16 @@ class Harness:
 
         landings_total: int = metrics['landings_total']
 
-        # Reconcile breaker state with actual scheduler state.  If something
-        # outside the breaker (operator call, another auto-resume path) un-paused
-        # the scheduler while the breaker still thinks it is tripped, the breaker
-        # would silently stop evaluating trip conditions.  Detect and reset it so
-        # guard re-arms for the next full window.
-        if self._no_landings_breaker.is_tripped and not self.scheduler.is_paused:
+        # Reconcile breaker state with its own hold.  If something outside the
+        # breaker released NO_LANDINGS while the breaker still thinks it is
+        # tripped, the breaker would silently stop evaluating trip conditions.
+        # Detect and reset it so guard re-arms for the next full window.
+        if (
+            self._no_landings_breaker.is_tripped
+            and PauseClass.NO_LANDINGS not in self.scheduler.active_holds
+        ):
             logger.info(
-                'No-landings breaker: scheduler was externally resumed — re-arming'
+                'No-landings breaker: its hold was externally released — re-arming'
             )
             self._no_landings_breaker.reset()
             self._resolve_no_landings_info_escalation()  # best-effort cleanup
@@ -9166,7 +9847,9 @@ class Harness:
             )
             self._file_no_landings_info_escalation(trip)
         elif trip.action == 'resume':
-            await self.force_resume_scheduler(reason=trip.reason)
+            await self.force_resume_scheduler(
+                reason=trip.reason, pause_class=PauseClass.NO_LANDINGS,
+            )
             self._resolve_no_landings_info_escalation(trip)
 
     # ------------------------------------------------------------------
@@ -9177,15 +9860,16 @@ class Harness:
         """Invoke the warm-lane GC reclaim helper once (single cadence tick).
 
         Delegates unconditionally to ``git_ops._run_warm_lane_gc_reclaim()``,
-        which is already fail-soft: rc 127 when the script is absent (no-op),
-        non-zero on script error (logged at WARNING inside the helper), and
-        never raises.  This method therefore also never raises.
+        which is already fail-soft: rc 127 when no reclaim ran, non-zero on
+        script error (logged at WARNING inside the helper), and never raises.
+        This method therefore also never raises.
 
-        Logging is tiered to avoid noise on hosts where gc.sh is absent
-        (rc=127 is the expected no-op case on ~144 ticks/day with the 600s
-        default):
-          * rc==0   → INFO  (actual reclaim ran)
-          * rc==127 → DEBUG (script absent — expected no-op)
+        Logging is tiered against what git_ops already logs for the pass:
+          * rc==0   → DEBUG, because git_ops' preceding line reports the pass:
+            the INFO ``reclaim pass`` record, or an "uncounted" WARNING
+          * rc==127 → INFO, cause-free; git_ops' preceding line names the
+            cause: a lease deferral at INFO; a pool refusal, script not found
+            (naming both candidates) or unexpected error at WARNING
           * other   → WARNING (unexpected non-zero)
 
         Also folds in the interactive-worktree (``_iact-*``) crash-safety
@@ -9198,9 +9882,15 @@ class Harness:
         """
         rc = await self.git_ops._run_warm_lane_gc_reclaim()
         if rc == 0:
-            logger.info('Warm-lane GC reclaim pass: reclaimed (rc=0)')
+            logger.debug(
+                'Warm-lane GC reclaim pass: script exited 0 (see the preceding '
+                '_run_warm_lane_gc_reclaim line)',
+            )
         elif rc == 127:
-            logger.debug('Warm-lane GC reclaim pass: script absent, no-op (rc=127)')
+            logger.info(
+                'Warm-lane GC reclaim pass: no reclaim ran this tick (rc=127) — '
+                'the preceding _run_warm_lane_gc_reclaim line names the cause',
+            )
         else:
             logger.warning('Warm-lane GC reclaim pass: non-zero rc=%d', rc)
         await self._run_interactive_worktree_reaper_pass()
@@ -9275,35 +9965,34 @@ class Harness:
     # task 2829 (companion to reify enabling verify_use_cgroup_scope)
     # ------------------------------------------------------------------
 
-    async def _run_leftover_verify_scope_reaper_pass(self) -> None:
+    async def _run_leftover_verify_scope_reaper_pass(
+        self, incarnation_start: IncarnationStart,
+    ) -> VerifyScopeReapReport | None:
         """Sweep THIS project's leftover ``df-verify-{tag}-*.scope`` verify
-        scopes once at startup (crash recovery).
+        scopes once at startup (crash recovery). A leftover is a scope that
+        became active before *incarnation_start*; startup services may already
+        run verifies of their own by now, and those are spared (task 3501).
 
-        Companion to reify flipping ``verify_use_cgroup_scope: true``: a
-        crash/SIGKILL of a prior incarnation can strand a transient verify
-        scope whose cgroup subtree (bash → cargo → rustc) keeps running.
-        Delegates unconditionally to the fail-soft
-        ``verify.reap_leftover_verify_scopes(project_root)``, which enumerates
-        ONLY this project's TAG-SCOPED scopes (cross-project safety in the
-        shared per-user ``systemctl --user`` session) and reaps each via
-        ``_kill_cgroup_scope``.
-
-        Logs one INFO line naming each reaped unit plus a summary INFO line
-        with the count when at least one was reaped; logs at DEBUG when none,
-        to avoid boot-log noise. Wrapped in a belt-and-suspenders try/except
-        logging a bounded ``logger.error`` (NOT ``logger.exception``, matching
-        the interactive reaper's bounded-log rationale) so a systemd/reaper
-        fault can never break the startup sequence that calls this directly.
-
-        Called once unconditionally at ``run()`` startup, adjacent to the
-        interactive-worktree reaper, before the first dispatch.
+        Returns ``verify.reap_leftover_verify_scopes``'s report, or None if the
+        reaper raised. That function logs its own failures (a failed
+        enumeration, a survivor, an unconfirmed reap, an undated scope) at
+        WARNING; this pass logs each confirmed reap and the spared scopes at
+        INFO, and nothing above DEBUG when there are none.
+        A raise is caught and logged as a bounded ``logger.error`` so a
+        reaper fault never breaks startup.
         """
-        from orchestrator import verify as verify_mod  # noqa: PLC0415
-
         try:
-            reaped = await verify_mod.reap_leftover_verify_scopes(
-                self.config.project_root,
+            report = await verify_mod.reap_leftover_verify_scopes(
+                self.config.project_root, incarnation_start,
             )
+            if report.spared:
+                logger.info(
+                    'Verify-scope reaper: spared %d scope(s) started by this '
+                    'incarnation: %s',
+                    len(report.spared),
+                    ', '.join(report.spared),
+                )
+            reaped = report.reaped
             for unit in reaped:
                 logger.info('Reaped leftover verify scope: %s', unit)
             if reaped:
@@ -9315,223 +10004,169 @@ class Harness:
                 )
             else:
                 logger.debug('Verify-scope reaper: no leftover scopes reaped')
+            return report
         except Exception as exc:
             logger.error(
                 'Verify-scope reaper pass failed: %s: %s',
                 type(exc).__name__,
                 exc,
             )
+            return None
+
+    async def _sweep_t3_sessions(self, budget_secs: float = _T3_STARTUP_SWEEP_BUDGET_SECS) -> None:
+        """The orchestrator-start trigger of the T3 thread sweep, beside the
+        lane's own launch and wait triggers
+        (plans/spawn-t3-lane-mcp-and-host-registry-prd.md §9). Nothing after
+        this step reads the verdict, so startup waits at most *budget_secs*."""
+        sweep = asyncio.to_thread(spawn_t3_lane.sweep_t3_sessions, dict(os.environ))
+        try:
+            verdict = await asyncio.wait_for(sweep, budget_secs)
+        except TimeoutError:
+            logger.warning(
+                'T3 session sweep at startup: still running after %ss; startup continues without it',
+                budget_secs,
+            )
+            return
+        logger.info('T3 session sweep at startup: %s', verdict)
+
+    async def _ensure_project_slice_weight(self, requested: bool) -> None:
+        """Give this project's slice and its service their config CPUWeights, only
+        on the daemon's opt-in; the module never raises for placement and logs
+        its own outcome."""
+        if not requested:
+            return
+        await ensure_project_slice_weight(
+            self.config.fused_memory.project_id, resolve_own_cgroup(None).path,
+            slice_cpu_weight=self.config.project_slice.cpu_weight,
+            service_cpu_weight=self.config.project_slice.service_cpu_weight,
+        )
 
     async def _block_and_escalate_cross_repo(
         self,
         task_id: str,
         *,
-        verdict,
+        verdict: cross_repo_gate.CrossRepoVerdict,
     ) -> None:
-        """Block a task and file an L1 escalation for a cross-repo misfile.
-
-        Structurally a sibling of ``_block_and_escalate_substrate_flip`` below —
-        the two dispatch-gate blockers are kept adjacent deliberately:
-        - Sets the task to ``blocked`` via ``scheduler.set_task_status``
-          (unconditional; wrapped in try/except so a transient write failure does
-          not prevent the L1 from being filed).
-        - Submits a level-1 ``Escalation`` with category='scope_violation'.
-        - Deduped by ``has_open_l1`` so repeated dispatch attempts (after the
-          requeue cooldown expires) do not stack duplicate escalations.
-        - No-ops gracefully when ``_escalation_queue`` is None (bare-Harness tests).
+        """Block a task and file an L1 for a cross-repo BLOCK verdict (misfile or unverifiable).
 
         ``scope_violation`` rather than the substrate gate's ``design_concern``:
-        the task's work belongs to ANOTHER project — a scope failure, not a
-        premise failure.
+        a misfile's work belongs to ANOTHER project — a scope failure, not a
+        premise failure.  A classifier crash fails closed on that same question.
 
-        The summary NAMES the owning project when the verdict resolved one, so
-        the L1 is directly actionable ("refile task N under project B") instead
-        of costing a triage round trip.  When no owner could be resolved it says
-        so explicitly: the orchestrator has no cross-project registry, and a
-        placeholder name in an L1 is worse than an honest "unresolved".
-
-        The summary/detail are written to CLAIM ONLY WHAT THE FIRING SIGNALS
-        ESTABLISH — see the comment on the claim/remedy branch below.  A verdict
-        carrying only path-containment evidence asserts "paths outside
-        project_root", not "owned by another project", because the gate has no
-        way to tell a sibling checkout from a path no project owns.
+        The summary/detail come from
+        ``orchestrator/src/orchestrator/cross_repo_gate.py::block_escalation_text``.
+        Blocking and filing go through ``_block_and_file_dispatch_gate_l1``,
+        whose dedupe is category-scoped, so an open L1 for another cause no
+        longer hides this one (task 7170).
         """
-        try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
-        except Exception:
-            logger.warning(
-                'Cross-repo block for task %s — set_task_status raised; '
-                'will still attempt to file escalation',
-                task_id,
-                exc_info=True,
-            )
-
-        if not self._escalation_queue:
-            logger.warning(
-                'Cross-repo block for task %s — no escalation queue, skipping L1 file',
-                task_id,
-            )
-            return
-
-        if self._escalation_queue.has_open_l1(task_id):
-            logger.warning(
-                'Cross-repo block for task %s — open L1 already exists, suppressing '
-                'duplicate; pre-existing L1 may be for an unrelated cause',
-                task_id,
-            )
-            return
-
-        from escalation.models import Escalation  # noqa: PLC0415
-
-        from orchestrator.cross_repo_gate import SIGNAL_MARKER  # noqa: PLC0415
-
-        owner = verdict.owner_project
-        signals = tuple(verdict.signals or ())
-
-        # Claim exactly what the evidence establishes, and no more.
-        #
-        # The path-containment leg proves only "every declared path is absolute
-        # and resolves outside project_root" — with no cross-project registry it
-        # CANNOT distinguish a sibling project's checkout from a path that
-        # belongs to no project at all (~/.claude/skills/…, /etc/…, a stray
-        # $HOME path).  Asserting foreign OWNERSHIP there, and telling the
-        # operator to refile under "the owning project", would be unactionable
-        # advice for a task whose paths have no owner.  _resolve_owner already
-        # refuses to invent a name; this prose holds the same line.
-        #
-        # The marker leg is different: metadata.cross_repo is the submit path's
-        # own assertion that the declared files ARE owned elsewhere, so ownership
-        # may be stated as fact even when nothing named the owner.
-        if owner:
-            claim = f'declares work owned by {owner}'
-            remedy = (
-                f'The fix is to refile this task under {owner} (and cancel or '
-                f're-scope this one), not to unblock it here.'
-            )
-        elif SIGNAL_MARKER in signals:
-            claim = 'declares work owned by another project (owner unresolved)'
-            remedy = (
-                'The submit path marked this task cross-repo but named no owner '
-                '(no metadata.cross_repo_project companion). The fix is to identify '
-                'the owning project and refile the task there, not to unblock it here.'
-            )
-        else:
-            claim = "declares only paths outside this orchestrator's project_root"
-            remedy = (
-                'This gate has no cross-project registry, so it CANNOT tell whether '
-                'these paths belong to another project or to no project at all. Two '
-                'remedies, depending on which it is: refile the task under the owning '
-                'project if one owns them, or correct metadata.files to the in-tree '
-                'paths this task actually delivers. Do not simply unblock it here.'
-            )
-
-        summary = f'CROSS_REPO_MISFILE: task {task_id} {claim}'
-        paths = '\n'.join(f'  - {path}' for path in verdict.foreign_paths) or '  (none declared)'
-        detail = (
-            f'Dispatch-time cross-repo admission gate blocked this task BEFORE any '
-            f'agent spun up.\n'
-            f'Owning project: {owner if owner else "UNRESOLVED — nothing in the task metadata named it"}\n'
-            f'Signals: {", ".join(signals) or "(none)"}\n'
-            f'Observed: {verdict.reason}\n'
-            f'Paths judged outside project_root:\n{paths}\n'
-            f'This orchestrator owns a single project_root and cannot legitimately land '
-            f'work outside it. {remedy}'
-        )
-        esc = Escalation(
-            id=self._escalation_queue.make_id(task_id),
-            task_id=task_id,
-            agent_role='orchestrator-scheduler',
-            severity='blocking',
-            category='scope_violation',
-            summary=summary[:200],
-            detail=detail,
-            suggested_action='manual_intervention',
-            level=1,
-            filing_claimant_run_id=self._filing_claimant_run_id,
-        )
-        self._escalation_queue.submit(esc)
-        logger.warning(
-            'Filed L1 cross-repo-misfile escalation %s for task %s (owner=%s)',
-            esc.id,
+        text = cross_repo_gate.block_escalation_text(task_id, verdict)
+        await self._block_and_file_dispatch_gate_l1(
             task_id,
-            owner or 'unresolved',
+            category=EscalationCategory.SCOPE_VIOLATION,
+            summary=text.summary,
+            detail=text.detail,
         )
 
     async def _block_and_escalate_substrate_flip(
         self,
         task_id: str,
         *,
-        verdict,
+        verdict: substrate_gate.SubstrateVerdict,
     ) -> None:
-        """Block a task and file an L1 escalation for a PASS→FAIL substrate flip.
+        """Block a task and file an L1 for a substrate FLIP verdict (probe-set flip or unverifiable).
 
-        Mirrors ``_block_and_escalate_external_dep``:
-        - Sets the task to ``blocked`` via ``scheduler.set_task_status`` (unconditional;
-          wrapped in try/except so a transient write failure does not prevent the L1
-          from being filed).
-        - Submits a level-1 ``Escalation`` with category='design_concern' to the queue.
-        - Deduped by ``has_open_l1`` so repeated dispatch attempts (after the requeue
-          cooldown expires) do not stack duplicate escalations.
-        - No-ops gracefully when ``_escalation_queue`` is None (bare-Harness unit tests).
+        ``design_concern`` routes it to human/curator judgment (same class as
+        report_false_premise).
 
-        A PASS→FAIL flip means the task's probe-set premise no longer holds on
-        current main; the design_concern class routes it to human/curator judgment
-        (same class as report_false_premise).
+        The summary/detail/root cause come from
+        ``orchestrator/src/orchestrator/substrate_gate.py::flip_escalation_text``.
+        Blocking, filing and the dedupe live in
+        ``_block_and_file_dispatch_gate_l1``; the root cause scopes that dedupe,
+        so an open unverified L1 cannot hide a later probe-set flip, nor the
+        reverse.
         """
-        try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
-        except Exception:
-            logger.warning(
-                'Substrate flip block for task %s — set_task_status raised; '
-                'will still attempt to file escalation',
-                task_id,
-                exc_info=True,
-            )
-
-        if not self._escalation_queue:
-            logger.warning(
-                'Substrate flip block for task %s — no escalation queue, skipping L1 file',
-                task_id,
-            )
-            return
-
-        if self._escalation_queue.has_open_l1(task_id):
-            logger.warning(
-                'Substrate flip block for task %s — open L1 already exists, suppressing '
-                'duplicate; pre-existing L1 may be for an unrelated cause',
-                task_id,
-            )
-            return
-
-        from escalation.models import Escalation  # noqa: PLC0415
-
-        summary = f'SUBSTRATE_FLIP: probe set PASS→FAIL on current main (task {task_id})'
-        detail = (
-            f'Dispatch-time substrate re-check detected a PASS→FAIL flip.\n'
-            f'Verdict: {verdict.verdict!r} | exit_code={verdict.exit_code} | '
-            f'probe_set={verdict.probe_set!r}\n'
-            f'Reason: {verdict.reason}\n'
-            f'The task premise (probe set authored at investigation time) no longer holds '
-            f'on current main — re-spec required before dispatch.'
-        )
-        esc = Escalation(
-            id=self._escalation_queue.make_id(task_id),
-            task_id=task_id,
-            agent_role='orchestrator-scheduler',
-            severity='blocking',
-            category='design_concern',
-            summary=summary[:200],
-            detail=detail,
-            suggested_action='manual_intervention',
-            level=1,
-            filing_claimant_run_id=self._filing_claimant_run_id,
-        )
-        self._escalation_queue.submit(esc)
-        logger.warning(
-            'Filed L1 substrate-flip escalation %s for task %s',
-            esc.id,
+        text = substrate_gate.flip_escalation_text(task_id, verdict)
+        await self._block_and_file_dispatch_gate_l1(
             task_id,
+            category=EscalationCategory.DESIGN_CONCERN,
+            summary=text.summary,
+            detail=text.detail,
+            root_cause=text.root_cause,
         )
+
+    async def _ask_later_start(self, assignment) -> TaskReport | None:
+        """Ask PRD 5.8's later-start question of the dispatched task; a REQUEUED report, or None to go on.
+
+        A re-cut verdict issues the automatic ruling and hands it to the re-cut
+        gate below through *assignment*'s task, so it executes in this
+        dispatch. The questions live in orchestrator/queued_work_later_start.py.
+        """
+        task_id = assignment.task_id
+        # The one mark gate (invariant 12): only a marked task is asked, so an
+        # unmarked dispatch reads no git here and has no row of unknowns.
+        if not has_early_start_mark(coerce_task_metadata(assignment.task.get('metadata'))):
+            return None
+        verdict = await self._ask_later_start_and_issue_recut(assignment)
+        counted = self.scheduler.observe_later_start(task_id, verdict)
+        if not isinstance(verdict, queued_work_later_start.Requeue):
+            return None
+        logger.info(
+            'Task %s not started: later start %s (%s)%s', task_id, verdict.reason.value, verdict.detail,
+            '; unknown too many times in a row, so this requeue counts' if counted else '',
+        )
+        try:
+            await self.scheduler.set_task_status(task_id, TaskStatus.PENDING)
+        except Exception:
+            logger.warning('Task %s: writing pending after a later-start requeue raised', task_id, exc_info=True)
+        if not counted:
+            self.scheduler.note_uncounted_requeue(task_id)
+        return TaskReport(
+            task_id=task_id,
+            title=assignment.task.get('title', ''),
+            outcome=WorkflowOutcome.REQUEUED,
+            block_reason=f'later_start_{verdict.reason.value}',
+            block_detail=verdict.detail,
+            counts_against_requeue_cap=counted,
+            requeue_cause=queued_work_later_start.requeue_cause_of(verdict.reason, counted=counted),
+        )
+
+    async def _ask_later_start_and_issue_recut(self, assignment) -> queued_work_later_start.LaterStartVerdict:
+        """The FINAL later-start verdict of a marked dispatch: a re-cut is already issued, or failed as unknown.
+
+        Not a pure query: on a Recut it issues the automatic ruling (persisted
+        through scheduler.update_task) and hands it on through
+        *assignment*'s task, so call it once per dispatch.
+        """
+        task_id = assignment.task_id
+        # A ruling still to execute (a restart resolution's or a human's)
+        # already discards the record, plan and session: the gate below
+        # executes or refuses it, so there is nothing left to ask, and the
+        # later start proceeds to that gate. Not carries_recut_ruling: key
+        # presence stays true after any re-cut.
+        if recut_ruling.read_recut_ruling(assignment.task).state in (
+            recut_ruling.RecutState.PENDING, recut_ruling.RecutState.MALFORMED,
+        ):
+            return queued_work_later_start.Proceed()
+        verdict = await queued_work_later_start.ask_later_start(
+            task_id, git_ops=self.git_ops, run=_run, scheduler=self.scheduler, rows=self.event_store,
+        )
+        if not isinstance(verdict, queued_work_later_start.Recut):
+            return verdict
+        ruling = recut_ruling.built_on_dependency_ruling(task_id, verdict.edge.task, now=datetime.now(UTC))
+        failure = await recut_ruling.issue_ruling(
+            ruling, persist=functools.partial(self.scheduler.update_task, task_id),
+        )
+        if failure is not None:
+            return queued_work_later_start.Requeue(
+                queued_work_later_start.LaterStartRequeue.UNKNOWN,
+                f'issuing the re-cut for dependency {verdict.edge.task} failed: {failure}',
+            )
+        assignment.task = recut_ruling.with_ruling(assignment.task, ruling)
+        logger.warning(
+            'Task %s: dependency %s it was built on will never land; re-cutting it fresh '
+            'off main under ruling %s', task_id, verdict.edge.task, ruling.ruling_id,
+        )
+        return verdict
 
     async def _run_recut_ruling_gate(self, assignment) -> recut_ruling.RecutGateResult:
         """Execute or refuse a task's re-cut ruling before dispatch (task 3154).
@@ -9564,7 +10199,7 @@ class Harness:
             ruling_id = result.ruling.ruling_id if result.ruling else 'unreadable'
             await self._block_and_file_dispatch_gate_l1(
                 task_id,
-                category='design_concern',
+                category=EscalationCategory.DESIGN_CONCERN,
                 summary=f'RECUT_RULING_REFUSED: task {task_id} ruling {ruling_id} cannot be honoured',
                 detail=(
                     f'{result.reason}\n'
@@ -9589,31 +10224,63 @@ class Harness:
 
     async def _block_and_file_dispatch_gate_l1(
         self, task_id: str, *, category: str, summary: str, detail: str,
+        root_cause: str = '',
     ) -> None:
-        """Block *task_id* and file one category-scoped L1 for a dispatch gate."""
+        """Block *task_id* and file one category-scoped L1 for a dispatch gate.
+
+        The single home of the dispatch gates' block-and-file policy:
+        - the ``blocked`` status write comes first and is unconditional;
+        - a failed write is logged and the L1 is still filed;
+        - with no escalation queue the filing is a logged no-op;
+        - the dedupe is ``_file_harness_l1``'s: only an open L1 of *category*
+          (carrying *root_cause*, when one is given) suppresses this one, so
+          an L1 for another cause cannot hide it.
+        """
         try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
+            await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
         except Exception:
             logger.warning(
-                'Dispatch-gate block for task %s — set_task_status raised; '
-                'will still attempt to file escalation',
-                task_id, exc_info=True,
+                'Dispatch-gate block for task %s (%s) — set_task_status raised; '
+                'will still attempt to file escalation: %s',
+                task_id, category, summary, exc_info=True,
             )
+        self._file_harness_l1(
+            task_id, category=category, summary=summary, detail=detail,
+            root_cause=root_cause,
+        )
+
+    def _file_harness_l1(
+        self, task_id: str, *, category: str, summary: str, detail: str,
+        root_cause: str = '',
+    ) -> None:
+        """File one L1 for *task_id*, unless an open L1 already covers it.
+
+        Covering means an open L1 of *category*; with a *root_cause*, an open
+        L1 of *category* carrying that same root cause, so an unrelated L1 of
+        the category cannot hide this one.
+        """
         if not self._escalation_queue:
             logger.warning(
-                'Dispatch-gate block for task %s — no escalation queue, skipping L1 file',
-                task_id,
+                'Harness L1 for task %s — no escalation queue, skipping the file: %s',
+                task_id, summary,
             )
             return
-        if self._escalation_queue.has_open_l1(task_id, category=category):
+        if root_cause:
+            covered = any(
+                esc.category == category and esc.root_cause == root_cause
+                for esc in self._escalation_queue.get_by_task(
+                    task_id, status='pending', level=1,
+                )
+            )
+        else:
+            covered = self._escalation_queue.has_open_l1(task_id, category=category)
+        if covered:
             logger.warning(
-                'Dispatch-gate block for task %s — open %s L1 already exists, '
-                'suppressing duplicate',
-                task_id, category,
+                'Harness L1 for task %s — an open %s L1 already covers it, '
+                'suppressing duplicate: %s',
+                task_id, category, summary,
             )
             return
-
-        from escalation.models import Escalation
 
         esc = Escalation(
             id=self._escalation_queue.make_id(task_id),
@@ -9621,14 +10288,17 @@ class Harness:
             agent_role='orchestrator-scheduler',
             severity='blocking',
             category=category,
-            summary=summary[:200],
+            summary=clip_summary(summary),
             detail=detail,
             suggested_action='manual_intervention',
             level=1,
+            root_cause=root_cause,
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
         self._escalation_queue.submit(esc)
-        logger.warning('Filed L1 %s escalation %s for task %s', category, esc.id, task_id)
+        logger.warning(
+            'Filed L1 %s escalation %s for task %s: %s', category, esc.id, task_id, summary,
+        )
 
     async def _run_cross_repo_gate(self, assignment) -> bool:
         """Run the dispatch-time cross-repo admission gate (task 3121).
@@ -9650,8 +10320,6 @@ class Harness:
             False  — BLOCK (task blocked + L1 filed inside the gate; caller must
                      arm the requeue cooldown and skip workflow construction).
         """
-        from orchestrator import cross_repo_gate  # noqa: PLC0415
-
         task_id = assignment.task_id
 
         try:
@@ -9660,19 +10328,9 @@ class Harness:
                 project_root=self.config.project_root,
             )
         except Exception as exc:
-            logger.warning(
-                'cross_repo_gate: classify_cross_repo raised for task %s: %s',
-                task_id, exc, exc_info=True,
-            )
             # Fail CLOSED — an unverifiable classification is not a clean bill
             # of health (mirrors _run_substrate_gate's except branch).
-            verdict = cross_repo_gate.CrossRepoVerdict(
-                verdict=cross_repo_gate.BLOCK,
-                owner_project=None,
-                signals=('classify_error',),
-                foreign_paths=(),
-                reason=f'cross-repo unverifiable / classify_cross_repo raised: {exc}',
-            )
+            verdict = cross_repo_gate.classify_error_verdict(task_id, exc)
 
         logger.info(
             'cross_repo_gate: task %s verdict=%s owner=%s signals=%r reason=%r',
@@ -9701,9 +10359,7 @@ class Harness:
             False  — FLIP (task blocked + L1 filed; caller must arm requeue cooldown
                      and skip workflow construction).
         """
-        import asyncio  # noqa: PLC0415
-
-        from orchestrator import substrate_gate  # noqa: PLC0415
+        import asyncio
 
         task_id = assignment.task_id
         gate_path = self.git_ops.worktree_base / f'_substrate-gate-{task_id}'
@@ -9759,7 +10415,7 @@ class Harness:
         )
         _add_stdout, _add_stderr = await proc.communicate()
         if proc.returncode != 0:
-            stderr_snippet = _add_stderr.decode('utf-8', errors='replace').strip()[:200]
+            stderr_snippet = clip_cause(_add_stderr.decode('utf-8', errors='replace').strip())
             reason = (
                 f'substrate unverifiable / git worktree add failed (rc={proc.returncode})'
             )
@@ -9772,13 +10428,7 @@ class Harness:
             )
             await self._block_and_escalate_substrate_flip(
                 task_id,
-                verdict=substrate_gate.SubstrateVerdict(
-                    verdict=substrate_gate.FLIP,
-                    exit_code=proc.returncode,
-                    checker_argv=None,
-                    probe_set=None,
-                    reason=reason,
-                ),
+                verdict=substrate_gate.unverifiable_verdict(reason),
             )
             return False
 
@@ -9797,12 +10447,9 @@ class Harness:
                 'substrate_gate: run_substrate_recheck raised for task %s: %s',
                 task_id, exc, exc_info=True,
             )
-            verdict = substrate_gate.SubstrateVerdict(
-                verdict=substrate_gate.FLIP,
-                exit_code=None,
-                checker_argv=None,
-                probe_set=None,
-                reason=f'substrate unverifiable / run_substrate_recheck raised: {exc}',
+            verdict = substrate_gate.unverifiable_verdict(
+                f'substrate unverifiable / run_substrate_recheck raised '
+                f'{type(exc).__name__}: {exc}',
             )
         finally:
             # Always remove the gate worktree — leak is rare and reclaimable, but
@@ -9831,80 +10478,144 @@ class Harness:
     # escalations.  One canonical root_cause keys all watcher-outage L2s
     # regardless of trip reason (crashloop / misconfigured / cost-ceiling /
     # disabled) — the dedup contract from plans/escalation-l2-tiering.md.
-    _WATCHER_OUTAGE_SENTINEL: str = '__watcher_supervisor__'
+    # Sentinel and role come from the leaf module, shared with the drained-exit alarms.
+    _WATCHER_OUTAGE_SENTINEL: str = WATCHER_SUPERVISOR_SENTINEL
     _WATCHER_OUTAGE_ROOT_CAUSE: str = 'watcher_supervisor_down'
+    _WATCHER_OUTAGE_ALARM: ClassVar[BornAtL2Alarm] = BornAtL2Alarm(
+        root_cause=_WATCHER_OUTAGE_ROOT_CAUSE,
+        task_id=_WATCHER_OUTAGE_SENTINEL,
+        role=WATCHER_SUPERVISOR_ROLE,
+        category=EscalationCategory.INFRA_ISSUE,
+        suggested_action='investigate_watcher_supervisor',
+        created_reason='watcher-supervisor-outage',
+    )
 
-    def _file_watcher_outage_l2(self, reason: str) -> None:
-        """File an L2 outage escalation when the watcher subsystem is not running.
+    def _file_deduped_born_at_l2(
+        self, alarm: BornAtL2Alarm, *, summary: str, detail: str,
+    ) -> None:
+        """File *alarm* through born_at_l2.py::file_deduped_born_at_l2 with this
+        harness's queue, event store and filing identity.
 
-        Mirrors _file_scheduler_pause_escalation (L1 helper) but targets the
-        human L2 stream because a watcher outage means no-one is handling L1s.
+        The getattr reads exist for the same ``__new__``-fixture reason as
+        :attr:`_filing_claimant_run_id`.
+        """
+        file_deduped_born_at_l2(
+            getattr(self, '_escalation_queue', None),
+            alarm,
+            summary=summary,
+            detail=detail,
+            event_store=getattr(self, 'event_store', None),
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
-        Dedup: find_pending_l2_by_root_cause(root_cause) returns early when an
-        open L2 with the same root_cause already exists, so multiple trips
-        (e.g. crashloop + cost-ceiling simultaneously) file exactly one L2.
+    def _file_watcher_outage_l2(self, cause: WatcherOutageCause, reason: str) -> None:
+        """File an L2 outage escalation when no watcher rotation is running.
 
-        Best-effort: a missing queue (bare-Harness tests) or any filing failure
-        is swallowed so this never breaks the supervisor / cost-ceiling /
-        startup paths.
+        A watcher outage means no-one is triaging L1s, so it goes to the human
+        L2 stream.  One root cause keys every cause and reason, so outages that
+        overlap (e.g. a cost suspension that starts while a guard-trip L2 from
+        a prior run is still open) file one L2.  That L2 keeps its first
+        filing's text, so when it does not already state *cause* last, the
+        new cause and facts are appended to it as an amendment
+        (:meth:`_amend_pending_outage_l2`).  The no-op, dedup and fail-open
+        rules are :meth:`_file_deduped_born_at_l2`'s.
+
+        *cause* decides what the alarm says stopped and how it recovers;
+        *reason* carries the facts of this outage.  The text also states the
+        dispatch state read from the scheduler's holds at filing time: no
+        watcher outage pauses dispatch, but an unrelated hold may.
         """
         queue = getattr(self, '_escalation_queue', None)
-        if not queue:        # bare-Harness unit tests / lifecycle tests stay green
+        if queue is None:
             return
         try:
-            if queue.find_pending_l2_by_root_cause(
-                self._WATCHER_OUTAGE_ROOT_CAUSE
-            ) is not None:
-                return                         # dedup: one open L2 at a time
-            from escalation.models import Escalation
-            # NOTE: two get_pending() traversals occur here (one inside
-            # find_pending_l2_by_root_cause above, one for n_l1 below).
-            # This is acceptable at typical escalation-queue depths; if the
-            # queue grows large, consider caching the pending list within a
-            # single call or offloading to asyncio.to_thread.
-            n_l1 = len([
-                e for e in queue.get_pending() if e.level == 1
-            ])
-            esc = Escalation(
-                id=queue.make_id(self._WATCHER_OUTAGE_SENTINEL),
-                task_id=self._WATCHER_OUTAGE_SENTINEL,
-                agent_role='orchestrator-watcher-supervisor',
-                severity='urgent',
-                category='infra_issue',
-                level=2,
-                root_cause=self._WATCHER_OUTAGE_ROOT_CAUSE,
-                summary=(
-                    f'escalation-watcher-auto down ({reason}); {n_l1} L1 pending'
-                )[:200],
-                detail=(
-                    'The escalation-watcher-auto supervisor is not running or has '
-                    'been paused.  No autonomous L1 triage is taking place.\n\n'
-                    f'Reason: {reason}\n'
-                    f'Pending L1 escalations: {n_l1}\n\n'
-                    'Investigate the reason, fix the underlying issue, and restart '
-                    'the orchestrator (or re-enable the watcher supervisor) to resume '
-                    'autonomous triage.'
-                ),
-                suggested_action='investigate_watcher_supervisor',
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            queue.submit(esc)
-            logger.warning(
-                'Filed L2 watcher-outage escalation %s (reason=%s, n_l1=%d)',
-                esc.id, reason, n_l1,
-            )
+            n_l1 = sum(1 for e in queue.get_pending() if e.level == 1)
         except Exception:
-            logger.warning('Failed to file watcher-outage L2 escalation', exc_info=True)
+            logger.warning(
+                'Watcher-outage L2 not filed: could not count pending L1s', exc_info=True,
+            )
+            return
+        # Fail open like the L1 count: an unreadable dispatch state is named,
+        # never allowed to stop the filing.
+        try:
+            held = ', '.join(c.value for c in self.scheduler.active_holds.classes())
+        except Exception:
+            logger.warning(
+                'Watcher-outage L2: could not read the scheduler holds', exc_info=True,
+            )
+            dispatch = 'dispatch state unknown'
+        else:
+            dispatch = (
+                f'scheduler paused ({held})' if held
+                else 'scheduler still dispatching, no L1 watcher'
+            )
+        summary = f'escalation-watcher-auto down ({reason}); {dispatch}; {n_l1} L1 pending'
+        facts = (
+            f'Reason: {reason}\n'
+            f'Dispatch: {dispatch}\n'
+            f'Pending L1 escalations: {n_l1}'
+        )
+        if self._amend_pending_outage_l2(queue, cause, summary=summary, facts=facts):
+            return
+        self._file_deduped_born_at_l2(
+            self._WATCHER_OUTAGE_ALARM,
+            summary=summary,
+            detail=(
+                'No escalation-watcher-auto rotation is running, so pending L1s '
+                'wait for a human.\n\n'
+                f'{facts}\n\n'
+                f'{cause.value}'
+            ),
+        )
 
-    def _resolve_watcher_outage_l2(self) -> None:
-        """Resolve the open watcher-outage L2 escalation on healthy recovery.
+    def _amend_pending_outage_l2(
+        self, queue: EscalationQueue, cause: WatcherOutageCause, *, summary: str, facts: str,
+    ) -> bool:
+        """Whether a watcher-outage L2 is already pending; one that does not
+        state *cause* last gets *cause* and *facts* appended as an amendment.
 
-        Called from _watcher_supervisor_loop when a healthy-clean rotation
-        completes (duration >= watcher_misconfigured_min_rotation_secs) to
-        signal to the human that the watcher is running again.
+        The cause paragraph leads the amendment's detail, so the queue's
+        per-field elision can only cut the facts.  An L2 closed since the
+        lookup reads as none pending.  Best-effort: a failure is logged and
+        reads as none pending too, leaving the deduped filing to decide.
+        """
+        try:
+            existing_id = queue.find_pending_l2_by_root_cause(self._WATCHER_OUTAGE_ROOT_CAUSE)
+            existing = None if existing_id is None else queue.get(existing_id)
+            if existing_id is None or existing is None:
+                return False
+            if _last_stated_outage_cause(existing) is cause:
+                return True
+            status = queue.amend(
+                existing_id,
+                summary=summary,
+                detail=f'{cause.value}\n\n{facts}',
+                agent_role=self._WATCHER_OUTAGE_ALARM.role,
+            )['status']
+        except Exception:
+            logger.warning(
+                'Watcher-outage L2: could not append cause %s to the pending L2',
+                cause.name, exc_info=True,
+            )
+            return False
+        if status in ('not_found', 'not_pending'):
+            return False
+        if status == 'amended':
+            logger.warning(
+                'Watcher-outage L2 %s was pending for another cause; appended %s: %s',
+                existing_id, cause.name, summary,
+            )
+        return True
 
-        No-op when no pending L2 with root_cause='watcher_supervisor_down' exists.
-        Best-effort: failures are swallowed so the supervisor loop never breaks.
+    def _resolve_watcher_outage_l2(self, evidence: WatcherRecoveryEvidence) -> None:
+        """Resolve the pending watcher-outage L2 with *evidence*, unless the scheduler is paused.
+
+        While any scheduler pause holds, the L2 stays open.  After a resume,
+        the next drained poll, healthy rotation or drained rotation clears it.
+
+        No-op when no outage L2 is pending.  Best-effort: failures are
+        swallowed (a missing scheduler fails closed) so the supervisor loop
+        never breaks.
         """
         queue = getattr(self, '_escalation_queue', None)
         if not queue:
@@ -9915,12 +10626,24 @@ class Harness:
             )
             if existing_id is None:
                 return
+            if self.scheduler.is_paused:
+                logger.debug(
+                    'Watcher-outage L2 %s stays open: scheduler is paused (%s: %s) '
+                    'and %s does not clear a held pause',
+                    existing_id, self.scheduler.pause_class,
+                    self.scheduler.pause_reason, evidence.name,
+                )
+                return
             queue.resolve(
                 existing_id,
-                resolution='watcher recovered',
-                resolved_by='orchestrator-watcher-supervisor',
+                resolution=evidence.value,
+                resolved_by=self._WATCHER_OUTAGE_ALARM.role,
+                resolution_class='benign',
             )
-            logger.info('Resolved watcher-outage L2 escalation %s (watcher recovered)', existing_id)
+            logger.info(
+                'Resolved watcher-outage L2 escalation %s (watcher recovered, evidence=%s)',
+                existing_id, evidence.name,
+            )
         except Exception:
             logger.warning('Failed to resolve watcher-outage L2 escalation', exc_info=True)
 
@@ -9931,13 +10654,59 @@ class Harness:
         exists, so it only captures ``_restored_pause_reason``; this helper is
         called once the queue is up.  ``has_open_l1`` makes it a no-op when the
         prior run's L1 survived the restart, so the operator sees a single
-        persistent L1 across the Restart=on-failure loop.
+        persistent L1 across the Restart=on-failure loop.  When startup
+        declined a hold, the prior run's L1 is first dismissed
+        (``_dismiss_declined_pause_escalations``, a no-op while any hold is
+        held), then any re-asserted holds are announced.
         """
+        if self._declined_pause_classes:
+            self._dismiss_declined_pause_escalations(self._declined_pause_classes[0])
         if self._restored_pause_reason is None:
             return
         self._file_scheduler_pause_escalation(
             f'(restored from prior run) {self._restored_pause_reason}'
         )
+
+    def _dismiss_declined_pause_escalations(self, declined: PauseClass) -> None:
+        """Dismiss the pause L1 a declined hold left announcing a halt that is not held.
+
+        Left open, it would swallow the next real halt's L1 through the
+        uncategorised ``has_open_l1`` dedup, and resolving it would release
+        the automatic holds held by then.  Dismissing resumes nothing.  When a halt is held
+        again by now, its filing already deduped against this L1, so the L1
+        stays.  Best-effort, like every other pause filing.
+        """
+        queue = self._escalation_queue
+        if queue is None or self.scheduler.is_paused:
+            return
+        try:
+            stale = [
+                esc
+                for esc in queue.get_by_task(
+                    self._SCHEDULER_PAUSE_SENTINEL, status='pending', level=1,
+                )
+                if esc.category == self._SCHEDULER_PAUSE_CATEGORY
+            ]
+            for esc in stale:
+                queue.resolve(
+                    esc.id,
+                    f'dismissed on restart: the {declined} hold this announced was '
+                    'declined because its class may no longer halt '
+                    '(plans/scheduler-pause-halt-retirement-prd.md §6 invariant 1); '
+                    'dispatch is not paused',
+                    dismiss=True,
+                    resolved_by='orchestrator-scheduler',
+                    resolution_class='benign',
+                )
+                logger.info(
+                    'Dismissed scheduler-pause escalation %s: its %s hold was declined',
+                    esc.id, declined,
+                )
+        except Exception:
+            logger.warning(
+                'Failed to dismiss the declined hold\'s scheduler-pause escalation',
+                exc_info=True,
+            )
 
     async def _file_dirty_tree_escalation(self, force_dirty_start: bool) -> None:
         """File (or refresh) the born-at-L2 escalation for a dirty project_root at startup.
@@ -9967,12 +10736,13 @@ class Harness:
         if not dirty:
             if self._escalation_queue is not None:
                 for esc in self._escalation_queue.get_by_task(
-                    _DIRTY_TREE_ESCALATION_SENTINEL, status='pending', level=2,
+                    _DIRTY_TREE_ALARM.task_id, status='pending', level=_DIRTY_TREE_ALARM.level,
                 ):
                     self._escalation_queue.resolve(
                         esc.id,
                         'tree now clean at startup',
                         resolved_by='orchestrator-dirty-tree-guard',
+                        resolution_class='benign',
                     )
             return
         logger.warning(
@@ -9988,8 +10758,6 @@ class Harness:
         if self._escalation_queue is None:
             return
 
-        from escalation.models import Escalation
-
         detail = (
             f'project_root has uncommitted tracked changes at startup:\n{dirty}\n\n'
             'The orchestrator started anyway (task 2380: dirty trees no '
@@ -9997,37 +10765,13 @@ class Harness:
             'stashed — an uncommitted tree left indefinitely risks being '
             'clobbered by unrelated operations run against project_root.'
         )
-
-        # Dedup across restarts: has_open_l1 is hardcoded to level=1
-        # (escalation/queue.py), so get_by_task is used directly (mirrors
-        # _alarm_verify_worktree_contention in merge_queue.py). A hit is
-        # refreshed in place (same id, re-submitted) rather than filed as a
-        # duplicate, so the watchdog's Restart=on-failure loop surfaces one
-        # persistent L2 instead of a burst of criticals.
-        existing = self._escalation_queue.get_by_task(
-            _DIRTY_TREE_ESCALATION_SENTINEL, status='pending', level=2,
+        file_or_refresh(
+            self._escalation_queue,
+            _DIRTY_TREE_ALARM,
+            summary=_DIRTY_TREE_SUMMARY,
+            detail=detail,
+            filing_claimant_run_id=self._filing_claimant_run_id,
         )
-        if existing:
-            esc = existing[0]
-            esc.detail = detail
-            esc.timestamp = datetime.now(UTC).isoformat()
-            esc.dedupe_count += 1
-        else:
-            esc = Escalation(
-                id=self._escalation_queue.make_id(_DIRTY_TREE_ESCALATION_SENTINEL),
-                task_id=_DIRTY_TREE_ESCALATION_SENTINEL,
-                agent_role='orchestrator-dirty-tree-guard',
-                severity='critical',
-                level=2,
-                category='cleanup_needed',
-                summary='dirty project_root at startup - commit or stash WIP',
-                detail=detail,
-                suggested_action=(
-                    'Commit or stash the dirty files listed above in project_root.'
-                ),
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-        self._escalation_queue.submit(esc)
 
     async def _file_config_unknown_keys_escalation(self) -> None:
         """File (or self-heal) a born-at-L2 escalation for unknown project-config keys.
@@ -10067,26 +10811,22 @@ class Harness:
                         esc.id,
                         'config now has no unknown keys at startup',
                         resolved_by='orchestrator-config-key-guard',
+                        resolution_class='benign',
                     )
                 return
 
             project_id = self.config.fused_memory.project_id
             signature = config_unknown_keys_signature(census)
             root_cause = f'config_unknown_keys:{project_id}:{signature}'
-            if queue.find_pending_l2_by_root_cause(root_cause) is not None:
-                return  # dedup: one open L2 per unknown-key-set (same-set escape)
-
-            from escalation.models import Escalation
-
             key_lines = '\n'.join(
                 f'  {uk.path}'
                 + (f'  → did you mean {uk.shadow_hint}?' if uk.shadow_hint else '')
                 for uk in census
             )
-            summary = (
+            summary = clip_summary(
                 f'{len(census)} unknown config key(s) silently dropped by pydantic '
                 'extra=ignore'
-            )[:200]
+            )
             detail = (
                 f'The project config for {project_id} has {len(census)} key(s) with '
                 'no matching OrchestratorConfig field.  Pydantic discards unknown '
@@ -10114,43 +10854,23 @@ class Harness:
                 'auto-resolves.  Excused keys stay listed by check-config at '
                 'exit 0, so the opt-out remains auditable.'
             )
-            esc = Escalation(
-                id=queue.make_id(_CONFIG_UNKNOWN_KEYS_SENTINEL),
-                task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
-                agent_role='orchestrator-config-key-guard',
-                severity='critical',
-                level=2,
-                category='infra_issue',
-                root_cause=root_cause,
-                summary=summary,
-                detail=detail,
-                suggested_action='fix_unknown_config_keys',
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            queue.submit(esc)
-            try:
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.escalation_created,
-                        task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
-                        data={
-                            'escalation_id': esc.id,
-                            'category': esc.category,
-                            'severity': esc.severity,
-                            'level': esc.level,
-                            'reason': 'config-unknown-keys',
-                        },
-                    )
-            except Exception:
-                # Isolated: the L2 is already filed, so an emit failure is an
-                # observability-only miss, never a "failed to file L2".
-                logger.warning(
-                    'config-unknown-keys: L2 %s filed but escalation_created '
-                    'emit failed', esc.id, exc_info=True,
-                )
-            logger.warning(
-                'config-unknown-keys: filed born-at-L2 %s for %d unknown key(s): %s',
-                esc.id, len(census), ', '.join(uk.path for uk in census),
+            self._submit_keyed_l2(
+                _CONFIG_UNKNOWN_KEYS_SENTINEL,
+                root_cause,
+                lambda escalation_id: Escalation(
+                    id=escalation_id,
+                    task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
+                    agent_role='orchestrator-config-key-guard',
+                    severity='critical',
+                    level=2,
+                    category='infra_issue',
+                    root_cause=root_cause,
+                    summary=summary,
+                    detail=detail,
+                    suggested_action='fix_unknown_config_keys',
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                ),
+                reason='config-unknown-keys',
             )
         except Exception:
             # Fail-open (RCA 2026-07-08): a startup guard fault must never abort
@@ -10161,10 +10881,103 @@ class Harness:
                 exc_info=True,
             )
 
+    def _invalidate_reserve_on_unknown_tiers(self) -> str | None:
+        """Make the gate's reserve inert for this process when it admits a tier this orchestrator does not know; why, or None.
+
+        PRD §6.2 invariant 3 (task 10431): the vocabulary is the orchestrator's
+        (reserve_work_class.py::admit_tiers_problem). Fail-open: a gate that
+        cannot answer is left as it is.
+        """
+        gate = self.usage_gate
+        if gate is None:
+            return None
+        try:
+            problem = gate.invalidate_reserve_if(admit_tiers_problem)
+        except Exception:
+            logger.warning('reserve-admit-tiers: the tier-name check raised (non-fatal)', exc_info=True)
+            return None
+        return problem if isinstance(problem, str) else None
+
+    async def _file_reserve_tier_names_escalation(self) -> None:
+        """File (or self-heal) a born-at-L2 escalation for a reserve admitting unknown tiers (task 10431).
+
+        Mirrors ``_file_config_unknown_keys_escalation``: None-safe on a missing
+        queue; a clean block resolves any pending L2 under
+        ``RESERVE_TIER_NAMES_SENTINEL``; fail-open, so the process always
+        starts. The escalation is reserve_work_class.py::reserve_tier_names_escalation.
+        """
+        queue = getattr(self, '_escalation_queue', None)
+        if queue is None:
+            return
+        problem = self._reserve_tier_problem
+        try:
+            if problem is None:
+                for esc in queue.get_by_task(RESERVE_TIER_NAMES_SENTINEL, status='pending', level=2):
+                    queue.resolve(
+                        esc.id,
+                        'the reserve admits only known tiers at startup',
+                        resolved_by=RESERVE_TIER_GUARD_ROLE,
+                        resolution_class='benign',
+                    )
+                return
+            project_id = self.config.fused_memory.project_id
+            self._submit_keyed_l2(
+                RESERVE_TIER_NAMES_SENTINEL,
+                reserve_tier_names_root_cause(project_id, problem),
+                lambda escalation_id: reserve_tier_names_escalation(
+                    escalation_id=escalation_id, project_id=project_id, problem=problem,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                ),
+                reason='reserve-admit-tiers',
+            )
+        except Exception:
+            logger.warning('reserve-admit-tiers: failed to file/heal escalation (non-fatal)', exc_info=True)
+
+    def _submit_keyed_l2(
+        self, sentinel: str, root_cause: str, build: Callable[[str], Escalation], *, reason: str,
+    ) -> None:
+        """File the born-at-L2 escalation *build* makes under *sentinel*'s ids, unless one with *root_cause* is pending.
+
+        The shared tail of the keyed startup and run-loop filers: dedup on
+        ``find_pending_l2_by_root_cause`` before an id is minted, submit, an
+        ``escalation_created`` event carrying *reason*, and a WARNING.
+        *build* is called only to file, and its escalation carries *root_cause*.
+        None-safe on a missing queue, and fail-open.
+        """
+        queue = getattr(self, '_escalation_queue', None)
+        if queue is None:
+            return
+        try:
+            if queue.find_pending_l2_by_root_cause(root_cause) is not None:
+                return
+            esc = build(queue.make_id(sentinel))
+            queue.submit(esc)
+        except Exception:
+            logger.warning('%s: failed to file the born-at-L2 escalation (non-fatal)', reason, exc_info=True)
+            return
+        try:
+            if self.event_store:
+                self.event_store.emit(
+                    EventType.escalation_created,
+                    task_id=esc.task_id,
+                    data={
+                        'escalation_id': esc.id,
+                        'category': esc.category,
+                        'severity': esc.severity,
+                        'level': esc.level,
+                        'reason': reason,
+                    },
+                )
+        except Exception:
+            # Isolated: the L2 is already filed, so an emit failure is an
+            # observability-only miss, never a "failed to file L2".
+            logger.warning('%s: L2 %s filed but escalation_created emit failed', reason, esc.id, exc_info=True)
+        logger.warning('%s: filed born-at-L2 %s: %s', reason, esc.id, esc.summary)
+
     async def _run_slot(
-        self, assignment, sem: asyncio.Semaphore
+        self, assignment, lease: SlotLease
     ) -> TaskReport | None:
-        """Run a single workflow slot."""
+        """Run a single workflow slot on *lease*."""
         report = None
         # Hoisted (task 3172) so the `except asyncio.CancelledError` handler can
         # read the live phase defensively: a cancel landing during slot SETUP
@@ -10176,9 +10989,12 @@ class Harness:
         # preventing the rapid re-block loop where reconciliation immediately
         # re-dispatches the task before it can make progress.
         arm_requeue_cooldown = False
-        lease = SlotLease(assignment.task_id, self.scheduler, sem)
+        slot_raised = False
         self._slot_lease_registry()[assignment.task_id] = lease
         try:
+            # The claimant lease stamps the dispatched task before any gate or
+            # workflow runs, so the row is never in flight without a claimant.
+            await self._reconcile_claimant_lease(f'slot start of task {assignment.task_id}')
             logger.info(
                 f'Starting workflow for task {assignment.task_id}: '
                 f'{assignment.task.get("title", "")}'
@@ -10208,6 +11024,11 @@ class Harness:
             # workflow waits when the task becomes terminal out-of-band.
             cancel_event = asyncio.Event()
             self._workflow_cancel_events[assignment.task_id] = cancel_event
+            # The lease records the task as workflow-owned before the workflow
+            # stamps its own identity, so a slot that drains while the task is
+            # still held is re-stamped with the lease identity, not left
+            # carrying a dead workflow's.
+            await self._reconcile_claimant_lease(f'workflow registration of task {assignment.task_id}')
 
             # Clear any stale soft-cancel grace stamp from a prior incarnation
             # of this task so a freshly re-dispatched run starts clean (the
@@ -10221,6 +11042,18 @@ class Harness:
             current = asyncio.current_task()
             assert current is not None, '_run_slot must be scheduled as a Task'
             self._workflow_slot_tasks[assignment.task_id] = current
+
+            # ── A later start of a task with a ledger record (task 12591) ────
+            # Asked before the re-cut gate, so an automatic re-cut executes
+            # there in this dispatch. See orchestrator/queued_work_later_start.py.
+            # Bound to ``report`` so the finally records the requeue and
+            # arms the requeue cooldown, as for every other REQUEUED report.
+            # Asked before the recovery pops below, so a requeue leaves the
+            # recovered plan and session for the next dispatch.
+            later_start = await self._ask_later_start(assignment)
+            if later_start is not None:
+                report = later_start
+                return report
 
             recovered_plan = self._recovered_plans.pop(assignment.task_id, None)
             recovered_session = self._recovered_sessions.pop(assignment.task_id, None)
@@ -10245,6 +11078,7 @@ class Harness:
                     )
                 if recut.executed:
                     recovered_plan = recovered_session = recovered_config_dir = None
+                    assignment.task = recut.with_execution(assignment.task)
 
             # ── γ session-resume eligibility guard (task 2774) ────────────────
             # A recovered session is injected as --resume below ONLY when it is
@@ -10572,6 +11406,7 @@ class Harness:
                         config_dir=config_dir,
                         event_store=self.event_store,
                         cost_store=self.cost_store,
+                        shadow=self._shadow_coordinator,
                     )
                 steward_factory = _make_steward
 
@@ -10598,8 +11433,6 @@ class Harness:
             # It admits PRESENT-BUT-UNREADABLE metadata for the same reason, so
             # the gate's loud SKIP is actually reachable from here rather than
             # being a guarantee the dispatch path quietly withholds.
-            from orchestrator import cross_repo_gate  # noqa: PLC0415
-
             if cross_repo_gate.carries_cross_repo_signal(assignment.task) and not await self._run_cross_repo_gate(assignment):
                 # Foreign-owned: task is already blocked + escalated inside the
                 # gate.  Return a BLOCKED report so the caller (and
@@ -10632,8 +11465,6 @@ class Harness:
             # FLIP, so gating dispatch on any other definition (e.g. one that
             # requires a well-formed descriptor) would let a malformed
             # descriptor skip the gate entirely instead of failing closed.
-            from orchestrator import substrate_gate  # noqa: PLC0415
-
             if substrate_gate.carries_substrate_probe(assignment.task) and not await self._run_substrate_gate(assignment):
                 # FLIP detected: task is already blocked + escalated inside
                 # the gate.  Return a BLOCKED report so the caller (and
@@ -10660,6 +11491,7 @@ class Harness:
                 escalation_event=esc_event,
                 usage_gate=self.usage_gate,
                 initial_plan=recovered_plan,
+                initial_plan_origin='recovered',
                 steward_factory=steward_factory,
                 merge_queue=self._merge_queue,
                 merge_worker=self._merge_worker,
@@ -10667,6 +11499,9 @@ class Harness:
                 event_store=self.event_store,
                 cost_store=self.cost_store,
                 cancel_event=cancel_event,
+                task_verify=self._task_verify_dispatcher,
+                task_priority=self._task_priority,
+                verify_cache=self._verify_cache,
                 resume_session_id=recovered_session,
                 run_id=self._run_id,
                 # ε (task 3733): the harness IS the sink — it owns the streak,
@@ -10677,7 +11512,13 @@ class Harness:
                 # the property the single-construction-point factory exists to
                 # guarantee, and the factory's keyword-set tripwire enforces.
                 resume_outcome_sink=self,
+                shadow_coordinator=self._shadow_coordinator,
+                queued_work_launch=launch_for(
+                    assignment, scheduler=self.scheduler, git_ops=self.git_ops,
+                    event_store=self.event_store, config=self.config,
+                ),
             )
+            self._slot_workflow_registry()[assignment.task_id] = workflow
 
             if self.event_store:
                 self.event_store.emit(
@@ -10703,44 +11544,24 @@ class Harness:
                 steward_cost = steward.metrics.total_cost_usd
                 steward_invocations = steward.metrics.invocations
 
-            report = TaskReport(
-                task_id=assignment.task_id,
-                title=assignment.task.get('title', ''),
-                outcome=outcome,
-                cost_usd=workflow.metrics.total_cost_usd,
-                duration_ms=workflow.metrics.total_duration_ms,
-                agent_invocations=workflow.metrics.agent_invocations,
-                execute_iterations=workflow.metrics.execute_iterations,
-                verify_attempts=workflow.metrics.verify_attempts,
-                review_cycles=workflow.metrics.review_cycles,
-                steward_cost_usd=steward_cost,
-                steward_invocations=steward_invocations,
-                completed_at=datetime.now(UTC).isoformat(),
-                block_reason=terminal_report.reason,
-                block_detail=terminal_report.detail,
-                # REVIEW-CYCLE-1 fix: block_phase comes from blocked_from_phase
-                # (the PRE-block WORKING phase), NOT terminal_report.phase (the
-                # terminal machine.state — BLOCKED for a _mark_blocked exit).
-                # _maybe_auto_eval gates its optimistic-path redo on block_phase
-                # in config.auto_eval_phases = {plan,execute,verify,review};
-                # 'blocked' is never a member of that set, so mapping from the
-                # terminal phase would silently and permanently disable the
-                # Lever B/C auto-eval recovery. blocked_from_phase defaults to
-                # None on clean/non-block exits, mapped to '' here — matching
-                # the pre-2247 _last_block_phase default.
-                block_phase=(
-                    terminal_report.blocked_from_phase.value
-                    if terminal_report.blocked_from_phase is not None
-                    else ''
+            block_reason = (
+                self._consume_cancel_reason(assignment.task_id, lease)
+                if terminal_report.hard_cancelled
+                else terminal_report.reason
+            )
+            report = task_report_from_run(
+                assignment,
+                terminal_report,
+                workflow.metrics,
+                (
+                    workflow.artifacts.get_review_cycles_total()
+                    if workflow.artifacts is not None
+                    else 0
                 ),
-                block_category=terminal_report.block_category,
-                # Task 2988: carry the disposition's cap-accounting policy
-                # through to _apply_retry_cap's record_requeue call.
-                counts_against_requeue_cap=terminal_report.counts_against_requeue_cap,
-                # Task 3315 (PRD C2): carry the structured 5xx evidence
-                # through to the same call, where it routes the requeue
-                # to the transient bucket (INV-1).
-                api_error_status=terminal_report.api_error_status,
+                steward_cost,
+                steward_invocations,
+                block_reason=block_reason,
+                completed_at=datetime.now(UTC).isoformat(),
             )
 
             if self.event_store:
@@ -10780,6 +11601,8 @@ class Harness:
                         # requeue-cap path itself already uses.
                         'reason': report.block_reason,
                         'block_phase': report.block_phase,
+                        # Task 8462: present-and-null when unclassified.
+                        'charter_class': report.charter_class_value,
                     },
                 )
 
@@ -10833,20 +11656,8 @@ class Harness:
                 task_id=assignment.task_id,
                 title=assignment.task.get('title', ''),
                 outcome=WorkflowOutcome.CANCELLED,
-                # Ladder: stamped cause → drain → honest residue.  Never a
-                # guess that an unattributed cancel "must have been" a drain.
-                block_reason=(
-                    (
-                        self._cancel_causes().pop(assignment.task_id, None)
-                        if self._owns_slot(assignment.task_id, lease)
-                        # Force-released (task 6660): only the watcher's
-                        # hard-cancel leads there, and the cause registry may
-                        # hold a re-dispatch's entry by now.
-                        else 'terminal_status_cancel'
-                    )
-                    or ('shutdown_drain' if getattr(self, '_draining', False)
-                        else 'cancelled_unattributed')
-                ),
+                completed_at=datetime.now(UTC).isoformat(),
+                block_reason=self._consume_cancel_reason(assignment.task_id, lease),
                 block_phase=_block_phase,
             )
             # Task 3172: emit on the cancel path too.  Before this, the emit
@@ -10886,6 +11697,7 @@ class Harness:
                             'steward_invocations': report.steward_invocations,
                             'reason': report.block_reason,
                             'block_phase': report.block_phase,
+                            'charter_class': report.charter_class_value,
                         },
                     )
             except Exception as emit_exc:  # pragma: no cover - defensive
@@ -10897,14 +11709,32 @@ class Harness:
             return report
         except Exception as e:
             logger.exception(f'Workflow slot error for task {assignment.task_id}: {e}')
+            slot_raised = True
             arm_requeue_cooldown = True  # any unhandled slot exception → arm cooldown in finally
+            if self._slot_exception_streak_store().record_failure(assignment.task_id):
+                await block_repeated_slot_failure(
+                    assignment.task_id,
+                    exc=e,
+                    scheduler=self.scheduler,
+                    escalation_queue=self._escalation_queue,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                )
+                return TaskReport(
+                    task_id=assignment.task_id,
+                    title=assignment.task.get('title', ''),
+                    outcome=WorkflowOutcome.BLOCKED,
+                    block_reason='slot_exception_backstop',
+                )
             return TaskReport(
                 task_id=assignment.task_id,
                 title=assignment.task.get('title', ''),
                 outcome=WorkflowOutcome.BLOCKED,
             )
         finally:
-            # Task 6660: a slot the terminal-status watcher force-released has
+            if not slot_raised:
+                self._slot_exception_streak_store().clear(assignment.task_id)
+            # Task 6660: a force-released slot (the terminal-status watcher's
+            # backstop, or evict_workflow's FORCED stage, task 5153) has
             # already lost its registrations, its claimant and its locks, and a
             # fresh dispatch of the same id may own all of them now.  Only the
             # slot whose lease is still the registered one acts on the task.
@@ -10931,7 +11761,7 @@ class Harness:
                 # path. Best-effort — never blocks slot release.
                 try:
                     await self._maybe_auto_eval(assignment, report)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.warning(
                         'Task %s: auto-eval hook failed (non-fatal): %s',
                         assignment.task_id, exc,
@@ -10944,29 +11774,15 @@ class Harness:
                 # Self-guards on outcome; its own try/except keeps it
                 # best-effort.
                 await self._maybe_bump_routing_tier(assignment, report)
-            # PRD task-status-authority C4/D4 (task 2188, omega1): clear the
-            # claimant to NULL at slot release — unconditionally, for every
-            # outcome (this runs even when report is None, e.g. the
-            # deterministic-gate early return above, so a claimant is never
-            # left stamped for a slot this process no longer owns). Placed
-            # BEFORE scheduler.release so a concurrent re-dispatch racing in
-            # right after release cannot have its fresh restamp clobbered by
-            # this clear; the residual race is closed by
-            # requeue_cooldown_secs (design doc). Best-effort + suppressed —
-            # scheduler.set_task_claimant already swallows its own errors,
-            # but this belt-and-suspenders suppress guarantees a missing
-            # tool/param, absent column, or transient error here can never
-            # block scheduler.release/sem.release below. plan.lock forensics
-            # are left untouched.
-            if owns_slot:
-                with contextlib.suppress(Exception):
-                    await self.scheduler.set_task_claimant(
-                        assignment.task_id, claimant_run_id=None, heartbeat_at=None,
-                    )
             # arm_requeue_cooldown=True (any unhandled workflow-slot exception) arms
             # the existing requeue_cooldown_secs grace window so a freshly-unblocked
             # task is not immediately re-dispatched and re-blocked in a tight loop.
             lease.release(requeued=requeued or arm_requeue_cooldown)
+            # After release, so the lease's fresh ownership snapshot decides:
+            # cleared when nothing holds the task, re-stamped while its merge
+            # request is still in flight.
+            if owns_slot:
+                await self._reconcile_claimant_lease(f'slot release of task {assignment.task_id}')
 
     async def _run_deterministic_slot(self, assignment) -> TaskReport:
         """Run a deterministic gate task via DeterministicRunner.
@@ -10977,8 +11793,6 @@ class Harness:
         or a plain DONE report when the gate has been resolved (resume path).
         """
         from datetime import UTC, datetime
-        if self._escalation_queue is None:
-            raise RuntimeError('_escalation_queue must be initialised before dispatching deterministic tasks')
         # Task 2983 fix (b): dispatch-time double-dispatch guard.  The scheduler
         # can re-select a deterministic task off a STALE eligibility snapshot
         # (deterministic tasks hold no module locks and arm no requeue cooldown
@@ -11008,23 +11822,23 @@ class Harness:
                 completed_at=datetime.now(UTC).isoformat(),
                 block_reason='',
             )
-        runner = DeterministicRunner(
+        outcome = await self._deterministic_runner().run(assignment)
+        return _deterministic_report(assignment.task_id, assignment.task, outcome)
+
+    def _deterministic_runner(self) -> DeterministicRunner:
+        """The runner shape both the deterministic slot and the pure-gate resume path use."""
+        if self._escalation_queue is None:
+            raise RuntimeError('_escalation_queue must be initialised before dispatching deterministic tasks')
+        return DeterministicRunner(
             scheduler=self.scheduler,
             escalation_queue=self._escalation_queue,
-        )
-        outcome = await runner.run(assignment)
-        return TaskReport(
-            task_id=assignment.task_id,
-            title=assignment.task.get('title', ''),
-            outcome=outcome,
-            completed_at=datetime.now(UTC).isoformat(),
-            block_reason='deterministic_gate' if outcome == WorkflowOutcome.BLOCKED else '',
+            predicate_recheck_stall_cap=self.config.deterministic.predicate_recheck_stall_cap,
         )
 
     async def _find_prior_auto_eval_redos(self, original_id: str) -> list[str]:
         """Find active auto-eval redo siblings spawned from ``original_id``.
 
-        Used by ``_maybe_auto_eval`` to supersede stale redo attempts before
+        Used by ``_dispatch_auto_eval_redo`` to supersede stale redo attempts before
         dispatching a new one, so at most one live redo per ``spawned_from``
         survives at a time. Best-effort: fails open to ``[]`` on any error
         since this is housekeeping/dedupe, not a dispatch-blocking check.
@@ -11047,7 +11861,7 @@ class Harness:
                     continue
                 prior_ids.append(tid)
             return prior_ids
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 'Task %s: auto-eval prior-redo lookup failed (%s) — '
                 'skipping supersede',
@@ -11061,7 +11875,7 @@ class Harness:
         """Re-check prior-redo candidates immediately before cancelling them.
 
         ``candidate_ids`` is normally the snapshot ``_find_prior_auto_eval_redos``
-        returned at the *start* of ``_maybe_auto_eval`` — several awaits
+        returned just after ``_dispatch_auto_eval_redo``'s budget check — several awaits
         (submit_task + a status flip) before the cancel loop actually runs.
         This re-check closes two hazards in that window (task 2075 review
         amendment):
@@ -11101,7 +11915,7 @@ class Harness:
             status_by_id, err = await self.scheduler.get_statuses(ids=candidate_ids)
             if err is not None:
                 raise err
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 'Auto-eval supersede re-check failed (%s) — skipping cancel '
                 'of %d candidate(s) this round: %s',
@@ -11144,7 +11958,7 @@ class Harness:
                 {'routing': _bumped_routing_dump(assignment.task.get('metadata'))},
                 metadata_mode='merge',
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 'Task %s: routing-tier bump failed (non-fatal): %s',
                 assignment.task_id, exc,
@@ -11171,7 +11985,7 @@ class Harness:
                 {'routing': _bumped_routing_dump(task.get('metadata'))},
                 metadata_mode='merge',
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 'Task %s: escalate_model routing-tier bump failed (non-fatal): %s',
                 task_id, exc,
@@ -11201,28 +12015,78 @@ class Harness:
     async def _maybe_auto_eval(
         self, assignment, report: TaskReport,
     ) -> None:
-        """Dispatch an auto-eval redo when the optimistic path blocked.
+        """Account for every optimistic-path block: dispatch a full-path redo or record why not.
 
-        Triggers when:
-        - ``report.outcome`` is BLOCKED.
-        - The original task carries ``metadata.optimistic_path`` (set by
-          Lever B or Lever C).
-        - The original task is NOT itself an auto-eval redo.
-        - ``report.block_phase`` is in ``config.auto_eval_phases``.
-        - ``report.block_category`` is not in
-          ``_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES``. ``auto_eval_phases``
-          excludes merge/infra failures as "unlikely to differ on the full
-          path", but a worktree conflict, a verify-infra failure or a branch
-          reset blocks from a working phase (a setup-time conflict reads as
-          ``plan``); the category is what tells them apart.
-        - The 24h auto-eval USD budget has not been exhausted.
+        With ``auto_eval_enabled``, each block that
+        ``orchestrator/src/orchestrator/auto_eval_trigger.py::optimistic_block``
+        reports as a trigger emits exactly one of ``auto_eval_dispatched`` /
+        ``auto_eval_skipped``; any other call emits nothing.
+        """
+        if not getattr(self.config, 'auto_eval_enabled', False):
+            return
+        block = optimistic_block(
+            outcome=report.outcome,
+            block_phase=report.block_phase,
+            block_category=report.block_category,
+            task_metadata=assignment.task.get('metadata') or {},
+            eligible_phases=self.config.auto_eval_phases,
+        )
+        if block is None:
+            return
+        skip = block.static_skip
+        if skip is None:
+            try:
+                skip = await self._dispatch_auto_eval_redo(
+                    assignment, report, block.optimistic_path,
+                )
+            except Exception as exc:
+                self._emit_auto_eval_skipped(
+                    assignment.task_id, report, block,
+                    AutoEvalSkip(AutoEvalSkipReason.HOOK_RAISED),
+                    error=type(exc).__name__,
+                )
+                raise
+        if skip is not None:
+            self._emit_auto_eval_skipped(assignment.task_id, report, block, skip)
+
+    def _emit_auto_eval_skipped(
+        self,
+        task_id: str,
+        report: TaskReport,
+        block: OptimisticBlock,
+        skip: AutoEvalSkip,
+        error: str | None = None,
+    ) -> None:
+        if not self.event_store:
+            return
+        data = {
+            'reason': skip.reason.value,
+            'optimistic_path': block.optimistic_path,
+            'block_phase': report.block_phase,
+            'block_category': report.block_category,
+            'redo_task_id': skip.redo_task_id,
+        }
+        if error is not None:
+            data['error'] = error
+        self.event_store.emit(EventType.auto_eval_skipped, task_id=str(task_id), data=data)
+
+    async def _dispatch_auto_eval_redo(
+        self, assignment, report: TaskReport, optimistic_path: str,
+    ) -> AutoEvalSkip | None:
+        """Submit and release a full-path redo of an optimistic-path block.
+
+        Returns None once the redo is dispatched, else the reason it was not.
 
         A sibling task is submitted via ``submit_task(planning_mode=True)``
         (curator dedupe bypass) with ``metadata.force_full_path=True`` to
         prevent the redo from taking an optimistic path itself, and flipped
-        to pending. Only once that redo exists and is released are the
-        original branch + worktree renamed with a ``-skip-attempt`` suffix,
-        so no failure path leaves the original renamed without a redo.
+        to pending. The original's ``metadata.auto_eval_pair`` back-link is
+        written as soon as the redo is released, so the original side of the
+        pair is visible to the dispatch and resume gates
+        (``orchestrator/src/orchestrator/auto_eval_pair.py``) before the redo
+        can run. Only once that redo exists and is released are the original
+        branch + worktree renamed with a ``-skip-attempt`` suffix, so no
+        failure path leaves the original renamed without a redo.
 
         Then any still-'pending' prior redo siblings sharing the same
         ``spawned_from`` are cancelled (task 2075) so at most one live redo
@@ -11231,21 +12095,7 @@ class Harness:
         siblings are deliberately left alone — see
         ``_AUTO_EVAL_SUPERSEDE_SAFE_STATUSES``.
         """
-        if not getattr(self.config, 'auto_eval_enabled', False):
-            return
-        if report.outcome != WorkflowOutcome.BLOCKED:
-            return
-        if report.block_phase not in self.config.auto_eval_phases:
-            return
-        if report.block_category in _AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES:
-            return
-
         task_metadata = (assignment.task.get('metadata') or {})
-        optimistic_path = str(task_metadata.get('optimistic_path') or '')
-        if not optimistic_path:
-            return
-        if task_metadata.get('auto_eval_redo'):
-            return
 
         # Daily budget check — skip the redo when exhausted.
         used = await self._auto_eval_budget_used_24h()
@@ -11255,7 +12105,7 @@ class Harness:
                 'skipping redo',
                 assignment.task_id, used, self.config.auto_eval_redo_budget_usd,
             )
-            return
+            return AutoEvalSkip(AutoEvalSkipReason.BUDGET_EXHAUSTED)
 
         original_id = assignment.task_id
 
@@ -11284,20 +12134,17 @@ class Harness:
             'files': sanitize_files_for_persist(task_metadata.get('files') or []),
         }
 
-        original_title = str(assignment.task.get('title') or '')
-        title = elide_at_word(f'[auto-eval redo] {original_title}', _REDO_TITLE_MAX)
-        description = (
-            f'Automated full-architect redo of task {original_id} '
-            f'(blocked at phase={report.block_phase} via optimistic path '
-            f'{optimistic_path!r}). Original branch+worktree are renamed to '
-            f'{new_branch} for forensic comparison once this redo is released.'
-            f'\n\nOriginal title: {original_title}'
+        submit_text = redo_submit_text(
+            assignment.task,
+            original_id=original_id,
+            block_phase=report.block_phase,
+            optimistic_path=optimistic_path,
+            new_branch=new_branch,
         )
 
         outcome = await self.scheduler.submit_task({
             'project_root': str(self.config.project_root),
-            'title': title,
-            'description': description,
+            **submit_text,
             'priority': str(assignment.task.get('priority') or 'medium'),
             'metadata': redo_metadata,
             'planning_mode': True,
@@ -11310,7 +12157,7 @@ class Harness:
                 'flip (%r) — aborting redo',
                 original_id, outcome,
             )
-            return
+            return AutoEvalSkip(AutoEvalSkipReason.SUBMIT_PRODUCED_NO_REDO)
 
         # Flip the new task from deferred → pending so the scheduler picks
         # it up on the next tick. Scheduler.set_task_status retries transient
@@ -11318,15 +12165,18 @@ class Harness:
         # return a structured ``{'error': ...}`` body without raising and let
         # the rename below run with the redo still deferred.
         try:
-            await self.scheduler.set_task_status(new_task_id, 'pending')
-        except Exception as exc:  # noqa: BLE001
+            await self.scheduler.set_task_status(new_task_id, TaskStatus.PENDING)
+        except Exception as exc:
             # The flip may have landed despite the failure (a timeout), which
             # would leave a live pending redo with no back-link or budget
             # tracking; if it really failed, a deferred orphan would collide
             # with the next trigger for this original on candidate key. Either
             # way, cancel the redo.
             try:
-                await self.scheduler.set_task_status(new_task_id, 'cancelled')
+                await self.scheduler.set_task_status(
+                    new_task_id, TaskStatus.CANCELLED,
+                    cancel_reason={'kind': 'moot', 'note': _AUTO_EVAL_FLIP_FAILED_NOTE},
+                )
                 disposition = 'redo cancelled'
             except Exception as cancel_exc:
                 disposition = (
@@ -11338,14 +12188,32 @@ class Harness:
                 'redo task %s: %s; original not renamed',
                 original_id, exc, new_task_id, disposition,
             )
-            return
+            return AutoEvalSkip(
+                AutoEvalSkipReason.PENDING_FLIP_FAILED, redo_task_id=str(new_task_id),
+            )
+
+        # Cross-reference the new id back onto the original task.
+        # ``task_metadata`` is the dispatch-time snapshot, so only the owned
+        # key is written; see
+        # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_optimistic_path.
+        try:
+            await self.scheduler.update_task(
+                original_id,
+                metadata={'auto_eval_pair': str(new_task_id)},
+                metadata_mode='merge',
+            )
+        except Exception as exc:
+            logger.warning(
+                'Task %s: auto-eval back-link update failed (%s)',
+                original_id, exc,
+            )
 
         # Only now that the redo is released: set the original's worktree +
         # branch aside under new_branch for forensic comparison.
-        old_path = self.git_ops.worktree_base / original_id
         renamed = False
-        if old_path.exists():
-            try:
+        try:
+            old_path = self.git_ops.worktree_base / original_id
+            if old_path.exists():
                 await self.git_ops.rename_worktree(
                     old_path=old_path,
                     new_path=self.git_ops.worktree_base / new_branch,
@@ -11353,12 +12221,12 @@ class Harness:
                     new_branch=new_branch,
                 )
                 renamed = True
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    'Task %s: auto-eval rename failed (%s) — continuing '
-                    'without rename',
-                    original_id, exc,
-                )
+        except Exception as exc:
+            logger.warning(
+                'Task %s: auto-eval rename failed (%s) — continuing '
+                'without rename',
+                original_id, exc,
+            )
 
         # Supersede prior redo siblings now that the replacement redo is
         # confirmed created — at most one live redo per spawned_from should
@@ -11377,6 +12245,7 @@ class Harness:
         cancellable_redo_ids = await self._filter_cancellable_redos(
             prior_redo_ids,
         )
+        supersede_args = _auto_eval_supersede_cancel_args(str(new_task_id))
         for stale_id in cancellable_redo_ids:
             try:
                 await self.scheduler.dispatch_tool(
@@ -11385,31 +12254,16 @@ class Harness:
                         'project_root': str(self.config.project_root),
                         'id': stale_id,
                         'status': 'cancelled',
+                        **supersede_args,
                     },
                     timeout=15,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning(
                     'Task %s: auto-eval supersede cancel of prior redo '
                     '%s failed (%s) — continuing',
                     original_id, stale_id, exc,
                 )
-
-        # Cross-reference the new id back onto the original task.
-        # ``task_metadata`` is the dispatch-time snapshot, so only the owned
-        # key is written; see
-        # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_optimistic_path.
-        try:
-            await self.scheduler.update_task(
-                original_id,
-                metadata={'auto_eval_pair': str(new_task_id)},
-                metadata_mode='merge',
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                'Task %s: auto-eval back-link update failed (%s)',
-                original_id, exc,
-            )
 
         # Track for budget accounting.
         self._auto_eval_redo_task_ids.add(str(new_task_id))
@@ -11434,6 +12288,7 @@ class Harness:
             original_id, new_task_id, renamed, used,
             len(cancellable_redo_ids), cancellable_redo_ids,
         )
+        return None
 
     async def _auto_eval_budget_used_24h(self) -> float:
         """Sum cost_usd from invocations table for known auto-eval redo
@@ -11452,37 +12307,35 @@ class Harness:
                 frozenset(self._auto_eval_redo_task_ids),
                 since=since,
             )
-        except Exception as exc:  # noqa: BLE001 — never block dispatch on this
+        except Exception as exc:  # never block dispatch on this
             logger.warning(
                 '_auto_eval_budget_used_24h: trailing-24h cost query failed (%s) — fail-open',
                 exc,
             )
             return 0.0
 
-    async def _enforce_cost_ceilings(self) -> None:
-        """Check daily cost ceilings and pause the scheduler on breach.
+    async def _enforce_orch_cost_ceiling(self) -> None:
+        """Pause the scheduler when the orch-wide daily cost ceiling is breached.
 
         Runs every dispatch-loop tick (Harness.run()) immediately before
-        ``scheduler.acquire_next()``.  Two checks, evaluated in order:
+        ``scheduler.acquire_next()``.  Compares the trailing-24h cost of ALL
+        invocations with ``config.orch_daily_cost_ceiling_usd`` and, at or
+        above it, pauses with ``cost_ceiling_orch_exceeded`` /
+        ``PauseClass.COST_CEILING``.  When the scheduler is already paused
+        (from any source), returns immediately to avoid redundant RunStore
+        writes and duplicate log spam.
 
-        1. Watcher ceiling (early warning): trailing-24h cost for
-           invocations with ``role LIKE '%watcher%'`` vs
-           ``config.watcher_daily_cost_ceiling_usd``.
-        2. Orch-wide ceiling (safety net): trailing-24h cost for ALL
-           invocations vs ``config.orch_daily_cost_ceiling_usd``.
+        The watcher ceiling is not enforced here: it suspends only the
+        escalation-watcher supervisor's rotations and never pauses dispatch
+        (:meth:`_watcher_supervisor_loop`; task 14413, Leo ruling on gate
+        14412).
 
-        The first ceiling that trips wins.  When the scheduler is already
-        paused (from any source), returns immediately to avoid redundant
-        RunStore writes and duplicate log spam.
-
-        Delegates to ``CostStore.cost_totals_in_window`` so the
-        role-LIKE-watcher aggregation pattern lives in exactly one place.
-        The trailing-24h window is ``[cutoff_24h_iso, now_iso]`` (inclusive
-        ``BETWEEN``); any invocations written after the ``now_iso`` snapshot
-        are silently excluded — acceptable for a fail-open dispatch guard.
-        On any DB error the method returns immediately without pausing
-        (fail-open: a transient query failure must never stop dispatch).
-        Task 1323.
+        Delegates to ``CostStore.cost_totals_in_window``.  The trailing-24h
+        window is ``[cutoff_24h_iso, now_iso]`` (inclusive ``BETWEEN``); any
+        invocations written after the ``now_iso`` snapshot are silently
+        excluded — acceptable for a fail-open dispatch guard.  On any DB error
+        the method returns immediately without pausing (fail-open: a transient
+        query failure must never stop dispatch).  Task 1323.
         """
         if self.scheduler.is_paused:
             return
@@ -11492,34 +12345,17 @@ class Harness:
         now_iso = now.isoformat()
         cutoff_24h_iso = (now - timedelta(hours=24)).isoformat()
         try:
-            total, watcher = await self.cost_store.cost_totals_in_window(cutoff_24h_iso, now_iso)
-        except Exception as exc:  # noqa: BLE001 — never block dispatch on this
+            total, _ = await self.cost_store.cost_totals_in_window(cutoff_24h_iso, now_iso)
+        except Exception as exc:  # never block dispatch on this
             logger.warning(
-                '_enforce_cost_ceilings: trailing-24h cost query failed (%s) — fail-open',
+                '_enforce_orch_cost_ceiling: trailing-24h cost query failed (%s) — fail-open',
                 exc,
             )
             return
 
-        if watcher >= self.config.watcher_daily_cost_ceiling_usd:
-            logger.warning(
-                '_enforce_cost_ceilings: watcher 24h cost $%.2f >= ceiling $%.2f '
-                '— pausing scheduler',
-                watcher, self.config.watcher_daily_cost_ceiling_usd,
-            )
-            await self.pause_scheduler(
-                'cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING,
-            )
-            # File an L2 outage escalation so the operator learns via their L2
-            # stream that the watcher has been paused (dedup-safe: no-op if one
-            # is already open).  Intentionally NOT done for the orch-wide ceiling
-            # below — that's a different failure mode (the whole orchestrator is
-            # over budget, not specifically the watcher).
-            self._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
-            return
-
         if total >= self.config.orch_daily_cost_ceiling_usd:
             logger.warning(
-                '_enforce_cost_ceilings: orch-wide 24h cost $%.2f >= ceiling $%.2f '
+                '_enforce_orch_cost_ceiling: orch-wide 24h cost $%.2f >= ceiling $%.2f '
                 '— pausing scheduler',
                 total, self.config.orch_daily_cost_ceiling_usd,
             )
@@ -11542,15 +12378,17 @@ class Harness:
 
         # Task 3068 — zero-progress backstop.  Placed here, after the _run_id
         # guard (whose established role as a test no-op hook is preserved) and
-        # BEFORE the outcome branch below, so EVERY outcome flows through the
-        # tracker: requeues accumulate, DONE/BLOCKED reset.
+        # BEFORE the outcome branch below: requeues accumulate, DONE/BLOCKED
+        # reset.  A requeue whose cause was not a dispatch attempt skips the
+        # tracker (orchestrator/src/orchestrator/requeue_cause.py::UNCOUNTED_REQUEUE_CAUSES).
         #
         # Deliberately independent of report.counts_against_requeue_cap: if you
         # are editing the cap logic below, see
         # orchestrator/src/orchestrator/zero_progress_requeue.py (module
         # docstring) for why neither ceiling in this method can see the class of
         # failure that detector catches.
-        self._maybe_zero_progress_requeue_alert(task_id, report)
+        if report.requeue_cause.counts_toward_no_progress:
+            await self._maybe_zero_progress_requeue_alert(task_id, report)
 
         if report.outcome == WorkflowOutcome.REQUEUED:
             attempt_cost = report.cost_usd + report.steward_cost_usd
@@ -11569,10 +12407,11 @@ class Harness:
                 # Task 3315 (PRD contract C2): the structured 5xx evidence is
                 # the PRIMARY transient-routing signal (INV-1).  A report
                 # without it (None) falls back to the legacy marker regex
-                # over block_reason inside is_transient_api_requeue.  This
+                # over block_reason inside transient_api_error_status.  This
                 # closes the TerminalReport -> TaskReport -> record_requeue
                 # -> _transient_requeue_counts chain.
                 api_error_status=report.api_error_status,
+                requeue_cause=report.requeue_cause,
             )
             genuine_exhausted = count >= self.config.requeue_cap
             transient_exhausted = (
@@ -11604,7 +12443,7 @@ class Harness:
             self.scheduler.clear_requeue_count(task_id)
         return requeued
 
-    def _maybe_zero_progress_requeue_alert(
+    async def _maybe_zero_progress_requeue_alert(
         self, task_id: str, report: TaskReport,
     ) -> None:
         """Fold one dispatch into the zero-progress streak; alarm at threshold.
@@ -11636,27 +12475,21 @@ class Harness:
             )
 
             if streak == 0:
-                # Progress. Resolve any alarm we filed, so an operator is not
-                # left holding a blocking L1 for a cleared condition and — more
-                # importantly — so the emitter's has_open_l1 dedup cannot let a
-                # stale pending alert suppress a genuine LATER recurrence.
-                # Ungated by `enabled`: disabling the detector must not strand
-                # an already-filed alarm.
-                if streak_before:
-                    resolve_zero_progress_requeue_alert(
-                        escalation_queue=self._escalation_queue,
-                        event_store=self.event_store,
-                        task_id=task_id,
-                        recovered_streak=streak_before,
-                        threshold=cfg.threshold,
-                        filed_at=self._zero_progress_filed_at,
-                    )
+                # Progress; the resolver's own cheap gate decides whether a disk check is due.
+                resolve_zero_progress_requeue_alert(
+                    escalation_queue=self._escalation_queue,
+                    event_store=self.event_store,
+                    task_id=task_id,
+                    recovered_streak=streak_before,
+                    threshold=cfg.threshold,
+                    filed_at=self._zero_progress_filed_at,
+                )
                 return
 
             if not cfg.enabled:
                 return
 
-            emit_zero_progress_requeue_alert(
+            await emit_zero_progress_requeue_alert(
                 escalation_queue=self._escalation_queue,
                 event_store=self.event_store,
                 task_id=task_id,
@@ -11668,11 +12501,74 @@ class Harness:
                 block_phase=report.block_phase,
                 filed_at=self._zero_progress_filed_at,
             )
-        except Exception as exc:  # noqa: BLE001 — never disturb cap accounting
+        except Exception as exc:  # never disturb cap accounting
             logger.warning(
                 'Task %s: zero-progress requeue check failed (non-fatal): %s',
                 task_id, exc,
             )
+
+    def _close_settle_alarms(self) -> None:
+        """Resolve the alarms a prior process's settle at merge entry left pending.
+
+        Startup step ``1c-settle-alarms``, serving the restart row of
+        plans/start-on-queued-work-prd.md section 5.8: a task waiting at merge
+        entry goes back to pending at a restart and its next start asks again
+        from the ledger, so a wait alarm or an unknown-streak alarm filed for
+        that wait describes nothing still happening.  Only alarms of agent_role
+        ``queued_work_settle.py::SETTLE_AGENT_ROLE`` are touched; a no-op
+        without an escalation queue.
+        """
+        closed = close_settle_alarms(self._escalation_queue)
+        if closed:
+            logger.info('Resolved %d settle alarm(s) left pending by a prior process: %s', len(closed), ', '.join(closed))
+
+    def _inherit_pending_streak_alarms(self) -> None:
+        """Seed the streak detectors from the alarms a prior process left pending.
+
+        Startup step ``2c3-streak-alarms``.  Their trackers and filed-at memos
+        live in memory, so without this their resolvers cannot reach an alarm
+        filed before the restart.  Sync, so it runs atomically on the event
+        loop with respect to any background sweep ``start_all()`` launched.
+        """
+        queue = self._escalation_queue
+        if queue is None:
+            return
+        pending_alarms = queue.get_pending()
+        zero_progress = inherit_zero_progress_alarms(
+            pending_alarms, filed_at=self._zero_progress_filed_at,
+        )
+        veto_streak = inherit_veto_streak_alarms(
+            pending_alarms,
+            filed_at=self._recovery_streak_memo(),
+            tracker=self._seeded_recovery_veto_tracker(),
+            sites=self._veto_streak_release_sites(),
+        )
+        logger.info(
+            'Inherited pending streak alarms from a prior process: %d zero-progress '
+            'requeue, %d recovery veto',
+            len(zero_progress), len(veto_streak),
+        )
+
+    def _veto_streak_release_sites(self) -> tuple[RecoverySite, ...]:
+        """Every veto-streak charging site some sweep in this process releases.
+
+        The reconcile sites always: the startup and idle reconciles run
+        whatever ``stranded_reconcile_enabled`` says.  The deterministic sites
+        only while their sweep runs, because an entry adopted at a site nothing
+        releases would hold its alarm open forever.
+        """
+        if self._deterministic_recon_sweep_runs():
+            return _RECONCILE_RELEASE_SITES + _DETERMINISTIC_RECON_RELEASE_SITES
+        return _RECONCILE_RELEASE_SITES
+
+    def _deterministic_recon_sweep_runs(self) -> bool:
+        """Whether this process registers the deterministic recon sweep.
+
+        The one answer both the sweep's registration and
+        :meth:`_veto_streak_release_sites` read, so a site is adopted only
+        where a sweep will release it.
+        """
+        return self.config.deterministic_recon_sweep_enabled
 
     def _emit_recovery_disposition(
         self,
@@ -11749,21 +12645,24 @@ class Harness:
             if cfg is None or not cfg.enabled:
                 return None
 
-            # getattr-tolerant: several narrow-scope test harnesses build a
-            # Harness via Harness.__new__(Harness), bypassing __init__ and its
-            # seeding above (the documented hazard at _get_ground_truth).
-            tracker = getattr(self, '_recovery_veto_tracker', None)
-            if tracker is None:
-                tracker = RecoveryVetoStreakTracker()
-                self._recovery_veto_tracker = tracker
+            tracker = self._seeded_recovery_veto_tracker()
 
             # Shared with the Scheduler's twin adapter rather than hand-rolled
             # here: classify_pins is consulted for BUCKETING and the streak
             # alarm's human-parked gate only (never for the veto answer), and
             # records=None carries its store-unavailable third state, which
-            # must never collapse into "no records".
+            # must never collapse into "no records"; where that gate can decide
+            # a filing the pending queue feeds it too, because a cluster L2 may
+            # sit under another task id (task 7716).
             pins = pin_buckets(
                 task_id, records, store_unavailable=store_unavailable,
+                holder_candidates=pending_holder_candidates(
+                    getattr(self, '_escalation_queue', None), site,
+                    reason=reason,
+                    store_unavailable=store_unavailable,
+                    streak_escalation_enabled=cfg.streak_escalation_enabled,
+                    suppress_human_parked=cfg.streak_escalation_suppress_human_parked,
+                ),
             )
             buckets = pins.buckets
 
@@ -11857,12 +12756,25 @@ class Harness:
                 ),
             )
             return observation
-        except Exception as exc:  # noqa: BLE001 — telemetry never disturbs a sweep
+        except Exception as exc:  # telemetry never disturbs a sweep
             logger.warning(
                 'Task %s: recovery-disposition emission failed (non-fatal): %s',
                 task_id, exc,
             )
             return None
+
+    def _seeded_recovery_veto_tracker(self) -> RecoveryVetoStreakTracker:
+        """The veto-streak tracker, seeded on demand.
+
+        getattr-tolerant: several narrow-scope test harnesses build a Harness
+        via ``Harness.__new__(Harness)``, bypassing ``__init__`` and its
+        seeding (the documented hazard at ``_get_ground_truth``).
+        """
+        tracker = getattr(self, '_recovery_veto_tracker', None)
+        if tracker is None:
+            tracker = RecoveryVetoStreakTracker()
+            self._recovery_veto_tracker = tracker
+        return tracker
 
     def _recovery_streak_memo(self) -> dict[str, int]:
         """The veto-streak filed_at memo, seeded on demand.
@@ -11907,7 +12819,7 @@ class Harness:
         """
         try:
             self._recovery_process_latch().discard(str(site))
-        except Exception as exc:  # noqa: BLE001 — bookkeeping never aborts a sweep
+        except Exception as exc:  # bookkeeping never aborts a sweep
             logger.warning(
                 'recovery queue-absent notice re-arm failed (non-fatal): %s', exc,
             )
@@ -11932,7 +12844,7 @@ class Harness:
             tracker = getattr(self, '_recovery_veto_tracker', None)
             if tracker is not None:
                 tracker.clear(site, task_id)
-        except Exception as exc:  # noqa: BLE001 — bookkeeping never aborts a tick
+        except Exception as exc:  # bookkeeping never aborts a tick
             logger.warning(
                 'Task %s: recovery veto-streak clear failed (non-fatal): %s',
                 task_id, exc,
@@ -11942,7 +12854,7 @@ class Harness:
         self,
         tally: RecoverySweepTally,
         *,
-        sites: Sequence[RecoverySite] = (RecoverySite.reconcile_sweep,),
+        sites: Sequence[RecoverySite] = _RECONCILE_RELEASE_SITES,
     ) -> None:
         """End-of-pass: drop every streak this sweep did NOT re-observe.
 
@@ -12020,7 +12932,7 @@ class Harness:
                     threshold=threshold,
                     filed_at=self._recovery_streak_memo(),
                 )
-        except Exception as exc:  # noqa: BLE001 — bookkeeping never aborts a sweep
+        except Exception as exc:  # bookkeeping never aborts a sweep
             logger.warning(
                 'recovery veto-streak release failed (non-fatal): %s', exc,
             )
@@ -12062,8 +12974,12 @@ class Harness:
     def _record_slot_report(
         self, report: TaskReport, task_reports: list[TaskReport],
     ) -> None:
-        """Append, persist, and feed a finished slot's report to review checkpoints."""
+        """Append and persist a finished slot's report; review checkpoints start from merge landings instead."""
         task_reports.append(report)
+        self._persist_task_result(report)
+
+    def _persist_task_result(self, report: TaskReport) -> None:
+        """Save *report* to runs.db ``task_results``; a failure is logged, never raised."""
         if self._run_store and self._run_id:
             try:
                 self._run_store.save_task_result(
@@ -12071,12 +12987,6 @@ class Harness:
                 )
             except Exception as e:
                 logger.warning(f'Failed to persist task result {report.task_id}: {e}')
-        if report.outcome == WorkflowOutcome.DONE and self.review_checkpoint:
-            self.review_checkpoint.record_merge(self._task_modules.pop(report.task_id, []))
-            if (self.review_checkpoint.should_trigger()
-                    and self._review_task is None
-                    and not self._draining):
-                self._trigger_review_checkpoint()
 
     def _compute_tallies(self, task_reports: list[TaskReport]) -> None:
         """Fill ``self.report`` aggregates from the collected task reports.
@@ -12098,52 +13008,13 @@ class Harness:
         self.report.total_cost_usd = sum(r.cost_usd for r in task_reports)
 
     async def _run_full_review_and_tag(self) -> None:
-        """Run a full review and tag any tasks it creates with code modules.
-
-        The body of the post-completion review minus its gating ``if`` — the
-        caller owns the gate (unconditional on the exit path; rate-limited via
-        ``should_run_full`` on the run-forever idle path).  Mirrors
-        ``_run_review_checkpoint`` but calls ``run_full`` instead of
-        ``run_focused``.
-        """
+        """Run the --until-idle exit full review and tag any tasks it creates with code modules; the caller owns the gate."""
         assert self.review_checkpoint is not None
         logger.info('Running full post-completion review...')
         try:
-            await self._account_review(await self.review_checkpoint.run_full(), 'Full review')
+            await self._account_review(await self.review_checkpoint.run_full(), ReviewMode.FULL.label)
         except Exception as e:
             logger.error(f'Full review failed: {e}')
-
-    def _trigger_review_checkpoint(self) -> None:
-        """Spawn a review checkpoint as a concurrent task.
-
-        The main loop will pause task acquisition while ``_review_task`` is
-        set, but in-flight tasks continue in their worktrees.
-        """
-        task = asyncio.create_task(
-            self._run_review_checkpoint(), name='review-checkpoint',
-        )
-        self._review_task = task
-        self._live_tasks.add(task)
-        task.add_done_callback(self._finish_review_checkpoint)
-
-    def _finish_review_checkpoint(self, t: asyncio.Task) -> None:
-        """Done-callback of the review task: let the loop dispatch again."""
-        self._live_tasks.discard(t)
-        self._review_task = None
-        error = None if t.cancelled() else t.exception()
-        if error is not None:
-            logger.error(f'Review checkpoint error: {error}')
-
-    async def _run_review_checkpoint(self) -> None:
-        """Execute a focused review checkpoint."""
-        assert self.review_checkpoint is not None
-        logger.info('Starting review checkpoint...')
-        try:
-            await self._account_review(
-                await self.review_checkpoint.run_focused(), 'Review checkpoint',
-            )
-        except Exception as e:
-            logger.error(f'Review checkpoint failed: {e}')
 
     async def _account_review(self, review_report: ReviewReport, label: str) -> None:
         """Tally a finished review, then tag the tasks it created with modules."""
@@ -12165,13 +13036,19 @@ class Harness:
             label, review_report.findings_count, len(review_report.tasks_created),
             review_report.cost_usd,
         )
-        # Agents may already have set modules on the tasks they created; the
-        # batch tagger is the fallback for any that lack them.
-        if _MODULE_TAGGER_ENABLED and review_report.tasks_created:
+
+    def _stamp_startup_completed(self) -> datetime:
+        """Record on this run's runs row that startup finished; return the instant."""
+        at = datetime.now(UTC)
+        if self._run_store is not None and self._run_id is not None:
             try:
-                await self._tag_task_modules()
-            except Exception as tag_err:
-                logger.warning(f'Post-review module tagging failed: {tag_err}')
+                self._run_store.mark_startup_completed(self._run_id, at)
+            except Exception:
+                logger.warning(
+                    'Failed to record startup completion for run %s', self._run_id,
+                    exc_info=True,
+                )
+        return at
 
     def _checkpoint_stores(self) -> None:
         """Run WAL TRUNCATE checkpoint on each SQLite store — best-effort.
@@ -12221,30 +13098,87 @@ class Harness:
         except OSError as e:
             logger.warning('Failed to save HarnessReport: %s', e)
 
-    async def _start_merge_worker(self) -> None:
-        """Start the merge queue worker as a background asyncio task.
+    async def _start_shadow_eval(self) -> None:
+        """Host this run's shadow coordinator: the 'shadow-eval' ManagedService start phase.
 
-        Uses SpeculativeMergeWorker (two-coroutine pipeline) — the sole
+        Fails the cells a previous run left held. Shadow evaluation never
+        stops a run, so a failure is logged and leaves no coordinator.
+        """
+        try:
+            coordinator = build_shadow_coordinator(
+                self.config,
+                run_store=self._run_store,
+                event_store=self.event_store,
+                cost_store=self.cost_store,
+                escalation_queue=self._escalation_queue,
+                scheduler=self.scheduler,
+                git_ops=self.git_ops,
+                usage_gate=self.usage_gate,
+                run_id=self._run_id or '',
+            )
+            if coordinator is not None:
+                await coordinator.reconcile_on_start()
+        except Exception:
+            logger.exception('shadow eval: start failed; this run hosts no shadow coordinator')
+            return
+        self._shadow_coordinator = coordinator
+
+    async def _stop_shadow_eval(self) -> None:
+        if self._shadow_coordinator is not None:
+            await self._shadow_coordinator.aclose()
+
+    async def _run_shadow_settle_pass(self) -> None:
+        """``pass_fn`` for 'shadow-settle': settle what is observable, then expire.
+
+        Settling first means an overdue cell whose task landed or was
+        cancelled settles rather than expiring.
+        """
+        if self._shadow_coordinator is not None:
+            await self._shadow_coordinator.settle_observed()
+            await self._shadow_coordinator.expire(datetime.now(UTC))
+
+    async def _build_known_red_book(self) -> KnownRedBook:
+        """The project's known-red book over runs.db (plans/rotating-merge-test-schedule-prd.md §6.7).
+
+        A book whose tables cannot be read starts empty and files its own L1 (K9).
+        """
+        db = runs_db(self.config.project_root) if self.event_store is None else self.event_store.db_path
+        scheduler = self.scheduler
+        return await KnownRedBook.load(
+            tables=KnownRedStore(db),
+            event_store=self.event_store,
+            settings=lambda: self.config.merge_known_red,
+            escalation_queue=self._escalation_queue,
+            filer=None if scheduler is None else MainFixTaskFiler(scheduler),
+            owner_status=(
+                None if scheduler is None
+                else task_owner_status(SchedulerChronicFlakeTaskClient(scheduler, self.config.project_root))
+            ),
+            project_root=str(self.config.project_root),
+            is_ancestor=unknown_ancestry,
+        )
+
+    async def _run_known_red_tick_pass(self) -> None:
+        """One 'known-red-tick' pass: the book's expiry, owners, filings and operator clears; no-op before it is built."""
+        book = self._known_red_book
+        if book is not None:
+            await book.tick(datetime.now(UTC))
+
+    async def _start_merge_worker(self) -> None:
+        """Construct the merge worker: the 'merge-worker' ManagedService start phase.
+
+        :meth:`_launch_merge_worker_loop` runs it.  Uses SpeculativeMergeWorker (two-coroutine pipeline) — the sole
         merge worker (MQ-refactor task ν retired the legacy serial
         MergeWorker).
 
         Also builds and stores the StaleServiceRestartCoordinator and wires
         its note_merge method as the merge worker's on_merge_landed callback.
         """
-        from orchestrator.merge_lane.liveness import (
-            MergeLivenessConfigError,
-            enforce_merge_liveness_margin,
-            enforce_persistent_worktree_serial_lane,
-        )
-        from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        # K = 1 (local trust-anchor) + number of enabled remote verify runners.
-        # Sizes the liveness guard (merge_ahead_bound + num_hosts), the
-        # serial-lane bound (num_hosts), and the worker's speculation cap
-        # (speculation_depth).  All three knobs derive from ONE expression so
-        # they cannot drift apart as verify_runners grows.  num_hosts=K makes
-        # the per-host bound ceil(K/num_hosts)=ceil(K/K)=1, so each of the K
-        # hosts runs at most one in-flight merge-verify at a time.
+        # K = verify hosts + 1 counts the frontier and sizes the worker's
+        # speculation cap (speculation_depth).  Leased verifies are bounded by
+        # the hosts (one allocator slot each), so the serial-lane guard below
+        # takes the host count and its per-host bound stays 1.
         #
         # NOTE: K was previously pinned to _MERGE_AHEAD_BOUND (=1).  Wired from
         # config.verify_runners by task 1716 (Lever C operator-enable path).
@@ -12253,6 +13187,12 @@ class Harness:
         # NOTE: use self._speculation_k — single shared source so GitOps spec-pool
         # size (set at __init__) and speculation_depth here cannot drift apart.
         _k: int = self._speculation_k
+
+        # Fail-CLOSED, outside the non-fatal try below: the lane timing budgets
+        # derive from the merge-verify budget over every module the lane verifies
+        # (task 9140, INV-16), and a worker running on fallback timing is the
+        # silent misconfiguration the derivation exists to refuse.
+        timing = LaneTimingBudgets.for_registry(self.config)
 
         # Fail-CLOSED on an over-budget liveness verdict: refuse to start the merge
         # worker and propagate MergeLivenessConfigError to the caller.
@@ -12267,9 +13207,9 @@ class Harness:
         # changed, not because the guard weakened.
         #
         # Intentional asymmetry: enforce_persistent_worktree_serial_lane below
-        # still receives num_hosts=_k (per-host serial-lane bound is genuinely
+        # still receives the host count (per-host serial-lane bound is genuinely
         # per-host; that guard's model did not change).  Only the liveness guard
-        # drops _k: the two guards describe independent physical constraints.
+        # takes no bound: the two guards describe independent physical constraints.
         #
         # Any OTHER exception (e.g. config resolution failure in a mock or
         # misconfigured environment) is still fail-OPEN (non-fatal warning),
@@ -12282,12 +13222,14 @@ class Harness:
             logger.warning('enforce_merge_liveness_margin failed (non-fatal): %s', e)
 
         # Fail-CLOSED: persistent warm worktree is serial-lane-only (PRD §10
-        # invariant 3).  If the knob is on and _k > 1, refuse startup rather
-        # than risk concurrent cargo on a shared target/.
-        # num_hosts=_k: each of the K hosts gets its own serial lane so
-        # per-host lane bound = ceil(K/num_hosts) = 1.
+        # invariant 3).  If the knob is on and more than one leased verify could
+        # share a host, refuse startup rather than risk concurrent cargo on a
+        # shared target/.  Leased verifies are bounded by the hosts, so each
+        # host gets its own serial lane: per-host bound = hosts/hosts = 1.
         enforce_persistent_worktree_serial_lane(
-            self.config, merge_ahead_bound=_k, num_hosts=_k,
+            self.config,
+            merge_ahead_bound=self._verify_hosts,
+            num_hosts=self._verify_hosts,
         )
 
         self._service_restart_coordinators = [
@@ -12303,7 +13245,23 @@ class Harness:
         train_callback_factory = build_train_callback_factory(
             self.scheduler, self.git_ops, self.config,
         )
+        # Marks a parked carrier done when its unawaited request lands (task
+        # 13019). It holds the live delivered_checks and recovery_emission
+        # sub-models and reads them at settle time, so a config reload reaches
+        # it as it reaches the landed-outbox reconciles, which read their
+        # guards per call.
+        carrier_closer = CarrierLandingCloser(
+            tasks=self.scheduler,
+            git_ops=self.git_ops,
+            escalations=self._escalation_queue,
+            provenance_conflict_sink=self._provenance_conflict_sink,
+            schedule=self._schedule_coro_threadsafe,
+            project_root=str(self.config.project_root),
+            delivered_checks=self.config.delivered_checks,
+            recovery_emission=self.config.recovery_emission,
+        )
 
+        self._known_red_book = await self._build_known_red_book()
         self._merge_worker = SpeculativeMergeWorker(
             self.git_ops,
             self._merge_queue,
@@ -12318,21 +13276,54 @@ class Harness:
             usage_gate=getattr(self, 'usage_gate', None),
             cost_store=getattr(self, 'cost_store', None),
             provenance_conflict_sink=self._provenance_conflict_sink,
+            verifier=(
+                PRODUCTION_VERIFIER.joined_to(self._verify_cache)
+                if self._merge_verifier is None else self._merge_verifier
+            ),
             deployed_sha=self._deployed_sha,
             verify_hosts=[r.name for r in self.config.verify_runners],
+            runner_quarantine=self._runner_quarantine,
+            host_holder_reader=self._host_pool.holders,
+            on_host_readmitted=self._note_verify_host_readmitted,
+            task_priority=self._task_priority,
+            screen=MergeScreen(
+                self.git_ops, event_store=self.event_store,
+                escalation_queue=self._escalation_queue,
+                cold_fallbacks=self._cold_fallbacks,
+            ),
+            shadow_coordinator=(
+                NULL_FINALIZED_SINK if self._shadow_coordinator is None else self._shadow_coordinator
+            ),
+            merge_evidence=self.config.merge_evidence,
+            scan_runner=CulpritScanRunner(self.git_ops, self.config),
+            known_red_book=self._known_red_book,
+            merge_pool=self.config.merge_pool,
+            note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
+            timing=timing,
+            unawaited_landing_sink=carrier_closer,
         )
+        # Manage every remote host from the start, so a task-path bench before
+        # the first merge lands on a tracked host (task 6670).  Without a
+        # deployed sha no remote verify runs, and the build would refuse.
+        if self._deployed_sha is not None:
+            self._merge_worker.ensure_host_allocator(self.config)
+        logger.info('Speculative merge worker constructed; its loop is launched after startup')
 
+    async def _launch_merge_worker_loop(self) -> None:
+        """Run the constructed merge worker's loop as a background task.
+
+        Called once by run() after ``scheduler.finish_startup()`` and never under
+        dry_run, so nothing consumes ``_merge_queue`` during the startup block
+        (plans/startup-hardening-prd.md §3.4).
+        """
+        if self._merge_worker is None:
+            logger.warning('No merge worker was constructed at startup; the merge loop is not launched')
+            return
         # task 2828 (limb 1) — STARTUP SURVIVOR BARRIER.  Reap any orphaned
         # verify subtree from a PREVIOUS run still alive under the warm
-        # _merge-verify lane BEFORE scheduling the worker loop, hence before
-        # its first reset_persistent_merge_worktree can `git reset --hard` /
-        # `git clean -xfd` that tree out from under a live build.  On restart
-        # both existing guards are blind to such a survivor: the merge_verify
-        # flock died with the process and the holder-pgid lease reads stale
-        # (dead pgid → fail-OPEN).  Fail-OPEN here (mirrors the
-        # enforce_merge_liveness_margin generic-except precedent above): the
-        # barrier is best-effort, so a failure is logged and swallowed rather
-        # than aborting merge-worker startup.
+        # _merge-verify lane before the loop's first
+        # reset_persistent_merge_worktree can `git reset --hard` it out from
+        # under a live build.  Best-effort: a failure is logged and swallowed.
         try:
             await self.git_ops.reap_merge_verify_survivors()
         except Exception as e:
@@ -12344,24 +13335,104 @@ class Harness:
             self._merge_worker.run(), name='merge-worker',
         )
         logger.info('Speculative merge worker started')
+        self._merge_worker.resume_drift_check(self.config)
 
     async def _stop_merge_worker(self) -> None:
         """Stop the merge worker gracefully.
 
-        First closes any honoured restart-drain request still open: what is
-        in flight now is what the stop kills (task 5371).
+        A worker whose loop was never launched is left unstopped: stop() would
+        resolve every recovered request blocked with the shutdown reason, and
+        unresolved, the journal re-recovers them next start (pinned by
+        test_harness_lifecycle_registry.py).  A launched worker's stop first
+        closes any honoured restart-drain request still open: what is in
+        flight now is what the stop kills (task 5371).
         """
-        if self._merge_worker_task is not None and self._merge_worker is not None:
-            try:
-                self._drain_participant.on_shutdown()
-            except Exception:
-                logger.warning('fleet_drain shutdown report failed (fail-open)', exc_info=True)
-            await self._merge_worker.stop()
-            self._merge_worker_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._merge_worker_task
-            self._merge_worker_task = None
-            logger.info('Merge worker stopped')
+        worker, task = self._merge_worker, self._merge_worker_task
+        if worker is None:
+            return
+        if task is None:
+            logger.info(
+                'Merge loop was never launched; %d queued merge request(s) '
+                'are left to the journal', self._merge_queue.qsize(),
+            )
+            return
+        try:
+            self._drain_participant.on_shutdown()
+        except Exception:
+            logger.warning('fleet_drain shutdown report failed (fail-open)', exc_info=True)
+        await worker.stop()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        self._merge_worker_task = None
+        logger.info('Merge worker stopped')
+
+    def _bench_verify_host(self, name: str, exc: RunnerUnavailable) -> None:
+        """The task pool's bench sink: one RunnerUnavailable bench on the merge lane.
+
+        The allocator is ensured first, so the host is managed and the
+        unreachability thresholds come from config before the bench.  Without
+        a running merge worker there is no tracker to bench on and no reprobe
+        sweep to readmit the host: logged, no-op.  A merge-lane fault is
+        logged and never reaches the task verify, as the worker's readmit
+        hook never lets a task-pool fault reach the merge lane.
+        """
+        task = self._merge_worker_task
+        worker = self._merge_worker if task is not None and not task.done() else None
+        if worker is None:
+            logger.warning(
+                'Remote verify host %s is unavailable (%s), but no merge worker '
+                'is running to bench it', name, exc,
+            )
+            return
+        try:
+            worker.ensure_host_allocator(self.config)
+            worker.bench_unavailable_runner(name, exc)
+        except Exception:
+            logger.exception(
+                'Benching unavailable remote verify host %r on the merge lane raised; '
+                'the task verify goes on without the bench', name,
+            )
+
+    def _task_priority(self, task_id: str) -> TaskPriority:
+        """The live scheduler's effective tier and pin for *task_id*, read through
+        ``self.scheduler`` on every call (task 9908)."""
+        return self.scheduler.task_priority(task_id)
+
+    def _verify_admission_priority_wiring(self) -> AdmissionPriorityWiring:
+        """Task-verify plans' priority wiring (task 8261): the scheduler lookup, and one
+        unknown-tier streak whose L1s go to the late-bound escalation queue."""
+        streak = self._unknown_tier_streak(PriorityGate.VERIFY_ADMISSION)
+        return AdmissionPriorityWiring(lookup=self._task_priority, note_pick=streak.note_pick)
+
+    def _unknown_tier_streak(self, gate: PriorityGate) -> UnknownTierStreak:
+        """*gate*'s unknown-tier streak over the scheduler lookup, its L1s filed to and
+        resolved on the late-bound escalation queue."""
+        return UnknownTierStreak(
+            gate, lookup_wired=True,
+            escalate=lambda l1: file_sentinel_l1(self._escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(
+                self._escalation_queue, sentinel, resolution,
+            ),
+        )
+
+    def _note_verify_host_readmitted(self, name: str) -> None:
+        """The merge lane's readmission hook: re-offer *name* to the task pool's waiters."""
+        self._host_pool.note_readmitted(name, self.config)
+
+    def _note_review_landing(self) -> None:
+        """Start the review checkpoint this landing makes due, as a live task the shutdown drain cancels."""
+        if self.review_checkpoint is None or self._draining:
+            return
+        task = self._review_trigger.note_landing(self.review_checkpoint)
+        if task is not None:
+            self._live_tasks.add(task)
+            task.add_done_callback(self._live_tasks.discard)
+
+    def _redispatch_verify_admission(self) -> None:
+        """Re-offer the free turns of every admission gate this process owns (a config reload)."""
+        redispatch_admission(self.config)
+        self._host_pool.redispatch_all(self.config)
 
     async def _note_merge_all(
         self, task_id: str, base_sha: str, head_sha: str
@@ -12387,7 +13458,10 @@ class Harness:
         the diff fetch below, since it needs only the fact that ``main``
         advanced, not the changed-file list — it must fire on every landed
         advance even when the diff fetch errors (which skips the coordinators).
+
+        First of all, the landing may make a review checkpoint due.
         """
+        self._note_review_landing()
         await self._note_offline_lane(task_id, base_sha, head_sha)
 
         prefetched_diff, err = await self.git_ops.get_merge_diff_files(base_sha, head_sha)
@@ -12404,7 +13478,7 @@ class Harness:
             await self._maybe_pipeline_landing_tripwire(
                 task_id, base_sha, head_sha, prefetched_diff,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 '_note_merge_all: pipeline-landing tripwire failed for %s..%s: %s',
                 base_sha[:12],
@@ -12416,7 +13490,7 @@ class Harness:
         for coord in self._service_restart_coordinators:
             try:
                 await coord.note_merge(task_id, base_sha, head_sha, prefetched_diff=prefetched_diff)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning(
                     '_note_merge_all: coordinator %s note_merge failed: %s',
                     getattr(coord, '_service_name', repr(coord)),
@@ -12519,7 +13593,7 @@ class Harness:
         )
         try:
             await notifiee(task_id, base_sha, head_sha)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.warning(
                 'offline-lane on_post_merge notifiee raised for task %s; ignoring (fail-open)',
                 task_id,
@@ -12539,7 +13613,7 @@ class Harness:
         is a clean no-op.  Default False/False → byte-identical to prior
         behaviour (trivially revertible).
 
-        Mirrors ``_start_merge_worker``'s create_task launch, but is
+        Mirrors ``_launch_merge_worker_loop``'s create_task launch, but is
         additionally gated on a lockfile acquire: a refused acquire (e.g. a
         second orchestrator instance racing to start the same lane) is
         logged and skipped (fail-open) rather than raised, leaving the
@@ -12561,6 +13635,7 @@ class Harness:
             task_client=SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root),
             escalation_queue=self._escalation_queue,
             pass_outcome_hooks=lane_pass_outcome_hooks(self.config, self._escalation_queue),
+            stopping=lambda: self.draining,
         )
         if not worker.acquire_lock():
             logger.warning(
@@ -12824,7 +13899,7 @@ class Harness:
             on_failure_escalation = (
                 EscalationSpec(
                     queue_dir=str(self._escalation_queue.queue_dir),
-                    task_id='orchestrator-self-redeploy',
+                    task_id=Sentinel.ORCHESTRATOR_SELF_REDEPLOY.value,
                     summary='Orchestrator self-restart fire-time failure',
                     detail=(
                         f'systemd-run transient unit {transient_unit} exited '
@@ -12937,10 +14012,11 @@ class Harness:
         The ``pass_fn`` of the merge-heartbeat service, so it refreshes on
         its own cadence whatever the dispatch loop is doing (task 5344).
         Fail-open: any exception (state read or disk write) is swallowed and
-        logged.
+        logged; the WARNING names ``ORCH_UNIT`` and its expected shape only
+        when that value fails ``is_bare_unit_name``.
         """
+        unit = os.environ.get('ORCH_UNIT', '')
         try:
-            unit = os.environ.get('ORCH_UNIT', '')
             reading = await self._drain_participant.on_heartbeat_pass()
             queue_empty = self._merge_queue.empty()
             if reading.depth is None:
@@ -12958,13 +14034,28 @@ class Harness:
                 deployed_sha=(
                     None if self._deployed_sha is None else self._deployed_sha.to_wire()
                 ),
+                verify_host_benches=self._benched_verify_hosts(),
             )
             await asyncio.to_thread(write_heartbeat, resolve_fleet_dir(), unit, payload)
         except Exception:
-            logger.warning(
-                'merge heartbeat write failed; continuing (fail-open)',
-                exc_info=True,
-            )
+            if is_bare_unit_name(unit):
+                logger.warning(
+                    'merge heartbeat write failed; continuing (fail-open)', exc_info=True,
+                )
+            else:
+                logger.warning(
+                    'merge heartbeat write failed; continuing (fail-open). ORCH_UNIT '
+                    "was %r, but it must be this orchestrator's systemd unit, e.g. "
+                    'orchestrator-dark-factory.service; set it on that unit.',
+                    unit,
+                    exc_info=True,
+                )
+
+    def _benched_verify_hosts(self) -> list[dict[str, Any]]:
+        """The merge worker's benched verify hosts for the heartbeat (task 9050); [] with no worker."""
+        if self._merge_worker is None:
+            return []
+        return verify_host_benches(self._merge_worker.snapshot().get('hosts', ()))
 
     def _announce_deployed_sha(self) -> None:
         """Log the deployed sha; warn and emit an event when it is flagged (6565 D1).
@@ -13029,7 +14120,7 @@ class Harness:
         closure over the same source.
 
         WHY NOT THE HEADER.  ``X-Escalation-Identity`` carries only a bare role
-        string (see the header constant here and
+        string (see ``escalation/src/escalation/models.py::IDENTITY_HEADER`` and
         ``escalation/src/escalation/authority.py``), is read only at non-filing
         sites (``resolve_issue``, ``stamp_triage``, ``promote_to_l2``), and
         regular dispatched agents send no header at all — no run_id/session_id/
@@ -13061,6 +14152,18 @@ class Harness:
 
         return _lookup
 
+    def _build_prefix_resolver(self) -> PrefixResolver | None:
+        """fused-memory's ``POST /resolve-prefix`` (PRD D7), or no uuid-prefix guard at all.
+
+        Under the D8 null sentinel fused-memory is absent by design, so every
+        resolution would be 'unavailable', and the guard's storm alarm would
+        file a blocking L1 about an outage nobody can fix.
+        """
+        url = self.config.fused_memory.url
+        if is_fm_null_sentinel(url):
+            return None
+        return PrefixResolverClient(base_url=url).resolve_prefix
+
     async def _start_escalation_server(self) -> None:
         """Start the escalation MCP server as a background asyncio task."""
         if not HAS_ESCALATION:
@@ -13070,8 +14173,11 @@ class Harness:
 
         queue_dir = escalation_queue_dir(self.config.project_root)
         self._escalation_queue = EscalationQueue(queue_dir)  # type: ignore[possibly-unbound]
-        self._escalation_queue.set_notify_callback(self._on_escalation)
-        self._escalation_queue.set_resolve_callback(self._on_escalation_resolved)
+        # Both callbacks set asyncio.Events, so they run on this loop even when
+        # the escalation server's threadpool tools fire them.
+        loop = asyncio.get_running_loop()
+        self._escalation_queue.set_notify_callback(self._on_escalation, deliver_on=loop)
+        self._escalation_queue.set_resolve_callback(self._on_escalation_resolved, deliver_on=loop)
 
         # Late-bind the shared provenance-conflict sink (task 2677) now that
         # the real queue exists — self._provenance_conflict_sink was
@@ -13080,6 +14186,22 @@ class Harness:
         # SpeculativeMergeWorker, so the worker's copy of the attribute
         # updates automatically.
         self._provenance_conflict_sink.escalation_queue = self._escalation_queue
+
+        # Late-bound like the provenance-conflict sink above; run() created the event store first.
+        self._cold_fallbacks.bind(
+            escalation_queue=self._escalation_queue,
+            event_store=self.event_store,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+            stopping=lambda: self.draining,
+        )
+        # Late-bound like the cold-fallback reporter, process-wide for
+        # VerifyRunnerPool.dispatch (PRD OQ9, build_cache_observer.py).
+        self._build_cache_observer.bind_queue(
+            escalation_queue=self._escalation_queue,
+            event_store=self.event_store,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
+        bind_process_observer(self._build_cache_observer)
 
         # Wire escalation queue into review checkpoint so it can triage
         # escalations the deep reviewer emits against the synthetic review
@@ -13107,12 +14229,24 @@ class Harness:
             task_status_lookup=self._build_task_status_lookup(),
             task_claimant_lookup=self._build_task_claimant_lookup(),
             merge_inflight_registry=self._merge_inflight_registry,
+            merge_hold=self.prepare_merge_hold,
             store_identity=StoreIdentity(  # type: ignore[possibly-unbound]
                 kind='project',
                 queue_dir=self._escalation_queue.queue_dir,
                 project_id=self.config.fused_memory.project_id,
                 project_root=self.config.project_root,
             ),
+            prefix_resolver=self._build_prefix_resolver(),
+            composed_tool_names=OPS_TOOL_NAMES,
+        )
+        register_ops_tools(
+            mcp_server,
+            ops=self,
+            slots=PollingWorkflowSlots(
+                is_active=self.is_workflow_active, cancel=self.cancel_workflow,
+            ),
+            scheduler=self.scheduler,
+            git_ops=self.git_ops,
         )
         host = self.config.escalation.host
         port = self.config.escalation.port
@@ -13167,17 +14301,24 @@ class Harness:
         operator-tuned "an unattended L0 this old is overdue" bound avoids
         minting a guessed constant.
 
+        The anchor decides CLASSIFICATION only: the ``'stale-strand'`` stamp,
+        the per-strand event and the WARNING line.  The level-1 record is
+        filed only when a strand had a workflow waiting (Leo's ruling (b) on
+        esc-__stale_l0_strand_sweep__-4, task 5200).  With
+        ``info_l0_router_enabled`` the info notes the router owns are routed
+        first, never dismissed unread (plans/info-l0-disposition-router-prd.md
+        boundary #16): a held or still-unrouted one survives the sweep for the
+        orphan reaper, and none is counted as a strand, so the records filed
+        are for blocking strands.  An info strand (the router off, or an
+        eval-lane note the router does not own) is stamped and reported but
+        files no record; it stays readable by id from the escalation archive.
+
         Why the startup sweep is the ONLY place this class is ever observed:
         ``_reap_orphan_l0_escalations`` skips any L0 whose task has a live
         workflow attending it ("active workflow will handle it"), so a blocking
         L0 with a parked workflow can never age out there.  The origin strand
         esc-5189-7 sat pending 20h58m for exactly that reason — a workflow WAS
         attending it — and then this sweep closed it as ordinary restart noise.
-
-        Info notes the info-L0 router owns are routed first, never dismissed
-        unread (plans/info-l0-disposition-router-prd.md boundary #16): a held
-        or still-unrouted one survives the sweep for the orphan reaper, and
-        none is counted as a strand.
         """
         if self._escalation_queue is None:
             return
@@ -13200,7 +14341,7 @@ class Harness:
             )
 
         # Telemetry is strictly secondary to the dismissal above: a failure
-        # here must never abort startup (the _file_reblock_guard_l2 precedent).
+        # here must never abort startup (the born_at_l2.py::_emit_created precedent).
         try:
             self._report_stale_l0_strands(strands)
         except Exception as e:  # pragma: no cover - defensive
@@ -13230,18 +14371,21 @@ class Harness:
                         timeout_secs=self.config.info_l0_router_ticket_timeout_secs,
                         exit_kind=ExitKind.RESTART,
                     )
-            sweep.close()
+            await sweep.close()
         except Exception:
             logger.exception('info-l0-router: the startup amnesty pass failed')
 
-    def _snapshot_stale_l0_strands(self, threshold_secs: float) -> list[dict[str, Any]]:
+    def _snapshot_stale_l0_strands(self, threshold_secs: float) -> list[StaleL0Strand]:
         """Per-record detail for the L0s about to be swept as strands.
 
         Taken BEFORE ``dismiss_all_pending`` because the sweep returns only an
-        int, and the whole point of task 3172 is the per-record detail.  Safe
-        to read here: this runs at startup step 1c, immediately after
-        ``_lifecycle.start_all()``, with no dispatched workflows yet, so the
-        queue is single-writer.
+        int, and the whole point of task 3172 is the per-record detail.  This
+        runs at startup step 1c with no in-process workflows dispatched yet,
+        but other processes (fused-memory middlewares, reconciliation) write
+        the same queue directory and may file or resolve an L0 between this
+        snapshot and ``dismiss_all_pending``, so the per-record detail is
+        best-effort telemetry.  The concurrency contract is
+        ``escalation/src/escalation/sweep.py``'s module docstring.
 
         ``workflow_blocked`` is DERIVED from the record's own severity, not
         from harness runtime state: at this point the process has just
@@ -13255,45 +14399,19 @@ class Harness:
         if self._escalation_queue is None:
             return []
 
-        strands: list[dict[str, Any]] = []
         try:
-            now = datetime.now(UTC)
-            for esc in self._escalation_queue.get_pending():
-                if esc.level != 0 or self._router_owns(esc):
-                    continue
-                # fallback=datetime.max — same sentinel direction as the queue
-                # side, so an unparseable timestamp is never mistaken for a
-                # maximally stale strand.  A parse failure logs a WARNING.
-                parsed, ok = parse_timestamp_or_warn(
-                    esc.timestamp,
-                    fallback=datetime.max.replace(tzinfo=UTC),
-                    context=f'_dismiss_stale_escalations:{esc.id}',
-                )
-                if not ok:
-                    continue
-                age_secs = (now - parsed.astimezone(UTC)).total_seconds()
-                if age_secs < threshold_secs:
-                    continue
-                strands.append({
-                    'escalation_id': esc.id,
-                    'task_id': esc.task_id,
-                    'pending_secs': round(age_secs),
-                    'severity': esc.severity,
-                    'workflow_blocked': esc.severity != 'info',
-                    'category': esc.category,
-                    'agent_role': esc.agent_role,
-                    'resolution_class': 'stale-strand',
-                })
+            return find_stale_l0_strands(
+                self._escalation_queue.get_pending(),
+                now=datetime.now(UTC),
+                threshold_secs=threshold_secs,
+                router_enabled=self.config.info_l0_router_enabled,
+            )
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f'Failed to snapshot stale L0 strands: {e}')
-        return strands
+            return []
 
-    def _report_stale_l0_strands(self, strands: list[dict[str, Any]]) -> None:
-        """Emit one event per swept strand and file the aggregate escalation.
-
-        No-op when nothing was stranded — an ordinary restart that sweeps only
-        seconds-old L0s stays quiet.
-        """
+    def _report_stale_l0_strands(self, strands: list[StaleL0Strand]) -> None:
+        """Emit one event per swept strand, log the sweep, and hand it to the record filer."""
         if not strands:
             return
 
@@ -13301,28 +14419,31 @@ class Harness:
             for strand in strands:
                 self.event_store.emit(
                     EventType.stale_l0_strand_dismissed,
-                    task_id=strand['task_id'],
-                    data={k: v for k, v in strand.items() if k != 'task_id'},
+                    task_id=strand.task_id,
+                    data={**strand.event_data(), 'resolution_class': 'stale-strand'},
                 )
 
-        max_age = max(s['pending_secs'] for s in strands)
+        sweep = _StaleL0StrandSweep(tuple(strands))
+        filing = (
+            'filing the level-1 strand record' if sweep.files_a_record
+            else 'no level-1 record filed because no workflow was waiting'
+        )
         logger.warning(
-            f'Dismissed {len(strands)} STALE-STRAND L0 escalation(s) at startup '
-            f'(max pending {max_age}s); these had been waiting far longer than '
-            f'the {self.config.orphan_l0_timeout_secs:.0f}s strand threshold and '
-            f'are NOT ordinary restart artifacts'
+            f'Dismissed {len(sweep.strands)} STALE-STRAND L0 escalation(s) at startup '
+            f'(max pending {sweep.max_pending_secs}s, {sweep.workflow_waiting} with a '
+            f'workflow waiting); these had been waiting far longer than the '
+            f'{self.config.orphan_l0_timeout_secs:.0f}s strand threshold and are '
+            f'NOT ordinary restart artifacts; {filing}'
         )
 
-        self._file_stale_l0_strand_escalation(strands)
+        self._file_stale_l0_strand_escalation(sweep)
 
     # Strand-sweep aggregate escalation (task 3172).  One record per sweep that
-    # strands anything, however many strands it sweeps.  The rate is bounded by
-    # the strand threshold, not by a guard: each sweep dismisses every pending
-    # L0, so a strand at the next sweep was filed after this one and has aged
-    # past orphan_l0_timeout_secs since (task 4988).
-    _STALE_L0_STRAND_SENTINEL: str = '__stale_l0_strand_sweep__'
-    _STALE_L0_STRAND_ROOT_CAUSE: str = 'stale_l0_strand_sweep'
-    _STALE_L0_STRAND_ROLE: str = 'harness-stale-l0-strand-sweep'
+    # strands an L0 a workflow was waiting on (task 5200), however many strands
+    # it sweeps.  The rate is bounded by the strand threshold, not by a guard:
+    # each sweep dismisses every pending L0, so a strand at the next sweep was
+    # filed after this one and has aged past orphan_l0_timeout_secs since
+    # (task 4988).
 
     @staticmethod
     def _open_stale_l0_strand_records(
@@ -13341,7 +14462,7 @@ class Harness:
             (
                 (e.id, clustered_by.get(e.id))
                 for e in pending
-                if e.level == 1 and e.root_cause == Harness._STALE_L0_STRAND_ROOT_CAUSE
+                if e.level == 1 and e.root_cause == STALE_L0_STRAND_ROOT_CAUSE
             ),
             key=lambda record: record[0],
         )
@@ -13365,8 +14486,11 @@ class Harness:
             f'the strands this sweep dismissed, which no earlier record lists.\n\n'
         )
 
-    def _file_stale_l0_strand_escalation(self, strands: list[dict[str, Any]]) -> None:
+    def _file_stale_l0_strand_escalation(self, sweep: _StaleL0StrandSweep) -> None:
         """File ONE level-1 escalation for the strands this restart destroyed.
+
+        Filed only when ``sweep.files_a_record``: a strand had a workflow
+        waiting.  The record then names every strand, info ones included.
 
         Level is load-bearing.  ``dismiss_all_pending`` sweeps every pending L0
         at startup, so an aggregate filed at L0 would be erased by the very
@@ -13385,24 +14509,18 @@ class Harness:
         it into the same decision instead of closing it as a duplicate.
         """
         queue = getattr(self, '_escalation_queue', None)
-        if not queue or not strands:
+        if not queue or not sweep.files_a_record:
             return
+        strands = sweep.strands
         try:
             open_records = self._open_stale_l0_strand_records(queue.get_pending())
 
-            max_age = max(s['pending_secs'] for s in strands)
-            blocked = sum(1 for s in strands if s['workflow_blocked'])
-            summary = (
+            max_age = sweep.max_pending_secs
+            summary = clip_summary(
                 f'{len(strands)} L0 escalation(s) stranded across restart '
-                f'(max pending {max_age}s, {blocked} with a workflow waiting)'
-            )[:200]
-            lines = '\n'.join(
-                f'  - {s["escalation_id"]} (task {s["task_id"]}): pending '
-                f'{s["pending_secs"]}s, severity={s["severity"]}, '
-                f'workflow_blocked={s["workflow_blocked"]}, category={s["category"]}, '
-                f'agent_role={s["agent_role"]}'
-                for s in strands
+                f'(max pending {max_age}s, {sweep.workflow_waiting} with a workflow waiting)'
             )
+            lines = '\n'.join(s.detail_line() for s in strands)
             earlier = self._cite_open_stale_l0_strand_records(open_records)
             detail = (
                 f'The startup L0 sweep dismissed {len(strands)} escalation(s) that had '
@@ -13430,13 +14548,13 @@ class Harness:
                 'listed ids before closing this record.'
             )
             esc = Escalation(
-                id=queue.make_id(self._STALE_L0_STRAND_SENTINEL),
-                task_id=self._STALE_L0_STRAND_SENTINEL,
-                agent_role=self._STALE_L0_STRAND_ROLE,
+                id=queue.make_id(STALE_L0_STRAND_SENTINEL),
+                task_id=STALE_L0_STRAND_SENTINEL,
+                agent_role=STALE_L0_STRAND_ROLE,
                 severity='blocking',
                 category='risk_identified',
                 level=1,
-                root_cause=self._STALE_L0_STRAND_ROOT_CAUSE,
+                root_cause=STALE_L0_STRAND_ROOT_CAUSE,
                 summary=summary,
                 detail=detail,
                 suggested_action='investigate_stranded_escalation',
@@ -13453,7 +14571,7 @@ class Harness:
                 len(strands), exc_info=True,
             )
 
-    def _rehydrate_merge_halt(self) -> str | None:
+    async def _rehydrate_merge_halt(self) -> str | None:
         """Restore merge-halt state from preserved L1 escalations after restart.
 
         On restart, SpeculativeMergeWorker is constructed fresh (un-halted,
@@ -13463,11 +14581,14 @@ class Harness:
         owner.  (stash_failed is the main-checkout-hygiene halt category from
         task 2758: a park of project_root's dirty tracked tree failed.)
 
-        This method scans the settled post-dismissal queue for preserved
-        level-≥1 records of the relevant categories and restores the (halted,
-        owner-registered) state, so the existing _on_escalation_resolved ->
-        unhalt_wip path cleanly releases the halt when the operator resolves
-        the record.
+        This method selects the preserved level-≥1 records whose category is
+        in ``orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES``
+        from the settled post-dismissal queue and hands them to
+        ``orchestrator/src/orchestrator/merge_halt_rehydration.py::rehydrate_merge_halt``,
+        which re-tests project_root's hygiene predicate and, when it holds,
+        restores the (halted, owner-registered) state, so the existing
+        _on_escalation_resolved -> unhalt_wip path cleanly releases the halt
+        when the operator resolves the record.
 
         LEVEL PREDICATE IS ``>= 1``, NOT ``== 1`` (task 3537, spec §7.9: "halt
         rehydration matches on category at level >= 1 — promotion must not
@@ -13488,11 +14609,18 @@ class Harness:
         after the next restart, and an operator who deliberately parked (rather
         than resolved) it would face a fleet-wide merge stall clearable only by
         a full resolve or ``force_unhalt_merge_queue``.  One record, one
-        meaning: still open ⇒ still halting.
+        meaning: an open record re-asserts its halt across a restart only while
+        project_root's hygiene predicate measures true or cannot be measured
+        (task 3876); a record measured clean is stamped ``halt_released_at``
+        and never re-owns a halt.
 
         The lower bound stays at 1 deliberately: a level-0 record is
         auto-dismissed at startup by ``dismiss_all_pending``, so honouring one
         would resurrect a halt from a record nothing will ever resolve.
+
+        ``worktree_rebase_conflict`` is deliberately absent from the category
+        set: a conflict inside one task's worktree never owns a merge-queue
+        halt (task 4838).
 
         Returns the escalation id that now owns the halt, or None if no action
         was taken.
@@ -13503,36 +14631,26 @@ class Harness:
         candidates = [
             esc for esc in self._escalation_queue.get_pending()
             if esc.level >= 1
-            and esc.category in {'wip_conflict', 'unmerged_state', 'stash_failed'}
+            and esc.category in MERGE_HALT_CATEGORIES
         ]
-        if not candidates:
-            return None
-
-        if len(candidates) > 1:
-            logger.warning(
-                '_rehydrate_merge_halt: %d qualifying level-≥1 record(s) '
-                'found; registering only the most recent as halt owner.  The '
-                'merge queue will resume as soon as that owner is resolved — '
-                'even though %d older record(s) remain pending.  Resolve the '
-                'most-recent one last to avoid premature queue resumption.',
-                len(candidates),
-                len(candidates) - 1,
-            )
-        esc = max(candidates, key=lambda e: datetime.fromisoformat(e.timestamp))
-        reason = (
-            f'Rehydrated merge halt from preserved L{esc.level} {esc.id} '
-            f'(category={esc.category}) after restart'
+        return await rehydrate_merge_halt(
+            candidates,
+            probe=self.git_ops,
+            worker=self._merge_worker,
+            records=self._escalation_queue,
         )
-        self._merge_worker.halt_for_wip(reason)
-        self._merge_worker.set_halt_owner(esc.id)
-        logger.warning(reason)
-        return esc.id
 
     async def _recover_pending_merges(self) -> dict:
         """Rehydrate in-flight merge requests from the durable journal (task 1772).
 
         Delegates to ``recover_pending_merges`` which:
         - Drops records whose branch is missing or already landed on main.
+          A dropped request already on main whose landed-outbox row proves its
+          own merge commit reached main gets its ``merge_finalized`` 'done'
+          (task 7810), unless a run already finalized it 'done'.  The
+          row is read through ``landed_lookup=MergeProvenance.lookup``, which
+          the merge worker binds at startup step 1b, before this step (1c0a);
+          unbound, the lookup returns None and the drop stays silent.
         - Collapses per-branch duplicate journal entries through the SHARED
           in-flight registry BEFORE enqueue (task 2926, C3 γ): the descendant-
           most snapshot tip enqueues once and the rest attach as peer waiters,
@@ -13561,7 +14679,29 @@ class Harness:
         ``run()`` can thread the recovered requests' branches into
         :meth:`_reap_orphaned_merge_worktrees` (task 2060) — a recovered
         in-flight worktree is re-adopted rather than reaped.
+
+        No workflow awaits a recovered request, so each one's outcome is
+        adopted by
+        ``orchestrator/src/orchestrator/recovered_merge_owner.py::RecoveredMergeOwner``
+        (task 7277): a landing drives the landed-outbox done-write through
+        :meth:`_reconcile_landing`, a durable failure blocks the task and files
+        an L1, and an outcome that halted the merge queue files the halt-owning L1.
+
+        Each recovered request's in-progress task then re-takes its journalled
+        files through
+        ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``
+        (task 10093), before the first ``acquire_next``, which
+        ``Scheduler.finish_startup`` gates. A request that recorded the keys it
+        held at intake (``held_lock_keys``, a merge submitted for a task no
+        workflow held, task 10214) re-takes exactly those, whatever its task's
+        status. So does each pending or in-progress
+        task whose ``merge_rejoin`` stamp a recovered request's fixable failure
+        left (plans/one-merge-request-per-task-prd.md D19): the stamp, not a
+        request, owns that hold until the task is dispatched.
         """
+        holds, owner, intake = self._build_merge_hold_parts()
+        self._recovered_merge_holds = holds
+        self._merge_hold_intake = intake
         report = await recover_pending_merges(
             self._merge_store,
             self._merge_queue,
@@ -13573,7 +14713,18 @@ class Harness:
             registry=self._merge_inflight_registry,
             enqueue_merge_request=enqueue_merge_request,
             select_recovery_winner=select_recovery_winner,
+            landed_lookup=MergeProvenance.lookup,
+            pipeline_depth=self._merge_pipeline_depth,
         )
+        requests = report.get('requests', [])
+        owner.adopt(requests, schedule=self._schedule_coro_threadsafe)
+        await holds.restore(requests)
+        stamped, unread = await SchedulerChronicFlakeTaskClient(
+            self.scheduler, self.config.project_root,
+        ).find_tasks_by_metadata(
+            MERGE_REJOIN_METADATA_KEY, None, list(STAMP_HOLD_STATUSES), include_value=True,
+        )
+        await holds.restore_from_stamps(unread if unread is not None else pending_stamps(stamped))
         logger.info(
             '_recover_pending_merges: recovered=%d dropped=%d coalesced=%d '
             'journal_corrupt=%s',
@@ -13583,6 +14734,51 @@ class Harness:
             report.get('journal_corrupt', False),
         )
         return report
+
+    def _build_merge_hold_parts(
+        self,
+    ) -> tuple[RecoveredMergeHolds, RecoveredMergeOwner, MergeHoldIntake]:
+        """The holds, owner and intake of merges no workflow awaits, built once per start.
+
+        Step 1c0a builds and stores them before it recovers the journal, so a
+        recovery failure still leaves ``merge_request`` an intake (task 10214).
+        The recovered requests and every submission that takes a hold share them.
+        """
+        holds = RecoveredMergeHolds(
+            self.scheduler, lock_depth=self.config.lock_depth, event_store=self.event_store,
+        )
+        owner = RecoveredMergeOwner(
+            tasks=self.scheduler,
+            escalations=self._escalation_queue,
+            reconcile_landing=self._reconcile_landing,
+            merge_halt=self._merge_worker,
+            in_flight=self._merge_inflight_registry,
+            event_store=self.event_store,
+            holds=holds,
+            stopping=lambda: self.draining,
+            branch_tip=lambda request: self.git_ops.resolve_branch_sha(
+                f'{self.config.git.branch_prefix}{request.task_id}',
+            ),
+        )
+        intake = MergeHoldIntake(
+            tasks=self.scheduler,
+            branch_files=self.git_ops,
+            holds=holds,
+            owner=owner,
+            schedule=self._schedule_coro_threadsafe,
+        )
+        return holds, owner, intake
+
+    async def prepare_merge_hold(self, task_id: str, branch: QueuedBranch) -> IntakeHold | None:
+        """The file hold a merge of *branch* for task *task_id* takes at intake, if any (task 10214).
+
+        ``merge_hold_intake.py::MergeHoldIntake.prepare``, which never raises;
+        None until step 1c0a has built the intake.
+        """
+        if self._merge_hold_intake is None:
+            logger.debug('No merge hold intake before step 1c0a: task %s takes no hold', task_id)
+            return None
+        return await self._merge_hold_intake.prepare(task_id, branch)
 
     async def _reap_orphaned_merge_worktrees(self, recovered_requests) -> None:
         """Reap aged orphaned ``_merge-*`` worktrees at startup (task 2060, I6).
@@ -13622,7 +14818,9 @@ class Harness:
         :func:`reconcile_landed_outbox`, which resolves each unconsumed row
         to RC-1 (not actually landed → prune, no phantom done), RC-2 (landed
         but not yet marked done → drive the done-write, then prune), or RC-3
-        (already done → prune only, no second done-write).  A no-op when the
+        (terminal → prune only, no second done-write; a parked status keeps
+        its row, which the summary ages and ``parked_landed_rows.py`` bounds
+        with one L1, open while a kept row is overdue).  A no-op when the
         merge worker is absent (disabled / not yet constructed) or has no
         bound ``LandedOutbox``, mirroring
         :meth:`_reap_orphaned_merge_worktrees`'s None-guard.
@@ -13643,24 +14841,31 @@ class Harness:
             return
         report = await reconcile_landed_outbox(
             self._merge_worker._landed_outbox, self.git_ops, self.scheduler,
-            provenance_conflict_sink=self._provenance_conflict_sink,
-            project_root=str(self.config.project_root),
-            check_timeout_secs=self.config.delivered_checks.check_timeout_secs,
-            delivered_checks_enabled=self.config.delivered_checks.enabled,
+            **self._landed_reconcile_guards(),
         )
+        now = time.time()
         logger.info(
             '_reconcile_landed_outbox: pruned_not_landed=%d marked_done=%d '
             'already_done_pruned=%d skipped=%d stale_conflict=%d '
-            'delivered_checks_withheld=%d errors=%d',
-            report.get('pruned_not_landed', 0),
-            report.get('marked_done', 0),
-            report.get('already_done_pruned', 0),
-            report.get('skipped', 0),
-            report.get('stale_conflict', 0),
+            'pruned_stale_evidence=%d delivered_checks_withheld=%d errors=%d '
+            'skipped_parked=%d parked_ages=%s',
+            report.counts.get('pruned_not_landed', 0),
+            report.counts.get('marked_done', 0),
+            report.counts.get('already_done_pruned', 0),
+            report.counts.get('skipped', 0),
+            report.counts.get('stale_conflict', 0),
             # .get(..., 0) like its siblings: a report dict from an older or
             # foreign reconciler must not abort startup over a telemetry field.
-            report.get('delivered_checks_withheld', 0),
-            report.get('errors', 0),
+            report.counts.get('pruned_stale_evidence', 0),
+            report.counts.get('delivered_checks_withheld', 0),
+            report.counts.get('errors', 0),
+            report.counts.get('skipped_parked', 0),
+            parked_row_ages(report.parked, now=now),
+        )
+        sync_parked_rows_l1(
+            report.parked, now=now,
+            max_age_secs=self.config.landed_outbox.parked_row_max_age_secs,
+            escalation_queue=self._escalation_queue,
         )
 
     async def _landed_dispatch_gate(self, task_id: str) -> bool:
@@ -13686,10 +14891,13 @@ class Harness:
 
         Passes the shared ``self._provenance_conflict_sink`` through to
         :func:`reconcile_landed_task` (task 2677): a ``done_evidence_stale``
-        rejection of the inline done-write now reports ``'stale_conflict'``
-        rather than propagating, and ``reconcile_landed_task`` maps that
-        disposition to ``True`` too — a contested task must not dispatch
-        while under arbitration, same as an already-landed one.
+        rejection of the inline done-write no longer propagates. A rejection
+        the gate proves stale disposes of the row as
+        ``'pruned_stale_evidence'``, so this gate no longer withholds the
+        task (task 13178). :meth:`_already_landed_dispatch_gate` still holds
+        a non-deterministic task under its own arbitration hold while that
+        L2 is pending. Only an unproven verdict reports ``'stale_conflict'``,
+        which gates like an already-landed task.
 
         ARMS the RC-2 delivered-capability guard (task 3057) from live
         config, exactly as :meth:`_reconcile_landed_outbox` does — the two
@@ -13708,14 +14916,54 @@ class Harness:
             git_ops=self.git_ops,
             scheduler=self.scheduler,
             outbox=self._merge_worker._landed_outbox,
-            provenance_conflict_sink=self._provenance_conflict_sink,
-            project_root=str(self.config.project_root),
-            check_timeout_secs=self.config.delivered_checks.check_timeout_secs,
-            delivered_checks_enabled=self.config.delivered_checks.enabled,
+            **self._landed_reconcile_guards(),
         )
+
+    async def _reconcile_landing(self, task_id: str) -> str | None:
+        """Drive *task_id*'s landed-outbox done-write; its row's disposition, None with no row.
+
+        The disposition is
+        ``orchestrator/src/orchestrator/merge_lane/worker.py::reconcile_landed_row``'s,
+        under the same guards as :meth:`_landed_dispatch_gate`.
+        """
+        outbox = self._merge_worker._landed_outbox if self._merge_worker is not None else None
+        row = outbox.lookup(task_id) if outbox is not None else None
+        if outbox is None or row is None:
+            return None
+        return await reconcile_landed_row(
+            row, git_ops=self.git_ops, scheduler=self.scheduler, outbox=outbox,
+            main_sha=await self.git_ops.get_main_sha(), **self._landed_reconcile_guards(),
+        )
+
+    def _landed_reconcile_guards(self) -> dict[str, Any]:
+        """The RC-2 guards every landed-outbox reconcile passes, so its callers stay in lockstep."""
+        return {
+            'provenance_conflict_sink': self._provenance_conflict_sink,
+            'project_root': str(self.config.project_root),
+            'check_timeout_secs': self.config.delivered_checks.check_timeout_secs,
+            'delivered_checks_enabled': self.config.delivered_checks.enabled,
+        }
 
     async def _read_already_landed_tick_view(self) -> AlreadyLandedTickView:
         return await read_already_landed_tick_view(self.git_ops)
+
+    def _allowance_reserve_refusal(self, work_class: WorkClass) -> ReserveRefusal | None:
+        """The usage gate's reserve refusal of *work_class* now: the scheduler's dispatch hold (task 10431).
+
+        Read through reserve_dispatch_hold.py::reserve_refusal, the guard that
+        keeps a raising gate from reaching dispatch.
+        """
+        gate = self.usage_gate
+        return None if gate is None else gate.reserve_refusal(work_class)
+
+    def _halted_lane_merge_waiter(self, task_id: str) -> HaltedLaneWaiter | None:
+        """*task_id*'s undecided merge request waiting in a halted lane, if any (task 12013)."""
+        if self._merge_worker is None:
+            return None
+        req = self._merge_worker.halted_lane_waiter(task_id)
+        if req is None:
+            return None
+        return HaltedLaneWaiter(task_id=task_id, request_id=req.request_id, lane=req.lane)
 
     async def _read_pending_escalations_by_task(self) -> PendingEscalationsByTask | None:
         if self._escalation_queue is None:
@@ -13736,32 +14984,35 @@ class Harness:
         consults LIVE GIT STATE rather than the durable LandedOutbox, so it
         also catches landings that never went through this orchestrator's
         merge queue: a sibling direct-merge, a prior orchestrator run, or a
-        squash/rebase/manual landing.  Installed as
+        rebase/manual landing (not a multi-commit squash; see the off-main-tip
+        arm below).  Installed as
         ``self.scheduler._already_landed_gate``.
 
         **Cheap pre-filter** (task 2313 review): ``resolve_branch_sha`` is
         resolved ONCE up front — a single ``git rev-parse --verify`` — so
         the common per-tick case (a branch that doesn't exist yet, or
-        doesn't exist any more) skips ``is_ancestor`` and
-        ``branch_content_in_main`` entirely instead of spawning subprocesses
-        that would only fail through to False.  When the branch is absent,
-        only the merge-marker search runs, since that's the one check that's
+        doesn't exist any more) skips ``is_ancestor`` and the landing
+        producer entirely instead of spawning subprocesses that would only
+        fail through to False.  When the branch is absent, only the
+        merge-marker search runs, since that's the one check that's
         meaningful without a live ref; ``find_merge_marker``'s own internal
         gate already returns None whenever the branch ref still exists, so
         calling it in the branch-exists case would always be a wasted
-        no-op.  The task-citation lookup is likewise deferred into the two
-        branches that actually consume it (ancestry and content-equivalence)
-        rather than hoisted, so the common not-landed path never pays for
-        it.
+        no-op.  The live-branch arms both judge that one resolved tip.
 
-        Ancestry-path guards mirror ``_reconcile_one_stranded``'s own guard
-        sequence so this gate can never flip a false positive: an open
-        escalation at ANY level is a deliberate handoff (never
-        second-guessed); a degenerate branch (tip == branch_base_sha)
-        carries zero task work, so ``is_ancestor`` returning True is a
-        trivial false "already on main" signal; and a missing citation
-        rejects the zero-commit-branch shape where no commit on main
-        actually cites this task.
+        An open escalation at ANY level is a deliberate handoff, never
+        second-guessed by a flip.  Past that veto, the ancestry path (live tip
+        an ancestor of main) hands the whole landing decision to
+        :func:`~orchestrator.merge_lane.landing_evidence.branch_work_landed`,
+        the non-decaying patch-id producer, on the tip resolved here.  Its
+        guards run in a normative order, each refusing a shape the next would
+        wrongly accept: a degenerate branch (tip == branch_base_sha) carries
+        zero task work, so ``is_ancestor`` returning True is a trivial false
+        "already on main" signal; a no-op landing merged an empty net diff;
+        containment asks whether the branch's own commits are patch-id
+        present on main; and attribution anchors the stamp on a commit citing
+        the task, else on the tip's patch-id twin.  Every reject on this path
+        is recorded, never escalated, and the task dispatches.
 
         **Any-level escalation veto** (task 3534, PRD
         ``plans/task-escalation-state-graph-prd.md`` eta-0 / spec
@@ -13824,24 +15075,27 @@ class Harness:
         incarnation (branch deleted + re-created under the same task id)
         and vetoes the flip.
 
-        The content-equivalence fallback catches landings that are NOT
-        ancestors of main (squashed/rebased/manually-applied) by comparing
-        the branch's actual changed files against main
-        (:meth:`~orchestrator.git_ops.GitOps.branch_content_in_main`).  It
-        delegates to :func:`~orchestrator.merge_lane.landing_evidence.validate_landing_evidence`
-        (DISCOVERY mode, task 2678) to discover and attribute the citation
-        commit and anchors on it; a content-equivalent landing that carries
-        no task-citing commit (or whose citation's effect is no longer
-        present at main HEAD) is no longer silently anchored on main HEAD —
-        it escalates instead via ``_file_unattributed_landing_escalation``.
-        **Accepted risk**: this path can false-positive
-        on a branch whose completed-so-far files coincidentally match
-        main's independent content while the rest of the task's scope is
-        still unfinished — the primitive only sees the branch's own diff
-        footprint, not the task's intended full scope.  This is a
-        deliberate tradeoff to catch genuine squash/rebase/manual landings
-        (see :meth:`~orchestrator.git_ops.GitOps.branch_content_in_main`'s
-        docstring for the accepted-risk rationale).
+        The off-main-tip arm catches landings whose live tip is NOT an
+        ancestor of main (rebased, cherry-picked, or a single-commit squash).
+        It does NOT catch a squash of a multi-commit branch: the squash
+        commit's one patch-id matches none of the branch's commits, so the
+        producer answers ``not_landed`` and the task dispatches.  That residual
+        is accepted, not overlooked (enumeration doc §7).  The same producer
+        decides it, by patch-id containment of the branch's own
+        non-merge commits plus attribution (a commit citing the task, else
+        the tip's patch-id twin on main), and the stamp anchors on that
+        evidence, never on main HEAD.  Why later commits on main cannot undo
+        that answer is the producer's non-decay invariant, stated once in
+        :func:`~orchestrator.merge_lane.landing_evidence.branch_work_landed`.
+        Its ``no_attribution`` reject means the work IS on main but nothing
+        attributes it to this task, so it escalates via
+        ``_file_unattributed_landing_escalation`` rather than stamp
+        unattributed provenance; every other reject is recorded at
+        :attr:`~orchestrator.landing_reject_emission.LandingRejectSite.already_landed_gate_off_main_tip`
+        and the task dispatches.  **Accepted risk**: containment sees only the
+        commits the branch carries, not the task's intended full scope, so a
+        branch whose completed-so-far commits landed while the rest of the
+        task is unfinished reads as landed.
 
         **done_evidence_stale short-circuit** (task 2677): if any of the
         three flip attempts below hits ``_mark_in_progress_done`` and that
@@ -13882,8 +15136,8 @@ class Harness:
         rows the veto already fetched.
 
         **Delivered-capability guard** (task 3057, seam 2 of eleven): all
-        three evidence arms above — git ancestry, merge marker, content
-        equivalence — prove only that SOMETHING of this branch reached main.
+        three evidence arms above — git ancestry, merge marker, off-main tip
+        — prove only that SOMETHING of this branch reached main.
         None of them proves that THIS task's declared capability
         (``metadata.delivered_checks``) survived to it, which is exactly the
         hollow-done shape ``check_found_on_main_spurious_rate.py`` audits. So
@@ -13906,9 +15160,8 @@ class Harness:
 
         The guard sits DOWNSTREAM of every existing veto (the task-2677
         ``should_skip`` memo, the durable ``arbitration_pending`` hold, the
-        any-level escalation pin, the degenerate-branch check, and each
-        arm's ``validate_landing_evidence`` verdict), so a landing that is
-        being refused anyway never pays for check work.
+        any-level escalation pin, and each arm's landing verdict), so a
+        landing that is being refused anyway never pays for check work.
 
         **Per-tick inputs** (task 4900): ``task`` is the scheduler's candidate
         dict, so the gate re-reads it via ``scheduler.get_task`` only when it
@@ -13924,6 +15177,9 @@ class Harness:
         is consulted only after every veto above, and only to abstain early —
         the safety argument lives in
         ``orchestrator/src/orchestrator/already_landed_tick_view.py``.
+        Its ``main_sha`` keys a memo of silent-abstain verdicts, consulted after
+        every veto, that only ever abstains
+        (``orchestrator/src/orchestrator/already_landed_abstain_memo.py``).
         ``pending_escalations`` (task 8073) is the consult's shared
         pending-store snapshot, standing in for the per-candidate
         ``get_by_task(task_id, status='pending')`` read: a task id it lacks
@@ -13943,10 +15199,9 @@ class Harness:
         # (task_id, reopen_at) rejected as done_evidence_stale by
         # _mark_in_progress_done below — the sink's in-memory memo makes
         # that terminal-for-this-tick. Short-circuit BEFORE the git-ancestry
-        # work (is_ancestor / find_task_citation_commit /
-        # commit_effect_present_in_main are each a subprocess) rather than
-        # re-deriving the same contested evidence and re-attempting the
-        # already-doomed write every dispatch tick.
+        # work (is_ancestor and the landing producers each run subprocesses)
+        # rather than re-deriving the same contested evidence and
+        # re-attempting the already-doomed write every dispatch tick.
         if self._provenance_conflict_sink.should_skip(
             task_id, reopen_at=metadata.get('reopen_at'),
         ):
@@ -13956,7 +15211,9 @@ class Harness:
             rows = (
                 list(pending_escalations.get(task_id, ()))
                 if pending_escalations is not None
-                else self._read_pending_escalation_rows(self._escalation_queue, task_id)
+                else self._read_pending_escalation_rows(
+                    self._escalation_queue, task_id, site='already-landed dispatch gate',
+                )
             )
             held = self._escalation_hold(task_id, rows, metadata)
             if held is not None:
@@ -13970,33 +15227,40 @@ class Harness:
 
         branch_tip_sha = await self.git_ops.resolve_branch_sha(branch)
         branch_exists = branch_tip_sha is not None
+        abstain_key = silent_abstain_key(
+            task_id, branch_tip_sha=branch_tip_sha, tick_view=tick_view, metadata=metadata,
+        )
+        if self._silent_abstains.holds(abstain_key):
+            return False
 
         if branch_tip_sha is not None and await self.git_ops.is_ancestor(
             branch, self.git_ops.config.main_branch,
         ):
-            if await self._branch_is_degenerate(branch, metadata):
-                return False
-            # Delegates FIX 2 citation-lineage + FIX 1' effect-present to the
-            # shared helper (task 2678, INV-5) — see
-            # orchestrator.merge_lane.landing_evidence's module docstring for the full
-            # DISCOVERY-mode contract (citation discovery, both-direction
-            # lineage guard, branch-tip-or-citation effect anchor).
-            verdict = await validate_landing_evidence(
+            # The whole decision belongs to the non-decaying patch-id producer
+            # (task 4648), judged on the SAME tip resolved above.
+            verdict = await branch_work_landed(
                 self.git_ops, task_id, branch,
                 branch_tip_sha=branch_tip_sha,
+                metadata=metadata,
                 pattern_template=self.git_ops.config.commit_citation_pattern,
+                escalation_queue=self._escalation_queue,
+                recovery_emission=self.config.recovery_emission,
+            )
+            # 'pending' is the structural status of every gate candidate.
+            self._landing_rejects.observe(
+                verdict, event_store=self.event_store,
+                site=LandingRejectSite.already_landed_gate_ancestry,
+                task_id=task_id, task_status='pending',
             )
             if not verdict.accepted:
-                # No escalation here, deliberately — unlike the marker and
-                # content-equivalence paths below (design decision, task
-                # 2678). This branch is LIVE: a reject (no citation, a
-                # lineage mismatch, or a task-1175-shape effect-absent
-                # revert) self-heals by re-dispatch on the next tick with no
-                # human involved, and this gate is re-run on the order of
-                # every dispatch tick — escalating here would be noise, not
-                # signal. This silent-False shape also predates task 2678
-                # (it returned False here before the helper extraction too),
-                # so this is not a newly-introduced silent failure.
+                # No escalation by design (task 4496), but not silent: the
+                # reject is a transition-gated landing_evidence_rejected event
+                # (orchestrator/src/orchestrator/landing_reject_emission.py).
+                # False DISPATCHES the task, so a false negative here is an
+                # agent redoing landed work — the event makes that countable.
+                # git_error is recorded under its own reason, never as
+                # not_landed, and the producer's storm escape escalates it.
+                self._silent_abstains.remember(abstain_key, verdict)
                 return False
             if await self._delivered_checks_block(
                 task_id, metadata, site='dispatch-gate-already-on-main',
@@ -14009,7 +15273,10 @@ class Harness:
                 return held
             await self._mark_in_progress_done(
                 task_id, verdict.evidence_sha,
-                'reconcile: pre-dispatch check found branch already on main',
+                found_on_main_note(
+                    'reconcile: pre-dispatch check found branch already on main',
+                    verdict,
+                ),
                 'dispatch-gate-already-on-main',
             )
             return True
@@ -14024,14 +15291,13 @@ class Harness:
                     branch_base_sha,
                 ) and await self.git_ops.is_ancestor(marker, branch_base_sha):
                     return False
-                # CANDIDATE mode (task 2678): the marker's subject match
-                # already attributes this landing to task_id — only the
-                # FIX 1' effect-present guard remains, closing the task-1175
-                # clobber (a reverted merge previously stamped done anyway).
-                verdict = await validate_landing_evidence(
+                # The marker's subject match attributes this landing; the
+                # patch-id commit check judges it and refuses an empty
+                # marker (the task-1175 shape).  See the caller-enumeration
+                # doc's §7 (task 12742).
+                verdict = await validate_attributed_landing(
                     self.git_ops, task_id, branch,
-                    branch_tip_sha=None,
-                    candidate_sha=marker,
+                    landing_sha=marker, branch_tip_sha=None,
                 )
                 if not verdict.accepted:
                     self._file_unattributed_landing_escalation(task_id, branch, verdict)
@@ -14047,51 +15313,65 @@ class Harness:
                     return held
                 await self._mark_in_progress_done(
                     task_id, marker,
-                    'reconcile: pre-dispatch check found merge marker on main',
+                    found_on_main_note(
+                        'reconcile: pre-dispatch check found merge marker on main',
+                        verdict,
+                    ),
                     'dispatch-gate-marker-found',
                 )
                 return True
             return False
 
-        if await self.git_ops.branch_content_in_main(branch):
-            # DISCOVERY mode (task 2678): delegates citation discovery + FIX 2
-            # lineage + FIX 1' effect-present to the shared helper, exactly
-            # like the ancestry path above. The prior silent
-            # ``citation or get_main_sha()`` fallback fabricated an anchor
-            # from main HEAD whenever no citation was found; that is now a
-            # rejected verdict ('no_citation') that escalates instead of
-            # stamping done.
-            verdict = await validate_landing_evidence(
-                self.git_ops, task_id, branch,
-                branch_tip_sha=branch_tip_sha,
-                pattern_template=self.git_ops.config.commit_citation_pattern,
-            )
-            if not verdict.accepted:
-                self._file_unattributed_landing_escalation(task_id, branch, verdict)
-                return False
-            if await self._delivered_checks_block(
-                task_id, metadata, site='dispatch-gate-content-equivalent',
-            ) is not None:
-                return False
-            held = self._escalation_hold_before_flip(
-                task_id, metadata, recheck=recheck_before_flip,
-            )
-            if held is not None:
-                return held
-            await self._mark_in_progress_done(
-                task_id, verdict.evidence_sha,
+        # A live tip that is NOT an ancestor of main: a rebase or manual
+        # landing, or no landing at all (a multi-commit squash reads as
+        # none).  The same producer decides, on the same tip (task 4648).
+        verdict = await branch_work_landed(
+            self.git_ops, task_id, branch,
+            branch_tip_sha=branch_tip_sha,
+            metadata=metadata,
+            pattern_template=self.git_ops.config.commit_citation_pattern,
+            escalation_queue=self._escalation_queue,
+            recovery_emission=self.config.recovery_emission,
+        )
+        if verdict.reason == LandingReason.no_attribution:
+            # The work IS on main but nothing attributes it to this task; it
+            # must not be stamped unattributed, so a human decides.
+            self._file_unattributed_landing_escalation(task_id, branch, verdict)
+            return False
+        self._landing_rejects.observe(
+            verdict, event_store=self.event_store,
+            site=LandingRejectSite.already_landed_gate_off_main_tip,
+            task_id=task_id, task_status='pending',
+        )
+        if not verdict.accepted:
+            # The recorded negative (git_error recorded as itself, and
+            # escalated by the producer's storm escape): the task dispatches.
+            self._silent_abstains.remember(abstain_key, verdict)
+            return False
+        if await self._delivered_checks_block(
+            task_id, metadata, site='dispatch-gate-content-equivalent',
+        ) is not None:
+            return False
+        held = self._escalation_hold_before_flip(
+            task_id, metadata, recheck=recheck_before_flip,
+        )
+        if held is not None:
+            return held
+        await self._mark_in_progress_done(
+            task_id, verdict.evidence_sha,
+            found_on_main_note(
                 'reconcile: pre-dispatch check found content-equivalent '
                 'landing on main (squash/rebase/manual)',
-                'dispatch-gate-content-equivalent',
-            )
-            return True
-
-        return False
+                verdict,
+            ),
+            'dispatch-gate-content-equivalent',
+        )
+        return True
 
     def _read_pending_escalation_rows(
-        self, queue: EscalationQueue, task_id: str,
+        self, queue: EscalationQueue, task_id: str, *, site: str,
     ) -> list[Escalation] | None:
-        """The already-landed gate's pending read for one task; ``None`` iff it failed."""
+        """A task's pending escalations for a done-flip veto; ``None`` iff the read failed."""
         try:
             return queue.get_by_task(task_id, status='pending')
         except Exception:
@@ -14112,11 +15392,12 @@ class Harness:
             # unexpected store-implementation fault — neither of which
             # may abort a dispatch tick.
             logger.warning(
-                'already-landed dispatch gate: could not READ the '
+                '%s: could not READ the '
                 'escalation store for task %s — treating as '
                 'store_unavailable and vetoing the auto-done flip '
                 '(never phantom-done on an unreadable store); '
                 'dispatching normally',
+                site,
                 task_id,
                 exc_info=True,
             )
@@ -14137,7 +15418,9 @@ class Harness:
             return None
         return self._escalation_hold(
             task_id,
-            self._read_pending_escalation_rows(self._escalation_queue, task_id),
+            self._read_pending_escalation_rows(
+                self._escalation_queue, task_id, site='already-landed dispatch gate',
+            ),
             metadata,
         )
 
@@ -14160,7 +15443,6 @@ class Harness:
         # `dead_l0` and `queue_handoff` buckets, so the L0 liveness fork
         # cannot change this site's answer — and this hot per-dispatch-tick
         # path skips claimant resolution entirely for an identical result.
-        from escalation.pins import classify_pins  # noqa: PLC0415
 
         pinned = classify_pins(task_id, rows, live_claimant=False)
 
@@ -14288,17 +15570,19 @@ class Harness:
         """Best-effort, dedup-guarded L1 escalation for unattributable
         landing evidence (task 2678, INV-5).
 
-        Filed by the already-landed re-derivation sites that found a
-        positive landing signal (a merge marker, or branch content
-        equivalent to main) but whose :func:`validate_landing_evidence`
-        verdict came back rejected — an unattributed or effect-absent
-        landing that must not be silently stamped done (the task-1175
-        clobber this task closes). Escalate-instead-of-stamp is
+        Filed by the dispatch gate's two arms that found a positive landing
+        signal but no attributable one: the marker arm, whose
+        :func:`validate_landing_evidence` verdict came back rejected (an
+        unattributed or effect-absent landing), and the off-main-tip arm,
+        whose :func:`branch_work_landed` verdict is ``no_attribution`` (the
+        branch's commits are patch-id present on main, but nothing attributes
+        them to the task).  Neither may be silently stamped done (the
+        task-1175 clobber task 2678 closed). Escalate-instead-of-stamp is
         deliberately non-status-blocking: the task row is simply left
-        pending and re-evaluated next tick, and the open-L1 veto at the top
-        of :meth:`_already_landed_dispatch_gate` naturally suppresses
-        reprocessing while this L1 stays open — no separate status
-        transition is needed here.
+        pending and re-evaluated next tick. While this L1 is open the gate's
+        any-level veto stops it re-deriving the evidence and re-filing, but
+        that veto returns False, so the task is DISPATCHED normally to an
+        agent — nothing on the pending-dispatch path holds it back.
 
         Best-effort (a no-op when ``_escalation_queue`` is None, e.g.
         bare-Harness unit tests) and deduped via ``has_open_l1`` so repeated
@@ -14319,6 +15603,7 @@ class Harness:
 
     async def _stop_escalation_server(self) -> None:
         """Stop the escalation server."""
+        unbind_process_observer(self._build_cache_observer)
         if self._escalation_task is not None:
             self._escalation_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -14340,6 +15625,10 @@ class Harness:
         """True when the info-L0 router is *esc*'s consumer under the live config."""
         return router_owns(esc, enabled=self.config.info_l0_router_enabled)
 
+    def _has_live_workflow_signal(self, task_id: str) -> bool:
+        """True when some workflow is dispatched for, or actively holding, *task_id*."""
+        return task_id in self._escalation_events or self.scheduler.is_actively_held(task_id)
+
     #: "not read yet", distinguishable from a genuine ``get_task`` -> ``None``
     #: (no such row).  Scoped to :meth:`_reap_orphan_l0_escalations`'s per-record
     #: memo, whose whole point is that ONE record costs at most ONE task read.
@@ -14360,16 +15649,13 @@ class Harness:
         live workflow, so a re-dispatched task's prior-incarnation L0 was
         IMMORTAL — perpetually deferred, never promoted, never consumed.
 
-        Async (task 2725): the done-step-commit orphan class needs to
+        Async (task 2725): a landing-keyed record needs to
         ``await self.scheduler.get_task(...)`` to check whether its
-        subject task is terminal+merged (rebase-superseded false
-        positive) before promoting.  Task 3541's liveness arm reuses that same
+        subject task is merged or cancelled before promoting.  Task 3541's liveness arm reuses that same
         read rather than adding a second RPC.
         """
         if self._escalation_queue is None:
             return 0
-
-        from escalation.models import Escalation
 
         timeout = self.config.orphan_l0_timeout_secs
         now = datetime.now(UTC)
@@ -14420,8 +15706,8 @@ class Harness:
                 continue
 
             # The task row, fetched AT MOST ONCE per record and shared by the
-            # liveness arm below with the divergence / done-step-commit
-            # branches further down.  `_UNFETCHED` distinguishes "not read yet"
+            # liveness arm below with the router call and the landing-keyed
+            # branch further down.  `_UNFETCHED` distinguishes "not read yet"
             # from a genuine `get_task` -> None (no such row).
             task: dict | None | object = self._UNFETCHED
 
@@ -14449,8 +15735,8 @@ class Harness:
             # signal now only means "ask the classifier", and the classifier
             # judges the FILER: promotion proceeds ONLY when the record lands in
             # `dead_l0`, i.e. when both identities are known and DIFFERENT.
-            # Every unprovable case — an unstamped legacy record, an
-            # `is_actively_held`-only IN_MEMORY holder with no identity, a
+            # Every unprovable case — an unstamped legacy record, a
+            # holder whose row carries no identity, a
             # non-`compose_claimant_run_id`-shaped value on either side — falls
             # to QUEUE_HANDOFF and therefore to today's deferral.  The chain
             # that decides this lives in `escalation/pins.py` (link 4) and is
@@ -14465,10 +15751,7 @@ class Harness:
             # promoted L1's summary and the dismissal note may only claim what
             # that arm actually established — see the promotion site below.
             liveness_note = 'no active workflow'
-            if (
-                esc.task_id in self._escalation_events
-                or self.scheduler.is_actively_held(esc.task_id)
-            ):
+            if self._has_live_workflow_signal(esc.task_id):
                 live_row = await _task_row()
                 live_run_id = (live_row or {}).get('claimant_run_id')
                 pins = classify_pins(
@@ -14505,93 +15788,35 @@ class Harness:
             if self._escalation_queue.dismiss_if_covered(esc, resolver='harness-orphan-reaper'):
                 continue
 
-            # Live lock-free-stage race (task 2931): defer — don't promote —
-            # a plan.files/metadata.files divergence orphan whose task is
-            # live inside a lock-free reviewer_comprehensive /
-            # resettled_adjudicator stage. Those stages hold no module locks
-            # and are absent from _dispatched, so the is_actively_held gate
-            # above cannot see them — but they stamp
-            # metadata.routing.latest.decided_at fresh per LLM invocation. A
-            # decided_at within orphan_l0_dispatch_freshness_secs of this
-            # sweep's `now` means the task is live mid-dispatch and its
-            # divergence (metadata.files legitimately lagging plan.files) is
-            # self-healing, not stranded: defer, and the next sweep re-checks
-            # and promotes once the decision ages out. A genuinely stranded
-            # task has stale/absent routing.latest -> _has_fresh_dispatch
-            # False -> still promoted (preserves task 2878's boundary guard).
-            # Placed after the age check so only aged-out divergence orphans
-            # pay the get_task cost; the divergence and done-step-commit
-            # classes are mutually exclusive, and `_task_row` memoises, so at
-            # most ONE get_task fires per record even when the task 3541
-            # liveness arm above already needed the row.
-            if _is_scope_divergence_orphan(esc):
-                task = await _task_row()
-                if _has_fresh_dispatch(
-                    task, now, self.config.orphan_l0_dispatch_freshness_secs,
-                ):
-                    logger.info(
-                        'Orphan L0 reaper: deferred divergence orphan for '
-                        'task_id=%s — fresh routing.latest dispatch within '
-                        '%.0fs grace (live lock-free reviewer/adjudicator '
-                        'stage); next sweep re-checks',
-                        esc.task_id,
-                        self.config.orphan_l0_dispatch_freshness_secs,
+            # A landing-keyed record (task 2725, task 3587) asks for something
+            # that only matters until the subject's content lands, so a merged
+            # or cancelled subject moots it. The reaper holds no git evidence,
+            # hence landed=False: a merged subject not yet flipped to done is
+            # caught later, at L1, by the moot sweep.
+            if (
+                moot_class(esc, self.config.escalation_revalidation_allowlist)
+                is MootClass.LANDING_KEYED
+            ):
+                row = await _task_row()
+                state = subject_state((row or {}).get('status'), row, landed=False)
+                if state in MOOTING_STATES[MootClass.LANDING_KEYED]:
+                    why = _REAPER_LANDED_SUBJECT_REASONS.get(
+                        state, 'that state moots a landing-keyed record',
                     )
-                    continue
-                # Task 2991: also defer — don't promote — a divergence orphan
-                # whose task is live in the pre-enqueue MERGE phase. That loop
-                # (rebase + scoped verify + queue submit) makes NO LLM calls,
-                # so it never refreshes routing.latest and the
-                # _has_fresh_dispatch gate above cannot see it — but it stamps
-                # a durable metadata.merge_phase_liveness.entered_at at merge
-                # entry. A stamp within orphan_l0_merge_phase_freshness_secs of
-                # this sweep's `now` means the task is live mid-merge: defer,
-                # and the next sweep re-checks once it ages out. Reuses the
-                # SAME get_task already fetched above (no extra RPC); durable
-                # metadata makes the gate restart-survivable (unlike the
-                # per-process Scheduler._merge_phase_at). A stranded task has a
-                # stale/absent stamp -> _has_fresh_merge_phase False -> still
-                # promoted (preserves task 2878/2931's boundary guard).
-                if _has_fresh_merge_phase(
-                    task, now,
-                    self.config.orphan_l0_merge_phase_freshness_secs,
-                ):
-                    logger.info(
-                        'Orphan L0 reaper: deferred divergence orphan for '
-                        'task_id=%s — fresh merge_phase_liveness stamp within '
-                        '%.0fs grace (live pre-enqueue merge phase); next '
-                        'sweep re-checks',
-                        esc.task_id,
-                        self.config.orphan_l0_merge_phase_freshness_secs,
-                    )
-                    continue
-
-            # Rebase-superseded false positive (task 2725): a done-step-commit
-            # orphan (is_done_step_commit_orphan) whose subject task is done
-            # is a false positive — the step's recorded commit is a
-            # pre-rebase intermediate no longer reachable from main, but its
-            # content landed on main under a new SHA via the merge. Dismiss
-            # rather than promote a duplicate manual-triage L1.
-            if is_done_step_commit_orphan(esc):
-                task = await _task_row()
-                if _is_terminal_merged(task):
                     self._escalation_queue.resolve(
                         esc.id,
                         (
-                            'Dismissed by orphan reaper — done-step-commit '
-                            f'orphan for task_id={esc.task_id} is '
-                            'rebase-superseded: subject task is done, so '
-                            'the step content landed on main under a new '
-                            'SHA via the merge'
+                            f'Dismissed by orphan reaper — landing-keyed '
+                            f'{esc.suggested_action} orphan for task_id={esc.task_id}: '
+                            f'subject task is {state}, so {why}'
                         ),
                         dismiss=True,
                         resolved_by='harness-orphan-reaper',
                     )
                     logger.info(
-                        'Orphan L0 reaper: dismissed rebase-superseded '
-                        'done-step-commit orphan for task_id=%s (subject '
-                        'task is done)',
-                        esc.task_id,
+                        'Orphan L0 reaper: dismissed landing-keyed %s orphan for '
+                        'task_id=%s (subject task is %s)',
+                        esc.suggested_action, esc.task_id, state,
                     )
                     continue
 
@@ -14599,50 +15824,31 @@ class Harness:
             # the orphan's worktree is ephemeral and likely reaped before a
             # human reads the promoted L1 (see workflow._durable_ref_suffix).
             branch = f'{self.config.git.branch_prefix}{esc.task_id}'
-            # Both strings below are branched on `liveness_note` (task 3541)
-            # rather than asserting "no active workflow" unconditionally.  That
-            # claim was true while the reaper skipped every task with a live
-            # signal; the filing-incarnation arm promotes precisely when a
-            # workflow IS live and only the FILER is gone, so the old wording
-            # would be false in exactly the case this arm adds.  It is not
-            # cosmetic: `TaskWorkflow._wait_for_resolution` polls `get_by_task`
+            # The summary prefix and `why` are both branched on `liveness_note`
+            # (task 3541) rather than asserting "no active workflow"
+            # unconditionally.  That claim was true while the reaper skipped
+            # every task with a live signal; the filing-incarnation arm promotes
+            # precisely when a workflow IS live and only the FILER is gone, so
+            # the old wording would be false in exactly the case this arm adds.
+            # It is not cosmetic: `why` lands in the L0's dismissal note, and
+            # `TaskWorkflow._wait_for_resolution` polls `get_by_task`
             # TASK-scoped, not incarnation-scoped, so this dismissal wakes the
             # live run and its note is the resolution a live agent reads on
             # resume.
-            reesc = Escalation(
-                id=self._escalation_queue.make_id(esc.task_id),
-                task_id=esc.task_id,
+            await promote_l0_to_l1(
+                self._escalation_queue, esc,
                 agent_role='harness-orphan-reaper',
-                severity=esc.severity,
-                category=esc.category,
-                summary=(
-                    f'Orphan L0 ({age_secs:.0f}s old, {liveness_note}): '
-                    f'{esc.summary}'
+                summary_prefix=f'Orphan L0 ({age_secs:.0f}s old, {liveness_note}): ',
+                why=f'orphan L0 for task_id={esc.task_id} ({liveness_note})',
+                detail_suffix=(
+                    f'\n\n[note] originating worktree may be reaped; branch={branch}'
                 ),
-                detail=(
-                    (esc.detail or '')
-                    + f'\n\n[note] originating worktree may be reaped; '
-                    f'branch={branch}'
-                ),
-                suggested_action='manual_intervention',
-                worktree=None,
-                workflow_state=esc.workflow_state,
-                level=1,
                 filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            self._escalation_queue.submit(reesc)
-            self._escalation_queue.resolve(
-                esc.id,
-                (
-                    f'Auto-promoted to level 1 — orphan L0 for '
-                    f'task_id={esc.task_id} ({liveness_note})'
-                ),
-                dismiss=True,
                 resolved_by='harness-orphan-reaper',
             )
             promoted += 1
 
-        router.close()
+        await router.close()
         if promoted:
             logger.warning(
                 'Orphan L0 reaper: promoted %d escalation(s) to L1', promoted,
@@ -14671,6 +15877,21 @@ class Harness:
         self.scheduler.note_workflow_cancelled(task_id)
         return True
 
+    async def operator_evict_workflow(self, task_id: str, *, target: str, reason: str) -> dict[str, Any]:
+        """The escalation server's ``evict_workflow`` tool: :meth:`evict_workflow` with cause OPERATOR, as a plain dict.
+
+        *target* is parsed here, at the orchestrator boundary; anything but an
+        ``EvictionTarget`` value is refused. The idle reaper's ledger is not
+        touched.
+        """
+        try:
+            parsed = EvictionTarget(target)
+        except ValueError:
+            return EvictionResult.refused(task_id, EvictionRefusal.INVALID_TARGET).as_dict()
+        logger.warning('Operator evict_workflow of task %s to %s: %s', task_id, parsed, reason)
+        result = await self.evict_workflow(task_id, target=parsed, cause=EvictionCause.OPERATOR, reason=reason)
+        return result.as_dict()
+
     def is_workflow_active(self, task_id: str) -> bool:
         """True iff a workflow slot is currently active for ``task_id``."""
         return task_id in self._workflow_cancel_events
@@ -14686,6 +15907,13 @@ class Harness:
             return {'host': host, 'cleared': False, 'reason': 'no merge worker is running'}
         return await self._merge_worker.clear_host_quarantine(host)
 
+    async def ensure_main_fix_task(self, escalation: Escalation) -> dict[str, Any]:
+        """The ``ensure_main_fix_task`` escalation tool's delegate: the steward's heal of a confirmed main break."""
+        filer = self._merge_worker.main_fix_filer if self._merge_worker is not None else None
+        return await ensure_fix_owner_for_escalation(
+            filer, escalation, project_root=str(self.config.project_root),
+        )
+
     def _cancel_causes(self) -> dict[str, str]:
         """The cancel-cause registry, lazily created when absent.
 
@@ -14700,19 +15928,133 @@ class Harness:
             self._workflow_cancel_causes = causes
         return causes
 
+    async def _idle_while_reserve_holds(self) -> bool:
+        """Wait one poll when the last tick held every candidate back for the allowance reserve (task 10431).
+
+        Held work is not a drained queue: no stranded sweep, summary, full
+        review or --until-idle exit. A scheduler that reports no
+        :class:`ReserveHoldTick` (a mocked one included) keeps the drained path.
+        """
+        hold = self.scheduler.last_tick_reserve_hold
+        if not isinstance(hold, ReserveHoldTick):
+            return False
+        now = time.monotonic()
+        if now - self._last_reserve_hold_log >= _PAUSED_IDLE_LOG_SECS:
+            self._last_reserve_hold_log = now
+            logger.info(
+                'Dispatch held by the allowance reserve: %d task(s) until %s',
+                len(hold.holds), hold.release_at.isoformat(),
+            )
+        # Nothing is live (the caller's precondition), so a restart is as safe
+        # here as in the drained idle branch.
+        self._idle_poll_sleeping = True
+        try:
+            await self._wait_for_slot_turnover()
+        finally:
+            self._idle_poll_sleeping = False
+        return True
+
+    def _put_back_if_reserve_holds(self, assignment: TaskAssignment, lease: SlotLease) -> bool:
+        """Put *lease* back when the allowance reserve now refuses *assignment*'s task (task 10431).
+
+        The second check, with the run slot in hand: the gate can reach its
+        reserve state while the tick runs. The dispatch is undone through the
+        lease's put-back (``Scheduler.put_back``): the locks it added go first,
+        and a restored hold it took over stays, waiting as before (task 13826).
+        Then the permit returns, with no requeue cooldown, so the task is picked
+        again as soon as the reserve admits it.
+        """
+        hold = self.scheduler.reserve_hold(assignment.task_id, assignment.task)
+        if not isinstance(hold, ReserveHold):
+            return False
+        lease.put_back(assignment.restored_hold)
+        logger.info(
+            'Task %s (tier %s) put back: the allowance reserve refuses it until %s',
+            hold.task_id, hold.tier, hold.release_at.isoformat(),
+        )
+        return True
+
+    def _reserve_waiters(self) -> int:
+        """Calls waiting on the allowance reserve now; 0 without a gate that says."""
+        waiters = getattr(self.usage_gate, 'reserve_waiters', 0)
+        return waiters if isinstance(waiters, int) else 0
+
+    def _observe_slot_wait(self, wait: SlotWait | None) -> SlotWait:
+        """Begin or sample the loop's wait for a general run slot, escalating it once when due (task 10431)."""
+        now = self.slot_wait_clock()
+        wait = (wait or SlotWait(started_at=now, reserve_waiters=0)).observed(self._reserve_waiters())
+        if not wait.escalation_due(now):
+            return wait
+        refused = reserve_refusal(self._allowance_reserve_refusal, WorkClass(kind=WorkKind.BACKGROUND))
+        if refused is None:
+            return wait
+        project_id = self.config.fused_memory.project_id
+        self._submit_keyed_l2(
+            SLOT_WAIT_SENTINEL,
+            slot_wait_root_cause(project_id, refused.release_at),
+            lambda escalation_id: slot_wait_escalation(
+                escalation_id=escalation_id, project_id=project_id,
+                waiting=wait.reserve_waiters, slots=self.config.max_concurrent_tasks,
+                waited=wait.waited(now), release_at=refused.release_at,
+                filing_claimant_run_id=self._filing_claimant_run_id,
+            ),
+            reason='reserve-slot-wait',
+        )
+        return wait.escalated_now()
+
+    def _end_slot_wait(
+        self, wait: SlotWait | None, assignment: TaskAssignment | None, outcome: SlotWaitOutcome,
+    ) -> None:
+        """Record *wait*, ended by the first tick with a general slot free, when it is long enough to count."""
+        if wait is None or self.event_store is None:
+            return
+        now = self.slot_wait_clock()
+        if not wait.recordable(now):
+            return
+        work_class = None if assignment is None else self.scheduler.dispatch_work_class(
+            assignment.task_id, assignment.task,
+        )
+        tier = work_class.tier if isinstance(work_class, WorkClass) else None
+        try:
+            self.event_store.emit(
+                EventType.reserve_slot_wait,
+                task_id=None if assignment is None else assignment.task_id,
+                data=slot_wait_event_data(
+                    wait, now, slots=self.config.max_concurrent_tasks, tier=tier, outcome=outcome,
+                ),
+            )
+        except Exception:
+            logger.warning('reserve_slot_wait emit failed', exc_info=True)
+
+    async def _wait_for_slot_turnover(self) -> None:
+        """Wait for a live slot to end, at most idle_poll_secs, so newly filed work is still seen every poll."""
+        live = set(self._live_tasks)
+        if live:
+            await asyncio.wait(
+                live, return_when=asyncio.FIRST_COMPLETED,
+                timeout=self.config.idle_poll_secs,
+            )
+        else:
+            await asyncio.sleep(self.config.idle_poll_secs)
+
     def _launch_slot(
-        self, assignment, sem: asyncio.Semaphore, task_reports: list[TaskReport],
+        self, assignment, lease: SlotLease, task_reports: list[TaskReport],
     ) -> asyncio.Task:
-        """Start the slot task for *assignment*, whose *sem* permit is already held."""
-        self._task_modules[assignment.task_id] = list(assignment.modules)
+        """Start the slot task for *assignment*, running on *lease*, which holds its permit."""
         # Register escalation wake-event BEFORE create_task so Fix #1a
         # (_on_escalation_resolved orphan-flip gate) sees task_id in
         # _escalation_events immediately — closing the sub-second race
         # where a resolving escalation would mis-classify a just-
         # dispatched task as an orphan and double-flip it.
         dispatched_esc_event = self._register_escalation_event(assignment.task_id)
+        # Dispatch ends the episode both landing-reject memos and the
+        # git_error count were kept for, so a reject that brings the task
+        # back is re-derived and re-announces, and its git_errors count anew.
+        self._landing_rejects.release(assignment.task_id)
+        self._silent_abstains.forget(assignment.task_id)
+        self._stranded_landing_git_errors.release(assignment.task_id)
         task = asyncio.create_task(
-            self._run_slot(assignment, sem),
+            self._run_slot(assignment, lease),
             name=f'workflow-{assignment.task_id}',
         )
         self._live_tasks.add(task)
@@ -14739,6 +16081,9 @@ class Harness:
                 if self._escalation_events.get(tid) is ev else None
             )
         )
+        # Backstop for a slot that never released its lease: cancelled before
+        # its first step, or its finally raised first.  Otherwise a no-op.
+        task.add_done_callback(lambda _t, lease=lease: lease.release(requeued=False))
         return task
 
     def _slot_lease_registry(self) -> dict[str, SlotLease]:
@@ -14749,12 +16094,77 @@ class Harness:
             self._slot_leases = leases
         return leases
 
+    def _slot_workflow_registry(self) -> dict[str, TaskWorkflow]:
+        """Each slot's built workflow, lazily created when absent (``_slot_lease_registry``'s idiom)."""
+        workflows = getattr(self, '_slot_workflows', None)
+        if workflows is None:
+            workflows = {}
+            self._slot_workflows = workflows
+        return workflows
+
+    def _slot_workflow_claimant_run_id(self, task_id: str) -> str | None:
+        """The claimant identity of *task_id*'s built workflow, or None while its slot has built none."""
+        workflow = self._slot_workflow_registry().get(task_id)
+        return workflow.claimant_run_id if workflow is not None else None
+
+    def slot_workflow_phase(self, task_id: str) -> WorkflowState | None:
+        """The phase of *task_id*'s built workflow, or None while its slot has built none."""
+        workflow = self._slot_workflow_registry().get(task_id)
+        return workflow.state if workflow is not None else None
+
+    def _claimant_lease(self) -> ClaimantLease:
+        """This process's claimant lease, lazily created when absent (``_cancel_causes``'s idiom)."""
+        lease = getattr(self, '_claimant_lease_instance', None)
+        if lease is None:
+            lease = ClaimantLease(
+                rows=self.scheduler,
+                ownership=self._process_ownership,
+                identity=lambda: lease_claimant_run_id(getattr(self, '_run_id', None)),
+                workflow_identity=self._slot_workflow_claimant_run_id,
+                interval_secs=self.config.claimant_heartbeat_interval_secs,
+            )
+            self._claimant_lease_instance = lease
+        return lease
+
+    def _process_ownership(self) -> Ownership:
+        """Every task this process holds: the scheduler's holds, every merge request in flight, and each workflow's."""
+        registry = getattr(self, '_merge_inflight_registry', None)
+        in_flight = registry.task_ids_in_flight() if registry is not None else frozenset()
+        return Ownership(
+            held=self.scheduler.held_task_ids() | in_flight,
+            by_workflow=frozenset(self._workflow_cancel_events),
+        )
+
+    def _holds_task(self, task_id: str) -> bool:
+        """True if this process holds *task_id* in memory: a scheduler hold (a claim still being confirmed included, which held_task_ids omits until Scheduler._confirm_claim), a merge request in flight, or a workflow."""
+        return self.scheduler.is_actively_held(task_id) or task_id in self._process_ownership().held
+
+    async def _reconcile_claimant_lease_at_startup(self) -> None:
+        """Stamp the merge requests and holds recovery restored, before the stranded sweep and the first dispatch."""
+        await self._reconcile_claimant_bounded('startup')
+
+    async def _reconcile_claimant_lease(self, point: str) -> None:
+        """Reconcile the claimant lease at *point*; a failure is logged and never reaches the slot."""
+        try:
+            await self._claimant_lease().reconcile()
+        except Exception:
+            logger.warning('claimant lease reconcile at %s failed (non-fatal)', point, exc_info=True)
+
+    def _slot_exception_streak_store(self) -> SlotExceptionStreaks:
+        """The slot-exception streaks, lazily created when absent (``_cancel_causes``'s idiom)."""
+        streaks = getattr(self, '_slot_exception_streaks', None)
+        if streaks is None:
+            streaks = SlotExceptionStreaks()
+            self._slot_exception_streaks = streaks
+        return streaks
+
     def _unregister_slot(self, task_id: str) -> None:
         """Drop every per-slot registration of *task_id*.
 
         Only the slot that owns them may call this: ``_run_slot``'s ``finally``
-        while its lease is still the registered one, or the watcher's
-        force-release of that slot.
+        while its lease is still the registered one, or
+        :meth:`_force_release_slot` (the terminal-status watcher's backstop, or
+        ``evict_workflow``'s FORCED stage).
 
         ``_workflow_cancel_at`` is deliberately NOT dropped: popping it at slot
         exit defeated the R3 reconcile grace window, which must cover the brief
@@ -14765,11 +16175,12 @@ class Harness:
         self._workflow_cancel_events.pop(task_id, None)
         self._workflow_slot_tasks.pop(task_id, None)
         self._slot_lease_registry().pop(task_id, None)
+        self._slot_workflow_registry().pop(task_id, None)
         self._terminal_cancel_counts.pop(task_id, None)
-        # Belt-and-braces (task 3172): the CancelledError ladder consumes the
-        # cause on the cancel path; this covers every OTHER slot exit so a
-        # stamped-but-unconsumed entry can never leak into a later re-dispatch
-        # of the same task.
+        # Belt-and-braces (task 3172): _consume_cancel_reason consumes the
+        # cause on either hard-cancel exit of _run_slot; this covers every
+        # OTHER slot exit so a stamped-but-unconsumed entry can never leak
+        # into a later re-dispatch of the same task.
         self._cancel_causes().pop(task_id, None)
         # Defensive merge-phase grace clear (task 2753): mirrors the inline
         # clear at the durable-enqueue boundary in _submit_to_merge_queue,
@@ -14784,29 +16195,49 @@ class Harness:
         """True while *lease* is *task_id*'s registered slot, i.e. not force-released."""
         return self._slot_lease_registry().get(task_id) is lease
 
+    def _consume_cancel_reason(self, task_id: str, lease: SlotLease) -> str:
+        """Why this harness hard-cancelled *task_id*'s slot (task 3172 ladder).
+
+        Stamped cause, then the shutdown drain, then the honest residue: never
+        a guess that an unattributed cancel "must have been" a drain.  The
+        stamped cause is consumed once, so a re-dispatch cannot inherit it.  A
+        force-released slot has two callers, the terminal-status watcher
+        (task 6660) and ``evict_workflow``'s FORCED stage (task 5153); its
+        cause is the one :meth:`_force_release_slot` recorded against the
+        released *lease*, because the per-task registry may hold a
+        re-dispatch's entry by now.
+        """
+        stamped = (
+            self._cancel_causes().pop(task_id, None)
+            if self._owns_slot(task_id, lease)
+            else self._force_release_causes().pop(lease, None)
+        )
+        if stamped:
+            return stamped
+        if getattr(self, '_draining', False):
+            return SHUTDOWN_DRAIN_CANCEL_REASON
+        return 'cancelled_unattributed'
+
     async def _force_release_wedged_slot(self, task_id: str, status: str, polls: int) -> None:
         """Release the slot and module locks of a terminal task whose workflow
         never ended after its hard-cancel.
 
         The watcher calls this only for rows in ``TERMINAL_STATUSES``, so no
-        live work is ever unlocked.  The coroutine is left running, holding
-        nothing: once its slot is unregistered its ``finally`` no longer acts
-        on the task, and its lease releases at most once.  Same order as that
-        ``finally``: unregister, clear the claimant, then release, so a
-        re-dispatch can never have its fresh claimant cleared.  Loud by INV-11:
+        live work is ever unlocked.  The release itself is
+        :meth:`_force_release_slot`.  Loud by INV-11:
         an ERROR, a ``workflow_slot_force_released`` event and one deduped
         ``workflow_slot_wedged`` L1 naming the await that holds the slot.
         """
-        lease = self._slot_lease_registry().get(task_id)
         slot_task = self._workflow_slot_tasks.get(task_id)
-        if lease is None or slot_task is None or slot_task.done():
+        if slot_task is None or slot_task.done():
             return
-        modules = sorted(self._modules_locked_by(task_id))
         stuck = suspended_slot_tasks(slot_task)
-        self._force_released_slot_tasks().add(slot_task)
-        self._unregister_slot(task_id)
-        await self._clear_claimant_bounded(task_id)
-        lease.release(requeued=False)
+        released = await self._force_release_slot(
+            task_id, requeued=False, cause='terminal_status_cancel',
+        )
+        if released is None:
+            return
+        modules = list(released)
         blamed = culprit(stuck)
         logger.error(
             'Terminal-status watcher: workflow for %s task %s never ended %d polls '
@@ -14820,38 +16251,79 @@ class Harness:
                 task_id=task_id,
                 data={'status': status, 'polls': polls, 'modules': modules},
             )
-        self._file_slot_wedged_l1(task_id, status, polls, modules, stuck)
+        self._file_slot_wedged_l1(task_id, lambda escalation_id: wedged_slot_escalation(
+            escalation_id=escalation_id,
+            task_id=task_id,
+            status=status,
+            polls=polls,
+            modules=modules,
+            stuck=stuck,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        ))
 
-    # How long the backstop waits for its claimant clear before releasing anyway.
-    # One set_task_claimant MCP call is bounded at 15s; a stranded one (the
-    # httpcore cancel trap) must not stall the backstop that exists for wedges.
-    _FORCE_RELEASE_CLAIMANT_CLEAR_SECS: float = 20.0
+    async def _force_release_slot(
+        self, task_id: str, *, requeued: bool, cause: str,
+    ) -> tuple[str, ...] | None:
+        """Release a live slot's locks, permit and warm lane without its coroutine ending; its sorted modules, or None.
 
-    async def _clear_claimant_bounded(self, task_id: str) -> None:
-        """Clear *task_id*'s claimant, giving up after ``_FORCE_RELEASE_CLAIMANT_CLEAR_SECS``.
-
-        A clear that has not returned by then is cancelled without being
-        awaited and left to unwind; the claimant then self-heals, as any lost
-        clear does (``scheduler.py::Scheduler.set_task_claimant``).
+        None when no lease or slot task is registered, or the slot task is
+        done. The coroutine is left running, holding nothing: once its slot is
+        unregistered its ``finally`` no longer acts on the task, and its lease
+        releases at most once. Order: unregister; release the lane the task id
+        holds, by the in-memory map, since the ``run()`` that would release it
+        may never finish; then release the lease; then reconcile the claimant
+        lease, whose lock orders that reconcile before a re-dispatch's stamp.
+        The lane goes while the permit is still held, so no re-dispatch of the
+        task (an eviction's 'pending' row) can have taken that lane yet,
+        whatever ``requeue_cooldown_secs`` is. Callers:
+        ``_force_release_wedged_slot`` and ``evict_workflow``'s last stage.
+        *cause* is recorded against the released lease, so the slot's late
+        cancel report carries it (:meth:`_consume_cancel_reason`).
         """
-        clear = asyncio.create_task(
-            self.scheduler.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None),
-            name=f'force-release-claimant-clear-{task_id}',
+        lease = self._slot_lease_registry().get(task_id)
+        slot_task = self._workflow_slot_tasks.get(task_id)
+        if lease is None or slot_task is None or slot_task.done():
+            return None
+        modules = tuple(sorted(self._modules_locked_by(task_id)))
+        self._force_released_slot_tasks().add(slot_task)
+        self._force_release_causes()[lease] = cause
+        self._unregister_slot(task_id)
+        await self.git_ops.release_lane_for_terminal_task(task_id)
+        lease.release(requeued=requeued)
+        await self._reconcile_claimant_bounded(f'force-release of task {task_id}')
+        return modules
+
+    # How long the force-release backstop, the startup step and the stranded
+    # sweep wait for a claimant lease reconcile before moving on. The lease bounds each row call
+    # itself; this outer bound keeps a backlog of them (or a reconcile queued
+    # behind one) from stalling the backstop that exists for wedges, or startup.
+    _CLAIMANT_RECONCILE_BOUND_SECS: float = 20.0
+
+    async def _reconcile_claimant_bounded(self, point: str) -> None:
+        """Reconcile the claimant lease at *point*, giving up after ``_CLAIMANT_RECONCILE_BOUND_SECS``.
+
+        A reconcile that has not returned by then is cancelled without being
+        awaited and left to unwind; the lease's periodic tick retries what it
+        did not do, and a clear it did not make self-heals, as any lost clear
+        does (``scheduler.py::Scheduler.set_task_claimant``).
+        """
+        reconcile = asyncio.create_task(
+            self._claimant_lease().reconcile(),
+            name=f'claimant-reconcile-{point}',
         )
-        await asyncio.wait({clear}, timeout=self._FORCE_RELEASE_CLAIMANT_CLEAR_SECS)
-        if clear.done():
-            if not clear.cancelled() and clear.exception() is not None:
+        await asyncio.wait({reconcile}, timeout=self._CLAIMANT_RECONCILE_BOUND_SECS)
+        if reconcile.done():
+            if not reconcile.cancelled() and reconcile.exception() is not None:
                 logger.warning(
-                    'Task %s: claimant clear during force-release failed (non-fatal): %s',
-                    task_id, clear.exception(),
+                    'claimant lease reconcile at %s failed (non-fatal): %s',
+                    point, reconcile.exception(),
                 )
             return
         logger.warning(
-            'Task %s: claimant clear during force-release did not return within '
-            '%.0fs; releasing the slot without it',
-            task_id, self._FORCE_RELEASE_CLAIMANT_CLEAR_SECS,
+            'claimant lease reconcile at %s did not return within %.0fs; moving on without it',
+            point, self._CLAIMANT_RECONCILE_BOUND_SECS,
         )
-        abandon_task(clear, _UNDRAINED_CLAIMANT_CLEARS)
+        abandon_task(reconcile, _UNDRAINED_CLAIMANT_RECONCILES)
 
     def _force_released_slot_tasks(self) -> set[asyncio.Task]:
         """Slot tasks force-released and not yet ended, lazily created (``_cancel_causes``'s idiom).
@@ -14865,29 +16337,167 @@ class Harness:
             self._force_released_slots = tasks
         return tasks
 
-    def _file_slot_wedged_l1(
-        self, task_id: str, status: str, polls: int, modules: list[str],
-        stuck: tuple[SuspendedTask, ...],
-    ) -> None:
+    def _force_release_causes(self) -> weakref.WeakKeyDictionary[SlotLease, str]:
+        """Why each force-released lease was released, until its slot's cancel report consumes it.
+
+        Keyed by the lease, not the task id, so a re-dispatch of the same id
+        never reads it; weak, so a slot that ends without consuming it leaks
+        nothing.  Lazily created (``_cancel_causes``'s idiom).
+        """
+        causes = getattr(self, '_force_release_cause_map', None)
+        if causes is None:
+            causes = weakref.WeakKeyDictionary()
+            self._force_release_cause_map = causes
+        return causes
+
+    def _file_slot_wedged_l1(self, task_id: str, build: Callable[[str], Escalation]) -> None:
+        """File the ``workflow_slot_wedged`` L1 *build* makes from a minted id, unless one is open for *task_id*.
+
+        Both producers file through here: the terminal-status watcher's
+        force-release and :meth:`evict_workflow`.
+        """
         queue = self._escalation_queue
         if queue is None:
             return
         try:
             if queue.has_open_l1(task_id, category=EscalationCategory.WORKFLOW_SLOT_WEDGED):
                 return
-            queue.submit(wedged_slot_escalation(
-                escalation_id=queue.make_id(task_id),
-                task_id=task_id,
-                status=status,
-                polls=polls,
-                modules=modules,
-                stuck=stuck,
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            ))
+            queue.submit(build(queue.make_id(task_id)))
         except Exception:
             logger.exception(
                 'Task %s: filing the %s L1 failed; the slot is released regardless',
                 task_id, EscalationCategory.WORKFLOW_SLOT_WEDGED,
+            )
+
+    async def evict_workflow(
+        self,
+        task_id: str,
+        *,
+        target: EvictionTarget,
+        cause: EvictionCause,
+        idle_secs: float | None = None,
+        reason: str | None = None,
+    ) -> EvictionResult:
+        """Release-and-retry a live in-progress workflow without a restart (task 5153).
+
+        Writes *target* first, then clears the slot: a soft cancel, after
+        ``idle_workflow_reaper.soft_cancel_grace_secs`` a hard cancel stamped
+        with *cause*, after ``hard_cancel_grace_secs`` a force-release
+        (:meth:`_force_release_slot`). The harness owns the row throughout
+        (:meth:`_owning_task_row`). Never writes a terminal status; refuses
+        unless a live slot is registered and the row reads 'in-progress'.
+        An idle HOLD's L1, the only thing that lifts its 'infra-hold', is filed
+        right after the write and before the graces, so a stop mid-clear
+        cannot strand the row unescalated; a FORCED clear's L1 is filed after.
+        Vocabulary: ``orchestrator/src/orchestrator/workflow_eviction.py``.
+        """
+        slot_task = self._live_slot_task(task_id)
+        if slot_task is None:
+            return EvictionResult.refused(task_id, EvictionRefusal.NO_LIVE_WORKFLOW)
+        observed = await self.scheduler.get_status(task_id)
+        if observed != TaskStatus.IN_PROGRESS:
+            return EvictionResult.refused(
+                task_id, EvictionRefusal.STATUS_NOT_IN_PROGRESS, observed_status=observed,
+            )
+        if self._live_slot_task(task_id) is not slot_task:
+            return EvictionResult.refused(task_id, EvictionRefusal.NO_LIVE_WORKFLOW)
+        modules = tuple(sorted(self._modules_locked_by(task_id)))
+        stuck = suspended_slot_tasks(slot_task)
+        with self._owning_task_row(task_id):
+            try:
+                await self.scheduler.set_task_status(task_id, TaskStatus(target.value))
+            except SetTaskStatusRejected as rejected:
+                logger.warning('evict_workflow: task %s → %s rejected: %s', task_id, target, rejected)
+                return EvictionResult.refused(
+                    task_id, EvictionRefusal.STATUS_WRITE_REJECTED, observed_status=observed,
+                )
+            parked = parks_for_a_human(target, cause)
+            if parked:
+                self._file_eviction_l1(
+                    EvictionResult(
+                        task_id=task_id, evicted=True, target=target, cause=cause, cleared_by=None,
+                        modules=modules, refusal=None, observed_status=observed, stuck=stuck,
+                    ),
+                    cause=cause, idle_secs=idle_secs,
+                )
+            cleared_by = await self._clear_evicted_slot(
+                task_id, slot_task, cause=cause, requeued=target is EvictionTarget.RETRY,
+            )
+        result = EvictionResult(
+            task_id=task_id, evicted=True, target=target, cause=cause, cleared_by=cleared_by,
+            modules=modules, refusal=None, observed_status=observed, stuck=stuck,
+        )
+        self._record_eviction(result, idle_secs=idle_secs, reason=reason)
+        if wedged_l1_due(result) and not parked:
+            self._file_eviction_l1(result, cause=cause, idle_secs=idle_secs)
+        return result
+
+    def _file_eviction_l1(
+        self, result: EvictionResult, *, cause: EvictionCause, idle_secs: float | None,
+    ) -> None:
+        """File *result*'s deduped ``workflow_slot_wedged`` L1 (:func:`evicted_slot_escalation`)."""
+        self._file_slot_wedged_l1(result.task_id, lambda escalation_id: evicted_slot_escalation(
+            escalation_id=escalation_id, result=result, cause=cause, idle_secs=idle_secs,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        ))
+
+    def _live_slot_task(self, task_id: str) -> asyncio.Task | None:
+        """*task_id*'s registered, not-done slot task when its workflow is active; else None."""
+        slot_task = self._workflow_slot_tasks.get(task_id)
+        if not self.is_workflow_active(task_id) or slot_task is None or slot_task.done():
+            return None
+        return slot_task
+
+    async def _clear_evicted_slot(
+        self, task_id: str, slot_task: asyncio.Task, *, cause: EvictionCause, requeued: bool,
+    ) -> EvictionStage:
+        """Soft-cancel, then hard-cancel, then force-release *slot_task*, each after its grace; the stage that ended it.
+
+        The cancels are keyed by task id, so they are sent only while
+        *slot_task* is still the registered slot: one that ended during the
+        status write may already have a re-dispatch of the now non-terminal
+        row in its place, which a cancel would wrongly end. Such a slot
+        counts as cleared by the soft stage.
+        """
+        settings = self.config.idle_workflow_reaper
+        if slot_task.done() or self._live_slot_task(task_id) is not slot_task:
+            return EvictionStage.SOFT
+        self.cancel_workflow(task_id)
+        await asyncio.wait({slot_task}, timeout=settings.soft_cancel_grace_secs)
+        if slot_task.done():
+            return EvictionStage.SOFT
+        self.hard_cancel_workflow(task_id, reason=cause.value)
+        await asyncio.wait({slot_task}, timeout=settings.hard_cancel_grace_secs)
+        if slot_task.done():
+            return EvictionStage.HARD
+        released = await self._force_release_slot(task_id, requeued=requeued, cause=cause.value)
+        # None: the slot ended (or lost its lease) at the boundary, so no
+        # force-release happened and FORCED would overclaim a wedge.
+        return EvictionStage.HARD if released is None else EvictionStage.FORCED
+
+    def _record_eviction(self, result: EvictionResult, *, idle_secs: float | None, reason: str | None) -> None:
+        """Log the eviction (ERROR when forced) and emit ``workflow_evicted``."""
+        level = logging.ERROR if result.cleared_by is EvictionStage.FORCED else logging.WARNING
+        logger.log(
+            level,
+            'evict_workflow (%s): task %s written %s; slot cleared by the %s stage, '
+            'module locks %s released. Held by %s',
+            result.cause, result.task_id, result.target, result.cleared_by,
+            list(result.modules), result.culprit,
+        )
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.workflow_evicted,
+                task_id=result.task_id,
+                data={
+                    'cause': str(result.cause),
+                    'target': str(result.target),
+                    'cleared_by': str(result.cleared_by),
+                    'modules': list(result.modules),
+                    'culprit': result.culprit,
+                    'idle_secs': idle_secs,
+                    'reason': reason,
+                },
             )
 
     def hard_cancel_workflow(
@@ -14909,8 +16519,9 @@ class Harness:
 
         ``reason`` (task 3172) records WHY, stamped into
         ``_workflow_cancel_causes`` immediately before ``task.cancel()`` and
-        consumed once by ``_run_slot``'s ``except asyncio.CancelledError``
-        handler, which surfaces it as the synthetic report's ``block_reason``.
+        consumed once by :meth:`_consume_cancel_reason` on either exit of
+        ``_run_slot`` (a cancel run() caught itself, or one landing outside
+        it), which surfaces it as the report's ``block_reason``.
         Idempotent under the repeated at/above-threshold polls the
         terminal-status watcher makes.
 
@@ -14921,7 +16532,11 @@ class Harness:
         - ``'terminal_status_cancel'``   — the terminal-status watcher.
         - ``'action_teardown:<action>'`` — escalation-action teardown
           (restart / park / abandon).
-        - ``'shutdown_drain'``          — ``run()``'s finally drained the slot.
+        - ``SHUTDOWN_DRAIN_CANCEL_REASON`` (``'shutdown_drain'``) —
+          ``run()``'s finally drained the slot.
+        - ``'idle_eviction'`` / ``'operator_eviction'`` — :meth:`evict_workflow`
+          (task 5153), the values of
+          ``orchestrator/src/orchestrator/workflow_eviction.py::EvictionCause``.
         - ``'cancelled_unattributed'``  — the honest residue.  A NEW cancel
           source that does not register itself here lands in this bucket; that
           is a signal to add a member above, never something to guess about.
@@ -14967,13 +16582,15 @@ class Harness:
             #
             # Intentional-disable note: when the supervisor is deliberately
             # disabled via config, this L2 will remain open indefinitely because
-            # the only auto-resolver (_resolve_watcher_outage_l2) runs from the
-            # healthy-clean branch of _watcher_supervisor_loop, which never
-            # executes while the supervisor is disabled.  This is expected
+            # the only auto-resolver (_resolve_watcher_outage_l2) runs only
+            # from _watcher_supervisor_loop, which never executes while the
+            # supervisor is disabled.  This is expected
             # behaviour — the operator should manually resolve/dismiss the L2
             # once they have verified the disable is intentional.  The 'urgent'
             # severity is intentional: no autonomous L1 triage is occurring.
-            self._file_watcher_outage_l2('watcher_supervisor_enabled=false')
+            self._file_watcher_outage_l2(
+                WatcherOutageCause.DISABLED, 'watcher_supervisor_enabled=false',
+            )
             return
         if (
             self._watcher_supervisor_task is not None
@@ -15007,14 +16624,18 @@ class Harness:
         _scan_for_terminal_active_tasks).  Returns the AgentResult from
         invoke_with_cap_retry.
 
-        The agent is instructed to exit cleanly after ROTATION_ESCALATIONS or
-        ROTATION_HOURS — whichever fires first — and to emit its digest as its
-        final message.  The supervisor-side timeout is rotation_hours*3600 +
+        The agent is instructed to exit cleanly as soon as a drain finds no
+        actionable L1, or after ROTATION_ESCALATIONS or ROTATION_HOURS, and to
+        end every rotation with the structured output {exit_reason, digest}
+        that ``output_schema=WATCHER_EXIT_SCHEMA`` makes the CLI validate
+        (orchestrator/src/orchestrator/watcher_rotation_exit.py).  The supervisor-side timeout is rotation_hours*3600 +
         _WATCHER_TIMEOUT_GRACE_SECS so that a wedged agent that ignores its
         own rotation instructions is force-killed (classified as unclean, feeds
         the crashloop guard).  An exhausted cap-retry bound raises
         AllAccountsCappedException, which the supervisor treats as an unclean
-        exit.
+        exit.  The rotation's session lives in a durable config dir under the
+        orchestrator data dir, so its transcript stays addressable by the
+        cost row's session_id.
         """
 
         cfg = self.config
@@ -15084,9 +16705,16 @@ class Harness:
             f'  ROTATION_ESCALATIONS={cfg.watcher_rotation_escalations}\n'
             f'  ROTATION_HOURS={cfg.watcher_rotation_hours}\n'
             f'\n'
-            f'When you have handled ROTATION_ESCALATIONS escalations '
-            f'or {cfg.watcher_rotation_hours} hours have elapsed since startup, '
-            f'emit your digest as the final message and exit cleanly.\n'
+            f'End the rotation with the structured output {{exit_reason, digest}}; '
+            f'the digest goes in `digest`. Choose exit_reason as follows:\n'
+            f'  drained -- as soon as a drain finds no actionable L1 (do NOT arm '
+            f'the wait);\n'
+            f'  escalation_limit -- you have handled ROTATION_ESCALATIONS escalations;\n'
+            f'  time_limit -- {cfg.watcher_rotation_hours} hours have elapsed since '
+            f'startup;\n'
+            f'  rearm_stopped -- the re-arm of the wait, or a STOP directive, ends '
+            f'the rotation.\n'
+            f"The skill's 'Rotation Limits' section has the full rule.\n"
             f'\n'
             f'Project root: {cfg.project_root}\n'
             f'Escalation queue: {queue_dir}\n'
@@ -15097,7 +16725,7 @@ class Harness:
         escalation_url = f'http://{cfg.escalation.host}:{cfg.escalation.port}/mcp'
         mcp_config = self.mcp.mcp_config_json(
             escalation_url=escalation_url,
-            escalation_headers=_WATCHER_ESCALATION_HEADERS,
+            escalation_headers=watcher_connection_headers(),
         )
         timeout_secs = cfg.watcher_rotation_hours * 3600 + _WATCHER_TIMEOUT_GRACE_SECS
         bash_max_timeout_ms = str(int(timeout_secs * 1000))
@@ -15123,6 +16751,10 @@ class Harness:
             project_id=cfg.fused_memory.project_id,
             role='escalation-watcher-auto',
             task_id='',
+            work_class=WorkClass(
+                kind=WorkKind.ESSENTIAL, project_id=cfg.fused_memory.project_id,
+                role='escalation-watcher-auto',
+            ),
             # A stateless triage loop over a queue it re-reads every cycle, so a
             # capped rotation retries fresh.
             resume_on_cap_hit=False,
@@ -15140,6 +16772,7 @@ class Harness:
             env_overrides=env_overrides,
             allowed_tools=_WATCHER_ALLOWED_TOOLS,
             disallowed_tools=_WATCHER_DISALLOWED_TOOLS,
+            output_schema=WATCHER_EXIT_SCHEMA,
             # Isolate this rotation's capped `escalation` connection: its server
             # name + URL are IDENTICAL to the interactive header-less block, so
             # under the non-strict ambient .mcp.json merge the capped block can
@@ -15147,76 +16780,279 @@ class Harness:
             # --strict-mcp-config scopes the invocation to only `mcp_config`'s
             # servers, which are complete for this read-only RCA/triage job.
             strict_mcp_config=True,
+            # Same config_dir + session_id pairing as dry_run_unblock.py: run_cli_subprocess
+            # reads the transcript (model_id, turns, background-wait, startup wedge) only when both are set.
+            config_dir=TaskConfigDir(
+                'escalation-watcher-auto', base_dir=orchestrator_data_dir(cfg.project_root),
+            ),
+            session_id=str(uuid.uuid4()),
         )
 
-    def _watcher_has_actionable_l1(self) -> bool:
+    def _watcher_has_actionable_l1(
+        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> bool:
         """Pre-boot precheck: does the L1 queue have any actionable work?
 
-        "Actionable" means at least one pending level-1 escalation whose id
-        is NOT already a member of a pending level-2 cluster.  Promoted
-        member L1s remain ``status=='pending'`` at level 1 (SKILL.md), so a
-        naive ``level == 1 and pending`` check would relaunch a rotation
-        every poll interval for as long as any L2 cluster has unresolved
-        members — a common steady state while a human is slow to resolve
-        L2s — defeating the entire cost optimisation this precheck exists
-        for.
-
-        A pending member of a RESOLVED or DISMISSED (archived) L2 stays
-        actionable: its L2's best-effort cascade missed it, and the rotation's
-        drain closes it (SKILL.md "Draining pending escalations").
+        A rotation launched with no actionable L1 costs a model invocation and
+        ends at once, feeding the ``watcher_misconfigured`` guard.  Which L1s
+        are actionable is one rule,
+        ``escalation/src/escalation/actionable_l1.py::actionable_l1s``, read
+        against *wall_clock*; the rotation's ``--level 1`` wait applies the
+        same rule, so a launch and a wake agree.
 
         Scope: only L1 work counts.  A queue containing only L0s, or only
         pending L2s, is treated as non-actionable — L0->L1 promotion is
         owned by the separate ``_reap_orphan_l0_escalations`` loop, so
         skipping here does not starve that promotion path.
 
-        FAIL-OPEN: returns True (launch the rotation) whenever the
-        escalation queue is unset/None or ``get_pending()`` raises — a bug
-        in this precheck must never silently stop L1 escalations from being
-        handled (loud-over-silent-degradation norm).  Accessed via
-        ``getattr`` so bare-Harness tests that never set
-        ``_escalation_queue`` also fail open.
+        FAIL-OPEN: returns True (launch the rotation) whenever
+        ``_watcher_actionable_l1s`` cannot read the queue (unset, or a raising
+        read, clock or triage check, which that helper logs at WARNING) — a
+        bug in this precheck must never silently stop L1 escalations from
+        being handled (loud-over-silent-degradation norm).  When it returns
+        True it logs the actionable L1 ids, so each rotation launch names
+        what it was launched for.
+        """
+        return self._watcher_launches_for(self._watcher_actionable_l1s(wall_clock=wall_clock))
+
+    @staticmethod
+    def _watcher_launches_for(actionable: Sequence[Escalation] | None) -> bool:
+        """The precheck's decision over one actionable-L1 read (None fails open)."""
+        if actionable is None:
+            logger.debug(
+                'Escalation-watcher-auto: actionable L1s unreadable — failing open, '
+                'launching rotation',
+            )
+            return True
+        actionable_ids = sorted(esc.id for esc in actionable)
+        if not actionable_ids:
+            return False
+        logger.info(
+            'Escalation-watcher-auto: actionable L1(s) %s; launching rotation',
+            ', '.join(actionable_ids),
+        )
+        return True
+
+    def _watcher_actionable_l1s(
+        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> tuple[Escalation, ...] | None:
+        """The actionable L1s right now, or None when the queue cannot be read.
+
+        None covers an unset ``_escalation_queue`` and a raising read, clock or
+        ``actionable_l1s`` (logged at WARNING).  Each caller decides which way
+        None fails: the launch precheck fails open, drained-claim
+        corroboration fails closed.
         """
         queue = getattr(self, '_escalation_queue', None)
         if queue is None:
-            return True
+            return None
         try:
-            pending = queue.get_pending()
+            return actionable_l1s(queue.get_pending(), now=wall_clock())
         except Exception:
             logger.warning(
-                'Escalation-watcher-auto: _watcher_has_actionable_l1 precheck '
-                'failed to read the escalation queue — failing open '
-                '(launching rotation anyway)',
-                exc_info=True,
+                'Escalation-watcher-auto: reading the actionable L1s failed', exc_info=True,
             )
-            return True
+            return None
 
-        l1_ids = [esc.id for esc in pending if esc.level == 1]
-        if not l1_ids:
+    def _count_drained_exit(self, drained_exits: StormCounter) -> None:
+        """Record one drained exit; file the storm born-at-L2 when their rate crosses the threshold.
+
+        Drained exits bypass the watcher_misconfigured guard, so this alarm is
+        what keeps a rotation claiming drained too readily visible (INV-4).
+        It never stops the supervisor, and never raises into its loop.
+        """
+        cfg = self.config
+        try:
+            storm = drained_exits.record(
+                threshold=cfg.watcher_drained_exit_alarm_threshold,
+                window_seconds=cfg.watcher_drained_exit_alarm_window_secs,
+                label=None,
+            )
+            if storm is None:
+                return
+            self._file_deduped_born_at_l2(
+                WATCHER_DRAINED_EXIT_STORM_ALARM,
+                summary=(
+                    f'{storm["count"]} drained watcher exits in '
+                    f'{storm["window_seconds"]:g}s (alarm threshold {storm["threshold"]})'
+                ),
+                detail=(
+                    'Honoured exit_reason=drained exits (corroborated, or racing an '
+                    'L1 that became actionable after launch) bypass the '
+                    'watcher_misconfigured guard, so this rate alarm is their only '
+                    'bound.  A rate this high means either an L1 arrival storm, each '
+                    'L1 launching a rotation that drains it, or a rotation claiming '
+                    'drained too readily.  The supervisor keeps running.  Tune with '
+                    'watcher_drained_exit_alarm_threshold / '
+                    'watcher_drained_exit_alarm_window_secs (green tier).'
+                ),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning('Escalation-watcher-auto: drained-exit rate alarm failed', exc_info=True)
+
+    def _report_unhonoured_drained_claim(
+        self,
+        corroboration: DrainCorroboration,
+        *,
+        duration: float,
+        launched_at: datetime,
+        session_id: str | None,
+    ) -> None:
+        """Say why a rotation's drained claim did not earn the guard bypass.
+
+        A DISPUTED claim files the deduped born-at-L2; an unreadable queue is
+        only logged.  Other verdicts, a late arrival included, say nothing.
+        """
+        match corroboration.verdict:
+            case DrainVerdict.DISPUTED:
+                ids = ', '.join(corroboration.disputed_ids)
+                self._file_deduped_born_at_l2(
+                    WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
+                    summary=(
+                        'escalation-watcher-auto claimed exit_reason=drained but '
+                        f'{len(corroboration.disputed_ids)} actionable L1 predating its '
+                        f'launch remain: {ids}'
+                    ),
+                    detail=(
+                        f'A watcher rotation (session {session_id or "unknown"}) launched '
+                        f'at {launched_at.isoformat()} ran {duration:.1f}s and ended with '
+                        "exit_reason=drained, yet the supervisor's own actionable-L1 read "
+                        f'still holds L1s that were actionable at that launch: {ids}.  The '
+                        'supervisor refused the watcher_misconfigured guard bypass and '
+                        'treated the exit as an unmarked one.  A drained claim the queue '
+                        'contradicts is the charter-loss signature '
+                        '(plans/resume-charter-loss-remediation-prd.md INV-3): read that '
+                        "session's transcript (python3 scripts/locate_session_transcript.py "
+                        '<session id>) and check the named L1s.'
+                    ),
+                )
+            case DrainVerdict.UNVERIFIABLE:
+                logger.warning(
+                    'Escalation-watcher-auto: drained claim not corroborated (%s); '
+                    'treating the exit as unmarked',
+                    corroboration.verdict.name,
+                )
+            case DrainVerdict.NOT_CLAIMED | DrainVerdict.AGREED | DrainVerdict.LATE_ARRIVAL:
+                pass
+
+    async def _trailing_24h_watcher_spend(
+        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> float | None:
+        """The trailing-24h escalation-watcher spend, or None when it cannot be measured.
+
+        The window ends at *wall_clock*; the spend is the watcher half of
+        ``CostStore.cost_totals_in_window``.  None means only "unmeasurable":
+        no cost store, or a failing query (logged at WARNING).
+        """
+        cost_store = self.cost_store
+        if cost_store is None:
+            return None
+        now = wall_clock()
+        try:
+            _, watcher = await cost_store.cost_totals_in_window(
+                (now - timedelta(hours=24)).isoformat(), now.isoformat(),
+            )
+        except Exception as exc:
+            logger.warning(
+                'Escalation-watcher-auto: trailing-24h watcher cost query failed '
+                '(%s) — fail-open',
+                exc,
+            )
+            return None
+        return watcher
+
+    async def _hold_rotations_for_cost_ceiling(self, was_suspended: bool) -> bool:
+        """Whether the watcher cost ceiling holds rotations back this poll.
+
+        *was_suspended* is the previous poll's answer.  Entering a suspension
+        files the watcher-outage L2 once; leaving it logs why rotations
+        resume.  It never pauses dispatch and never resolves the L2: once
+        rotations resume, the loop's DRAINED_QUEUE / HEALTHY_ROTATION evidence
+        closes it.  Task 14413 (Leo ruling on gate 14412).
+
+        ``config.watcher_daily_cost_ceiling_usd`` is read live, so a ceiling
+        raised through ``reload_config`` applies at the next poll.
+
+        FAIL-OPEN: an unmeasurable spend holds nothing back, so a cost-store
+        fault never stops L1 triage, even mid-suspension.
+        """
+        spend = await self._trailing_24h_watcher_spend()
+        ceiling = self.config.watcher_daily_cost_ceiling_usd
+        if spend is None:
+            if was_suspended:
+                logger.warning(
+                    'Escalation-watcher-auto: trailing-24h watcher spend unreadable '
+                    '— failing open, resuming rotations (ceiling $%.2f)',
+                    ceiling,
+                )
             return False
+        if spend < ceiling:
+            if was_suspended:
+                logger.info(
+                    'Escalation-watcher-auto: trailing-24h watcher spend $%.2f is '
+                    'under the ceiling $%.2f — resuming rotations',
+                    spend, ceiling,
+                )
+            return False
+        if not was_suspended:
+            logger.warning(
+                'Escalation-watcher-auto: watcher 24h cost $%.2f >= ceiling $%.2f '
+                '— suspending rotations; dispatch continues',
+                spend, ceiling,
+            )
+            self._file_watcher_outage_l2(
+                WatcherOutageCause.COST_CEILING,
+                f'cost_ceiling_watcher_exceeded: ${spend:.2f} trailing-24h watcher '
+                f'spend >= ${ceiling:.2f} ceiling',
+            )
+        return True
 
-        promoted: set[str] = set()
-        for esc in pending:
-            if esc.level == 2:
-                promoted.update(esc.members or [])
-
-        return any(l1_id not in promoted for l1_id in l1_ids)
-
-    async def _watcher_supervisor_loop(self) -> None:
+    async def _watcher_supervisor_loop(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
         """Supervisor loop — restart watcher rotations until shutdown.
 
-        Classification:
-          clean exit (success=True and not timed_out) → immediate restart,
-              reset consecutive-unclean counter.
-          unclean exit (success=False OR timed_out=True) → record timestamp,
-              apply exponential backoff, check crashloop guard (step-12).
-          asyncio.CancelledError → re-raise (clean shutdown signal).
-          generic Exception → treated as unclean (logged via logger.exception).
+        *clock* is the monotonic time source for rotation durations and guard
+        windows, injectable so tests can script it.
 
-        Crashloop detection is added in step-12.
+        *wall_clock* is the ``now`` of both actionable-L1 reads around a
+        rotation: the launch precheck's, whose ids a drained claim's surviving
+        L1s are judged against, and the corroboration read after it exits.  It
+        also stamps the launch time the disputed-claim alarm names.
+
+        Classification
+        (orchestrator/src/orchestrator/watcher_rotation_exit.py::classify_rotation_exit):
+          UNCLEAN (success=False, timed_out=True, or the rotation raised) →
+              record timestamp, apply exponential backoff, check the crashloop
+              guard.
+          DRAINED (clean, with an exit_reason=drained the supervisor's own
+              actionable-L1 read corroborates; any duration) → reset both
+              floors, feed no guard, resolve the outage L2 with
+              DRAINED_ROTATION, and return straight to the loop-top precheck.
+          LATE_ARRIVAL (clean, claiming drained, with every L1 still
+              actionable one that was not actionable at launch; any duration)
+              → as DRAINED, but resolve no outage L2: the precheck relaunches
+              at once for the arrival, and that rotation's exit is the evidence.
+          DEGENERATE_CLEAN (clean, shorter than
+              watcher_misconfigured_min_rotation_secs) → feed the
+              watcher_misconfigured guard and sleep an exponential floor.
+          HEALTHY_CLEAN (clean, at least that long) → reset the floor, resolve
+              the outage L2 with HEALTHY_ROTATION, sleep the base backoff.
+          asyncio.CancelledError → re-raise (clean shutdown signal).
+
+        While trailing-24h watcher spend is at or above
+        ``watcher_daily_cost_ceiling_usd`` no rotation launches and dispatch is
+        never paused; rotations resume once the spend falls under it (task 14413).
         """
         consecutive_unclean: int = 0
         consecutive_degenerate_clean: int = 0  # task 1430: exponential floor on fast-clean exits
+        cost_suspended = False  # task 14413: the watcher cost ceiling holds rotations back
+        drained_exits = StormCounter(time_provider=clock)  # task 4000: INV-4 drained-exit rate alarm
         while True:
             # Best-effort digest check (task 1327) — runs on EVERY supervisor
             # iteration, ahead of the empty-queue precheck below (task 4559).
@@ -15225,10 +17061,11 @@ class Harness:
             # branch.
             #
             # It used to sit after the rotation, which made it unreachable
-            # exactly when it matters most: once the EWA breaker halts
-            # dispatch the L1 queue drains, the precheck below starts
-            # returning False, and its `continue` returns to the loop top —
-            # never reaching the digest.  A paused fleet could therefore never
+            # exactly when it matters most: once a pause halts dispatch the
+            # L1 queue drains, the precheck below starts returning False, and
+            # its `continue` returns to the loop top — never reaching the
+            # digest.  While the EWA breaker still halted (until task 4687
+            # retired the halt), a fleet it had paused could therefore never
             # re-evaluate the EWA that paused it, which is why both 2026
             # paused windows produced zero digests.
             #
@@ -15253,37 +17090,45 @@ class Harness:
                     exc_info=True,
                 )
 
+            # task 14413 (Leo ruling on gate 14412): over the watcher cost
+            # ceiling no rotation launches; the digest above still runs and
+            # dispatch is never paused.  Placed before the precheck so a
+            # suspended loop never reaches a resolve call: the outage L2 stays
+            # open until rotations resume.
+            cost_suspended = await self._hold_rotations_for_cost_ceiling(cost_suspended)
+            if cost_suspended:
+                await asyncio.sleep(self.config.watcher_empty_queue_poll_secs)
+                continue
+
             # task 2629: pre-boot empty-queue precheck.  Skip the (expensive)
             # rotation launch entirely when the L1 queue has no actionable
             # work; fails open (see _watcher_has_actionable_l1) so a precheck
             # bug can never silently stop real L1 handling.  Deliberately
-            # placed before `start = time.monotonic()` and does not touch the
+            # placed before `start = clock()` and does not touch the
             # clean/unclean/degenerate counters or the guards — this is a pure
             # pre-boot bypass, not a rotation outcome.  It is also genuinely
             # unaffected by the digest check, which now runs ABOVE it (task
             # 4559); before that hoist this comment's claim was false, because
             # the `continue` below skipped the digest's only call site.
-            if not self._watcher_has_actionable_l1():
+            launch_actionable = self._watcher_actionable_l1s(wall_clock=wall_clock)
+            if not self._watcher_launches_for(launch_actionable):
                 poll = self.config.watcher_empty_queue_poll_secs
                 logger.debug(
                     'Escalation-watcher-auto: L1 queue has no actionable work; '
                     'skipping rotation launch (poll=%.1fs)', poll,
                 )
-                # task 2629 review fix: reaching this branch proves the
-                # supervisor loop is alive and the queue was readable (the
-                # precheck fails open on a None/erroring queue), which is
-                # exactly the "watcher is up again" signal a stale
-                # watcher-outage L2 is waiting on — resolve it here so it
-                # never lingers as a false alarm just because the L1 queue
-                # happens to be drained. Best-effort/no-op when none is open.
-                self._resolve_watcher_outage_l2()
+                # task 2629: a drained precheck evidences a live loop and a
+                # readable queue (it fails open otherwise); the helper decides
+                # whether that clears a stale watcher-outage L2.
+                self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_QUEUE)
                 try:
                     await asyncio.sleep(poll)
                 except asyncio.CancelledError:
                     raise  # clean shutdown
                 continue
 
-            start = time.monotonic()
+            start = clock()
+            launched_at = wall_clock()
             try:
                 result = await self._run_watcher_rotation()
             except asyncio.CancelledError:
@@ -15294,7 +17139,7 @@ class Harness:
                 )
                 # Treat as unclean: backoff below
                 result = None  # sentinel for unclean path
-            end = time.monotonic()  # captured after rotation; reused as 'now' below
+            end = clock()  # captured after rotation; reused as 'now' below
 
             clean = (
                 result is not None
@@ -15302,29 +17147,73 @@ class Harness:
                 and not bool(getattr(result, 'timed_out', False))
             )
 
-            if clean:
-                # Healthy rotation completed — reset backoff.
-                # Enforce a minimum floor between rotations even on clean exit:
-                # prevents back-to-back opus invocations if the agent self-exits
-                # near-instantly due to misconfiguration (empty queue, SKILL.md
-                # drift, etc.).  Mirrors the terminal-status-watcher's always-sleep
-                # pattern.  watcher_subprocess_restart_backoff_secs (default 30s)
-                # doubles as the clean-restart floor.
-                consecutive_unclean = 0
-                # Cost-runaway guard: track degenerate-clean exits (task 1388).
-                # A healthy rotation takes at least watcher_misconfigured_min_rotation_secs
-                # seconds; one that exits faster is degenerate (empty queue, SKILL.md
-                # drift, misconfigured env).
-                duration = end - start
-                # _check_watcher_guard: append+evict+trip, fully defensive.
-                # Only called when duration is below the healthy-rotation floor;
-                # reuses watcher_crashloop_window_secs as the burst-detection
-                # window — semantically identical for both failure modes.
-                if duration < self.config.watcher_misconfigured_min_rotation_secs:
+            exit_reason = claimed_exit_reason(getattr(result, 'structured_output', None))
+            corroboration = corroborate_drained_claim(
+                exit_reason,
+                self._watcher_actionable_l1s(wall_clock=wall_clock)
+                if exit_reason is WatcherExitReason.DRAINED else None,
+                actionable_at_launch=(
+                    None if launch_actionable is None
+                    else frozenset(esc.id for esc in launch_actionable)
+                ),
+            )
+            duration = end - start
+            rotation_exit = classify_rotation_exit(
+                clean=clean,
+                duration=duration,
+                healthy_floor_secs=self.config.watcher_misconfigured_min_rotation_secs,
+                corroboration=corroboration,
+            )
+            logger.info(
+                'Escalation-watcher-auto rotation exited: exit_reason=%s arm=%s duration=%.1fs',
+                exit_reason, rotation_exit.name, duration,
+            )
+            self._report_unhonoured_drained_claim(
+                corroboration,
+                duration=duration,
+                launched_at=launched_at,
+                session_id=getattr(result, 'session_id', None),
+            )
+
+            match rotation_exit:
+                case RotationExit.DRAINED:
+                    # task 4000: a corroborated drained exit is fast by construction,
+                    # so it feeds no guard and sleeps no floor; the loop-top
+                    # precheck and watcher_empty_queue_poll_secs own the relaunch.
+                    consecutive_unclean = 0
+                    consecutive_degenerate_clean = 0
+                    self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_ROTATION)
+                    self._count_drained_exit(drained_exits)
+                    continue
+                case RotationExit.LATE_ARRIVAL:
+                    # task 4000 review: every L1 actionable at launch was handled,
+                    # so this is an honest drained exit racing a new arrival.  No
+                    # floor delays the relaunch the arrival needs, and it counts
+                    # toward the drained-exit rate alarm because it bypasses the
+                    # guard.  The outage L2 waits for the next rotation's exit.
+                    consecutive_unclean = 0
+                    consecutive_degenerate_clean = 0
+                    logger.info(
+                        'Escalation-watcher-auto: drained claim honoured for the launch '
+                        'set; L1s arrived after launch, relaunching',
+                    )
+                    self._count_drained_exit(drained_exits)
+                    continue
+                case RotationExit.DEGENERATE_CLEAN:
+                    consecutive_unclean = 0
+                    # Cost-runaway guard: track degenerate-clean exits (task 1388).
+                    # A healthy rotation takes at least watcher_misconfigured_min_rotation_secs
+                    # seconds; one that exits faster, without a corroborated
+                    # exit_reason=drained, is degenerate (SKILL.md drift,
+                    # misconfigured env).
+                    # _check_watcher_guard: append+evict+trip, fully defensive.
+                    # Reuses watcher_crashloop_window_secs as the burst-detection
+                    # window — semantically identical for both failure modes.
                     # Increment before the guard call — mirrors the unclean path
                     # convention (consecutive_unclean += 1 before _check_watcher_guard).
                     consecutive_degenerate_clean += 1
-                    if await self._check_watcher_guard(
+                    # A trip stops this supervisor only; dispatch continues.
+                    if self._check_watcher_guard(
                         self._watcher_degenerate_clean_exits,
                         'watcher_misconfigured',
                         self.config.watcher_max_misconfigured_clean_exits,
@@ -15366,72 +17255,77 @@ class Harness:
                             )
                         except asyncio.CancelledError:
                             raise
-                else:
+                case RotationExit.HEALTHY_CLEAN:
+                    # Healthy rotation completed — reset backoff.  A minimum floor
+                    # still separates rotations: watcher_subprocess_restart_backoff_secs
+                    # (default 30s) doubles as the clean-restart floor, mirroring the
+                    # terminal-status-watcher's always-sleep pattern.
+                    consecutive_unclean = 0
                     # Healthy clean (duration >= watcher_misconfigured_min_rotation_secs):
                     # positive evidence the queue had real work — reset the cost-runaway
                     # counter so the next degenerate burst starts fresh from base.
                     consecutive_degenerate_clean = 0
                     logger.info('Escalation-watcher-auto rotation completed cleanly; restarting')
-                    # Resolve any open watcher-outage L2 — the watcher is running
-                    # healthily again.  Degenerate-clean (fast exits) are NOT recovery
-                    # signals; only healthy-clean (duration >= min) clears the outage.
-                    self._resolve_watcher_outage_l2()
+                    # Only a healthy-clean rotation (not a degenerate fast exit) is
+                    # offered as recovery evidence; the helper decides whether it
+                    # clears the watcher-outage L2.
+                    self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.HEALTHY_ROTATION)
                     await asyncio.sleep(self.config.watcher_subprocess_restart_backoff_secs)
-                continue
+                case RotationExit.UNCLEAN:
+                    # --- Unclean exit path ---
+                    # Symmetric with the clean arms' ``consecutive_unclean = 0`` reset (which
+                    # fires on every clean exit): an unclean exit breaks
+                    # any in-progress degenerate-clean burst, so reset the floor counter.
+                    # Without this, interleaved degen/unclean workloads grow
+                    # consecutive_degenerate_clean unboundedly across bursts (task 1443).
+                    consecutive_degenerate_clean = 0
+                    consecutive_unclean += 1
+                    # _check_watcher_guard handles append+evict+trip defensively.  Called
+                    # outside any broad try/except so a trip's return cannot be swallowed
+                    # by the backoff-degradation handler (S2 defect prevention).  A trip
+                    # stops this supervisor only; dispatch continues.
+                    if self._check_watcher_guard(
+                        self._watcher_unclean_exits,
+                        'watcher_crashloop',
+                        self.config.watcher_max_crashloop_restarts,
+                        self.config.watcher_crashloop_window_secs,
+                        end,
+                    ):
+                        return
 
-            # --- Unclean exit path ---
-            # Symmetric with the clean path's ``consecutive_unclean = 0`` reset (which
-            # fires on both healthy and degenerate-clean exits): an unclean exit breaks
-            # any in-progress degenerate-clean burst, so reset the floor counter.
-            # Without this, interleaved degen/unclean workloads grow
-            # consecutive_degenerate_clean unboundedly across bursts (task 1443).
-            consecutive_degenerate_clean = 0
-            consecutive_unclean += 1
-            # _check_watcher_guard handles append+evict+trip defensively.  Called
-            # outside any broad try/except so pause_scheduler failure cannot be
-            # swallowed by the backoff-degradation handler (S2 defect prevention).
-            if await self._check_watcher_guard(
-                self._watcher_unclean_exits,
-                'watcher_crashloop',
-                self.config.watcher_max_crashloop_restarts,
-                self.config.watcher_crashloop_window_secs,
-                end,
-            ):
-                return
+                    # No trip — apply exponential backoff.
+                    try:
+                        # Clamp exp to 60; see degenerate-clean path comment above re: overflow.
+                        exp = min(consecutive_unclean - 1, 60)
+                        backoff = min(
+                            self.config.watcher_subprocess_restart_backoff_secs * (2 ** exp),
+                            _WATCHER_MAX_BACKOFF_SECS,
+                        )
+                        logger.warning(
+                            'Escalation-watcher-auto rotation exited uncleanly '
+                            '(consecutive=%d backoff=%.1fs)',
+                            consecutive_unclean,
+                            backoff,
+                        )
+                        await asyncio.sleep(backoff)
+                    except asyncio.CancelledError:
+                        raise  # clean shutdown
+                    except Exception:
+                        logger.exception(
+                            'Escalation-watcher-auto supervisor: unexpected error in '
+                            'unclean-path backoff — sleeping base backoff to avoid '
+                            'silent supervisor death'
+                        )
+                        # Degrade gracefully: sleep base backoff then continue the loop.
+                        # Re-raise CancelledError from the fallback sleep if received.
+                        try:
+                            await asyncio.sleep(
+                                self.config.watcher_subprocess_restart_backoff_secs
+                            )
+                        except asyncio.CancelledError:
+                            raise
 
-            # No trip — apply exponential backoff.
-            try:
-                # Clamp exp to 60; see degenerate-clean path comment above re: overflow.
-                exp = min(consecutive_unclean - 1, 60)
-                backoff = min(
-                    self.config.watcher_subprocess_restart_backoff_secs * (2 ** exp),
-                    _WATCHER_MAX_BACKOFF_SECS,
-                )
-                logger.warning(
-                    'Escalation-watcher-auto rotation exited uncleanly '
-                    '(consecutive=%d backoff=%.1fs)',
-                    consecutive_unclean,
-                    backoff,
-                )
-                await asyncio.sleep(backoff)
-            except asyncio.CancelledError:
-                raise  # clean shutdown
-            except Exception:
-                logger.exception(
-                    'Escalation-watcher-auto supervisor: unexpected error in '
-                    'unclean-path backoff — sleeping base backoff to avoid '
-                    'silent supervisor death'
-                )
-                # Degrade gracefully: sleep base backoff then continue the loop.
-                # Re-raise CancelledError from the fallback sleep if received.
-                try:
-                    await asyncio.sleep(
-                        self.config.watcher_subprocess_restart_backoff_secs
-                    )
-                except asyncio.CancelledError:
-                    raise
-
-    async def _check_watcher_guard(
+    def _check_watcher_guard(
         self,
         exits_deque: deque[float],
         reason: str,
@@ -15447,9 +17341,12 @@ class Harness:
         Bookkeeping errors (deque ops) are logged and suppressed so a rare
         collection anomaly cannot silently kill the supervisor.
 
-        pause_scheduler failure is also caught and logged, but the method
-        still returns True so a broken pause_scheduler cannot defeat the stop.
-        CancelledError is always re-raised (clean shutdown signal).
+        A trip stops only the supervisor and files the born-at-L2
+        watcher-outage escalation (:meth:`_file_watcher_outage_l2`).  It never
+        pauses the scheduler: the ``watcher_guard`` row of
+        orchestrator/src/orchestrator/pause_policy.py::PAUSE_POLICY refuses a
+        halt (plans/scheduler-pause-halt-retirement-prd.md decision 9, as
+        amended by task 6473).
         """
         try:
             exits_deque.append(now)
@@ -15465,27 +17362,20 @@ class Harness:
             return False
         logger.error(
             'Escalation-watcher-auto %s guard tripped '
-            '(%d exits in %ds window) — pausing scheduler',
+            '(%d exits in %gs window) — stopping the watcher supervisor; '
+            'dispatch continues',
             reason,
             len(exits_deque),
             window_secs,
         )
-        try:
-            await self.pause_scheduler(reason, PauseClass.WATCHER_GUARD)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception(
-                'pause_scheduler raised on %s trip; stopping supervisor anyway',
-                reason,
-            )
-        # File the watcher-outage L2 so the human L2 stream is notified even
-        # when the watcher subsystem is not running.  No outer try/except needed
-        # here: _file_watcher_outage_l2 is already best-effort (its body is
-        # entirely wrapped in `except Exception`), so any filing failure is
-        # swallowed internally.  CancelledError is not raised by the sync helper.
-        self._file_watcher_outage_l2(reason)
-        return True  # always stop, even if pause_scheduler raised
+        # Best-effort without an outer try: born_at_l2.py::file_deduped_born_at_l2
+        # swallows filing failures and the L1 count has its own guard, so the
+        # stop never depends on the filing.
+        self._file_watcher_outage_l2(
+            WatcherOutageCause.GUARD_TRIP,
+            f'{reason}: {len(exits_deque)} exits in {window_secs:g}s',
+        )
+        return True
 
     async def _scan_for_terminal_active_tasks(self) -> int:
         """Single pass: cancel any active workflow whose task is terminal.
@@ -15603,10 +17493,12 @@ class Harness:
         see ``Harness._build_lifecycle_registry`` for the periodic invocation
         context.
 
-        On a PASS (task 2114), also self-heals: calls
-        ``_close_superseded_main_sweep_escalations`` with the just-verified
-        clean SHA to auto-close any prior main-sweep escalation whose swept
-        SHA this clean tip has superseded.  Never called on the failure path.
+        On a PASS (task 2114) of EITHER seed mode, warm passes included, also
+        self-heals: calls ``_close_superseded_main_sweep_escalations`` with
+        the just-verified clean SHA to auto-close any prior main-sweep
+        escalation whose swept SHA this clean tip has superseded.  Never
+        called on the failure path.  The accepted risk of closing on a warm
+        pass is stated on ``_close_superseded_main_sweep_escalations``.
 
         Before filing, a drifting result is passed through
         ``verify.confirm_main_tip_failure_is_real`` (task 2370): a fresh
@@ -15627,9 +17519,6 @@ class Harness:
         to re-run and the harness files it, failing closed as CATEGORY_POLICY
         does for a timeout; only the tip-advanced arm suppresses it.
         """
-        from orchestrator import critical_gate  # noqa: PLC0415
-        from orchestrator import verify as verify_mod  # noqa: PLC0415
-
         main_sha: str = await self.git_ops.get_main_sha()  # type: ignore[union-attr]
         if not main_sha:
             return
@@ -15684,8 +17573,6 @@ class Harness:
             )
             return
 
-        from escalation.models import Escalation  # noqa: PLC0415
-
         task_id = f'main-sweep-{swept_sha[:12]}'
         # Dedup against a surviving L1 from a prior run: _last_swept_main_sha
         # resets to None on every restart, so without this guard a main that
@@ -15736,7 +17623,7 @@ class Harness:
             )
             return
 
-        summary = f'Main-tip integrity sweep failed at {swept_sha[:12]}: {vr.category}'[:200]
+        summary = clip_summary(f'Main-tip integrity sweep failed at {swept_sha[:12]}: {vr.category}')
         detail = (
             f'Full verification of main at {swept_sha} failed.\n'
             f'Category: {vr.category}\n'
@@ -15766,15 +17653,24 @@ class Harness:
 
         ``_run_main_tip_sweep`` never closed its own stale failing escalation
         once a LATER pass verified main clean — this is the pile-up gap.  The
-        only fail-safe positive evidence that the cited defect is actually
-        fixed is a FRESH full-verify PASS at a SHA that is a STRICT
-        descendant of the failed swept SHA (main advanced and now verifies
-        clean).  A bare ``is_ancestor(cited_sha, main)`` is unsafe: the
+        accepted positive evidence that the cited defect is actually fixed is
+        a full-verify PASS, from a warm (CoW-seeded) or a cold build, at a SHA
+        that is a STRICT descendant of the failed swept SHA (main advanced and
+        now verifies clean).  A bare ``is_ancestor(cited_sha, main)`` is unsafe: the
         failing SHA is itself an ancestor of an un-advanced (still-broken)
         main, and ``git merge-base --is-ancestor`` is reflexive (a commit is
         trivially an ancestor of itself) — so an escalation whose swept SHA
         equals *clean_sha* at 12-hex precision is explicitly guarded rather
         than auto-closed, even though ``is_ancestor`` would return True.
+
+        Accepting a warm pass is a ruling (Leo 2026-10-09, esc-5812-4 option
+        C) with a known residual risk.  SHA dedup (``_last_swept_main_sha``)
+        stops the cold control (``main_tip_sweep_cold_interval_secs``, daily
+        by default) from re-checking a SHA a warm pass already cleared, so a
+        wrong warm pass, e.g. from a poisoned warm base, can close a real
+        red-main escalation and mask a red main for up to about 24 h, until a
+        cold sweep of a later tip.  Pinned by
+        ``orchestrator/tests/test_harness_escalation_revalidation_sweep.py::TestMainTipSweepSelfHealWiring``.
 
         Enumerates every pending escalation and closes (``close_only``, via
         ``resolve(dismiss=True)`` — never resumed/re-pended) each
@@ -15999,14 +17895,12 @@ class Harness:
                 f'before this task can be safely resumed or re-triaged.'
             )
 
-        from escalation.models import Escalation  # noqa: PLC0415
-
         description = (task or {}).get('description', '')
-        summary = (
+        summary = clip_summary(
             f'Deterministic strand recovery: task {tid} blocked with '
             f'before_done_ran_at stamped and no open escalation — target unit '
             f'{target_unit} is {verdict}.'
-        )[:200]
+        )
         detail = '\n\n'.join(filter(None, [
             description,
             f'Target unit: {target_unit}',
@@ -16053,21 +17947,18 @@ class Harness:
 
         Task 2954: the GATE-strand sibling of
         ``_recover_stranded_deterministic_task``.  A ``task_kind=='deterministic'``
-        task stamped ``gate_escalated_at`` (proof a born-at-L2 ``milestone_gate``
+        task stamped ``gate_escalated_at`` (proof a born-at-L2 gate escalation
         was supposed to be filed by
         ``DeterministicRunner._file_milestone_gate_and_block``) but its
         escalation record never landed — lost across a merge-triggered restart
         or a queue_dir storage/scoping divergence (the failure mode named in
         ``EscalationQueue.submit``'s docstring).  RE-FILES the born-at-L2 gate
-        mirroring what the runner itself would have filed (same agent_role,
-        level, severity, category, and summary/detail/options — the latter three
-        built through the SHARED ``build_milestone_gate_escalation_fields`` seam
-        the runner uses, so even the operational-LLM token prefix (task 2803 γ)
-        on an operational-mode gate is reproduced verbatim rather than dropped
-        and misrouted) so the runner's section-1 resume quiescence/resolve-to-
-        done machinery — which scopes its scans on ``DETERMINISTIC_AGENT_ROLE``
-        — integrates cleanly: a human resolving the re-filed gate drives the
-        task to done exactly as designed.
+        through the runner's own ``read_human_gate_facts`` and
+        ``build_gate_escalation``, fired at the stamp, so it matches the
+        runner's filing except for its id and ``launched_from``.  The runner's
+        section-1 resume machinery, which scopes its scans on
+        ``DETERMINISTIC_AGENT_ROLE``, then integrates cleanly: a human
+        resolving the re-filed gate drives the task to done exactly as designed.
 
         Unlike ``_recover_stranded_deterministic_task`` this is a HUMAN-decision
         gate: there is no target unit, no live systemd health check, and — like
@@ -16081,28 +17972,15 @@ class Harness:
         if self._escalation_queue is None:
             return
 
-        from escalation.models import Escalation  # noqa: PLC0415
-
-        # Task 2954 amendment: build summary/detail/options via the SAME
-        # `build_milestone_gate_escalation_fields` seam the runner's own
-        # `_file_milestone_gate_and_block` uses, so the re-filed gate is
-        # byte-identical to what the runner would have filed — including the
-        # operational-LLM token prefix (task 2803 γ) that a hand-rolled
-        # re-build here would otherwise drop and misroute.
-        summary, detail, options = build_milestone_gate_escalation_fields(
-            task, metadata,
-        )
-
-        esc = Escalation(
-            id=self._escalation_queue.make_id(tid),
-            task_id=tid,
-            agent_role=DETERMINISTIC_AGENT_ROLE,
-            severity='critical',
-            category='milestone_gate',
-            summary=summary,
-            detail=detail,
-            options=options,
-            level=2,
+        # The stamp is the original fire time, so a recovered review_due
+        # carries the runner's fired_at.
+        stamp = metadata.get('gate_escalated_at')
+        fired_at = stamp if isinstance(stamp, str) and stamp else datetime.now(UTC).isoformat()
+        human_gate = await read_human_gate_facts(getattr(self, 'scheduler', None), task, metadata)
+        esc_id = self._escalation_queue.make_id(tid)
+        esc = build_gate_escalation(
+            task, metadata, human_gate,
+            task_id=tid, escalation_id=esc_id, fired_at=fired_at,
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
         self._escalation_queue.submit(esc)
@@ -16112,7 +17990,7 @@ class Harness:
                 task_id=tid,
                 data={
                     'escalation_id': esc.id,
-                    'category': 'milestone_gate',
+                    'category': esc.category,
                     'severity': 'critical',
                     'level': 2,
                     'reason': 'deterministic-recon-sweep-gate-strand-recovery',
@@ -16121,8 +17999,8 @@ class Harness:
         logger.warning(
             'Deterministic-recon-sweep: task %s pure-gate strand '
             '(gate_escalated_at stamped, no escalation record) — re-filed L2 '
-            'milestone_gate %s (agent_role=%s, no status change)',
-            tid, esc.id, DETERMINISTIC_AGENT_ROLE,
+            '%s %s (agent_role=%s, no status change)',
+            tid, esc.category, esc.id, DETERMINISTIC_AGENT_ROLE,
         )
 
     async def _revalidate_open_deterministic_escalation(
@@ -16176,98 +18054,87 @@ class Harness:
             esc.id, esc.task_id, target_unit,
         )
 
-    async def _revalidate_open_l2(self, esc, statuses: dict[str, str]) -> bool:
-        """Close an open L2 escalation whose SUBJECT task has gone terminal (task 2114).
+    async def _close_moot_escalations(self, pending: list[Escalation]) -> frozenset[str]:
+        """Close the pending L1/L2 records the moot judge finds moot (Source C).
 
-        Generalizes task 2074's revalidation machinery beyond the
-        blocked-deterministic subset: ANY pending level-2 escalation whose
-        subject task status (read from a batch ``scheduler.get_statuses``
-        call by the caller) is ``done`` or ``cancelled`` is moot — the human
-        decision it was waiting on no longer matters — and is auto-closed via
-        ``close_only`` (dismiss=True), never resumed/re-pended.
-
-        Deliberately conservative: only ``{'done', 'cancelled'}`` count as
-        terminal here.  ``deferred`` is excluded (a deferred task can be
-        un-deferred) and any live status (``blocked``, ``in-progress``,
-        ``pending``, …) or an unknown/absent subject leaves the escalation
-        untouched — preserving ambiguous cases (e.g. a design_concern on a
-        still-live task) for a human to triage, per this task's conservatism
-        requirement.
-
-        Category-ALLOWLISTED (task 2724, superseding task 2114's category-
-        agnostic close): a terminal subject only moots the escalation when the
-        escalation was reliably ABOUT that task.  Task 2114 closed a terminal-
-        subject L2 regardless of ``category``, but that status-only heuristic
-        silently dropped still-required escalations whose real work lives
-        OUTSIDE the task record.  This method now closes only escalations whose
-        ``category`` is in ``config.escalation_revalidation_allowlist`` — by
-        default ``{'task_failure', 'stranded_blocked'}``, the categories where
-        a done/cancelled subject genuinely leaves nothing for a human to act
-        on.  ``infra_issue`` is deliberately EXCLUDED (its remediation can
-        outlive the task record; accepted tradeoff — a couple of historically-
-        correct closes return to the human queue).  Any non-allowlisted
-        category on a terminal subject is LEFT OPEN for a human to triage,
-        exactly like the live-subject case.  The allowlist is a green-tier
-        hot-reloadable knob, so operators can widen/narrow it live without a
-        restart.
-
-        Auditability (task 2724): the close stamps a DISTINCT
-        ``resolution_class='moot-terminal-subject'`` (see
-        ``_ESCALATION_REVALIDATION_RESOLUTION_CLASS``) — NOT ``'benign'`` — so
-        swept records remain findable as their own dashboard dimension rather
-        than being folded into the benign bucket the way task 2114's unstamped
-        reaper-sweep default did.
-
-        Returns True when the escalation was closed this call (the caller
-        uses this to skip further per-item handling for the same escalation
-        in the same pass), False otherwise.
+        Which records are moot is decided by
+        ``orchestrator/src/orchestrator/escalation_moot.py::judge``; the
+        evidence reads and the close and flag writes are
+        ``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``.
+        Returns the ids closed this pass. Never raises: a failed sweep closes
+        nothing.
         """
-        if not self.config.escalation_revalidation_enabled:
-            return False
-        if self._escalation_queue is None:
-            return False
-        if getattr(esc, 'level', None) != 2:
-            return False
-        if esc.status != 'pending':
-            return False
-
-        subject_status = statuses.get(esc.task_id)
-        if subject_status not in ('done', 'cancelled'):
-            return False
-
-        # Category allowlist gate (task 2724): only auto-close categories where a
-        # terminal subject truly moots the escalation. A non-allowlisted category
-        # stays pending for a human even though its subject went terminal. The
-        # allowlist is a green-tier hot-reloadable knob (read live off config).
-        if esc.category not in self.config.escalation_revalidation_allowlist:
-            return False
-
-        resolution = (
-            f'escalation-revalidation-sweep: subject task {esc.task_id} is '
-            f'{subject_status} (terminal) — escalation moot, auto-closed (close_only).'
-        )
-        self._escalation_queue.resolve(
-            esc.id, resolution, dismiss=True, resolved_by=_ESCALATION_REVALIDATION_SWEEP_ROLE,
-            resolution_class=_ESCALATION_REVALIDATION_RESOLUTION_CLASS,
-        )
-        if self.event_store:
-            self.event_store.emit(
-                EventType.escalation_resolved,
-                task_id=esc.task_id,
-                data={
-                    'escalation_id': esc.id,
-                    'subject_status': subject_status,
-                    'reason': 'terminal-subject',
-                    'category': esc.category,
-                    'resolution_class': _ESCALATION_REVALIDATION_RESOLUTION_CLASS,
-                },
+        if not self.config.escalation_revalidation_enabled or self._escalation_queue is None:
+            return frozenset()
+        try:
+            sweep = MootSweep(
+                queue=self._escalation_queue,
+                ports=SchedulerMootEvidence(
+                    self.scheduler, self.git_ops, self.config.git.branch_prefix,
+                    self.config.project_root,
+                    workflow_live=lambda tid: (
+                        self.is_workflow_active(tid) or self.scheduler.is_actively_held(tid)
+                    ),
+                ),
+                allowlist=self.config.escalation_revalidation_allowlist,
+                event_store=self.event_store,
             )
-        logger.info(
-            'Escalation-revalidation-sweep: closed L2 %s — subject task %s is '
-            '%s (terminal), close_only',
-            esc.id, esc.task_id, subject_status,
+            return (await sweep.run(pending)).closed
+        except Exception:
+            logger.error(
+                'Deterministic-recon-sweep: Source-C moot sweep failed; closing '
+                'nothing this pass', exc_info=True,
+            )
+            return frozenset()
+
+    async def _withdraw_stale_dep_capability_premises(
+        self, pending: list[Escalation],
+    ) -> frozenset[str]:
+        """Dismiss and re-pend the dependency_capability records whose premise was withdrawn (Source D).
+
+        The rule is ``orchestrator/src/orchestrator/dep_capability_premise.py``.
+        Returns the ids closed this pass. Never raises: a failed sweep closes
+        nothing.
+        """
+        if not self.config.escalation_revalidation_enabled or self._escalation_queue is None:
+            return frozenset()
+        try:
+            sweep = StalePremiseSweep(
+                queue=self._escalation_queue, store=self.scheduler, event_store=self.event_store,
+            )
+            return await sweep.run(pending)
+        except Exception:
+            logger.error(
+                'Deterministic-recon-sweep: Source-D stale-premise sweep failed; '
+                'closing nothing this pass', exc_info=True,
+            )
+            return frozenset()
+
+    async def _run_scheduled_deploy_settle_pass(self) -> None:
+        """Advance every scheduled self-deploy whose restart can now be judged.
+
+        All logic lives in ``orchestrator/src/orchestrator/scheduled_deploy_settle.py``.
+        Without an escalation queue the fire-time failure evidence is
+        unreadable, so the pass never verifies blind.  Never raises: it runs on
+        the startup path.
+        """
+        if self._escalation_queue is None:
+            logger.warning(
+                'scheduled-deploy settle: no escalation queue — pass skipped, so every '
+                'scheduled self-deploy keeps holding its dependents',
+            )
+            return
+        settler = ScheduledDeploySettler(
+            store=self.scheduler,
+            lookup=SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root),
+            escalation_queue=self._escalation_queue,
+            process_started_at=self._process_started_at,
+            unit_inspector=self._recon_unit_inspector or _recon_inspect_unit,
         )
-        return True
+        try:
+            await settler.settle_pass()
+        except Exception:
+            logger.error('scheduled-deploy settle: pass failed', exc_info=True)
 
     async def _run_deterministic_recon_sweep(self) -> None:
         """Single testable pass of the deterministic-strand reconciliation sweep.
@@ -16289,18 +18156,16 @@ class Harness:
         falling back to ``scheduler.get_task`` for an escalation whose task
         wasn't in the blocked set.
 
-        Source C (task 2114): before Source B handles a pending escalation,
-        first offer it to ``_revalidate_open_l2`` — the generalized
-        terminal-subject closure (any L2 whose subject task has gone
-        done/cancelled).  Evidence is a single batch ``scheduler.get_statuses``
-        read over every pending L2's task-id, taken once per pass; the read
-        is defensively wrapped so a scheduler that can't answer (unconfigured
-        mock, transient error) degrades to an empty statuses dict rather than
-        aborting the pass — Source C then closes nothing and Source B runs
-        exactly as before.  When Source C closes an escalation, Source B is
-        skipped for it (``continue``); this composes with the existing
-        per-item fail-soft try/except so one bad escalation never blocks
-        the rest.
+        Source C: before Source B runs, ``_close_moot_escalations`` judges
+        every pending L1/L2 (except those for a task Source A recovered this
+        pass) and closes the moot ones, once per pass. Source B skips every id
+        it closed. A Source-C failure closes nothing and Source B runs as
+        before.
+
+        Source D: right after Source C, ``_withdraw_stale_dep_capability_premises``
+        dismisses and re-pends the dependency_capability records whose cited
+        dependency premise was withdrawn, under Source C's kill switch; Source B
+        skips those ids too.
 
         A and B are mutually exclusive per task ACROSS passes by construction
         (A requires an empty pending queue; B requires an open escalation) —
@@ -16436,7 +18301,8 @@ class Harness:
                     # `escalation.pins.is_queue_handoff` from task 5221, so a
                     # comment there claiming permanence would be false on
                     # arrival.  The boundary is recorded here instead.
-                    if self._escalation_queue.get_by_task(
+                    if await asyncio.to_thread(
+                        self._escalation_queue.get_by_task,
                         tid, agent_role=DETERMINISTIC_AGENT_ROLE,
                     ):
                         continue
@@ -16463,51 +18329,22 @@ class Harness:
         # keeps Source B's re-globbed get_pending() from re-observing an
         # escalation this pass just closed.
         self._release_recovery_veto_streaks(
-            recovery_tally,
-            sites=(
-                RecoverySite.deterministic_recon_sweep,
-                RecoverySite.deterministic_recon_deploy,
-            ),
+            recovery_tally, sites=_DETERMINISTIC_RECON_RELEASE_SITES,
         )
 
         pending = self._escalation_queue.get_pending()
-
-        statuses: dict[str, str] = {}
-        l2_ids = sorted({
-            e.task_id for e in pending if getattr(e, 'level', None) == 2
-        })
-        if self.config.escalation_revalidation_enabled and l2_ids:
-            try:
-                statuses, statuses_err = await self.scheduler.get_statuses(l2_ids)
-                if statuses_err is not None:
-                    # get_statuses never raises on failure — it returns
-                    # ({}, exception) — so this is the ONLY signal that
-                    # distinguishes "no L2 subjects are terminal" (a genuine
-                    # no-op pass) from "the status read itself failed"
-                    # (statuses is already {} either way; log so an
-                    # operator can tell the two apart instead of Source C
-                    # silently closing nothing every pass).
-                    logger.info(
-                        'Deterministic-recon-sweep: Source-C get_statuses '
-                        'returned a resolver error for %d L2 escalation(s) '
-                        '(degrading to no terminal statuses this pass): '
-                        '%s: %s',
-                        len(l2_ids), type(statuses_err).__name__, statuses_err,
-                    )
-            except Exception as exc:
-                logger.error(
-                    'Deterministic-recon-sweep: Source-C get_statuses failed '
-                    'for %d L2 escalation(s): %s: %s',
-                    len(l2_ids), type(exc).__name__, exc,
-                )
-                statuses = {}
+        closed = await self._close_moot_escalations(
+            [esc for esc in pending if esc.task_id not in recovered_this_pass],
+        )
+        closed |= await self._withdraw_stale_dep_capability_premises(
+            [esc for esc in pending
+             if esc.task_id not in recovered_this_pass and esc.id not in closed],
+        )
 
         for esc in pending:
-            if esc.task_id in recovered_this_pass:
+            if esc.task_id in recovered_this_pass or esc.id in closed:
                 continue
             try:
-                if await self._revalidate_open_l2(esc, statuses):
-                    continue
                 task = task_by_id.get(esc.task_id)
                 if task is None:
                     task = await self.scheduler.get_task(esc.task_id)
@@ -16539,18 +18376,22 @@ class Harness:
         if event:
             event.set()
 
+    def _spawn_background(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        """Start *coro* on the running loop, held in ``_background_tasks`` until it ends."""
+        task = asyncio.get_running_loop().create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     def _schedule_coro_threadsafe(self, coro, *, label: str) -> None:
         """Schedule *coro* on the orchestrator event loop from any thread.
 
-        ``_on_escalation_resolved`` can fire on EITHER thread:
-          - in-loop, for callers like the watcher supervisor or unit tests
-            that drive ``queue.resolve()`` from within the running loop; or
-          - off-loop, when the sync escalation MCP tool ``resolve_issue`` runs
-            on a FastMCP threadpool worker — there is no running loop in that
-            thread, so a bare ``asyncio.create_task`` raises ``RuntimeError:
-            no running event loop`` (the 2026-05-29 reify failure: the
-            cascade-unblock flip was dropped AND, had it been wired, the
-            scheduler auto-resume would have been too).
+        The escalation callbacks already arrive on the loop: the harness
+        registers them with the queue's ``deliver_on``
+        (``escalation/src/escalation/callback_delivery.py``).  The off-loop
+        branch below serves this method's other callers, and registrants
+        without a loop (tests); there a bare ``asyncio.create_task`` would
+        raise ``RuntimeError: no running event loop``.
 
         On-loop: ``create_task`` + register in ``_background_tasks`` so callers
         awaiting that set still observe the work (preserves the cascade unit
@@ -16570,9 +18411,7 @@ class Harness:
             running = None
 
         if running is not None:
-            t = running.create_task(coro)
-            self._background_tasks.add(t)
-            t.add_done_callback(self._background_tasks.discard)
+            self._spawn_background(coro)
             return
 
         loop = self._loop
@@ -16602,8 +18441,13 @@ class Harness:
 
         fut.add_done_callback(_log_if_raised)
 
-    def _on_escalation_resolved(self, escalation) -> None:
-        """Callback when an escalation is resolved — wake the waiting workflow.
+    def _on_escalation_resolved(self, event: ResolutionEvent) -> None:
+        """Callback when an escalation is resolved or parked — wake the waiting workflow.
+
+        Acts on *event* alone: its record, and the action its ruling record
+        issued, decided in the queue
+        (``escalation/src/escalation/resolution_events.py::resolution_event``),
+        so a cascade member's parent is never read back.
 
         An eval-lane record (``shared/src/shared/eval_lane.py``) wakes no
         workflow and dispatches no action, because a numeric id filed from an
@@ -16621,10 +18465,11 @@ class Harness:
         # Best-effort observability counter — same concurrency caveat as _on_escalation
         # above; _maybe_write_digest snapshots it at entry to avoid double-skip drift.
         self._escalation_event_count += 1  # task 1327 AFK hardening
+        escalation = event.record
         eval_lane_reason = eval_lane_provenance(escalation.task_id, escalation.worktree)
-        event = self._escalation_events.get(escalation.task_id)
-        if event and eval_lane_reason is None:
-            event.set()
+        waiter = self._escalation_events.get(escalation.task_id)
+        if waiter and eval_lane_reason is None:
+            waiter.set()
 
         # Un-halt the merge queue only when the escalation that OWNS the
         # halt resolves. Prior versions matched on category alone, which
@@ -16644,14 +18489,15 @@ class Harness:
         # in effect" after a restart, and clearing it would then need a full
         # resolve or ``force_unhalt_merge_queue`` — a fleet-wide merge stall on
         # a record the operator deliberately parked rather than resolved.
-        # Gating on the record being CLOSED makes both halves agree that a
-        # parked halt owner still blocks.  ``status`` is 'resolved'/'dismissed'
-        # for ``resolve()`` and ``submit_resolved()``, and 'pending' only for
-        # ``park()`` (including its in-memory member cascade, where the members
-        # stay pending L1s covering their own tasks).
+        # Gating on the event being a resolution makes both halves agree that
+        # a parked halt owner still blocks.  ``event.kind`` is 'resolved' for
+        # ``resolve()`` and ``submit_resolved()``, and 'parked' only for
+        # ``park()`` (including its member cascade, where the members stay
+        # pending L1s covering their own tasks); the storm answer reads the
+        # same field (shadow_storm_escalation.py::answer_storm_resolution).
         if (
             self._merge_worker is not None
-            and escalation.status != 'pending'
+            and event.kind != 'parked'
             and self._merge_worker.is_halt_owner(escalation.id)
         ):
             self._merge_worker.unhalt_wip()
@@ -16659,36 +18505,42 @@ class Harness:
                 'Merge queue un-halted: halt owner %s resolved', escalation.id,
             )
 
-        # Auto-resume a paused scheduler when its pause L1 resolves.  This is
-        # the documented resume path — the L1's own detail text says "resolve
-        # this escalation / call resume_scheduler()" — but it was never wired,
-        # so resolving the L1 cleared the marker while the scheduler stayed
-        # parked and kept logging "Scheduler paused — idling" (2026-05-29 reify
-        # incident).  Gated on is_paused so a resolution arriving after a manual
-        # resume_scheduler() (or for a stale already-resolved sentinel) is a
-        # no-op.  Scheduled threadsafe because this callback may run off-loop
-        # (sync MCP resolve_issue on a FastMCP worker).  Resume only on
-        # 'resolved' — 'dismissed' means the operator abandoned the pause.
+        # Resolving the pause L1 releases the automatic holds its policy row
+        # names; an operator hold is never released by an L1 resolution (PRD
+        # decision 5).  The queue delivers this callback on the orchestrator
+        # loop (deliver_on), so _schedule_coro_threadsafe takes its on-loop
+        # branch here; its off-loop branch serves a registrant that passed no
+        # loop.  Release only on 'resolved' — 'dismissed' means the operator
+        # abandoned the pause.
         if (
             escalation.task_id == self._SCHEDULER_PAUSE_SENTINEL
             and escalation.status == 'resolved'
-            and self.scheduler.is_paused
         ):
-            logger.info(
-                'scheduler-pause escalation %s resolved — auto-resuming '
-                'scheduler dispatch', escalation.id,
+            released = tuple(
+                cls for cls in self.scheduler.active_holds.classes()
+                if policy_for(cls).released_by_pause_escalation
             )
-            self._schedule_coro_threadsafe(
-                self.resume_scheduler(),
-                label=f'auto-resume-scheduler (via {escalation.id})',
-            )
+            if released:
+                logger.info(
+                    'scheduler-pause escalation %s resolved — releasing holds %s',
+                    escalation.id, [cls.value for cls in released],
+                )
+                self._schedule_coro_threadsafe(
+                    self._release_holds(released),
+                    label=f'auto-resume-scheduler (via {escalation.id})',
+                )
+
+        # The shadow-eval storm L1 names no task: its answer is the live
+        # coordinator's, and it must not reach the task action dispatch below.
+        if is_storm_record(escalation):
+            self._answer_shadow_storm(event)
+            return
 
         # Unified action dispatch — β (task 1620).
-        # _resolve_escalation_action maps the escalation to a canonical action
-        # string (resume/close_only/restart/park/abandon) using the explicit
-        # resolution_action field first, then the parent L2's action for cascade
-        # members, then the legacy dismiss→close_only / resolve→resume mapping
-        # (D10) so all existing in-process tests stay green.
+        # The event's effective_action is the canonical action
+        # (resume/close_only/restart/park/abandon): the ruling record's stated
+        # resolution_action (a cascade member's is its parent L2's), else the
+        # bare-close default for its status (action_effects.default_action).
         #
         # The _SCHEDULER_PAUSE_SENTINEL is a synthetic task-id that has its own
         # dedicated auto-resume handling above and is not a real task; skip it.
@@ -16703,7 +18555,7 @@ class Harness:
             )
             return
 
-        action = self._resolve_escalation_action(escalation)
+        action = event.effective_action
 
         # Table B (ω3, task 2196): target_status and workflow routing are
         # sourced from escalation.action_effects.effect_for — the SAME
@@ -16711,11 +18563,6 @@ class Harness:
         # (server.py:671). This replaces the harness's former independent
         # _ACTION_TARGETS copy and action-string routing, closing the Table B
         # drift (PRD task-status-authority C6, finding 10.0).
-        from escalation.action_effects import (  # noqa: PLC0415
-            WORKFLOW_NONE,
-            WORKFLOW_RESUME,
-            effect_for,
-        )
 
         effect = effect_for(action, escalation.level, escalation.category)
         if effect is None:
@@ -16779,10 +18626,11 @@ class Harness:
             # stranded sweep re-pends anyway — so there the guard delays the
             # resume rather than stopping it.
             #
-            # Cascade member: resolved_by startswith 'l2-cascade:' (the cascade
-            # fired _resolve_callback for the L2 first, then each member with
-            # 'l2-cascade:<id>').  Direct/orphan: NOT l2-cascade AND task_id
-            # NOT in _escalation_events (a live workflow owns its own re-pend).
+            # Cascade member: the record's cascade_parent_id names a parent L2
+            # (the cascade fired _resolve_callback for the L2 first, then for
+            # each member).
+            # Direct/orphan: NOT a cascade member AND task_id NOT in
+            # _escalation_events (a live workflow owns its own re-pend).
             #
             # Live slot with a grant (task 5650): the third arm delivers
             # `granted_files` and does not re-pend, because the live workflow
@@ -16802,20 +18650,18 @@ class Harness:
             # branch delivers the grant through `TaskWorkflow._set_task_scope`,
             # which also acquires the module locks the grant needs, so a
             # harness write there could only race it.
-            is_l2_cascade = (
-                isinstance(escalation.resolved_by, str)
-                and escalation.resolved_by.startswith('l2-cascade:')
-            )
-            if is_l2_cascade:
-                # Scheduled via _schedule_coro_threadsafe so it works whether
-                # this callback fires on the orchestrator loop or off it (sync
-                # MCP resolve_issue on a FastMCP worker — where a bare
-                # asyncio.create_task raised "no running event loop").
+            if escalation.cascade_parent_id is not None:
+                # Scheduled via _schedule_coro_threadsafe.  The queue delivers
+                # this callback on the orchestrator loop (deliver_on), even for
+                # the sync MCP resolve_issue on a FastMCP worker; the helper's
+                # off-loop branch remains for a registrant that passed no loop,
+                # where a bare asyncio.create_task raises "no running event
+                # loop".
                 self._schedule_coro_threadsafe(
                     self._deliver_resume_resolution(escalation, repend=True),
                     label=(
                         f'cascade-unblock task {escalation.task_id} '
-                        f'(via {escalation.resolved_by})'
+                        f'(via the cascade of {escalation.cascade_parent_id})'
                     ),
                 )
             elif escalation.task_id not in self._escalation_events:
@@ -16855,16 +18701,103 @@ class Harness:
                 escalation.id, action, escalation.task_id,
             )
             return
+        if action is ResolveAction.ABANDON and self._abandon_by_cascade(
+            escalation, effect.target_status,
+        ):
+            return
+        # A record under a sentinel names no store task: the teardown acts on
+        # its target_task_id, or on nothing (task 14098). The resolve_issue
+        # gate refuses such rulings first; this covers in-process resolves.
+        task_id = ruling_target(escalation, effect.workflow_disposition)
+        if task_id is None:
+            logger.info(
+                'escalation %s: %s on sentinel subject %s acts on no task',
+                escalation.id, action, escalation.task_id,
+            )
+            return
         self._schedule_coro_threadsafe(
             self._action_teardown_and_set_status(
-                escalation.task_id, effect.target_status, action,
+                task_id, effect.target_status, action,
                 escalation_id=escalation.id,
+                recut=(
+                    self._restart_recut_ruling(event)
+                    if action is ResolveAction.RESTART else None
+                ),
+                cancel=(
+                    TaskCancelArgs.from_record(escalation)
+                    if action is ResolveAction.ABANDON else None
+                ),
             ),
             label=(
-                f'action-teardown task {escalation.task_id} '
+                f'action-teardown task {task_id} '
                 f'action={action} target={effect.target_status}'
             ),
         )
+
+    def _abandon_by_cascade(self, escalation: Escalation, target_status: str) -> bool:
+        """Leave an abandon to its L2's cascade arm; False for a lone record, which tears itself down.
+
+        A cascade member's statuses are its parent's arm's to write; an L2 with members
+        schedules that arm, which cancels every cascade task children before parents
+        (``_abandon_cascade``). So a member's own callback writes nothing.
+        """
+        if escalation.cascade_parent_id is not None:
+            logger.info(
+                'escalation %s: task %s is cancelled by the cascade arm of %s',
+                escalation.id, escalation.task_id, escalation.cascade_parent_id,
+            )
+            return True
+        if not escalation.members:
+            return False
+        self._schedule_coro_threadsafe(
+            self._abandon_cascade(escalation, target_status),
+            label=f'abandon-cascade {escalation.id} target={target_status}',
+        )
+        return True
+
+    async def _abandon_cascade(self, head: Escalation, target_status: str) -> None:
+        """Cancel every task *head*'s abandon covers, children before parents (PRD §4.12)."""
+        layers = await abandon_cascade.cascade_steps(
+            self.scheduler,
+            abandon_cascade.read_cascade_task_ids(self._escalation_queue, head),
+            children_json=head.children,
+            superseded_by=head.superseded_by,
+        )
+        await abandon_cascade.run_cascade(
+            layers,
+            cancel_one=lambda step: self._action_teardown_and_set_status(
+                step.task_id, target_status, 'abandon',
+                escalation_id=head.id, cancel=step.args,
+            ),
+            bound=self.scheduler.cancel_call_timeout,
+            spawn=self._spawn_background,
+        )
+
+    def _stamp_row_owner(self, task_id: str) -> None:
+        """Count one more harness owner of *task_id*'s row (``_action_teardown_tasks``)."""
+        self._action_teardown_tasks[task_id] += 1
+
+    def _unstamp_row_owner(self, task_id: str) -> None:
+        """Drop one harness owner of *task_id*'s row, deleting the key at zero so membership reads False."""
+        self._action_teardown_tasks[task_id] -= 1
+        if self._action_teardown_tasks[task_id] <= 0:
+            del self._action_teardown_tasks[task_id]
+
+    @contextlib.contextmanager
+    def _owning_task_row(self, task_id: str) -> Iterator[None]:
+        """While held, the harness owns *task_id*'s row.
+
+        The workflow's racing 'blocked' writes are absorbed
+        (``Scheduler.blocked_writes_suppressed``) and its run()-exit contract
+        goes unjudged (``TaskWorkflow._action_teardown_owns_row``). The owners
+        are the Table-B teardown (:meth:`_action_teardown_and_set_status`) and
+        workflow eviction (:meth:`evict_workflow`).
+        """
+        self._stamp_row_owner(task_id)
+        try:
+            yield
+        finally:
+            self._unstamp_row_owner(task_id)
 
     async def _action_teardown_and_set_status(
         self,
@@ -16873,19 +18806,32 @@ class Harness:
         action: str,
         *,
         escalation_id: str,
+        recut: recut_ruling.RecutRuling | None = None,
+        cancel: TaskCancelArgs | None = None,
     ) -> None:
         """Async helper: execute a non-resume resolution action on a task.
 
         Implements C3.1 (status-precedes-kill) ordering:
           1. Terminal recheck — skip if the task is already done/cancelled.
-          2. restart only: clear ``metadata.merge_retry_pending`` (task 3024).
-          3. Stamp ``_action_teardown_tasks`` (suppression, C3.2 / D9).
-          4. Write ``target_status`` via scheduler.
-          5. Kill live workflow if active (soft → grace → hard).
-          6. In the finally block, once the kill window closes: clear the
-             suppression stamp, then (restart only) re-run step 2's clear so a
-             stamp resurrected by the dying workflow's own metadata write does
-             not survive the restart.
+          2. restart with ``recut`` only (task 5516): issue
+             ``metadata.recut_ruling`` so the next dispatch re-cuts the task
+             fresh off main (``orchestrator/recut_ruling.py``).  Written
+             before the status write, so any dispatch that reads 'pending'
+             also reads the ruling.  FAILS CLOSED: if the ruling cannot be
+             persisted the restart does not proceed — ``target_status``
+             becomes 'blocked', no restart-only step below runs (the kill
+             still does), and a RESTART_RECUT_UNRECORDED infra_issue L1 is
+             filed, rather than re-pending onto the stale plan and branch.
+          3. restart only: clear ``metadata.merge_retry_pending`` (task 3024).
+          4. Stamp ``_action_teardown_tasks`` (suppression, C3.2 / D9).
+          5. Write ``target_status`` via scheduler.
+          6. Kill live workflow if active (soft → grace → hard).
+          7. In the finally block, once the kill window closes: clear the
+             suppression stamp, then (restart only) re-run step 3's clear and
+             re-assert step 2's ruling, so neither a stamp resurrected nor a
+             ruling dropped by the dying workflow's own metadata write
+             survives the restart.  A re-assert that does not land fails
+             closed as step 2 does: a task still 'pending' is held 'blocked'.
 
         Preconditions per action:
           - restart: task must be non-terminal (checked at step 1); target='pending'.
@@ -16894,9 +18840,12 @@ class Harness:
             if the task transitions terminally between the recheck and the write.
           - park:    task must be non-terminal; target='blocked'.  Same TOCTOU note.
             Quiescence from the open L2 escalation (Fix #1b skip gate), not from status.
-          - abandon: task must be non-terminal; target='cancelled'.  SetTaskStatusRejected
-            is redundant here (cancelled is terminal and the scheduler's terminal-exit
-            gate would also catch it), but the recheck still avoids a no-op write.
+          - abandon: task must be non-terminal; target='cancelled'.  The write carries
+            ``cancel``'s cancel-with-children arguments.  A CancelChildrenRejection
+            leaves the status unchanged and skips the kill: the refusal is re-filed as
+            a born-at-L2 (``abandon_cascade.py::file_abandon_refusal``) so the
+            still-blocked task has an owner.  Any other SetTaskStatusRejected is
+            logged, and the recheck still avoids a no-op write.
 
         Suppression scope — why suppressing only 'blocked' writes is correct (C3.2):
           A workflow paused at an escalation-event wait has already written 'in-progress'
@@ -16924,6 +18873,7 @@ class Harness:
         teardown coros for the same task_id (low probability — each L2 cascade member is
         a distinct task_id) do not prematurely clear each other's suppression windows.
         """
+        status = TaskStatus(target_status)
         current = await self.scheduler.get_status(task_id)
         if current in TERMINAL_STATUSES:
             logger.debug(
@@ -16931,6 +18881,12 @@ class Harness:
                 action, task_id, current,
             )
             return
+
+        restarting = action == 'restart'
+        if recut is not None and not await self._issue_restart_recut_ruling(
+            task_id, recut, escalation_id=escalation_id,
+        ):
+            restarting, status = False, TaskStatus.BLOCKED
 
         # restart means "run this task again from scratch", so void any durable
         # merge-retry obligation first (task 3024).  A surviving
@@ -16947,12 +18903,12 @@ class Harness:
         # the stamp with a metadata write of its own before the kill lands — so
         # an idempotent second clear runs in the finally block once the kill
         # window has closed (see there).
-        if action == 'restart':
+        if restarting:
             await self._clear_merge_retry_pending_for_restart(task_id)
 
         logger.info(
             'action-teardown %s: writing task %s → %s',
-            action, task_id, target_status,
+            action, task_id, status,
         )
         # Stamp suppression window BEFORE the status write (C3.2 / D9, task 1620 step-12).
         # Must be set prior to set_task_status so that a racing workflow 'blocked' write
@@ -16975,26 +18931,44 @@ class Harness:
         # (task is already blocked + open escalation → no stranded_blocked filed).
         # The duplicate cost is accepted because the alternative (stamping to suppress
         # the workflow write) would also suppress park's own write → silent no-op.
-        _should_stamp = target_status != 'blocked'
+        _should_stamp = status != TaskStatus.BLOCKED
         if _should_stamp:
-            self._action_teardown_tasks[task_id] += 1
+            self._stamp_row_owner(task_id)
         try:
             try:
-                await self.scheduler.set_task_status(task_id, target_status)
+                await self.scheduler.set_task_status(
+                    task_id, status,
+                    **(cancel.kwargs() if cancel and status == TaskStatus.CANCELLED else {}),
+                )
+            except CancelChildrenRejection as refusal:
+                logger.warning(
+                    'action-teardown %s: set_task_status(%s, %s) refused by the '
+                    'cancel-with-children gate (%s): re-filing for a human',
+                    action, task_id, status, refusal.code.value,
+                )
+                abandon_cascade.file_abandon_refusal(
+                    self._escalation_queue,
+                    refusal,
+                    task_id=task_id,
+                    escalation_id=escalation_id,
+                    event_store=self.event_store,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                )
+                return
             except SetTaskStatusRejected as e:
                 logger.warning(
                     'action-teardown %s: set_task_status(%s, %s) rejected: %s',
-                    action, task_id, target_status, e,
+                    action, task_id, status, e,
                 )
                 return
-            if target_status == 'pending':
+            if status == TaskStatus.PENDING:
                 self._flag_repend_while_paused(task_id, escalation_id)
 
             # Restart path: clear deterministic gate stamps so the re-dispatched
             # runner re-fires the gate from scratch.  resume preserves stamps so
             # the runner's idempotency drives the gate to done instead (I2/B4/B5).
             # park/abandon/close_only are left untouched — stamps preserved.
-            if action == 'restart':
+            if restarting:
                 task = await self.scheduler.get_task(task_id)
                 if task is not None and Scheduler.is_deterministic(task):
                     await self.scheduler.update_task(
@@ -17049,9 +19023,7 @@ class Harness:
                 # and a re-dispatched (restart→pending) workflow can write 'blocked'
                 # legitimately in its next incarnation.
                 # (Sync and first, so an await below can never skip it.)
-                self._action_teardown_tasks[task_id] -= 1
-                if self._action_teardown_tasks[task_id] <= 0:
-                    del self._action_teardown_tasks[task_id]
+                self._unstamp_row_owner(task_id)
             # Second, idempotent stamp clear — closes the mirror race the
             # pre-status ordering opens (task 3024 amendment).  Between the first
             # clear and the kill, the still-live workflow can perform any metadata
@@ -17065,8 +19037,12 @@ class Harness:
             # on the SetTaskStatusRejected early return (the task went terminal
             # mid-teardown), which is fine and mildly desirable: a done/cancelled
             # task should not carry a merge-retry obligation either.
-            if action == 'restart':
+            if restarting:
                 await self._clear_merge_retry_pending_for_restart(task_id)
+                if recut is not None:
+                    await self._reassert_restart_recut_ruling(
+                        task_id, recut, escalation_id=escalation_id,
+                    )
 
     async def _clear_merge_retry_pending_for_restart(self, task_id: str) -> None:
         """Drop ``metadata.merge_retry_pending`` so a restart re-plans from scratch.
@@ -17122,13 +19098,13 @@ class Harness:
                 )
                 return
             metadata = task.get('metadata')
-            if not isinstance(metadata, dict) or 'merge_retry_pending' not in metadata:
+            if not isinstance(metadata, dict) or MERGE_RETRY_PENDING_KEY not in metadata:
                 return
-            cleaned = {k: v for k, v in metadata.items() if k != 'merge_retry_pending'}
+            cleaned = {k: v for k, v in metadata.items() if k != MERGE_RETRY_PENDING_KEY}
             ok = await self.scheduler.update_task(
                 task_id, metadata=cleaned, metadata_mode='replace',
             )
-        except Exception as exc:  # noqa: BLE001 — best-effort: never block the restart
+        except Exception as exc:  # best-effort: never block the restart
             logger.warning(
                 'action-teardown restart: could not clear merge_retry_pending for '
                 'task %s (%s) — proceeding with the restart; the re-dispatch may '
@@ -17156,44 +19132,125 @@ class Harness:
             task_id,
         )
 
-    def _resolve_escalation_action(self, escalation) -> str:
-        """Resolve the canonical action for a resolved/dismissed escalation.
+    async def _issue_restart_recut_ruling(
+        self, task_id: str, ruling: recut_ruling.RecutRuling, *, escalation_id: str,
+    ) -> bool:
+        """Persist a restart's re-cut ruling; False (and an L1 filed) if it did not land."""
+        failure = await recut_ruling.issue_ruling(
+            ruling, persist=functools.partial(self.scheduler.update_task, task_id),
+        )
+        if failure is None:
+            logger.info('RECUT ISSUED: task %s ruling %s', task_id, ruling.ruling_id)
+            return True
+        self._file_restart_recut_unrecorded(
+            task_id, ruling, failure, escalation_id=escalation_id,
+            consequence=(
+                'The task is held blocked rather than re-pended onto its stale plan '
+                'and branch.'
+            ),
+        )
+        return False
 
-        Priority:
-          1. The explicit ``resolution_action`` on the record (set by the MCP
-             server at resolve_issue time — α1 path).
-          2. For cascade members (``resolved_by='l2-cascade:<parent_id>'``):
-             read the parent L2's ``resolution_action`` (already archived by
-             the time the member callback fires).  Falls through if absent.
-          3. Legacy mapping (D10): ``status=='dismissed'`` → ``'close_only'``;
-             ``status=='resolved'`` → ``'resume'``.
+    async def _reassert_restart_recut_ruling(
+        self, task_id: str, ruling: recut_ruling.RecutRuling, *, escalation_id: str,
+    ) -> None:
+        """Re-issue *ruling* if a write landing in the kill window dropped it.
 
-        The legacy path ensures all in-process flows and existing tests that
-        carry no ``resolution_action`` continue to behave as before.
+        A dying workflow's replace-mode metadata write that read the task
+        before the ruling landed deletes it, or restores an older ruling,
+        which would silently degrade the restart to a plain one. FAILS CLOSED
+        like the first write: if the re-issue does not land, a task still
+        'pending' is held 'blocked' and the L1 is filed.
         """
-        # 1) Explicit action on this record.
-        if escalation.resolution_action is not None:
-            return escalation.resolution_action
-
-        # 2) Cascade member: inherit parent L2's action.
-        if (
-            isinstance(escalation.resolved_by, str)
-            and escalation.resolved_by.startswith('l2-cascade:')
-        ):
-            parent_id = escalation.resolved_by.split(':', 1)[1]
-            parent = (
-                self._escalation_queue.get(parent_id)
-                if self._escalation_queue is not None
-                else None
+        task = await self.scheduler.get_task(task_id)
+        if task is None:
+            logger.warning(
+                'RECUT RE-CHECK: could not read task %s; ruling %s may have been '
+                'dropped in the kill window',
+                task_id, ruling.ruling_id,
             )
-            if parent is not None and parent.resolution_action is not None:
-                return parent.resolution_action
-            # Fall through to legacy map (parent also lacks resolution_action).
+            return
+        failure = await recut_ruling.reassert_ruling(
+            task, ruling, persist=functools.partial(self.scheduler.update_task, task_id),
+        )
+        if failure is None:
+            return
+        if await self._block_if_still_pending(task_id):
+            consequence = (
+                'The ruling landed but was dropped in the kill window; the task is '
+                'held blocked rather than re-pended onto its stale plan and branch.'
+            )
+        else:
+            consequence = (
+                'The ruling landed but was dropped in the kill window, and the task '
+                'had already left pending, so a dispatch may reuse its stale plan '
+                'and branch.'
+            )
+        self._file_restart_recut_unrecorded(
+            task_id, ruling, failure, escalation_id=escalation_id, consequence=consequence,
+        )
 
-        # 3) Legacy mapping.
-        if escalation.status == 'dismissed':
-            return 'close_only'
-        return 'resume'  # status == 'resolved'
+    async def _block_if_still_pending(self, task_id: str) -> bool:
+        """Write 'blocked' over a task that still reads 'pending'; True once written."""
+        if await self.scheduler.get_status(task_id) != 'pending':
+            return False
+        try:
+            await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
+        except Exception:
+            logger.warning(
+                'RECUT RE-CHECK: could not hold task %s blocked', task_id, exc_info=True,
+            )
+            return False
+        return True
+
+    def _file_restart_recut_unrecorded(
+        self,
+        task_id: str,
+        ruling: recut_ruling.RecutRuling,
+        failure: str,
+        *,
+        escalation_id: str,
+        consequence: str,
+    ) -> None:
+        logger.error(
+            'RECUT UNRECORDED: task %s ruling %s via %s: %s %s',
+            task_id, ruling.ruling_id, escalation_id, failure, consequence,
+        )
+        self._file_harness_l1(
+            task_id,
+            category='infra_issue',
+            root_cause=f'restart-recut-unrecorded:{task_id}',
+            summary=(
+                f'RESTART_RECUT_UNRECORDED: task {task_id} restart via {escalation_id} '
+                'demanded a re-cut that could not be recorded'
+            ),
+            detail=(
+                f'Writing metadata.recut_ruling (ruling {ruling.ruling_id}) failed: '
+                f'{failure}.\n{consequence} Remedy: once the task store is healthy, '
+                "re-issue resolve_issue(action='restart', recut=True) on a fresh "
+                'escalation.'
+            ),
+        )
+
+    def _answer_shadow_storm(self, event: ResolutionEvent) -> None:
+        """Schedule shadow_storm_escalation.py::answer_storm_resolution for a storm record's event."""
+        self._schedule_coro_threadsafe(
+            answer_storm_resolution(
+                event,
+                coordinator=self._shadow_coordinator,
+                queue=self._escalation_queue,
+            ),
+            label=f'shadow-storm answer (via {event.record.id})',
+        )
+
+    @staticmethod
+    def _restart_recut_ruling(event: ResolutionEvent) -> recut_ruling.RecutRuling | None:
+        """The re-cut ruling *event*'s ruling record issued, ruled when it resolved; None without recut."""
+        if not event.recut:
+            return None
+        return recut_ruling.ruling_on_record(
+            event.ruling_record_id, event.ruling_resolved_at, now=datetime.now(UTC),
+        )
 
     async def _check_reblock_guard(self, escalation, task_id: str) -> bool:
         """Check the re-block guard counter; persist before proceeding.
@@ -17273,27 +19330,22 @@ class Harness:
     def _file_reblock_guard_l2(self, task_id: str, prev_count: int, sig: str) -> None:
         """File a born-at-L2 human escalation when the re-block guard threshold is hit.
 
-        Mirrors _file_watcher_outage_l2:
-          - No-op when _escalation_queue is None (bare-Harness unit tests).
-          - Deduped via find_pending_l2_by_root_cause(root_cause) so repeated
-            trips for the same stuck task file exactly one L2.
-          - Best-effort: all exceptions are swallowed (same pattern as
-            _file_watcher_outage_l2) so this never breaks the re-pend path.
-          - agent_role='harness-reblock-guard' — a harness-sentinel that stays
-            born-at-L2 under the C4 allowlist (severity='urgent').
+        One pending L2 per stuck task: the root cause is per task, and the
+        record is filed against the real task.  The 'harness-reblock-guard'
+        sentinel role keeps it born at L2.  The no-op, dedup and fail-open
+        rules are :meth:`_file_deduped_born_at_l2`'s.
         """
-        queue = getattr(self, '_escalation_queue', None)
-        if not queue:
-            return
-        try:
-            root_cause = f'reblock-guard:{task_id}'
-            if queue.find_pending_l2_by_root_cause(root_cause) is not None:
-                return  # dedup: one open L2 per stuck task
-            from escalation.models import Escalation
-            summary = (
-                f'persistent re-block: {prev_count} redispatches, signature {sig}'
-            )[:200]
-            detail = (
+        self._file_deduped_born_at_l2(
+            BornAtL2Alarm(
+                root_cause=f'reblock-guard:{task_id}',
+                task_id=task_id,
+                role='harness-reblock-guard',
+                category=EscalationCategory.TASK_FAILURE,
+                suggested_action='investigate_reblock_loop',
+                created_reason='reblock-guard-threshold',
+            ),
+            summary=f'persistent re-block: {prev_count} redispatches, signature {sig}',
+            detail=(
                 f'Task {task_id} has been re-blocked {prev_count} time(s) with the '
                 f'same failure signature, reaching the _REBLOCK_GUARD_THRESHOLD.\n\n'
                 f'Signature: {sig}\n\n'
@@ -17301,61 +19353,20 @@ class Harness:
                 f'signature.  Investigate the root cause, fix the underlying issue, '
                 f'and clear metadata.reblock_guard on the task to allow future '
                 f're-pends to proceed.'
-            )
-            esc = Escalation(
-                id=queue.make_id(task_id),
-                task_id=task_id,
-                agent_role='harness-reblock-guard',
-                severity='urgent',
-                category='task_failure',
-                level=2,
-                root_cause=root_cause,
-                summary=summary,
-                detail=detail,
-                suggested_action='investigate_reblock_loop',
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            queue.submit(esc)
-            try:
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.escalation_created,
-                        task_id=task_id,
-                        data={
-                            'escalation_id': esc.id,
-                            'category': esc.category,
-                            'severity': esc.severity,
-                            'level': esc.level,
-                            'reason': 'reblock-guard-threshold',
-                        },
-                    )
-            except Exception:
-                # Isolated from the outer handler: the L2 is already filed at
-                # this point, so a failure here is an observability-only
-                # miss, never a "failed to file L2" condition.
-                logger.warning(
-                    'reblock-guard: L2 %s filed for task %s but '
-                    'escalation_created emit failed', esc.id, task_id,
-                    exc_info=True,
-                )
-            logger.warning(
-                'reblock-guard: task %s hit threshold (count=%d, sig=%r); '
-                'flip withheld, L2 filed %s',
-                task_id, prev_count, sig, esc.id,
-            )
-        except Exception:
-            logger.warning(
-                'reblock-guard: failed to file L2 for task %s', task_id,
-                exc_info=True,
-            )
+            ),
+        )
 
-    # Warm-lane record-drift born-at-L2 filer (task 2986, W2b I3/I4). Constant
-    # (not per-task) dedup key — one open L2 at a time regardless of how many
-    # lanes drift — mirroring _WATCHER_OUTAGE_ROOT_CAUSE's bare-literal style.
-    # The literal 'lane_record_drift' matches the PRD/capability-manifest grep.
-    _LANE_RECORD_DRIFT_SENTINEL: str = '__lane_record_drift__'
-    _LANE_RECORD_DRIFT_ROOT_CAUSE: str = 'lane_record_drift'
-    _LANE_RECORD_DRIFT_ROLE: str = 'orchestrator-lane-record-drift'
+    # Warm-lane record-drift born-at-L2 alarm (task 2986, W2b I3/I4). A fixed,
+    # non-per-task root cause, so there is one pending L2 however many lanes
+    # drift. The literal 'lane_record_drift' matches the PRD/capability-manifest grep.
+    _LANE_RECORD_DRIFT_ALARM: ClassVar[BornAtL2Alarm] = BornAtL2Alarm(
+        root_cause='lane_record_drift',
+        task_id='__lane_record_drift__',
+        role='orchestrator-lane-record-drift',
+        category=EscalationCategory.INFRA_ISSUE,
+        suggested_action='investigate_lane_record_drift',
+        created_reason='lane-record-drift-threshold',
+    )
 
     def _file_lane_record_drift_l2(self, count: int) -> None:
         """File a born-at-L2 human escalation when warm-lane record drift persists.
@@ -17368,31 +19379,15 @@ class Harness:
         keep succeeding — so this filer is the only path by which the drift
         between the map and the durable records becomes visible to a human.
 
-        Mirrors _file_watcher_outage_l2 / _file_reblock_guard_l2:
-          - No-op when _escalation_queue is None (bare-Harness unit tests).
-          - Deduped via find_pending_l2_by_root_cause('lane_record_drift') — a
-            bare fixed literal (not a per-task f-string) so repeated trips file
-            exactly one pending L2.
-          - Best-effort: every exception is swallowed so this never breaks the
-            pool's acquire/release path (I3).
-          - agent_role is an orchestrator sentinel + severity='urgent' → the L2
-            is exempt from the agent-role downgrade gate and routes straight to
-            a human.
+        The no-op, dedup and fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
         """
-        queue = getattr(self, '_escalation_queue', None)
-        if not queue:        # bare-Harness unit tests / lifecycle tests stay green
-            return
-        try:
-            if queue.find_pending_l2_by_root_cause(
-                self._LANE_RECORD_DRIFT_ROOT_CAUSE
-            ) is not None:
-                return                         # dedup: one open L2 at a time
-            from escalation.models import Escalation
-            summary = (
+        self._file_deduped_born_at_l2(
+            self._LANE_RECORD_DRIFT_ALARM,
+            summary=(
                 f'warm-lane record drift: {count} consecutive durable-write '
                 f'failures (in-memory assignment map diverged from .lane-state)'
-            )[:200]
-            detail = (
+            ),
+            detail=(
                 f'The WarmLanePool durable-record mirror write has failed '
                 f'{count} consecutive time(s), reaching '
                 f'warm_lane_drift_l2_threshold.\n\n'
@@ -17407,56 +19402,17 @@ class Harness:
                 'permissions, corrupt .lane-state), fix the underlying issue, '
                 'and restart the orchestrator so the pool re-seeds and the '
                 'records reconcile with the map.'
-            )
-            esc = Escalation(
-                id=queue.make_id(self._LANE_RECORD_DRIFT_SENTINEL),
-                task_id=self._LANE_RECORD_DRIFT_SENTINEL,
-                agent_role=self._LANE_RECORD_DRIFT_ROLE,
-                severity='urgent',
-                category='infra_issue',
-                level=2,
-                root_cause=self._LANE_RECORD_DRIFT_ROOT_CAUSE,
-                summary=summary,
-                detail=detail,
-                suggested_action='investigate_lane_record_drift',
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            queue.submit(esc)
-            try:
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.escalation_created,
-                        task_id=self._LANE_RECORD_DRIFT_SENTINEL,
-                        data={
-                            'escalation_id': esc.id,
-                            'category': esc.category,
-                            'severity': esc.severity,
-                            'level': esc.level,
-                            'reason': 'lane-record-drift-threshold',
-                        },
-                    )
-            except Exception:
-                # Isolated from the outer handler: the L2 is already filed, so a
-                # failure here is an observability-only miss, never a "failed to
-                # file L2" condition.
-                logger.warning(
-                    'lane-record-drift: L2 %s filed but escalation_created '
-                    'emit failed', esc.id, exc_info=True,
-                )
-            logger.warning(
-                'lane-record-drift: warm-lane durable record drift hit '
-                'threshold (count=%d); flip fail-open, L2 filed %s',
-                count, esc.id,
-            )
-        except Exception:
-            logger.warning(
-                'lane-record-drift: failed to file L2 escalation',
-                exc_info=True,
-            )
+            ),
+        )
 
-    _STRUCTURAL_EXHAUSTION_SENTINEL: str = '__warm_lane_structural_exhaustion__'
-    _STRUCTURAL_EXHAUSTION_ROOT_CAUSE: str = 'warm_lane_pool_structurally_exhausted'
-    _STRUCTURAL_EXHAUSTION_ROLE: str = 'orchestrator-warm-lane-structural-exhaustion'
+    _STRUCTURAL_EXHAUSTION_ALARM: ClassVar[BornAtL2Alarm] = BornAtL2Alarm(
+        root_cause='warm_lane_pool_structurally_exhausted',
+        task_id='__warm_lane_structural_exhaustion__',
+        role='orchestrator-warm-lane-structural-exhaustion',
+        category=EscalationCategory.INFRA_ISSUE,
+        suggested_action='investigate_warm_lane_structural_exhaustion',
+        created_reason='warm-lane-structural-exhaustion-threshold',
+    )
 
     def _file_structural_exhaustion_l2(
         self, count: int, census: WarmLanePoolCensus,
@@ -17474,20 +19430,11 @@ class Harness:
         sized too small) would requeue every task forever with NO loud signal.
         This born-at-L2 is that sole loud signal.
 
-        Mirrors :meth:`_file_lane_record_drift_l2`:
-          - No-op when _escalation_queue is None (bare-Harness unit tests).
-          - Deduped via find_pending_l2_by_root_cause(
-            'warm_lane_pool_structurally_exhausted') — a bare fixed literal (not
-            a per-task f-string) so repeated threshold trips file exactly one
-            pending L2.
-          - Best-effort: every exception is swallowed so filing can never break
-            the pool's acquire path (I3 fail-open).
-          - agent_role is an orchestrator sentinel + severity='urgent' → the L2
-            is exempt from the agent-role downgrade gate and routes straight to
-            a human.
-          - Carries the α census counts (size / n_free / n_assigned_dispatched /
-            n_pinned_non_dispatched / n_unknown_dispatch / n_quarantined) as
-            structured fields so an operator sees WHY the pool is full (INV-2).
+        Carries the α census counts (size / n_free / n_assigned_dispatched /
+        n_pinned_non_dispatched / n_unknown_dispatch / n_quarantined) as
+        structured fields so an operator sees WHY the pool is full (INV-2).
+
+        The no-op, dedup and fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
 
         SIZING ASSUMPTION (review amendment — robustness): this L2 is a reliable
         ABNORMALITY signal only when the warm-lane pool is sized to
@@ -17505,21 +19452,14 @@ class Harness:
         an abnormality signal.  Census-shape severity gating (saturation ⇒ lower
         tier) was considered and deliberately deferred as out of scope here.
         """
-        queue = getattr(self, '_escalation_queue', None)
-        if not queue:        # bare-Harness unit tests / lifecycle tests stay green
-            return
-        try:
-            if queue.find_pending_l2_by_root_cause(
-                self._STRUCTURAL_EXHAUSTION_ROOT_CAUSE
-            ) is not None:
-                return                         # dedup: one open L2 at a time
-            from escalation.models import Escalation
-            census_line = census.render()
-            summary = (
+        census_line = census.render()
+        self._file_deduped_born_at_l2(
+            self._STRUCTURAL_EXHAUSTION_ALARM,
+            summary=(
                 f'warm-lane pool structurally exhausted: {count} consecutive '
                 f'EXHAUSTED acquires — {census_line}'
-            )[:200]
-            detail = (
+            ),
+            detail=(
                 f'acquire_warm_lane has returned EXHAUSTED {count} consecutive '
                 'time(s), reaching warm_lane_structural_exhaustion_l2_threshold — '
                 'no FREE lane and no reclaimable capacity across that many '
@@ -17535,52 +19475,8 @@ class Harness:
                 'n_assigned_dispatched == size means genuine saturation (raise '
                 'max_concurrent_tasks / pool size or shed load); '
                 'n_quarantined > 0 means durably quarantined lanes need recovery.'
-            )
-            esc = Escalation(
-                id=queue.make_id(self._STRUCTURAL_EXHAUSTION_SENTINEL),
-                task_id=self._STRUCTURAL_EXHAUSTION_SENTINEL,
-                agent_role=self._STRUCTURAL_EXHAUSTION_ROLE,
-                severity='urgent',
-                category='infra_issue',
-                level=2,
-                root_cause=self._STRUCTURAL_EXHAUSTION_ROOT_CAUSE,
-                summary=summary,
-                detail=detail,
-                suggested_action='investigate_warm_lane_structural_exhaustion',
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            queue.submit(esc)
-            try:
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.escalation_created,
-                        task_id=self._STRUCTURAL_EXHAUSTION_SENTINEL,
-                        data={
-                            'escalation_id': esc.id,
-                            'category': esc.category,
-                            'severity': esc.severity,
-                            'level': esc.level,
-                            'reason': 'warm-lane-structural-exhaustion-threshold',
-                        },
-                    )
-            except Exception:
-                # Isolated from the outer handler: the L2 is already filed, so a
-                # failure here is an observability-only miss, never a "failed to
-                # file L2" condition.
-                logger.warning(
-                    'warm-lane-structural-exhaustion: L2 %s filed but '
-                    'escalation_created emit failed', esc.id, exc_info=True,
-                )
-            logger.warning(
-                'warm-lane-structural-exhaustion: pool structurally exhausted '
-                '(consecutive EXHAUSTED=%d); L2 filed %s — %s',
-                count, esc.id, census_line,
-            )
-        except Exception:
-            logger.warning(
-                'warm-lane-structural-exhaustion: failed to file L2 escalation',
-                exc_info=True,
-            )
+            ),
+        )
 
     @staticmethod
     def _reblock_signature(escalation) -> str:
@@ -17601,44 +19497,28 @@ class Harness:
         normalized = ' '.join(raw.split()).lower()
         return f'{escalation.category}:{normalized[:120]}'
 
-    def _resume_repend_liveness(self, task_id: str, row: Mapping | None) -> bool:
-        """True when *task_id* currently has a LIVE claimant.
+    def _resume_repend_liveness(self, row: Mapping | None) -> bool:
+        """True when the store *row* carries a LIVE claimant.
 
         The status-agnostic half of the resume gate (task 3540 / PRD
-        ``plans/task-escalation-state-graph-prd.md`` D8, spec E9). Folds two
-        signals, in-memory FIRST:
+        ``plans/task-escalation-state-graph-prd.md`` D8, spec E9). It reads
+        only the row, through ``shared.task_claimant.has_live_claimant``
+        (task 13140). The claimant lease (``claimant_lease.py::ClaimantLease``)
+        stamps this process's holds onto the row, but best effort. Unlike the
+        stranded sweep, whose ``_holds_task`` veto leaves every in-memory hold,
+        this gate has no process-local veto, so a hold whose stamp has not
+        reached the row does not suppress a re-pend.
 
-          1. ``Scheduler.is_actively_held`` — dispatched, holding a module
-             lock, or inside the cancel-grace window. Consulted first,
-             mirroring ``TaskGroundTruth._resolve_live_claimant``'s priority
-             order: it closes the dispatch race where a workflow holds the slot
-             and the locks but has not yet stamped a claimant row, which a
-             DB-only oracle would read as stranded. ``_escalation_events`` does
-             not cover this — it is popped at slot exit, while
-             ``is_actively_held`` also folds in the cancel-grace window.
-          2. ``shared.task_claimant.has_live_claimant`` on the store row —
-             status-agnostic, unlike ``is_stranded`` (gated on
-             ``status == 'in-progress'``) and ``is_stranded_blocked`` (on
-             ``status == 'blocked'``), neither of which can answer the single
-             status-agnostic question this fork asks. This is also the half
-             that sees a claimant held by ANOTHER orchestrator, which the
-             process-local ``_escalation_events`` check structurally cannot.
+        The TTL is the dispatch gate's knob, ``config.claimant_liveness_ttl_secs``,
+        whose default is ``CLAIMANT_LIVENESS.dispatch_ttl`` and which
+        ``OrchestratorConfig._claimant_knobs_keep_the_liveness_rule`` validates.
+        ``Scheduler._eligible_for_dispatch`` reads the same knob, so a re-pend
+        never targets a row the dispatcher would refuse.
 
-        TTL choice: ``config.claimant_liveness_ttl_secs`` (300s, operator-
-        tunable and green-tier hot-reloadable), NOT the 600s
-        ``shared.task_claimant.DEFAULT_CLAIMANT_HEARTBEAT_TTL``. The re-pend's immediate downstream
-        consumer is ``Scheduler._eligible_for_dispatch``, which gates on
-        exactly this knob and this same ``has_live_claimant`` call; aligning
-        them guarantees we never write ``pending`` to a row the dispatcher
-        would then refuse to dispatch — which would be a fresh silent hold.
-
-        A ``None``/absent row reads as NOT live (no claimant column at all), so
-        an unreadable row never suppresses a re-pend here. The write-time
-        corroborating read applies the opposite, fail-safe rule for a row it
-        cannot read at all — see :meth:`_cascade_unblock_member`.
+        An absent row reads as NOT live, so an unreadable row never suppresses
+        a re-pend here. The write-time corroborating read applies the
+        opposite, fail-safe rule — see :meth:`_cascade_unblock_member`.
         """
-        if self.scheduler.is_actively_held(task_id):
-            return True
         return has_live_claimant(
             row or {},
             datetime.now(UTC),
@@ -17648,16 +19528,26 @@ class Harness:
     def _locate_plan_artifacts(self, task_id: str) -> TaskArtifacts | None:
         """Return *task_id*'s plan artifacts resolved new-then-old, or None.
 
-        The W11 ``.task-meta`` SIBLING first, the legacy ``<worktree>/.task``
-        second. Without the fallback arm every pre-relocation task would take
-        the "no plan" exit of :meth:`_fold_granted_files`.
-        :meth:`_resolve_recovery_artifact` is the read-only sibling of the same
-        contract, for single artifact paths.
+        The task's own ``.task-meta/task-<id>`` root first, the legacy
+        ``<worktree>/.task`` second. Without the fallback arm every
+        pre-relocation task would take the "no plan" exit of
+        :meth:`_fold_granted_files`. :meth:`_task_recovery_artifact` is the
+        read-only sibling of the same contract, for single artifact paths.
+
+        ``None`` also when ``task_root_for`` rejects *task_id*: there is no
+        addressable task root to read, so the caller takes its no-plan branch.
         """
         wt = self._resolve_task_worktree(task_id)
-        new_root = TaskArtifacts.meta_root_for(self.git_ops.worktree_base, wt.name)
-        if (new_root / 'plan.json').exists():
-            return TaskArtifacts(wt, meta_root=new_root)
+        try:
+            task_view = TaskArtifacts.for_task(wt, task_id)
+        except ValueError as exc:
+            logger.warning(
+                'granted-files fold: task %s names an unaddressable task id (%s) '
+                '— no plan to widen', task_id, exc,
+            )
+            return None
+        if task_view.artifact_path('plan.json').exists():
+            return task_view
         if (wt / '.task' / 'plan.json').exists():
             return TaskArtifacts(wt)
         return None
@@ -17674,12 +19564,24 @@ class Harness:
             return GrantDelivery.NO_PLAN_TO_WIDEN
         return None
 
+    def cancel_children_blocker(
+        self, task_ids: Sequence[str], dispositions: AbandonDispositions,
+    ) -> PreflightVerdict:
+        """Whether the gate would refuse an abandon's cancels of *task_ids*, the head first.
+
+        Called from ``escalation/server.py::resolve_issue`` on a FastMCP worker thread
+        before anything is written; it waits on this harness's loop for the cascade's
+        get_cancel_children views and fails closed
+        (``orchestrator/src/orchestrator/abandon_cascade.py::preflight_from_worker_thread``).
+        """
+        return abandon_cascade.preflight_from_worker_thread(
+            self._loop, self.scheduler, task_ids, dispositions,
+            timeout=abandon_cascade.PREFLIGHT_TIMEOUT_SECS,
+        )
+
     def _modules_locked_by(self, task_id: str) -> set[str]:
         """The module locks *task_id* holds in this process's lock table."""
-        return {
-            module for module, holder in self.scheduler.lock_table.snapshot_holders().items()
-            if holder == task_id
-        }
+        return set(self.scheduler.lock_table.held_modules(task_id))
 
     def _modules_unlocked_by_live_slot(self, task_id: str, files: list[str]) -> list[str]:
         """Modules *files* need that *task_id*'s LIVE slot does not lock; [] with no live slot."""
@@ -17782,9 +19684,8 @@ class Harness:
         alongside it. That is the incident class of commit 54ec90fefc.
         A grant that sanitizes down to what ``metadata.files`` already holds
         (e.g. an all-directory one) skips the ``update_task`` round-trip
-        entirely rather than re-writing an unchanged list: same rule as
-        ``_tag_task_modules``' "an all-directory prediction … is treated
-        exactly like an empty/omitted one (sentinel alone, no clobber)". The
+        entirely rather than re-writing an unchanged list: an all-directory
+        grant is treated as nothing new to persist, never as a clobber. The
         flip and the plan write are unaffected.
 
         Deliberately does NOT call ``handle_blast_radius_expansion``. With no
@@ -17852,23 +19753,16 @@ class Harness:
             return None
         try:
             # Union across the task's WHOLE resolved history, order-preserving
-            # — a verbatim structural mirror of _collect_granted_files. Not
-            # just the resolving record: a grant from an earlier resolution
-            # would otherwise be dropped on a later re-pend, silently
-            # narrowing a scope the steward already widened. A still-PENDING
-            # record is a request, not a grant, and is skipped.
+            # — both folds (this one and _collect_granted_files) read the same
+            # grant_edits.scope_grants. Not just the resolving record: a grant
+            # from an earlier resolution would otherwise be dropped on a later
+            # re-pend, silently narrowing a scope the steward already widened.
+            # A still-PENDING record is a request, not a grant, and is skipped.
             # Off the event loop: get_by_task is a glob + full archive rglob +
             # a JSON parse per candidate (see "COST GATE" above).
             records = await asyncio.to_thread(queue.get_by_task, task_id)
-            seen: set[str] = set()
-            granted: list[str] = []
-            for esc in records:
-                if esc.status != 'resolved':
-                    continue
-                for f in esc.granted_files:
-                    if f not in seen:
-                        seen.add(f)
-                        granted.append(f)
+            grants = scope_grants(records, resolving={escalation.id})
+            granted = list(grants.granted)
             if not granted:
                 return None
 
@@ -17882,20 +19776,19 @@ class Harness:
                 # an operator-visible line.
                 wt = self._resolve_task_worktree(task_id)
                 logger.warning(
-                    'granted-files fold: task %s has no plan.json at %s or %s '
-                    '— the grant %s was not delivered',
-                    task_id,
-                    TaskArtifacts.meta_root_for(self.git_ops.worktree_base, wt.name),
-                    wt / '.task', granted,
+                    'granted-files fold: task %s has no plan.json in its task '
+                    'root or at %s — the grant %s was not delivered',
+                    task_id, wt / '.task', granted,
                 )
                 return GrantDelivery.NO_PLAN_TO_WIDEN
 
             # plan_mutex spans the whole read-modify-write: a live workflow's
             # _set_task_scope can be writing this same plan.json.
             with arts.plan_mutex():
-                plan = arts.read_plan()
+                model = arts.read_plan_model()
+                plan = model.to_json() if model is not None else {}
                 current = plan.get('files') or []
-                union = current + [f for f in granted if f not in current]
+                union = current + grants.to_fold(plan)
                 if union == current:
                     # The overwhelmingly common case (a resume with no NEW
                     # files): costs neither a plan rewrite nor an update_task
@@ -17911,12 +19804,8 @@ class Harness:
                     return GrantDelivery.NEEDS_UNHELD_LOCK
 
                 # Pass the plan's OWN owner id back — see "Ownership" above.
-                arts.set_plan_files(
-                    union,
-                    plan.get('_session_id')
-                    or plan.get('_revalidated_by_session')
-                    or f'harness-repend:{task_id}',
-                )
+                owner = model and (model.lifecycle.session_id or model.lifecycle.revalidated_by_session)
+                arts.set_plan_files(union, owner or f'harness-repend:{task_id}')
             # metadata.files takes only the FILE-LEVEL entries — see "The two
             # halves are written differently" above. plan.json keeps the raw
             # union written just now.
@@ -17935,10 +19824,9 @@ class Harness:
                 )
             if honest == sanitize_files_for_persist(current):
                 # An all-directory grant widens plan.json but has nothing NEW
-                # to persist to metadata — the same rule _tag_task_modules
-                # applies ("an all-directory prediction sanitizes to [] and is
-                # treated exactly like an empty/omitted one (sentinel alone, no
-                # clobber)"). The flip and the plan write still happen.
+                # to persist to metadata, so it skips the update_task
+                # round-trip rather than clobbering an unchanged list. The
+                # flip and the plan write still happen.
                 logger.info(
                     'granted-files fold: widened task %s plan.files %s → %s; '
                     'metadata.files unchanged (%s — the grant carries no '
@@ -17973,6 +19861,40 @@ class Harness:
             )
             return GrantDelivery.WRITE_FAILED
 
+    async def _auto_eval_pair_dispatch_hold(
+        self, task: Mapping[str, Any], statuses: Mapping[str, str],
+    ) -> bool:
+        """The scheduler's ``auto_eval_pair_gate`` hook."""
+        return await self._auto_eval_pair_gate.dispatch_hold(task, statuses)
+
+    async def _escalation_vetoes_done_flip(self, task_id: str) -> bool:
+        """See escalation/src/escalation/pins.py::PinReport.vetoes_done_flip."""
+        rows = (
+            self._read_pending_escalation_rows(
+                self._escalation_queue, task_id, site='auto-eval partner-landed close',
+            )
+            if self._escalation_queue is not None
+            else None
+        )
+        return classify_pins(task_id, rows, live_claimant=False).vetoes_done_flip
+
+    def _note_auto_eval_resume_held(self, escalation, hold: ResumeHold) -> None:
+        """Record on the resolving record why its resume did not re-pend; never raises."""
+        if self._escalation_queue is not None:
+            try:
+                self._escalation_queue.patch_resolution_metadata(
+                    escalation.id, append_to_resolution=hold.note(),
+                )
+            except Exception:
+                logger.warning(
+                    'auto-eval pair: failed to note the held resume on %s for task %s',
+                    escalation.id, hold.task_id, exc_info=True,
+                )
+        logger.info(
+            'cascade-unblock: resume of task %s via %s held: auto-eval partner %s is %s',
+            hold.task_id, escalation.id, hold.partner_id, hold.partner_status,
+        )
+
     def _flag_repend_while_paused(self, task_id: str, escalation_id: str) -> None:
         """Mark a resolution that re-pended *task_id* into a paused scheduler; never raises."""
         if not self.scheduler.is_paused:
@@ -18000,6 +19922,42 @@ class Harness:
             'it will not run until the scheduler is resumed',
             task_id, escalation_id, reason,
         )
+
+    async def _run_held_pure_gate_inline(self, task_id: str, row: dict, escalation) -> bool:
+        """Run a resolved held pure gate's DeterministicRunner inline.
+
+        True means the runner owned this resolution's outcome (closed it,
+        re-held it, or asked again), so the caller must not re-pend; False
+        leaves the caller to re-pend it. Any exception falls back to the re-pend, so the worst case is the old
+        wait for a dispatch slot (task 3638).
+        """
+        try:
+            outcome = await pure_gate_resolution.resume_resolved_pure_gate(
+                self.scheduler, self._deterministic_runner(), task_id, row,
+                now=datetime.now(UTC),
+            )
+        except Exception:
+            logger.warning(
+                'cascade-unblock: inline pure-gate run for task %s via %s raised — '
+                'falling back to the re-pend',
+                task_id, escalation.id, exc_info=True,
+            )
+            return False
+        if outcome is None:
+            return False
+        logger.info(
+            'cascade-unblock: pure gate %s ran at resolution of %s — outcome %s',
+            task_id, escalation.id, outcome,
+        )
+        self._persist_task_result(_deterministic_report(task_id, row, outcome))
+        return True
+
+    @staticmethod
+    def _resolution_source(escalation: Escalation) -> str:
+        """Who closed *escalation*, for a resume line: its resolver, and the L2 whose cascade closed it."""
+        if escalation.cascade_parent_id is None:
+            return str(escalation.resolved_by)
+        return f'{escalation.resolved_by} (the cascade of {escalation.cascade_parent_id})'
 
     async def _cascade_unblock_member(self, escalation) -> None:
         """Async helper: re-pend a resolution-resumed task to Table B's target.
@@ -18058,6 +20016,10 @@ class Harness:
         by :meth:`_deliver_resume_resolution`, whatever this method then
         decides about the flip — see :meth:`_fold_granted_files`.
 
+        A held deterministic pure gate that passes every gate below is run
+        inline, which closes or re-holds it, instead of being re-pended — see
+        :meth:`_run_held_pure_gate_inline`.
+
         TOCTOU note: these are separate MCP round-trips with no atomic
         compare-and-set, so the window cannot be closed — only narrowed. It is
         narrowed by a CORROBORATING ``get_task`` immediately before the write
@@ -18081,6 +20043,7 @@ class Harness:
         the same reason and paid only by rows that actually reach the write.
         """
         task_id = escalation.task_id
+        via = self._resolution_source(escalation)
 
         # A1 guard (task 2200/ω4): an infra-held task (first-class status ==
         # 'infra-hold', via is_infra_held) is a verify-complete branch held by
@@ -18146,12 +20109,12 @@ class Harness:
         _infra_task = await self.scheduler.get_task(task_id)
         if is_infra_held(_infra_task):
             try:
-                await self.scheduler.set_task_status(task_id, 'pending')
+                await self.scheduler.set_task_status(task_id, TaskStatus.PENDING)
                 logger.info(
                     'cascade-unblock: task %s is infra-held — re-pending for '
                     'dispatch (infra-hold→pending; resume-at-verify is '
                     'branch-keyed, not status-keyed) via %s',
-                    task_id, escalation.resolved_by,
+                    task_id, via,
                 )
             except SetTaskStatusRejected as e:
                 logger.warning(
@@ -18160,7 +20123,7 @@ class Harness:
                     task_id, e,
                 )
                 self._escalate_cascade_status_rejection(
-                    task_id, 'pending', e, resolved_by=escalation.resolved_by,
+                    task_id, 'pending', e, resolution_source=via,
                 )
             except Exception as e:
                 logger.warning(
@@ -18168,7 +20131,7 @@ class Harness:
                     task_id, exc_info=True,
                 )
                 self._escalate_cascade_status_rejection(
-                    task_id, 'pending', e, resolved_by=escalation.resolved_by,
+                    task_id, 'pending', e, resolution_source=via,
                 )
             else:
                 self._flag_repend_while_paused(task_id, escalation.id)
@@ -18183,19 +20146,26 @@ class Harness:
             logger.debug(
                 'cascade-unblock: task %s is %s (not a re-pendable status; '
                 'skipping flip via %s)',
-                task_id, status, escalation.resolved_by,
+                task_id, status, via,
             )
             return
 
         # Claimant-liveness fork (task 3540 / PRD D8, spec E9).  Evaluated
         # against the _infra_task snapshot already fetched for the infra
         # pre-gate above, so the SKIP path costs no extra round-trip.
-        if self._resume_repend_liveness(task_id, _infra_task):
+        if self._resume_repend_liveness(_infra_task):
             logger.debug(
                 'cascade-unblock: task %s is %s with a live claimant — the '
                 'synchronous wake path owns the re-pend; skipping flip via %s',
-                task_id, status, escalation.resolved_by,
+                task_id, status, via,
             )
+            return
+
+        # An auto-eval half whose partner must run alone stays blocked; the
+        # stranded sweep re-pends it once the partner leaves flight.
+        hold = await self._auto_eval_pair_gate.resume_hold(_infra_task or {})
+        if hold is not None:
+            self._note_auto_eval_resume_held(escalation, hold)
             return
 
         # Re-block guard (C5/D6): count same-signature re-pends cross-incarnation;
@@ -18210,7 +20180,6 @@ class Harness:
         # Table B (ω3, task 2196): source the target from the same authority
         # _on_escalation_resolved / escalation.server.resolve_issue use, so
         # resume→pending cannot drift into a third independent copy.
-        from escalation.action_effects import effect_for  # noqa: PLC0415
 
         _resume_effect = effect_for('resume', escalation.level, escalation.category)
         if _resume_effect is not None and _resume_effect.target_status is not None:
@@ -18250,13 +20219,13 @@ class Harness:
             logger.warning(
                 'cascade-unblock: could not re-read task %s before the '
                 '%s→%s flip (store unreachable?) — skipping the write via %s',
-                task_id, status, _resume_target, escalation.resolved_by,
+                task_id, status, _resume_target, via,
             )
             return
         _late_status = _late.get('status')
         if (
             _late_status not in _RESUME_REPEND_STATUSES
-            or self._resume_repend_liveness(task_id, _late)
+            or self._resume_repend_liveness(_late)
         ):
             # A benign lost race: some other owner (a completing workflow, a
             # freshly-dispatched one, an operator) wrote this row between the
@@ -18271,15 +20240,18 @@ class Harness:
                 'shows status %s / claimant %s (the gate saw %s); skipping the '
                 '%s write via %s',
                 task_id, _late_status, _late.get('claimant_run_id'), status,
-                _resume_target, escalation.resolved_by,
+                _resume_target, via,
             )
             return
 
+        if await self._run_held_pure_gate_inline(task_id, _late, escalation):
+            return
+
         try:
-            await self.scheduler.set_task_status(task_id, _resume_target)
+            await self.scheduler.set_task_status(task_id, TaskStatus(_resume_target))
             logger.info(
                 'cascade-unblock: task %s flipped %s→%s (via %s)',
-                task_id, status, _resume_target, escalation.resolved_by,
+                task_id, status, _resume_target, via,
             )
         except SetTaskStatusRejected as e:
             # Defensive TOCTOU guard: task may have transitioned to a terminal
@@ -18293,7 +20265,7 @@ class Harness:
             # terminal carve-out lives inside the filer, so the common benign
             # TOCTOU-to-terminal race stays quiet.
             self._escalate_cascade_status_rejection(
-                task_id, _resume_target, e, resolved_by=escalation.resolved_by,
+                task_id, _resume_target, e, resolution_source=via,
             )
         except Exception as e:
             # The OTHER half of that symmetry, and not defensive padding: the
@@ -18314,19 +20286,46 @@ class Harness:
                 status, _resume_target, task_id, exc_info=True,
             )
             self._escalate_cascade_status_rejection(
-                task_id, _resume_target, e, resolved_by=escalation.resolved_by,
+                task_id, _resume_target, e, resolution_source=via,
             )
         else:
             self._flag_repend_while_paused(task_id, escalation.id)
 
     def get_merge_halt_status(self) -> dict[str, Any]:
-        """Inspect the merge queue's halt state for operator tooling."""
-        if self._merge_worker is None:
+        """Inspect the merge queue's halt state for operator tooling.
+
+        Unwired: ``{'wired': False}``. Wired, nine keys (tasks 6451, 4838, 12427, 12435):
+        ``halted`` is true while either halt holds new merges, the lane halt
+        or the restart drain's admission halt; ``lane_halted`` is the lane
+        halt alone, the one :meth:`force_unhalt_merge_queue` lifts;
+        ``owner_esc_id`` is the escalation owning the lane halt, or None;
+        ``admission_halt`` is ``{reason, holder, since_ts}``, or None;
+        ``lane_halt_kind`` is why the lane is halted, ``'escalation'``,
+        ``'operator'`` or ``'unowned'`` (None when it is not:
+        ``orchestrator/src/orchestrator/merge_lane/halt.py::HaltKind``);
+        ``operator_halt`` is the operator halt's ``{reason, holder,
+        since_ts}``, or None;
+        ``schedule`` is the rotating merge test schedule's status, from
+        ``merge_test_schedule/record.py::schedule_status`` (task 12427);
+        ``known_red`` is the known-red block, from
+        ``merge_lane/known_red_arm.py::known_red_status`` (task 12435): the
+        book's status plus its detached controls, or None without a book.
+        """
+        worker = self._merge_worker
+        if worker is None:
             return {'wired': False}
         return {
             'wired': True,
-            'halted': self._merge_worker.is_wip_halted,
-            'owner_esc_id': self._merge_worker.halt_owner_esc_id,
+            'halted': worker.holds_new_merges,
+            'lane_halted': worker.is_wip_halted,
+            'owner_esc_id': worker.halt_owner_esc_id,
+            'admission_halt': _halt_record_wire(worker.admission_halt),
+            'lane_halt_kind': None if (kind := worker.lane_halt_kind) is None else kind.value,
+            'operator_halt': _halt_record_wire(worker.operator_halt_record),
+            'schedule': schedule_record.schedule_status(
+                self.config, schedule_record.newest_schedule_row(self.event_store),
+            ),
+            'known_red': worker.known_red_status(datetime.now(UTC)),
         }
 
     def task_runtime_snapshot(self) -> list[TaskRuntimeState]:
@@ -18336,21 +20335,48 @@ class Harness:
         Thin delegator to :func:`orchestrator.task_runtime.build_task_runtime_snapshot`
         — synchronous and side-effect-free, reading local disk via this
         harness's own git_ops/event_store, for a later MCP tool to project
-        to the dashboard's wire schema.
+        to the dashboard's wire schema. Each entry's ``queued_work`` facet is
+        read from one guarded read of the lock table's holder views, the
+        attempt register and the slot workflow's phase
+        (:func:`orchestrator.queued_work_view.queued_work_lookup`).
         """
-        return build_task_runtime_snapshot(git_ops=self.git_ops, event_store=self.event_store)
+        queued_work = queued_work_lookup(
+            self.scheduler.lock_table,
+            attempts=self.scheduler.attempts,
+            built_on_of=self.scheduler.built_on_of,
+            phase_of=self.slot_workflow_phase,
+        )
+        return build_task_runtime_snapshot(
+            git_ops=self.git_ops, event_store=self.event_store, queued_work=queued_work,
+        )
 
     def force_unhalt_merge_queue(self, reason: str) -> dict[str, Any]:
         """Operator escape hatch for orphan halts (no escalation owns the halt).
 
+        ``get_merge_halt_status``'s ``lane_halt_kind='unowned'`` is the orphan
+        case this exists for; it also lifts an operator halt
+        (``lane_halt_kind='operator'``).
+
         Refuses to act if the halt has an active owning escalation — operators
         must use ``resolve_issue(owner_esc_id)`` on those, since the legitimate
         unhalt path (``Harness._on_escalation_resolved``) is intact.
+
+        It lifts the lane halt only. The restart drain's admission halt is
+        named, never lifted (task 6451): every answer given while a merge
+        worker is wired carries ``admission_halt``, so a caller sees a drain
+        still holding after the lane halt is lifted, and with only an
+        admission halt in force ``reason`` names its holder, start and reason
+        instead of 'queue not halted'.
         """
         if self._merge_worker is None:
             return {'unhalted': False, 'error': 'merge worker not initialised'}
+        admission = self._merge_worker.admission_halt
+        admission_wire = _halt_record_wire(admission)
         if not self._merge_worker.is_wip_halted:
-            return {'unhalted': False, 'reason': 'queue not halted'}
+            return {
+                'unhalted': False, 'reason': _no_lane_halt_reason(admission),
+                'admission_halt': admission_wire,
+            }
         owner = self._merge_worker.halt_owner_esc_id
         if owner is not None and self._escalation_queue is not None:
             try:
@@ -18365,13 +20391,17 @@ class Harness:
                         f'use resolve_issue({owner!r}, ...) instead'
                     ),
                     'owner_esc_id': owner,
+                    'admission_halt': admission_wire,
                 }
         self._merge_worker.unhalt_wip()
         logger.warning(
             'Force-unhalted merge queue (prior_owner=%s, reason=%r)',
             owner, reason,
         )
-        return {'unhalted': True, 'prior_owner': owner, 'reason': reason}
+        return {
+            'unhalted': True, 'prior_owner': owner, 'reason': reason,
+            'admission_halt': admission_wire,
+        }
 
     def halt_merge_queue(self, reason: str) -> dict[str, Any]:
         """Operator-initiated merge-queue halt (backs the halt_merge_queue tool).
@@ -18382,7 +20412,10 @@ class Harness:
         WIP halt with no owning escalation, so ``get_merge_halt_status`` reports
         ``halted=True`` with ``owner_esc_id=None`` and the existing
         ``force_unhalt_merge_queue`` / ``unhalt_merge_queue`` cleanly reverses it
-        (the active-owner refusal does not trigger).
+        (the active-owner refusal does not trigger).  The halt reports as
+        ``lane_halt_kind='operator'``, with ``operator_halt`` carrying
+        ``{reason, holder, since_ts}`` and holder ``'halt_merge_queue'``, so a
+        caller tells it from an orphaned ``'unowned'`` halt.
 
         In-memory and transient: unlike the scheduler pause (runs.db), the merge
         WIP halt is rehydrated only from preserved WIP L1 escalations.  An operator
@@ -18393,43 +20426,46 @@ class Harness:
             return {'halted': False, 'error': 'merge worker not initialised'}
         if self._merge_worker.is_wip_halted:
             return {'halted': False, 'reason': 'queue already halted'}
-        self._merge_worker.operator_halt(reason)
+        self._merge_worker.operator_halt(reason, holder=OPERATOR_TOOL_HOLDER)
         logger.warning('Operator-halted merge queue (reason=%r)', reason)
         return {'halted': True, 'reason': reason}
 
-    async def force_resume_scheduler(self, reason: str) -> dict[str, Any]:
-        """Operator/watcher escape hatch: resume a paused scheduler in-process.
+    async def force_resume_scheduler(
+        self, reason: str, pause_class: PauseClass | str = PauseClass.OPERATOR,
+    ) -> dict[str, Any]:
+        """Operator/watcher escape hatch: release one pause class's hold in-process.
 
-        Backs the ``resume_scheduler`` escalation MCP tool.  Mirrors
-        ``force_unhalt_merge_queue``: a structured-return, audit-logged wrapper
-        over the existing ``resume_scheduler()`` (which clears the in-memory
-        pause, resets the EWA if the trip was EWA-driven, clears the persisted
-        pause in runs.db, and emits ``scheduler_resumed``).
+        Backs the ``resume_scheduler`` escalation MCP tool, which forwards the
+        class as a string; the mirror of ``force_halt_scheduler``.  Dispatch
+        resumes only when no hold of any class remains, so ``resumed`` is True
+        only then, while ``cleared`` reports whether *pause_class* was held.
+        Works without an open escalation, and always clears *pause_class*'s
+        runs.db row so a stale one cannot re-pause on restart.
 
-        Unlike resolving the scheduler-pause L1 (which now auto-resumes via
-        ``_on_escalation_resolved``), this works even when the pause has no open
-        escalation — the orphan case (escalation dismissed, or filing failed).
-
-        Idempotent: reports ``resumed=False`` when nothing was paused, but
-        still calls ``resume_scheduler()`` so a stale runs.db pause row can't
-        resurrect the pause on the next restart.  ``reason`` is required for
-        audit.
+        Returns ``{resumed, cleared, was_paused, pause_class, prior_reason,
+        active_holds, reason}``, or ``{resumed: False, error}`` naming the valid
+        classes when *pause_class* is unknown, changing nothing.
         """
+        try:
+            cls = policy_for(pause_class).pause_class
+        except ValueError as exc:
+            return {'resumed': False, 'error': str(exc)}
         was_paused = self.scheduler.is_paused
-        prior_reason = self.scheduler.pause_reason
-        prior_class = self.scheduler.pause_class
-        prior_pause_class = prior_class.value if prior_class else None
-        await self.resume_scheduler()
+        prior = self.scheduler.active_holds.get(cls)
+        cleared = await self.resume_scheduler(cls)
+        surviving = [held.value for held in self.scheduler.active_holds.classes()]
         logger.warning(
-            'force_resume_scheduler: was_paused=%s prior_reason=%r '
-            'prior_pause_class=%s by_reason=%r',
-            was_paused, prior_reason, prior_pause_class, reason,
+            'force_resume_scheduler: pause_class=%s cleared=%s prior_reason=%r '
+            'still_held=%s by_reason=%r',
+            cls, cleared, prior.reason if prior else None, surviving, reason,
         )
         return {
-            'resumed': was_paused,
+            'resumed': cleared and not surviving,
+            'cleared': cleared,
             'was_paused': was_paused,
-            'prior_reason': prior_reason,
-            'prior_pause_class': prior_pause_class,
+            'pause_class': cls.value,
+            'prior_reason': prior.reason if prior else None,
+            'active_holds': surviving,
             'reason': reason,
         }
 
@@ -18442,8 +20478,7 @@ class Harness:
         persists the pause to runs.db (survives restart), and emits
         ``scheduler_paused`` — but does NOT file an auto-resumable scheduler-pause
         L1 (``file_escalation=False``).  A deliberate operator halt should not
-        notify the operator of their own action, and an auto-watcher resolving
-        that L1 would silently undo the halt.  Reversed by
+        notify the operator of their own action.  Reversed by
         ``force_resume_scheduler`` / ``resume_scheduler``.
 
         ``pause_class`` defaults to the operator MCP tool's class; automatic
@@ -18451,9 +20486,8 @@ class Harness:
 
         ``reason`` is required for audit.  Returns
         ``{halted, was_paused, prior_reason, prior_pause_class, reason,
-        requested_pause_class}``.  The in-memory pause is first-wins, so when
-        ``was_paused`` the scheduler stays held under the prior class, not the
-        requested one.
+        requested_pause_class, active_holds}``; ``prior_*`` describe the oldest
+        hold before this call.
         """
         was_paused = self.scheduler.is_paused
         prior_reason = self.scheduler.pause_reason
@@ -18472,6 +20506,7 @@ class Harness:
             'prior_pause_class': prior_pause_class,
             'reason': reason,
             'requested_pause_class': pause_class.value,
+            'active_holds': [held.value for held in self.scheduler.active_holds.classes()],
         }
 
     # ------------------------------------------------------------------ #
@@ -18495,6 +20530,10 @@ class Harness:
           synchronously with no interleaved await, so coroutine readers of
           ``self.config`` never observe a torn multi-field state. Its internal I5
           hybrid re-validation + rollback is relied upon as-is (not re-wrapped here).
+        * Admission re-offer — in that same turn, every verify admission gate this
+          process owns (the local gate and each remote-host gate) re-offers its
+          free turns, so a raised ``verify_admission_task_slots`` grants queued
+          legs at once instead of at the next arrival or departure.
         * config_path injection — ``apply_reload``'s return dict intentionally omits
           ``config_path``; this method supplies it from ``ORCH_CONFIG_PATH``.
         * I7 audit — every call (success or failure) is recorded as a
@@ -18539,6 +20578,7 @@ class Harness:
             return _load_failure_report(str(exc))
 
         report = apply_reload(self.config, fresh)
+        self._redispatch_verify_admission()
         report['config_path'] = config_path
         # Surface the freshly-loaded config's unknown-key census (task 2989) so
         # the reload MCP tool reports phantom keys pydantic silently dropped.
@@ -18574,7 +20614,7 @@ class Harness:
         return report
 
     # ------------------------------------------------------------------ #
-    # Scheduler park-and-stop pause (task 1322)                           #
+    # Scheduler pause (task 1322)                                         #
     # ------------------------------------------------------------------ #
 
     async def pause_scheduler(
@@ -18582,54 +20622,41 @@ class Harness:
     ) -> None:
         """Pause the scheduler so acquire_next() returns None until resumed.
 
-        1. Delegates to ``scheduler.pause(reason, pause_class)`` (idempotent
-           in-memory state; refuses a class whose policy forbids halting).
-        2. If the class's policy persists, saves the hold via
+        1. Delegates to ``scheduler.pause(reason, pause_class)`` (first-wins per
+           class; refuses a class whose policy forbids halting).
+        2. If the class is newly held and its policy persists, saves the hold via
            ``RunStore.save_scheduler_pause`` (best-effort) with its class and
            the live ``_ewa_value`` (task 4559).  The value is recorded for
-           EVERY class as operator evidence, never as a trip flag.  This write
-           is the trip-TIME snapshot; while an ewa_rate hold is HELD,
-           ``_maybe_write_digest`` step (13b) refreshes the same column so the
-           stored scalar tracks the decaying statistic.  For every other class
-           the snapshot written here is the forensic record and is never
+           EVERY class as operator evidence, never as a trip flag: the
+           snapshot written here is the forensic record and is never
            overwritten.
         3. Emits ``EventType.scheduler_paused`` with the reason and class
            (best-effort).
         4. Logs a WARNING so the operator sees it.
         5. Files an auto-resumable scheduler-pause L1 — unless ``file_escalation``
            is False.
+        6. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
+           after the runs.db row, so steps 1-5 run without yielding.
 
-        ``file_escalation`` defaults True for every automatic trip (park-stop,
-        cost-ceiling, EWA, watcher) so an AFK operator is notified.  A *deliberate*
+        ``file_escalation`` defaults True for every automatic trip (the
+        orch-wide cost ceiling) so an AFK operator is notified.  A *deliberate*
         operator halt (``force_halt_scheduler``) passes False: notifying the
-        operator of their own action is noise, and worse — the auto-watcher /
-        unblock-low-risk skill could resolve that L1 and silently undo the halt.
+        operator of their own action is noise.  Resolving the L1 never releases
+        an operator hold (``PausePolicy.released_by_pause_escalation``).
 
-        Called directly by sibling tasks (cost-ceiling 1323, EWA digest 1327)
-        and also wired as the callback for Scheduler's park-stop trip detector.
-
-        Race note: when this is invoked as the park-stop trip callback, the
-        scheduler's synchronous latch has already set ``is_paused=True`` with
-        the trip reason, so a different external caller racing in between the
-        latch and this callback executing would briefly see is_paused=True
-        with the trip reason but no disk row yet.  After this callback runs,
-        disk and memory both reflect the trip reason — first-wins on memory,
-        last-write-wins on disk for the same reason value.  Sequential
-        external callers after a trip see no-op idempotent in-memory plus a
-        disk overwrite with the new reason; this divergence between memory
-        and disk for the in-flight pause is accepted as the cost of keeping
-        the trip's status write off the synchronous critical path.
+        Called directly by sibling tasks (cost-ceiling 1323).
         """
         policy = policy_for(pause_class)
-        self.scheduler.pause(reason, pause_class)
+        now = datetime.now(UTC)
+        newly_held = self.scheduler.pause(reason, pause_class, held_since=now)
         logger.warning('Scheduler paused (%s): %s', pause_class, reason)
 
-        if policy.persisted and self._run_store and self._run_id:
+        if newly_held and policy.persisted and self._run_store and self._run_id:
             try:
                 self._run_store.save_scheduler_pause(
                     project_id=self.config.fused_memory.project_id,
                     reason=reason,
-                    pause_at_iso=datetime.now(UTC).isoformat(),
+                    pause_at_iso=now.isoformat(),
                     set_by_run_id=self._run_id,
                     ewa_value=self._ewa_value,  # task 4559 — evidence, every class
                     pause_class=pause_class,
@@ -18644,174 +20671,181 @@ class Harness:
             )
 
         # File an L1 so an AFK operator is actually notified (a WARNING log +
-        # timeline event are invisible otherwise).  Covers park-stop and the
-        # sibling cost-ceiling / EWA / watcher halts — all route through here.
-        # Deduped via has_open_l1.  Note: the park-stop latch (scheduler.py)
-        # sets is_paused=True *before* this callback runs, so a was-paused
-        # transition check would never fire — dedup must be queue-state based.
+        # timeline event are invisible otherwise).  Covers the orch-wide
+        # cost-ceiling halt; no watcher trip halts (tasks 6473, 14413).
+        # Deduped via has_open_l1.
         # Skipped for a deliberate operator halt (force_halt_scheduler) — see
         # the file_escalation docstring above.
         if file_escalation:
             self._file_scheduler_pause_escalation(reason)
 
-    async def resume_scheduler(self) -> None:
-        """Clear the scheduler pause so acquire_next() resumes dispatching.
+        await self._flush_scheduler_snapshot()
 
-        1. Delegates to ``scheduler.resume()`` (idempotent).
-        2. Clears persistence via ``RunStore.clear_scheduler_pause`` (best-effort).
-        3. Emits ``EventType.scheduler_resumed`` (best-effort).
-        4. If the cleared hold's stored EWA was its predicate
-           (``STORED_EWA_PREDICATE_CLASSES``), resets
-           ``_ewa_value`` to 0.0 so the next digest step does not immediately
-           re-trigger a pause.  EWA decays naturally with alpha=0.3 (~N digests of
-           low ratio to fall back below threshold), but an operator-driven resume
-           signals that the situation is under control — a clean reset is less
-           surprising than watching the EWA trip instantly again.
-        5. Logs INFO.
+    async def resume_scheduler(self, pause_class: PauseClass) -> bool:
+        """Release *pause_class*'s hold, in memory and in runs.db.
+
+        The runs.db row is cleared even when the class was not held in memory,
+        so a divergent row cannot re-pause on restart.  ``scheduler_resumed``
+        is emitted only when the last hold goes, i.e. when dispatch resumes;
+        a partial release emits ``scheduler_hold_cleared`` with the surviving
+        classes.  Flushes scheduler_state.json last, after the runs.db clear.
+
+        Returns:
+            True when *pause_class* was held.
         """
-        # Snapshot the class BEFORE resume() clears it.
-        prior_class = self.scheduler.pause_class
-        self.scheduler.resume()
-        if prior_class in STORED_EWA_PREDICATE_CLASSES:
-            self._ewa_value = 0.0
-            logger.info(
-                'resume_scheduler: EWA value reset to 0.0 (prior pause class %s).',
-                prior_class,
-            )
-        logger.info('Scheduler resumed.')
+        cleared = self.scheduler.resume(pause_class)
 
         if self._run_store:
             try:
                 self._run_store.clear_scheduler_pause(
-                    self.config.fused_memory.project_id,
+                    self.config.fused_memory.project_id, pause_class,
                 )
             except Exception:
                 logger.warning('resume_scheduler: failed to clear persisted pause', exc_info=True)
 
-        if self.event_store:
-            self.event_store.emit(
-                EventType.scheduler_resumed,
-                data={'pause_class': prior_class.value if prior_class else None},
-            )
+        surviving = [held.value for held in self.scheduler.active_holds.classes()]
+        if cleared and self.event_store:
+            if surviving:
+                self.event_store.emit(
+                    EventType.scheduler_hold_cleared,
+                    data={'pause_class': pause_class.value, 'active_holds': surviving},
+                )
+            else:
+                logger.info('Scheduler resumed.')
+                self.event_store.emit(
+                    EventType.scheduler_resumed,
+                    data={'pause_class': pause_class.value},
+                )
+
+        await self._flush_scheduler_snapshot()
+        return cleared
+
+    async def _release_holds(self, pause_classes: tuple[PauseClass, ...]) -> None:
+        for pause_class in pause_classes:
+            await self.resume_scheduler(pause_class)
+
+    async def _flush_scheduler_snapshot(self) -> None:
+        """Force a best-effort scheduler_state.json write; never raises.
+
+        A paused scheduler never ticks, so pause, resume, restore and shutdown
+        call this (plans/instruments-honesty-prd.md decision 5).
+        """
+        try:
+            await self.scheduler.flush_state_snapshot()
+        except Exception:
+            logger.warning('failed to flush the scheduler state snapshot', exc_info=True)
 
     async def _load_persisted_scheduler_pause(self) -> None:
-        """Restore scheduler pause state from runs.db on restart.
+        """Restore every persisted hold from runs.db on restart.
 
         Called once from ``Harness.run()`` after the RunStore is initialised.
-        If a pause record exists, the scheduler is paused in-memory using
-        ``scheduler.pause()`` directly — NOT ``pause_scheduler()`` — so that
-        no duplicate persistence write or event emission occurs (the row is
-        already on disk from the prior run that set it).
+        Each row is re-asserted through ``scheduler.pause()`` directly — NOT
+        ``pause_scheduler()`` — so nothing is re-persisted or re-announced, and
+        its ``pause_at`` becomes the hold's ``held_since``.  Each row is
+        isolated: one that fails to restore is logged and skipped, never
+        failing the whole restore open.
 
-        Logs a WARNING with the persisted reason and pause_at so the operator
-        is alerted on startup.  Any failure is caught and logged but never
-        blocks startup.
-
-        Restart-time predicate re-check (task 4559): the row's class policy
-        decides.  A class whose stored EWA is its predicate
-        (``PausePolicy.stored_ewa_is_predicate``) declines to RE-ASSERT a halt
-        whose stored EWA is below the current threshold (never an auto-resume
-        of a live pause), and only that class seeds its stored value into live
-        ``_ewa_value``; for every other class the value is forensic evidence,
-        reported on the event and WARNING but never seeded.  Every other class
-        re-asserts blind, as does a NULL stored value.  A NULL or unrecognised
-        stored class reads as operator and re-asserts (PRD open question 3).
-        A row whose class may no longer halt is declined the same way: the
-        scheduler refuses it, the row is cleared and the event says why.
+        Each class's policy decides through ``_reassert_restored_pause``: a
+        class that may no longer halt, such as a legacy ewa_rate or park_stop
+        row, is declined and its row cleared (its prior run's L1 is dismissed
+        once the queue exists, ``_file_restored_pause_escalation``).  A NULL or
+        unrecognised stored class reads as operator and re-asserts (PRD open
+        question 3).  One ``scheduler_pause_restored`` event per row, declined
+        rows first, because readers take ``reasserted=false`` as the pause
+        ending.  The stored ``ewa_value`` is evidence only, never seeded.
         """
-        if not self._run_store:
+        run_store = self._run_store
+        if not run_store:
             return
         try:
-            record = self._run_store.load_scheduler_pause(
+            records = run_store.load_scheduler_pauses(
                 self.config.fused_memory.project_id,
             )
-            if record:
-                reason = record.get('reason', '<unknown reason>')
-                pause_at = record.get('pause_at', '<unknown time>')
-                restored_from_run_id = record.get('set_by_run_id', '<unknown>')
-                pause_class = record['pause_class']
-                policy = policy_for(pause_class)
-                logger.warning(
-                    'Scheduler pause persisted from prior run — restoring. '
-                    'reason=%r  pause_class=%s  pause_at=%r  set_by_run_id=%r  '
-                    '(call Harness.resume_scheduler() to clear)',
-                    reason,
-                    pause_class,
-                    pause_at,
-                    restored_from_run_id,
-                )
-                ewa_value = record.get('ewa_value')
-                threshold = self.config.digest_ewa_threshold
-                # One policy test, two decisions — hoisted to a single local so
-                # the live-state restore and the halt re-assertion below can
-                # never drift apart (task 4559).
-                retests_stored_ewa = policy.stored_ewa_is_predicate
-
-                if retests_stored_ewa and ewa_value is not None:
-                    self._ewa_value = ewa_value
-
-                # A missing value is an unknowable predicate, so it re-asserts.
-                if retests_stored_ewa and ewa_value is not None and ewa_value < threshold:
-                    logger.warning(
-                        'Scheduler pause NOT re-asserted: persisted EWA %.4f is '
-                        'below the current threshold %.4f, so the stored trip '
-                        'predicate no longer holds. reason=%r  (task 4559)',
-                        ewa_value, threshold, reason,
-                    )
-                    reassert = False
-                    disposition = 'ewa below threshold — halt not re-asserted'
-                else:
-                    reassert, disposition = self._reassert_restored_pause(
-                        reason, pause_class,
-                    )
-
-                if reassert:
-                    # Stash the reason so run() can file the L1 escalation once
-                    # the escalation queue exists (this runs at line ~492, before
-                    # _start_escalation_server creates _escalation_queue).  See
-                    # _file_restored_pause_escalation.
-                    self._restored_pause_reason = reason
-                else:
-                    # Do NOT set _restored_pause_reason — no L1 may be filed for
-                    # a halt that is not being re-asserted.
-                    try:
-                        self._run_store.clear_scheduler_pause(
-                            self.config.fused_memory.project_id,
-                        )
-                    except Exception:
-                        # A clear failure must not break startup; the row simply
-                        # survives to be re-evaluated on the next restart.
-                        logger.warning(
-                            '_load_persisted_scheduler_pause: failed to clear the '
-                            'stale pause row', exc_info=True,
-                        )
-
-                # Emit a distinct event so the timeline self-documents
-                # cross-run continuity.  Operators querying the event log
-                # for a run that starts with dispatch halted can see WHY
-                # without having to cross-reference the previous run_id.
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.scheduler_pause_restored,
-                        data={
-                            'reason': reason,
-                            'pause_class': pause_class.value,
-                            'pause_at': pause_at,
-                            'restored_from_run_id': restored_from_run_id,
-                            'reasserted': reassert,
-                            'ewa_value': ewa_value,
-                            'ewa_threshold': threshold,
-                            'disposition': disposition,
-                        },
-                    )
         except Exception:
             logger.warning(
                 '_load_persisted_scheduler_pause: failed to read pause state',
                 exc_info=True,
             )
+            records = []
+        declined_events: list[dict[str, Any]] = []
+        reasserted_events: list[dict[str, Any]] = []
+        for record in records:
+            try:
+                event = self._restore_persisted_hold(run_store, record)
+            except Exception:
+                logger.warning(
+                    '_load_persisted_scheduler_pause: failed to restore row %r',
+                    record, exc_info=True,
+                )
+                continue
+            (reasserted_events if event['reasserted'] else declined_events).append(event)
+        self._declined_pause_classes = tuple(
+            PauseClass(event['pause_class']) for event in declined_events
+        )
+        if reasserted_events:
+            self._restored_pause_reason = '; '.join(
+                f"{event['pause_class']}: {event['reason']}" for event in reasserted_events
+            )
+        if self.event_store:
+            for event in (*declined_events, *reasserted_events):
+                self.event_store.emit(EventType.scheduler_pause_restored, data=event)
+        await self._flush_scheduler_snapshot()
+
+    def _restore_persisted_hold(
+        self, run_store: RunStore, record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Re-assert or decline one persisted row; return its restore-event payload.
+
+        An unparseable ``pause_at`` holds from now instead, failing safe toward
+        keeping the halt (PRD §6 invariant 3).
+        """
+        reason = record['reason']
+        pause_at = record['pause_at']
+        pause_class: PauseClass = record['pause_class']
+        restored_from_run_id = record['set_by_run_id']
+        logger.warning(
+            'Scheduler pause persisted from prior run — restoring. '
+            'reason=%r  pause_class=%s  pause_at=%r  set_by_run_id=%r  '
+            '(call Harness.resume_scheduler(pause_class) to clear)',
+            reason, pause_class, pause_at, restored_from_run_id,
+        )
+        try:
+            held_since = datetime.fromisoformat(pause_at)
+            if held_since.tzinfo is None:
+                raise ValueError(f'naive pause_at {pause_at!r}')
+        except (TypeError, ValueError):
+            logger.warning(
+                'Persisted %s hold has an unreadable pause_at %r; holding it from now',
+                pause_class, pause_at,
+            )
+            held_since = datetime.now(UTC)
+        reassert, disposition = self._reassert_restored_pause(
+            reason, pause_class, held_since,
+        )
+        if not reassert:
+            try:
+                run_store.clear_scheduler_pause(
+                    self.config.fused_memory.project_id, pause_class,
+                )
+            except Exception:
+                # The row survives to be re-evaluated on the next restart.
+                logger.warning(
+                    '_load_persisted_scheduler_pause: failed to clear the '
+                    'stale %s pause row', pause_class, exc_info=True,
+                )
+        return {
+            'reason': reason,
+            'pause_class': pause_class.value,
+            'pause_at': pause_at,
+            'restored_from_run_id': restored_from_run_id,
+            'reasserted': reassert,
+            'ewa_value': record.get('ewa_value'),
+            'ewa_threshold': self.config.digest_ewa_threshold,
+            'disposition': disposition,
+        }
 
     def _reassert_restored_pause(
-        self, reason: str, pause_class: PauseClass,
+        self, reason: str, pause_class: PauseClass, held_since: datetime,
     ) -> tuple[bool, str]:
         """Re-assert a persisted hold, declining one whose class may no longer halt.
 
@@ -18820,7 +20854,7 @@ class Harness:
         class stopped halting is retired instead of failing the whole restore.
         """
         try:
-            self.scheduler.pause(reason, pause_class)
+            self.scheduler.pause(reason, pause_class, held_since=held_since)
         except HaltNotPermittedError:
             logger.warning(
                 'Scheduler pause NOT re-asserted: pause class %s may not halt '
@@ -18828,7 +20862,7 @@ class Harness:
                 pause_class, reason,
             )
             return False, 'class may not halt — halt not re-asserted'
-        return True, 'predicate still holds or is not re-checkable'
+        return True, 'class may halt — re-asserted'
 
     # ------------------------------------------------------------------ #
     # Digest + EWA trip (task 1327)                                       #
@@ -18850,24 +20884,30 @@ class Harness:
            the submissions diff (the EWA NUMERATOR).
         5. Compute window (last window_end → now).
         6. Aggregate escalation stats (fail-open).
-        7. Count done tasks in EventStore (fail-open).
-           done_count from EventStore is the single source of truth for both
-           the rendered digest figure and the update_ewa input — ensuring the
-           operator sees exactly the number that drove the EWA decision.
+        7. Count done runs in EventStore (fail-open): the former count, the
+           EWA denominator.  It is rendered beside the numerator under
+           digest.DONE_RUNS_LABEL, so the operator sees exactly the number
+           that drove the EWA decision.
+        7b. Count landings on main in the window (fail-open, None when
+            unreadable) through asyncio.to_thread: landings() runs a blocking
+            git first-parent cross-check that would otherwise stall the loop.
         8. Query cost stats from CostStore (fail-open).
+        8d. Classify the window's task_results spend by outcome (fail-open,
+            None when unreadable); the live task status decides whether a
+            non-done row's task landed.
         9. Read parked-task counts from Scheduler state.
         10. Update EWA using EventStore done_count.
         11. Compute trip flag and anomaly flags.
         11c. Gather the paused-waiting section inputs (fail-open; task 5311).
+        11d. Cross-check the warm-lane map against the durable lane records
+             (acts on no lane, fail-open; task 2987).
         12. Write digest file (fail-open via write_digest_entry).
         13. Advance counters/state using the snapshot from step 2 (not the
             live counter), so that concurrent callbacks firing inside this
-            function do not silently skip counted events.
-        13b. If an ewa_rate hold is currently HELD, refresh the persisted
-            ``scheduler_state.ewa_value`` so the stored scalar tracks the
-            decaying live statistic instead of freezing at the trip-time
-            snapshot (fail-open; see the inline note).
-        14. If tripped and not already paused, call pause_scheduler (post-write).
+            function do not silently skip counted events, and persist the
+            window end to runs.db digest_window (fail-open; task 8560).
+        14. If tripped, file the ewa_rate_exceeded escalation (post-write);
+            never pause.
 
         Note on the two counters (task 4559): _escalation_event_count counts
         every escalation-lifecycle callback (submit AND resolve) and is the
@@ -18923,11 +20963,12 @@ class Harness:
             submissions_in_step = submit_count_snapshot - self._last_digest_submit_count
 
             # (5) Compute window timestamps.
-            window_end = datetime.now(UTC).isoformat()
+            window_end_at = datetime.now(UTC)
+            window_end = window_end_at.isoformat()
             window_start = self._last_digest_window_end_iso
             if not window_start:
                 # First digest: use 24h ago as window start.
-                window_start = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+                window_start = (window_end_at - timedelta(hours=24)).isoformat()
 
             # (6) Gather escalation stats (fail-open via aggregate_escalations).
             escalations_dir = escalation_queue_dir(self.config.project_root)
@@ -18943,6 +20984,17 @@ class Harness:
                 )
                 if events_db_path is not None
                 else 0
+            )
+
+            # (7b) Landings in window, off the loop (INV-8; landings() runs git).
+            landings_count = (
+                await asyncio.to_thread(
+                    digest_mod.landings_in_window,
+                    events_db_path, Path(self.config.project_root), window_start, window_end,
+                    main_ref=self.config.git.main_branch,
+                )
+                if events_db_path is not None
+                else None
             )
 
             # (8) Cost stats (fail-open via cost_in_window).
@@ -18967,11 +21019,21 @@ class Harness:
             # (8c) Deep merge-ahead chain telemetry (task 3188, PRD ε).  The
             # reader is fail-open itself; the guard covers only a missing EventStore.
             chain_telemetry = (
-                digest_mod.chain_telemetry_in_window(
+                await digest_mod.chain_telemetry_in_window(
                     events_db_path, window_start, window_end
                 )
                 if events_db_path is not None
                 else ChainTelemetry()
+            )
+
+            # (8d) Task spend by outcome (task 8265) — the reader is fail-open.
+            task_spend = (
+                await digest_mod.task_spend_in_window(
+                    events_db_path, window_start, window_end,
+                    read_statuses=self.scheduler.get_statuses,
+                )
+                if events_db_path is not None
+                else None
             )
 
             # (9) Parked-task counts via public Scheduler properties (task 1327).
@@ -19009,12 +21071,16 @@ class Harness:
                 digest_dir = Path(self.config.project_root) / 'data' / 'digests'
 
             # (11b) Stale-lane census (leaf γ, task 2891) — best-effort; the
-            # method is already fail-safe (returns [] on a missing pool or a
-            # degraded status read) and runs inside this try/except so a census
+            # method is already fail-safe (returns [] on a missing pool,
+            # unreadable records or a degraded status read) and runs inside this try/except so a census
             # hiccup can never break the digest write.
             stale_lane_census = await self._stale_lane_assignment_census()
             # (11c) Paused re-pends and overdue pause L1s (task 5311) — fail-open.
             pause_visibility = await self._pause_visibility_for_digest(events_db_path)
+            # (11d) Lane map↔record divergence cross-check (task 2987 δ) — acts on no lane, fail-open.
+            lane_record_divergence = self._advance_lane_record_divergence_and_alarm(
+                digest_dir, now=datetime.now(UTC),
+            )
 
             inputs = digest_mod.DigestInputs(
                 window_start_iso=window_start,
@@ -19037,6 +21103,9 @@ class Harness:
                 lifecycle_events_in_step=diff,
                 pause_visibility=pause_visibility,
                 chain_telemetry=chain_telemetry,
+                lane_record_divergence=lane_record_divergence,
+                landings_count=landings_count,
+                task_spend=task_spend,
             )
 
             digest_mod.write_digest_entry(digest_dir, inputs)
@@ -19049,55 +21118,19 @@ class Harness:
             self._last_digest_event_count = event_count_snapshot
             self._last_digest_submit_count = submit_count_snapshot
             self._last_digest_window_end_iso = window_end
-
-            # (13b) While a hold whose stored EWA is its predicate is HELD
-            # (STORED_EWA_PREDICATE_CLASSES), keep the persisted scalar
-            # tracking the live statistic (task 4559 amendment), so the
-            # restart-time re-test in _load_persisted_scheduler_pause can
-            # observe the decay instead of the frozen trip-time value.
-            #
-            # The class check below is only a PRE-FILTER: memory is first-wins
-            # while the row is last-wins, so they can disagree.  The enforcement
-            # point is refresh_scheduler_pause_ewa's WHERE pause_class clause.
-            # Best-effort: a persistence hiccup must never break the digest.
-            if (
-                self._run_store
-                and self.scheduler.pause_class in STORED_EWA_PREDICATE_CLASSES
-            ):
+            if self._run_store:
                 try:
-                    self._run_store.refresh_scheduler_pause_ewa(
-                        self.config.fused_memory.project_id,
-                        new_ewa,
-                    )
+                    self._run_store.save_digest_window_end(window_end_at)
                 except Exception:
                     logger.warning(
-                        '_maybe_write_digest: failed to refresh persisted EWA '
-                        'on the held pause row (fail-open)',
+                        '_maybe_write_digest: failed to persist the digest window '
+                        'end (fail-open)',
                         exc_info=True,
                     )
 
-            # (14) EWA trip: pause scheduler AFTER the digest is written so the
-            # markdown captures the trip-causing state.
-            #
-            # There is deliberately NO symmetric release edge here: a held
-            # ewa_trip_ halt is never lifted in-process, however far the
-            # statistic has decayed.  Today an ewa_trip_ halt is released only
-            # by an operator / auto-watcher resume, or by a RESTART, where
-            # _load_persisted_scheduler_pause re-tests the stored predicate and
-            # declines to re-assert it.  That asymmetry — a restart can release
-            # a decayed halt, a running process never does — is a known and
-            # filed gap, not an oversight: adding the release edge means
-            # deciding whether an EWA-tripped scheduler may auto-resume, which
-            # plans/stranding-remediation-scheduler-ergonomics-prd.md section 4
-            # excludes, task 2890 reserves for a human, and task 3328 carves
-            # out.  Owned by the follow-up filed from this task's amendment
-            # pass (agent-followup-4559-inprocess-ewa-release); do not add an
-            # auto-resume here without engaging those three first.
-            if tripped and not self.scheduler.is_paused:
-                await self.pause_scheduler(
-                    _ewa_trip_reason(new_ewa, escalation_stats.dominant_category()),
-                    PauseClass.EWA_RATE,
-                )
+            # (14) Escalate, never halt (PRD §6 invariant 1).
+            if tripped:
+                self._escalate_ewa_rate_trip(digest_mod.ewa_rate_trip_facts(inputs))
 
         except asyncio.CancelledError:
             raise

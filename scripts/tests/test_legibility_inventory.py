@@ -1,9 +1,10 @@
 """Tests for scripts/legibility/inventory.py — session enumeration (PRD §5.2 point 2).
 
-``inventory.encode_cwd`` mirrors ``orchestrator.session_registry.encode_cwd``,
-the canonical cwd encoding (``/``, ``.`` and ``_`` all map to ``-``, and case
-is preserved); ``TestEncoderLockstep`` below holds every in-repo copy of that
-rule to the canonical AND to real on-disk dir names. A project's agents span many encoded
+``shared.session.records.encode_cwd`` is the one home of the cwd encoding
+(``/``, ``.`` and ``_`` all map to ``-``, and case is preserved): inventory
+and every other Python caller import it. ``TestEncoderLockstep`` below holds
+the canonical to real on-disk dir names, and the one copy that cannot import
+(spawn-claude.sh's bash ``_encode_cwd``) to both. A project's agents span many encoded
 dirs (57 for dark-factory today: main checkout + ``.worktrees``/
 ``.claude-worktrees`` children), so membership is resolved from the
 session's REAL ``cwd`` (read from a transcript line) via path-component
@@ -17,7 +18,6 @@ mechanics).
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import re
@@ -28,10 +28,10 @@ from functools import lru_cache
 from pathlib import Path
 
 import pytest
-from legibility import digest
 from legibility import inventory as mod
+from shared.session import records as session_records
 
-from orchestrator import session_registry
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # Repo root from scripts/tests/ — the same parents[2] derivation
 # scripts/tests/conftest.py already uses.
@@ -110,57 +110,13 @@ def _write_undecodable_plain(path: Path) -> Path:
 
 
 class TestEncodeCwd:
-    def test_plain_path(self):
-        assert mod.encode_cwd(MAIN_CWD) == '-home-leo-src-dark-factory'
-
-    def test_worktrees_child_maps_slash_and_dot(self):
-        # Two of the three characters; see test_underscore_maps_to_dash for
-        # the third. A leading '.' on a path component yields a doubled '--'
-        # (one dash from the preceding '/', one from the '.').
-        assert mod.encode_cwd(WORKTREE_CWD) == '-home-leo-src-dark-factory--worktrees-2573'
-
-    def test_underscore_maps_to_dash(self):
-        # The character the mirror used to miss (task 3272). Two thirds of the
-        # real project dirs sampled contain an underscore.
-        assert mod.encode_cwd('/media/leo/data_lv_1/leo/reify-build') == (
-            '-media-leo-data-lv-1-leo-reify-build'
-        )
-
-    def test_round_trips_real_on_disk_dir_names(self):
-        """Every encoding matches a dir name observed on a live ~/.claude/projects tree.
-
-        Table-driven over REAL_ENCODED_DIR_PAIRS, whose expected values are
-        hard-coded literals rather than encoder output — the only kind of
-        assertion that can catch an encoder which is self-consistently wrong.
-        """
-        for cwd, expected_dir in REAL_ENCODED_DIR_PAIRS:
-            assert mod.encode_cwd(cwd) == expected_dir, cwd
-
     def test_cockpit_sibling_shares_literal_prefix(self):
         # This is exactly why a raw string-prefix match over-includes: the
         # encoded cockpit dir name starts with the encoded main dir name.
-        encoded_main = mod.encode_cwd(MAIN_CWD)
-        encoded_cockpit = mod.encode_cwd(COCKPIT_CWD)
+        encoded_main = session_records.encode_cwd(MAIN_CWD)
+        encoded_cockpit = session_records.encode_cwd(COCKPIT_CWD)
         assert encoded_cockpit.startswith(encoded_main)
         assert encoded_cockpit != encoded_main
-
-
-def _load_sibling_test_module(name: str):
-    """Import a sibling scripts/tests module by file path.
-
-    ``scripts/tests`` is not on ``sys.path`` (its conftest inserts
-    ``scripts/`` and ``scripts/legibility``, not itself), so a bare
-    ``import test_legibility_nightly`` would not resolve under the suite's
-    ``--import-mode=importlib`` collection. Loading by path is the sanctioned
-    equivalent and avoids restructuring the nightly fixture.
-    """
-    spec = importlib.util.spec_from_file_location(
-        f'_lockstep_{name}', Path(__file__).parent / f'{name}.py'
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 @lru_cache(maxsize=1)
@@ -244,105 +200,69 @@ def _bash_encode_cwd(cwd: str) -> str:
 
 @lru_cache(maxsize=1)
 def _mirrors() -> tuple[tuple[str, Callable[[str], str]], ...]:
-    """(label, callable) for every in-repo copy of the cwd encoding.
+    """(label, callable) for every in-repo copy of the cwd encoding that cannot import it.
 
-    Not only the Python ones: a copy in another language enters through a
-    bridge that presents it as a plain ``Callable[[str], str]``, so the
-    lockstep assertions need no special case for it. ``spawn-claude.sh``'s
-    bash copy is the first such entry (see :func:`_bash_encode_cwd`).
-
-    Cached, and resolved ONCE per session rather than per assertion row, for
-    two reasons that now compound: naming the nightly mirror requires exec'ing
-    that whole test module, which is not written to be executed repeatedly,
-    and the bash bridge reads and regex-scans spawn-claude.sh. An uncached
-    call inside the ``REAL_ENCODED_DIR_PAIRS`` loop paid both once per row
-    (growing with the table). Any future module-scope side effect there now
-    costs one execution, not N. Note the caching is of the mirror REGISTRY and
-    of the extracted bash SOURCE, never of an encoding result — every
-    assertion row still calls each encoder for real.
-
-    As of task 3464 no in-repo copy is deliberately omitted. If you add one,
-    add it here; if you add one that cannot be pinned to the canonical, say so
+    Python callers import ``session_records.encode_cwd`` and so are not
+    copies. A copy in another language enters through a bridge that presents
+    it as a plain ``Callable[[str], str]``, so the lockstep assertions need no
+    special case for it; ``spawn-claude.sh``'s bash copy is the one such
+    entry (see :func:`_bash_encode_cwd`). If you add a copy that cannot
+    import the canonical, add it here; if it cannot be pinned at all, say so
     in :class:`TestEncoderLockstep`'s SCOPE note rather than leaving it
     unlisted, which would let that docstring imply coverage it lacks.
     """
-    nightly_tests = _load_sibling_test_module('test_legibility_nightly')
-    return (
-        ('legibility.inventory.encode_cwd', mod.encode_cwd),
-        ('legibility.digest._encode_cwd', digest._encode_cwd),
-        ('test_legibility_nightly._encode_cwd', nightly_tests._encode_cwd),
-        ('skills/spawn/spawn-claude.sh:_encode_cwd', _bash_encode_cwd),
-    )
+    return (('skills/spawn/spawn-claude.sh:_encode_cwd', _bash_encode_cwd),)
 
 
 class TestEncoderLockstep:
-    """Every in-repo copy of the cwd encoding must agree with the canonical (task 3272).
+    """The canonical cwd encoding matches reality, and its one non-Python copy matches both (task 3272).
 
-    The rule is duplicated five times across the repo (four Python, one bash),
-    and EVERY ONE was found to be missing the same character (``_`` -> ``-``)
-    at once — the four Python copies in task 3272, the bash copy in task 3464.
-    The old ``inventory.encode_cwd`` docstring asserted the mirrors were "kept
-    in lockstep with the canonical implementation" — a claim nothing checked,
-    and which was false in fact.
+    The rule was once duplicated five times across the repo (four Python, one
+    bash), and EVERY ONE was found to be missing the same character
+    (``_`` -> ``-``) at once: the four Python copies in task 3272, the bash
+    copy in task 3464. The rule now has one home,
+    ``shared.session.records.encode_cwd``; every Python caller imports it.
 
-    This class replaces that aspiration with an enforced invariant. Each
-    mirror is asserted equal to BOTH:
+    Two assertions per row of ``REAL_ENCODED_DIR_PAIRS``:
 
-      - ``session_registry.encode_cwd``, the canonical — so a mirror that
-        drifts from it fails loudly; and
-      - the hard-coded ``REAL_ENCODED_DIR_PAIRS`` dir names — so the
-        canonical drifting from REALITY fails too.
+      - the canonical equals the hard-coded dir name read off a real
+        ``~/.claude/projects`` tree, so the canonical drifting from REALITY
+        fails loudly; and
+      - every :func:`_mirrors` entry equals both the canonical and that
+        literal.
 
-    The second assertion is the load-bearing one. A mirror-only check would
-    have passed cleanly on the pre-3272 tree, because all four copies were
-    consistently wrong together. The same defect explains why 37 green tests
-    never caught it: every fixture built its session dirs by calling the
-    encoder under test, so the fixtures tracked the bug. Only literals read
-    off a real ``~/.claude/projects`` tree can detect an encoder that is
-    self-consistently wrong.
+    The first assertion is the load-bearing one. A copy-only check would have
+    passed cleanly on the pre-3272 tree, because all the copies were
+    consistently wrong together, and every fixture built its session dirs by
+    calling the encoder under test, so the fixtures tracked the bug. Only
+    literals read off a real tree can detect an encoder that is
+    self-consistently wrong. Because the canonical is pinned to them, test
+    fixtures may call ``session_records.encode_cwd`` directly.
 
-    Every in-repo copy is now inside this guard — the two that task 3272 had
-    to leave outside it were closed by task 3464:
+    ``skills/spawn/spawn-claude.sh``'s ``_encode_cwd`` (bash) cannot import
+    Python, so it is the one pinned mirror, through :func:`_bash_encode_cwd`,
+    a subprocess bridge: the function block is lifted out of the script with
+    an anchored regex and eval'd in a throwaway shell. The extraction ASSERTS
+    on a miss, so losing the function fails loudly instead of letting this
+    class pass vacuously; see :func:`_bash_encode_cwd_source` for precisely
+    what that extraction does and does not anchor on.
 
-      - ``skills/spawn/spawn-claude.sh``'s ``_encode_cwd`` (bash) is covered
-        via :func:`_bash_encode_cwd`, a subprocess bridge: the function block
-        is lifted out of the script with an anchored regex and eval'd in a
-        throwaway shell, then registered as an ordinary :func:`_mirrors`
-        entry. 3272 left it out for want of a mechanism (no Python test can
-        import bash), not for want of will. The extraction ASSERTS on a miss,
-        so losing the function fails loudly instead of silently dropping
-        coverage and letting this class pass vacuously — see
-        :func:`_bash_encode_cwd_source` for precisely what that extraction does
-        and does not anchor on.
-      - ``tests/scripts/test_spawn_claude.py``'s fixture is no longer a copy
-        of the rule at all: it now CALLS ``session_registry.encode_cwd``, so
-        it is pinned to the canonical by construction and needs no entry
-        here. (It could never have been listed as a mirror anyway — it names
-        the dir a fake ``claude`` creates for spawn-claude.sh's own probe to
-        find, so it was pinned to the BASH copy, and while bash was wrong,
-        asserting it equal to the canonical would have asserted the wrong
-        thing. Both moved in one commit, as this note previously required.)
+    SCOPE: what this does NOT cover. This class verifies encoder AGREEMENT
+    and nothing more. That spawn-claude.sh's ``_started_evidence`` (or any
+    other caller) USES the encoded value correctly is outside it;
+    ``tests/scripts/test_spawn_claude.py``'s
+    ``test_transcript_appearance_suppresses_flag`` exercises that end to end.
+    Nor does it extend the rule's validated domain: the pairs are complete
+    only over the punctuation actually observed (``- . / _``), per
+    ``session_records.encode_cwd``.
 
-    SCOPE — what this still does NOT cover. This class verifies encoder
-    AGREEMENT and nothing more. That spawn-claude.sh's ``_started_evidence``
-    (or any other caller) USES the encoded value correctly — as a lookup key
-    against a directory that exists, at the right moment — is outside it;
-    ``test_spawn_claude.py``'s ``test_transcript_appearance_suppresses_flag``
-    is what exercises that end to end. Nor does it extend the rule's
-    validated domain: the pairs below are complete only over the punctuation
-    actually observed (``- . / _``), per ``session_registry.encode_cwd``.
-
-    Best of all is not to add a copy: prefer CALLING
-    ``session_registry.encode_cwd``, as the spawn test's fixture now does.
-    Where a copy is genuinely unavoidable, add it to :func:`_mirrors` — being
-    in another language is no longer an exemption, since a bridge can present
-    it as a plain callable. Only if a copy truly cannot be pinned to the
-    canonical, say so in the SCOPE note above rather than leaving it silently
-    unlisted and letting this docstring imply coverage it lacks.
+    Prefer CALLING ``session_records.encode_cwd`` to adding a copy. Where a
+    copy is genuinely unavoidable (another language), add it to
+    :func:`_mirrors`.
     """
 
     def test_every_mirror_agrees_with_canonical_and_with_reality(self):
-        canonical = session_registry.encode_cwd
+        canonical = session_records.encode_cwd
         mirrors = _mirrors()
         for cwd, expected_dir in REAL_ENCODED_DIR_PAIRS:
             # The canonical itself must match the real on-disk dir name.
@@ -353,14 +273,34 @@ class TestEncoderLockstep:
                 assert got == expected_dir, f'{label} drifted from reality: {cwd}'
 
 
-def _write_session(dir_path: Path, session_id: str, cwd: str, timestamp: str = '2026-07-13T10:00:00.000Z'):
+def _write_session(
+    dir_path: Path, session_id: str, cwd: str, timestamp: str = '2026-07-13T10:00:00.000Z',
+    **record_fields: str,
+):
     dir_path.mkdir(parents=True, exist_ok=True)
     session_path = dir_path / f'{session_id}.jsonl'
     lines = [
-        {'type': 'user', 'cwd': cwd, 'timestamp': timestamp, 'message': {'content': 'hello'}},
+        {
+            'type': 'user', 'cwd': cwd, 'timestamp': timestamp, 'message': {'content': 'hello'},
+            **record_fields,
+        },
     ]
     session_path.write_text('\n'.join(json.dumps(line) for line in lines) + '\n')
     return session_path
+
+
+def _install_open_spy(monkeypatch) -> list[Path]:
+    """Wrap+delegate the public transcript reader ``iter_json_lines``,
+    recording every path the enumerator opens with it."""
+    real = mod.iter_json_lines
+    opened: list[Path] = []
+
+    def spy(path):
+        opened.append(path)
+        return real(path)
+
+    monkeypatch.setattr(mod, 'iter_json_lines', spy)
+    return opened
 
 
 class TestIsMember:
@@ -853,10 +793,8 @@ class TestEnumerateSessionsInRange:
         }
 
     def test_single_walk_opens_each_in_range_file_exactly_once(self, tmp_path, monkeypatch):
-        # Three in-range dates across the window. A spy that wraps + delegates
-        # to _session_cwd_and_date (the single gz-decompress/open point)
-        # records each path it is called with: every in-range file must be
-        # passed EXACTLY ONCE — proving the range enumerator is O(total_files),
+        # Three in-range dates across the window. Every in-range file must be
+        # opened EXACTLY ONCE — proving the range enumerator is O(total_files),
         # not O(window_days × files) (the per-date loop would open each file 3×).
         projects_root = tmp_path / 'projects'
         main_dir = projects_root / '-home-leo-src-dark-factory'
@@ -864,14 +802,7 @@ class TestEnumerateSessionsInRange:
         _write_session(main_dir, 'day13', MAIN_CWD, timestamp='2026-07-13T09:00:00.000Z')
         _write_session(main_dir, 'day14', MAIN_CWD, timestamp='2026-07-14T09:00:00.000Z')
 
-        real = mod._session_cwd_and_date
-        opened = []
-
-        def spy(path):
-            opened.append(path)
-            return real(path)
-
-        monkeypatch.setattr(mod, '_session_cwd_and_date', spy)
+        opened = _install_open_spy(monkeypatch)
 
         records = mod.enumerate_sessions_in_range(
             projects_root, [MAIN_CWD], self.START_DATE, self.END_DATE
@@ -902,20 +833,6 @@ class TestArchiveEncPrefilter:
     OTHER_CWD = '/home/leo/src/other-project'
     OTHER_ENC = '-home-leo-src-other-project'
 
-    @staticmethod
-    def _install_open_spy(monkeypatch) -> list[Path]:
-        """Wrap+delegate to _session_cwd_and_date (the single gz-decompress/
-        open point), recording every path it is called with."""
-        real = mod._session_cwd_and_date
-        opened: list[Path] = []
-
-        def spy(path):
-            opened.append(path)
-            return real(path)
-
-        monkeypatch.setattr(mod, '_session_cwd_and_date', spy)
-        return opened
-
     def test_foreign_enc_excluded_and_never_opened(self, tmp_path, monkeypatch):
         # (a) A foreign <enc> (does NOT startswith the encoded MAIN prefix) is
         # excluded AND its path is never passed to the reader — skipped without
@@ -925,7 +842,7 @@ class TestArchiveEncPrefilter:
             archive / '2573' / self.OTHER_ENC, 'foreign', self.OTHER_CWD,
             timestamp='2026-07-13T09:00:00.000Z',
         )
-        opened = self._install_open_spy(monkeypatch)
+        opened = _install_open_spy(monkeypatch)
         records = mod.enumerate_sessions(
             tmp_path / 'no-projects', [MAIN_CWD], self.TARGET_DATE,
             agent_transcript_roots=[archive],
@@ -941,7 +858,7 @@ class TestArchiveEncPrefilter:
             archive / '2573' / self.WT_ENC, 'member', WORKTREE_CWD,
             timestamp='2026-07-13T09:00:00.000Z',
         )
-        opened = self._install_open_spy(monkeypatch)
+        opened = _install_open_spy(monkeypatch)
         records = mod.enumerate_sessions(
             tmp_path / 'no-projects', [MAIN_CWD], self.TARGET_DATE,
             agent_transcript_roots=[archive],
@@ -957,12 +874,12 @@ class TestArchiveEncPrefilter:
         # candidate — it IS opened — but is_member on the real cwd rejects it.
         # The pre-filter is a superset filter; is_member is the sole authority.
         archive = tmp_path / 'archive'
-        cockpit_enc = mod.encode_cwd(COCKPIT_CWD)
+        cockpit_enc = session_records.encode_cwd(COCKPIT_CWD)
         cockpit_path = _write_session(
             archive / '9999' / cockpit_enc, 'cockpit', COCKPIT_CWD,
             timestamp='2026-07-13T09:00:00.000Z',
         )
-        opened = self._install_open_spy(monkeypatch)
+        opened = _install_open_spy(monkeypatch)
         records = mod.enumerate_sessions(
             tmp_path / 'no-projects', [MAIN_CWD], self.TARGET_DATE,
             agent_transcript_roots=[archive],
@@ -981,7 +898,7 @@ class TestArchiveEncPrefilter:
         sub_path = _write_session(
             sub_dir, 'agent-x', WORKTREE_CWD, timestamp='2026-07-13T09:00:00.000Z',
         )
-        opened = self._install_open_spy(monkeypatch)
+        opened = _install_open_spy(monkeypatch)
         records = mod.enumerate_sessions(
             tmp_path / 'no-projects', [MAIN_CWD], self.TARGET_DATE,
             agent_transcript_roots=[archive],
@@ -990,3 +907,46 @@ class TestArchiveEncPrefilter:
         assert sub_path in opened
         record = next(r for r in records if r.path.name == 'agent-x.jsonl')
         assert record.encoded_dir == self.WT_ENC
+
+
+class TestMainListsArchiveRoots:
+    """The CLI lists archived sessions, recon runs included, with each line's identity."""
+
+    def _main(self, tmp_path: Path, *extra: str) -> int:
+        return mod.main([
+            '--projects-root', str(tmp_path / 'no-projects'),
+            '--cwd-prefix', MAIN_CWD, '--date', '2026-07-13', *extra,
+        ])
+
+    def _archive_recon_session(self, tmp_path: Path) -> Path:
+        archive = tmp_path / 'archive'
+        _write_session(
+            archive / 'recon-58620773' / '-home-leo-src-dark-factory', 'sid-r', MAIN_CWD,
+            sessionId='sid-r',
+        )
+        return archive
+
+    def test_lists_a_recon_session_by_run_id_with_its_identity(self, tmp_path, capsys):
+        archive = self._archive_recon_session(tmp_path)
+        assert self._main(tmp_path, '--agent-transcript-root', str(archive)) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        assert 'recon-58620773' in lines[0]
+        assert lines[0].split('\t')[-2:] == ['sid-r', '']
+
+    def test_without_an_archive_root_the_archive_is_not_listed(self, tmp_path, capsys):
+        self._archive_recon_session(tmp_path)
+        assert self._main(tmp_path) == 0
+        assert capsys.readouterr().out == ''
+
+    def test_a_subagent_line_names_its_parent_last(self, tmp_path, capsys):
+        projects_root = tmp_path / 'projects'
+        _write_session(
+            projects_root / '-home-leo-src-dark-factory' / 'psid' / 'subagents', 'agent-a1',
+            MAIN_CWD, sessionId='psid', agentId='a1',
+        )
+        assert mod.main([
+            '--projects-root', str(projects_root), '--cwd-prefix', MAIN_CWD, '--date', '2026-07-13',
+        ]) == 0
+        (line,) = capsys.readouterr().out.splitlines()
+        assert line.split('\t')[-2:] == ['psid/subagents/agent-a1', 'psid']

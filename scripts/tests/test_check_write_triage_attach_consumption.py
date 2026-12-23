@@ -38,6 +38,8 @@ from write_triage_attach_fixtures import (
     write_fake_triage,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _HERE = Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parent.parent
 _PROBE = _REPO_ROOT / 'scripts' / 'check_write_triage_attach_consumption.py'

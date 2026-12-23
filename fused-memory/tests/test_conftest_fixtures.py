@@ -5,6 +5,7 @@ until conftest.py is extended in step-2.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 import re
@@ -18,19 +19,25 @@ import pytest
 from _fm_helpers import (
     extract_cypher,
     extract_params,
+    identity_lock_held_by_another_task,
     incomplete_paged_read,
     lease_dir_fixture,  # also activates the autouse lease-dir isolation here
     load_script_module,
     make_rebuild_detail,
 )
 from _graphiti_fake import FakeGraphitiClient
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_SHORT_READ,
     GraphitiBackend,
     PagedRead,
 )
+from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
 from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 CONFTEST_PATH = Path(__file__).parent / 'conftest.py'
 
@@ -544,6 +551,35 @@ class TestMakeBackendOverFakeGraphiti:
         )
         assert backend.registered_graph_ids == frozenset({'reg_a'})
 
+    @virtual_clock_test
+    async def test_the_backend_holds_its_own_identity_lock(
+        self, mock_config, make_backend_over_fake_graphiti,
+    ):
+        backend = make_backend_over_fake_graphiti(mock_config, FakeGraphitiClient())
+
+        async with asyncio.timeout(5), backend.identity_lock('g', timeout=None):
+            assert backend.identity_lock_held('g') is True
+            with pytest.raises(IdentityLockReentry):
+                async with backend.identity_lock('g', timeout=0.05):
+                    pass
+
+        assert backend.identity_lock_held('g') is False
+
+    @virtual_clock_test
+    async def test_its_identity_lock_is_shared_across_the_tests_hold_namespace(
+        self, mock_config, make_backend_over_fake_graphiti,
+    ):
+        holder = make_backend_over_fake_graphiti(mock_config, FakeGraphitiClient())
+        contender = make_backend_over_fake_graphiti(mock_config, FakeGraphitiClient())
+
+        async with asyncio.timeout(5):
+            async with identity_lock_held_by_another_task(holder, 'g'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    async with contender.identity_lock('g', timeout=0.05):
+                        pass
+
+        assert exc_info.value.group_id == 'g'
+
 
 # ---------------------------------------------------------------------------
 # The integration-lane in-use lease (task 4775)
@@ -681,7 +717,7 @@ class TestTheLeaseDirIsolationHasOneDefinition:
         assert definitions == [self.HOME], (
             f'{definitions} define the fixture themselves; import the one '
             f'definition instead — `from _fm_helpers import '
-            f'lease_dir_fixture  # noqa: F401`'
+            f'lease_dir_fixture as lease_dir_fixture`'
         )
 
     def test_an_importing_module_really_gets_the_isolation(self, lease_dir):
@@ -702,4 +738,16 @@ class TestTheLeaseDirIsolationHasOneDefinition:
 
         assert not any(
             value is lease_dir_fixture for value in vars(conftest).values()
+        )
+
+
+class TestTheMockDerivedStrayDirGuardIsWired:
+    """The shared guard from ``df_pytest_isolation`` is live in this suite (task 5145)."""
+
+    def test_it_is_registered_for_every_test(self, request):
+        assert '_df_no_mock_derived_stray_dirs' in request.fixturenames, (
+            'call arm_test_root_isolation(config) from '
+            'fused-memory/tests/conftest.py\'s pytest_configure, which arms '
+            '_df_no_mock_derived_stray_dirs. Without it a fused-memory run can materialise an AsyncMock/ '
+            'tree silently, which is the task-4592 incident.'
         )

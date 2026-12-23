@@ -19,10 +19,16 @@ import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _injected_backends import injected_backends
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
+from server.grouped_read_doubles import (
+    child_row,
+    childless_read_service,
+    parent_record,
+    stub_service,
+)
 
 _PROJECT_ID = 'dark_factory'
 _MEMORY_ID = '77a3f6bc-0000-0000-0000-000000000000'
@@ -40,14 +46,10 @@ class TestGetMemoryByIdTool:
     async def test_happy_path_found(self):
         """Found: tool returns {'found':True, ids, content, metadata} and calls
         the service exactly once with the right project_id and memory_id."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(
             return_value={'id': _MEMORY_ID, 'content': 'the raw memory content', 'metadata': _SAMPLE_METADATA}
         )
-        # A bare AsyncMock returns an AsyncMock from the child-count probe the
-        # tool now issues (task 3129); pin the real zero-child corpus so this
-        # keeps asserting the UNGROUPED happy-path shape.
-        mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -73,12 +75,8 @@ class TestGetMemoryByIdTool:
     @pytest.mark.asyncio
     async def test_not_found_returns_found_false_not_error(self):
         """Genuine miss: service returns None → {'found':False, ...} and NOT an error."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(return_value=None)
-        # Explicit: a bare AsyncMock() would auto-create this as a coroutine
-        # returning a truthy mock, i.e. a phantom tombstone. The real service
-        # returns None when no tombstone row exists (task 3041).
-        mock_service.get_mem0_deletion_tombstone = AsyncMock(return_value=None)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -100,7 +98,7 @@ class TestGetMemoryByIdTool:
     async def test_invalid_project_id_returns_validation_error(self):
         """Invalid project_id (unsafe chars) returns a validation error dict and
         does NOT call the service."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(return_value=None)
         server = create_mcp_server(mock_service)
 
@@ -119,7 +117,7 @@ class TestGetMemoryByIdTool:
     @pytest.mark.asyncio
     async def test_service_exception_caught(self):
         """A service exception is caught and returned as {'error','error_type'}."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(side_effect=ValueError('boom'))
         server = create_mcp_server(mock_service)
 
@@ -138,7 +136,7 @@ class TestGetMemoryByIdTool:
         )
 
     @pytest.mark.asyncio
-    async def test_timeout_surfaces_as_error_not_found_false(self, mock_config):
+    async def test_timeout_surfaces_as_error_not_found_false(self, mock_config, build_memory_service):
         """A Qdrant retrieve timeout surfaces as {'error','error_type':'TimeoutError'}
         — it must NOT masquerade as a genuine {'found': False} miss (no-silent-fail
         invariant; the whole reason this tool distinguishes miss from timeout).
@@ -147,13 +145,12 @@ class TestGetMemoryByIdTool:
         Qdrant client is patched) so the full get_point_by_id → get_memory_by_id →
         @mcp_tool_errors chain is genuinely exercised.
         """
-        svc = MemoryService(mock_config)
-        svc.mem0 = Mem0Backend(mock_config)
+        svc = build_memory_service(mock_config, mem0=Mem0Backend(mock_config))
         mock_client = AsyncMock()
         mock_client.retrieve = AsyncMock(side_effect=TimeoutError('qdrant retrieve timed out'))
         server = create_mcp_server(svc)
 
-        with patch.object(svc.mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)):
+        with patch.object(injected_backends(svc).mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)):
             result = await server._tool_manager.call_tool(
                 'get_memory_by_id',
                 {'project_id': _PROJECT_ID, 'memory_id': _MEMORY_ID},
@@ -190,7 +187,7 @@ class TestGetMemoryByIdTool:
             'tombstone_created_at': '2026-07-20T00:00:00+00:00',
             'tombstone_expires_at': '2026-08-19T00:00:00+00:00',
         }
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(return_value=None)
         mock_service.get_mem0_deletion_tombstone = AsyncMock(return_value=tombstone)
         server = create_mcp_server(mock_service)
@@ -221,7 +218,7 @@ class TestGetMemoryByIdTool:
         so the presence of the key is itself the signal "this was deliberately
         reaped" rather than something a consumer must null-check.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(return_value=None)
         mock_service.get_mem0_deletion_tombstone = AsyncMock(return_value=None)
         server = create_mcp_server(mock_service)
@@ -247,7 +244,7 @@ class TestGetMemoryByIdTool:
         A living record cannot have been deleted, so the lookup would be pure
         cost on the common path.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(
             return_value={'id': _MEMORY_ID, 'content': 'c', 'metadata': _SAMPLE_METADATA}
         )
@@ -280,7 +277,7 @@ class TestGetMemoryByIdTool:
         is broken", which is the very undiscoverability this task exists to
         fix (loud-over-silent / no-silent-fail-soft).
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(return_value=None)
         mock_service.get_mem0_deletion_tombstone = AsyncMock(
             side_effect=RuntimeError('ledger exploded')
@@ -322,7 +319,7 @@ class TestGetMemoryByIdTool:
         never-deleted lookup warned, the WARNING above would be noise and stop
         meaning "the tombstone store is broken".
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(return_value=None)
         mock_service.get_mem0_deletion_tombstone = AsyncMock(return_value=None)
         server = create_mcp_server(mock_service)
@@ -352,7 +349,7 @@ class TestGetMemoryByIdTool:
         A tombstone answers "why is this gone"; it must never be used to
         manufacture an answer when the backend never told us whether it IS gone.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.get_memory_by_id = AsyncMock(side_effect=TimeoutError('qdrant timed out'))
         mock_service.get_mem0_deletion_tombstone = AsyncMock(
             return_value={'deleter': 'stage1_cycle_summary_trim'}
@@ -399,33 +396,26 @@ _CANONICAL_ID = '11111111-1111-4111-8111-111111111111'
 _AMEND_ID = '22222222-2222-4222-8222-222222222221'
 
 
-def _grouped_read_service(record: dict, *, total: int = 5) -> AsyncMock:
+def _grouped_read_service(record: dict, *, childless: bool = False) -> AsyncMock:
+    """*record* read back by its own id over a live canonical with 2 amendments and 3 sightings.
+
+    *childless* leaves the canonical with no children at all.
+    """
     rows = [
-        {
-            'id': _AMEND_ID,
-            'created_at': '2026-08-01T00:00:00+00:00',
-            'metadata': {'data': 'a correction', 'parent_id': _CANONICAL_ID, 'kind': 'amendment'},
-        },
-        {
-            'id': '22222222-2222-4222-8222-222222222222',
-            'created_at': '2026-08-02T00:00:00+00:00',
-            'metadata': {'data': 'another correction', 'parent_id': _CANONICAL_ID, 'kind': 'amendment'},
-        },
+        child_row(_AMEND_ID, _CANONICAL_ID, 'amendment', 'a correction', '2026-08-01T00:00:00+00:00'),
+        child_row(
+            '22222222-2222-4222-8222-222222222222', _CANONICAL_ID, 'amendment',
+            'another correction', '2026-08-02T00:00:00+00:00',
+        ),
     ]
-
-    def _count(*, project_id: str, filters: dict):
-        if filters.get('parent_id') != _CANONICAL_ID:
-            return 0
-        return {'sighting': 3, 'amendment': 2}.get(filters.get('kind', ''), total)
-
-    def _scroll(*, project_id: str, filters: dict, limit: int = 1000):
-        return rows[:limit]
-
-    service = AsyncMock()
-    service.get_memory_by_id = AsyncMock(return_value=record)
-    service.count_memories_by_metadata = AsyncMock(side_effect=_count)
-    service.get_memories_by_metadata = AsyncMock(side_effect=_scroll)
-    return service
+    rows += [
+        child_row(f'33333333-3333-4333-8333-33333333333{index}', _CANONICAL_ID, 'sighting', 'seen again')
+        for index in range(3)
+    ]
+    return stub_service(
+        [] if childless else rows,
+        parents={_CANONICAL_ID: parent_record(_CANONICAL_ID), record['id']: record},
+    )
 
 
 class TestGetMemoryByIdGroupedReads:
@@ -484,15 +474,13 @@ class TestGetMemoryByIdGroupedReads:
 
     @pytest.mark.asyncio
     async def test_childless_canonical_response_is_unchanged(self):
-        """Zero-child corpus: no grouped key at all — byte-identical to today."""
+        """A childless canonical: no grouped key at all, the ungrouped response."""
         record = {
             'id': _CANONICAL_ID,
             'content': 'a plain memory',
             'metadata': {'data': 'a plain memory'},
         }
-        service = _grouped_read_service(record, total=0)
-        service.count_memories_by_metadata = AsyncMock(return_value=0)
-        server = create_mcp_server(service)
+        server = create_mcp_server(_grouped_read_service(record, childless=True))
 
         result = await server._tool_manager.call_tool(
             'get_memory_by_id',
@@ -510,9 +498,8 @@ class TestGetMemoryByIdGroupedReads:
     @pytest.mark.asyncio
     async def test_grouping_never_runs_on_the_miss_branch(self):
         """found:False (and its tombstone path) stays untouched."""
-        service = AsyncMock()
+        service = childless_read_service()
         service.get_memory_by_id = AsyncMock(return_value=None)
-        service.get_mem0_deletion_tombstone = AsyncMock(return_value=None)
         service.count_memories_by_metadata = AsyncMock(return_value=5)
         server = create_mcp_server(service)
 
@@ -538,7 +525,7 @@ class TestGetMemoryByIdGroupedReads:
             'content': 'the canonical claim',
             'metadata': {'data': 'the canonical claim'},
         }
-        service = AsyncMock()
+        service = childless_read_service()
         service.get_memory_by_id = AsyncMock(return_value=record)
         service.count_memories_by_metadata = AsyncMock(side_effect=RuntimeError('boom'))
         server = create_mcp_server(service)

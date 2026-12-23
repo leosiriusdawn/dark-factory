@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
+from _graph_access_fake import FakeGraphAccess
 
 
 class _ReadOnlyGraph:
@@ -30,9 +30,8 @@ class _ReadOnlyGraph:
 
 
 def _backend(make_backend, mock_config, rows: list[list[Any]]):
-    backend = make_backend(mock_config)
     graph = _ReadOnlyGraph(rows)
-    backend._driver._get_graph = MagicMock(return_value=graph)
+    backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
     return backend, graph
 
 

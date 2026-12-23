@@ -49,6 +49,8 @@ from shared import task_transitions
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import TRANSITIONS, ActorClass
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 # shared/tests/test_architecture_doc_transition_parity.py -> parents[0]=shared/tests,
 # parents[1]=shared, parents[2]=repo root. Same idiom as
 # shared/tests/conftest.py:23 and every sibling gate test in this directory.

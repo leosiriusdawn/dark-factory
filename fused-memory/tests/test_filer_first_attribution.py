@@ -8,17 +8,23 @@ project roots laid out like the stream_touch incident
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+import yaml
 from _filer_first_layout import FILER_PROJECT, TASK_27_FILES, stale_snapshot_registry
 
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
 from fused_memory.middleware.scope_violation_escalator import ScopeViolationEscalator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 PROSE = (
     'Record the starter plan into sessions/plans/lp-starter-v1.toml and the '
@@ -57,13 +63,10 @@ class _Stack:
         return json.loads(row['candidate_json'])['metadata'] or {}
 
 
-@pytest_asyncio.fixture
-async def stack(tmp_path):
-    projects = tmp_path / 'projects'
-    projects.mkdir()
-    registry = stale_snapshot_registry(projects)
-    filer_root = registry.root_for_project(FILER_PROJECT)
-    assert filer_root is not None
+@asynccontextmanager
+async def _interceptor_stack(
+    tmp_path: Path, registry: ProjectPrefixRegistry, filer_root: str,
+) -> AsyncIterator[_Stack]:
     buffer = EventBuffer(db_path=tmp_path / 'events.db', buffer_size_threshold=100)
     await buffer.initialize()
     store = TicketStore(tmp_path / 'tickets.db')
@@ -82,6 +85,34 @@ async def stack(tmp_path):
     finally:
         await interceptor.close()
         await buffer.close()
+
+
+@pytest_asyncio.fixture
+async def stack(tmp_path):
+    projects = tmp_path / 'projects'
+    projects.mkdir()
+    registry = stale_snapshot_registry(projects)
+    filer_root = registry.root_for_project(FILER_PROJECT)
+    assert filer_root is not None
+    async with _interceptor_stack(tmp_path, registry, filer_root) as wired:
+        yield wired
+
+
+@pytest_asyncio.fixture
+async def declaring_stack(tmp_path):
+    projects = tmp_path / 'projects'
+    some_dir = projects / 'some-dir'
+    (some_dir / 'tools').mkdir(parents=True)
+    (some_dir / ORCHESTRATOR_CONFIG_NAME).write_text(
+        yaml.safe_dump({'project_id': 'declared_x'}), encoding='utf-8',
+    )
+    dark_factory = projects / 'dark-factory'
+    (dark_factory / 'orchestrator').mkdir(parents=True)
+    registry = ProjectPrefixRegistry.from_roots([str(some_dir), str(dark_factory)])
+    async with _interceptor_stack(
+        tmp_path, registry, str(some_dir.resolve()),
+    ) as wired:
+        yield wired
 
 
 @pytest.mark.asyncio
@@ -115,3 +146,15 @@ async def test_files_only_another_project_has_stay_cross_repo(stack):
     )
     assert metadata['cross_repo'] is True
     assert metadata['cross_repo_project'] == 'dark_factory'
+
+
+@pytest.mark.asyncio
+async def test_a_root_declaring_another_id_files_its_own_dir_without_a_scope_violation(
+    declaring_stack,
+):
+    metadata = await declaring_stack.submitted_metadata(
+        title='Tooling change', description='Adjust the tool.',
+        metadata={'files': ['tools/x.py']},
+    )
+    assert 'cross_repo' not in metadata
+    assert declaring_stack.escalator.calls == []

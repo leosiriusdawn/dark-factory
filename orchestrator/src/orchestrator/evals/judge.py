@@ -1,4 +1,9 @@
-"""LLM pairwise blinded comparison of eval results."""
+"""The one blinded pairwise judge and its two seats, the Elo tournament built on it, and the plan judge.
+
+A pairwise judge is shown a :class:`PairwiseCase`, which has no field for a
+config, model, candidate, cost or timing, so no prompt built from it can name
+one; :func:`strip_metadata` redacts names that occur inside its texts.
+"""
 
 from __future__ import annotations
 
@@ -8,15 +13,16 @@ import logging
 import math
 import random
 import re
+import tempfile
 from collections import Counter
-from collections.abc import Callable
-from dataclasses import asdict, dataclass
-from itertools import combinations
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
-from shared.cli_invoke import no_mcp_servers_config
+from shared.cli_invoke import CliRunner, no_mcp_servers_config, run_cli_subprocess
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import invoke_agent
 
 from .elo import (
@@ -28,10 +34,13 @@ from .elo import (
     next_matchup,
     record_match,
 )
+from .empty_repo import init_empty_repo
 from .measurement import (
     MeasurementStage,
     Scored,
     Unmeasured,
+    UnmeasuredCause,
+    exception_reason,
     json_answer,
     measured_call,
     require_answer_iff_measured,
@@ -41,8 +50,19 @@ from .snapshots import get_diff
 
 if TYPE_CHECKING:
     from shared.cli_invoke import AgentResult
+    from shared.usage_gate import UsageGate
 
 logger = logging.getLogger(__name__)
+
+Invoke = Callable[..., Awaitable['AgentResult']]
+
+JUDGE_DISALLOWED_TOOLS = (
+    'Bash', 'Read', 'Glob', 'Grep', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Task', 'Agent',
+)
+"""Every tool a claude seat could reach outside its prompt with: it judges the prompt alone."""
+
+CODEX_JUDGE_TOOLS = ('Read', 'Glob', 'Grep')
+"""A codex seat is read-only, as the landed-test auditor is; its cwd is an empty repo."""
 
 
 @dataclass(frozen=True)
@@ -93,15 +113,215 @@ JUDGE_SCHEMA = {
     'required': ['winner', 'confidence', 'reasoning'],
 }
 
+_SESSION_ID = re.compile(r'session[_-]?id[:\s]+\S+', re.IGNORECASE)
+_MODEL_FAMILY = re.compile(r'claude|codex|gemini|opus|sonnet|gpt-\S+|o4-\S+', re.IGNORECASE)
+_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}')
 
-def _strip_metadata(diff: str) -> str:
-    """Strip identifying metadata from a diff to prevent judge bias."""
-    # Remove session IDs, timestamps, model names
-    cleaned = re.sub(r'session[_-]?id[:\s]+\S+', '', diff, flags=re.IGNORECASE)
-    cleaned = re.sub(r'claude|codex|gemini|opus|sonnet|gpt-\S+|o4-\S+', '[model]',
-                     cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}', '[timestamp]', cleaned)
-    return cleaned
+
+def strip_metadata(text: str, names: Iterable[str] = ()) -> str:
+    """*text* with what could identify its author redacted, to keep a judge blind.
+
+    Each non-blank name in *names* becomes ``[name]``, case-insensitively and
+    longest first, so a longer name is never split by a shorter one inside it.
+    Names go first: the generic model-family pattern would otherwise rewrite
+    part of a name (``kimi-k3-codex``) and leave the rest unredacted. Then
+    session ids are removed and model families and timestamps replaced.
+    """
+    distinct = sorted({name.strip() for name in names if name.strip()}, key=len, reverse=True)
+    cleaned = text
+    if distinct:
+        pattern = re.compile('|'.join(re.escape(name) for name in distinct), re.IGNORECASE)
+        cleaned = pattern.sub('[name]', cleaned)
+    cleaned = _SESSION_ID.sub('', cleaned)
+    cleaned = _MODEL_FAMILY.sub('[model]', cleaned)
+    return _TIMESTAMP.sub('[timestamp]', cleaned)
+
+
+@dataclass(frozen=True)
+class PairwiseCase:
+    """What a pairwise judge is shown: the task, optionally the plan, and two diffs.
+
+    It has no field for a config, model, candidate, cost or timing, so no
+    prompt built from it can name one.
+    """
+
+    task_name: str
+    task_description: str
+    diff_a: str
+    diff_b: str
+    plan: str | None = None
+
+    def swapped(self) -> PairwiseCase:
+        """The same case with the diffs exchanged: the opposite presentation order."""
+        return replace(self, diff_a=self.diff_b, diff_b=self.diff_a)
+
+
+@dataclass(frozen=True)
+class JudgeBrief:
+    """What a judge is asked: its system prompt, and the criteria closing the prompt."""
+
+    system_prompt: str
+    criteria: str
+
+
+ELO_BRIEF = JudgeBrief(
+    system_prompt='You are an expert code reviewer performing blinded pairwise comparison. Be precise and fair.',
+    criteria="""Compare these implementations on:
+1. **Correctness**: Does it solve the task completely and correctly?
+2. **Code quality**: Readability, idiom, minimal unnecessary changes
+3. **Test quality**: Meaningful assertions, edge cases, good coverage
+4. **Design coherence**: Fits existing codebase patterns and conventions""",
+)
+
+# Explicit, because a codex seat has no output schema to hold it to the shape.
+_OUTPUT_INSTRUCTION = (
+    'Reply with only a JSON object, no prose and no code fence: '
+    '{"winner": "A" or "B" or "tie", "confidence": 0.0-1.0, "reasoning": "..."}'
+)
+
+
+def pairwise_prompt(case: PairwiseCase, brief: JudgeBrief) -> str:
+    """The prompt showing *case*: the task, the plan if any, diff A, diff B, then *brief*'s criteria."""
+    plan = '' if case.plan is None else f'## The plan both changes executed\n```\n{case.plan}\n```\n\n'
+    return f"""You are evaluating two implementations of the same task.
+
+Task: {case.task_name}
+Task description: {case.task_description}
+
+{plan}## Agent A's implementation
+```diff
+{case.diff_a}
+```
+
+## Agent B's implementation
+```diff
+{case.diff_b}
+```
+
+{brief.criteria}
+
+{_OUTPUT_INSTRUCTION}"""
+
+
+@dataclass(frozen=True)
+class PairwiseAnswer:
+    """A judge's answer in PRESENTED order: winner A, B or tie, a confidence in [0, 1], and why."""
+
+    winner: str
+    confidence: float
+    reasoning: str
+
+    def __post_init__(self) -> None:
+        if self.winner not in PAIRWISE_RESULT:
+            raise ValueError(f'winner must be one of {list(PAIRWISE_RESULT)}, got {self.winner!r}')
+        if not (math.isfinite(self.confidence) and 0.0 <= self.confidence <= 1.0):
+            raise ValueError(f'confidence must be finite and in [0, 1], got {self.confidence!r}')
+
+
+def _parse_pairwise_answer(result: AgentResult) -> PairwiseAnswer:
+    payload = json_answer(result)
+    return PairwiseAnswer(parse_winner(payload), parse_confidence(payload), str(payload.get('reasoning', '')))
+
+
+class PairwiseJudge(Protocol):
+    """A seat: one model on one backend, answering a pairwise prompt or saying why it could not."""
+
+    async def answer(
+        self, prompt: str, system_prompt: str, *, label: str,
+    ) -> Scored[PairwiseAnswer] | Unmeasured: ...
+
+
+class ClaudeJudge:
+    """A claude seat: no tools, no MCP, no setting sources, cwd ``/tmp``, answering through JUDGE_SCHEMA."""
+
+    def __init__(
+        self, model: str, effort: str, *, max_budget_usd: float = 5.0,
+        invoke: Invoke | None = None, usage_gate: UsageGate | None = None,
+    ) -> None:
+        self._model = model
+        self._effort = effort
+        self._max_budget_usd = max_budget_usd
+        self._invoke = invoke
+        self._usage_gate = usage_gate
+
+    async def answer(
+        self, prompt: str, system_prompt: str, *, label: str,
+    ) -> Scored[PairwiseAnswer] | Unmeasured:
+        return await measured_call(
+            # Resolved at call time, so a test replacing judge.invoke_agent reaches it.
+            self._invoke or invoke_agent,
+            _parse_pairwise_answer,
+            stage=MeasurementStage.PAIRWISE_JUDGE,
+            backend='claude',
+            usage_gate=self._usage_gate,
+            label=label,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            cwd=Path('/tmp'),
+            model=self._model,
+            effort=self._effort,
+            max_budget_usd=self._max_budget_usd,
+            output_schema=JUDGE_SCHEMA,
+            disallowed_tools=list(JUDGE_DISALLOWED_TOOLS),
+            # The judge needs no MCP: it answers through output_schema. The truthy
+            # zero-server config is what makes the strict flag bite (task 4757);
+            # mcp_config=None would leave the cwd's ambient .mcp.json merged.
+            mcp_config=no_mcp_servers_config(),
+            strict_mcp_config=True,
+            setting_sources=[],
+        )
+
+
+class CodexJudge:
+    """A codex seat on the ChatGPT login, never an API key: read-only, in a fresh empty git repo.
+
+    A repo it cannot make is an unmeasured verdict, never a raise, so the
+    pair stays resumable and the other seat's verdict is kept.
+    """
+
+    def __init__(
+        self, model: str, effort: str, *, max_budget_usd: float = 5.0, timeout_seconds: float = 1800.0,
+        invoke: Invoke | None = None, usage_gate: UsageGate | None = None,
+        cli_runner: CliRunner = run_cli_subprocess,
+    ) -> None:
+        self._model = model
+        self._effort = effort
+        self._max_budget_usd = max_budget_usd
+        self._timeout_seconds = timeout_seconds
+        self._invoke = invoke
+        self._usage_gate = usage_gate
+        self._runner = cli_runner
+
+    async def answer(
+        self, prompt: str, system_prompt: str, *, label: str,
+    ) -> Scored[PairwiseAnswer] | Unmeasured:
+        with tempfile.TemporaryDirectory(prefix='pairwise-judge-') as empty:
+            cwd = Path(empty)
+            try:
+                await init_empty_repo(cwd)
+            except RuntimeError as e:
+                logger.warning('%s: unmeasured, its empty repo could not be made: %s', label, e)
+                return Unmeasured(
+                    MeasurementStage.PAIRWISE_JUDGE, UnmeasuredCause.HARNESS_ERROR, exception_reason(e), cost_usd=0.0,
+                )
+            return await measured_call(
+                self._invoke or invoke_agent,
+                _parse_pairwise_answer,
+                stage=MeasurementStage.PAIRWISE_JUDGE,
+                backend='codex',
+                usage_gate=self._usage_gate,
+                label=label,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                cwd=cwd,
+                model=self._model,
+                effort=self._effort,
+                max_budget_usd=self._max_budget_usd,
+                timeout_seconds=self._timeout_seconds,
+                allowed_tools=list(CODEX_JUDGE_TOOLS),
+                runner=self._runner,
+                codex_auth=CodexAuth.CHATGPT_LOGIN,
+            )
 
 
 async def run_judge(
@@ -127,113 +347,39 @@ async def run_judge(
     diff_b = result_b.get('diff') or await get_diff(
         Path(result_b['worktree_path']), base,
     )
-
+    case = PairwiseCase(
+        task_name=str(task.get('name', task.get('id', 'unknown'))),
+        task_description=task.get('task_definition', {}).get('description', ''),
+        diff_a=strip_metadata(diff_a),
+        diff_b=strip_metadata(diff_b),
+    )
     # Randomize assignment to prevent position bias
     swapped = random.random() > 0.5
     if swapped:
-        diff_a, diff_b = diff_b, diff_a
-
-    # Strip identifying metadata
-    diff_a = _strip_metadata(diff_a)
-    diff_b = _strip_metadata(diff_b)
-
-    task_name = task.get('name', task.get('id', 'unknown'))
-    task_desc = task.get('task_definition', {}).get('description', '')
-
-    prompt = f"""You are evaluating two implementations of the same task.
-
-Task: {task_name}
-Task description: {task_desc}
-
-## Agent A's implementation
-```diff
-{diff_a}
-```
-
-## Agent B's implementation
-```diff
-{diff_b}
-```
-
-Compare these implementations on:
-1. **Correctness**: Does it solve the task completely and correctly?
-2. **Code quality**: Readability, idiom, minimal unnecessary changes
-3. **Test quality**: Meaningful assertions, edge cases, good coverage
-4. **Design coherence**: Fits existing codebase patterns and conventions
-
-Output JSON: {{"winner": "A" or "B" or "tie", "confidence": 0.0-1.0, "reasoning": "..."}}"""
+        case = case.swapped()
 
     task_id = task.get('id', 'unknown')
     config_a = result_a['config_name']
     config_b = result_b['config_name']
-    outcome = await measured_call(
-        invoke_agent,
-        functools.partial(
-            _parse_pairwise_verdict,
-            task_id=task_id, config_a=config_a, config_b=config_b, swapped=swapped,
-        ),
-        stage=MeasurementStage.PAIRWISE_JUDGE,
-        backend='claude',
+    outcome = await ClaudeJudge(model='opus', effort='max').answer(
+        pairwise_prompt(case, ELO_BRIEF),
+        ELO_BRIEF.system_prompt,
         label=f'Pairwise judge {task_id}: {config_a} vs {config_b}',
-        prompt=prompt,
-        system_prompt='You are an expert code reviewer performing blinded pairwise comparison. Be precise and fair.',
-        cwd=Path('/tmp'),
-        model='opus',
-        effort='max',
-        max_budget_usd=5.0,
-        output_schema=JUDGE_SCHEMA,
-        # The judge needs no MCP: it answers through output_schema. The truthy
-        # zero-server config is what makes the strict flag bite (task 4757);
-        # mcp_config=None would leave the cwd's ambient .mcp.json merged.
-        mcp_config=no_mcp_servers_config(),
-        strict_mcp_config=True,
     )
     if isinstance(outcome, Unmeasured):
         return JudgeVerdict(
             task_id, config_a, config_b, winner=None, confidence=0.0, reasoning='',
             unmeasured=outcome,
         )
-    return outcome.value
-
-
-def _parse_pairwise_verdict(
-    result: AgentResult, *, task_id: str, config_a: str, config_b: str, swapped: bool,
-) -> JudgeVerdict:
-    """The judge's verdict for the configs as given, undoing the prompt's swap."""
-    payload = json_answer(result)
-    winner = parse_winner(payload)
+    answer = outcome.value
     return JudgeVerdict(
         task_id=task_id,
         config_a=config_a,
         config_b=config_b,
-        winner=_UNSWAPPED[winner] if swapped else winner,
-        confidence=parse_confidence(payload),
-        reasoning=str(payload.get('reasoning', '')),
+        winner=_UNSWAPPED[answer.winner] if swapped else answer.winner,
+        confidence=answer.confidence,
+        reasoning=answer.reasoning,
     )
-
-
-async def run_tournament(
-    results: list[dict],
-    task: dict,
-    rounds_per_pair: int = 3,
-) -> list[JudgeVerdict]:
-    """Run all pairwise comparisons, N rounds each for consistency.
-
-    .. deprecated:: Use :func:`run_elo_tournament` for budget-efficient judging.
-    """
-    verdicts = []
-    pairs = list(combinations(results, 2))
-
-    for a, b in pairs:
-        for round_num in range(rounds_per_pair):
-            logger.info(
-                f'Judge: {a["config_name"]} vs {b["config_name"]} '
-                f'(round {round_num + 1}/{rounds_per_pair})'
-            )
-            v = await run_judge(a, b, task)
-            verdicts.append(v)
-
-    return verdicts
 
 
 @dataclass(frozen=True)
@@ -525,6 +671,8 @@ async def judge_plan_quality(
     reference_diff: str,
     task: dict,
     rubric: dict[str, Any] = PLAN_QUALITY_RUBRIC,
+    *,
+    usage_gate: UsageGate | None = None,
 ) -> Scored[PlanQualityVerdict] | Unmeasured:
     """LLM plan judge: score a produced *plan* against the real landed diff.
 
@@ -534,7 +682,9 @@ async def judge_plan_quality(
     (stage ``judge``) when the judge's call was refused or its answer was
     unparseable, null or non-finite; a finite out-of-range answer is clamped
     with a WARNING. ``cost_usd`` is the judge invocation's own spend on every
-    path that reached it. Rationale: docs/plan-scoring-and-judge.md.
+    path that reached it. A handed *usage_gate* gives the judge account
+    failover; a cap is waited out either way (:func:`measured_call`'s
+    contract). Rationale: docs/plan-scoring-and-judge.md.
     """
     # Name WHICH cell to go look at, whichever key the caller populated.
     cell = task.get('id') or task.get('name') or 'unknown'
@@ -565,6 +715,7 @@ async def judge_plan_quality(
         functools.partial(_parse_plan_verdict, cell=cell),
         stage=MeasurementStage.JUDGE,
         backend='claude',
+        usage_gate=usage_gate,
         label=f'Plan judge for {cell}',
         prompt=_plan_judge_prompt(plan, reference_diff, task, rubric),
         system_prompt=(
@@ -594,7 +745,7 @@ def _plan_judge_prompt(
     plan_json = json.dumps(plan, indent=2, default=str)
     # Strip identifying metadata from the landed diff (bias prevention), exactly
     # as run_judge does for the contender diffs.
-    clean_diff = _strip_metadata(reference_diff)
+    clean_diff = strip_metadata(reference_diff)
 
     return f"""You are evaluating the QUALITY of an implementation PLAN a \
 software architect produced for a task, BEFORE any code was written.

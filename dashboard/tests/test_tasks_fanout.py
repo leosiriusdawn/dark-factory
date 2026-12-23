@@ -8,12 +8,14 @@ per-root failure-streak isolation. The streak class also covers
 
 from __future__ import annotations
 
+import json
 import logging
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from _canned_mcp import canned_get_tasks_result
+from _dashboard_helpers import mcp_init_response, mcp_notify_response
 
 import dashboard.data.tasks as tasks_mod
 
@@ -35,15 +37,17 @@ class TestFanoutStreakIsolationAcrossProjectRoots:
     def _clean_state(self):
         """Give each test clean streak state.
 
-        Without reset_sessions an earlier test's open streak would silently
-        demote this test's expected opening WARNING to DEBUG — the exact
-        failure mode reset_failure_streaks was added for.
+        Without reset_failure_streaks an earlier test's open streak would
+        silently demote this test's expected opening WARNING to DEBUG.
         """
-        from dashboard.data.memory import reset_sessions
+        from dashboard.data.mcp_client import reset_sessions
+        from dashboard.data.mcp_fanout import reset_failure_streaks
 
         reset_sessions()
+        reset_failure_streaks()
         yield
         reset_sessions()
+        reset_failure_streaks()
 
     @staticmethod
     def _per_root_side_effect(root_a: str, payload: dict):
@@ -102,7 +106,7 @@ class TestFanoutStreakIsolationAcrossProjectRoots:
     async def test_fetch_statuses_broken_root_warns_once_across_poll_cycles(
         self, dummy_client, dummy_config, tmp_path, caplog
     ):
-        """Same contract for the burndown collector's fetch_statuses path."""
+        """Same contract for fetch_statuses' fan-out, the snapshot unit's referenced read."""
         from dashboard.data.tasks import fetch_statuses
 
         root_a = str(tmp_path / 'proj-a')
@@ -119,8 +123,8 @@ class TestFanoutStreakIsolationAcrossProjectRoots:
         with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'), \
                 patch('dashboard.data.tasks.mcp_tool_call', new=mock_mcp):
             for _ in range(3):
-                a_result = await fetch_statuses(dummy_client, dummy_config, root_a)
-                b_result = await fetch_statuses(dummy_client, dummy_config, root_b)
+                a_result = await fetch_statuses(dummy_client, dummy_config, root_a, ids=(1, 2))
+                b_result = await fetch_statuses(dummy_client, dummy_config, root_b, ids=(1, 2))
 
         assert a_result.get('offline') is True, 'root A must be failing'
         assert b_result == {1: 'done', 2: 'pending'}, 'root B must be healthy'
@@ -147,11 +151,14 @@ class TestFanoutCore:
 
     @pytest.fixture(autouse=True)
     def _clean_streaks(self):
-        from dashboard.data.memory import reset_sessions
+        from dashboard.data.mcp_client import reset_sessions
+        from dashboard.data.mcp_fanout import reset_failure_streaks
 
         reset_sessions()
+        reset_failure_streaks()
         yield
         reset_sessions()
+        reset_failure_streaks()
 
     async def test_urls_are_tried_once_each_in_config_order(
         self, dummy_client, two_url_config
@@ -256,6 +263,34 @@ class TestFanoutCore:
         assert any(m.startswith('fetch_tasks[labelled]') for m in warnings), warnings
         assert any(m.startswith('fetch_task_page[labelled]') for m in warnings), warnings
 
+    async def test_an_is_error_reply_is_the_offline_marker_not_an_empty_tree(
+        self, dummy_config
+    ):
+        """A get_tasks answered with ``isError`` is an outage, not an empty Tasks panel.
+
+        Driven over a real MockTransport so the reply passes through
+        ``mcp_tool_call``'s decoder (task 6722, B9).
+        """
+        def server(request: httpx.Request) -> httpx.Response:
+            message = json.loads(request.content)
+            if message['method'] == 'initialize':
+                return mcp_init_response(message['id'])
+            if 'id' not in message:
+                return mcp_notify_response()
+            return httpx.Response(200, json={
+                'jsonrpc': '2.0', 'id': message['id'],
+                'result': {
+                    'content': [{'type': 'text', 'text': "Error calling tool 'get_tasks': boom"}],
+                    'isError': True,
+                },
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+            result = await tasks_mod.fetch_tasks(client, dummy_config, '/proj/is-error')
+
+        assert isinstance(result, dict) and result.get('offline') is True, result
+        assert 'McpReplyError' in result['error'], result
+
 
 # ---------------------------------------------------------------------------
 # TestEveryReadIsLive — PRD decision 20: one cache per datum, owned by the
@@ -266,7 +301,7 @@ class TestFanoutCore:
 class TestEveryReadIsLive:
     """Every task read reaches the substrate on every call.
 
-    The snapshot unit (``task_snapshot.SNAPSHOT_TTL_SECONDS``) is the one cache
+    The snapshot unit (``ttl_cache.py::TASK_SNAPSHOT_POLICY``) is the one cache
     a task datum has. A TTL under it would let a read answer with rows older
     than the ``as_of`` the unit stamps on them, and a retry-suppression window
     under it would hide a recovery the unit is about to ask for.

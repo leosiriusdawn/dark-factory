@@ -24,9 +24,14 @@ import pytest
 # checkout.
 import sweep_toolcall_markup as markup_sweep
 import sweep_uuid_prefixes as sweep
+from shared.mcp_session import MCP_PROTOCOL_VERSION, McpCallError, McpFailureKind
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_mcp_stub import StubMcpServer
 from shared.uuid_prefix import PrefixToken
 from shared.uuid_prefix_guard import Candidate, Resolution, ResolverUnavailable
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 UNIQUE = 'bff81530'
 FULL = 'bff81530-70e5-4ab6-939e-507299d1bcd2'
@@ -650,8 +655,8 @@ class FakeTaskServer:
     """The ``update_task`` half of fused-memory, applied to the seeded sqlite file.
 
     *replies* answers a task id with a canned reply and writes nothing.
-    *errors* raises for a task id, the way the client does on a reply it
-    cannot read. *side_effects* runs one extra statement inside a task's
+    *errors* raises for a task id, the way ``McpToolSession`` raises
+    ``McpCallError`` for a call that carries no reply. *side_effects* runs one extra statement inside a task's
     write, standing in for a concurrent writer.
     """
 
@@ -673,7 +678,7 @@ class FakeTaskServer:
     async def __aexit__(self, *exc):
         return None
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         assert name == 'update_task'
         self.calls.append(dict(arguments))
         task_id = arguments['id']
@@ -796,7 +801,9 @@ class TestTasksLane:
 
     def test_a_reply_that_is_not_json_is_a_failure_and_the_lane_continues(self, task_root):
         root, db = task_root
-        html_page = json.JSONDecodeError('Expecting value', '<html>proxy error</html>', 0)
+        html_page = McpCallError(
+            McpFailureKind.UNDECODABLE, 'MCP tools/call answer could not be decoded: <html>proxy error</html>',
+        )
         server = FakeTaskServer(db, errors={'4': html_page})
 
         reports, _ = run_tasks(root, server, apply=True)
@@ -805,7 +812,7 @@ class TestTasksLane:
         assert [(f.key, f.reason) for f in report.failures] == [
             ('master#4', markup_sweep.REASON_WRITE_FAILED)
         ]
-        assert 'JSONDecodeError' in report.failures[0].error
+        assert 'could not be decoded' in report.failures[0].error
         assert stored_task(db, 5)['details'] == f'cites {FULL}'
         assert report.expanded == 3
         assert sweep.exit_code(reports) == markup_sweep.EXIT_WRITE_FAILED
@@ -982,29 +989,35 @@ FAILURES = sweep.Mem0Failures(
 )
 
 
-def service_corpus(service):
-    return sweep.ServiceMem0Corpus(service, FAILURES)
+def service_corpus(service, mem0):
+    return sweep.ServiceMem0Corpus(service, mem0, FAILURES)
 
 
-class FakeMemoryService:
-    """The slice of ``MemoryService`` the production adapter touches."""
+class FakeMem0:
+    """The slice of ``Mem0Backend`` the production adapter touches: the raw-point scroll."""
 
-    def __init__(self, points, *, update_error=None, scroll_error=None, read_error=None):
+    def __init__(self, points, *, scroll_error=None):
         self.points = points
-        self.update_error = update_error
         self.scroll_error = scroll_error
-        self.read_error = read_error
-        self.config = SimpleNamespace(mem0=SimpleNamespace(collection_prefix='fused'))
-        self.mem0 = SimpleNamespace(scroll_collection_pages=self._scroll)
         self.scrolls: list[tuple[str, dict]] = []
-        self.updates: list[dict] = []
 
-    async def _scroll(self, collection, **options):
+    async def scroll_collection_pages(self, collection, **options):
         self.scrolls.append((collection, options))
         if self.scroll_error is not None:
             raise self.scroll_error
         for point in self.points:
             yield point
+
+
+class FakeMemoryService:
+    """The slice of ``MemoryService`` the production adapter touches."""
+
+    def __init__(self, points, *, update_error=None, read_error=None):
+        self.points = points
+        self.update_error = update_error
+        self.read_error = read_error
+        self.config = SimpleNamespace(mem0=SimpleNamespace(collection_prefix='fused'))
+        self.updates: list[dict] = []
 
     async def get_memory_by_id(self, *, project_id, memory_id):
         if self.read_error is not None:
@@ -1031,19 +1044,19 @@ def service_points():
 
 class TestServiceMem0Corpus:
     def test_bodies_scroll_the_project_collection_and_skip_non_text(self):
-        service = FakeMemoryService(service_points())
-        corpus = service_corpus(service)
+        mem0 = FakeMem0(service_points())
+        corpus = service_corpus(FakeMemoryService(service_points()), mem0)
 
         async def collect():
             return [item async for item in corpus.bodies(PROJECT)]
 
         assert asyncio.run(collect()) == [(FULL_OTHER, f'cites {UNIQUE}')]
-        ((collection, options),) = service.scrolls
+        ((collection, options),) = mem0.scrolls
         assert collection == 'fused_proj_a'
         assert options['with_payload'] is True
 
     def test_read_body_reads_the_payload_data_or_none(self):
-        corpus = service_corpus(FakeMemoryService(service_points()))
+        corpus = service_corpus(FakeMemoryService(service_points()), FakeMem0(service_points()))
 
         assert asyncio.run(corpus.read_body(PROJECT, FULL_OTHER)) == f'cites {UNIQUE}'
         assert asyncio.run(corpus.read_body(PROJECT, FULL)) is None
@@ -1051,7 +1064,9 @@ class TestServiceMem0Corpus:
     def test_amend_body_is_a_content_only_same_id_amend(self):
         service = FakeMemoryService(service_points())
 
-        reply = asyncio.run(service_corpus(service).amend_body(PROJECT, FULL_OTHER, f'cites {FULL}'))
+        corpus = service_corpus(service, FakeMem0(service_points()))
+
+        reply = asyncio.run(corpus.amend_body(PROJECT, FULL_OTHER, f'cites {FULL}'))
 
         assert reply == {'status': 'updated', 'id': FULL_OTHER}
         assert service.updates == [
@@ -1076,7 +1091,7 @@ class TestServiceMem0Corpus:
     def test_a_backend_failure_on_write_is_a_lane_failure_not_a_crash(self, failing):
         service = FakeMemoryService(service_points(), **failing)
 
-        reports, _ = run_mem0(service_corpus(service), apply=True)
+        reports, _ = run_mem0(service_corpus(service, FakeMem0(service_points())), apply=True)
 
         (report,) = reports
         assert [(f.key, f.reason) for f in report.failures] == [
@@ -1099,22 +1114,23 @@ class TestServiceMem0Corpus:
         service = FakeMemoryService(service_points(), **failing)
 
         with pytest.raises(type(error)):
-            run_mem0(service_corpus(service), apply=True)
+            run_mem0(service_corpus(service, FakeMem0(service_points())), apply=True)
 
     def test_a_scroll_that_cannot_reach_the_store_aborts_the_lane(self):
-        service = FakeMemoryService(service_points(), scroll_error=ConnectionError('down'))
+        service = FakeMemoryService(service_points())
+        mem0 = FakeMem0(service_points(), scroll_error=ConnectionError('down'))
 
-        reports, _ = run_mem0(service_corpus(service), apply=True)
+        reports, _ = run_mem0(service_corpus(service, mem0), apply=True)
 
         assert reports[0].aborted == 'mem0'
         assert service.updates == []
         assert sweep.exit_code(reports) == sweep.EXIT_STORE_UNAVAILABLE
 
     def test_a_missing_collection_is_an_empty_corpus_not_an_outage(self, caplog):
-        service = FakeMemoryService(service_points(), scroll_error=MissingCollection('404'))
+        mem0 = FakeMem0(service_points(), scroll_error=MissingCollection('404'))
 
         with caplog.at_level('WARNING'):
-            reports, diffs = run_mem0(service_corpus(service), apply=False)
+            reports, diffs = run_mem0(service_corpus(FakeMemoryService(service_points()), mem0), apply=False)
 
         (report,) = reports
         assert (report.aborted, report.scanned, report.expandable) == (None, 0, 0)
@@ -1124,10 +1140,10 @@ class TestServiceMem0Corpus:
 
     def test_a_scroll_failure_outside_the_backend_is_a_traceback_not_an_outage(self):
         budget = RuntimeError('scroll page budget exhausted')
-        service = FakeMemoryService(service_points(), scroll_error=budget)
+        mem0 = FakeMem0(service_points(), scroll_error=budget)
 
         with pytest.raises(RuntimeError, match='page budget'):
-            run_mem0(service_corpus(service), apply=False)
+            run_mem0(service_corpus(FakeMemoryService(service_points()), mem0), apply=False)
 
 
 class TestLiveMem0Failures:
@@ -1291,3 +1307,14 @@ class TestMain:
 
         assert code == sweep.EXIT_STORE_UNAVAILABLE
         assert 'aborted: store=mem0' in capsys.readouterr().out.splitlines()
+
+
+async def test_the_live_task_client_handshakes_under_the_sweeps_own_name():
+    with StubMcpServer(stateful=False) as server:
+        async with sweep.open_live_task_client(server.url):
+            pass
+        initializes = [r.body for r in server.requests if r.body and r.body.get('method') == 'initialize']
+
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == 'sweep-uuid-prefixes'

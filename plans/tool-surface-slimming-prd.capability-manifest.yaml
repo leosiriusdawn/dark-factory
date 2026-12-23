@@ -1,0 +1,195 @@
+# Machine-readable twin of tool-surface-slimming-prd.capability-manifest.md
+prd: plans/tool-surface-slimming-prd.md
+schema_version: 1
+signal_leaves: ["θ"]
+tasks:
+  - label: "α"
+    task_id: 14134
+    title: "Tool-surface report script and failed-call baseline"
+    capabilities:
+      - name: "transcript-archive-layout-readable"
+        binding: "capability→producer (wired) — `grep:shared/src/shared/transcript_archive.py::durable_archive_path`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "substrate already on main; the report's own run over both roots proves it reads them"
+      - name: "tool-surface-report-script"
+        binding: "capability→producer (built here)"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          expect: present
+          paths: ["scripts/tool_surface_report.py"]
+      - name: "failed-call-baseline-committed"
+        binding: "capability→producer (built here)"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          expect: present
+          paths: ["plans/tool-surface-slimming-2026-12-15/baseline.json"]
+  - label: "β"
+    task_id: 14135
+    title: "Uncalled built-ins denied at the invoke_agent choke point; watcher, investigator, adjudicator"
+    capabilities:
+      - name: "invoke-agent-appends-uncalled-builtins"
+        binding: "capability→producer (built here); consumer entry `grep:orchestrator/src/orchestrator/agents/invoke.py::invoke_agent`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "UNCALLED_BUILTIN_TOOLS"
+          paths: ["orchestrator/src/orchestrator/agents/invoke.py"]
+          expect: present
+      - name: "shared-uncalled-builtins-module"
+        binding: "capability→producer (built here)"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          expect: present
+          paths: ["shared/src/shared/uncalled_builtins.py"]
+      - name: "watcher-loses-agent-tool"
+        binding: "`grep:orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS` holds the Task grant today"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^    'Task',"
+          paths: ["orchestrator/src/orchestrator/harness.py"]
+          expect: absent
+      - name: "adjudicator-no-tool-judge-shape"
+        binding: "`grep:shared/src/shared/cli_invoke.py::build_claude_argv` turns a schema plus a '*' deny into --tools ''; role at `grep:orchestrator/src/orchestrator/agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "'\\*'"
+          paths: ["orchestrator/src/orchestrator/agents/resettled_adjudicator.py"]
+          expect: present
+  - label: "γ"
+    task_id: 14137
+    title: "Per-role fused-memory/escalation tool lists from a checked catalogue"
+    capabilities:
+      - name: "server-factories-buildable-in-process"
+        binding: "`grep:fused-memory/src/fused_memory/server/tools.py::create_mcp_server` and `grep:escalation/src/escalation/server.py::create_server`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "substrate already on main; γ's completeness test exercises both factories"
+      - name: "mcp-tool-catalogue-module"
+        binding: "capability→producer (built here); consumer `grep:orchestrator/src/orchestrator/agents/roles.py::AgentRole`"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          expect: present
+          paths: ["shared/src/shared/mcp_tool_catalogue.py"]
+      - name: "operator-only-with-reasons"
+        binding: "capability→producer (built here)"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "OPERATOR_ONLY"
+          paths: ["shared/src/shared/"]
+          expect: present
+  - label: "δ"
+    task_id: 14136
+    title: "Seat definitions deny unused tools; Workflow seats spawn through them; playwright out of .mcp.json"
+    capabilities:
+      - name: "agent-definition-frontmatter-deny"
+        binding: "CLI 2.1.347 probe at decompose 2026-12-15 (PRD §7); seat files `grep:skills/team/agents/team-high.md`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "disallowedTools"
+          paths: ["skills/team/agents/"]
+          expect: present
+      - name: "workflow-seats-name-agent-type"
+        binding: "capability→producer (built here); skill text `grep:skills/team/SKILL.md`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agentType"
+          paths: ["skills/team/SKILL.md"]
+          expect: present
+      - name: "playwright-not-project-scoped"
+        binding: "`grep:.mcp.json` lists playwright today"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "playwright"
+          paths: [".mcp.json"]
+          expect: absent
+  - label: "ε"
+    task_id: 14139
+    title: "Fused-memory agent-facing tool descriptions, instruction trim, description size ratchet"
+    capabilities:
+      - name: "fastmcp-description-kwarg"
+        binding: "`grep:fused-memory/src/fused_memory/server/tools.py::create_mcp_server` registers tools with mcp.server.fastmcp, whose tool decorator takes description="
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "@mcp\\.tool\\([^)]*description="
+          paths: ["fused-memory/src/fused_memory/server/tools.py"]
+          expect: present
+      - name: "instructions-trimmed"
+        binding: "`grep:fused-memory/src/fused_memory/server/tools.py::FUSED_MEMORY_INSTRUCTIONS`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "size target is read from a live tools/list after restart, not greppable"
+      - name: "description-budget-ratchet"
+        binding: "capability→producer (built here)"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          expect: present
+          paths: ["shared/src/shared/tool_description_budget.py"]
+  - label: "ζ"
+    task_id: 14140
+    title: "Escalation agent-facing tool descriptions and instruction trim"
+    capabilities:
+      - name: "fastmcp-description-kwarg-escalation"
+        binding: "`grep:escalation/src/escalation/server.py::create_server` registers tools with fastmcp, whose tool decorator takes description=; instructions at `grep:escalation/src/escalation/server_instructions.py::ESCALATION_SERVER_INSTRUCTIONS`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "@mcp\\.tool\\([^)]*description="
+          paths: ["escalation/src/escalation/server.py"]
+          expect: present
+      - name: "ratchet-reused"
+        binding: "producer:task-ε upstream (shared/src/shared/tool_description_budget.py)"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "ζ's ratchet test passing is its own evidence"
+  - label: "η"
+    task_id: 14138
+    title: "Recon stages deny Read/Grep/Glob and drop the escalation server in Stages 1 and 3"
+    capabilities:
+      - name: "stage-deny-lists"
+        binding: "`grep:fused-memory/src/fused_memory/reconciliation/cli_stage_runner.py::DISALLOW_BUILTIN`; shared constant producer:task-β upstream"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "'Grep'"
+          paths: ["fused-memory/src/fused_memory/reconciliation/cli_stage_runner.py"]
+          expect: present
+      - name: "stage-mcp-config-without-escalation"
+        binding: "`grep:fused-memory/src/fused_memory/reconciliation/stages/base.py::BaseStage._build_mcp_config`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "per-stage server presence is asserted by η's test_stages.py change"
+  - label: "θ"
+    task_id: 14141
+    title: "Gate: one-week before/after tool-surface comparison"
+    capabilities:
+      - name: "all-levers-landed"
+        binding: "producer:task-α, task-β, task-γ, task-δ, task-ε, task-ζ, task-η upstream"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "dependency edges gate dispatch"
+      - name: "gate-result-written"
+        binding: "capability→producer (built here)"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          expect: present
+          paths: ["plans/tool-surface-slimming-2026-12-15/gate-result.md"]

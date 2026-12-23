@@ -16,8 +16,11 @@ import pathlib
 import re
 
 import gen_dashboard_task_vocab
+import pytest
 from dashboard.data import census
 from shared.task_statuses import TaskStatus
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 

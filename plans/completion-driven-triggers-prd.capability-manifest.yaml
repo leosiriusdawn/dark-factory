@@ -110,14 +110,14 @@ tasks:
       expect: present
   - name: predicate-rearmed-event
     binding: capability→producer — producer:β adds EventType.predicate_rearmed and
-      predicate_recheck_stalled to orchestrator/src/orchestrator/event_store.py::EventType;
+      predicate_recheck_stalled to shared/src/shared/run_events.py::EventType;
       emitted through scheduler.event_store
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: predicate_rearmed
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
   - name: stall-cap-config-green-tier
     binding: capability→producer — producer:β; no deterministic sub-config exists
@@ -287,8 +287,8 @@ tasks:
     binding: producer:task-metadata-lookup L1 upstream for find_tasks_by_metadata
       (row shape task_id, status, priority, plus matched_value only with include_value=True;
       has_more paging with offset += returned under RESULT_BYTE_BUDGET; tasks_with_key
-      — lookup PRD amended 2026-10-05); transport scripts/legibility/census_trigger.py::post_mcp_tool_call
-      present on main
+      — lookup PRD amended 2026-10-05); transport shared/src/shared/mcp_session.py::SyncMcpSession
+      present on main (amended, task 8936 — task 6747 deleted census_trigger's post_mcp_tool_call)
     verdict: PASS
     delivered_check:
       kind: grep

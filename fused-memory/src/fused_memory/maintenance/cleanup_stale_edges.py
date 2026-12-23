@@ -1,11 +1,15 @@
-"""Maintenance utility for deleting stale Graphiti edges via FalkorDB temporal-range query."""
+"""Maintenance utility for deleting stale Graphiti edges via FalkorDB temporal-range query.
+
+The read is the graph backend's; the delete is MemoryService.remove_edges, so
+every removal is one journaled ``remove_edges`` row carrying the reason.
+"""
 from __future__ import annotations
 
 import asyncio
 import logging
 from dataclasses import dataclass, field
 
-from fused_memory.maintenance._utils import maintenance_service
+from fused_memory.maintenance._utils import MaintenanceStores, maintenance_stores
 
 logger = logging.getLogger(__name__)
 
@@ -38,12 +42,15 @@ class CleanupManager:
     """Finds and deletes stale Graphiti edges using temporal-range Cypher queries.
 
     Args:
-        backend: A GraphitiBackend instance (must be initialized before use).
+        stores: The opened stores of one operator run. Its graph backend is
+            read for the stale edges, and its service, built over that same
+            backend, deletes them through its journaled remove_edges.
     """
 
-    def __init__(self, backend, group_id: str = 'dark_factory') -> None:
-        self.backend = backend
+    def __init__(self, stores: MaintenanceStores, group_id: str = 'dark_factory') -> None:
+        self.backend = stores.graphiti
         self.group_id = group_id
+        self.memory_service = stores.service
 
     async def find_stale_edges(self, start: str, end: str) -> list[dict]:
         """Return edges whose valid_at falls within [start, end].
@@ -111,10 +118,11 @@ class CleanupManager:
             logger.info('No stale edges found; nothing to delete.')
             return result
 
-        uuids = [e['uuid'] for e in edges]
-        deleted = await self.backend.bulk_remove_edges(uuids, group_id=self.group_id)
-        result.edges_deleted = deleted
-        logger.info(f'Deleted {deleted} edge(s)')
+        removal = await self.memory_service.remove_edges(
+            (e['uuid'] for e in edges), project_id=self.group_id, reason='cleanup_stale_edges',
+        )
+        result.edges_deleted = removal.removed
+        logger.info(f'Deleted {removal.removed} edge(s)')
         return result
 
 
@@ -128,8 +136,8 @@ async def run_cleanup(
 
     This is the CLI-callable entrypoint.  It:
     1. Loads FusedMemoryConfig (honouring CONFIG_PATH env var or config_path arg).
-    2. Creates and initialises a MemoryService (which owns GraphitiBackend).
-    3. Creates a CleanupManager and runs cleanup().
+    2. Opens the stores through maintenance_stores.
+    3. Creates a CleanupManager over the stores and runs cleanup().
     4. Closes all resources in a finally block.
 
     Args:
@@ -142,8 +150,8 @@ async def run_cleanup(
     Returns:
         CleanupResult with edges_found, edges_deleted, and edge_details.
     """
-    async with maintenance_service(config_path) as (config, service):
-        manager = CleanupManager(backend=service.graphiti)
+    async with maintenance_stores(config_path) as stores:
+        manager = CleanupManager(stores)
         result = await manager.cleanup(start=start, end=end, dry_run=dry_run)
         logger.info(
             f'run_cleanup complete: found={result.edges_found}, '

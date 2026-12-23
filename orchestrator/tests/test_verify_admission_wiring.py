@@ -21,6 +21,7 @@ import contextlib
 import hashlib
 import os
 import shlex
+import time
 from unittest.mock import patch
 
 import pytest
@@ -32,8 +33,22 @@ from _orch_helpers import (
     admission_module_config,
 )
 
+from orchestrator import verify_command_resources
 from orchestrator.config import OrchestratorConfig
+from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
 from orchestrator.verify import run_verification
+from orchestrator.verify_admission_record import AdmissionLeg
+from orchestrator.verify_cmd import parse_config_command, render, with_defect_plugin
+
+pytestmark = pytest.mark.medium
+
+#: The configured test command as the test leg runs it: the default defect
+#: mode (shadow) adds ``-p _df_defect_plugin``.
+INJECTED_TEST_CMD = render(with_defect_plugin(parse_config_command(ADMISSION_TEST_CMD)))
+
+#: A test command `segment_chained_test` splits into two segments, each of
+#: which the test leg runs under its own capture directory.
+CHAINED_TEST_CMD = 'pytest tests/a && pytest tests/b'
 
 
 class TestVerifyAdmissionAcquireWiring:
@@ -83,6 +98,114 @@ class TestVerifyAdmissionAcquireWiring:
 
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("code_default_config")
+    @pytest.mark.parametrize('segmented', [False, True], ids=['unsegmented', 'segmented'])
+    async def test_the_slot_is_released_before_the_test_legs_capture_directory_is_removed(
+        self, tmp_path, segmented,
+    ):
+        test_capture_dirs: list = []
+        at_release: list = []
+
+        @contextlib.contextmanager
+        def fake_acquire(role, *, slots_dir, n, wait=True):
+            try:
+                yield True
+            finally:
+                at_release.append([d.exists() for d in test_capture_dirs])
+
+        async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+            if admission_leg_for_cmd(cmd) == 'test':
+                assert kwargs['capture'].directory is not None, 'no capture directory was allocated'
+                test_capture_dirs.append(kwargs['capture'].directory)
+            return 0, '', False
+
+        config = OrchestratorConfig(
+            verify_admission_slots_dir=str(tmp_path / 'slots'),
+            verify_admission_task_slots=1,
+        )
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+
+        with patch('orchestrator.verify.acquire_task_slot', side_effect=fake_acquire), \
+                patch('orchestrator.verify._run_cmd', side_effect=spy_run_cmd):
+            await run_verification(
+                worktree=worktree,
+                config=config,
+                module_config=admission_module_config(
+                    test_command=CHAINED_TEST_CMD if segmented else ADMISSION_TEST_CMD,
+                ),
+                role='task',
+                attempt_id=None,
+                segment_chained_test=segmented,
+            )
+
+        assert len(test_capture_dirs) == (2 if segmented else 1), test_capture_dirs
+        assert at_release == [[True] * len(test_capture_dirs)], (
+            'the admission slot must be released before the leg\'s capture teardown, whose '
+            '`rm -rf` child (verify_command_resources.py::allocate_command_capture -> '
+            f'tree_removal.py::remove_tree) is not the command\'s; got {at_release!r}'
+        )
+        assert not any(d.exists() for d in test_capture_dirs), (
+            'the test leg\'s capture directory must be removed once run_verification returns'
+        )
+
+    @pytest.mark.real_verify_admission
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("code_default_config")
+    async def test_the_recorded_hold_ends_before_the_capture_removal_begins(self, tmp_path):
+        """`AdmissionLeg.held_secs` (released - granted) must describe the slot
+        hold alone, so the release is stamped before the capture teardown's
+        `rm -rf` spawn starts. Compares two monotonic stamps for order only.
+        """
+        released_at: list[float] = []
+        removal_started_at: list[float] = []
+        real_of = AdmissionLeg.of
+        real_remove_tree = verify_command_resources.remove_tree
+
+        def spy_of(grant, **kwargs):
+            leg = real_of(grant, **kwargs)
+            released_at.append(grant.granted + leg.held_secs)
+            return leg
+
+        async def spy_remove_tree(*args, **kwargs):
+            removal_started_at.append(time.monotonic())
+            return await real_remove_tree(*args, **kwargs)
+
+        @contextlib.contextmanager
+        def fake_acquire(role, *, slots_dir, n, wait=True):
+            yield True
+
+        async def instant_success(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+            return 0, '', False
+
+        config = OrchestratorConfig(
+            verify_admission_slots_dir=str(tmp_path / 'slots'),
+            verify_admission_task_slots=1,
+        )
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+
+        with patch('orchestrator.verify.acquire_task_slot', side_effect=fake_acquire), \
+                patch('orchestrator.verify._run_cmd', side_effect=instant_success), \
+                patch.object(AdmissionLeg, 'of', side_effect=spy_of), \
+                patch.object(verify_command_resources, 'remove_tree', side_effect=spy_remove_tree):
+            await run_verification(
+                worktree=worktree,
+                config=config,
+                module_config=admission_module_config(lint_command=None, type_check_command=None),
+                role='task',
+                attempt_id=None,
+            )
+
+        assert len(released_at) == 1, released_at
+        assert removal_started_at, 'the test leg removed no capture directory'
+        assert released_at[0] <= min(removal_started_at), (
+            'held_secs must end at the slot release, before the capture teardown\'s '
+            f'`rm -rf` spawn; release at {released_at}, removals began at {removal_started_at}'
+        )
+
+    @pytest.mark.real_verify_admission
+    @pytest.mark.asyncio
     async def test_disabled_no_acquire_no_dir_byte_identical_cmd(self, tmp_path):
         captured_cmds: list[str] = []
 
@@ -95,6 +218,7 @@ class TestVerifyAdmissionAcquireWiring:
             verify_admission_enabled=False,
             verify_admission_slots_dir=str(slots_dir),
             verify_admission_task_slots=1,
+            defect_tests=DefectTestsConfig(mode=DefectTestsMode.OFF),
         )
         worktree = tmp_path / 'wt'
         worktree.mkdir()
@@ -189,7 +313,7 @@ class TestVerifyAdmissionAcquireWiring:
         )
         # The slot ACQUIRE fails open (no flock held), but the nice-prefix wrap is
         # independent of acquisition and still applies to the test leg.
-        assert run_cmd_calls[0] == 'nice -n 15 ionice -c2 -n7 /bin/bash -c ' + shlex.quote(ADMISSION_TEST_CMD)
+        assert run_cmd_calls[0] == 'nice -n 15 ionice -c2 -n7 /bin/bash -c ' + shlex.quote(INJECTED_TEST_CMD)
         assert run_cmd_calls[1] == ADMISSION_LINT_CMD
         assert run_cmd_calls[2] == ADMISSION_TYPE_CMD
 
@@ -318,7 +442,7 @@ class TestNicePrefixIntegration:
                 attempt_id=None,
             )
 
-        assert captured_cmds[0] == 'nice -n 15 ionice -c2 -n7 /bin/bash -c ' + shlex.quote(ADMISSION_TEST_CMD)
+        assert captured_cmds[0] == 'nice -n 15 ionice -c2 -n7 /bin/bash -c ' + shlex.quote(INJECTED_TEST_CMD)
         assert captured_cmds[1] == ADMISSION_LINT_CMD, 'lint leg must not be niced'
         assert captured_cmds[2] == ADMISSION_TYPE_CMD, 'type leg must not be niced'
 
@@ -336,6 +460,7 @@ class TestNicePrefixIntegration:
         config = OrchestratorConfig(
             verify_admission_slots_dir=str(slots_dir),
             verify_admission_task_slots=1,
+            merge_verify_breadth='scoped',
         )
         worktree = tmp_path / 'wt'
         worktree.mkdir()
@@ -349,7 +474,7 @@ class TestNicePrefixIntegration:
                 attempt_id=None,
             )
 
-        assert captured_cmds[0] == 'nice -n 5 /bin/bash -c ' + shlex.quote(ADMISSION_TEST_CMD)
+        assert captured_cmds[0] == 'nice -n 5 /bin/bash -c ' + shlex.quote(INJECTED_TEST_CMD)
         assert captured_cmds[1] == ADMISSION_LINT_CMD, 'lint leg must not be niced'
         assert captured_cmds[2] == ADMISSION_TYPE_CMD, 'type leg must not be niced'
 
@@ -367,6 +492,7 @@ class TestNicePrefixIntegration:
             verify_admission_enabled=False,
             verify_admission_slots_dir=str(slots_dir),
             verify_admission_task_slots=1,
+            defect_tests=DefectTestsConfig(mode=DefectTestsMode.OFF),
         )
         worktree = tmp_path / 'wt'
         worktree.mkdir()
@@ -490,7 +616,7 @@ class TestBackgroundRoleWiring:
             f'Expected the background role to acquire a slot before the test leg runs; '
             f'got events={events!r}'
         )
-        assert captured_cmds[0] == 'nice -n 19 ionice -c3 /bin/bash -c ' + shlex.quote(ADMISSION_TEST_CMD), (
+        assert captured_cmds[0] == 'nice -n 19 ionice -c3 /bin/bash -c ' + shlex.quote(INJECTED_TEST_CMD), (
             f'Expected the test leg to be wrapped with the background nice-19/ionice-idle '
             f'tier; got {captured_cmds[0]!r}'
         )

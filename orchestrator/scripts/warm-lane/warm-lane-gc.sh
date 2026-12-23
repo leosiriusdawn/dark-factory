@@ -48,10 +48,18 @@
 #                          Explicit --worktrees-dir / --base-target override the derived
 #                          defaults, so all existing callers that pass both explicit
 #                          flags are unchanged.
+#                          Default: $REIFY_WARM_LANE_WORKTREES, else
+#                          $REIFY_WARM_LANE_MOUNT/worktrees (reify task 8635).
+#                          DESTRUCTIVE AMBIENT DEFAULT: with REIFY_WARM_LANE_WORKTREES
+#                          or REIFY_WARM_LANE_MOUNT exported (provision-warm-lane-fs.sh
+#                          instructs the latter), `reclaim` without --mount reclaims
+#                          that live pool instead of exiting 2. The env default never
+#                          fills HALF of the explicit pair: an explicit --worktrees-dir
+#                          or --base-target flag switches it off (README "Delta 21").
 #   --worktrees-dir DIR    Directory holding lane/worktree entries.
-#                          Required unless --mount is given (or env override set).
+#                          Required unless --mount (or its env default) is given.
 #   --base-target SYMLINK  Symlink at <base>/target → <base>/target.gen.N.
-#                          Required unless --mount is given (or env override set).
+#                          Required unless --mount (or its env default) is given.
 #                          Resolved to its concrete .gen.N dir per lane,
 #                          immediately before each α reseed.
 #   --main-ref REF         Git ref for "main" branch (default: main).
@@ -130,16 +138,21 @@
 #   0  — Completed sweep (best-effort; per-candidate failures warn + continue).
 #   1  — Runtime error: could not resolve required argument (e.g. base-target symlink).
 #   2  — Usage/WIRING error: unknown flag, missing subcommand, missing required
-#        option, or a missing sibling library (scripts/lib_live_refs.sh,
-#        scripts/lib_lane_state.sh, scripts/lib_lane_seed.sh). The library
-#        case is a wiring error, not a
+#        option, a retired worktrees env name set (any name in
+#        WARM_LANE_WORKTREES_RETIRED, scripts/lib_warm_lane_worktrees.sh), or a
+#        missing sibling library
+#        (scripts/lib_live_refs.sh, scripts/lib_lane_state.sh,
+#        scripts/lib_lane_seed.sh, scripts/lib_warm_lane_worktrees.sh). The
+#        library case is a wiring error, not a
 #        runtime one: nothing about the
 #        invocation could have avoided it and no retry will fix it — the
 #        deployment is incomplete. Same class as an unknown flag, hence 2.
 #
 # Env knobs (all overridable by flags):
-#   REIFY_WARM_LANE_GC_MOUNT            — default --mount (worktree_base)
-#   REIFY_WARM_LANE_GC_WORKTREES_DIR    — default --worktrees-dir
+#   REIFY_WARM_LANE_WORKTREES           — default --mount (the worktrees dir;
+#                                         else $REIFY_WARM_LANE_MOUNT/worktrees).
+#                                         Its retired aliases exit 2 (exit codes
+#                                         above).
 #   REIFY_WARM_LANE_GC_BASE_TARGET      — default --base-target
 #   REIFY_WARM_LANE_GC_MAIN_REF         — default --main-ref (default: main)
 #   REIFY_WARM_LANE_GC_LANE_GLOB        — default --lane-glob
@@ -233,7 +246,8 @@
 #     i.e. not pool lanes, so the orchestrator mints no LaneLifecycle record for
 #     them by construction. A read there would be dead code that returns
 #     `unknown` for every candidate while implying a coverage that does not
-#     exist. live_ref_present remains their liveness guard (Block Q pins it).
+#     exist. live_ref_present remains their liveness guard
+#     (test_warm_lane_gc.sh Block Q pins it).
 #   - Live-reference gate (task 5572, both passes): the inv.2 flock is held only
 #     across the ACQUIRE reseed, NOT across the consumer's long cargo verify
 #     build, so during that build the flock is FREE and always-reclaim would wipe
@@ -298,6 +312,12 @@
 #     pre-mark live entries was CONSIDERED and rejected: it costs one extra full
 #     scan and only breaks even once ≥2 entries are live at pass start, which a
 #     pool at rest never is.
+#     AMENDED by task 8089: the fd/cwd walk is narrowed and live_ref_present
+#     re-measured, superseding the per-call live_ref_present figures above
+#     (~1.9s; ~1.5s cwd/fd, ~0.38s maps), and so leaving the ~2-3 min pool
+#     figure, which scales with them, stale (not re-measured); current
+#     per-call figures: lib_live_refs.sh's MEASURED COST. The ~1ms record read
+#     and the ~18ms _is_reclaimable git pair are unaffected.
 #   - α reuse: the base symlink is resolved to its concrete gen PER LANE, and
 #     flock -s is held on that gen during that lane's α call (D8 reader-refcount
 #     seam; same contract as the acquire path). If no gen can be pinned the seed
@@ -347,8 +367,8 @@ source "$SCRIPT_DIR/lib_live_refs.sh"
 # incomplete, the same class as an unknown flag.
 #
 # Ordered AFTER the lib_live_refs.sh guard deliberately: a copy carrying neither
-# sibling must still report the live-refs one first, which is what Block A9's
-# asserted message pins.
+# sibling must still report the live-refs one first, which is what
+# test_warm_lane_gc.sh A9's asserted message pins.
 if [ ! -f "$SCRIPT_DIR/lib_lane_state.sh" ]; then
     echo "warm-lane-gc.sh: ERROR — scripts/lib_lane_state.sh not found next to warm-lane-gc.sh" >&2
     exit 2
@@ -358,13 +378,23 @@ source "$SCRIPT_DIR/lib_lane_state.sh"
 
 # The Pass-1 skip-unchanged predicate (lane_seed_unchanged), task 7859. Same
 # guard, same exit 2, for the same reason; ordered after the two above so each
-# missing sibling still names itself (Block A12).
+# missing sibling still names itself (test_warm_lane_gc_native.sh A12).
 if [ ! -f "$SCRIPT_DIR/lib_lane_seed.sh" ]; then
     echo "warm-lane-gc.sh: ERROR — scripts/lib_lane_seed.sh not found next to warm-lane-gc.sh" >&2
     exit 2
 fi
 # shellcheck source=scripts/lib_lane_seed.sh
 source "$SCRIPT_DIR/lib_lane_seed.sh"
+
+# The worktrees-dir input contract (env default, the retired alias names), task
+# 14277. Same guard, same exit 2; ordered after the three above so each missing
+# sibling still names itself (test_warm_lane_gc.sh A13).
+if [ ! -f "$SCRIPT_DIR/lib_warm_lane_worktrees.sh" ]; then
+    echo "warm-lane-gc.sh: ERROR — scripts/lib_warm_lane_worktrees.sh not found next to warm-lane-gc.sh" >&2
+    exit 2
+fi
+# shellcheck source=scripts/lib_warm_lane_worktrees.sh
+source "$SCRIPT_DIR/lib_warm_lane_worktrees.sh"
 
 # ── log helpers (all write to stderr) ─────────────────────────────────────────
 info()  { printf '\033[1;34m[info]\033[0m  %s\n' "$*" >&2; }
@@ -374,6 +404,10 @@ err()   { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; }
 
 # ── usage ──────────────────────────────────────────────────────────────────────
 _usage() {
+    # The retired names render from the lib's array, their one home.
+    local retired sep=$',\n         '
+    printf -v retired "%s${sep}" "${WARM_LANE_WORKTREES_RETIRED[@]}"
+    retired="${retired%"$sep"}"
     cat >&2 <<EOF
 Usage: $(basename "$0") reclaim --mount WORKTREE_BASE [OPTIONS]
    or: $(basename "$0") reclaim --worktrees-dir DIR --base-target SYMLINK [OPTIONS]
@@ -388,9 +422,17 @@ Usage: $(basename "$0") reclaim --mount WORKTREE_BASE [OPTIONS]
   Required options (one of):
     --mount WORKTREE_BASE  Worktrees base dir (DF consumer interface); derives
                            --worktrees-dir and --base-target automatically.
+                           Default: \$REIFY_WARM_LANE_WORKTREES, else
+                           \$REIFY_WARM_LANE_MOUNT/worktrees.
+                           DESTRUCTIVE AMBIENT DEFAULT: with REIFY_WARM_LANE_WORKTREES
+                           or REIFY_WARM_LANE_MOUNT exported (provision-warm-lane-fs.sh
+                           instructs the latter), \`reclaim\` without --mount
+                           reclaims that live pool instead of exiting 2.
     --worktrees-dir DIR    Directory holding lane/worktree entries (explicit).
     --base-target SYMLINK  Symlink <base>/target → <base>/target.gen.N (explicit).
-    Validation: --mount OR (both --worktrees-dir AND --base-target).
+    Validation: --mount OR (both --worktrees-dir AND --base-target). Either
+    explicit flag switches the env default off, so one of them without the
+    other and without --mount exits 2 even with the env exported.
 
   Optional options:
     --main-ref REF        Git ref for 'main' (default: main).
@@ -435,7 +477,10 @@ Usage: $(basename "$0") reclaim --mount WORKTREE_BASE [OPTIONS]
   Exit codes:
     0  — Completed sweep (per-candidate failures warn + continue).
     1  — Runtime error (e.g. base-target symlink unresolvable).
-    2  — Usage/wiring error (incl. a missing sibling scripts/lib_*.sh).
+    2  — Usage/wiring error, including a missing sibling scripts/lib_*.sh
+         (lib_warm_lane_worktrees.sh included) and any of these retired
+         worktrees env names set:
+         ${retired}.
 
   Output:
     stdout: machine-readable summary:
@@ -478,8 +523,14 @@ EOF
 }
 
 # ── defaults ───────────────────────────────────────────────────────────────────
-MOUNT="${REIFY_WARM_LANE_GC_MOUNT:-}"
-WORKTREES_DIR="${REIFY_WARM_LANE_GC_WORKTREES_DIR:-}"
+# MOUNT_ENV is the DESTRUCTIVE AMBIENT DEFAULT for --mount, held apart from the
+# flag so an explicit --worktrees-dir / --base-target can switch it off (see
+# the mount selection below; README "Delta 21").
+MOUNT_ENV="$(warm_lane_worktrees_resolve "${REIFY_WARM_LANE_WORKTREES:-}" "${REIFY_WARM_LANE_MOUNT:-}")"
+MOUNT_FLAG=""
+MOUNT_FLAG_GIVEN=""
+PAIR_FLAG_GIVEN=""
+WORKTREES_DIR=""
 BASE_TARGET="${REIFY_WARM_LANE_GC_BASE_TARGET:-}"
 MAIN_REF="${REIFY_WARM_LANE_GC_MAIN_REF:-main}"
 LANE_GLOB="${REIFY_WARM_LANE_GC_LANE_GLOB:-}"
@@ -505,13 +556,13 @@ while [ $# -gt 0 ]; do
             _usage; exit 0 ;;
         --mount)
             [ $# -ge 2 ] || { err "--mount requires a value"; exit 2; }
-            MOUNT="$2"; shift 2 ;;
+            MOUNT_FLAG="$2"; MOUNT_FLAG_GIVEN=1; shift 2 ;;
         --worktrees-dir)
             [ $# -ge 2 ] || { err "--worktrees-dir requires a value"; exit 2; }
-            WORKTREES_DIR="$2"; shift 2 ;;
+            WORKTREES_DIR="$2"; PAIR_FLAG_GIVEN=1; shift 2 ;;
         --base-target)
             [ $# -ge 2 ] || { err "--base-target requires a value"; exit 2; }
-            BASE_TARGET="$2"; shift 2 ;;
+            BASE_TARGET="$2"; PAIR_FLAG_GIVEN=1; shift 2 ;;
         --main-ref)
             [ $# -ge 2 ] || { err "--main-ref requires a value"; exit 2; }
             MAIN_REF="$2"; shift 2 ;;
@@ -545,6 +596,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# A retired alias name is refused before the subcommand is validated and before
+# anything is reset or removed (--help has already exited 0 inside the loop).
+warm_lane_worktrees_refuse_retired || exit 2
+
 # ── validate subcommand ────────────────────────────────────────────────────────
 if [ -z "$SUBCOMMAND" ]; then
     err "Missing subcommand. Expected: reclaim"
@@ -573,6 +628,16 @@ fi
 # (--mount /a/b//), which the single `%/` trim leaves at /a/b — stated rather
 # than papered over; it matches lib_lane_state.sh's existing behaviour and
 # --mount is documented above as a directory path.
+#
+# The ambient MOUNT_ENV applies only when neither --worktrees-dir nor
+# --base-target was given as a flag: it never fills HALF of the explicit pair.
+if [ -n "$MOUNT_FLAG_GIVEN" ]; then
+    MOUNT="$MOUNT_FLAG"
+elif [ -z "$PAIR_FLAG_GIVEN" ]; then
+    MOUNT="$MOUNT_ENV"
+else
+    MOUNT=""
+fi
 if [ -n "$MOUNT" ]; then
     [ -n "$WORKTREES_DIR" ] || WORKTREES_DIR="$MOUNT"
     _mnt_trimmed="${MOUNT%/}"
@@ -590,12 +655,12 @@ fi
 # Valid: --mount (derives both) OR both --worktrees-dir AND --base-target explicit.
 # Invalid: exactly one of --worktrees-dir / --base-target without --mount.
 if [ -z "$WORKTREES_DIR" ]; then
-    err "Missing required option: --mount WORKTREE_BASE or --worktrees-dir DIR"
+    err "Missing required option: --mount WORKTREE_BASE (or REIFY_WARM_LANE_WORKTREES / REIFY_WARM_LANE_MOUNT) or --worktrees-dir DIR"
     err "Run '$(basename "$0") --help' for usage."
     exit 2
 fi
 if [ -z "$BASE_TARGET" ]; then
-    err "Missing required option: --mount WORKTREE_BASE or --base-target SYMLINK"
+    err "Missing required option: --mount WORKTREE_BASE (or REIFY_WARM_LANE_WORKTREES / REIFY_WARM_LANE_MOUNT) or --base-target SYMLINK"
     err "Run '$(basename "$0") --help' for usage."
     exit 2
 fi
@@ -629,7 +694,8 @@ fi
 # The interactive band is honoured per-deployment via REIFY_WARM_LANE_IACT_PREFIX
 # (dark-factory's `git.iact_prefix` is config, not a constant — a deployment that
 # renamed it had the old literal protecting a band it never mints while omitting
-# the band it does, the dangerous direction). Pinned by Block X-band.
+# the band it does, the dangerous direction). Pinned by
+# test_warm_lane_gc_native.sh Block X-band.
 #
 # The `||` is load-bearing, not stylistic: this script runs `set -euo pipefail`,
 # and lane_protect_glob fails LOUD (one [warn] naming the failing stage, EMPTY
@@ -639,7 +705,7 @@ fi
 # line and degrades to the machine-checked static backstop
 # (LANE_PROTECT_GLOB_FALLBACK, gated by
 # orchestrator/tests/test_lane_state_lib.py::TestProtectGlobFallbackDrift) —
-# never an empty glob. Pinned by Block X-degrade.
+# never an empty glob. Pinned by test_warm_lane_gc_native.sh Block X-degrade.
 #
 # An explicit --protect-glob / REIFY_WARM_LANE_GC_PROTECT_GLOB still wins, and
 # short-circuits the bridge before it runs: the render costs one interpreter
@@ -745,16 +811,17 @@ fi
 
 # The clock is read ONCE per invocation, not once per lane.
 #
-# That is NOT the up-front-snapshot TOCTOU Block S-toctou forbids. What that
-# test forbids is hoisting the per-lane RECORD READ — one verdict computed once
-# and then consumed across a 25-40 minute traversal, which is how a lane
-# assigned mid-pass got reset out from under a live agent. The record read stays
-# firmly inside the loop; a THRESHOLD is not a per-lane verdict.
+# That is NOT the up-front-snapshot TOCTOU test_warm_lane_gc_native.sh
+# Block S-toctou forbids. What that test forbids is hoisting the per-lane
+# RECORD READ — one verdict computed once and then consumed across a 25-40
+# minute traversal, which is how a lane assigned mid-pass got reset out from
+# under a live agent. The record read stays firmly inside the loop; a THRESHOLD
+# is not a per-lane verdict.
 #
 # The resulting drift is the pass duration against a days-scale bound, so it
 # cannot flip a verdict at any plausible margin, and it drifts CONSERVATIVE:
 # lanes visited later in the pass are judged against an older cutoff, so they
-# are preserved rather than reclaimed. The idiom is warm-lane-audit.sh::_age_min's.
+# are preserved rather than reclaimed. The idiom is warm-lane-audit.sh::NOW_EPOCH's.
 NOW_EPOCH="$(date +%s)"
 
 # ── helper: name matches a glob pattern ───────────────────────────────────────
@@ -871,7 +938,8 @@ _record_gate_downgrade_reason() {
     # The acute valve is NOT subject to this: --disk-pressure is evaluated
     # FIRST and returns before this leg runs, so no unreadable timestamp can
     # hold the ENOSPC valve shut. That ordering is load-bearing, not incidental
-    # line order — Block S-age-degrade Arm B asserts it directly.
+    # line order — test_warm_lane_gc_native.sh Block S-age-degrade Arm B
+    # asserts it directly.
     #
     # ONE warn per affected lane, and the channel stays anomaly-only: a real
     # producer (LaneLifecycle.transition or LaneLifecycle.refresh_assigned)
@@ -879,14 +947,10 @@ _record_gate_downgrade_reason() {
     # wrong. Degrading SILENTLY would be worse than the bound not existing —
     # `downgraded_assigned=0` would read as "nothing was stale" when it means
     # "nothing could be judged".
-    # The empty case is tested SEPARATELY and FIRST, because GNU `date -d ''`
-    # does not fail — it succeeds and answers TODAY, so handing it an absent
-    # `updated_at` would read an unstamped record as freshly stamped:
-    # preserved, for a fabricated reason and with no warn.
+    # The parse, and its `date -d ''` gotcha, live in
+    # lib_lane_state.sh::lane_state_epoch.
     local record_epoch
-    if [ -z "$LANE_STATE_UPDATED_AT" ] \
-       || ! record_epoch="$(date -d "$LANE_STATE_UPDATED_AT" +%s 2>/dev/null)" \
-       || [ -z "$record_epoch" ]; then
+    if ! record_epoch="$(lane_state_epoch "$LANE_STATE_UPDATED_AT")"; then
         warn "$name: cannot judge lane-state record age (updated_at='$LANE_STATE_UPDATED_AT') — the staleness bound does not apply, so the record's preserve stands"
         return 0
     fi
@@ -1100,14 +1164,16 @@ _do_reclaim() {
         #     its protect CSV once and consumed it across a sweep that ran
         #     06:32-06:59 BST while _lane-5 dropped OUT of the protect set at
         #     06:32; and that same sweep reset _lane-5 at 20:55Z while a task-5334
-        #     agent session started 20:36Z was live (PRD §2). Block S-toctou goes
-        #     RED against any such hoist.
+        #     agent session started 20:36Z was live (PRD §2).
+        #     test_warm_lane_gc_native.sh Block S-toctou goes RED against any
+        #     such hoist.
         #   - UNDER the flock this loop already holds, so the read and the reset
         #     share one critical section and nothing can reassign the lane
         #     between verdict and action.
         #   - BEFORE both reset branches below (the --disk-pressure rm and the α
         #     reseed), so neither path can bypass the READ — the same "before
-        #     BOTH branches" property Block K5 pins for the live-reference gate.
+        #     BOTH branches" property test_warm_lane_gc.sh Block K5 pins for
+        #     the live-reference gate.
         #     Its VERDICT, however, is advisory under --disk-pressure: see the
         #     downgrade below. Evaluated-before is not the same as
         #     decisive-always, and conflating the two is what let a stranded

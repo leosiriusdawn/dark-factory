@@ -34,6 +34,7 @@ from _falkor_index_doubles import (
     statements_read,
     statements_written,
 )
+from _graph_access_fake import FakeGraphAccess
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.falkor_indices import (
@@ -53,14 +54,11 @@ def _plan_for(present: AbstractSet[IndexSpec]) -> list[str]:
     return [statement for statement, _specs in plan_index_statements(expected_index_set() - present)]
 
 
-def _route(backend, graphs: dict, listing: list[str]) -> None:
-    """Resolve each graph key to its own mock, and point the RAW listing at *listing*."""
-    backend._driver._get_graph = MagicMock(side_effect=graphs.__getitem__)
-    backend._driver.client.list_graphs = AsyncMock(return_value=listing)
-
-
-def _requested_graphs(backend) -> set[str]:
-    return {c.args[0] for c in backend._driver._get_graph.call_args_list}
+def _backend_over_reg_a(make_backend, config, graph) -> GraphitiBackend:
+    """A backend whose one registered, existing graph is *graph*, as ``reg_a``."""
+    return make_backend(
+        config, registered_graph_ids={'reg_a'}, graph_access=FakeGraphAccess({'reg_a': graph}),
+    )
 
 
 class TestRegisteredGraphIds:
@@ -106,6 +104,37 @@ class TestRegisteredGraphIds:
 
         assert backend.registered_graph_ids == frozenset({'my_project'})
 
+    def test_a_registry_root_named_after_a_falkordb_stopword_is_refused_with_an_error(
+        self, mock_config, roots, tmp_path, monkeypatch, caplog,
+    ):
+        """FalkorDB#3348: a stopword graph's IN-list reads would crash the server."""
+        stopword_root = tmp_path / 'It'
+        stopword_root.mkdir()
+        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f"{stopword_root},{roots['beta']}")
+        config = mock_config.model_copy(deep=True)
+        config.taskmaster = TaskmasterConfig(project_root=str(roots['Primary-Root']))
+
+        with caplog.at_level(logging.ERROR, logger=_LOGGER):
+            registered = GraphitiBackend(config).registered_graph_ids
+
+        assert registered == frozenset({'primary_root', 'beta'})
+        refusals = [
+            r for r in caplog.records
+            if r.name == _LOGGER and r.levelno == logging.ERROR
+            and "'it'" in r.getMessage() and 'FalkorDB#3348' in r.getMessage()
+        ]
+        assert len(refusals) == 1, 'the refused stopword id must be named in one ERROR'
+
+    def test_an_injected_registry_also_refuses_stopword_ids(self, mock_config, caplog):
+        with caplog.at_level(logging.ERROR, logger=_LOGGER):
+            backend = GraphitiBackend(mock_config, registered_graph_ids=['On', 'reg_a'])
+
+        assert backend.registered_graph_ids == frozenset({'reg_a'})
+        assert any(
+            r.name == _LOGGER and r.levelno == logging.ERROR and "'on'" in r.getMessage()
+            for r in caplog.records
+        ), 'the canonical stopword id must be named in an ERROR'
+
 
 class TestStartupSweep:
     """PRD D6, startup half: provision every registered graph that already exists."""
@@ -114,29 +143,70 @@ class TestStartupSweep:
     async def test_only_registered_existing_graphs_are_provisioned(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config, registered_graph_ids={'reg_a', 'reg_absent'})
         graphs = {'reg_a': make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)}
-        _route(backend, graphs, ['unreg_probe', 'reg_a', 'default_db'])
+        access = FakeGraphAccess(graphs, listing=['unreg_probe', 'reg_a', 'default_db'])
+        backend = make_backend(
+            mock_config, registered_graph_ids={'reg_a', 'reg_absent'}, graph_access=access,
+        )
 
         await backend.provision_registered_graphs()
 
         assert statements_written(graphs['reg_a']) == _plan_for(TRAP_PRESENT)
         # A registered but ABSENT graph is left to its first write (D6); an
         # unregistered one is never touched, whatever its name looks like (D5).
-        assert _requested_graphs(backend) == {'reg_a'}
+        assert set(access.requested_group_ids) == {'reg_a'}
+
+    @pytest.mark.asyncio
+    async def test_a_registered_graph_named_after_a_stopword_is_never_provisioned(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        """FalkorDB#3348: indexing a stopword graph arms a server-wide crash."""
+        g_no = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
+        g_a = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
+        access = FakeGraphAccess({'no': g_no, 'reg_a': g_a})
+        backend = make_backend(
+            mock_config, registered_graph_ids={'no', 'reg_a'}, graph_access=access,
+        )
+
+        await backend.provision_registered_graphs()
+
+        assert statements_written(g_no) == []
+        g_no.ro_query.assert_not_awaited()
+        assert statements_written(g_a) == _plan_for(TRAP_PRESENT)
+        assert set(access.requested_group_ids) == {'reg_a'}
+
+    @pytest.mark.asyncio
+    async def test_the_sweep_lists_graphs_through_the_injected_provider(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
+        other = make_graph_mock([], header=LIVE_HEADER)
+        backend = make_backend(
+            mock_config,
+            registered_graph_ids={'reg_a'},
+            graph_access=FakeGraphAccess({'reg_a': graph, 'unreg_probe': other}),
+        )
+
+        await backend.provision_registered_graphs()
+
+        assert statements_written(graph) == _plan_for(TRAP_PRESENT)
+        assert statements_written(other) == []
 
     @pytest.mark.asyncio
     async def test_one_graph_raising_does_not_stop_the_sweep(
         self, mock_config, make_backend, make_graph_mock, caplog,
     ):
-        backend = make_backend(mock_config, registered_graph_ids={'reg_a', 'reg_b'})
         broken = make_graph_mock([], header=LIVE_HEADER)
         broken.ro_query = AsyncMock(side_effect=redis.exceptions.ConnectionError('down'))
         graphs = {
             'reg_a': broken,
             'reg_b': make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER),
         }
-        _route(backend, graphs, ['reg_a', 'reg_b'])
+        backend = make_backend(
+            mock_config,
+            registered_graph_ids={'reg_a', 'reg_b'},
+            graph_access=FakeGraphAccess(graphs, listing=['reg_a', 'reg_b']),
+        )
 
         with caplog.at_level(logging.WARNING, logger=_LOGGER):
             await backend.provision_registered_graphs()
@@ -154,7 +224,6 @@ class TestStartupSweep:
         config = mock_config.model_copy(deep=True)
         config.queue.backend_read_timeout_seconds = budget = 0.1
         names = [f'reg_{i}' for i in range(10)]
-        backend = make_backend(config, registered_graph_ids=names)
         never = asyncio.Event()
 
         async def _hung_read(*args, **kwargs):
@@ -163,7 +232,11 @@ class TestStartupSweep:
         graphs = {name: make_graph_mock([], header=LIVE_HEADER) for name in names}
         for graph in graphs.values():
             graph.ro_query = AsyncMock(side_effect=_hung_read)
-        _route(backend, graphs, names)
+        backend = make_backend(
+            config,
+            registered_graph_ids=names,
+            graph_access=FakeGraphAccess(graphs, listing=names),
+        )
 
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -180,11 +253,10 @@ class TestStartupSweep:
     async def test_a_graph_whose_provisioning_raised_is_retried_on_the_next_sweep(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config, registered_graph_ids={'reg_a'})
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
         healthy_read = graph.ro_query.side_effect('CALL db.indexes()')
         graph.ro_query.side_effect = [redis.exceptions.ConnectionError('blip'), healthy_read]
-        _route(backend, {'reg_a': graph}, ['reg_a'])
+        backend = _backend_over_reg_a(make_backend, mock_config, graph)
 
         await backend.provision_registered_graphs()
         assert statements_written(graph) == []
@@ -197,7 +269,6 @@ class TestStartupSweep:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """β already WARNs per rejected statement; δ's detector owns the gap (INV-4)."""
-        backend = make_backend(mock_config, registered_graph_ids={'reg_a'})
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
         doomed = _plan_for(TRAP_PRESENT)[0]
 
@@ -207,7 +278,7 @@ class TestStartupSweep:
             return MagicMock(result_set=[], header=LIVE_HEADER)
 
         graph.query = AsyncMock(side_effect=_query)
-        _route(backend, {'reg_a': graph}, ['reg_a'])
+        backend = _backend_over_reg_a(make_backend, mock_config, graph)
 
         await backend.provision_registered_graphs()
         reads_after_first = len(statements_read(graph))
@@ -221,9 +292,8 @@ class TestStartupSweep:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """INV-3: the in-process cache skips only redundant WORK."""
-        backend = make_backend(mock_config, registered_graph_ids={'reg_a'})
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
-        _route(backend, {'reg_a': graph}, ['reg_a'])
+        backend = _backend_over_reg_a(make_backend, mock_config, graph)
 
         await backend.provision_registered_graphs()
         reads, writes = list(statements_read(graph)), list(statements_written(graph))
@@ -238,9 +308,8 @@ class TestStartupSweep:
         self, mock_config, make_backend, make_graph_mock, caplog,
     ):
         """INV-2: a sweep that changed nothing must not emit a line read as "provisioned"."""
-        backend = make_backend(mock_config, registered_graph_ids={'reg_a'})
         graph = make_graph_mock(rows_for(expected_index_set()), header=LIVE_HEADER)
-        _route(backend, {'reg_a': graph}, ['reg_a'])
+        backend = _backend_over_reg_a(make_backend, mock_config, graph)
 
         with caplog.at_level(logging.DEBUG, logger=_LOGGER):
             await backend.provision_registered_graphs()
@@ -261,19 +330,24 @@ class TestFirstWriteProvisioning:
 
     UPSTREAM_RESULT = object()
 
-    def _wire(self, backend, graph, *, listing: list[str]) -> list[str]:
-        """Route every graph key to *graph*, stub upstream, and return the shared event log."""
+    def _wire(
+        self, make_backend, config, graph, *, listing: list[str], group_id: str = 'reg',
+    ) -> tuple[GraphitiBackend, list[str]]:
+        """A backend registering ``reg`` and serving *graph* as *group_id*, upstream stubbed; and the shared event log."""
         events: list[str] = []
 
         async def _upstream(**kwargs):
             events.append('upstream')
             return self.UPSTREAM_RESULT
 
+        backend = make_backend(
+            config,
+            registered_graph_ids={'reg'},
+            graph_access=FakeGraphAccess({group_id: graph}, listing=listing),
+        )
         client = MagicMock()
         client.add_episode = AsyncMock(side_effect=_upstream)
         backend._client_for = MagicMock(return_value=client)
-        backend._driver._get_graph = MagicMock(return_value=graph)
-        backend._driver.client.list_graphs = AsyncMock(return_value=listing)
 
         if isinstance(graph.query, AsyncMock):
             respond = graph.query.side_effect
@@ -283,7 +357,7 @@ class TestFirstWriteProvisioning:
                 return respond(statement, *args, **kwargs)
 
             graph.query = AsyncMock(side_effect=_query)
-        return events
+        return backend, events
 
     @staticmethod
     async def _write(backend, group_id='reg'):
@@ -293,10 +367,9 @@ class TestFirstWriteProvisioning:
     async def test_first_add_episode_on_a_registered_absent_graph_provisions_before_the_write(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config, registered_graph_ids={'reg'})
         graph = make_graph_mock([], header=LIVE_HEADER)
         graph.ro_query = AsyncMock(side_effect=EMPTY_KEY_ERROR)
-        events = self._wire(backend, graph, listing=[])
+        backend, events = self._wire(make_backend, mock_config, graph, listing=[])
 
         result = await self._write(backend)
 
@@ -308,9 +381,10 @@ class TestFirstWriteProvisioning:
     async def test_add_episode_on_an_unregistered_graph_touches_no_index_state(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config, registered_graph_ids={'reg'})
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
-        events = self._wire(backend, graph, listing=['unreg'])
+        backend, events = self._wire(
+            make_backend, mock_config, graph, listing=['unreg'], group_id='unreg',
+        )
 
         await self._write(backend, group_id='unreg')
 
@@ -322,9 +396,8 @@ class TestFirstWriteProvisioning:
     async def test_two_concurrent_first_writes_issue_the_plan_once(
         self, mock_config, make_backend,
     ):
-        backend = make_backend(mock_config, registered_graph_ids={'reg'})
         graph = StatefulGraph(TRAP_PRESENT)
-        self._wire(backend, graph, listing=['reg'])
+        backend, _ = self._wire(make_backend, mock_config, graph, listing=['reg'])
 
         await asyncio.gather(self._write(backend), self._write(backend))
 
@@ -335,9 +408,8 @@ class TestFirstWriteProvisioning:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """The ``MemoryService._execute_graphiti_write`` shape: the caller already holds it."""
-        backend = make_backend(mock_config, registered_graph_ids={'reg'})
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
-        events = self._wire(backend, graph, listing=['reg'])
+        backend, events = self._wire(make_backend, mock_config, graph, listing=['reg'])
 
         async with backend._identity_lock_for('reg'):
             await asyncio.wait_for(self._write(backend), 5)
@@ -348,10 +420,9 @@ class TestFirstWriteProvisioning:
     async def test_a_provisioning_failure_never_fails_the_write_and_is_retried(
         self, mock_config, make_backend, make_graph_mock, caplog,
     ):
-        backend = make_backend(mock_config, registered_graph_ids={'reg'})
         graph = make_graph_mock([], header=LIVE_HEADER)
         graph.ro_query = AsyncMock(side_effect=redis.exceptions.ConnectionError('down'))
-        self._wire(backend, graph, listing=['reg'])
+        backend, _ = self._wire(make_backend, mock_config, graph, listing=['reg'])
 
         with caplog.at_level(logging.WARNING, logger=_LOGGER):
             result = await self._write(backend)
@@ -381,7 +452,6 @@ class TestFirstWriteProvisioning:
         config.queue.backend_write_timeout_seconds = 0.5
         config.queue.write_timeout_seconds = 0.5
         write_budget = config.queue.write_timeout_seconds
-        backend = make_backend(config, registered_graph_ids={'reg'})
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
         healthy_read = graph.ro_query.side_effect
         never = asyncio.Event()
@@ -395,7 +465,7 @@ class TestFirstWriteProvisioning:
             return healthy_read(statement, *args, **kwargs)
 
         graph.ro_query = AsyncMock(side_effect=_ro_query)
-        events = self._wire(backend, graph, listing=['reg'])
+        backend, events = self._wire(make_backend, config, graph, listing=['reg'])
 
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -410,9 +480,8 @@ class TestFirstWriteProvisioning:
     async def test_later_writes_skip_provisioning_once_cached(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config, registered_graph_ids={'reg'})
         graph = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
-        self._wire(backend, graph, listing=['reg'])
+        backend, _ = self._wire(make_backend, mock_config, graph, listing=['reg'])
 
         await self._write(backend)
         await self._write(backend)
@@ -427,7 +496,6 @@ class TestFirstWriteProvisioning:
     ):
         """Every read of a never-written key raises until a write creates it, so
         provisioning must run before the resolve read, not merely before the mint."""
-        backend = make_backend(mock_config, registered_graph_ids={'reg'})
         graph = make_graph_mock([], header=LIVE_HEADER)
 
         async def _ro_query(statement, *args, **kwargs):
@@ -436,7 +504,8 @@ class TestFirstWriteProvisioning:
             return MagicMock(result_set=[], header=[])  # the resolve read: no such node
 
         graph.ro_query = AsyncMock(side_effect=_ro_query)
-        self._wire(backend, graph, listing=[])
+        backend, _ = self._wire(make_backend, mock_config, graph, listing=[])
+        assert backend.client is not None
         backend.client.embedder.create = AsyncMock(return_value=[0.1])
         backend.update_node_embedding = AsyncMock()
 
@@ -452,7 +521,6 @@ class TestFirstWriteProvisioning:
     ):
         """The MCP mint path reaches ``_mint_entity_node`` without passing
         through ``ensure_entity_node``'s own provisioning (task 5003)."""
-        backend = make_backend(mock_config, registered_graph_ids={'reg'})
         graph = make_graph_mock([], header=LIVE_HEADER)
 
         async def _ro_query(statement, *args, **kwargs):
@@ -461,7 +529,8 @@ class TestFirstWriteProvisioning:
             return MagicMock(result_set=[], header=[])
 
         graph.ro_query = AsyncMock(side_effect=_ro_query)
-        self._wire(backend, graph, listing=[])
+        backend, _ = self._wire(make_backend, mock_config, graph, listing=[])
+        assert backend.client is not None
         backend.client.embedder.create = AsyncMock(return_value=[0.1])
         backend.update_node_embedding = AsyncMock()
 

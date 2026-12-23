@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import random
 import sqlite3
 from collections import Counter
@@ -31,16 +30,15 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from shared.cli_invoke import invoke_with_cap_retry
+
+from orchestrator.agents.invoke import invoke_agent
+from orchestrator.evals.measurement import SpendTally
+from orchestrator.evals.paths import main_checkout
 from orchestrator.evals.reviewer_trial.adjudication import AdjudicationLog
 from orchestrator.evals.reviewer_trial.mining import assign_split
 
 logger = logging.getLogger(__name__)
-
-# The repo checkout `propose_curator_label_frontier`'s invoke_agent harness
-# runs in. Overridable via CURATOR_REPO_ROOT for portability across
-# checkouts/CI (same reasoning as __main__.py's CURATOR_TICKETS_DB) -- see
-# curator_replay_corpus/README.md's "Building the corpus" section.
-_DEFAULT_REPO_ROOT = Path(os.environ.get('CURATOR_REPO_ROOT', '/home/leo/src/dark-factory'))
 
 __all__ = [
     'AuditReport',
@@ -646,32 +644,27 @@ async def propose_curator_label_frontier(
 ) -> FrontierLabel:
     """Propose a GOLD curator label for *candidate* via a frontier model.
 
-    Build-time only -- never called from a hermetic test (those inject a
-    fake ``FrontierProposerFn``). Mirrors
-    ``reviewer_trial.mining.propose_labels_frontier``'s ``invoke_agent``
-    pattern: no tools, structured JSON output, cost always reported --
-    unlike the reviewer_trial version (which returns a ``(issues, cost_usd)``
-    tuple), ``FrontierProposerFn`` is a plain ``Callable[[dict],
-    Awaitable[FrontierLabel]]``, so the cost is instead stamped onto the
-    returned label's ``FrontierLabel.cost_usd`` field. ``__main__.py``'s
+    Its production callers are build-time only; corpus-building tests inject a
+    fake ``FrontierProposerFn`` instead. Calls ``invoke_agent`` with no tools and
+    structured JSON output, and always reports cost: ``FrontierProposerFn``
+    is a plain ``Callable[[dict], Awaitable[FrontierLabel]]``, so the cost
+    is stamped onto the returned label's ``FrontierLabel.cost_usd`` field. ``__main__.py``'s
     ``build-curator-corpus`` command wraps this proposer to accumulate
     ``cost_usd`` across every sampled candidate and prints the total.
 
     *cwd* is the repo checkout ``invoke_agent`` runs its harness in; it
-    defaults to ``_DEFAULT_REPO_ROOT`` (the ``CURATOR_REPO_ROOT`` env var,
-    falling back to ``/home/leo/src/dark-factory``) so a different
-    checkout/CI environment can point this at the right working directory
-    without a code change -- see curator_replay_corpus/README.md's "Building
-    the corpus" section.
+    defaults to the main checkout (``orchestrator.evals.paths.main_checkout``).
 
-    Never raises: an unparseable/malformed response degrades to
-    ``action='create'`` -- the live curator's own best-effort fallback
-    semantics (a spurious "create" is far cheaper to have in a corpus than
-    silently losing the candidate) -- but ``cost_usd`` is still populated on
-    that fallback label, since the tokens were billed regardless.
+    An unparseable/malformed response degrades to ``action='create'`` -- the
+    live curator's own best-effort fallback semantics (a spurious "create" is
+    far cheaper to have in a corpus than silently losing the candidate) -- but
+    ``cost_usd`` is still populated on that fallback label, since the tokens
+    were billed regardless. The call goes through ``invoke_with_cap_retry``,
+    so a cap is waited out and retried fresh (the proposal is a stateless
+    one-shot), and ``cost_usd`` sums every attempt's spend.
+    ``AllAccountsCappedException`` propagates once the loop's patience is
+    spent, rather than being recorded as a label.
     """
-    from orchestrator.agents.invoke import invoke_agent
-
     candidate_json = json.dumps(candidate, indent=2)
     prompt = f"""\
 You are adjudicating a task-curation decision for an evaluation corpus.
@@ -697,10 +690,14 @@ justification. Output your decision as JSON.
         '"create" when uncertain. Output ONLY valid JSON.'
     )
 
-    result = await invoke_agent(
+    spend = SpendTally()
+    result = await invoke_with_cap_retry(
+        None, 'Curator label proposer',
+        invoke_fn=spend.counting(invoke_agent),
+        resume_on_cap_hit=False,
         prompt=prompt,
         system_prompt=system_prompt,
-        cwd=cwd if cwd is not None else _DEFAULT_REPO_ROOT,
+        cwd=cwd if cwd is not None else main_checkout(),
         model=model,
         max_turns=max_turns,
         max_budget_usd=1.0,
@@ -709,7 +706,7 @@ justification. Output your decision as JSON.
         allowed_tools=[],  # no tools needed -- all context is in the prompt
         oauth_token=oauth_token,
     )
-    cost = result.cost_usd
+    cost = spend.usd
 
     data = result.structured_output
     if not data:

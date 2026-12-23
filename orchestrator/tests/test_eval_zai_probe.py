@@ -192,11 +192,11 @@ class TestRequireZaiCodingEndpointFor:
 
         zai_names = {cfg.name for cfg in every_config if zai_probe.targets_zai_coding_plan(cfg)}
 
-        assert zai_names == {'glm-5.3-endpoint', 'glm-5.3-flash-endpoint'}
+        assert zai_names == {'glm-5.4-endpoint', 'glm-5.3-flash-endpoint'}
 
     @pytest.mark.parametrize('names', [
         [],
-        ['claude-opus-high', 'minimax-m3-endpoint', 'codex-gpt5.6-terra'],
+        ['claude-opus-high', 'minimax-m3.1-flash-endpoint', 'codex-gpt6.3-astra'],
     ], ids=['empty', 'non-zai'])
     def test_no_zai_config_sends_no_probe_and_returns_none(
         self, names: list[str], monkeypatch: pytest.MonkeyPatch,
@@ -214,7 +214,7 @@ class TestRequireZaiCodingEndpointFor:
 
         cfgs = [
             named_eval_config(name)
-            for name in ('glm-5.3-endpoint', 'claude-opus-high', 'glm-5.3-flash-endpoint')
+            for name in ('glm-5.4-endpoint', 'claude-opus-high', 'glm-5.3-flash-endpoint')
         ]
         recorder = _Recorder(200)
 
@@ -230,7 +230,7 @@ class TestRequireZaiCodingEndpointFor:
 
         with pytest.raises(ZaiCodingPlanUnavailable) as excinfo:
             self._for(
-                [named_eval_config('glm-5.3-endpoint')], _Recorder(401, text='denied'),
+                [named_eval_config('glm-5.4-endpoint')], _Recorder(401, text='denied'),
                 auth_token='tk-test',
             )
 

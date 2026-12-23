@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import UTC, datetime
 
+from shared.gate_declaration import gate_declaration
 from shared.timestamps import parse_timestamp_or_warn
 
 from fused_memory.reconciliation.capped_task_list import render_capped_task_list
@@ -42,21 +43,17 @@ def render_blocked_gate_audit_section(
 
 
 def select_blocked_gate_tasks(active_tasks: Iterable[object]) -> list[dict]:
-    """Return every blocked gate task, oldest ``gate_escalated_at`` first.
+    """Return every blocked task awaiting a human after a deterministic step, oldest stamp first.
 
-    A blocked task is a gate when EITHER arm holds; each arm covers the
-    other's blind spot:
+    Selection is ``GateDeclaration.awaits_human_after_deterministic_step``
+    (``shared/src/shared/gate_declaration.py``), never "is a gate". Its two
+    arms cover each other's blind spot:
 
-    * Declared: ``task_kind == 'deterministic'`` and ``operational_mode``
-      absent or ``'gate'``. ``task_kind`` needs positive evidence while an
-      absent ``operational_mode`` matches, following each field's declared
-      default in ``shared/src/shared/task_metadata.py::TaskMetadata``. This
-      arm alone catches deterministic tasks blocked with no stamp (the
-      ScriptTimeout and infra_issue paths in the
-      ``orchestrator/src/orchestrator/deterministic_runner.py`` module
-      docstring).
-    * Observed: a non-empty ``gate_escalated_at`` string. This arm alone
-      catches the llm-mode coerced pure gates described at
+    * Declared (deterministic, mode absent or ``'gate'``) alone catches
+      deterministic tasks blocked with no stamp (the ScriptTimeout and
+      infra_issue paths in ``docs/deterministic-runner.md``).
+    * Observed (``has_gate_escalated_at``) alone catches the llm-mode coerced
+      pure gates described at
       ``fused-memory/src/fused_memory/reconciliation/stage1_stall_detector.py::gate_escalated_age_secs``.
 
     Intended to consume the UNCAPPED ``FilteredTaskTree.active_tasks``.
@@ -69,14 +66,11 @@ def select_blocked_gate_tasks(active_tasks: Iterable[object]) -> list[dict]:
             continue
         raw = task.get('metadata')
         metadata = raw if isinstance(raw, dict) else {}
-        stamp = metadata.get('gate_escalated_at')
-        stamped = isinstance(stamp, str) and bool(stamp)
-        declared = (
-            metadata.get('task_kind') == 'deterministic'
-            and metadata.get('operational_mode', 'gate') == 'gate'
-        )
-        if declared or stamped:
-            selected.append((_stamp_sort_key(stamp if stamped else None), id_key(task), task))
+        declaration = gate_declaration(metadata)
+        if declaration.awaits_human_after_deterministic_step:
+            # The stamp is read only for the sort key.
+            stamp = metadata.get('gate_escalated_at') if declaration.has_gate_escalated_at else None
+            selected.append((_stamp_sort_key(stamp), id_key(task), task))
     selected.sort(key=lambda entry: (entry[0], entry[1]))
     return [task for *_, task in selected]
 

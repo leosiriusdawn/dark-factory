@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import pytest
 
+from fused_memory.recon_state.recon_pool_map import CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE
 from fused_memory.reconciliation.policies.autopilot_video import AUTOPILOT_VIDEO_PROJECT_ID
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.recon_pool_map import CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE
 
 _BOTH_BUILDER_BRANCHES = pytest.mark.parametrize(
     'project_id', ['dark_factory', AUTOPILOT_VIDEO_PROJECT_ID],

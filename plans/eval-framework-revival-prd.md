@@ -5,6 +5,13 @@ input is the verified decision brief
 `~/.claude/spawn-briefs/2026-07-12-eval-revival.md`, which pre-answers G1–G6
 and records Leo's explicit decisions; those are honored here, not
 re-litigated).
+
+> **Amended 2026-12-09 by task 5395 (λ).** The frozen-corpus premise of
+> decision 1 is superseded: the live paired shadow eval
+> (`plans/live-shadow-eval-prd.md`, decision 1) is now the **capability**
+> instrument. The prose below is left frozen as authored; see the dated
+> note under decision 1 and decision 9.
+
 **Project:** dark_factory. **Approach:** **B+H** (contract + boundary-test
 sketch). G5 heuristic hit on all four axes: cross-module blast radius ≥ 3
 (`orchestrator/evals/*`, `config.py`, `harness.py`, `workflow.py`), mechanism
@@ -108,6 +115,14 @@ session.
    candidates compare against — refreshed with a larger, near-HEAD task set.
    **Cloud APIs only** this round (no pods, no Docker, no vLLM). Retire the
    `hardware_time_seconds` GPU-imputation machinery.
+   > **Amended 2026-12-09 (task 5395, λ):** the live paired shadow eval has
+   > replaced the frozen corpus as the **capability** instrument
+   > (`plans/live-shadow-eval-prd.md`, decision 1).
+   > `orchestrator/src/orchestrator/evals/tasks/` is retained only as the
+   > instrument regression corpus for the runner's own tests, and
+   > `orchestrator/src/orchestrator/evals/tasks_hard_v2/` is retired as
+   > capability evidence. The "fixed target" premise above no longer holds
+   > for capability questions.
 2. **D5 root fix = `model_copy`-derived profile + parity tripwire**, not a
    longer constructor. The profile is the single source of truth for how eval
    differs from production; the tripwire makes silent divergence a test
@@ -151,6 +166,10 @@ session.
    end-to-end confirmation batch** of the winner before any production config
    change. With frozen plans, implementer eval is architect-decoupled by
    construction; the coupling question exists only in the end-to-end runs.
+   > **Amended 2026-12-09 (task 5395, λ):** the confirm stage now has a live
+   > analogue, the `end-to-end` shadow shape
+   > (`plans/live-shadow-eval-prd.md`); the offline `eval-confirm` driver is
+   > no longer the path to a production change.
 10. **Statistics done properly.** ≥ 3 trials per cell; variance/CIs in the
     report. **Fix aggregation** — the April all-tasks-intersection rule
     collapsed the leaderboard to 2 entries and Elo noise was a self-admitted

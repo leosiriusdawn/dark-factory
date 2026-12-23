@@ -20,12 +20,15 @@ synthetic temp databases built by conftest's `make_tasks_db` and
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 from audit_wiped_metadata_files import (
     _LOCK_LEVEL_CAVEAT,
     _SOURCE_PRECEDENCE,
@@ -33,10 +36,10 @@ from audit_wiped_metadata_files import (
     CONFIRMED_NULL_SHA_DONE_PATH,
     CONTRADICTED_REAL_MERGE_SHA,
     EVENT_LOG_UNREAD,
-    FIDELITY_FILE_LEVEL,
-    FIDELITY_LOCK_LEVEL,
     NO_MERGE_EVENT,
     NO_SUCCESSFUL_MERGE_SHA,
+    PLAN_EVENT_TYPES,
+    PLAN_EVENTS_SQL,
     AuditCoverage,
     PlanFilesRecord,
     ProjectAudit,
@@ -44,7 +47,7 @@ from audit_wiped_metadata_files import (
     WipeCandidate,
     audit_project,
     classify_wipe_signature,
-    discover_project_roots,
+    format_coverage,
     format_json,
     format_report,
     load_merge_signatures,
@@ -53,8 +56,16 @@ from audit_wiped_metadata_files import (
     load_task_records,
     merge_plan_file_sources,
 )
+from shared.testing_sqlite_spill import (
+    SPILL_PAD,
+    SPILL_ROWS,
+    require_sort_to_spill,
+    run_unable_to_write_files,
+)
 
 from shared import project_layout
+
+pytestmark = pytest.mark.medium
 
 # Both temp-DB builders live in scripts/tests/conftest.py: tasks.db behind
 # `make_tasks_db` (task 3336) and runs.db behind `make_runs_db` (task 5989).
@@ -1133,6 +1144,18 @@ def test_format_report_renders_every_coverage_line_verbatim():
     ]
 
 
+
+def test_format_coverage_is_the_block_format_report_prints():
+    """The public renderer IS the block the report embeds, contiguous — so a
+    consumer printing format_coverage (the repair) prints exactly what the
+    audit prints. The caveat's wording is pinned once, by
+    test_format_report_renders_every_coverage_line_verbatim above."""
+    block = format_coverage(_coverage())
+
+    lines = format_report([_audit([])]).splitlines()
+    start = lines.index(block[0])
+    assert lines[start:start + len(block)] == block
+
 def test_format_report_renders_an_absent_event_log_row_verbatim():
     report = format_report([_audit([], event_log_read=False)])
     lines = report.splitlines()
@@ -1288,7 +1311,7 @@ def test_format_report_and_json_handle_multiple_projects():
 
 
 # ---------------------------------------------------------------------------
-# discover_project_roots + main() — CLI contract.
+# main() — CLI contract.
 #   exit 0 = no candidates, 1 = at least one, 2 = no readable tasks.db.
 # ---------------------------------------------------------------------------
 
@@ -1299,27 +1322,6 @@ def _run_cli(*args):
     return subprocess.run(
         [sys.executable, _SCRIPT, *args], capture_output=True, text=True
     )
-
-
-def test_discover_project_roots_precedence_and_missing_db_drop(tmp_path, make_tasks_db, make_runs_db):
-    """(a) explicit --project-root > DASHBOARD_KNOWN_PROJECT_ROOTS > the
-    dark-factory default; a root with no tasks.db is silently dropped."""
-    real = _make_project(tmp_path, make_tasks_db, make_runs_db, name="real")
-    other = _make_project(tmp_path, make_tasks_db, make_runs_db, name="other")
-    env = {"DASHBOARD_KNOWN_PROJECT_ROOTS": f"{other},{tmp_path / 'nonexistent'}"}
-
-    # Explicit wins outright.
-    assert discover_project_roots([str(real)], env=env) == [str(real)]
-    # Env is consulted when no explicit root is given, comma-separated, and
-    # the nonexistent root is dropped rather than raising.
-    assert discover_project_roots(None, env=env) == [str(other)]
-    # A root without a tasks.db is dropped even when named explicitly.
-    bare = tmp_path / "bare"
-    bare.mkdir()
-    assert discover_project_roots([str(bare)], env=env) == []
-    # Empty env falls back to the dark-factory default (not asserted by path
-    # contents — only that the default is consulted rather than erroring).
-    assert isinstance(discover_project_roots(None, env={}), list)
 
 
 def test_main_exit_0_when_no_candidates(tmp_path, make_tasks_db, make_runs_db):
@@ -1479,6 +1481,35 @@ def test_main_audits_a_project_whose_runs_db_is_missing(tmp_path, make_tasks_db,
         " — wipe signatures unknown (event_log_unread)"
     ) in as_text.stdout.splitlines()
     assert "no_merge_event" not in as_text.stdout
+
+
+def test_main_audits_an_event_log_whose_sort_spills_when_no_file_can_be_written(
+    tmp_path, make_tasks_db, make_runs_db
+):
+    """A sandboxed run with no writable temp dir must audit a healthy event log,
+    not skip it as an unreadable project and exit 3 (task 7251)."""
+    root = _make_project(
+        tmp_path, make_tasks_db, make_runs_db,
+        tasks=[{"id": 1, "metadata": {"files": []}}],
+        events=[
+            {"event_type": "phase_skipped", "task_id": i, "data": {"plan_files": ["a.py"], "pad": SPILL_PAD}}
+            for i in range(SPILL_ROWS)
+        ],
+    )
+    runs_db = project_layout.runs_db(root)
+    # The live store carries this index (orchestrator/src/orchestrator/event_store.py); it makes the IN ... ORDER BY id query sort.
+    with contextlib.closing(sqlite3.connect(runs_db)) as c:
+        c.execute("CREATE INDEX idx_events_type ON events(event_type)")
+        c.commit()
+    require_sort_to_spill(runs_db, PLAN_EVENTS_SQL, PLAN_EVENT_TYPES)
+
+    result = run_unable_to_write_files([sys.executable, _SCRIPT, "--project-root", str(root), "--json"])
+
+    assert result.returncode == 1, result.stderr
+    assert "unreadable" not in result.stderr
+    [candidate] = json.loads(result.stdout)["projects"][0]["candidates"]
+    assert candidate["task_id"] == 1
+    assert candidate["plan_files_source"] == "phase_skipped_event"
 
 
 def test_main_min_fidelity_defaults_to_file_level(tmp_path, make_tasks_db, make_runs_db):

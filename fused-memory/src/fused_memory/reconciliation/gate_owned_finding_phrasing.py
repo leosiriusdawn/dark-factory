@@ -4,8 +4,9 @@ THE DEFECT. Stage 1 (``stages/memory_consolidator.py``) sometimes writes a
 finding's ``suggested_action`` in words that read as authorizing Stage 2 to
 DECIDE — the observed offenders being "Stage 2 or operator should decide",
 "enumerate" and "extend" — when the finding's cited task is a HUMAN GATE
-(``metadata.operational_mode == 'gate'`` and/or
-``metadata.always_escalates == true``).  Stage 2 holds
+(``metadata.task_kind == 'deterministic'`` and ``metadata.always_escalates ==
+true``; ``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``).
+Stage 2 holds
 ``update_task``/``set_task_status``, so that phrasing invites a stage to close
 a question only a human may answer.  Observed in autopilot_video run 8b2d3371,
 findings 640d4ceb (cited task 645) and 66af9601 (cited task 652).
@@ -28,7 +29,7 @@ established shape for that (the Flag Suppression Check, and
 
 WHICH CHANNEL HALF B CORRECTS, and the one it does not.  It rewrites
 ``report.items_flagged``, which reaches Stage 2 through
-``stages/task_knowledge_sync.py::_format_flagged`` (via ``assemble_payload``'s
+``stage_report_format.py::format_flagged_items`` (via ``assemble_payload``'s
 ``combined_flags``).  ``assemble_payload`` builds that same list from a SECOND
 channel as well — surviving ``mem0_active_query`` markers rendered from the
 LLM's raw Mem0 ``content`` — and Stage 1's "## Stage 2 Flag Relay (FIX B)"
@@ -55,9 +56,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from shared.gate_declaration import gate_declaration
+
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
 )
+from fused_memory.reconciliation.flag_identity import parse_flag_subject
 from fused_memory.reconciliation.task_metadata_selection import select_task_ids_by_metadata
 
 #: Leading marker of :data:`CANONICAL_HUMAN_GATE_ACTION`, and the short
@@ -65,8 +69,8 @@ from fused_memory.reconciliation.task_metadata_selection import select_task_ids_
 #: against.  Matching the whole ~470-character sentence would demand verbatim
 #: reproduction of 70 words — the least likely model outcome — so a compliant
 #: paraphrase would be answered by prepending a near-duplicate of itself, at
-#: ~470 chars of the shared ``_FLAGGED_ITEMS_CHAR_BUDGET`` that
-#: ``task_knowledge_sync.py::_format_flagged`` drops later findings against.
+#: ~470 chars of the shared ``stage_report_format.py::FLAGGED_ITEMS_CHAR_BUDGET``
+#: that ``stage_report_format.py::format_flagged_items`` drops later findings against.
 CANONICAL_HUMAN_GATE_ACTION_MARKER = 'HUMAN DECISION GATE:'
 
 #: The ONE sentence both halves of task 4814 quote (INV-5).
@@ -79,7 +83,7 @@ CANONICAL_HUMAN_GATE_ACTION_MARKER = 'HUMAN DECISION GATE:'
 #: escape hatch either.  Carrying no brace at all satisfies both.
 CANONICAL_HUMAN_GATE_ACTION = (
     CANONICAL_HUMAN_GATE_ACTION_MARKER + ' the cited task is a human decision '
-    "gate (metadata.operational_mode = 'gate' and/or "
+    "gate (metadata.task_kind = 'deterministic' and "
     'metadata.always_escalates = true), so it is awaiting human-operator '
     'sign-off only. No reconciliation stage may decide this question, and no '
     'stage may record a decision on the task (update_task / set_task_status) '
@@ -131,8 +135,8 @@ def render_gate_owned_action_norm() -> str:
         GATE_OWNED_ACTION_NORM_HEADING + '\n'
         'Before you write a finding, check whether the task it cites is a human '
         'decision gate — the structured markers are '
-        "metadata.operational_mode = 'gate' and metadata.always_escalates = "
-        'true, and EITHER one is sufficient. When it is, the finding is '
+        "metadata.task_kind = 'deterministic' and metadata.always_escalates = "
+        'true, and BOTH together make a human gate. When it is, the finding is '
         'evidence for a human, not work for a stage.\n\n'
         'PHRASE suggested_action ACCORDINGLY. Write it as awaiting '
         'human-operator sign-off only. Do NOT write it in any form that reads '
@@ -169,62 +173,26 @@ def render_gate_owned_action_norm() -> str:
 def extract_human_gated_task_ids(tasks: Iterable[object]) -> list[str]:
     """Return sorted, deduped str ids of human-gate-owned tasks.
 
-    A task qualifies when it is a ``dict`` with a ``dict`` ``metadata``
-    carrying ``operational_mode == 'gate'`` OR ``always_escalates is True``,
-    and a non-``None`` ``id`` (coerced to ``str``).  Malformed shapes are
-    skipped rather than raised on.  Callers pass
+    A task qualifies when it is a ``dict`` with a ``dict`` ``metadata`` that
+    is a human gate, and a non-``None`` ``id`` (coerced to ``str``).
+    Malformed shapes are skipped rather than raised on.  Callers pass
     ``task_filter.FilteredTaskTree.active_tasks``, which excludes done and
     cancelled tasks while keeping ``status == 'blocked'`` — the state a filed
     human gate sits in.
 
-    Three facts about this predicate that the code cannot show:
-
-    1. WHY THE SIBLING IS NOT REUSED.
-       ``curator_gate_resolution_sweep.extract_open_gate_task_ids`` filters on
-       ``operational_mode`` ALONE because its evidence is a
-       ``curator_gate_{id}`` Mem0 key that only exists for mode-gated tasks —
-       widening it in place would spend one Qdrant count per non-gate task to
-       learn nothing, breaking its documented contract.  Task 4814 needs the
-       broader population: the operational-routing coercion can produce a pure
-       human gate carrying ``always_escalates=true`` while leaving
-       ``operational_mode='llm'`` in place (see ``stage1_stall_detector``'s
-       rationale for ignoring ``operational_mode``), and the task names
-       "and/or" explicitly.
-
-    2. WHY ``TaskInterceptor._is_gate_metadata`` IS NOT IMPORTED.
-       ``middleware/task_interceptor.py::_is_gate_metadata`` (task 3446) is the
-       canonical gate predicate and implements both clauses above — but it
-       carries a THIRD, ``execution_class == 'operational'``, which answers
-       True on its own.  Importing it would rewrite findings citing
-       operational-class tasks that are not human gates.  The sibling selector
-       in this package resolved the same choice the same way, citing
-       ``_is_gate_metadata`` rather than importing a private staticmethod on a
-       middleware class whose contract is free to change for middleware
-       reasons.  That citation is what keeps the duplicated boolean honest.
-
-    3. WHY ``always_escalates`` IS MATCHED WITH ``is True``, NOT TRUTHILY.
-       Quoting ``_is_gate_metadata``'s own rationale: ``bool('false')`` is
-       True, so a loose read would silently accept the opposite of the
-       caller's intent.  ``'true'``, ``'false'``, ``1`` and
-       ``operational_mode == 'GATE'`` are all non-matches.
+    Selection is the C6 rule,
+    ``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``;
+    traversal is ``task_metadata_selection.py::select_task_ids_by_metadata``.
 
     This strictness bounds SELECTION, not the whole correction: a task that is
     not selected is never rewritten.  The one residual ambiguity is on the
     other side — a flag's top-level ``task_id`` channel carries no project, so
     see :func:`_flag_cited_task_ids` for what that costs.
 
-    The traversal — skips, ``str`` coercion, sorted dedup — is
-    ``task_metadata_selection.py::select_task_ids_by_metadata``; this function
-    supplies only the predicate.
-
     Pure: no I/O, no side effects.  Empty input returns ``[]``.
     """
     return select_task_ids_by_metadata(
-        tasks,
-        lambda metadata: (
-            metadata.get('operational_mode') == 'gate'
-            or metadata.get('always_escalates') is True
-        ),
+        tasks, lambda metadata: gate_declaration(metadata).is_human_gate,
     )
 
 
@@ -256,9 +224,12 @@ def stamp_curator_gate_sweep_provenance(flags):
 def _flag_cited_task_ids(flag, project_id=None):
     """Return the set of str task ids *flag* cites, from both id channels.
 
-    Reads the top-level ``task_id`` — split on ``','`` and stripped, because
-    ``FINDING_ITEM_SCHEMA`` documents a comma-joined multi-id shape — plus
-    every ``cited_tasks[i]['task_id']``.  ``cited_tasks`` is the AUTHORITATIVE
+    Reads the top-level ``task_id`` plus every ``cited_tasks[i]['task_id']``,
+    each parsed with
+    ``fused_memory/reconciliation/flag_identity.py::parse_flag_subject`` into
+    its components, because ``FINDING_ITEM_SCHEMA`` documents a comma-joined
+    multi-id shape; a composite citation therefore matches a gate id in
+    either component.  ``cited_tasks`` is the AUTHORITATIVE
     dedup key per that schema, and a finding may carry its task ONLY there (the
     shape observed in autopilot_video run 8b2d3371), so reading ``task_id``
     alone would miss the very population this module exists for.
@@ -275,19 +246,13 @@ def _flag_cited_task_ids(flag, project_id=None):
     which carries no project at all and so remains the one residual ambiguity.
     Omitting *project_id* keeps the unscoped behaviour.
 
-    None and blank ids contribute nothing.  Malformed shapes (a non-list
+    A value with no components (None, blank, or anything but a ``str`` or
+    ``int``) contributes nothing.  Malformed shapes (a non-list
     ``cited_tasks``, a non-dict entry) are skipped rather than raised on.
 
     Pure: no I/O, no side effects.
     """
-    ids = set()
-
-    raw_tid = flag.get('task_id')
-    if raw_tid is not None:
-        for part in str(raw_tid).split(','):
-            part = part.strip()
-            if part:
-                ids.add(part)
+    ids = set(parse_flag_subject(flag.get('task_id')).components)
 
     local_project = None if project_id is None else str(project_id)
     cited = flag.get('cited_tasks')
@@ -302,12 +267,7 @@ def _flag_cited_task_ids(flag, project_id=None):
                 and str(entry_project) != local_project
             ):
                 continue
-            raw = entry.get('task_id')
-            if raw is None:
-                continue
-            cited_id = str(raw).strip()
-            if cited_id:
-                ids.add(cited_id)
+            ids.update(parse_flag_subject(entry.get('task_id')).components)
 
     return ids
 

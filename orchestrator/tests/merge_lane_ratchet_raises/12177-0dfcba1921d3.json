@@ -1,0 +1,24 @@
+{
+  "task_id": "12177",
+  "reason": "Amendment: the merger's look-ahead hold no longer arms a request-queue getter once stop() was requested (heuristic 10, the same stop-state gate as _acquire_next_request); net-additive shutdown guard, not a failed refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1529,
+      "current": 1530
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_await_dispatch_decision",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5840,
+      "current": 5841
+    }
+  ]
+}

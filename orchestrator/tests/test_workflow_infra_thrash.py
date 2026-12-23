@@ -5,20 +5,30 @@ Mirrors the style of ``test_workflow_no_plan_cycle.py``: builds a minimal
 directly to assert state transitions. Counters live inside the typed
 ``metadata.retry_ledger`` blob (:class:`shared.task_metadata.RetryLedger`).
 
-The counter is keyed by iteration-log entry count (canonical "agent ran
-real work" signal).  Steward fix-commits will reset the counter via
-iteration-log growth — that is intentional and the counter resets to 1.
+The counter is keyed by the iteration log's work-entry count (canonical
+"agent ran real work" signal): only growth in that count resets it to 1.
+Bookkeeping lines (rebases, re-derives, stale-base re-verifies) and commits
+that write no work entry, such as a steward fix-commit, leave it counting.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _iteration_log_fixtures import work_entries
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from escalation.models import Escalation
 
+from orchestrator.artifacts import (
+    InterIterationRebase,
+    IterationEntry,
+    PlanStepRederive,
+    StaleBaseReverify,
+    TaskArtifacts,
+)
 from orchestrator.config import OrchestratorConfig
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -28,7 +38,7 @@ class _Fixture:
     wf: TaskWorkflow
     update_task: AsyncMock
     mark_blocked: AsyncMock
-    iteration_log: list[dict]
+    iteration_log: list[IterationEntry]
     queue: MagicMock
 
 
@@ -59,7 +69,7 @@ def _make(
     task_id: str = '99',
     metadata: dict | None = None,
     backend_metadata: dict | None = None,
-    iteration_log: list[dict] | None = None,
+    iteration_log: list[IterationEntry] | None = None,
     resolved_l0s: list[Escalation] | None = None,
     update_task_raises: bool = False,
     get_task_raises: bool = False,
@@ -119,10 +129,10 @@ def _make(
         escalation_queue=queue,  # type: ignore[arg-type]
     )
 
-    # Stub artifacts.read_iteration_log() — no real .task/ directory needed.
+    # Stub artifacts.read_iteration_entries() — no real .task/ directory needed.
     iter_log = list(iteration_log or [])
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=(iter_log, []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=(iter_log, []))
 
     # Stub _mark_blocked — we only care about how _check_infra_resume_thrash
     # routes.
@@ -159,7 +169,7 @@ async def test_counter_increments_on_consecutive_infra_resumes_no_iter_growth():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],  # still 5
+        iteration_log=work_entries(5),  # still 5
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -184,7 +194,7 @@ async def test_counter_resets_to_one_when_iteration_log_grows():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(8)],  # grew 5 → 8
+        iteration_log=work_entries(8),  # grew 5 → 8
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -209,7 +219,7 @@ async def test_counter_resets_to_zero_on_non_infra_category():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],  # unchanged
+        iteration_log=work_entries(5),  # unchanged
         resolved_l0s=[_esc(category='task_failure')],
     )
 
@@ -232,7 +242,7 @@ async def test_counter_promotes_to_l1_at_threshold():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],  # unchanged
+        iteration_log=work_entries(5),  # unchanged
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -277,7 +287,7 @@ async def test_no_queue_skips_classification_and_resets_counter():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=work_entries(5),
         no_queue=True,
     )
 
@@ -304,7 +314,7 @@ async def test_persistence_failure_escalates_to_human():
                 'last_infra_resume_iteration_count': 0,
             },
         },
-        iteration_log=[{'iteration': 1}],
+        iteration_log=work_entries(1),
         resolved_l0s=[_esc(category='infra_issue')],
         update_task_raises=True,
     )
@@ -332,7 +342,7 @@ async def test_corrupt_counter_metadata_treated_as_zero():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=work_entries(5),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -356,7 +366,7 @@ async def test_non_dict_retry_ledger_treated_as_fresh_ledger():
     """
     f = _make(
         metadata={'retry_ledger': 'garbage'},
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=work_entries(5),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -373,7 +383,7 @@ async def test_list_retry_ledger_treated_as_fresh_ledger():
     """Same as above but for a list-shaped ``retry_ledger`` blob."""
     f = _make(
         metadata={'retry_ledger': ['not', 'a', 'dict']},
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=work_entries(5),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -396,7 +406,7 @@ async def test_picks_most_recent_resolved_l0_by_resolved_at():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=work_entries(5),
         resolved_l0s=[older, newer],  # in any order
     )
 
@@ -416,7 +426,7 @@ async def test_metadata_round_trips_via_scheduler_update():
     keys."""
     f = _make(
         metadata={},
-        iteration_log=[{'iteration': i} for i in range(3)],
+        iteration_log=work_entries(3),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -456,7 +466,7 @@ async def test_persists_memory_hints_from_fresh_backend_metadata():
     f = _make(
         metadata=in_memory_md,
         backend_metadata=backend_md,
-        iteration_log=[{'iteration': i} for i in range(5)],  # unchanged → infra_issue increments
+        iteration_log=work_entries(5),  # unchanged → infra_issue increments
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -491,7 +501,7 @@ async def test_get_task_failure_falls_back_to_in_memory_metadata_and_warns(caplo
             'memory_hints': {'entities': ['E1']},
         },
         get_task_raises=True,
-        iteration_log=[{'iteration': 1}],
+        iteration_log=work_entries(1),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -518,3 +528,65 @@ async def test_get_task_failure_falls_back_to_in_memory_metadata_and_warns(caplo
     ), (
         f'Expected warning about get_task refresh failure; got: {warning_texts}'
     )
+
+
+# --- Row 9 (task 9178): bookkeeping entries are not agent progress ---------
+
+_BOOKKEEPING_ENTRIES = (
+    InterIterationRebase(
+        iteration=3, event_label='rebase', old_base='a' * 40, new_base='b' * 40,
+        distance_commits=1, cohort='continuous', summary='rebased',
+    ),
+    PlanStepRederive(iteration=3, rederived_steps=('step-1',), summary='re-derived'),
+    StaleBaseReverify(
+        verify_attempt=1, old_base='b' * 40, main='c' * 40, distance_commits=2, summary='stale',
+    ),
+)
+
+
+@pytest.mark.asyncio
+class TestInfraThrashCountsWorkEntries:
+    """Row 9: rebase, rederive and stale-base entries are not agent progress."""
+
+    _THRESHOLD = 3
+    _LAST_COUNT = 3
+
+    def _workflow(self, tmp_path: Path, *entries):
+        f = _make(
+            metadata={'retry_ledger': {
+                'consecutive_infra_resume_failures': self._THRESHOLD - 1,
+                'last_infra_resume_iteration_count': self._LAST_COUNT,
+            }},
+            resolved_l0s=[_esc(category='infra_issue')],
+            max_consecutive_infra_resumes=self._THRESHOLD,
+        )
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init('99', 'T', 'd', base_commit='base')
+        for entry in entries:
+            artifacts.append_iteration_entry(entry)
+        f.wf.artifacts = artifacts
+        return f
+
+    async def test_bookkeeping_growth_is_not_progress(self, tmp_path):
+        work = work_entries(self._LAST_COUNT)
+        f = self._workflow(tmp_path, *work, *_BOOKKEEPING_ENTRIES)
+
+        outcome = await f.wf._check_infra_resume_thrash()
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.kwargs.get('escalate_to_human') is True
+
+    async def test_one_more_work_entry_resets_the_counter(self, tmp_path):
+        work = work_entries(self._LAST_COUNT + 1)
+        f = self._workflow(tmp_path, *work, *_BOOKKEEPING_ENTRIES)
+
+        outcome = await f.wf._check_infra_resume_thrash()
+
+        assert outcome is None
+        f.mark_blocked.assert_not_awaited()
+        ledger = _persisted_metadata(f.update_task)['retry_ledger']
+        assert ledger['consecutive_infra_resume_failures'] == 1
+        assert ledger['last_infra_resume_iteration_count'] == self._LAST_COUNT + 1

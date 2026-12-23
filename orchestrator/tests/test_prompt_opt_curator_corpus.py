@@ -10,10 +10,13 @@ real LLM call (the frontier proposer is always dependency-injected).
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from _curator_replay_fixtures import make_synthetic_tickets_db
+from _eval_refusal import REFUSAL_COST_USD, answered, refused_agent_result
 
 from orchestrator.evals.prompt_opt.curator_corpus import (
     CuratorCorpusManifest,
@@ -23,6 +26,7 @@ from orchestrator.evals.prompt_opt.curator_corpus import (
     _parse_frontier_label,
     audit_curator_corpus,
     build_curator_corpus,
+    propose_curator_label_frontier,
     read_curator_decisions,
     recover_recorded_action,
     select_spot_check_subset,
@@ -655,3 +659,27 @@ class TestAuditCuratorCorpus:
         assert report.ok is False
         assert report.item_count == 0
         assert 'item_count' in report.failures
+
+
+class TestProposeCuratorLabelFrontierWaitsOutACap:
+    @pytest.mark.defect('followup:14766:010fbf3dfec533f3')
+    @pytest.mark.asyncio
+    async def test_a_capped_proposal_is_retried_fresh_and_its_spend_summed(self, tmp_path: Path) -> None:
+        invoke = AsyncMock(side_effect=[
+            dataclasses.replace(refused_agent_result(), session_id='sess-curator'),
+            answered({'action': 'drop', 'justification': 'covered'}, cost_usd=0.2),
+        ])
+        sleep = AsyncMock()
+        with (
+            patch('orchestrator.evals.prompt_opt.curator_corpus.invoke_agent', invoke),
+            patch('shared.cli_invoke.asyncio.sleep', sleep),
+        ):
+            label = await propose_curator_label_frontier({'title': 't'}, cwd=tmp_path)
+
+        assert label.action == 'drop'
+        assert label.cost_usd == pytest.approx(REFUSAL_COST_USD + 0.2)
+        assert invoke.await_count == 2
+        first, second = invoke.await_args_list
+        assert second.kwargs['prompt'] == first.kwargs['prompt']
+        assert second.kwargs.get('resume_session_id') is None
+        sleep.assert_awaited_once()

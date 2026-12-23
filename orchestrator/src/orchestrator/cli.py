@@ -11,20 +11,39 @@ import signal
 import socket
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractContextManager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
-from dotenv import load_dotenv
-from shared.project_layout import runs_db, tasks_db
+from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
+from shared.project_layout import CheckoutRootError, escalation_queue_dir, main_checkout_of, runs_db
+from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
-from orchestrator.config import ConfigRequiredError, OrchestratorConfig, load_config
-from orchestrator.config_census_ignore import audit_census_ignore_entries
-from orchestrator.main_checkout_defaults import cli_default
-from orchestrator.shadow_types import ShadowShape
+from orchestrator import host_disk, routing
+from orchestrator.cli_config import (
+    CONFIG_OPTION_HELP_PREFIX,
+    load_program_dotenv,
+    pass_config,
+    pass_config_loader,
+)
+from orchestrator.cli_known_red import known_red_group
+from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig, census_config_keys
+from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_entries
+from orchestrator.evals.cli import eval_cli
+from orchestrator.open_file_limit import raise_open_file_soft_limit
+from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
+from orchestrator.verify_cache.stage1_report_limits import (
+    FILE_EVERY_HOURS_DEFAULT,
+    FILING_CAP,
+    KEY_FILES_PER_MODULE_DEFAULT,
+    KEY_UNITS_PER_RUN_DEFAULT,
+    LANDINGS_PER_RUN_DEFAULT,
+    LANE_BOUND_SHARE,
+)
 from orchestrator.verify_cancel import (
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
     WATCHDOG_KILL_GRACE_SECS,
     WatchdogTrigger,
@@ -45,6 +64,13 @@ from orchestrator.verify_cancel import (
     write_pgid_file,
     write_worktree_path,
 )
+from orchestrator.verify_scope_registry import (
+    ScopeRun,
+    StopCause,
+    reap_dead_runs,
+    registry_dir,
+    scope_run,
+)
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
@@ -52,16 +78,19 @@ if TYPE_CHECKING:
     from orchestrator.verify import VerifyResult
     from orchestrator.verify_runner import MergeVerifySpec
 
-load_dotenv()  # loads .env into os.environ (e.g. CLAUDE_OAUTH_TOKEN_A/B)
-
 LOG_FORMAT = '%(asctime)s %(levelname)-8s [%(name)s] %(message)s'
 DATE_FORMAT = '%Y-%m-%d %H:%M:%S'
+HOST_HYGIENE_SCRIPT = PurePosixPath('scripts/verify_host_hygiene.py')
 
 # How long after asyncio.run() returns to wait before force-exiting.
 # The watchdog is armed AFTER asyncio.run() returns (not before) so that
 # long orchestration runs are never affected. After this deadline a diagnostic
-# dump is written to stderr and os._exit(137) fires.
+# dump is written to stderr and os._exit(137) fires. asyncio.run()'s own
+# teardown is bounded separately, by the teardown watchdog below.
 SHUTDOWN_WATCHDOG_TIMEOUT_SECS = 30
+
+# Bounds asyncio.run()'s own teardown, which starts once the main coroutine has ended.
+TEARDOWN_WATCHDOG_TIMEOUT_SECS = 10
 
 # Bounded wait (task 2306 α) for acquiring the laptop persistent-worktree
 # merge-verify fcntl.flock (verify_cancel.acquire_merge_verify_flock) when
@@ -69,6 +98,11 @@ SHUTDOWN_WATCHDOG_TIMEOUT_SECS = 30
 # distinguished contention VerifyResult instead of ever falling back to an
 # ephemeral worktree. Monkeypatchable so tests run the bounded wait fast.
 MERGE_VERIFY_FLOCK_WAIT_SECS = 10.0
+
+# How long cancel-verify waits, across its whole dead-run sweep, for the run it
+# just SIGKILLed to release its scope record's flock (its fds close a moment
+# after the signal). A record still locked at the deadline is a live run's.
+CANCEL_SCOPE_SETTLE_SECS = 5.0
 
 
 def _env_float(name: str, default: float) -> float:
@@ -111,6 +145,7 @@ def _force_exit_after_delay(
     *,
     stream=None,
     _exit: 'Callable[[int], None] | None' = None,
+    phase: str = 'after asyncio.run() returned',
 ) -> 'WatchdogHandle':
     """Arm a daemon-thread watchdog that force-exits if not disarmed in time.
 
@@ -131,9 +166,10 @@ def _force_exit_after_delay(
     and ``thread: threading.Thread``).  Calling ``handle.disarm()`` (even
     multiple times) is safe and prevents the watchdog from firing.
     ``handle.thread`` is exposed for tests that want to ``join()`` after
-    assertions to guarantee the watchdog thread has exited; the orchestrator
-    intentionally never disarms so the watchdog guards interpreter shutdown
-    (atexit callbacks + ``threading._shutdown()`` joining non-daemon threads).
+    assertions to guarantee the watchdog thread has exited. The orchestrator
+    intentionally never disarms its post-run watchdog, so it guards interpreter
+    shutdown (atexit callbacks + ``threading._shutdown()`` joining non-daemon
+    threads). *phase* names the window being guarded in the dump header.
 
     The ``_exit`` parameter is an injectable exit callable (default
     ``os._exit``). Injecting a stub in tests means a leaked/late-firing daemon
@@ -158,7 +194,7 @@ def _force_exit_after_delay(
         try:
             import traceback
 
-            lines = ['SHUTDOWN WATCHDOG FIRED — process hung after asyncio.run() returned\n']
+            lines = [f'SHUTDOWN WATCHDOG FIRED — process hung {phase}\n']
             frames = sys._current_frames()
             for t in threading.enumerate():
                 frame = frames.get(t.ident) if t.ident is not None else None
@@ -190,6 +226,54 @@ def _force_exit_after_delay(
     return WatchdogHandle(disarm=disarm, thread=thread)
 
 
+_T = TypeVar('_T')
+
+
+def _run_with_bounded_teardown(
+    main: Callable[[], Awaitable[_T]],
+    *,
+    teardown_secs: float,
+    _exit: Callable[[int], None] | None = None,
+) -> _T:
+    """``asyncio.run(main())``, force-exiting if asyncio.run's teardown hangs.
+
+    asyncio.run cancels every task left when *main* ends and waits on them with
+    no timeout, so one task that ignores its cancel would hold the process
+    forever (task 7247). The watchdog is armed only once *main* has ended and
+    is disarmed when asyncio.run returns.
+    """
+    armed: list[WatchdogHandle] = []
+
+    async def _main_then_arm() -> _T:
+        try:
+            return await main()
+        finally:
+            armed.append(_force_exit_after_delay(
+                teardown_secs, _exit=_exit, phase="in asyncio.run()'s teardown",
+            ))
+            _log_tasks_left_for_teardown()
+
+    try:
+        return asyncio.run(_main_then_arm())
+    finally:
+        for handle in armed:
+            handle.disarm()
+
+
+def _log_tasks_left_for_teardown() -> None:
+    """Name, at WARNING, every task asyncio.run()'s teardown will cancel and wait on.
+
+    The teardown watchdog's dump shows thread stacks only, so this line is what
+    names the task that ignored its cancel.
+    """
+    current = asyncio.current_task()
+    leftovers = sorted(t.get_name() for t in asyncio.all_tasks() if t is not current)
+    if leftovers:
+        logging.getLogger(__name__).warning(
+            "asyncio.run()'s teardown will cancel and wait on %d task(s): %s", len(leftovers), leftovers,
+        )
+
+
 def _make_cancel_handler(main_task, logger):
     """Build an idempotent SIGTERM/SIGINT handler.
 
@@ -215,7 +299,15 @@ def _make_cancel_handler(main_task, logger):
     return _cancel
 
 
-@click.group()
+class _DotenvProgramGroup(click.Group):
+    """Root group that loads .env when run as a program (console script, python -m), never on import or CliRunner.invoke."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        load_program_dotenv()
+        return super().__call__(*args, **kwargs)
+
+
+@click.group(cls=_DotenvProgramGroup)
 @click.option('--verbose', is_flag=True, help='Enable debug logging')
 def main(verbose: bool):
     """Dark Factory agent orchestrator."""
@@ -228,14 +320,30 @@ def main(verbose: bool):
     )
 
 
+def _prepare_process_before_dispatch(logger: logging.Logger) -> None:
+    """Process-wide setup that precedes every agent and verify spawn; each step is non-fatal."""
+    try:
+        raise_open_file_soft_limit()
+    except Exception:
+        logger.warning(
+            'Raising the open-file soft limit (RLIMIT_NOFILE) failed (non-fatal, startup continues)',
+            exc_info=True,
+        )
+    # The sweep is host-wide, so it also reclaims fused-memory's and scripts' orphans.
+    # See shared/src/shared/spawn_temp_files.py::sweep_orphaned_spawn_temp_files.
+    try:
+        sweep_orphaned_spawn_temp_files()
+    except Exception:
+        logger.warning(
+            'Startup sweep of orphaned agent-spawn temp files failed (non-fatal, startup continues)',
+            exc_info=True,
+        )
+
+
 @main.command()
 @click.option('--prd', type=click.Path(exists=True, path_type=Path), default=None,
               help='Path to PRD markdown file (omit to run existing tasks)')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH '
-                   'is set). Selects the target project — sets project_root and '
-                   'fused_memory.project_id.')
+@pass_config()
 @click.option('--dry-run', is_flag=True, help='Populate tasks only, do not execute')
 @click.option('--delay', default=None,
               help='Delay before executing tasks (e.g. 4h, 30m, 90s). '
@@ -243,29 +351,26 @@ def main(verbose: bool):
 @click.option('--force-dirty-start', is_flag=True,
               help='project_root with uncommitted changes always starts; this '
                    'silently skips filing the born-at-L2 cleanup escalation')
-@click.option('--retag-modules', is_flag=True,
-              help='Force re-tag all non-done/cancelled tasks with code modules')
 @click.option('--until-idle', is_flag=True,
               help='Exit when the task queue drains (default: run forever, '
                    'idling for newly-scheduled tasks)')
-def run(prd: Path | None, config_path: Path | None, dry_run: bool, delay: str | None,
-        force_dirty_start: bool, retag_modules: bool, until_idle: bool):
+def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str | None,
+        force_dirty_start: bool, until_idle: bool):
     """Run the orchestrator against a PRD, or execute existing tasks if no PRD given."""
-    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+    from orchestrator.deployed_sha import (
+        RUN_STARTUP_MODULE,
+        capture_deployed_sha,
+        resolve_code_checkout,
+    )
 
     # Task 6565 (D1): importing the harness loads the whole verify wire path, so
     # bracketing this one import records which commit the process runs.
     deployed_sha = capture_deployed_sha(
-        resolve_code_checkout(), lambda: importlib.import_module('orchestrator.harness'),
+        resolve_code_checkout(), lambda: importlib.import_module(RUN_STARTUP_MODULE),
     )
     from orchestrator.harness import Harness
 
     delay_secs = _parse_duration(delay) if delay else 0
-    try:
-        config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
     if deployed_sha is None and config.enabled_verify_runners:
         click.echo(
             'Error: a remote verify runner is enabled but this process cannot read the '
@@ -274,8 +379,9 @@ def run(prd: Path | None, config_path: Path | None, dry_run: bool, delay: str | 
             err=True,
         )
         sys.exit(1)
-    harness = Harness(config, deployed_sha=deployed_sha)
     logger = logging.getLogger(__name__)
+    _prepare_process_before_dispatch(logger)
+    harness = Harness(config, deployed_sha=deployed_sha)
 
     async def _main():
         # Route SIGTERM/SIGINT through asyncio so CancelledError flows into
@@ -299,15 +405,16 @@ def run(prd: Path | None, config_path: Path | None, dry_run: bool, delay: str | 
         return await harness.run(
             prd, dry_run=dry_run, delay_secs=delay_secs,
             force_dirty_start=force_dirty_start,
-            retag_modules=retag_modules,
             until_idle=until_idle,
+            apply_project_slice_weight=True,
         )
 
     try:
-        report = asyncio.run(_main())
+        report = _run_with_bounded_teardown(_main, teardown_secs=TEARDOWN_WATCHDOG_TIMEOUT_SECS)
     except asyncio.CancelledError:
         click.echo('Orchestrator cancelled', err=True)
-        # asyncio.run() has returned — arm the watchdog NOW to guard interpreter
+        # asyncio.run() has returned, its teardown bounded by the teardown
+        # watchdog and that watchdog disarmed — arm this one NOW to guard interpreter
         # shutdown (atexit callbacks + threading._shutdown() joining non-daemon
         # threads). The watchdog is intentionally NOT disarmed: if shutdown
         # completes cleanly, the daemon thread is killed with the process;
@@ -322,7 +429,9 @@ def run(prd: Path | None, config_path: Path | None, dry_run: bool, delay: str | 
 
     # asyncio.run() has returned and the report has been emitted — arm the watchdog
     # NOW to guard interpreter shutdown (atexit callbacks + threading._shutdown()
-    # joining non-daemon threads). Placed AFTER click.echo so user-visible work is
+    # joining non-daemon threads). asyncio.run()'s own teardown was bounded
+    # separately, by the teardown watchdog, which is disarmed before the report
+    # echo. Placed AFTER click.echo so user-visible work is
     # not covered by the timer; placed BEFORE the sys.exit(1) branch so both the
     # clean and blocked-exit paths are guarded — non-daemon threads from
     # harness.run() can linger regardless of whether tasks were blocked.
@@ -342,22 +451,14 @@ def run(prd: Path | None, config_path: Path | None, dry_run: bool, delay: str | 
 
 
 @main.command()
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH '
-                   'is set). Selects the target project — sets project_root and '
-                   'fused_memory.project_id.')
-def status(config_path: Path | None):
+@pass_config()
+def status(config: OrchestratorConfig):
     """Show current task tree and status."""
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
+
     from orchestrator.scheduler import Scheduler
 
-    try:
-        config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
-    scheduler = Scheduler(config, override_store=OverrideStore.from_config(config))
+    scheduler = Scheduler(config, override_store=OverrideStore(config.overrides_db_path))
 
     async def _show():
         tasks = await scheduler.get_tasks()
@@ -376,36 +477,425 @@ def status(config_path: Path | None):
 
 
 @main.command('flake-ledger')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH '
-                   'is set). Selects the target project — sets project_root and '
-                   'fused_memory.project_id.')
-def flake_ledger_cmd(config_path: Path | None):
+@pass_config()
+def flake_ledger_cmd(config: OrchestratorConfig):
     """Print the flake ledger report: open debt, recurrence chains, health counters.
 
     READ ONLY. This command opens no debt, files no task, resolves nothing and
     escalates nothing, and it will NOT create a ledger DB for a project that has
-    none — it reports the absence instead.
+    none — it reports the absence instead. It also reads each open row's owner
+    status live from fused-memory, and says READ FAILED when it cannot.
     """
     # Named flake_ledger_cmd so the function does not shadow the flake_ledger module.
     from orchestrator.flake_ledger import ledger_db_path
-    from orchestrator.flake_report import build_report, render_report
+    from orchestrator.flake_report import (
+        build_configured_report,
+        corroborate_owners,
+        render_report,
+    )
+    from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 
+    # Built only when there are owners to read, so an absent ledger never builds one.
+    async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
+        from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+        from orchestrator.scheduler import Scheduler
+
+        client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
+        return await client.get_statuses(ids)
+
+    report = build_configured_report(
+        ledger_db_path(Path(config.project_root)), config.flake_ledger,
+        rerun_unreachable_by_call_site=rerun_unreachable_by_call_site(config),
+    )
+    report = asyncio.run(corroborate_owners(report, read_statuses))
+    click.echo(render_report(report))
+
+
+@main.command('flake-ledger-accept')
+@pass_config()
+@click.argument('test_id')
+@click.option(
+    '--ruling', required=True,
+    help='The human won\'t-fix ruling this cites: who ruled, when, and the item, '
+         'for example "Leo 2026-11-28, item 731".',
+)
+def flake_ledger_accept_cmd(config: OrchestratorConfig, test_id: str, ruling: str):
+    """Record a won't-fix acceptance for TEST_ID's open debt row.
+
+    Refused unless the row's owner reads cancelled or gone, read live from
+    fused-memory. While the acceptance holds, the age backstop skips the row and
+    `orchestrator flake-ledger` shows it ACCEPTED. This writes the ledger only,
+    never task status.
+    """
+    from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+    from orchestrator.flake_debt_acceptance import AcceptRefused, accept_debt
+    from orchestrator.flake_ledger import ledger_db_path
+    from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
+    from orchestrator.scheduler import Scheduler
+
+    client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
+    outcome = asyncio.run(accept_debt(
+        ledger_db_path(Path(config.project_root)), test_id, ruling=ruling, task_client=client,
+        owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
+    ))
+    if isinstance(outcome, AcceptRefused):
+        click.echo(f'flake-ledger-accept: {outcome.refusal}: {outcome.detail}', err=True)
+        sys.exit(1)
+    click.echo(
+        f'accepted {outcome.test_id} cycle {outcome.open_count} owner {outcome.owner_task_id} '
+        f'as won\'t-fix: {outcome.ruling}'
+    )
+
+
+@main.group('verify-cache')
+def verify_cache_group():
+    """The verify-result cache (plans/verify-result-cache-prd.md)."""
+
+
+@verify_cache_group.command('status')
+@pass_config()
+def verify_cache_status_cmd(config: OrchestratorConfig):
+    """Print each role's cache mode, the registry's greens by tier, and the kill switch.
+
+    READ ONLY: it will NOT create a registry for a project that has none.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.verify_cache.registry import (
+        Registry,
+        RegistryError,
+        RegistrySummary,
+        registry_db_path,
+    )
+    from orchestrator.verify_cache.status import render_status
+
+    summary: RegistrySummary | RegistryError
     try:
-        config = load_config(config_path)
-    except ConfigRequiredError as e:
+        summary = asyncio.run(Registry(registry_db_path(Path(config.project_root))).summary())
+    except RegistryError as e:
+        summary = e
+    for line in render_status(config.verify_cache, summary, datetime.now(UTC)):
+        click.echo(line)
+
+
+@verify_cache_group.command('audit-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree audited.')
+@click.argument('nodes', nargs=-1)
+def verify_cache_audit_run_cmd(config: OrchestratorConfig, nodes: tuple[str, ...]):
+    """Run every module's test, lint and type legs uncached, printing failures as <module>::<node id>.
+
+    A red lint or type leg names no test and prints as <module>::__leg__.py::<leg>.
+    The offline lane's verify-cache-audit command (plans/verify-result-cache-prd.md § Audit).
+    Given NODES, as it prints them, it runs only those tests, each in its module's serial
+    confirm form, and each named lint or type leg whole, as the lane's narrowed confirm does.
+    Each run's logs, and a detect's pass record, go to a new directory of the observation store
+    under the tree's main checkout's data/ (verify_cache/observation_store.py).
+    """
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env, run_audit
+    from orchestrator.verify_cache.observation_store import store_of
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    sys.exit(asyncio.run(run_audit(tree, config, store_of(tree), nodes)))
+
+
+def _checked_plain_every_option(_ctx: click.Context, _param: click.Parameter, value: int) -> int:
+    try:
+        return checked_plain_every(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
+@verify_cache_group.command('observe-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree observed.')
+@click.option('--every-hours', type=click.FloatRange(min=0, min_open=True), required=True,
+              help='How long a usable pass of either kind, observed or plain, stays current before the next is due.')
+@click.option('--plain-every', type=int, default=PLAIN_EVERY_DEFAULT, show_default=True,
+              callback=_checked_plain_every_option,
+              help='One due pass in this many runs plain, without the observer, as the baseline for what '
+                   'observing costs; 0 means never.')
+def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float, plain_every: int):
+    """Run every module's test leg under the verify cache's observer, when a pass is due.
+
+    The offline lane's verify-cache-observe command (plans/verify-result-cache-prd-a7-per-test.md O6b).
+    Each test that failed under observation is re-run unobserved and flagged; the pass record goes
+    to the observation store under the tree's main checkout's data/. One due pass in --plain-every
+    runs plain instead: each module once, unobserved, timed as the baseline (A7.22). Exits 0 when no
+    pass is due or the pass left a usable record, 1 when it could not run or left none; it never names a test.
+    """
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import ObservedPassInputs, observe_run, real_seams
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    inputs = ObservedPassInputs(tree, config, store_of(tree), every_hours, plain_every=plain_every)
+    sys.exit(asyncio.run(observe_run(inputs, real_seams(tree, config))))
+
+
+@verify_cache_group.command('observed-pass-check')
+def verify_cache_observed_pass_check_cmd():
+    """Check that the newest observed pass in the store of the current directory's main checkout is usable.
+
+    Exits 0 when it is, 75 when there is no observed pass yet, and 1 when it is unusable or the
+    store cannot be read. The last line is a compact JSON note of the verdict.
+    """
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import run_check
+
+    sys.exit(run_check(store_of(Path.cwd())))
+
+
+@verify_cache_group.command('report')
+@pass_config_loader(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree. '
+                         'Not needed with --check or --capstone-check.')
+@click.option('--file-every-hours', type=click.FloatRange(min=0, min_open=True), default=FILE_EVERY_HOURS_DEFAULT,
+              help=f'At most {FILING_CAP} defect tasks are filed per this many hours; '
+                   f'the report\'s own window ({FILE_EVERY_HOURS_DEFAULT:g}) when omitted.')
+@click.option('--key-units-per-run', type=click.IntRange(min=1), default=KEY_UNITS_PER_RUN_DEFAULT,
+              help='At most this many units are keyed per run; a unit keys one (observed pass, commit) pair '
+                   'or compares two observations of one pass\'s sampled tests.')
+@click.option('--landings-per-run', type=click.IntRange(min=1), default=LANDINGS_PER_RUN_DEFAULT,
+              help='At most this many landings on main have their fall-back places computed per run.')
+@click.option('--key-files-per-module', type=click.IntRange(min=1), default=KEY_FILES_PER_MODULE_DEFAULT,
+              help='Every test of this many test files per module is sampled for the key figures.')
+@click.option('--check', is_flag=True,
+              help='Run no report: answer whether the newest report run measured every section and its filing is '
+                   'done (predicate πR), reading the records of the current directory\'s main checkout.')
+@click.option('--capstone-check', is_flag=True,
+              help='Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes '
+                   'since its anchor (predicate πC), reading the current directory\'s main checkout.')
+def verify_cache_report_cmd(
+    config_loader: Callable[[], OrchestratorConfig], file_every_hours: float, key_units_per_run: int,
+    landings_per_run: int, key_files_per_module: int, check: bool, capstone_check: bool,
+):
+    """Print the stage-1 report's four defect tables from the observation store, filing the first and the third,
+    its key figures, the cost of observing and the capstone's anchor.
+
+    plans/verify-result-cache-prd-a7-per-test.md A7.4 and leaves R2 and R3. Every line is a '# ' comment naming no
+    test. The key figures say how often a narrow key would have held at a merge verify, what differed between runs
+    under the same key, and which fall-back places tests reach; they file nothing.
+    The work per run is bounded: each run keys at most the given units and landings and keeps the rest for later.
+    It starts no work after LANE_BOUND_SHARE of git.offline_lane_run_timeout_secs from its start, and running out
+    while reading the tables pass is a failure to read.
+    Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
+    an unreachable task server or a filing already in progress is printed and exits 0.
+
+    --check and --capstone-check (A7.20's πR and πC) run no report and need no config: each reads the records of
+    the current directory's main checkout, writes nothing, ends with a compact JSON note, and exits 0 on pass,
+    75 on not yet and 1 when a record cannot be read or the directory is in no checkout.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.verify_cache.defect_filing import file_rows
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.run_budget import RunBudget
+    from orchestrator.verify_cache.stage1.keying_run import KeyingLimits
+    from orchestrator.verify_cache.stage1_report import (
+        EXIT_COULD_NOT_READ,
+        ReportInputs,
+        run_report,
+    )
+    from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+
+    if check and capstone_check:
+        raise click.UsageError('give at most one of --check and --capstone-check')
+    if check or capstone_check:
+        from orchestrator.verify_cache.stage1_report_checks import (
+            run_capstone_check,
+            run_report_check,
+            run_unreadable,
+        )
+
+        try:
+            checkout = main_checkout_of(Path.cwd())
+        except CheckoutRootError as exc:
+            sys.exit(run_unreadable(f'no main checkout for {Path.cwd()}: {exc}'))
+        if check:
+            sys.exit(run_report_check(checkout))
+        main_ref = GitConfig.model_fields['main_branch'].default
+        sys.exit(asyncio.run(run_capstone_check(checkout, main_ref, datetime.now(UTC))))
+
+    config = config_loader()
+    tree = Path(config.project_root)
+    try:
+        main_checkout = main_checkout_of(tree)
+    except CheckoutRootError as exc:
+        say(f'{STATE_TEXT[SectionState.COULD_NOT_READ]}: no main checkout for {tree}: {exc}')
+        sys.exit(EXIT_COULD_NOT_READ)
+    now = datetime.now(UTC)
+    inputs = ReportInputs(
+        tree=tree,
+        store=store_of(tree),
+        main_checkout=main_checkout,
+        filer=functools.partial(file_rows, config.fused_memory.url),
+        file_every_hours=file_every_hours,
+        now=now,
+        home=Path.home(),
+        runs_db=runs_db(main_checkout),
+        main_ref=config.git.main_branch,
+        keying=KeyingLimits(key_units_per_run, landings_per_run, key_files_per_module),
+        budget=RunBudget.within(now, config.git.offline_lane_run_timeout_secs, share=LANE_BOUND_SHARE),
+    )
+    sys.exit(asyncio.run(run_report(inputs)))
+
+
+@verify_cache_group.command('record-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree recorded.')
+@click.option('--log-dir', type=click.Path(path_type=Path), default=None,
+              help='Where each module\'s raw output and shards are written '
+                   '(default: <project_root>/.df-verify-cache-record).')
+@click.option('--registry', 'registry_path', type=click.Path(path_type=Path), default=None,
+              help='The registry the recordings are written to '
+                   '(default: the registry of the tree\'s main checkout).')
+def verify_cache_record_run_cmd(config: OrchestratorConfig, log_dir: Path | None, registry_path: Path | None):
+    """Run every module's test leg with per-test recording on, and record each green module's tests.
+
+    The offline lane's verify-cache-record command (plans/verify-result-cache-prd.md A3).
+    """
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.record_run import DEFAULT_LOG_DIR, run_record
+    from orchestrator.verify_cache.registry import Registry, registry_db_path
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    if registry_path is None:
+        try:
+            registry_path = registry_db_path(main_checkout_of(tree))
+        except CheckoutRootError as exc:
+            raise click.ClickException(f'cannot find the main checkout of {tree}: {exc}') from exc
+    sys.exit(asyncio.run(run_record(tree, config, log_dir or tree / DEFAULT_LOG_DIR, Registry(registry_path))))
+
+
+@verify_cache_group.command('enable')
+@click.option('--reason', required=True, help='Why the cache is safe to re-enable; recorded on the policy row.')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Selects the target project.')
+def verify_cache_enable_cmd(reason: str, config: OrchestratorConfig):
+    """Clear the verify cache's kill switch (an operator write, plans/verify-result-cache-prd.md § Audit).
+
+    Also resolves the pending kill-switch L2 blockers, whose disable this ends.
+    """
+    from datetime import UTC, datetime
+
+    from escalation.queue import EscalationQueue
+
+    from orchestrator.verify_cache.audit import enable
+    from orchestrator.verify_cache.audit_hook import resolve_ended_blockers
+    from orchestrator.verify_cache.registry import Registry, RegistryError, registry_db_path
+    from orchestrator.verify_cache.status import render_status
+
+    project_root = Path(config.project_root)
+    registry = Registry(registry_db_path(project_root))
+    now = datetime.now(UTC)
+    try:
+        policy = asyncio.run(enable(registry, reason, now))
+        summary = asyncio.run(registry.summary())
+    except RegistryError as e:
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
-    click.echo(render_report(build_report(ledger_db_path(Path(config.project_root)))))
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint='--reason') from e
+    for line in render_status(config.verify_cache, summary, now):
+        click.echo(line)
+    queue_dir = escalation_queue_dir(project_root)
+    if not queue_dir.is_dir():
+        return
+    try:
+        resolved = resolve_ended_blockers(
+            EscalationQueue(queue_dir), policy, now,
+            resolved_by='interactive', resolution_class='actionable',
+            resolution=f'Verify cache re-enabled by the operator: {policy.reason}',
+        )
+    except OSError as e:
+        click.echo(
+            f'Error: the cache is re-enabled, but resolving its kill-switch blocker in {queue_dir} failed: {e}; '
+            'resolve it with resolve_issue',
+            err=True,
+        )
+        sys.exit(1)
+    for escalation_id in resolved:
+        click.echo(f'resolved kill-switch blocker {escalation_id}')
+
+
+@main.group('merge-test-schedule')
+def merge_test_schedule_group():
+    """The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md)."""
+
+
+@merge_test_schedule_group.command('plan')
+@pass_config()
+@click.option('--tip', required=True, help='The commit to plan, as one request on its merge-base with main.')
+def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
+    """Print what the schedule would run on --tip, and why, as a record-only dispatch would plan it.
+
+    READ ONLY: it will NOT create the schedule store.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.merge_test_schedule.plan_command import plan_report
+
+    for line in plan_report(config, tip, datetime.now(UTC)):
+        click.echo(line)
+
+
+@merge_test_schedule_group.command('replay')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root may be a linked worktree; the schedule store, '
+                  'runs.db, observation store and replay records read and written are its main checkout\'s.')
+@click.argument('nodes', nargs=-1)
+def merge_test_schedule_replay_cmd(config: OrchestratorConfig, nodes: tuple[str, ...]):
+    """Replay a log-mode move's selection on that move's own commit, its left-out files really out.
+
+    The offline lane's merge-schedule-replay command (plans/rotating-merge-test-schedule-prd.md section 6.4).
+    It runs each module's scheduled test leg one at a time, prints each failure as <module>::<node id>, and
+    records its wall and cpu time beside the nearest plain pass's. It plans nothing, writes no coverage and
+    advances no cursor. Exits 0 when every leg passed and one ran a test, 1 when a leg failed or it could
+    not run. When it did not run (mode not log, the day's replay_runs_per_day spent, no replayable move) or
+    ran no test, it exits 77 when the offline lane says it reads that status (DF_LANE_READS_NO_VERDICT=1,
+    shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS), else 0. Given NODES (the lane's confirm
+    appends them), it re-runs only those tests on the commit the newest replay record replayed (the
+    detect's, however main has moved since), writes no record, and exits 0 when it did not run.
+    """
+    from shared.lane_probe import NO_VERDICT_VARIABLE, lane_reads_no_verdict
+
+    from orchestrator.merge_test_schedule.replay import run_replay
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+
+    reads_no_verdict = lane_reads_no_verdict(os.environ)
+    # The lane's instruction is the replay's own: no replayed leg's pytest session inherits it.
+    os.environ.pop(NO_VERDICT_VARIABLE, None)
+    drop_runner_only_env(os.environ)
+    sys.exit(asyncio.run(run_replay(config, nodes, lane_reads_no_verdict=reads_no_verdict)))
+
+
+def _require_probe_budget_at_floor(
+        ctx: click.Context, param: click.Parameter, value: float | None) -> float | None:
+    """Refuse a ``--budget-usd`` below the invocation cost floor at parse time.
+
+    Past this point a sub-floor budget would make every pair's argv build raise
+    ``InvocationBudgetBelowFloor``, which ``routing.probe_models`` records as
+    'invoke_error' -- an artifact that reads as unavailability, written with
+    exit 0.  The comparison is the floor's one definition,
+    ``shared/src/shared/claude_argv.py::require_budget_at_floor``.
+    """
+    if value is None:
+        return None
+    from shared.claude_argv import InvocationBudgetBelowFloor, require_budget_at_floor
+
+    try:
+        require_budget_at_floor(value)
+    except InvocationBudgetBelowFloor as exc:
+        raise click.BadParameter(
+            f'{value} is below the invocation cost floor of {exc.floor_usd} USD '
+            f'(INVOCATION_COST_FLOOR_USD); the claude CLI would end every probe '
+            f'turn before it did useful work.',
+            ctx=ctx, param=param,
+        ) from exc
+    return value
 
 
 @main.command('probe-models')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH '
-                   'is set). Selects the target project — sets project_root and '
-                   'fused_memory.project_id.')
+@pass_config()
 @click.option('--models', 'models_csv', default=None,
               help='Comma-separated model list to probe, overriding the default '
                    '(config.routing.allowed_models plus the fable candidate model).')
@@ -414,13 +904,16 @@ def flake_ledger_cmd(config_path: Path | None):
               help='Where to write the rendered probe artifact YAML (default: '
                    'routing.DEFAULT_PROBE_ARTIFACT_PATH, i.e. config/model-availability.yaml).')
 @click.option('--budget-usd', 'budget_usd',
-              type=click.FloatRange(min=0.0, min_open=True),
+              type=float,
               default=None,
+              callback=_require_probe_budget_at_floor,
               help='Per-invocation USD ceiling for each probe turn (default: '
-                   'routing.DEFAULT_PROBE_BUDGET_USD). Must exceed one turn of the '
-                   'most expensive probed model — undershooting it reports '
-                   'budget_too_low, not unavailability.')
-def probe_models(config_path: Path | None, models_csv: str | None, output_path: Path | None,
+                   'routing.DEFAULT_PROBE_BUDGET_USD). Must be at least the '
+                   'invocation cost floor (shared.claude_argv.INVOCATION_COST_FLOOR_USD) '
+                   '— a lower value is rejected before any probe runs — and must '
+                   'exceed one turn of the most expensive probed model: undershooting '
+                   'that reports budget_too_low, not unavailability.')
+def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path: Path | None,
                  budget_usd: float | None):
     """Probe every configured pool account x candidate model for availability
     and write the rendered status artifact (default config/model-availability.yaml).
@@ -437,14 +930,6 @@ def probe_models(config_path: Path | None, models_csv: str | None, output_path: 
     evidence at all, so it must not read as a successful probe.
     """
     from datetime import UTC, datetime
-
-    from orchestrator import routing
-
-    try:
-        config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
 
     models = (
         [m.strip() for m in models_csv.split(',') if m.strip()] or None
@@ -467,7 +952,7 @@ def probe_models(config_path: Path | None, models_csv: str | None, output_path: 
 
     click.echo(f'Wrote model availability artifact to {out_path}')
 
-    # A POSITIVE but mis-sized ceiling passes the parse-time FloatRange check
+    # An at-floor but mis-sized ceiling passes the parse-time floor check
     # and still yields an artifact that is uniformly and plausibly wrong, so
     # the artifact alone cannot be the only signal: an operator who never
     # opens the YAML would read exit 0 as evidence the models are available.
@@ -545,9 +1030,6 @@ def check_config(config_path: Path | None):
       2 — no unknown keys, but at least one HARD ignore-entry finding
           (self-refuting / missing-cite / orphaned).
     """
-    from orchestrator.config import census_config_keys
-    from orchestrator.config_census_ignore import HARD_KINDS
-
     # Resolve the config path (arg wins, then ORCH_CONFIG_PATH) without
     # constructing a validated config — census only needs the raw YAML path.
     if config_path is None:
@@ -585,7 +1067,7 @@ def check_config(config_path: Path | None):
     # findings" rather than taking check-config down with it.
     try:
         findings = audit_census_ignore_entries(config_path)
-    except Exception as exc:  # noqa: BLE001 — reported, never swallowed
+    except Exception as exc:  # reported, never swallowed
         click.echo(f'WARNING: ignore-entry audit failed ({exc}) — skipped.', err=True)
         findings = []
 
@@ -648,6 +1130,22 @@ def check_config(config_path: Path | None):
     sys.exit(1)
 
 
+@main.command('describe-config-key')
+@click.argument('path')
+def describe_config_key_cmd(path: str):
+    """Say whether PATH is an orchestrator config key, and what kind.
+
+    PATH is a dotted YAML path such as git.spare_warm_lanes. The command reads
+    the OrchestratorConfig schema and no config file, so it answers the same for
+    any project. The reload tier comes from config.py::RELOADABLE_FIELDS. Exits 0
+    for a key or section and 1 when no such key exists. To lint a whole config
+    file, use check-config.
+    """
+    result = describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS)
+    click.echo(render_config_key_lookup(result))
+    sys.exit(0 if isinstance(result, ConfigKey) else 1)
+
+
 def _hand_exit_to_fired_watchdog(
     fired: threading.Event | None, thread: threading.Thread | None,
 ) -> None:
@@ -667,14 +1165,50 @@ def _hand_exit_to_fired_watchdog(
 
     The watchdog's SIGTERM routinely makes the body RAISE rather than return
     (e.g. it kills ``git worktree add``, rc=-15), so the shared prologue
-    (:func:`_run_remote_verify`) calls this from its ``finally``: every exit
-    path must hand off, not just a return.
+    (:func:`_run_remote_verify`) calls this from its ``finally``, through
+    :func:`_release_then_hand_exit_to_fired_watchdog`: every exit path must
+    hand off, not just a return.
     """
     if fired is None or not fired.is_set():
         return
     if thread is not None:
         thread.join()
     sys.exit(1)
+
+
+def _release_then_hand_exit_to_fired_watchdog(
+    hold: contextlib.ExitStack,
+    fired: threading.Event | None,
+    thread: threading.Thread | None,
+) -> None:
+    """Release everything a remote verify run entered, then hand its exit to a fired watchdog.
+
+    The hand-off runs even when a release raises. A release that raises is an
+    infrastructure error: it exits 1 with an ``Error:`` line, not a traceback.
+    """
+    try:
+        hold.close()
+    except Exception as e:
+        click.echo(f'Error: verify cleanup failed: {e}', err=True)
+        sys.exit(1)
+    finally:
+        _hand_exit_to_fired_watchdog(fired, thread)
+
+
+async def _cancel_on_termination_signals(
+    coro: Coroutine[Any, Any, 'VerifyResult'],
+) -> 'VerifyResult':
+    """Await *coro*, letting SIGTERM/SIGHUP cancel it so every ``finally`` runs.
+
+    Installed only on the main thread: in-process callers run verify-task on
+    worker threads, where a signal handler cannot be installed.
+    """
+    if threading.current_thread() is threading.main_thread():
+        loop = asyncio.get_running_loop()
+        cancel = _make_cancel_handler(asyncio.current_task(), logging.getLogger(__name__))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            loop.add_signal_handler(sig, cancel, sig.name)
+    return await coro
 
 
 class _RemoteVerifyContext(NamedTuple):
@@ -688,8 +1222,48 @@ class _RemoteVerifyContext(NamedTuple):
 _SpecT = TypeVar('_SpecT')
 
 
+def _start_dispatch_watchdog(
+    pgid: int, scopes: ScopeRun,
+) -> tuple[threading.Event, threading.Thread]:
+    """Start the connection-death watchdog (task 2308 γ); return its fired flag and thread.
+
+    The watchdog ties this process's lifetime to the ssh dispatch channel on
+    fd 0. It fires on stdin EOF (channel closed) or heartbeat starvation (hard
+    partition), killing the build subtree and self-exiting instead of
+    surviving as a setsid orphan. It kills *pgid*, the pgid file's group, so a
+    concurrent cancel-verify still tree-kills coherently.
+
+    The fire callback sets the flag as its FIRST action, strictly before any
+    signal is sent, so the flag always happens-before the kill that unblocks
+    _run_cmd's awaited subprocess. Without it, a killed build command returns
+    a normal (if failed) VerifyResult up through the body, and the main
+    thread can print it and exit 0 in a race against fire_watchdog_kill's own
+    grace-period sleep + os._exit(1), observed as flaky exit codes on the same
+    watchdog-fired outcome (task 2309 boundary gate).
+    :func:`_hand_exit_to_fired_watchdog` reads the flag.
+
+    The kill reaches only /proc descendants and ends in os._exit, which skips
+    the scope-run close, so the callback stops the run's scopes first.
+    """
+    heartbeat_timeout = _env_float(WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS)
+    grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
+    fired = threading.Event()
+
+    def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
+        fired.set()
+        try:
+            scopes.stop_all(StopCause.WATCHDOG)
+        finally:
+            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
+
+    thread = start_stdin_watchdog(
+        pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
+    )
+    return fired, thread
+
+
 def _run_remote_verify(
-    config_path: Path | None,
+    config: OrchestratorConfig,
     spec_json: str,
     request_id: str | None,
     *,
@@ -698,25 +1272,29 @@ def _run_remote_verify(
     preflight: Callable[
         [_RemoteVerifyContext], AbstractContextManager['VerifyResult | None']
     ] | None = None,
+    min_free_disk_bytes: int = 0,
 ) -> None:
     """The prologue and exit contract every remote verify subcommand shares.
 
-    Loads config, parses ``--spec``, joins its own process group and writes
-    the pgid file (with ``--request-id``), enters *preflight*, starts the
-    stdin watchdog, then runs *body*.  Prints one VerifyResult JSON to stdout
-    and exits 0 whenever it has one (even ``passed=False``); exits 1 on bad
-    input or an infrastructure error.  *preflight* yields a VerifyResult to
-    emit instead of running *body*, or None to proceed; whatever it holds is
-    released first on the way out.
+    It parses ``--spec`` first.  Then, below a *min_free_disk_bytes* floor, it
+    prints a refusal carrying the disk reading and exits 0 before the pgid
+    file, *preflight* or any build (task 7038); a volume it cannot read is
+    warned about on stderr and the verify proceeds.  Otherwise it joins its
+    own process group and writes the pgid file
+    (with ``--request-id``), enters *preflight*, enters the run's scope
+    record, starts the stdin watchdog, then runs *body*.  Prints one
+    VerifyResult JSON to stdout and exits 0 whenever it has one (even
+    ``passed=False``); exits 1 on bad input, an infrastructure error or a
+    SIGTERM/SIGHUP (which cancels *body* so every cleanup still runs).  A
+    failure while entering the preflight, the scope record or the watchdog is
+    an infrastructure error like one in *body*.  *preflight* yields a
+    VerifyResult to emit instead of running *body*, or None to proceed.
+    Everything entered after the pgid file is released on every path out,
+    and the pgid file is removed last; a release that raises is an
+    infrastructure error too, and a fired watchdog still owns the exit.
     """
     from orchestrator.git_ops import GitOps
-    from orchestrator.verify_runner import result_to_json
-
-    try:
-        config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
+    from orchestrator.verify_runner import host_disk_refusal_result, result_to_json
 
     try:
         spec = parse_spec(spec_json)
@@ -729,73 +1307,58 @@ def _run_remote_verify(
     # constructing it here is safe in all paths.
     git_ops = GitOps(config.git, config.project_root)
 
+    if min_free_disk_bytes > 0:
+        try:
+            reading = host_disk.read_host_disk(git_ops.worktree_base, min_free_disk_bytes)
+        except OSError as e:
+            # Fail open, as the dispatcher's own pre-verify guard does.
+            click.echo(f'Warning: disk floor not checked: {e}', err=True)
+        else:
+            if reading.below_floor:
+                click.echo(result_to_json(host_disk_refusal_result(reading)))
+                return
+
     # Cancellation support: write pgid file before starting work so that a
     # concurrent `cancel-verify --request-id X` can locate and kill this process.
     pgf: Path | None = None
+    pgid: int | None = None
     if request_id is not None:
         pgf = pgid_file(git_ops.worktree_base, request_id)
         pgid = start_own_process_group()
         write_pgid_file(pgf, pgid)
     ctx = _RemoteVerifyContext(config, git_ops, pgf)
 
-    preflight_hold = contextlib.ExitStack()
-    preflight_result = (
-        preflight_hold.enter_context(preflight(ctx)) if preflight is not None else None
-    )
-    if preflight_result is not None:
-        preflight_hold.close()
+    hold = contextlib.ExitStack()
+    if pgf is not None:
         # Always remove the pgid file so cancel-verify knows this run is done.
-        if pgf is not None:
-            remove_pgid_file(pgf)
-        # Any preflight result exits 0: stdout is the only channel to
-        # RemoteRunner, which reads a non-zero exit as RunnerUnavailable and
-        # discards the result.
-        click.echo(result_to_json(preflight_result))
-        return
-
-    # Connection-death watchdog (task 2308 γ): ties this process's lifetime to
-    # the ssh dispatch channel on fd 0. Fires on stdin EOF (channel closed) or
-    # heartbeat starvation (hard partition), killing the build subtree and
-    # self-exiting instead of surviving as a setsid orphan. Same pgid as the
-    # pgid file, so a concurrent cancel-verify still tree-kills coherently.
-    #
-    # watchdog_fired is set as the FIRST action of the fire callback --
-    # strictly before any signal is sent -- so it always happens-before the
-    # kill that unblocks _run_cmd's awaited subprocess. Without this flag,
-    # a killed build command returns a normal (if failed) VerifyResult up
-    # through the body, and the main thread can reach the click.echo/return
-    # below and exit 0 in a race against fire_watchdog_kill's own grace-period
-    # sleep + os._exit(1) -- observed as flaky exit codes on the same
-    # watchdog-fired outcome (task 2309 boundary gate).
+        # Registered first, so it runs last, even if a later exit raises.
+        hold.callback(remove_pgid_file, pgf)
     watchdog_fired: threading.Event | None = None
     watchdog_thread: threading.Thread | None = None
-    if request_id is not None:
-        heartbeat_timeout = _env_float(
-            'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS', WATCHDOG_HEARTBEAT_TIMEOUT_SECS
-        )
-        grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
-        watchdog_fired = threading.Event()
-
-        def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
-            watchdog_fired.set()
-            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
-
-        watchdog_thread = start_stdin_watchdog(
-            pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
-        )
-
     try:
-        result = asyncio.run(body(ctx, spec))
+        result = hold.enter_context(preflight(ctx)) if preflight is not None else None
+        if result is None:
+            # Every scope a leg starts is recorded in this run and stopped when it
+            # ends; entering also stops the scopes of this project's dead runs. A
+            # remote host runs no orchestrator, so nothing else would (task 7805).
+            scopes = hold.enter_context(
+                scope_run(registry_dir(git_ops.worktree_base), project=str(config.project_root))
+            )
+            if pgid is not None:
+                watchdog_fired, watchdog_thread = _start_dispatch_watchdog(pgid, scopes)
+            result = asyncio.run(_cancel_on_termination_signals(body(ctx, spec)))
+    except asyncio.CancelledError:
+        click.echo('Error: verify cancelled by a termination signal', err=True)
+        sys.exit(1)
     except Exception as e:
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
     finally:
-        preflight_hold.close()
-        # Always remove the pgid file so cancel-verify knows this run is done.
-        if pgf is not None:
-            remove_pgid_file(pgf)
-        _hand_exit_to_fired_watchdog(watchdog_fired, watchdog_thread)
+        _release_then_hand_exit_to_fired_watchdog(hold, watchdog_fired, watchdog_thread)
 
+    # Any result exits 0, a preflight verdict included: stdout is the only
+    # channel to RemoteRunner, which reads a non-zero exit as RunnerUnavailable
+    # and discards the result.
     click.echo(result_to_json(result))
 
 
@@ -934,23 +1497,37 @@ def _merge_lane_gate(ctx: _RemoteVerifyContext) -> Iterator['VerifyResult | None
             release_merge_verify_flock(compat_fd)
 
 
-@contextlib.asynccontextmanager
-async def _verify_worktree_lifetime(
-    ctx: _RemoteVerifyContext, wt: Path,
-) -> AsyncIterator[Path]:
-    """Own *wt* for one remote verify: record it beside the pgid file, always remove it.
-
-    The record lets a cancel-verify, whose SIGKILL skips this ``finally``, reap
-    *wt* instead.
-    """
+@contextlib.contextmanager
+def _worktree_recorded(ctx: _RemoteVerifyContext, wt: Path) -> Iterator[Path]:
+    """Record *wt* beside the pgid file while the run uses it, so cancel-verify can find it."""
     try:
         if ctx.pgid_path is not None:
             write_worktree_path(ctx.pgid_path, wt)
         yield wt
     finally:
-        await ctx.git_ops.cleanup_merge_worktree(wt)
         if ctx.pgid_path is not None:
             remove_worktree_path(ctx.pgid_path)
+
+
+@contextlib.asynccontextmanager
+async def _verify_worktree_lifetime(
+    ctx: _RemoteVerifyContext, wt: Path,
+) -> AsyncIterator[Path]:
+    """Own throwaway *wt* for one remote verify: record it, always remove it, then drop the record.
+
+    The record lets a cancel-verify, whose SIGKILL skips this ``finally``, reap
+    *wt* instead.
+    """
+    from orchestrator.task_verify_lane import is_lane_name
+
+    if is_lane_name(wt.name):
+        raise ValueError(f'a task-verify lane is never removed: {wt} reached a throwaway lifetime')
+    with contextlib.ExitStack() as recorded:
+        try:
+            recorded.enter_context(_worktree_recorded(ctx, wt))
+            yield wt
+        finally:
+            await ctx.git_ops.cleanup_merge_worktree(wt)
 
 
 async def _verify_merge_body(
@@ -1001,14 +1578,16 @@ async def _verify_merge_body(
                 release_merge_verify_flock(build_lane_fd)
 
 
+_MIN_FREE_DISK_OPTION = click.option(
+    '--min-free-disk-bytes', type=click.IntRange(min=0), default=0,
+    help='Below this many free bytes on the worktree volume, print a host_disk_pressure '
+         'refusal instead (task 7038).  0 (the default) measures nothing.')
+
+
 @main.command('verify-merge')
 @click.option('--sha', required=True, help='Merge commit SHA to verify (must be present in the local repo)')
 @click.option('--spec', 'spec_json', required=True, help='MergeVerifySpec as a JSON string (from RemoteRunner dispatch)')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH '
-                   'is set). Selects the target project — sets project_root and '
-                   'fused_memory.project_id.')
+@pass_config()
 @click.option('--request-id', default=None,
               help='Optional request ID for cancellation support (task 1732 α).  '
                    'When provided: joins a new process group via setsid, writes the pgid to '
@@ -1018,7 +1597,9 @@ async def _verify_merge_body(
                    'descendant tree (including start_new_session build escapes).  '
                    'Absent → today\'s exact behavior, back-compat.  '
                    'RemoteRunner wiring is deferred to tasks β/γ.')
-def verify_merge(sha: str, spec_json: str, config_path: Path | None, request_id: str | None):
+@_MIN_FREE_DISK_OPTION
+def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None,
+                 min_free_disk_bytes: int):
     """Run the merge-verify bundle at a given SHA and emit a VerifyResult JSON to stdout.
 
     Materialises a detached worktree at --sha, runs the same scoped + unscoped
@@ -1055,10 +1636,11 @@ def verify_merge(sha: str, spec_json: str, config_path: Path | None, request_id:
     from orchestrator.verify_runner import spec_from_json
 
     _run_remote_verify(
-        config_path, spec_json, request_id,
+        config, spec_json, request_id,
         parse_spec=spec_from_json,
         body=functools.partial(_verify_merge_body, sha),
         preflight=_merge_lane_gate,
+        min_free_disk_bytes=min_free_disk_bytes,
     )
 
 
@@ -1075,41 +1657,120 @@ def _task_spec_for_sha(sha: str, spec_json: str) -> 'TaskVerifySpec':
 async def _verify_task_body(
     sha: str, ctx: _RemoteVerifyContext, spec: 'TaskVerifySpec',
 ) -> 'VerifyResult':
-    """verify-task's body: a fresh ephemeral worktree at *sha*, then the task-role verify."""
+    """verify-task's body: the task-role verify at *sha* in a claimed lane, else a throwaway worktree."""
+    from orchestrator.task_verify_lane import claim_task_verify_lane
     from orchestrator.task_verify_run import run_task_verify_on_worktree
 
+    async with claim_task_verify_lane(ctx.config, ctx.git_ops, sha) as lane:
+        if lane.path is not None:
+            with _worktree_recorded(ctx, lane.path):
+                result = await run_task_verify_on_worktree(lane.path, ctx.config, spec)
+            return lane.facts.applied_to(result)
     wt = await ctx.git_ops.create_ephemeral_verify_worktree(sha)
     async with _verify_worktree_lifetime(ctx, wt):
-        return await run_task_verify_on_worktree(wt, ctx.config, spec)
+        result = await run_task_verify_on_worktree(wt, ctx.config, spec)
+    return lane.facts.applied_to(result)
 
 
 @main.command('verify-task')
 @click.option('--sha', required=True, help='Task tip SHA to verify (must be present in the local repo)')
 @click.option('--spec', 'spec_json', required=True,
               help='TaskVerifySpec as a JSON string (from RemoteRunner.run_task_verify)')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH '
-                   'is set). Selects the target project — sets project_root and '
-                   'fused_memory.project_id.')
+@pass_config()
 @click.option('--request-id', default=None,
               help='Optional cancellation key: joins a new process group and records the '
                    'pgid and worktree under <worktree_base>/.merge_verify_pgids/ for '
                    '``orchestrator cancel-verify --request-id X``.')
-def verify_task(sha: str, spec_json: str, config_path: Path | None, request_id: str | None):
-    """Run a task-role verify of --sha on a fresh ephemeral worktree; print one VerifyResult JSON.
+@_MIN_FREE_DISK_OPTION
+def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None,
+                min_free_disk_bytes: int):
+    """Run a task-role verify of --sha; print one VerifyResult JSON.
 
-    Exit 0 on any verdict; exit 1 on a config, spec or infrastructure error, or
-    when the stdin watchdog fires.  The worktree is recorded beside the pgid
-    file so ``cancel-verify`` reaps it.  Always ephemeral: no lane flock, no
+    With ``git.task_verify_lanes`` > 0 it runs in a persistent task-verify lane,
+    which is never removed; with lanes off, or when no lane can be used, in a
+    throwaway ``_merge-`` worktree, and the result's lane fields say why
+    (plans/task-verify-lanes-prd.md §5 C5–C7).  Exit 0 on any verdict; exit 1
+    on a config, spec or infrastructure error, or when the stdin watchdog
+    fires.  The worktree is recorded beside the pgid file so ``cancel-verify``
+    finds it, and reaps it when it is a throwaway.  No merge-lane flock, no
     unscoped typecheck, no flake suppression.  PRD:
     plans/remote-task-leg-verify-prd.md §5.3.
     """
     _run_remote_verify(
-        config_path, spec_json, request_id,
+        config, spec_json, request_id,
         parse_spec=functools.partial(_task_spec_for_sha, sha),
         body=functools.partial(_verify_task_body, sha),
+        min_free_disk_bytes=min_free_disk_bytes,
     )
+
+
+@main.command('host-disk')
+@click.option('--min-free-disk-bytes', type=click.IntRange(min=0), default=0,
+              help='The floor the reading is reported against.')
+@pass_config()
+def host_disk_command(min_free_disk_bytes: int, config: OrchestratorConfig):
+    """Print one JSON reading of this host's verify worktree volume against a floor.
+
+    The dispatcher's reprobe runs it through the gate to readmit a disk-benched host (task 7038)."""
+    from orchestrator.git_ops import GitOps
+
+    try:
+        reading = host_disk.read_host_disk(
+            GitOps(config.git, config.project_root).worktree_base, min_free_disk_bytes,
+        )
+    except OSError as e:
+        click.echo(f'Error: cannot read the worktree volume: {e}', err=True)
+        sys.exit(1)
+    click.echo(json.dumps(reading.to_wire()))
+
+
+@main.command('verify-host-preflight')
+@click.option('--runner', required=True, help='A declared verify runner, enabled or not')
+@click.option('--sha', default=None, help='Commit to verify (default: the tip of git.main_branch)')
+@click.option('--reference', default=None,
+              help='A second declared runner verifying the same commit, for skip parity')
+@click.option('--json', 'as_json', is_flag=True, help="Print the runner's record as JSON")
+@pass_config()
+def verify_host_preflight(
+    runner: str, sha: str | None, reference: str | None, as_json: bool, config: OrchestratorConfig,
+):
+    """Run the full merge gate on one verify host through the production remote path.
+
+    Exit 0 when the gate passed and, with --reference, skip parity holds; 1
+    when the gate is red, vacuous or produced no verdict, or parity is broken
+    or undetermined; 2 when refused before any dispatch.  The record lands in
+    data/verify-logs/preflight/<runner>-<sha>.json; see
+    docs/verify-host-preflight.md.
+    """
+    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+
+    # The gate the preflight builds is this process's own wire path (task 6565 D1).
+    deployed_sha = capture_deployed_sha(
+        resolve_code_checkout(),
+        lambda: importlib.import_module('orchestrator.verify_host_preflight'),
+    )
+    from orchestrator import verify_host_preflight as preflight
+
+    if deployed_sha is None:
+        click.echo(
+            'Error: this process cannot read the commit it runs (no readable git checkout '
+            'above its code), and the remote gate is built from that sha (task 6565)',
+            err=True,
+        )
+        sys.exit(2)
+    try:
+        outcome = asyncio.run(preflight.run_preflight(
+            config, runner=runner, sha=sha, reference=reference, deployed_sha=deployed_sha,
+            build_runner=preflight.production_runner_builder(config, deployed_sha),
+        ))
+    except (preflight.PreflightRefused, preflight.SkipParityExceptionsError) as exc:
+        click.echo(f'Error: {exc}', err=True)
+        sys.exit(2)
+    if as_json:
+        click.echo(preflight.record_json(outcome.primary, outcome.parity))
+    else:
+        click.echo(preflight.render_summary(outcome))
+    sys.exit(0 if outcome.ok else 1)
 
 
 def _recorded_merge_worktree_remover(git_ops: 'GitOps') -> Callable[[Path], None]:
@@ -1137,6 +1798,46 @@ def _recorded_merge_worktree_remover(git_ops: 'GitOps') -> Callable[[Path], None
         asyncio.run(git_ops.cleanup_merge_worktree(worktree))
 
     return remove
+
+
+@main.group('verify-lanes')
+def verify_lanes_group():
+    """This host's persistent task-verify lanes (plans/task-verify-lanes-prd.md §5 C10)."""
+
+
+@verify_lanes_group.command('status')
+@pass_config()
+def verify_lanes_status_cmd(config: OrchestratorConfig):
+    """Print one JSON object: the lane root, whether its marker is valid, and each lane's state.
+
+    READ ONLY: it takes no lane lock and creates no file.
+    """
+    from orchestrator.git_ops import GitOps
+    from orchestrator.task_verify_lane import lane_status
+
+    status = lane_status(config, GitOps(config.git, config.project_root))
+    click.echo(json.dumps(status.to_dict()))
+
+
+@verify_lanes_group.command('reset')
+@pass_config()
+def verify_lanes_reset_cmd(config: OrchestratorConfig):
+    """Drop each free lane's kept build directories and print one JSON report.
+
+    A locked lane, or one a live process still uses, is skipped; no process is
+    stopped.  Exit 0 when every lane was reset, 3 when any was skipped, and 1,
+    touching nothing, when the lane root may not hold lanes.
+    """
+    from orchestrator.git_ops import GitOps
+    from orchestrator.task_verify_lane import LaneNote, reset_lanes
+
+    report = asyncio.run(reset_lanes(config, GitOps(config.git, config.project_root)))
+    if not report.root.usable:
+        click.echo(f'Error: {LaneNote.LANE_ROOT_UNAVAILABLE}: {report.root.problem}', err=True)
+        sys.exit(1)
+    click.echo(json.dumps(report.to_dict()))
+    if not report.all_reset:
+        sys.exit(3)
 
 
 @main.command('gate-identity')
@@ -1171,12 +1872,9 @@ def gate_identity():
 @click.option('--request-id', required=True,
               help='Request ID passed to the verify-merge or verify-task invocation '
                    'to cancel; the worktree that run recorded is reaped too.')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH '
-                   'is set). Selects the target project — determines worktree_base for '
-                   'the pgid-file lookup.')
-def cancel_verify(request_id: str, config_path: Path | None):
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Selects the target project — determines '
+                  'worktree_base for the pgid-file lookup.')
+def cancel_verify(request_id: str, config: OrchestratorConfig):
     """Kill the verify-merge or verify-task tree identified by --request-id and exit 0.
 
     Reads the pgid file at
@@ -1187,7 +1885,9 @@ def cancel_verify(request_id: str, config_path: Path | None):
     (which leave ``verify-merge``'s process group but remain its descendants in
     the ``/proc`` parent chain).  The SIGKILL skips that run's own ``finally``,
     so the ``_merge-`` worktree it recorded beside the pgid file is reaped here
-    (:func:`_recorded_merge_worktree_remover`).
+    (:func:`_recorded_merge_worktree_remover`).  It also skips the run's own
+    scope stop, so cancel-verify then stops the scopes recorded by any run of
+    this project whose owner is dead (``verify_scope_registry.py::reap_dead_runs``).
 
     **Idempotent**: exits 0 when the file is absent (already cancelled or never
     started), when the content is corrupt, or when all processes are already
@@ -1205,12 +1905,6 @@ def cancel_verify(request_id: str, config_path: Path | None):
     laptop via its normal checkout sync.
     """
     from orchestrator.git_ops import GitOps
-
-    try:
-        config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
 
     git_ops = GitOps(config.git, config.project_root)
     pgf = pgid_file(git_ops.worktree_base, request_id)
@@ -1267,6 +1961,13 @@ def cancel_verify(request_id: str, config_path: Path | None):
     # route and is deliberately NOT addressed here.
     if killed_pgid and read_lock_holder_pgid(git_ops.worktree_base) == killed_pgid[0]:
         remove_lock_holder_pgid(git_ops.worktree_base)
+    try:
+        reap_dead_runs(
+            registry_dir(git_ops.worktree_base),
+            settle_secs=CANCEL_SCOPE_SETTLE_SECS if killed_pgid else 0.0,
+        )
+    except Exception as e:  # the sweep never changes cancel-verify's verdict
+        click.echo(f'cancel-verify: dead-run scope sweep failed: {e!r}', err=True)
     for pid in failed_pids:
         click.echo(
             f'cancel-verify: PermissionError: could not SIGKILL pid {pid} '
@@ -1276,1061 +1977,45 @@ def cancel_verify(request_id: str, config_path: Path | None):
     sys.exit(rc)
 
 
-@main.command('eval')
-@click.option('--task', 'task_path', type=click.Path(exists=True, path_type=Path),
-              default=None, help='Path to a single task JSON file')
-@click.option('--config-name', default=None,
-              help='Eval config name (e.g. claude-opus-high) or "all"')
-@click.option('--matrix', is_flag=True, help='Run full eval matrix (all tasks × all configs)')
-@click.option('--judge', is_flag=True, help='Run Elo-based LLM judge on existing results')
-@click.option('--plan-only', is_flag=True, help='Generate plans for tasks (no execution)')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH '
-                   'is set). Selects the target project — sets project_root and '
-                   'fused_memory.project_id.')
-@click.option('--max-parallel', type=int, default=None,
-              help='Max concurrent eval runs (default: unlimited)')
-@click.option('--trials', type=int, default=1,
-              help='Number of trials per (task, config) pair')
-@click.option('--force', is_flag=True, help='Re-run even if results exist')
-@click.option('--cleanup', is_flag=True, help='Remove eval worktrees')
-@click.option('--timeout', type=int, default=None,
-              help='Timeout in minutes per eval run (overrides task JSON)')
-@click.option('--max-rounds', type=int, default=50,
-              help='Max judge invocations per task (default: 50)')
-@click.option('--reset', is_flag=True, help='Clear judge state and start fresh')
-@click.option('--report', 'report_only', is_flag=True,
-              help='Generate report from existing state (no new judge calls)')
-@click.option('--vllm-url', default=None,
-              help='vLLM endpoint URL (e.g. http://workstation:8000)')
-@click.option('--worktree', 'worktree_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Reuse an existing eval worktree (skip create + use its .task state)')
-@click.option('--compare', nargs=2, default=None,
-              help='Compare two model groups head-to-head via LLM assessment. '
-                   'Each arg is a config name (use canonical name from '
-                   '--combine-runs if merging).')
-@click.option('--combine-runs', multiple=True,
-              help='Merge config names as one model (comma-separated, first is '
-                   'canonical). Can be supplied multiple times.')
-def eval_cmd(
-    task_path: Path | None,
-    config_name: str | None,
-    matrix: bool,
-    judge: bool,
-    plan_only: bool,
-    config_path: Path | None,
-    max_parallel: int | None,
-    trials: int,
-    force: bool,
-    cleanup: bool,
-    timeout: int | None,
-    max_rounds: int,
-    reset: bool,
-    report_only: bool,
-    vllm_url: str | None,
-    worktree_path: Path | None,
-    compare: tuple[str, str] | None,
-    combine_runs: tuple[str, ...],
-):
-    """Run multi-provider implementor evaluations."""
-    try:
-        base_config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
+@main.command('reap-verify-worktrees')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Selects the project whose worktree dir '
+                  'is swept.')
+def reap_verify_worktrees(config: OrchestratorConfig):
+    """Reclaim the stale ``_merge-<8hex>`` worktrees that dead verifies left, and exit.
 
-    # Inject ANTHROPIC_BASE_URL into vLLM configs when --vllm-url is set
-    if vllm_url:
-        from orchestrator.evals.configs import FINAL_RUN_CONFIGS, VLLM_EVAL_CONFIGS
-        for cfg in [*VLLM_EVAL_CONFIGS, *FINAL_RUN_CONFIGS]:
-            if cfg.env_overrides:  # only vLLM configs have env_overrides
-                cfg.env_overrides['ANTHROPIC_BASE_URL'] = vllm_url
-
-    if cleanup:
-        _run_cleanup(base_config)
-        return
-
-    if report_only:
-        _run_report_cmd()
-        return
-
-    if compare:
-        _run_compare_cmd(compare, combine_runs)
-        return
-
-    if judge:
-        _run_judge_cmd(max_rounds=max_rounds, reset=reset)
-        return
-
-    if plan_only:
-        _run_plan_only(task_path, base_config)
-        return
-
-    if matrix:
-        _run_matrix_cmd(
-            base_config,
-            max_parallel=max_parallel, trials=trials,
-            force=force, timeout=timeout,
-        )
-        return
-
-    if task_path is None:
-        click.echo('Error: --task is required (or use --matrix / --judge / --plan-only)', err=True)
-        sys.exit(1)
-
-    _run_single_eval(
-        task_path, config_name, base_config,
-        force=force, timeout=timeout, worktree_path=worktree_path,
-    )
-
-
-def _load_fixture_dir(tasks_dir: Path) -> list[dict]:
-    """Load every ``*.json`` eval fixture in *tasks_dir* (empty list if absent).
-
-    A malformed or truncated fixture (e.g. an interrupted ``eval-sample`` write)
-    is surfaced loudly with the offending file NAMED — a clean CLI error rather
-    than an opaque ``JSONDecodeError`` traceback with no filename context.
+    Runs ON a verify host against that host's project config;
+    ``RemoteRunner.launch_remote_reapers`` starts it hourly through the gate
+    binary. It runs this checkout's scripts/verify_host_hygiene.py
+    ``--class merge-worktree --apply``, so the worktrees remote verifies left
+    when they died before their ``finally`` are reclaimed under that tool's
+    liveness rules, and relays its output and exit code. ``.merge_verify_pgids``
+    records are left to task 4196. The rules: OPERATIONS.md, "Verify-host disk
+    hygiene".
     """
-    fixtures: list[dict] = []
-    if tasks_dir.exists():
-        for tp in sorted(tasks_dir.glob('*.json')):
-            try:
-                fixtures.append(json.loads(tp.read_text()))
-            except json.JSONDecodeError as exc:
-                raise click.ClickException(
-                    f'malformed eval fixture {tp}: {exc}'
-                ) from exc
-    return fixtures
+    import subprocess
 
+    from orchestrator.deployed_sha import resolve_code_checkout
 
-@main.command('eval-list-fixtures')
-@click.option('--tasks-dir', type=click.Path(path_type=Path), default=None,
-              help='Fixture dir to list (default: orchestrator/evals/tasks)')
-@click.option('--cohort', default=None,
-              help='Scope the stratification to one cohort (e.g. revival-zeta)')
-@click.option('--audit', is_flag=True,
-              help='Also run the corpus audit (band + per-fixture completeness) '
-                   'over ONE cohort; exits non-zero on any audit failure. '
-                   'Scopes to --cohort when given, else defaults to the '
-                   'revival-zeta band cohort — so a bare --audit never flags '
-                   'the retained legacy fixtures (band overflow / unpinned '
-                   'branches) as failures.')
-def eval_list_fixtures_cmd(tasks_dir: Path | None, cohort: str | None, audit: bool):
-    """Print the eval-fixture stratification (repo×kind×path) counts.
-
-    Reads only the fixtures dir — needs no orchestrator config.
-    """
-    from orchestrator.evals.task_sampler import (
-        DEFAULT_COHORT,
-        audit_fixture_corpus,
-        format_stratification_table,
-        git_ref_exists,
-        stratification_counts,
-    )
-    tasks_dir = tasks_dir or (Path(__file__).parent / 'evals' / 'tasks')
-    fixtures = _load_fixture_dir(tasks_dir)
-    counts = stratification_counts(fixtures, cohort=cohort)
-    click.echo(format_stratification_table(counts))
-
-    if audit:
-        # The band [10,14] + evals/<id> branch-pin checks are revival-ζ
-        # invariants. A bare --audit over ALL cohorts would falsely fail on the
-        # retained legacy fixtures (df_task_12/13/18, reify_task_12/27): band
-        # overflow (>14 total) + missing_branch for every unpinned legacy id.
-        # So scope the audit to the requested cohort, defaulting to revival-ζ.
-        audit_cohort = cohort if cohort is not None else DEFAULT_COHORT
-        scoped = [f for f in fixtures if f.get('cohort') == audit_cohort]
-        report = audit_fixture_corpus(scoped, ref_exists=git_ref_exists)
-        click.echo('')
-        click.echo(f'audit ({audit_cohort}): ok={report.ok} count={report.count}')
-        for failure in report.failures:
-            click.echo(f'  FAIL {failure}')
-        if not report.ok:
-            sys.exit(1)
-
-
-@main.command('eval-sample')
-@click.option('--since', default='6 weeks ago',
-              help="git --since discovery window (default: '6 weeks ago')")
-@click.option('--target-low', type=int, default=10, help='Band floor (default 10)')
-@click.option('--target-high', type=int, default=14, help='Band ceiling (default 14)')
-@click.option('--seed', type=int, default=0, help='Deterministic sampling seed')
-@click.option('--cohort', default='revival-zeta',
-              help='Cohort marker stamped on each cut fixture')
-@click.option('--dry-run', is_flag=True,
-              help='Print the intended stratified selection without pinning '
-                   'branches or writing fixtures')
-@click.option('--tasks-dir', type=click.Path(path_type=Path), default=None,
-              help='Where fixture JSONs are written (default: orchestrator/evals/tasks)')
-@click.option('--df-root', type=click.Path(path_type=Path), default=None,
-              help='dark_factory checkout to discover merges in (default: the main checkout)')
-@click.option('--reify-root', type=click.Path(path_type=Path),
-              default=Path('/home/leo/src/reify'),
-              help='reify checkout to discover merges in')
-@click.option('--sampled-at', default=None,
-              help='ISO-8601 provenance timestamp (default: now, UTC)')
-def eval_sample_cmd(since: str, target_low: int, target_high: int, seed: int,
-                    cohort: str, dry_run: bool, tasks_dir: Path | None,
-                    df_root: Path | None, reify_root: Path, sampled_at: str | None):
-    """Cut a stratified near-HEAD eval-fixture corpus from both repos.
-
-    Discovers completed-task merges in the df + reify checkouts, samples them
-    down to the [target_low, target_high] band round-robin across
-    repo×kind×path cells, and (unless --dry-run) captures each reference diff,
-    pins its ``evals/<id>`` branch, and writes the fixture JSON. Needs no
-    orchestrator config — the seed + sampled_at are supplied here at the CLI
-    boundary so the sampler library stays wall-clock-free.
-    """
-    asyncio.run(_run_eval_sample(
-        since=since, target_low=target_low, target_high=target_high, seed=seed,
-        cohort=cohort, dry_run=dry_run, tasks_dir=tasks_dir,
-        df_root=df_root or cli_default('--df-root', Path), reify_root=Path(reify_root),
-        sampled_at=sampled_at,
-    ))
-
-
-async def _run_eval_sample(*, since: str, target_low: int, target_high: int,
-                           seed: int, cohort: str, dry_run: bool,
-                           tasks_dir: Path | None, df_root: Path,
-                           reify_root: Path, sampled_at: str | None):
-    """Async worker for ``eval-sample`` (discover → sample → capture/pin/write)."""
-    from datetime import UTC, datetime
-
-    from orchestrator.evals.task_sampler import (
-        build_fixture_record,
-        capture_reference,
-        default_verify_commands,
-        discover_completed_tasks,
-        enrich_candidates_from_task_db,
-        pin_eval_branch,
-        repo_of,
-        sample_stratified,
-    )
-
-    tasks_dir = tasks_dir or (Path(__file__).parent / 'evals' / 'tasks')
-
-    candidates = []
-    for project, root in (('dark_factory', df_root), ('reify', reify_root)):
-        if not root.exists():
-            click.echo(f'WARNING: {project} checkout {root} not found; skipping',
-                       err=True)
-            continue
-        found = await discover_completed_tasks(
-            root, since=since, project=project, project_root=str(root),
-        )
-        found = enrich_candidates_from_task_db(found, tasks_db(root))
-        click.echo(f'discovered {len(found)} completed-task merge(s) in {project}')
-        candidates.extend(found)
-
-    result = sample_stratified(
-        candidates, target_low=target_low, target_high=target_high, seed=seed,
-    )
-    click.echo(f'selected {len(result.selected)} of {len(candidates)} candidate(s):')
-    for cell, count in sorted(result.cell_counts.items()):
-        click.echo(f'  {cell[0]}/{cell[1]}/{cell[2]}: {count}')
-    for note in result.notes:
-        click.echo(f'  note: {note}')
-
-    if dry_run:
-        click.echo('(dry-run) no branches pinned, no fixtures written')
-        return
-
-    if sampled_at is None:
-        sampled_at = datetime.now(UTC).isoformat()
-    tasks_dir.mkdir(parents=True, exist_ok=True)
-    written = 0
-    for cand in result.selected:
-        repo = repo_of(cand)
-        reference = await capture_reference(
-            cand.project_root, cand.pre_commit, cand.post_commit,
-        )
-        record = build_fixture_record(
-            cand, reference, default_verify_commands(repo), plan=None,
-            cohort=cohort, sampled_at=sampled_at, seed=seed,
-        )
-        branch = await pin_eval_branch(
-            cand.project_root, record['id'], cand.post_commit,
-        )
-        (tasks_dir / f'{record["id"]}.json').write_text(
-            json.dumps(record, indent=2) + '\n',
-        )
-        click.echo(f'  wrote {record["id"]}.json + pinned {branch}')
-        written += 1
-    click.echo(f'wrote {written} fixture(s) to {tasks_dir}')
-
-
-def _run_single_eval(
-    task_path: Path, config_name: str | None, base_config,
-    force: bool = False, timeout: int | None = None,
-    worktree_path: Path | None = None,
-):
-    """Run eval for a single task with one or all configs.
-
-    A candidate whose role is ARCHITECT (eval-revival θ) is dispatched to
-    ``run_architect_eval`` — the plan-only architect eval that scores the
-    produced plan against the real landed diff and FREEZES every downstream
-    role — and its per-fixture ``plan_quality`` score is surfaced (plus a
-    plan-quality table across all architect runs). Ordinary implementer configs
-    still route to ``run_eval``, unchanged.
-    """
-    from orchestrator.evals.configs import EVAL_CONFIGS, get_config_by_name
-    from orchestrator.evals.eval_gate import campaign_usage_gate
-    from orchestrator.evals.metrics import RoleUnderTest
-    from orchestrator.evals.report import (
-        build_plan_quality_report,
-        format_invocation_errors,
-        format_plan_quality_table,
-    )
-    from orchestrator.evals.runner import run_architect_eval, run_eval
-
-    all_configs = EVAL_CONFIGS
-
-    if config_name and config_name != 'all':
-        cfg = get_config_by_name(config_name)
-        if not cfg:
-            click.echo(f'Unknown config: {config_name}', err=True)
-            click.echo(f'Available: {", ".join(c.name for c in all_configs)}', err=True)
-            sys.exit(1)
-        configs = [cfg]
-    else:
-        configs = all_configs
-
-    async def _run():
-        # ONE gate for the whole config loop (task 4427) — see
-        # campaign_usage_gate for the argument. Specific to this site: the loop
-        # is a campaign the μ stage functions never pass through, so it owns a
-        # gate of its own, and BOTH dispatch branches share it so cap state a
-        # config proved is inherited by every config after it, architect and
-        # implementer alike.
-        async with campaign_usage_gate(base_config) as gate:
-            architect_results = []
-            for cfg in configs:
-                if cfg.role is RoleUnderTest.ARCHITECT:
-                    # θ: plan-only architect eval — downstream roles frozen.
-                    # run_architect_eval manages its own eval worktree at the
-                    # fixture's pre_task_commit, so it takes no worktree_path.
-                    result = await run_architect_eval(
-                        task_path, cfg, base_config, timeout_override=timeout,
-                        usage_gate=gate,
-                    )
-                    architect_results.append(result)
-                    plan_quality = result.metrics.get('plan_quality')
-                    # A cap-tainted cell names its infra failure inline, so an
-                    # operator watching the run sees it LIVE rather than a bare
-                    # `plan_quality=None` that reads like a scoring quirk. Healthy
-                    # cells echo exactly as before.
-                    #
-                    # 'unmeasurable', not 'cap-tainted': the flag covers every cause
-                    # that left no model content (cap hit, auth failure,
-                    # model-not-found, wedge, harness error), and a PERMANENT config
-                    # error must not read to the operator as a transient cap window.
-                    # The marker that follows always names the actual cause.
-                    taint = (
-                        ' unmeasurable: '
-                        f'{format_invocation_errors(result.metrics.get("invocation_errors"))}'
-                        if result.metrics.get('cap_tainted') else ''
-                    )
-                    # `steps=` is echoed BESIDE the score (task 3302) because it is
-                    # the plan-production predicate the whole pipeline now keys on:
-                    # `steps=0` beside any plan_quality means the architect produced
-                    # nothing, which the final table floors to 0.0. Showing it live
-                    # is what stops a no-plan candidate from looking healthy for the
-                    # length of a campaign.
-                    click.echo(
-                        f'{result.task_id} × {result.config_name}: '
-                        f'{result.outcome} plan_quality={plan_quality} '
-                        f'steps={result.metrics.get("plan_steps")}{taint} '
-                        f'({result.wall_clock_ms / 1000:.1f}s)'
-                    )
-                else:
-                    result = await run_eval(
-                        task_path, cfg, base_config, timeout_override=timeout,
-                        worktree_path=worktree_path, usage_gate=gate,
-                    )
-                    click.echo(
-                        f'{result.task_id} × {result.config_name}: '
-                        f'{result.outcome} ({result.wall_clock_ms / 1000:.1f}s)'
-                    )
-
-            # Surface the θ plan-quality table across all architect runs.
-            if architect_results:
-                click.echo('')
-                click.echo(
-                    format_plan_quality_table(
-                        build_plan_quality_report(architect_results)
-                    )
-                )
-
-    _require_zai_coding_plan(configs)
-    asyncio.run(_run())
-
-
-def _run_matrix_cmd(
-    base_config,
-    max_parallel: int | None = None,
-    trials: int = 1,
-    force: bool = False,
-    timeout: int | None = None,
-):
-    """Backward-compatible ``eval --matrix`` alias → the μ matrix driver (task 2478).
-
-    Open-Q4 resolution: the legacy ``--matrix`` flag now routes to the both-live
-    architect×implementer matrix driver (:func:`_run_matrix_driver` →
-    ``run_matrix_stage``) and emits the C4 composite report, instead of the old
-    all-configs ``run_eval_matrix`` summary. The signature is preserved verbatim
-    so the ``eval --matrix`` dispatch (and the vLLM-injection CLI test that pins
-    this routing) is unchanged; ``force`` is retained for kwarg back-compat — the
-    μ screen/matrix stages always run fresh, so it is not consulted.
-    """
-    _run_matrix_driver(
-        base_config, tasks_dir=None,
-        max_parallel=max_parallel, trials=trials, timeout=timeout,
-    )
-
-
-def _resolve_eval_task_paths(base_config, tasks_dir: Path | None) -> list[Path]:
-    """Resolve the eval-fixture dir → the sorted ``*.json`` task paths (μ driver).
-
-    Defaults to the packaged ``evals/tasks`` dir (falling back to the one under
-    *base_config.project_root* when the packaged dir is absent, mirroring
-    :func:`_run_single_eval`). :func:`_load_fixture_dir` validates the corpus
-    first — a malformed fixture is surfaced loudly with the offending file NAMED
-    — and an empty corpus is a clean CLI error, not a silent no-op.
-    """
-    tasks_dir = tasks_dir or (Path(__file__).parent / 'evals' / 'tasks')
-    if not tasks_dir.exists():
-        tasks_dir = Path(base_config.project_root) / 'orchestrator' / 'evals' / 'tasks'
-    # Loud validation (malformed fixture → named ClickException) + emptiness guard.
-    if not _load_fixture_dir(tasks_dir):
-        click.echo(f'No eval fixtures found in {tasks_dir}', err=True)
+    checkout = resolve_code_checkout()
+    if checkout is None:
+        click.echo('Error: no git checkout holds this orchestrator code', err=True)
         sys.exit(1)
-    return sorted(tasks_dir.glob('*.json'))
-
-
-def _require_zai_coding_plan(configs) -> None:
-    """Probe the Z.ai Coding Plan once if any candidate targets it; an unusable plan fails the command."""
-    from orchestrator.evals.zai_probe import (
-        ZaiCodingPlanUnavailable,
-        require_zai_coding_endpoint_for,
+    proc = subprocess.run(
+        [sys.executable, '-I', str(checkout / HOST_HYGIENE_SCRIPT),
+         '--repo', str(config.project_root), '--worktree-dir', config.git.worktree_dir,
+         '--class', 'merge-worktree', '--apply'],
+        capture_output=True, text=True,
     )
+    click.echo(proc.stdout, nl=False)
+    click.echo(proc.stderr, nl=False, err=True)
+    sys.exit(proc.returncode)
 
-    try:
-        require_zai_coding_endpoint_for(configs)
-    except ZaiCodingPlanUnavailable as exc:
-        raise click.ClickException(str(exc)) from exc
 
+for command in eval_cli.commands.values():
+    main.add_command(command)
 
-def _eval_prices(base_config) -> dict[str, Any]:
-    """The μ driver's price map: ``base_config.prices`` or the packaged
-    :func:`default_price_table` fallback. Single-sourced so every stage seeds its
-    price table (individual or combined-name) from the same map.
-    """
-    from orchestrator.config import default_price_table
-
-    return base_config.prices or default_price_table()
-
-
-def _emit_composite_report(results, price_table) -> None:
-    """Emit the C4 composite report for *results* (the μ driver stages' surface).
-
-    *price_table* is the pre-built ``{config_name: {role: entry}}`` table the
-    caller seeds — λ's :func:`build_price_table` (OFAT's individual configs) or
-    :func:`build_pairwise_price_table` (the matrix/confirm end-to-end stages,
-    whose report rows are keyed by the combined ``arch+impl`` name, so the price
-    section must be keyed the same way to stay aligned). Builds λ's per-config
-    composite/cost/latency/CI95/judge report and prints
-    :func:`format_composite_table`. The quality figure is single-sourced in λ's
-    ``compute_composite`` — the driver never re-derives a score.
-
-    When *results* contain any PLAN-ONLY architect run, the θ plan-quality table
-    is emitted after it (task 3099), mirroring the precedent already in
-    :func:`_run_single_eval` rather than inventing a second rendering path. The
-    two tables are complementary, not redundant: the composite row reports the
-    cap-exclusion as a COUNT, while only the plan-quality table breaks it out BY
-    CAUSE — and that is what tells an operator reading an OFAT run whether a
-    missing architect cell is a transient cap window (rerun it) or a permanent
-    model-not-found (that candidate can never run at all). A result set with no
-    architect rows emits the composite table alone, so the existing
-    ``eval-matrix`` / ``eval-confirm`` end-to-end surfaces are unchanged.
-    """
-    from orchestrator.evals.metrics import RoleUnderTest
-    from orchestrator.evals.report import (
-        build_composite_report,
-        build_plan_quality_report,
-        format_composite_table,
-        format_plan_quality_table,
-    )
-
-    report = build_composite_report(results, price_table=price_table)
-    click.echo(format_composite_table(report))
-
-    if any(r.metrics.get('role_under_test') == RoleUnderTest.ARCHITECT for r in results):
-        click.echo('')
-        click.echo(format_plan_quality_table(build_plan_quality_report(results)))
-
-
-def _run_ofat_driver(
-    base_config, *, tasks_dir: Path | None,
-    max_parallel: int | None, trials: int, timeout: int | None,
-) -> None:
-    """OFAT screen: ``run_ofat_stage`` over ``ofat_candidates()`` → composite (μ)."""
-    from orchestrator.evals.configs import ofat_candidates
-    from orchestrator.evals.prices import build_price_table
-    from orchestrator.evals.runner import run_ofat_stage
-
-    task_paths = _resolve_eval_task_paths(base_config, tasks_dir)
-    candidates = ofat_candidates()
-    _require_zai_coding_plan(candidates)
-    results = asyncio.run(run_ofat_stage(
-        task_paths, candidates, base_config,
-        max_parallel=max_parallel, trials=trials, timeout_override=timeout,
-    ))
-    # OFAT rows are keyed by the individual candidate name → individual price table.
-    _emit_composite_report(
-        results, build_price_table(candidates, _eval_prices(base_config)),
-    )
-
-
-def _run_matrix_driver(
-    base_config, *, tasks_dir: Path | None,
-    max_parallel: int | None, trials: int, timeout: int | None,
-) -> None:
-    """Matrix stage: both-live architect×implementer cross product → composite (μ).
-
-    Splits ``ofat_candidates()`` by role into the architect and implementer
-    survivor inputs; ``run_matrix_stage`` expands the FULL cross product
-    (INCLUDING same-family diagonals) via ``configs.matrix_pairs``.
-    """
-    from orchestrator.evals.configs import matrix_pairs, ofat_candidates
-    from orchestrator.evals.metrics import RoleUnderTest
-    from orchestrator.evals.prices import build_pairwise_price_table
-    from orchestrator.evals.runner import run_matrix_stage
-
-    task_paths = _resolve_eval_task_paths(base_config, tasks_dir)
-    candidates = ofat_candidates()
-    _require_zai_coding_plan(candidates)
-    arch_cfgs = [c for c in candidates if c.role is RoleUnderTest.ARCHITECT]
-    impl_cfgs = [c for c in candidates if c.role is RoleUnderTest.IMPLEMENTER]
-    results = asyncio.run(run_matrix_stage(
-        task_paths, arch_cfgs, impl_cfgs, base_config,
-        max_parallel=max_parallel, trials=trials, timeout_override=timeout,
-    ))
-    # End-to-end rows are keyed by the combined arch+impl name → a combined-name
-    # price table over the FULL cross product, so the price section aligns.
-    _emit_composite_report(
-        results,
-        build_pairwise_price_table(
-            matrix_pairs(arch_cfgs, impl_cfgs), _eval_prices(base_config),
-        ),
-    )
-
-
-def _run_confirm_driver(
-    base_config, *, arch: str, impl: str, tasks_dir: Path | None,
-    max_parallel: int | None, trials: int, timeout: int | None,
-) -> None:
-    """Confirmation batch: the single winning ``(arch, impl)`` combo → composite (μ)."""
-    from orchestrator.evals.configs import get_config_by_name
-    from orchestrator.evals.metrics import RoleUnderTest
-    from orchestrator.evals.prices import build_pairwise_price_table
-    from orchestrator.evals.runner import run_confirm_stage
-
-    arch_cfg = get_config_by_name(arch)
-    impl_cfg = get_config_by_name(impl)
-    if arch_cfg is None or impl_cfg is None:
-        missing = arch if arch_cfg is None else impl
-        click.echo(f'Unknown config: {missing}', err=True)
-        sys.exit(1)
-    # Loud-over-silent: --arch must resolve to an ARCHITECT config and --impl to
-    # an IMPLEMENTER one. Swapping the flags otherwise resolves fine and silently
-    # builds a nonsensical both-live combo (implementer pinned as the architect
-    # and vice-versa) — reject the mismatch NAMING the offending flag + role.
-    if arch_cfg.role is not RoleUnderTest.ARCHITECT:
-        click.echo(
-            f'--arch: {arch!r} is a {arch_cfg.role} config, expected an architect',
-            err=True,
-        )
-        sys.exit(1)
-    if impl_cfg.role is not RoleUnderTest.IMPLEMENTER:
-        click.echo(
-            f'--impl: {impl!r} is a {impl_cfg.role} config, expected an implementer',
-            err=True,
-        )
-        sys.exit(1)
-
-    task_paths = _resolve_eval_task_paths(base_config, tasks_dir)
-    _require_zai_coding_plan([arch_cfg, impl_cfg])
-    results = asyncio.run(run_confirm_stage(
-        task_paths, arch_cfg, impl_cfg, base_config,
-        max_parallel=max_parallel, trials=trials, timeout_override=timeout,
-    ))
-    # The single winning combo's rows are keyed by the combined arch+impl name.
-    _emit_composite_report(
-        results,
-        build_pairwise_price_table(
-            [(arch_cfg, impl_cfg)], _eval_prices(base_config),
-        ),
-    )
-
-
-@main.command('eval-ofat')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless '
-                   'ORCH_CONFIG_PATH is set).')
-@click.option('--tasks-dir', type=click.Path(path_type=Path), default=None,
-              help='Fixture dir (default: orchestrator/evals/tasks)')
-@click.option('--trials', type=int, default=1,
-              help='Trials per (fixture, candidate) cell (default: 1)')
-@click.option('--max-parallel', type=int, default=None,
-              help='Max concurrent eval runs (default: unlimited)')
-@click.option('--timeout', type=int, default=None,
-              help='Timeout in minutes per eval run (overrides task JSON)')
-def eval_ofat_cmd(config_path, tasks_dir, trials, max_parallel, timeout):
-    """OFAT screen (μ): vary ONE role per candidate, pin the rest to incumbents.
-
-    Each candidate varies exactly one role — implementer incumbents (Opus AND
-    Sonnet, the G2 >=2-config floor) drive ``run_eval`` with the plan frozen;
-    architect candidates drive ``run_architect_eval`` live with downstream roles
-    frozen. Emits the C4 composite report.
-    """
-    try:
-        base_config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
-    _run_ofat_driver(
-        base_config, tasks_dir=tasks_dir,
-        max_parallel=max_parallel, trials=trials, timeout=timeout,
-    )
-
-
-@main.command('eval-matrix')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless '
-                   'ORCH_CONFIG_PATH is set).')
-@click.option('--tasks-dir', type=click.Path(path_type=Path), default=None,
-              help='Fixture dir (default: orchestrator/evals/tasks)')
-@click.option('--trials', type=int, default=1,
-              help='Trials per (fixture, pair) cell (default: 1)')
-@click.option('--max-parallel', type=int, default=None,
-              help='Max concurrent eval runs (default: unlimited)')
-@click.option('--timeout', type=int, default=None,
-              help='Timeout in minutes per eval run (overrides task JSON)')
-def eval_matrix_cmd(config_path, tasks_dir, trials, max_parallel, timeout):
-    """Matrix stage (μ): both-live architect×implementer cross product.
-
-    Runs the FULL architect×implementer cross product over the OFAT survivors,
-    INCLUDING same-family diagonals (the plan-style/implementer coupling
-    hypothesis, PRD decision 9). Emits the C4 composite report.
-    """
-    try:
-        base_config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
-    _run_matrix_driver(
-        base_config, tasks_dir=tasks_dir,
-        max_parallel=max_parallel, trials=trials, timeout=timeout,
-    )
-
-
-@main.command('eval-confirm')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless '
-                   'ORCH_CONFIG_PATH is set).')
-@click.option('--arch', required=True,
-              help='Winning architect config name (e.g. architect-opus-high)')
-@click.option('--impl', required=True,
-              help='Winning implementer config name (e.g. claude-opus-high)')
-@click.option('--tasks-dir', type=click.Path(path_type=Path), default=None,
-              help='Fixture dir (default: orchestrator/evals/tasks)')
-@click.option('--trials', type=int, default=3,
-              help='Confirmation trials per fixture (default: 3, decision 10 floor)')
-@click.option('--max-parallel', type=int, default=None,
-              help='Max concurrent eval runs (default: unlimited)')
-@click.option('--timeout', type=int, default=None,
-              help='Timeout in minutes per eval run (overrides task JSON)')
-def eval_confirm_cmd(config_path, arch, impl, tasks_dir, trials, max_parallel, timeout):
-    """Confirmation batch (μ): one end-to-end batch of the winning combo.
-
-    Runs the single winning (architect, implementer) combo across all fixtures ×
-    N trials (default 3 — decision 10's statistics floor, enough repeats for a
-    CI95 on the winner). Emits the C4 composite report.
-    """
-    try:
-        base_config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
-    _run_confirm_driver(
-        base_config, arch=arch, impl=impl, tasks_dir=tasks_dir,
-        max_parallel=max_parallel, trials=trials, timeout=timeout,
-    )
-
-
-@main.group('eval-shadow')
-def eval_shadow():
-    """Live paired shadow evaluation (plans/live-shadow-eval-prd.md)."""
-
-
-@eval_shadow.command('report')
-@click.option('--config', 'config_path', type=click.Path(exists=True, path_type=Path),
-              default=None,
-              help='Path to orchestrator config YAML (REQUIRED unless '
-                   'ORCH_CONFIG_PATH is set).')
-@click.option('--shape', type=click.Choice([s.value for s in ShadowShape]),
-              default=ShadowShape.IMPLEMENTER.value, show_default=True,
-              help='Cell shape to report.')
-@click.option('--candidate', default=None, help='Report only this candidate.')
-@click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
-def eval_shadow_report_cmd(config_path, shape, candidate, as_json):
-    """C5 report of one project's shadow cells: one paired line per candidate.
-
-    Exits 1 when a settled cell's result is missing, in either form, so a
-    short table never reads as a complete measurement.
-    """
-    try:
-        config = load_config(config_path)
-    except ConfigRequiredError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
-    from orchestrator.evals.shadow_report import (
-        RunsDbMissingError,
-        UnsupportedShapeError,
-        read_shadow_report,
-        render_text,
-    )
-    try:
-        report = asyncio.run(read_shadow_report(
-            runs_db(config.project_root),
-            project_id=config.fused_memory.project_id,
-            shape=ShadowShape(shape),
-            candidate=candidate,
-            n_min=config.shadow_eval.n_min,
-        ))
-    except RunsDbMissingError as e:
-        click.echo(f'Error: {e}. Does --config name the intended project?', err=True)
-        sys.exit(1)
-    except UnsupportedShapeError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
-    if as_json:
-        click.echo(json.dumps(report.to_dict(), indent=2))
-    else:
-        click.echo(render_text(report), nl=False)
-    if not report.complete:
-        sys.exit(1)
-
-
-def _run_judge_cmd(max_rounds: int = 50, reset: bool = False):
-    """Run Elo-based judge on existing results."""
-    from orchestrator.evals.elo import JudgeState, TaskPool, load_state, save_state
-    from orchestrator.evals.elo_report import build_report, format_markdown, save_report
-    from orchestrator.evals.judge import run_elo_tournament
-    from orchestrator.evals.results import ResultStore
-    from orchestrator.evals.runner import load_task
-    from orchestrator.evals.snapshots import get_diff_between_commits
-
-    # Load or reset state
-    if reset:
-        state = JudgeState()
-        click.echo('Judge state reset.')
-    else:
-        state = load_state()
-        if state.per_task:
-            click.echo(f'Resuming from existing state ({len(state.per_task)} tasks)')
-
-    results = ResultStore.packaged().load_all()
-    if not results:
-        click.echo('No existing results found in evals/results/', err=True)
-        sys.exit(1)
-
-    # Group by task, filter to passing with existing worktrees
-    by_task: dict[str, list] = {}
-    for r in results:
-        by_task.setdefault(r.task_id, []).append(r)
-
-    passing: dict[str, list[dict]] = {}
-    for task_id, task_results in by_task.items():
-        p = [r.to_dict() for r in task_results
-             if r.metrics.get('tests_pass', False)
-             and Path(r.worktree_path).exists()]
-        if p:
-            passing[task_id] = p
-            click.echo(f'  {task_id}: {len(p)} contenders with worktrees')
-
-    if not passing:
-        click.echo('No passing results with existing worktrees found', err=True)
-        sys.exit(1)
-
-    tasks_dir = Path(__file__).parent / 'evals' / 'tasks'
-
-    async def _run():
-        for task_id, result_dicts in passing.items():
-            task_file = tasks_dir / f'{task_id}.json'
-            if not task_file.exists():
-                click.echo(f'Skipping {task_id}: task file not found')
-                continue
-
-            task = load_task(task_file)
-
-            # Add reference implementation if post_task_commit exists
-            pre = task.get('pre_task_commit')
-            post = task.get('post_task_commit')
-            if pre and post:
-                try:
-                    project_root = Path(task['project_root'])
-                    ref_diff = await get_diff_between_commits(project_root, pre, post)
-                    if ref_diff.strip():
-                        result_dicts.append({
-                            'config_name': 'reference',
-                            'diff': ref_diff,
-                            'worktree_path': '',
-                        })
-                        click.echo(f'  {task_id}: added reference implementation')
-                except Exception as e:
-                    click.echo(f'  {task_id}: could not compute reference diff: {e}')
-
-            if len(result_dicts) < 2:
-                click.echo(f'Skipping {task_id}: need at least 2 contenders')
-                continue
-
-            # Get or create task pool
-            if task_id not in state.per_task:
-                state.per_task[task_id] = TaskPool()
-            pool = state.per_task[task_id]
-
-            click.echo(
-                f'\nJudging {task_id} '
-                f'({len(result_dicts)} contenders, max {max_rounds} rounds)...'
-            )
-            tally = await run_elo_tournament(
-                result_dicts, task, pool, max_rounds,
-            )
-            click.echo(
-                f'  {task_id}: {tally.judged} judged, '
-                f'{tally.unmeasured} unmeasured (excluded from Elo)'
-            )
-
-            # Save state after each task (crash resilience)
-            save_state(state)
-
-        # Generate and print report
-        report = build_report(state)
-        report_path = save_report(report)
-        click.echo(f'\nReport saved to {report_path}')
-        click.echo('\n' + format_markdown(report))
-
-    asyncio.run(_run())
-
-
-def _run_report_cmd():
-    """Generate report from existing judge state (no new judge calls)."""
-    from orchestrator.evals.elo import load_state
-    from orchestrator.evals.elo_report import build_report, format_markdown, save_report
-
-    state = load_state()
-    if not state.per_task:
-        click.echo('No judge state found. Run --judge first.', err=True)
-        sys.exit(1)
-
-    report = build_report(state)
-    report_path = save_report(report)
-    click.echo(f'Report saved to {report_path}')
-    click.echo('\n' + format_markdown(report))
-
-
-def _run_compare_cmd(
-    compare: tuple[str, str],
-    combine_runs: tuple[str, ...],
-):
-    """Compare two model groups via LLM-powered qualitative assessment."""
-    from orchestrator.evals.compare import (
-        apply_combine_runs,
-        compare_models,
-        format_comparison_markdown,
-    )
-    from orchestrator.evals.results import ResultStore
-    from orchestrator.evals.runner import load_task
-
-    results = ResultStore.packaged().load_all()
-    if not results:
-        click.echo('No existing results found in evals/results/', err=True)
-        sys.exit(1)
-
-    # Apply combine-runs aliasing
-    combine_groups = [g.split(',') for g in combine_runs]
-    if combine_groups:
-        results = apply_combine_runs(results, combine_groups)
-
-    group_a_configs = compare[0].split(',')
-    group_b_configs = compare[1].split(',')
-
-    # Load task definitions for descriptions
-    tasks_dir = Path(__file__).parent / 'evals' / 'tasks'
-    tasks: dict[str, dict] = {}
-    if tasks_dir.exists():
-        for tp in sorted(tasks_dir.glob('*.json')):
-            task = load_task(tp)
-            tasks[task['id']] = task
-
-    # Determine canonical group names
-    group_a_name = group_a_configs[0]
-    group_b_name = group_b_configs[0]
-
-    click.echo(
-        f'Comparing {group_a_name} vs {group_b_name} '
-        f'({len(results)} total results loaded)'
-    )
-
-    async def _run():
-        report = await compare_models(
-            results, group_a_configs, group_b_configs, tasks,
-            group_a_name=group_a_name,
-            group_b_name=group_b_name,
-        )
-        click.echo('\n' + format_comparison_markdown(report))
-
-    asyncio.run(_run())
-
-
-def _run_cleanup(base_config):
-    """Remove all eval worktrees."""
-    from orchestrator.evals.snapshots import (
-        cleanup_eval_worktree,
-        eval_worktree_root,
-    )
-
-    # Eval worktrees live OUTSIDE project_root (a sibling of the repo) so a
-    # nested pytest/pyright/ruff/cargo run cannot collect the main repo's
-    # ancestor config (Defect B, task 2881). Discover them at that same
-    # relocated root — sharing eval_worktree_root with create_eval_worktree so
-    # placement and cleanup cannot drift.
-    worktree_root = eval_worktree_root(base_config.project_root)
-    if not worktree_root.exists():
-        click.echo('No eval worktrees found.')
-        return
-
-    async def _cleanup():
-        count = 0
-        for task_dir in sorted(worktree_root.iterdir()):
-            if not task_dir.is_dir():
-                continue
-            for run_dir in sorted(task_dir.iterdir()):
-                if run_dir.is_dir():
-                    await cleanup_eval_worktree(base_config.project_root, run_dir)
-                    count += 1
-        click.echo(f'Cleaned up {count} eval worktrees.')
-
-    asyncio.run(_cleanup())
-
-
-def _run_plan_only(task_path: Path | None, base_config):
-    """Generate plans for eval tasks using the architect (opus-high).
-
-    Runs the architect against the pre-task commit for each task,
-    saves the resulting plan into the task JSON file.
-    """
-    from orchestrator.evals.runner import load_task
-    from orchestrator.evals.snapshots import cleanup_eval_worktree, create_eval_worktree
-
-    tasks_dir = Path(__file__).parent / 'evals' / 'tasks'
-
-    task_paths = [task_path] if task_path else sorted(tasks_dir.glob('*.json'))
-
-    if not task_paths:
-        click.echo('No task files found', err=True)
-        sys.exit(1)
-
-    async def _run():
-        from orchestrator.agents.invoke import invoke_agent
-        from orchestrator.agents.roles import ARCHITECT
-        from orchestrator.artifacts import TaskArtifacts
-        from orchestrator.evals.replay_frame import (
-            REPLAY_FRAME_ID,
-            ReplayFramedBriefingAssembler,
-        )
-
-        for tp in task_paths:
-            task = load_task(tp)
-            task_id = task['id']
-
-            if task.get('plan'):
-                click.echo(f'  {task_id}: already has plan ({len(task["plan"].get("steps", []))} steps), skipping')
-                continue
-
-            click.echo(f'  {task_id}: generating plan...')
-            project_root = Path(task['project_root'])
-
-            # Create worktree at pre-task commit
-            worktree, _run_id = await create_eval_worktree(
-                project_root, task_id, task['pre_task_commit'],
-                setup_commands=task.get('setup_commands'),
-            )
-
-            try:
-                # Init artifacts so architect has a place to write
-                artifacts = TaskArtifacts(worktree)
-                artifacts.init(
-                    task_id,
-                    task.get('task_definition', {}).get('title', ''),
-                    task.get('task_definition', {}).get('description', ''),
-                    base_commit=task['pre_task_commit'],
-                )
-
-                # Build architect prompt
-                task_def = task.get('task_definition', {})
-                briefing = ReplayFramedBriefingAssembler(
-                    base_config, base_commit=task['pre_task_commit'],
-                )
-                prompt = await briefing.build_architect_prompt(task_def, worktree=worktree)
-
-                # Invoke architect (opus-high, always Claude)
-                result = await invoke_agent(
-                    prompt=prompt,
-                    system_prompt=ARCHITECT.system_prompt,
-                    cwd=worktree,
-                    model='opus',
-                    max_turns=50,
-                    max_budget_usd=5.0,
-                    allowed_tools=ARCHITECT.allowed_tools or None,
-                    disallowed_tools=ARCHITECT.disallowed_tools or None,
-                    effort='high',
-                    backend='claude',
-                )
-
-                if not result.success:
-                    click.echo(f'    FAILED: {result.output[:200]}', err=True)
-                    continue
-
-                # Read the plan the architect wrote
-                plan = artifacts.read_plan()
-                if not plan:
-                    click.echo('    FAILED: architect produced no plan.json', err=True)
-                    continue
-
-                # Save plan into task JSON
-                task['plan'] = plan
-                task['plan_replay_frame'] = REPLAY_FRAME_ID
-                with open(tp, 'w') as f:
-                    json.dump(task, f, indent=2)
-                    f.write('\n')
-
-                step_count = len(plan.get('steps', []))
-                click.echo(
-                    f'    OK: {step_count} steps, '
-                    f'cost=${result.cost_usd:.2f}'
-                )
-
-            finally:
-                await cleanup_eval_worktree(project_root, worktree)
-
-    asyncio.run(_run())
+# The known-red book's operator commands (task 12435).
+main.add_command(known_red_group)
 
 
 def _parse_duration(s: str) -> int:

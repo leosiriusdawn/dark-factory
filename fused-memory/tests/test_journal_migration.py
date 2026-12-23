@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.journal import ReconciliationJournal
 
 ADDED_RUNS_COLUMNS = ('triggered_by', 'instance_id', 'session_id', 'stage_cursor', 'attempt')
 

@@ -7,15 +7,24 @@ fused-memory HTTP endpoint.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _iteration_log_fixtures import write_raw_lines
 
 from orchestrator.agents.briefing import (
     COMPLETION_JUDGE_SCHEMA,
     BriefingAssembler,
     CompletionJudgeVerdict,
+)
+from orchestrator.artifacts import (
+    AgentAuthored,
+    DebuggerAttempt,
+    ImplementerIteration,
+    IterationEntry,
+    TaskArtifacts,
 )
 from orchestrator.config import GitConfig, OrchestratorConfig
 
@@ -98,10 +107,13 @@ class TestBuildCompletionJudgePrompt:
         assert '[diff truncated]' in prompt
 
     async def test_recent_iterations_capped_at_5(self, briefing, plan, small_diff):
-        iteration_log = [
-            {'iteration': i, 'agent': 'implementer', 'summary': f'iter {i} work'}
+        iteration_log: list[IterationEntry] = [
+            ImplementerIteration(iteration=i, steps_completed=(f'step-{i}',), summary=f'iter {i} work')
             for i in range(1, 11)
         ]
+        # Agent-written lines inside the window do not use up the cap of 5.
+        iteration_log[7:7] = [AgentAuthored(raw={'summary': 'agent a'})]
+        iteration_log[9:9] = [AgentAuthored(raw={'summary': 'agent b'})]
         with patch.object(
             BriefingAssembler, '_get_memory_context', return_value='# Context\n\n_stub_',
         ):
@@ -112,9 +124,11 @@ class TestBuildCompletionJudgePrompt:
                 task_id='df_task_42',
             )
 
-        # Only the last 5 entries (iterations 6..10) should appear
+        # Only the last 5 orchestrator entries (iterations 6..10) should appear
         assert 'iter 10 work' in prompt
         assert 'iter 6 work' in prompt
+        assert 'agent a' not in prompt
+        assert 'agent b' not in prompt
         # The earlier ones must not be present
         assert 'iter 1 work' not in prompt
         assert 'iter 5 work' not in prompt
@@ -131,6 +145,82 @@ class TestBuildCompletionJudgePrompt:
             )
 
         assert '## Recent Iterations' not in prompt
+
+
+# --- The judge reads orchestrator entries only (task 9178, row 8b) -------------
+
+_AGENT_MARKER = 'AGENT-HAND-APPENDED-7f3c91'
+
+
+async def _recent_iterations_section(
+    briefing: BriefingAssembler, plan: dict, diff: str, entries: list[IterationEntry],
+) -> str:
+    """The judge prompt's ``## Recent Iterations`` section for *entries*."""
+    with patch.object(BriefingAssembler, '_get_memory_context', return_value='# Context\n\n_stub_'):
+        prompt = await briefing.build_completion_judge_prompt(
+            plan=plan, iteration_log=entries, diff=diff, task_id='df_task_42',
+        )
+    assert '## Recent Iterations' in prompt
+    return prompt.split('## Recent Iterations', 1)[1].split('# Code Diff', 1)[0]
+
+
+@pytest.mark.asyncio
+class TestJudgePromptReadsOrchestratorEntriesOnly:
+    async def test_agent_line_is_excluded_and_counted(self, tmp_path, briefing, plan, small_diff):
+        worktree = tmp_path / 'worktree'
+        worktree.mkdir()
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init('df_task_42', 'Add widget', 'd')
+        write_raw_lines(
+            artifacts,
+            {'iteration': 1, 'agent': 'implementer', 'steps_completed': ['step-1'],
+             'committed': True, 'summary': 'orchestrator round one', 'source': 'orchestrator'},
+            {'iteration': 2, 'agent': 'implementer', 'steps_completed': ['step-1'],
+             'committed': True, 'summary': _AGENT_MARKER},
+            {'iteration': 2, 'agent': 'orchestrator', 'event': 'rebase', 'old_base': 'a' * 40,
+             'new_base': 'b' * 40, 'files_changed_on_main': [], 'distance_commits': 1,
+             'cohort': 'continuous', 'source': 'orchestrator', 'summary': 'orchestrator rebase'},
+        )
+        entries, _ = artifacts.read_iteration_entries()
+
+        section = await _recent_iterations_section(briefing, plan, small_diff, entries)
+
+        assert _AGENT_MARKER not in section
+        assert 'orchestrator round one' in section
+        assert 'orchestrator rebase' in section
+        assert re.search(r'\b1 agent-written\b.*\bexcluded\b', section)
+
+    async def test_only_agent_lines_renders_count_and_no_entry_lines(self, briefing, plan, small_diff):
+        entries: list[IterationEntry] = [
+            AgentAuthored(raw={'summary': _AGENT_MARKER}), AgentAuthored(raw=['x']),
+        ]
+
+        section = await _recent_iterations_section(briefing, plan, small_diff, entries)
+
+        assert _AGENT_MARKER not in section
+        assert re.search(r'\b2 agent-written\b.*\bexcluded\b', section)
+        assert not [line for line in section.splitlines() if line.startswith('- ')]
+
+    async def test_no_agent_lines_no_exclusion_sentence(self, briefing, plan, small_diff):
+        entries: list[IterationEntry] = [
+            ImplementerIteration(iteration=1, steps_completed=('s',), summary='round one'),
+        ]
+
+        section = await _recent_iterations_section(briefing, plan, small_diff, entries)
+
+        assert 'round one' in section
+        assert 'agent-written' not in section
+        assert 'excluded' not in section
+
+    async def test_debugger_renders_its_verify_attempt(self, briefing, plan, small_diff):
+        entries: list[IterationEntry] = [DebuggerAttempt(
+            verify_attempt=3, commit='c' * 40, committed=True, dirty=False, summary='Debug fix for: lint',
+        )]
+
+        section = await _recent_iterations_section(briefing, plan, small_diff, entries)
+
+        assert 'verify attempt 3' in section
+        assert 'Debug fix for: lint' in section
 
 
 class TestCompletionJudgeSchema:

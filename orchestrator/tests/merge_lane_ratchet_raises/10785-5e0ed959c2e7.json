@@ -1,0 +1,12 @@
+{
+  "task_id": "10785",
+  "reason": "build_canon agent PATH and canon_root wiring pinned at TaskWorkflow's _build_agent_env and _invoke seams (PRD C8), the seams the existing TestBuildAgentEnv* classes already pin; net-additive test coverage",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6077,
+      "current": 6079
+    }
+  ]
+}

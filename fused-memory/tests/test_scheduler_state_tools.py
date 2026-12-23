@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import statistics
 import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -22,11 +22,21 @@ import pytest
 from orchestrator.config import OrchestratorConfig
 from orchestrator.pause_policy import PauseClass
 from orchestrator.pin_reservation import PinOrder
+from orchestrator.run_store import RunStore
 from orchestrator.scheduler import Scheduler
-from shared.project_layout import scheduler_state_json
+from shared.project_layout import runs_db, scheduler_state_json
+from shared.runs_read.fixture import write_runs_db_fixture
+from shared.scheduler_state import CheckedSchedulerState, SchedulerStateSnapshot
 
-from fused_memory.mcp_tools.scheduler_state import read_scheduler_state
+from fused_memory.mcp_tools.scheduler_state import (
+    SchedulerStateUnreadable,
+    read_scheduler_state,
+    read_scheduler_state_strict,
+    served_scheduler_state,
+)
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures (mirror test_scheduler_overrides_tools.py pattern)
@@ -73,20 +83,35 @@ def mcp_server(memory_service, task_interceptor):
 
 _COLD_START = {
     'skip_counts': {},
+    'passed_over_counts': {},
     'parks': {},
     'park_stacks': {},
     'pin_reservations': {},
     'effective_priorities': {},
+    'pin_orders': {},
+    'base_tiers': {},
     'pin_queue': [],
+    'start_first_queue': [],
     'overrides': {},
     'current_holders': {},
+    'held_by_task': {},
+    'holder_limits': {},
+    'successor_of': {},
+    'holder_roles': {},
+    'built_on': {},
     'lock_depth': None,
     'is_paused': False,
     'pause_reason': None,
     'pause_class': None,
+    'active_holds': [],
     'requeue_cooldowns': {},
     'snapshot_at': None,
+    'snapshot_age_s': None,
+    'pause_row': None,
+    'pause_disagreement': False,
 }
+
+_READER_FIELDS = {'snapshot_age_s', 'pause_row', 'pause_disagreement'}
 
 _REQUEUE_COOLDOWN_FIELDS = {
     'armed_secs', 'envelope_secs', 'transient', 'transient_count', 'armed_at', 'expires_at',
@@ -138,6 +163,21 @@ def _runs_db_path(project_root: Path) -> Path:
     return project_root / 'data' / 'orchestrator' / 'runs.db'
 
 
+def _save_pause_row(project_root: Path, reason: str, pause_class: PauseClass) -> str:
+    """Persist a runs.db pause row the way the orchestrator does; returns its pause_at."""
+    db_path = _runs_db_path(project_root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    pause_at = datetime.now(UTC).isoformat()
+    RunStore(db_path).save_scheduler_pause(
+        project_id='dark_factory',
+        reason=reason,
+        pause_at_iso=pause_at,
+        set_by_run_id='run-1',
+        pause_class=pause_class,
+    )
+    return pause_at
+
+
 _SNAPSHOT_READ_BUDGET_MS = 50
 
 
@@ -183,7 +223,12 @@ class TestGetSchedulerStateTool:
         _write_snapshot(tmp_path, synthetic)
 
         result = await _get_scheduler_state(mcp_server, tmp_path)
-        assert result == {**_COLD_START, **synthetic}
+        age = result.pop('snapshot_age_s')
+        assert isinstance(age, float)
+        assert age > 0
+        expected = {**_COLD_START, **synthetic}
+        del expected['snapshot_age_s']
+        assert result == expected
 
     @pytest.mark.asyncio
     async def test_cold_start_returns_every_key_and_a_null_snapshot_at(
@@ -210,7 +255,9 @@ class TestGetSchedulerStateTool:
 
         result = await _get_scheduler_state(mcp_server, tmp_path)
 
-        assert result == json.loads(scheduler_state_json(tmp_path).read_text())
+        written = json.loads(scheduler_state_json(tmp_path).read_text())
+        assert {key: result[key] for key in written} == written
+        assert set(result) == set(written) | _READER_FIELDS
         assert result['lock_depth'] == 3
         assert 'P' in result['pin_reservations']
         assert set(result['requeue_cooldowns']['T1']) == _REQUEUE_COOLDOWN_FIELDS
@@ -248,13 +295,53 @@ class TestGetSchedulerStateTool:
         self, tmp_path, mcp_server, caplog, body
     ):
         _write_snapshot_text(tmp_path, body)
-        with caplog.at_level(logging.WARNING, logger='fused_memory.mcp_tools.scheduler_state'):
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
             result = await _get_scheduler_state(mcp_server, tmp_path)
         assert result == _COLD_START
         assert any(
-            r.levelno == logging.WARNING and r.name == 'fused_memory.mcp_tools.scheduler_state'
+            r.levelno == logging.WARNING and r.name == 'shared.scheduler_state'
             for r in caplog.records
         ), [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.asyncio
+    async def test_a_flushed_pause_and_its_row_agree(self, tmp_path, mcp_server):
+        """PRD boundary row 3: pause, flush, persist the row; the reply agrees and is fresh."""
+        scheduler = Scheduler(OrchestratorConfig(project_root=tmp_path, max_per_module=1))
+        scheduler.finish_startup()
+        before = datetime.now(UTC)
+        scheduler.pause('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
+        await scheduler.flush_state_snapshot()
+        pause_at = _save_pause_row(tmp_path, 'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
+
+        result = await _get_scheduler_state(mcp_server, tmp_path)
+
+        assert result['is_paused'] is True
+        assert result['pause_disagreement'] is False
+        assert datetime.fromisoformat(result['snapshot_at']) >= before
+        assert result['snapshot_age_s'] is not None
+        assert result['pause_row'] == {
+            'reason': 'cost_ceiling_orch_exceeded',
+            'pause_at': pause_at,
+            'pause_class': 'cost_ceiling',
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_stale_running_snapshot_over_a_pause_row_serves_the_row(
+        self, tmp_path, mcp_server
+    ):
+        """PRD boundary row 4: the snapshot says running, the runs.db row says paused."""
+        _write_snapshot(
+            tmp_path,
+            SchedulerStateSnapshot(is_paused=False, snapshot_at=datetime.now(UTC)).to_json(),
+        )
+        _save_pause_row(tmp_path, 'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
+
+        result = await _get_scheduler_state(mcp_server, tmp_path)
+
+        assert result['is_paused'] is True
+        assert result['pause_reason'] == 'cost_ceiling_orch_exceeded'
+        assert result['pause_class'] == 'cost_ceiling'
+        assert result['pause_disagreement'] is True
 
     @pytest.mark.asyncio
     async def test_invalid_project_root_returns_validation_error(
@@ -301,55 +388,81 @@ class TestGetSchedulerStateTool:
         )
 
 
+class TestServedSchedulerState:
+    def test_is_paused_follows_the_pause_row(self, tmp_path):
+        _write_snapshot(
+            tmp_path,
+            {'is_paused': False, 'snapshot_at': (datetime.now(UTC) - timedelta(hours=1)).isoformat()},
+        )
+        _save_pause_row(tmp_path, 'operator halt', PauseClass.OPERATOR)
+
+        served = served_scheduler_state(tmp_path)
+
+        assert isinstance(served, CheckedSchedulerState)
+        assert served.is_paused is True
+
+
+class TestReadSchedulerStateStrict:
+    """The strict reader tells an absent snapshot from one it cannot read."""
+
+    def test_an_absent_snapshot_reads_as_none(self, tmp_path):
+        assert read_scheduler_state_strict(tmp_path) is None
+
+    def test_a_present_snapshot_is_returned_with_its_holders(self, tmp_path):
+        _write_snapshot(
+            tmp_path, {'current_holders': {'m/src': '42'}, 'held_by_task': {'7': ['m/src']}},
+        )
+
+        result = read_scheduler_state_strict(tmp_path)
+
+        assert result is not None
+        assert result.holder_task_ids() == frozenset({'42', '7'})
+
+    @pytest.mark.parametrize(
+        'body', ['', '{not json', '[]', '{"lock_depth": true}'],
+        ids=['empty', 'invalid-json', 'non-object', 'malformed-shape'],
+    )
+    def test_an_unparseable_snapshot_raises_naming_the_path(self, tmp_path, body):
+        _write_snapshot_text(tmp_path, body)
+
+        with pytest.raises(SchedulerStateUnreadable) as exc:
+            read_scheduler_state_strict(tmp_path)
+
+        assert exc.value.path == scheduler_state_json(tmp_path)
+        assert str(scheduler_state_json(tmp_path)) in str(exc.value)
+        assert read_scheduler_state(tmp_path) == SchedulerStateSnapshot.empty()
+
+    def test_an_unreadable_path_raises_rather_than_reading_as_absent(self, tmp_path):
+        scheduler_state_json(tmp_path).mkdir(parents=True)
+
+        with pytest.raises(SchedulerStateUnreadable):
+            read_scheduler_state_strict(tmp_path)
+
+        assert read_scheduler_state(tmp_path) == SchedulerStateSnapshot.empty()
+
+
 # ===========================================================================
 # Step-21: get_scheduler_events tool
 # ===========================================================================
 
-_EVENTS_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS events (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp   TEXT    NOT NULL,
-    run_id      TEXT    NOT NULL,
-    task_id     TEXT,
-    event_type  TEXT    NOT NULL,
-    phase       TEXT,
-    role        TEXT,
-    data        TEXT    DEFAULT '{}',
-    cost_usd    REAL,
-    duration_ms INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_events_ts ON events(timestamp);
-CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
-"""
-
-
 def _seed_runs_db(project_root: Path, rows: list[dict]) -> Path:
-    """Create runs.db and insert rows with controlled timestamps.
+    """Create runs.db through the read model's fixture writer.
 
     Each row dict supports keys: timestamp, run_id, task_id, event_type, data.
     """
-    db_path = project_root / 'data' / 'orchestrator' / 'runs.db'
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.executescript(_EVENTS_SCHEMA)
-        for row in rows:
-            conn.execute(
-                'INSERT INTO events '
-                '(timestamp, run_id, task_id, event_type, data) '
-                'VALUES (?, ?, ?, ?, ?)',
-                (
-                    row['timestamp'],
-                    row.get('run_id', 'run-1'),
-                    row.get('task_id'),
-                    row['event_type'],
-                    json.dumps(row.get('data', {})),
-                ),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-    return db_path
+    return write_runs_db_fixture(
+        runs_db(project_root),
+        events=[
+            {
+                'timestamp': row['timestamp'],
+                'run_id': row.get('run_id', 'run-1'),
+                'task_id': row.get('task_id'),
+                'event_type': row['event_type'],
+                'data': row.get('data', {}),
+            }
+            for row in rows
+        ],
+    )
 
 
 class TestGetSchedulerEventsTool:
@@ -468,84 +581,6 @@ class TestGetSchedulerEventsTool:
         )
 
     @pytest.mark.asyncio
-    async def test_read_scheduler_events_builds_uri_via_path_as_uri(
-        self, tmp_path, mcp_server
-    ):
-        """read_scheduler_events must build the SQLite connect URI in canonical file:/// form.
-
-        Verifies that the connect string passed to aiosqlite.connect starts with
-        ``file:///``, ends with ``?mode=ro``, carries ``uri=True``, and that the
-        path portion contains no unencoded ``?`` characters.  Exact formula is not
-        re-derived (that would be a change-detector); the implementation-independent
-        checks below fully enforce the URI canonicalization contract.
-        """
-        from unittest.mock import patch
-
-        import aiosqlite as _aiosqlite
-
-        _seed_runs_db(
-            tmp_path,
-            [
-                {
-                    'timestamp': '2026-05-14T12:00:00+00:00',
-                    'event_type': 'lock_released',
-                    'task_id': 'T1',
-                    'data': {},
-                }
-            ],
-        )
-
-        real_connect = _aiosqlite.connect
-        captured_uri = None
-        captured_uri_kwarg = None
-
-        # spy must be a plain function (not async): aiosqlite.connect() returns a
-        # _ConnectionContextManager that supports `async with`, not a coroutine.
-        # Wrapping in `async def` would return a coroutine instead, breaking __aexit__.
-        def spy(*args, **kwargs):
-            nonlocal captured_uri, captured_uri_kwarg
-            captured_uri = args[0] if args else None
-            captured_uri_kwarg = kwargs.get('uri')
-            return real_connect(*args, **kwargs)
-
-        with patch('aiosqlite.connect', spy):
-            result = await mcp_server._tool_manager.call_tool(
-                'get_scheduler_events',
-                {'project_root': str(tmp_path)},
-            )
-
-        assert isinstance(result, dict), f'Expected dict, got {type(result)!r}'
-        assert 'count' in result, (
-            f"Expected 'count' key (got error envelope instead): {result!r}"
-        )
-        assert result['count'] == 1, f'Expected count=1, got {result!r}'
-        assert captured_uri is not None
-        assert captured_uri.startswith('file:///'), (
-            f'Expected file:/// form (Path.as_uri()), got {captured_uri!r}'
-        )
-        assert captured_uri_kwarg is True, (
-            f'Expected uri=True kwarg, got uri={captured_uri_kwarg!r}'
-        )
-        # Implementation-independent checks (don't mirror as_uri() formula):
-        assert captured_uri.endswith('?mode=ro'), (
-            f'URI must end with ?mode=ro, got {captured_uri!r}'
-        )
-        # Path portion must not contain a literal '?' (reserved chars must be %-encoded).
-        path_portion = captured_uri.removesuffix('?mode=ro')
-        assert '?' not in path_portion, (
-            f'Unencoded ? in path portion of URI: {captured_uri!r}'
-        )
-        # Canonicalization check: path portion must equal the *resolved* db path URI.
-        # If .resolve() were dropped from production, this would catch the regression on
-        # platforms where tmp_path contains symlink components (e.g. /tmp -> /private/tmp
-        # on macOS).
-        resolved_db = (tmp_path / 'data' / 'orchestrator' / 'runs.db').resolve()
-        assert path_portion == resolved_db.as_uri(), (
-            f'URI path portion does not match resolved-path URI; '
-            f'got {path_portion!r}, want {resolved_db.as_uri()!r}'
-        )
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize('fragment', ['has?question', 'has#hash', 'has%41literal'])
     async def test_handles_uri_reserved_chars_in_project_root(
         self, tmp_path, mcp_server, fragment
@@ -588,6 +623,127 @@ class TestGetSchedulerEventsTool:
         events = result['events']
         assert len(events) == 1
         assert events[0]['event_type'] == 'lock_released'
+
+
+class TestGetSchedulerEventsBoundary:
+    """get_scheduler_events parses its inputs and names its refusals (boundary row 22)."""
+
+    @staticmethod
+    async def _call(mcp_server, **arguments):
+        return await mcp_server._tool_manager.call_tool('get_scheduler_events', arguments)
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_event_type_is_a_validation_error_naming_it(
+        self, tmp_path, mcp_server,
+    ):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped'},
+        ])
+
+        result = await self._call(
+            mcp_server, project_root=str(tmp_path), event_types=['task_skipped', 'task_skiped'],
+        )
+
+        assert result['error_type'] == 'ValidationError', result
+        assert 'task_skiped' in result['error']
+        assert "'task_skipped'" not in result['error']
+        assert 'events' not in result
+
+    @pytest.mark.asyncio
+    async def test_a_runs_db_that_is_not_a_database_is_a_typed_unreadable_envelope(
+        self, tmp_path, mcp_server,
+    ):
+        path = runs_db(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'these bytes are not an sqlite database, not even close' * 40)
+
+        result = await self._call(mcp_server, project_root=str(tmp_path))
+
+        assert result['error_type'] == 'RunsDbUnreadable', result
+        assert result['path'] == str(path.resolve())
+        assert result['reason']
+        assert result['cause'] == 'TaskDbUnreadable'
+        assert 'events' not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('event_types', [None, []])
+    async def test_no_type_filter_returns_every_row_newest_first_retired_types_included(
+        self, tmp_path, mcp_server, event_types,
+    ):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped'},
+            {'timestamp': '2026-05-14T11:00:00+00:00', 'event_type': 'drift_check_deferred'},
+            {'timestamp': '2026-05-14T12:00:00+00:00', 'event_type': 'lock_acquired'},
+        ])
+        arguments: dict[str, object] = {'project_root': str(tmp_path)}
+        if event_types is not None:
+            arguments['event_types'] = event_types
+
+        result = await self._call(mcp_server, **arguments)
+
+        assert [e['event_type'] for e in result['events']] == [
+            'lock_acquired', 'drift_check_deferred', 'task_skipped',
+        ]
+        assert result['count'] == 3
+
+    @pytest.mark.asyncio
+    async def test_an_unparseable_since_is_a_validation_error_naming_it(
+        self, tmp_path, mcp_server,
+    ):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped'},
+        ])
+
+        result = await self._call(mcp_server, project_root=str(tmp_path), since='not-a-time')
+
+        assert result['error_type'] == 'ValidationError', result
+        assert 'not-a-time' in result['error']
+
+    @pytest.mark.asyncio
+    async def test_a_naive_since_filters_as_utc(self, tmp_path, mcp_server):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T09:00:00+00:00', 'event_type': 'task_skipped', 'task_id': 'T1'},
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped', 'task_id': 'T2'},
+            {'timestamp': '2026-05-14T11:00:00+00:00', 'event_type': 'task_skipped', 'task_id': 'T3'},
+        ])
+
+        naive = await self._call(mcp_server, project_root=str(tmp_path), since='2026-05-14T10:00:00')
+        aware = await self._call(
+            mcp_server, project_root=str(tmp_path), since='2026-05-14T10:00:00+00:00',
+        )
+
+        assert [e['task_id'] for e in naive['events']] == ['T3', 'T2']
+        assert naive == aware
+
+    @pytest.mark.asyncio
+    async def test_a_limit_below_one_is_a_validation_error_naming_limit(
+        self, tmp_path, mcp_server,
+    ):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped'},
+        ])
+
+        result = await self._call(mcp_server, project_root=str(tmp_path), limit=0)
+
+        assert result['error_type'] == 'ValidationError', result
+        assert 'limit' in result['error']
+
+    @pytest.mark.asyncio
+    async def test_the_wire_shape_of_an_event_is_unchanged(self, tmp_path, mcp_server):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00.250000+00:00', 'event_type': 'task_skipped',
+             'task_id': 'T1', 'run_id': 'run-9', 'data': {'reason': 'held', 'n': 2}},
+        ])
+
+        result = await self._call(mcp_server, project_root=str(tmp_path))
+
+        (event,) = result['events']
+        assert set(event) == {'id', 'timestamp', 'run_id', 'task_id', 'event_type', 'data'}
+        assert event['id'] == 1
+        assert event['timestamp'] == '2026-05-14T10:00:00.250000+00:00'
+        assert (event['run_id'], event['task_id'], event['event_type']) == ('run-9', 'T1', 'task_skipped')
+        assert type(event['data']) is dict
+        assert event['data'] == {'reason': 'held', 'n': 2}
 
 
 # ===========================================================================
@@ -680,4 +836,19 @@ class TestSnapshotPerformance:
         assert median_ms < _SNAPSHOT_READ_BUDGET_MS, (
             f'Median thread-CPU {median_ms:.1f}ms exceeds the '
             f'{_SNAPSHOT_READ_BUDGET_MS}ms snapshot-read budget (task 1230)'
+        )
+
+        # served_scheduler_state is the helper the get_scheduler_state tool runs in
+        # asyncio.to_thread, so it carries the same budget. The seeded pause row
+        # makes the timed read open runs.db and SELECT it, not stop at a missing file.
+        _save_pause_row(tmp_path, 'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
+        served = served_scheduler_state(tmp_path)
+        assert len(served.skip_counts) == n
+        assert served.pause_row is not None
+        served_median_ms = _median_thread_cpu_ms(
+            lambda: served_scheduler_state(tmp_path), warmup=2, samples=20,
+        )
+        assert served_median_ms < _SNAPSHOT_READ_BUDGET_MS, (
+            f'Median thread-CPU {served_median_ms:.1f}ms of served_scheduler_state exceeds '
+            f'the {_SNAPSHOT_READ_BUDGET_MS}ms snapshot-read budget (task 1230)'
         )

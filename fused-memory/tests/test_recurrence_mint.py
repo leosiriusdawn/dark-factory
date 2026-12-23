@@ -19,7 +19,9 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from _fm_helpers import poll_until
+from _fm_polling import poll_until
+from shared.milestone_rearm import rearmed_milestone
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends import sqlite_task_backend
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -36,7 +38,9 @@ from fused_memory.middleware.recurrence_mint import (
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
+
+pytestmark = pytest.mark.medium
 
 KEY = 'nightly-check'
 INTERVAL_SECS = 86400
@@ -340,6 +344,42 @@ async def test_chain_titles_do_not_accumulate_run_labels(interceptor, backend, r
 
 
 @pytest.mark.asyncio
+async def test_a_rearmed_link_mints_a_successor_with_exactly_one_run_label(
+    interceptor, backend, root, store_clock,
+):
+    pid = await _seed_carrier(interceptor, backend, root)
+    assert 'error' not in await interceptor.set_task_status(pid, 'done', root)
+    [link2] = await _chain_links(backend, root, excluding=pid)
+    link2_id = str(link2['id'])
+    link2_title = 'Nightly check [due 2026-09-02T12:00:00+00:00]'
+    assert link2['title'] == link2_title
+
+    rearm = await interceptor.update_task(
+        link2_id,
+        root,
+        metadata=json.dumps({
+            'milestone': rearmed_milestone(
+                link2['metadata']['milestone'], '2026-09-03T06:00:00+00:00',
+            ),
+        }),
+        metadata_mode='merge',
+    )
+    assert 'error' not in rearm, rearm
+
+    store_clock.advance(timedelta(days=1))
+    assert 'error' not in await interceptor.set_task_status(link2_id, 'in-progress', root)
+    assert 'error' not in await interceptor.set_task_status(link2_id, 'done', root)
+
+    link3s = [
+        t for t in await _chain_links(backend, root, excluding=pid)
+        if t['metadata']['recurrence'].get('minted_from') == link2_id
+    ]
+    assert len(link3s) == 1, link3s
+    assert link3s[0]['title'] == 'Nightly check [due 2026-09-03T12:00:00+00:00]'
+    assert (await backend.get_task(link2_id, project_root=root))['title'] == link2_title
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('files', [None, FILES])
 async def test_successor_lands_in_the_carriers_tag_copying_files_only_when_present(
     files, interceptor, backend, root,
@@ -525,7 +565,7 @@ async def test_cancelled_mint_logs_the_failure_and_reraises(
 ):
     interceptor = TaskInterceptor(gated_backend, None, event_buffer)
     pid = await _seed_carrier(interceptor, gated_backend, root)
-    await gated_backend.set_task_status(pid, 'done', root)
+    await gated_backend.set_task_status(pid, 'done', root, actor=ActorClass.HUMAN)
     mint = asyncio.create_task(mint_successor(
         gated_backend, write_lock=asyncio.Lock(), predecessor_id=pid, project_root=root, tag=None,
     ))
@@ -576,7 +616,7 @@ async def _done_without_mint(
     backend: SqliteTaskBackend, task_id: str, project_root: str, tag: str | None = None,
 ) -> None:
     """Commit ``done`` straight through the store, as a process that died before minting."""
-    await backend.set_task_status(task_id, 'done', project_root, tag)
+    await backend.set_task_status(task_id, 'done', project_root, tag, actor=ActorClass.HUMAN)
 
 
 @pytest.mark.asyncio
@@ -758,7 +798,7 @@ async def test_sweep_repairs_a_broken_chain_in_its_own_non_default_tag(
 @pytest.mark.asyncio
 async def test_sweep_ignores_done_tasks_outside_any_chain(interceptor, backend, root):
     added = await backend.add_task(project_root=root, title='plain task')
-    await backend.set_task_status(str(added['id']), 'done', root)
+    await backend.set_task_status(str(added['id']), 'done', root, actor=ActorClass.HUMAN)
     count_before = len(await _all_tasks(backend, root))
 
     assert await interceptor.remint_broken_recurrence_chains(root) == ()

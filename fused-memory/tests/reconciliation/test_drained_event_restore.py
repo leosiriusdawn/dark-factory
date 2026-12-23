@@ -17,12 +17,12 @@ from fused_memory.models.reconciliation import (
     RunStatus,
     RunType,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.drained_event_restore import (
     restore_unless_completed,
     restore_unless_completed_best_effort,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.reconciliation.journal import ReconciliationJournal
 
 PROJECT_ID = 'p'
 
@@ -86,8 +86,8 @@ async def test_completed_run_events_stay_drained(journal, buffer):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'b_status',
-    [RunStatus.failed, RunStatus.interrupted, RunStatus.running, None],
-    ids=['failed', 'interrupted', 'running', 'no_journal_row'],
+    [RunStatus.failed, RunStatus.running, None],
+    ids=['failed', 'running', 'no_journal_row'],
 )
 async def test_unfinished_run_restores_only_its_own_events(journal, buffer, b_status):
     await _drain_new_events(buffer, 2, run_id='A')

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from _harness_mock_rig import query_events
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
@@ -263,6 +264,12 @@ class TestHarnessNoLandingsResume:
             for _ in range(window):
                 await harness._run_no_landings_breaker_pass()
 
+    async def _steady_disk_pass(self, harness: Harness) -> None:
+        """Run one breaker pass with free disk holding steady."""
+        with patch('shutil.disk_usage') as mock_du:
+            mock_du.return_value = MagicMock(free=150_000)
+            await harness._run_no_landings_breaker_pass()
+
     @pytest.mark.asyncio
     async def test_clean_landing_resumes_scheduler(self, tmp_path: Path) -> None:
         """A pass where landings_total increased unpauses the scheduler.
@@ -277,9 +284,7 @@ class TestHarnessNoLandingsResume:
 
         # Recovery: landings_total increased (clean landing happened)
         _stub_merge_worker(harness, landings_total=6)
-        with patch('shutil.disk_usage') as mock_du:
-            mock_du.return_value = MagicMock(free=150_000)
-            await harness._run_no_landings_breaker_pass()
+        await self._steady_disk_pass(harness)
 
         assert not harness.scheduler.is_paused, (
             'scheduler should be unpaused after clean landing'
@@ -308,9 +313,7 @@ class TestHarnessNoLandingsResume:
 
         # Recovery pass
         _stub_merge_worker(harness, landings_total=6)
-        with patch('shutil.disk_usage') as mock_du:
-            mock_du.return_value = MagicMock(free=150_000)
-            await harness._run_no_landings_breaker_pass()
+        await self._steady_disk_pass(harness)
 
         # After resume, no open breaker INFO escalation
         after = [
@@ -323,6 +326,28 @@ class TestHarnessNoLandingsResume:
         assert not after, (
             f'expected 0 pending breaker INFO escalations after resume, got {len(after)}'
         )
+
+    @pytest.mark.asyncio
+    async def test_resume_classifies_a_parked_info_escalation(self, tmp_path: Path) -> None:
+        """A watcher's park promotes the record to level 2, whose close must be classified."""
+        harness, _rs, escalations = _make_harness(
+            tmp_path, window=3, floor=10_000_000,
+        )
+        await self._drive_to_trip(harness)
+        (filed,) = [
+            e
+            for e in escalations.get_by_task(_BREAKER_SENTINEL, status='pending')
+            if e.agent_role == _BREAKER_ROLE
+        ]
+        escalations.park(filed.id, 'parked for a human')
+
+        _stub_merge_worker(harness, landings_total=6)
+        await self._steady_disk_pass(harness)
+
+        closed = escalations.get(filed.id)
+        assert closed is not None
+        assert closed.status != 'pending'
+        assert closed.resolution_class is not None
 
     @pytest.mark.asyncio
     async def test_disk_recovery_resumes(self, tmp_path: Path) -> None:
@@ -347,6 +372,46 @@ class TestHarnessNoLandingsResume:
         assert not harness.scheduler.is_paused, (
             'scheduler should be unpaused after disk recovery above absolute floor'
         )
+
+
+    @pytest.mark.asyncio
+    async def test_clean_landing_releases_only_the_no_landings_hold(
+        self, tmp_path: Path,
+    ) -> None:
+        """PRD §7 row 9: the breaker's resume never clears an operator hold."""
+        harness, run_store, _escalations = _make_harness(
+            tmp_path, window=3, floor=10_000_000,
+        )
+        await self._drive_to_trip(harness)
+        await harness.force_halt_scheduler('quiesce')
+
+        _stub_merge_worker(harness, landings_total=6)
+        await self._steady_disk_pass(harness)
+
+        assert harness.scheduler.is_paused is True
+        assert harness.scheduler.active_holds.classes() == (PauseClass.OPERATOR,)
+        assert harness.event_store is not None
+        assert query_events(harness.event_store, 'scheduler_resumed') == []
+        assert [c.args for c in run_store.clear_scheduler_pause.call_args_list] == [
+            (harness.config.fused_memory.project_id, PauseClass.NO_LANDINGS),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_external_no_landings_resume_rearms_beside_an_operator_hold(
+        self, tmp_path: Path,
+    ) -> None:
+        """Re-arm keys on NO_LANDINGS no longer being held, not on dispatch resuming."""
+        harness, _rs, _escalations = _make_harness(
+            tmp_path, window=3, floor=10_000_000,
+        )
+        await self._drive_to_trip(harness)
+        await harness.force_halt_scheduler('quiesce')
+        await harness.force_resume_scheduler('manual clear', pause_class='no_landings')
+        assert harness.scheduler.is_paused is True, 'precondition: the operator hold remains'
+
+        await self._steady_disk_pass(harness)
+
+        assert harness._no_landings_breaker.is_tripped is False
 
 
 # ---------------------------------------------------------------------------

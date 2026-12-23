@@ -3,15 +3,21 @@
 See PRD ``plans/task-status-authority-prd.md`` (C1/D1/D5, findings 4.1 and the
 TABLE half of finding 1.2). This module is the pure, shared companion to
 ``shared.task_statuses`` (the vocabulary, shipped by task 2163): it adds the
-actor taxonomy (``ActorClass``, ``derive_actor_class``), the enumerated
+actor taxonomy (``ActorClass``), the enumerated
 (from, to, actor) -> allowed legality table (``TRANSITIONS``,
-``is_legal_transition``), and the WorkflowOutcome -> TaskStatus consistency
-map (``outcome_allows_status``).
+``is_legal_transition``), the WorkflowOutcome -> TaskStatus consistency
+map (``outcome_allows_status``), and the outcome vocabulary that map is keyed
+by (``WORKFLOW_OUTCOMES``).
+
+It also holds the one status-write verdict (``TransitionVerdict``,
+``transition_verdict``): the whole D7 policy of which writes are refused, which
+are only logged and which are legal.
 
 This module is intentionally PURE: it imports only ``shared.task_statuses``
 and defines no I/O, no enforcement wiring, and no orchestrator/fused-memory
-imports. Enforcement (threading ``agent_id`` through every write call site,
-consulting this table in log-mode) is owned by a separate task (rho1b);
+imports. The one enforcement point is
+``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify``,
+which applies ``transition_verdict`` to every persisted status write;
 ``WorkflowStateMachine``'s use of ``outcome_allows_status`` is owned by W9.
 
 The module is intentionally NOT re-exported from ``shared/__init__.py``.
@@ -29,10 +35,12 @@ from shared.task_statuses import TERMINAL, TaskStatus
 
 __all__ = [
     'ActorClass',
-    'derive_actor_class',
     'TRANSITIONS',
+    'TransitionVerdict',
     'is_legal_transition',
+    'transition_verdict',
     'outcome_allows_status',
+    'WORKFLOW_OUTCOMES',
 ]
 
 
@@ -48,42 +56,6 @@ class ActorClass(enum.StrEnum):
     ESCALATION = 'escalation'
     DETERMINISTIC = 'deterministic'
     HUMAN = 'human'
-
-
-def derive_actor_class(agent_id: str | None) -> ActorClass:
-    """Classify a write's ``agent_id`` into its :class:`ActorClass` (D5).
-
-    Ordering is CRITICAL — later rules would otherwise be shadowed by an
-    earlier, broader prefix:
-
-    1. ``None`` (header-less write) -> HUMAN, the safe-open default (D5).
-       Writes through ``Scheduler.set_task_status`` now carry
-       ``'orchestrator'`` (rule 4); header-less writes that remain, such as
-       direct ``dispatch_tool`` status writes, still land here.
-    2. ``recon-stage-*`` (live prefix, verified at
-       fused-memory/reconciliation/stages/task_knowledge_sync.py:2787) or the
-       defensive doc-convention variant ``reconciliation-stage*`` ->
-       RECONCILIATION.
-    3. ``orchestrator-deterministic*`` (``DETERMINISTIC_AGENT_ROLE``, verified
-       at orchestrator/deterministic_runner.py:171) -> DETERMINISTIC. This
-       MUST be checked before rule 4 — it is a more specific prefix of the
-       plain ``orchestrator*`` rule.
-    4. ``orchestrator*`` / ``harness*`` / ``steward*`` -> ORCHESTRATOR.
-    5. ``escalation*`` -> ESCALATION.
-    6. Anything else (e.g. a ``claude-task-*`` interactive/agent session) ->
-       HUMAN, the safe-open default (D5).
-    """
-    if agent_id is None:
-        return ActorClass.HUMAN
-    if agent_id.startswith(('recon-stage-', 'reconciliation-stage')):
-        return ActorClass.RECONCILIATION
-    if agent_id.startswith('orchestrator-deterministic'):
-        return ActorClass.DETERMINISTIC
-    if agent_id.startswith(('orchestrator', 'harness', 'steward')):
-        return ActorClass.ORCHESTRATOR
-    if agent_id.startswith('escalation'):
-        return ActorClass.ESCALATION
-    return ActorClass.HUMAN
 
 
 # ---------------------------------------------------------------------------
@@ -118,8 +90,8 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.MERGE_DEFERRED,
             TaskStatus.DONE,
-        ),  # train workflow.py::TaskWorkflow._maybe_enqueue_group_merge (its _mark_member_done closure) / _attribute_train_failure, harness.py::build_train_callback_factory (mark_member_done / redrive_member)
-        (TaskStatus.BLOCKED, TaskStatus.DONE),  # train attribution workflow.py::TaskWorkflow._attribute_train_failure
+        ),  # train workflow.py::TaskWorkflow._maybe_enqueue_group_merge (its _mark_member_done closure) / _attribute_train_failure, harness.py::build_train_callback_factory (mark_member_done / redrive_member); carrier landing carrier_landing.py::CarrierLandingCloser.settle
+        (TaskStatus.BLOCKED, TaskStatus.DONE),  # train attribution workflow.py::TaskWorkflow._attribute_train_failure; harness.py::Harness._run_held_pure_gate_inline (DeterministicRunner pure-gate close)
         (
             TaskStatus.PENDING,
             TaskStatus.DONE,
@@ -137,7 +109,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.IN_PROGRESS,
             TaskStatus.PENDING,
-        ),  # workflow.py::TaskWorkflow._repend_for_requeue (callers include _requeue_on_server_error, task 3316) / _plan / _handle_blocking_dep_report; blast-radius scheduler.py::Scheduler.handle_blast_radius_expansion; stranded-revert harness.py::Harness._revert_in_progress_if_no_live_claimant; Table B restart harness.py::Harness._action_teardown_and_set_status
+        ),  # workflow.py::TaskWorkflow._repend_for_requeue (callers include _requeue_on_server_error, task 3316) / _plan / _handle_blocking_dep_report; blast-radius scheduler.py::Scheduler.handle_blast_radius_expansion; stranded-revert harness.py::Harness._revert_in_progress_if_no_live_claimant; Table B restart harness.py::Harness._action_teardown_and_set_status; idle/operator eviction harness.py::Harness.evict_workflow
         (
             TaskStatus.BLOCKED,
             TaskStatus.PENDING,
@@ -154,25 +126,26 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.IN_PROGRESS,
             TaskStatus.BLOCKED,
-        ),  # workflow.py::TaskWorkflow._mark_blocked via _persist_blocked_row; CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded; Table B park harness.py::Harness._action_teardown_and_set_status and escalation/src/escalation/server.py::release_workflow
+        ),  # workflow.py::TaskWorkflow._mark_blocked via _persist_blocked_row; CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded; Table B park harness.py::Harness._action_teardown_and_set_status and orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools
         (TaskStatus.MERGE_DEFERRED, TaskStatus.BLOCKED),  # train failer workflow.py::TaskWorkflow._attribute_train_failure
-        (TaskStatus.DEFERRED, TaskStatus.BLOCKED),  # recon targeted.py::TargetedReconciler._sweep_block_orphan
+        (TaskStatus.DEFERRED, TaskStatus.BLOCKED),  # recon block cancel_backstop.py::CancelBackstop._block
         (
             TaskStatus.PENDING,
             TaskStatus.BLOCKED,
         ),  # born-at-L2 deterministic_runner.py::DeterministicRunner's *_and_block helpers (the pure gate's _file_milestone_gate_and_block among them); dispatch gates harness.py::Harness._block_and_escalate_external_dep / _delivered_check / _cross_repo / _substrate_flip (all before TaskWorkflow's in-progress claim); retry-cap scheduler.py::Scheduler.trigger_retry_cap_exhausted (after a REQUEUED exit re-pended the row); human block of a pending task is an out-of-band manual write with no enumerated call site
-        # cancel — recon's any-non-terminal->cancelled
-        # (targeted.py::TargetedReconciler._sweep_cancel_orphan) covers
-        # pending/blocked/deferred/merge-deferred; Table B abandon
+        # cancel — recon's any-non-terminal->cancelled (the cancel backstop's
+        # moot route, cancel_backstop.py::CancelBackstop, executed by
+        # fused-memory/src/fused_memory/middleware/cancel_children_gate.py's
+        # executor) covers pending/blocked/deferred/merge-deferred; Table B abandon
         # (harness.py::Harness._action_teardown_and_set_status) covers the
         # orchestrator path from in-progress/blocked.
         (TaskStatus.IN_PROGRESS, TaskStatus.CANCELLED),  # abandon harness.py::Harness._action_teardown_and_set_status
-        (TaskStatus.PENDING, TaskStatus.CANCELLED),  # recon targeted.py::TargetedReconciler._sweep_cancel_orphan
+        (TaskStatus.PENDING, TaskStatus.CANCELLED),  # recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor
         (
             TaskStatus.BLOCKED,
             TaskStatus.CANCELLED,
-        ),  # abandon harness.py::Harness._action_teardown_and_set_status; recon targeted.py::TargetedReconciler._sweep_cancel_orphan
-        (TaskStatus.DEFERRED, TaskStatus.CANCELLED),  # recon targeted.py::TargetedReconciler._sweep_cancel_orphan
+        ),  # abandon harness.py::Harness._action_teardown_and_set_status; recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor
+        (TaskStatus.DEFERRED, TaskStatus.CANCELLED),  # recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor
         # W9-θ: a cancel (hard task.cancel() or soft _cancel_event) can land
         # on a train member parked in merge-deferred — it awaits
         # _await_cancellable(future) inside
@@ -188,7 +161,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.MERGE_DEFERRED,
             TaskStatus.CANCELLED,
-        ),  # W9-θ cancel workflow.py::TaskWorkflow._finalise_cancellation; recon targeted.py::TargetedReconciler._sweep_cancel_orphan
+        ),  # W9-θ cancel workflow.py::TaskWorkflow._finalise_cancellation; recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor
         # (blocked, in-progress) has NO orchestrator status writer since task
         # 3538 (γ3): the infra resume re-pends instead
         # (harness.py::Harness._cascade_unblock_member). The pair stays because
@@ -198,8 +171,10 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (TaskStatus.BLOCKED, TaskStatus.IN_PROGRESS),
         # infra-hold (D3). in-progress -> infra-hold is
         # workflow.py::TaskWorkflow._mark_blocked(block_status='infra-hold'),
-        # from _execute_verify_review_loop's verify-infra stamp; infra-hold ->
-        # pending is the infra resume in
+        # from _execute_verify_review_loop's verify-infra stamp, and
+        # harness.py::Harness.evict_workflow (the idle-workflow reaper's hold
+        # after repeated idle evictions, or an operator evict_workflow with
+        # target 'infra-hold'); infra-hold -> pending is the infra resume in
         # harness.py::Harness._cascade_unblock_member. The other infra-hold
         # edges are forward-compat, with no enumerated writer.
         (TaskStatus.IN_PROGRESS, TaskStatus.INFRA_HOLD),
@@ -240,6 +215,84 @@ TRANSITIONS: dict[ActorClass, frozenset[tuple[TaskStatus, TaskStatus]]] = {
 }
 
 
+class TransitionVerdict(enum.StrEnum):
+    """The verdict on one status write (PRD C5 plus the log-only case).
+
+    The two refusing members' values are the wire tokens a refusal carries
+    in its ``error`` key.
+    """
+
+    LEGAL = 'legal'
+    # An edge outside the actor's table while enforcement is off: the write
+    # lands and the enforcement point logs a would-reject warning.
+    UNENFORCED_ILLEGAL_EDGE = 'unenforced_illegal_edge'
+    TERMINAL_EXIT_WITHOUT_REOPEN = 'terminal_exit_rejected'
+    ILLEGAL_EDGE = 'illegal_transition'
+
+    @property
+    def refuses(self) -> bool:
+        """Does this verdict refuse the write?"""
+        return self in (
+            TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN,
+            TransitionVerdict.ILLEGAL_EDGE,
+        )
+
+
+def _edge_verdict(
+    frm: TaskStatus | str,
+    to: TaskStatus | str,
+    actor: ActorClass | str,
+    *,
+    reopen: bool,
+) -> TransitionVerdict:
+    """Classify ``frm -> to`` for ``actor`` as if enforcement were on."""
+    try:
+        frm = TaskStatus(frm)
+        to = TaskStatus(to)
+    except ValueError:
+        # Vocabulary is the writer's separate floor, not this table's job.
+        return TransitionVerdict.LEGAL
+    if frm == to:
+        return TransitionVerdict.LEGAL
+    if frm in TERMINAL:
+        return TransitionVerdict.LEGAL if reopen else TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN
+    # Unlike frm/to, an unrecognized actor is deliberately NOT coerced via
+    # ActorClass(actor) (which would raise ValueError) — safe-open (D5) means
+    # an unattributed/unrecognized actor must fall back to _UNION, not be
+    # rejected. ActorClass is a StrEnum, so TRANSITIONS.get(...) matches a raw
+    # string actor against the real ActorClass keys by value (e.g. "human" ==
+    # ActorClass.HUMAN) and otherwise falls through to the _UNION default;
+    # the cast only satisfies the type checker; it changes no runtime lookup.
+    if (frm, to) in TRANSITIONS.get(cast(ActorClass, actor), _UNION):
+        return TransitionVerdict.LEGAL
+    return TransitionVerdict.ILLEGAL_EDGE
+
+
+def transition_verdict(
+    frm: TaskStatus | str,
+    to: TaskStatus | str,
+    actor: ActorClass,
+    *,
+    reopen_reason: str | None,
+    enforce: bool,
+) -> TransitionVerdict:
+    """The verdict on writing ``frm -> to`` as ``actor`` (D7).
+
+    - An out-of-vocabulary ``frm`` or ``to`` is LEGAL: vocabulary is the
+      writer's separate floor.
+    - ``frm == to`` is LEGAL (a no-op write).
+    - Leaving ``done``/``cancelled`` without a non-blank ``reopen_reason`` is
+      TERMINAL_EXIT_WITHOUT_REOPEN, whatever ``enforce`` says.
+    - An edge outside the actor's ``TRANSITIONS`` set is ILLEGAL_EDGE when
+      ``enforce`` is true and UNENFORCED_ILLEGAL_EDGE (log only) otherwise.
+    """
+    reopen = bool((reopen_reason or '').strip())
+    verdict = _edge_verdict(frm, to, actor, reopen=reopen)
+    if verdict is TransitionVerdict.ILLEGAL_EDGE and not enforce:
+        return TransitionVerdict.UNENFORCED_ILLEGAL_EDGE
+    return verdict
+
+
 def is_legal_transition(
     frm: TaskStatus | str,
     to: TaskStatus | str,
@@ -249,39 +302,21 @@ def is_legal_transition(
 ) -> bool:
     """Is the ``frm -> to`` status write legal for ``actor``? (Table A, C1/D1)
 
-    Evaluation order:
+    The same classification ``transition_verdict`` enforces, with
+    enforcement assumed on:
 
-    1. Coerce ``frm``/``to`` via ``TaskStatus(...)`` — raises ``ValueError``
-       on an out-of-vocabulary status. (Rejecting bad vocabulary is this
-       function's job; a *dedicated* vocabulary gate is owned separately by
-       tau1/rho1a.)
-    2. Same-status is always legal (a no-op write) — mirrors the
-       interceptor's ``status == old_status`` early-return
-       (task_interceptor.py:645).
+    1. An out-of-vocabulary ``frm``/``to`` is legal: rejecting bad
+       vocabulary is the writer's separate floor, not this table's job.
+    2. Same-status is always legal (a no-op write).
     3. A transition FROM a terminal status (``done``/``cancelled``) is legal
-       only when ``reopen`` is true — mirrors the terminal-exit gate
-       (task_interceptor.py:702), which requires a non-empty
-       ``reopen_reason`` to leave a terminal status.
+       only when ``reopen`` is true.
     4. Otherwise, legality is a membership test against this actor's
        transition set, defaulting to the full ``_UNION`` for any actor with
        no entry in ``TRANSITIONS`` (safe-open, D5) — an unattributed or
        unrecognized actor is never blocked by an actor-specific restriction,
-       only by an actually-illegal ``(frm, to)`` pair or an unknown status.
+       only by an actually-illegal ``(frm, to)`` pair.
     """
-    frm = TaskStatus(frm)
-    to = TaskStatus(to)
-    if frm == to:
-        return True
-    if frm in TERMINAL:
-        return bool(reopen)
-    # Unlike frm/to, an unrecognized actor is deliberately NOT coerced via
-    # ActorClass(actor) (which would raise ValueError) — safe-open (D5) means
-    # an unattributed/unrecognized actor must fall back to _UNION, not be
-    # rejected. ActorClass is a StrEnum, so TRANSITIONS.get(...) matches a raw
-    # string actor against the real ActorClass keys by value (e.g. "human" ==
-    # ActorClass.HUMAN) and otherwise falls through to the _UNION default;
-    # the cast only satisfies the type checker; it changes no runtime lookup.
-    return (frm, to) in TRANSITIONS.get(cast(ActorClass, actor), _UNION)
+    return _edge_verdict(frm, to, actor, reopen=reopen) is TransitionVerdict.LEGAL
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +377,8 @@ _OUTCOME_ALLOWED: dict[str, frozenset[TaskStatus]] = {
     'requeued': frozenset({TaskStatus.PENDING}),
     'cancelled': frozenset({TaskStatus.CANCELLED}),
     'merge-deferred': frozenset({TaskStatus.MERGE_DEFERRED}),
-    # escalation/src/escalation/server.py::release_workflow parks
+    # The release_workflow tool registered by
+    # orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools parks
     # 'in-progress' -> 'blocked' only after the slot clears;
     # orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status
     # writes the park / restart row before the kill; a parked train member
@@ -358,6 +394,10 @@ _OUTCOME_ALLOWED: dict[str, frozenset[TaskStatus]] = {
         }
     ),
 }
+
+# The WorkflowOutcome string vocabulary the exit contract is keyed by,
+# mirrored here because shared/ cannot import orchestrator.
+WORKFLOW_OUTCOMES: frozenset[str] = frozenset(_OUTCOME_ALLOWED)
 
 
 def outcome_allows_status(outcome: object, status: TaskStatus | str) -> bool:

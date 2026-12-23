@@ -1,0 +1,18 @@
+{
+  "task_id": "11056",
+  "reason": "writer-owned decoders for the \u03b5 readout",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/batch_rule.py",
+      "baseline": 31,
+      "current": 36
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6447,
+      "current": 6452
+    }
+  ]
+}

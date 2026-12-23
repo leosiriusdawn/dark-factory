@@ -23,7 +23,7 @@ CLI.
 
 What this module still takes from ``shared`` directly is one pure function,
 ``cap_markers.looks_like_blocking_banner``: the loose OR-substring DEFER GATE
-``census.preflight_headroom`` also uses, applied on one path only -- a reply
+``census_headroom.preflight_headroom`` also uses, applied on one path only -- a reply
 that came back as a SUCCESS yet could not be parsed into a verdict. A real
 usage cap never arrives that way: the CLI delivers it as a failed result, which
 the runner's gate sees (task 6213). What does arrive unparseable is prose such
@@ -58,41 +58,17 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute. An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy of this script running from a worktree would scan cap-banner text using
-# the MAIN checkout's marker list rather than its own. Same reasoning and same
-# form as census.py:74-88 (itself citing tasks 2881/2882/3329), with
-# parents[2] because coder.py sits at the same depth as census.py
-# (scripts/legibility/, not scripts/). Unconditional -- deliberately NOT
-# inside a `__main__` guard -- because the `shared.cap_markers` import it
-# enables is module-level, so it must resolve under pytest and package import
-# too. orchestrator/src is bound the same way, for the code-quality slicer
-# `orchestrator.agents.code_quality` (stdlib-only): under
-# `uv run --project shared` nothing else puts it on sys.path.
-_SHARED_SRC = Path(__file__).resolve().parents[2] / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-_ORCH_SRC = Path(__file__).resolve().parents[2] / "orchestrator" / "src"
-if str(_ORCH_SRC) not in sys.path:
-    sys.path.insert(0, str(_ORCH_SRC))
-
-# Self-bootstrap for a standalone `python scripts/legibility/coder.py` run --
-# must precede the `legibility.*` import below, since a direct script
-# invocation puts only scripts/legibility/ (not scripts/) on sys.path. Skipped
-# under pytest/package import. Mirrors census.py/nightly.py's identical guard.
-if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import codebook as codebook_mod  # noqa: E402
-import yaml  # noqa: E402
-from legibility import invariants, session_runner  # noqa: E402
-from orchestrator.agents import code_quality  # noqa: E402
-from shared.cap_markers import looks_like_blocking_banner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+import yaml
+from legibility import codebook as codebook_mod
+from legibility import invariants, session_runner
+from orchestrator.agents import code_quality
+from shared.cap_markers import looks_like_blocking_banner
 
 logger = logging.getLogger("legibility.coder")
 
@@ -126,6 +102,10 @@ class CodingResult:
     reads the tally) that distinction is what separates "there was no
     headroom tonight" from "the coder is broken" — on 2026-08-24 their
     conflation turned expected weather into an ERROR-level infra page.
+
+    ``clears_at`` is the instant the pool promised a capped digest's account
+    back (``session_runner.NoHeadroom.clears_at``); ``None`` for every other
+    outcome, a banner-capped reply included.
     """
 
     ok: bool
@@ -133,6 +113,7 @@ class CodingResult:
     reason: str | None = None
     session: str | None = None
     capped: bool = False
+    clears_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -217,23 +198,6 @@ def parse_frontmatter(digest_text: str) -> dict:
 # build_prompt — instructions + codebook index + digest, embedded verbatim
 # ---------------------------------------------------------------------------
 
-_DEFINITION_HEADING = "## Definition"
-
-
-def _quality_definition() -> str:
-    """The normative code-quality doc's ``## Definition`` body, read on every
-    call. A renamed, removed or emptied section raises ValueError, so it fails
-    every digest in the batch (a coder storm) instead of the import."""
-    doc_text = code_quality.NORMATIVE_DOC.read_text(encoding="utf-8")
-    definition = code_quality.section(doc_text, _DEFINITION_HEADING).strip()
-    if not definition:
-        raise ValueError(
-            f"section {_DEFINITION_HEADING!r} of {code_quality.NORMATIVE_DOC} is "
-            "empty, so the coder has no minting test"
-        )
-    return definition
-
-
 def _invariant_slugs_block(invariant_slugs: Sequence[str]) -> str:
     if not invariant_slugs:
         return (
@@ -258,7 +222,7 @@ def _prescribed_reply() -> dict[str, list[dict[str, str | None]]]:
     return {
         _MATCHES_KEY: [{
             "entry_id": "...", "origin_phase": "...", "manifested_phase": "...",
-            "invariant_violated": None, "note": "...",
+            "invariant_violated": None, "note": "...", "evidence_quote": "...",
         }],
         _CANDIDATES_KEY: [{
             "title": "...", "cause": "...", "area": "...", "origin_phase": "...",
@@ -269,6 +233,24 @@ def _prescribed_reply() -> dict[str, list[dict[str, str | None]]]:
 
 _REPLY_KEYS = tuple(_prescribed_reply())
 """The reply schema code_digest reads: exactly the keys build_prompt prescribes."""
+
+_RULE_STAMP_FIELD = "attached_by"
+"""The finding field only a census rule writes: how an attach placed a
+sighting, which ``sighting_fit`` counts without a fit check."""
+
+
+def _without_rule_stamps(findings: object) -> object:
+    """*findings* with any rule stamp a reply claims removed. Every other field
+    passes through: the schema gate refuses a malformed one, and the merger's
+    never-delete guard names a removal action rather than letting it land as
+    a plain match."""
+    if not isinstance(findings, list):
+        return findings
+    return [
+        {field: value for field, value in finding.items() if field != _RULE_STAMP_FIELD}
+        if isinstance(finding, dict) else finding
+        for finding in findings
+    ]
 
 
 def build_prompt(
@@ -282,6 +264,8 @@ def build_prompt(
     output shape (PRD §7.3), the code-quality Definition as the test a
     confusion must meet to be minted as a candidate, and the observed
     project's *invariant_slugs* (an empty list is stated, not omitted).
+    The Definition is read on every call, so a renamed, removed, emptied or
+    braced section fails every digest in the batch rather than the import.
     The slugs are guidance only: the merger is what enforces them.
     """
     phases = ", ".join(codebook_mod.PHASES)
@@ -293,6 +277,9 @@ def build_prompt(
         "causes not yet in the codebook (candidates).\n\n"
         "Never guess a phase you can't support from the evidence — use "
         '"unknown" instead. Legal phase values: ' + phases + ".\n\n"
+        "Match an entry only when the digest shows the mechanism that "
+        "entry's title names, not merely a related theme, and copy the "
+        "digest text that shows it into the match's evidence_quote.\n\n"
         "Respond with STRICT JSON ONLY (no prose, no markdown fences), "
         "exactly this shape:\n"
         + json.dumps(_prescribed_reply()) + "\n"
@@ -302,7 +289,7 @@ def build_prompt(
         "Mint a candidate only for a confusion that meets this definition, "
         "that is, one that shows a cost or risk to the next change. "
         "Otherwise do not mint one.\n"
-        + _quality_definition() + "\n\n"
+        + code_quality.definition() + "\n\n"
         "=== INVARIANT SLUGS ===\n" + _invariant_slugs_block(invariant_slugs) + "\n\n"
         "=== CODEBOOK INDEX ===\n" + codebook_index + "\n\n"
         "=== SESSION DIGEST ===\n" + digest_text
@@ -405,8 +392,9 @@ def code_digest(
     parse its strict-JSON judgment ->
     assemble a §7.3 coding record with a DETERMINISTIC header
     (session/date/agent_class from the digest's own frontmatter; project
-    from *project* — the LLM never supplies the header) -> schema-gate it
-    via codebook.validate_coding_record.
+    from *project* — the LLM never supplies the header; nor a rule stamp,
+    which is removed from every finding) -> schema-gate it via
+    codebook.validate_coding_record.
 
     Never-fabricate contract: unparseable/malformed digest frontmatter, an
     invocation error, a usage/auth CAP, unparseable LLM output, a reply
@@ -439,6 +427,7 @@ def code_digest(
         # and the label is never applied.
         return CodingResult(
             ok=False, record=None, reason=str(exc), session=session, capped=True,
+            clears_at=exc.clears_at,
         )
     except session_runner.InvocationFailed as exc:
         return CodingResult(ok=False, record=None, reason=str(exc), session=session)
@@ -455,9 +444,9 @@ def code_digest(
         #
         # Scanning only AFTER the parse has failed is census's
         # split-on-parse-success rule, adopted unchanged (see
-        # ``census._build_default_verify_fn``'s docstring, which records the
-        # live defect): scanning arbitrary model output with the loose marker
-        # list aborted the census on cap-THEMED clusters, because this repo's
+        # ``census_verify.build_verify_fn``'s detector (a)): scanning
+        # arbitrary model output with the loose marker list aborted the
+        # census on cap-THEMED clusters, because this repo's
         # codebook is dominated by clusters ABOUT usage and weekly limits, so
         # the markers match ordinary HEALTHY content. The coder is exposed
         # identically -- a judgment's model-authored
@@ -502,7 +491,7 @@ def code_digest(
         "date": meta.get("date"),
         "project": project,
         "agent_class": meta.get("agent_class"),
-        **{key: judgment[key] for key in _REPLY_KEYS},
+        **{key: _without_rule_stamps(judgment[key]) for key in _REPLY_KEYS},
     }
 
     errors = codebook_mod.validate_coding_record(record)
@@ -554,6 +543,11 @@ class RunResult:
     excludes a ``cap_exhausted:`` cell from a reported mean instead of
     scoring it 0.0. Discarding 18 records that cost real tokens because two
     digests found no headroom would be its own kind of fabrication.
+
+    ``clears_at``: when EVERY failure was a cap the pool promised to lift at a
+    known instant, the latest such instant; otherwise ``None``. One failure
+    without a promise keeps it ``None``, so a real failure riding inside a
+    deferral is never read as weather that clears by itself.
     """
 
     status: CodingStatus
@@ -563,6 +557,7 @@ class RunResult:
     succeeded: int
     failed: int
     capped: int = 0
+    clears_at: datetime | None = None
 
 
 def code_digests(
@@ -606,7 +601,7 @@ def code_digests(
     TWO CONSUMERS, VERY DIFFERENT VOLUMES — and everything above is the
     TRICKLE's argument. ``nightly.run_nightly`` codes exactly ONE small
     batch per night, so its worst case is a handful of lines.
-    ``census.mine_to_saturation`` calls this once per MINED BATCH, in a loop that
+    ``census_mining.mine_to_saturation`` calls this once per MINED BATCH, in a loop that
     runs until novelty saturates or the batch source exhausts — and a storm
     batch explicitly does NOT stop mining. So under a SYSTEMIC failure (the
     ENOENT-on-``claude`` shape) a census emits one WARNING per failed digest
@@ -620,7 +615,7 @@ def code_digests(
     Bounding it inside this function cannot work: the flood comes from the
     batch COUNT, which only the mining loop knows, and a per-batch cap would
     buy nothing when a batch is already only a handful of digests. The bound
-    lives in ``scripts/legibility/census.py::mine_to_saturation`` (see its
+    lives in ``scripts/legibility/census_mining.py::mine_to_saturation`` (see its
     ``_bounded_coder_warnings``). Do NOT silence this line or drop it to
     DEBUG: that restores the sub-storm blind spot above for EVERY caller,
     including the trickle, to spare a flood only one of them can produce.
@@ -632,6 +627,7 @@ def code_digests(
     records = []
     failures = []
     capped = 0
+    releases: list[datetime | None] = []
 
     for digest_text in digests:
         try:
@@ -642,12 +638,14 @@ def code_digests(
         except Exception as exc:  # isolate: one crash can't abort the batch
             # An unexpected crash is never a cap: the cap paths are typed and
             # return a CodingResult, they do not escape as bare exceptions.
-            failure, was_capped = (None, str(exc)), False
+            failure, was_capped, clears_at = (None, str(exc)), False, None
         else:
             if result.ok:
                 records.append(result.record)
                 continue
-            failure, was_capped = (result.session, result.reason), result.capped
+            failure, was_capped, clears_at = (
+                (result.session, result.reason), result.capped, result.clears_at,
+            )
 
         # ONE append+log site for BOTH failure paths, so they cannot drift
         # apart and a later edit cannot silence one of them. The cap tally is
@@ -658,6 +656,7 @@ def code_digests(
             "legibility coder: digest failed (session=%s): %s", session, reason,
         )
         failures.append(failure)
+        releases.append(clears_at)
         if was_capped:
             capped += 1
 
@@ -669,9 +668,12 @@ def code_digests(
         else CodingStatus.OK
     )
 
+    promised = [at for at in releases if at is not None]
+
     return RunResult(
         status=status, records=records, failures=failures,
         total=total, succeeded=succeeded, failed=failed, capped=capped,
+        clears_at=max(promised) if promised and len(promised) == failed else None,
     )
 
 

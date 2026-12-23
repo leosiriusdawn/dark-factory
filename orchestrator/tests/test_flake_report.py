@@ -9,21 +9,26 @@ tasks ζ and η are concurrently rewriting.
 
 STRUCTURAL CONSTRAINT — sync and async tests live in strictly separate classes.
 ``orchestrator/pyproject.toml`` sets no ``asyncio_mode`` (pytest-asyncio STRICT) and
-promotes the mark-mismatch warning to an ERROR-level filterwarning.  ι's report path is
-ENTIRELY synchronous, so every test here is a plain sync ``def test_`` and no class in
-this file carries ``@pytest.mark.asyncio``.
+promotes the mark-mismatch warning to an ERROR-level filterwarning.  Every test here is
+a plain sync ``def test_`` and no class in this file carries ``@pytest.mark.asyncio``;
+the async owner corroboration is tested in ``test_flake_report_owner_liveness.py``.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_debt, seed_occurrence
 from click.testing import CliRunner
+from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.cli import main
+from orchestrator.config import FlakeLedgerConfig
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     DebtRow,
@@ -37,23 +42,33 @@ from orchestrator.flake_report import (
     LEDGER_NO_TABLES,
     LEDGER_OK,
     LEDGER_UNREADABLE,
+    BackstopAnchor,
+    BackstopSince,
     DebtReportRow,
     FlakeLedgerReport,
     GateBlindCounter,
     NonConvergenceCounter,
     SystemicCounter,
     _parse_stamp,
+    backstop_age,
+    backstop_since,
     build_chains,
+    build_configured_report,
     build_report,
     compute_gate_blind,
     compute_non_convergence,
     compute_systemic,
     format_age,
+    is_over_age,
     probe_ledger,
     render_report,
 )
+from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
+
+pytestmark = pytest.mark.medium
 
 _NOW = datetime(2026, 8, 10, 12, 0, 0, tzinfo=UTC)
+
 
 # Every ledger WRITE entry point; the read-only report must reach none of them.
 _WRITERS = (
@@ -65,71 +80,6 @@ _WRITERS = (
     'record_failed_due_attempt',
     'name_stale_due_items',
 )
-
-
-def _seed_occurrence(
-    db_path: Path,
-    *,
-    test_id: str,
-    observed_at: str,
-    verdict: str = FlakeVerdict.passes_in_isolation,
-    call_site: str = FlakeCallSite.merge_gate,
-    psi: float | None = None,
-) -> None:
-    """Insert one flake_occurrence row with raw sqlite3.
-
-    Deliberately NOT via record_flake_occurrence: test_flake_ledger.py's header
-    establishes the raw-sqlite convention for on-disk truth, and here it additionally
-    keeps ι's suite off the write paths tasks ζ and η are concurrently rewriting.
-    """
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.execute(
-            'INSERT INTO flake_occurrence '
-            '(observed_at, test_id, project_id, verdict, call_site, runner, '
-            ' merge_sha, task_id, psi_cpu_some10, detail) '
-            "VALUES (?, ?, 'dark_factory', ?, ?, 'local', NULL, NULL, ?, '{}')",
-            (observed_at, test_id, str(verdict), str(call_site), psi),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _seed_debt(
-    db_path: Path,
-    *,
-    test_id: str,
-    opened_at: str,
-    resolved_at: str | None = None,
-    owner_task_id: str | None = '3552',
-    open_count: int = 1,
-    prior_resolved_at: str | None = None,
-    prior_resolving_commit: str | None = None,
-    last_occurrence_at: str | None = None,
-) -> None:
-    """Insert one flake_debt row with raw sqlite3 (never through open_debt/resolve_debt)."""
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.execute(
-            'INSERT INTO flake_debt '
-            '(test_id, project_id, opened_at, resolved_at, owner_task_id, open_count, '
-            ' prior_resolved_at, prior_resolving_commit, last_occurrence_at) '
-            "VALUES (?, 'dark_factory', ?, ?, ?, ?, ?, ?, ?)",
-            (
-                test_id,
-                opened_at,
-                resolved_at,
-                owner_task_id,
-                open_count,
-                prior_resolved_at,
-                prior_resolving_commit,
-                last_occurrence_at or opened_at,
-            ),
-        )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _occ(
@@ -167,6 +117,7 @@ def _debt(
     prior_resolved_at: str | None = None,
     prior_resolving_commit: str | None = None,
     last_occurrence_at: str = '2026-08-09T12:00:00+00:00',
+    owner_assigned_at: str | None = None,
 ) -> DebtRow:
     """A hand-built debt row — the pure counter tests need no DB at all."""
     return DebtRow(
@@ -179,6 +130,7 @@ def _debt(
         prior_resolved_at=prior_resolved_at,
         prior_resolving_commit=prior_resolving_commit,
         last_occurrence_at=last_occurrence_at,
+        owner_assigned_at=owner_assigned_at,
     )
 
 
@@ -317,6 +269,30 @@ class TestGateBlindCounter:
         assert counter.rate == pytest.approx(0.5)
         assert counter.exceeds_threshold is True
 
+    def test_a_not_applicable_call_site_keeps_its_rate_but_raises_no_alarm(self):
+        # Task 13157: where the isolated rerun cannot run any of the project's tests,
+        # every verdict is unconfirmable by construction.  The rate stays a true count;
+        # only the alarm predicate changes.
+        rows = [
+            _occ(verdict=FlakeVerdict.unconfirmable, test_id=UNKNOWN_TEST_ID, row_id=i)
+            for i in range(8)
+        ]
+        counter = compute_gate_blind(rows, not_applicable_reason='no pytest rerun')
+        assert counter.sufficient is True
+        assert counter.rate == pytest.approx(1.0)
+        assert counter.exceeds_threshold is True
+        assert counter.not_applicable_reason == 'no pytest rerun'
+        assert counter.raises_alarm is False
+
+        applicable = compute_gate_blind(rows)
+        assert applicable.not_applicable_reason is None
+        assert applicable.raises_alarm is True
+
+    def test_an_empty_not_applicable_window_raises_no_alarm(self):
+        counter = compute_gate_blind([], not_applicable_reason='no pytest rerun')
+        assert counter.rate is None
+        assert counter.raises_alarm is False
+
 
 class TestNonConvergenceCounter:
     """§5.6 class 2 — a de-flake cycle that is not converging."""
@@ -381,6 +357,85 @@ class TestNonConvergenceCounter:
     def test_oldest_age_is_none_when_nothing_parses(self):
         rows = [_debt(test_id='bad', opened_at='not-a-date')]
         assert compute_non_convergence(rows, _NOW).oldest_age is None
+
+
+def _ago(days: float) -> str:
+    return (_NOW - timedelta(days=days)).isoformat()
+
+
+class TestBackstopAgeIsTheOwnersTenure:
+    """Task 13188: the class-2 backstop measures how long the CURRENT owner has held the
+    row, from the ledger's ``owner_assigned_at``, and falls back to the cycle's
+    ``opened_at`` for a row with no recorded assignment."""
+
+    def test_a_young_owner_in_an_old_cycle_is_not_over_age(self):
+        counter = compute_non_convergence(
+            [_debt(opened_at=_ago(10), owner_assigned_at=_ago(1))], _NOW,
+        )
+        assert counter.over_age_tests == 0
+        assert counter.oldest_age == timedelta(days=1)
+
+    def test_an_owner_held_past_the_backstop_is_over_age(self):
+        counter = compute_non_convergence(
+            [_debt(opened_at=_ago(10), owner_assigned_at=_ago(4))], _NOW,
+        )
+        assert counter.over_age_tests == 1
+
+    def test_a_row_with_no_recorded_assignment_ages_from_its_cycle(self):
+        counter = compute_non_convergence([_debt(opened_at=_ago(4))], _NOW)
+        assert counter.over_age_tests == 1
+        assert counter.oldest_age == timedelta(days=4)
+
+    def test_the_anchor_is_the_assignment_then_the_opening(self):
+        assert backstop_since(
+            _debt(opened_at=_ago(10), owner_assigned_at=_ago(1)),
+        ) == BackstopSince(BackstopAnchor.OWNER_ASSIGNED_AT, _ago(1))
+        assert backstop_since(_debt(opened_at=_ago(10))) == BackstopSince(
+            BackstopAnchor.OPENED_AT, _ago(10),
+        )
+
+    def test_the_helper_picks_the_assignment_then_the_opening(self):
+        assert backstop_age(
+            _debt(opened_at=_ago(10), owner_assigned_at=_ago(1)), _NOW,
+        ) == timedelta(days=1)
+        assert backstop_age(_debt(opened_at=_ago(10)), _NOW) == timedelta(days=10)
+        assert backstop_age(
+            _debt(opened_at=_ago(10), owner_assigned_at='not-a-date'), _NOW,
+        ) is None
+        assert backstop_age(_debt(opened_at='not-a-date'), _NOW) is None
+
+    def test_a_bad_assignment_stamp_is_warned_about_as_the_age_stamp(self):
+        nc = compute_non_convergence(
+            [_debt(test_id='unreadable', opened_at=_ago(1), owner_assigned_at='not-a-date'),
+             _debt(test_id='skewed', opened_at=_ago(1), owner_assigned_at=_ago(-1))],
+            _NOW,
+        )
+        rendered = render_report(_report(non_convergence=nc))
+        warnings = [
+            ln for ln in rendered.splitlines()
+            if 'WARNING' in ln and ('unreadable' in ln or 'FUTURE-DATED' in ln)
+        ]
+        assert len(warnings) == 2, rendered
+        assert all('owner_assigned_at' in ln for ln in warnings), warnings
+
+    def test_the_report_row_and_its_marker_read_the_owners_tenure(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(
+            db_path, test_id='tests/test_a.py::test_one', opened_at=_ago(10),
+            owner_task_id='4000', owner_assigned_at=_ago(1),
+        )
+
+        report = build_report(db_path, now=_NOW)
+
+        (row,) = report.open_debt
+        assert row.age == timedelta(days=1)
+        (line,) = [
+            ln for ln in render_report(report).splitlines()
+            if ln.startswith('  tests/test_a.py::test_one  age=')
+        ]
+        assert 'OVER-AGE' not in line, line
+        assert report.non_convergence.over_age_tests == 0
 
 
 class TestSystemicCounter:
@@ -581,7 +636,7 @@ class TestChains:
         return lambda test_id: rows.get(test_id)
 
     def test_a_test_with_occurrences_but_no_debt_row_still_appears(self):
-        # This is what makes task κ's signal observable: a CHRONIC-FLAKY marker produces
+        # This is what makes task κ's signal observable: a reify chronic-flaky WARNING line produces
         # an occurrence BEFORE any debt exists, and κ's acceptance is that it appears in
         # THE REPORT (and files no second de-flake task).
         occurrences = [_occ(test_id='tests/test_new.py::test_x')]
@@ -669,20 +724,20 @@ class TestBuildReport:
         ensure_schema(db_path)
         # Two open debt rows, deliberately out of insertion order relative to opened_at
         # so the pinned `opened_at, test_id` print order is actually exercised.
-        _seed_debt(db_path, test_id='tests/test_b.py::test_two',
+        seed_debt(db_path, test_id='tests/test_b.py::test_two',
                    opened_at='2026-08-09T12:00:00+00:00', owner_task_id='4001')
-        _seed_debt(db_path, test_id='tests/test_a.py::test_one',
+        seed_debt(db_path, test_id='tests/test_a.py::test_one',
                    opened_at='2026-08-06T12:00:00+00:00', owner_task_id='4000', open_count=3,
                    prior_resolved_at='2026-07-20T00:00:00+00:00',
                    prior_resolving_commit='cafe123')
         for i in range(6):
-            _seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+            seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
                              observed_at=f'2026-08-09T1{i}:00:00+00:00')
         for i in range(3):
-            _seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
+            seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
                              observed_at=f'2026-08-09T0{i}:00:00+00:00',
                              verdict=FlakeVerdict.unconfirmable)
-        _seed_occurrence(db_path, test_id='tests/test_b.py::test_two',
+        seed_occurrence(db_path, test_id='tests/test_b.py::test_two',
                          observed_at='2026-08-09T20:00:00+00:00',
                          verdict=FlakeVerdict.fails_in_isolation)
         return db_path
@@ -740,10 +795,10 @@ class TestBuildReport:
     def test_an_occurrence_older_than_the_window_is_excluded_from_the_counters(self, tmp_path):
         db_path = tmp_path / 'runs.db'
         ensure_schema(db_path)
-        _seed_debt(db_path, test_id='tests/test_old.py::test_x',
+        seed_debt(db_path, test_id='tests/test_old.py::test_x',
                    opened_at='2026-01-01T00:00:00+00:00')
         # Far outside any window: 2025.
-        _seed_occurrence(db_path, test_id='tests/test_old.py::test_x',
+        seed_occurrence(db_path, test_id='tests/test_old.py::test_x',
                          observed_at='2025-01-01T00:00:00+00:00')
         report = build_report(db_path, now=_NOW, window_hours=168)
         assert report.gate_blind_by_call_site['merge_gate'].total == 0, 'a pre-window occurrence must not be counted'
@@ -821,9 +876,9 @@ class TestThresholdPlumbing:
     def _seeded(self, tmp_path: Path) -> Path:
         db_path = tmp_path / 'runs.db'
         ensure_schema(db_path)
-        _seed_debt(db_path, test_id='tests/test_a.py::test_one',
+        seed_debt(db_path, test_id='tests/test_a.py::test_one',
                    opened_at='2026-08-06T12:00:00+00:00')
-        _seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+        seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
                          observed_at='2026-08-09T12:00:00+00:00')
         return db_path
 
@@ -869,6 +924,79 @@ class TestThresholdPlumbing:
         db_path = self._seeded(tmp_path)
         assert build_report(db_path, now=_NOW).non_convergence.over_age_tests == 1
         assert self._custom_report(db_path).non_convergence.over_age_tests == 0
+
+
+class TestConfiguredReport:
+    """``build_configured_report`` is the ONE mapping from ``FlakeLedgerConfig`` leaves to
+    ``build_report``'s keywords, shared by the health sweep and the CLI, so the operator
+    report and the sweep can never disagree about what "over threshold" means."""
+
+    _CFG = FlakeLedgerConfig(
+        debt_age_escalate_days=1,
+        gate_blind_rate_threshold=0.5,
+        gate_blind_min_observations=2,
+        gate_blind_window_hours=24,
+        systemic_distinct_tests=2,
+        systemic_window_minutes=30,
+    )
+
+    def _seeded(self, tmp_path: Path) -> Path:
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(db_path, test_id='tests/test_a.py::test_one',
+                  opened_at=(_NOW - timedelta(days=2)).isoformat())
+        seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+                        observed_at=(_NOW - timedelta(hours=1)).isoformat())
+        seed_occurrence(db_path, test_id='tests/test_b.py::test_two',
+                        observed_at=(_NOW - timedelta(hours=30)).isoformat())
+        return db_path
+
+    def test_every_leaf_reaches_its_counter(self, tmp_path):
+        report = build_configured_report(self._seeded(tmp_path), self._CFG, now=_NOW)
+        assert report.non_convergence.age_threshold_days == 1
+        assert report.non_convergence.over_age_tests == 1
+        gate_blind = report.gate_blind_by_call_site['merge_gate']
+        assert (gate_blind.threshold, gate_blind.min_observations, gate_blind.window_hours) == (
+            0.5, 2, 24,
+        )
+        systemic = report.systemic_by_call_site['merge_gate']
+        assert (systemic.threshold, systemic.window_minutes) == (2, 30)
+
+    def test_the_read_is_bounded_by_the_configured_window(self, tmp_path):
+        report = build_configured_report(self._seeded(tmp_path), self._CFG, now=_NOW)
+        assert report.gate_blind_by_call_site['merge_gate'].total == 1
+        assert report.window_since == (_NOW - timedelta(hours=24)).isoformat()
+
+    def test_a_window_override_replaces_the_configured_window_for_the_read(self, tmp_path):
+        report = build_configured_report(
+            self._seeded(tmp_path), self._CFG, now=_NOW, window_hours=48,
+        )
+        assert report.gate_blind_by_call_site['merge_gate'].total == 2
+        assert report.gate_blind_by_call_site['merge_gate'].window_hours == 48
+
+    def test_a_not_applicable_reason_reaches_only_its_call_site(self, tmp_path):
+        report = build_configured_report(
+            self._seeded(tmp_path), self._CFG, now=_NOW,
+            rerun_unreachable_by_call_site={'merge_gate': 'why'},
+        )
+        reasons = {key: gb.not_applicable_reason for key, gb in report.gate_blind_by_call_site.items()}
+        assert 'merge_gate' in reasons, reasons
+        assert reasons == {key: 'why' if key == 'merge_gate' else None for key in reasons}
+
+    def test_without_a_mapping_no_call_site_is_not_applicable(self, tmp_path):
+        report = build_configured_report(self._seeded(tmp_path), self._CFG, now=_NOW)
+        assert all(gb.not_applicable_reason is None for gb in report.gate_blind_by_call_site.values())
+
+
+class TestIsOverAge:
+    """The public class-2 age predicate the health sweep shares with the renderer."""
+
+    def test_strictly_greater_than_the_threshold(self):
+        assert is_over_age(timedelta(days=3), 3) is False
+        assert is_over_age(timedelta(days=3, seconds=1), 3) is True
+
+    def test_an_unknown_age_is_never_over_age(self):
+        assert is_over_age(None, 0) is False
 
 
 class TestDegradeBranches:
@@ -938,9 +1066,9 @@ class TestReadAmplification:
         db_path = tmp_path / 'runs.db'
         ensure_schema(db_path)
         for name in ('a', 'b', 'c'):
-            _seed_debt(db_path, test_id=f'tests/test_{name}.py::test_x',
+            seed_debt(db_path, test_id=f'tests/test_{name}.py::test_x',
                        opened_at='2026-08-09T12:00:00+00:00', owner_task_id='4000')
-            _seed_occurrence(db_path, test_id=f'tests/test_{name}.py::test_x',
+            seed_occurrence(db_path, test_id=f'tests/test_{name}.py::test_x',
                              observed_at='2026-08-09T13:00:00+00:00')
         # BETWEEN CYCLES: resolved, so absent from list_open_debt — the one case that
         # genuinely needs a debt read the open-row scan cannot serve.  Parametrized by
@@ -948,12 +1076,12 @@ class TestReadAmplification:
         # does NOT move with it.
         for i in range(between_cycles):
             test_id = f'tests/test_resolved_{i:02d}.py::test_x'
-            _seed_debt(db_path, test_id=test_id,
+            seed_debt(db_path, test_id=test_id,
                        opened_at='2026-08-07T12:00:00+00:00',
                        resolved_at='2026-08-08T12:00:00+00:00', open_count=2,
                        prior_resolved_at='2026-08-01T12:00:00+00:00',
                        prior_resolving_commit='c0ffee')
-            _seed_occurrence(db_path, test_id=test_id,
+            seed_occurrence(db_path, test_id=test_id,
                              observed_at='2026-08-09T14:00:00+00:00')
         return db_path
 
@@ -1113,9 +1241,9 @@ class TestReadOnlyContract:
 
         db_path = tmp_path / 'runs.db'
         ensure_schema(db_path)
-        _seed_debt(db_path, test_id='tests/test_a.py::test_one',
+        seed_debt(db_path, test_id='tests/test_a.py::test_one',
                    opened_at='2026-08-09T12:00:00+00:00')
-        _seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+        seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
                          observed_at='2026-08-09T13:00:00+00:00')
 
         report = build_report(db_path, now=_NOW)
@@ -1203,7 +1331,7 @@ class TestUnreadableLedger:
         # The guard must not turn every report into a caveat: a real ledger measures.
         db_path = tmp_path / 'runs.db'
         ensure_schema(db_path)
-        _seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+        seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
                          observed_at='2026-08-09T12:00:00+00:00')
         report = build_report(db_path, now=_NOW)
         assert report.db_status == LEDGER_OK
@@ -1247,7 +1375,7 @@ class TestTruncationHonesty:
         db_path = tmp_path / 'runs.db'
         ensure_schema(db_path)
         for i in range(n):
-            _seed_occurrence(db_path, test_id=f'tests/test_{i}.py::test_x',
+            seed_occurrence(db_path, test_id=f'tests/test_{i}.py::test_x',
                              observed_at=f'2026-08-09T12:00:{i:02d}+00:00')
         return db_path
 
@@ -1310,14 +1438,14 @@ _ALL_CALL_SITES = {m.value for m in FlakeCallSite}
 def _seed_merge_gate(db_path: Path) -> None:
     """Ten merge-gate observations: 3 unconfirmable, 5 passes of one test, 2 fails."""
     for i in range(3):
-        _seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
+        seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
                          observed_at=f'2026-08-09T0{i}:00:00+00:00',
                          verdict=FlakeVerdict.unconfirmable)
     for i in range(5):
-        _seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+        seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
                          observed_at=f'2026-08-09T1{i}:00:00+00:00')
     for i in range(2):
-        _seed_occurrence(db_path, test_id='tests/test_b.py::test_two',
+        seed_occurrence(db_path, test_id='tests/test_b.py::test_two',
                          observed_at=f'2026-08-09T2{i}:00:00+00:00',
                          verdict=FlakeVerdict.fails_in_isolation)
 
@@ -1325,12 +1453,12 @@ def _seed_merge_gate(db_path: Path) -> None:
 def _seed_offline_lane(db_path: Path) -> None:
     """Ten lane observations: 6 unconfirmable, and 4 distinct tests cleared in one hour."""
     for i in range(6):
-        _seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
+        seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
                          observed_at=f'2026-08-09T0{i}:30:00+00:00',
                          verdict=FlakeVerdict.unconfirmable,
                          call_site=FlakeCallSite.offline_lane)
     for i in range(4):
-        _seed_occurrence(db_path, test_id=f'tests/test_lane.py::test_{i}',
+        seed_occurrence(db_path, test_id=f'tests/test_lane.py::test_{i}',
                          observed_at=f'2026-08-09T15:0{i}:00+00:00',
                          call_site=FlakeCallSite.offline_lane)
 
@@ -1386,7 +1514,7 @@ class TestPerCallSiteCounters:
 
     def test_an_off_vocabulary_call_site_keeps_its_own_key(self, tmp_path):
         def _misspelled(db_path: Path) -> None:
-            _seed_occurrence(db_path, test_id='t', observed_at='2026-08-09T12:00:00+00:00',
+            seed_occurrence(db_path, test_id='t', observed_at='2026-08-09T12:00:00+00:00',
                              call_site='merge-gate')
 
         report = build_report(_ledger(tmp_path, 'x', _misspelled), now=_NOW)
@@ -1424,7 +1552,7 @@ class TestPerCallSiteCounters:
 
     def test_a_call_site_with_only_old_rows_is_not_never_written(self, tmp_path):
         def _old_lane_row(db_path: Path) -> None:
-            _seed_occurrence(db_path, test_id='t', observed_at='2025-01-01T00:00:00+00:00',
+            seed_occurrence(db_path, test_id='t', observed_at='2025-01-01T00:00:00+00:00',
                              call_site=FlakeCallSite.offline_lane)
 
         blocks = _blocks(render_report(build_report(_ledger(tmp_path, 'o', _old_lane_row), now=_NOW)))
@@ -1444,7 +1572,7 @@ class TestPerCallSiteCounters:
     def test_a_truncated_read_warns_once(self, tmp_path):
         def _many(db_path: Path) -> None:
             for i in range(10):
-                _seed_occurrence(db_path, test_id=f't{i}', observed_at=f'2026-08-09T12:00:{i:02d}+00:00',
+                seed_occurrence(db_path, test_id=f't{i}', observed_at=f'2026-08-09T12:00:{i:02d}+00:00',
                                  call_site=FlakeCallSite.offline_lane if i % 2 else FlakeCallSite.merge_gate)
 
         rendered = render_report(
@@ -1602,12 +1730,56 @@ class TestRenderReport:
         absent = render_report(_report(db_present=False)).lower()
         assert 'no ledger' in absent or 'not present' in absent, absent
 
+    def test_a_not_applicable_call_site_shows_its_rate_and_its_reason(self, tmp_path):
+        db_path = _ledger(tmp_path, 'na', _seed_eight_merge_gate_unconfirmables)
+        report = build_report(db_path, now=_NOW, rerun_unreachable_by_call_site={'merge_gate': 'why'})
+
+        block = _blocks(render_report(report))['merge_gate']
+
+        assert any('unconfirmable rate: 1.00' in ln for ln in block), block
+        assert 'status: not applicable (why)' in block, block
+        assert not any('OVER THRESHOLD' in ln for ln in block), block
+
+    def test_an_unmeasured_report_says_not_measured_even_where_not_applicable(self, tmp_path):
+        report = build_report(
+            tmp_path / 'absent' / 'runs.db', now=_NOW, rerun_unreachable_by_call_site={'merge_gate': 'why'},
+        )
+
+        block = _blocks(render_report(report))['merge_gate']
+
+        assert any(ln.startswith('status: not measured') for ln in block), block
+        assert not any('not applicable' in ln for ln in block), block
+
+
+def _seed_eight_merge_gate_unconfirmables(db_path: Path) -> None:
+    for i in range(8):
+        seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
+                         observed_at=f'2026-08-09T0{i}:00:00+00:00',
+                         verdict=FlakeVerdict.unconfirmable)
+
 
 class TestFlakeLedgerCommand:
-    """`orchestrator flake-ledger` end to end.  All sync — the report path has no async."""
+    """`orchestrator flake-ledger` end to end.  All sync — the command runs its own event
+    loop for the live owner read.
 
-    def _project(self, tmp_path: Path, *, seed: bool = True) -> tuple[Path, Path]:
+    A test whose ledger has an owned open row reads that owner over the real McpSession
+    wire, so it carries ``real_mcp_session``: against :class:`StubMcpServer`, or against
+    the null sentinel, which is all the default fused-memory URL ever reaches here.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _fused_memory_unreachable(self, monkeypatch):
+        # The default fused_memory.url is the LIVE server; the null sentinel refuses at
+        # once with no retry window (mcp_lifecycle.fm_session).
+        monkeypatch.setenv('ORCH_FUSED_MEMORY__URL', FM_NULL_SENTINEL_URL)
+
+    def _project(
+        self, tmp_path: Path, *, seed: bool = True, test_command: str | None = None,
+    ) -> tuple[Path, Path]:
         """Write a config YAML pointing at a tmp project; optionally seed its ledger.
+
+        *test_command*, when given, is the project's root test_command in the YAML;
+        unset, the project keeps the config default.
 
         The project root IS ``tmp_path``, not a ``tmp_path/project`` subdir.  conftest's
         autouse ``_isolate_orch_config`` pins ``ORCH_PROJECT_ROOT`` to ``tmp_path``, and
@@ -1625,20 +1797,24 @@ class TestFlakeLedgerCommand:
         # Config at the project root — CLAUDE.md's canonical
         # <project_root>/dark-factory-orchestrator.yaml layout.
         cfg = project / 'dark-factory-orchestrator.yaml'
-        cfg.write_text(yaml.dump({'project_root': str(project)}))
+        doc: dict[str, str] = {'project_root': str(project)}
+        if test_command is not None:
+            doc['test_command'] = test_command
+        cfg.write_text(yaml.dump(doc))
         if seed:
             db_path = project / 'data' / 'orchestrator' / 'runs.db'
             db_path.parent.mkdir(parents=True)
             ensure_schema(db_path)
-            _seed_debt(db_path, test_id='tests/test_a.py::test_one',
+            seed_debt(db_path, test_id='tests/test_a.py::test_one',
                        opened_at='2026-08-06T12:00:00+00:00', owner_task_id='4242')
-            _seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+            seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
                              observed_at='2026-08-09T12:00:00+00:00')
         return cfg, project
 
     def test_the_command_is_registered(self):
         assert 'flake-ledger' in main.commands
 
+    @pytest.mark.real_mcp_session
     def test_it_prints_the_report_and_exits_zero(self, tmp_path):
         cfg, _ = self._project(tmp_path)
         result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
@@ -1666,6 +1842,7 @@ class TestFlakeLedgerCommand:
         assert not (project / 'data' / 'orchestrator' / 'runs.db').exists(), result.output
         assert not (project / 'data').exists(), result.output
 
+    @pytest.mark.real_mcp_session
     def test_every_writer_booby_trapped_and_the_command_still_succeeds(
         self, tmp_path, monkeypatch
     ):
@@ -1681,6 +1858,94 @@ class TestFlakeLedgerCommand:
         cfg, _ = self._project(tmp_path)
         result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
         assert result.exit_code == 0, result.output
+
+    @pytest.mark.real_mcp_session
+    def test_it_reads_the_owners_from_the_configured_fused_memory(self, tmp_path, monkeypatch):
+        def tools(name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+            return {'statuses': {'4242': 'done'}}
+
+        cfg, project = self._project(tmp_path)
+        with StubMcpServer(stateful=False, tools=tools) as fused_memory:
+            monkeypatch.setenv('ORCH_FUSED_MEMORY__URL', fused_memory.url)
+            result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        (row,) = [ln for ln in lines if 'tests/test_a.py::test_one' in ln and 'owner=' in ln]
+        assert 'owner=4242 *** OWNER DONE, DEBT CYCLE NOT CLOSED' in row, row
+        assert [ln for ln in lines if 'owner liveness: read live (1 owner(s))' in ln], lines
+        calls = [
+            r.body['params'] for r in fused_memory.requests
+            if isinstance(r.body, dict) and r.body.get('method') == 'tools/call'
+        ]
+        assert [
+            (c['name'], c['arguments']['project_root'], c['arguments']['ids']) for c in calls
+        ] == [('get_statuses', str(project), ['4242'])]
+
+    def test_it_reports_against_the_configured_thresholds(self, tmp_path):
+        import yaml
+
+        cfg, project = self._project(tmp_path, seed=False)
+        cfg.write_text(yaml.dump({
+            'project_root': str(project),
+            'flake_ledger': {'debt_age_escalate_days': 5, 'gate_blind_rate_threshold': 0.4},
+        }))
+        db_path = project / 'data' / 'orchestrator' / 'runs.db'
+        db_path.parent.mkdir(parents=True)
+        ensure_schema(db_path)
+        # A call site that has never written a row renders no thresholds at all.
+        seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+                        observed_at=datetime.now(UTC).isoformat())
+        result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
+        assert result.exit_code == 0, result.output
+        assert 'age backstop 5d' in result.output, result.output
+        assert 'threshold=0.40' in result.output, result.output
+
+    @pytest.mark.real_mcp_session
+    def test_an_unreachable_fused_memory_reads_as_read_failed(self, tmp_path):
+        cfg, _ = self._project(tmp_path)
+        result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert [ln for ln in lines if 'owner liveness: READ FAILED' in ln], result.output
+        (row,) = [ln for ln in lines if 'tests/test_a.py::test_one' in ln and 'owner=' in ln]
+        assert 'owner=4242' in row, row
+        assert 'invariant breach' not in row, row
+
+    @staticmethod
+    def _seed_merge_gate_unconfirmables(project: Path) -> None:
+        """Eight merge_gate unconfirmables in the last hours, and no open debt, so the
+        command has no owner to read.  Relative to the wall clock, which the command uses."""
+        db_path = project / 'data' / 'orchestrator' / 'runs.db'
+        db_path.parent.mkdir(parents=True)
+        ensure_schema(db_path)
+        now = datetime.now(UTC)
+        for i in range(8):
+            seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
+                            observed_at=(now - timedelta(hours=i + 1)).isoformat(),
+                            verdict=FlakeVerdict.unconfirmable)
+
+    def test_a_project_the_rerun_cannot_reach_reads_not_applicable(self, tmp_path):
+        cfg, project = self._project(
+            tmp_path, seed=False, test_command=REIFY_ROOT_TEST_COMMAND,
+        )
+        self._seed_merge_gate_unconfirmables(project)
+
+        result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
+
+        assert result.exit_code == 0, result.output
+        block = _blocks(result.output)['merge_gate']
+        assert any(ln.startswith('status: not applicable (') for ln in block), block
+        assert not any('OVER THRESHOLD' in ln for ln in block), block
+
+    def test_a_root_pytest_project_reads_no_not_applicable(self, tmp_path):
+        cfg, project = self._project(tmp_path, seed=False)
+        self._seed_merge_gate_unconfirmables(project)
+
+        result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
+
+        assert result.exit_code == 0, result.output
+        assert 'not applicable' not in result.output, result.output
+        assert 'status: OVER THRESHOLD' in _blocks(result.output)['merge_gate'], result.output
 
 
 def _seed_due(
@@ -1722,7 +1987,7 @@ class TestDueListInTheReport:
         self, tmp_path: Path,
     ) -> None:
         db_path = self._ledger(tmp_path)
-        _seed_debt(db_path, test_id='pending', opened_at='2026-08-10T11:00:00+00:00',
+        seed_debt(db_path, test_id='pending', opened_at='2026-08-10T11:00:00+00:00',
                    owner_task_id=None)
         _seed_due(db_path, test_id='pending', enqueued_at='2026-08-10T11:50:00+00:00',
                   observed_at='2026-08-10T11:00:01+00:00')
@@ -1737,7 +2002,7 @@ class TestDueListInTheReport:
 
     def test_an_unowned_row_with_no_item_still_renders_the_breach(self, tmp_path: Path) -> None:
         db_path = self._ledger(tmp_path)
-        _seed_debt(db_path, test_id='orphan', opened_at='2026-08-10T11:00:00+00:00',
+        seed_debt(db_path, test_id='orphan', opened_at='2026-08-10T11:00:00+00:00',
                    owner_task_id=None)
         _seed_due(db_path, test_id='someone-else', enqueued_at='2026-08-10T11:40:00+00:00')
 
@@ -1747,7 +2012,7 @@ class TestDueListInTheReport:
 
     def test_an_owned_row_renders_its_owner_even_with_an_item(self, tmp_path: Path) -> None:
         db_path = self._ledger(tmp_path)
-        _seed_debt(db_path, test_id='owned', opened_at='2026-08-10T11:00:00+00:00',
+        seed_debt(db_path, test_id='owned', opened_at='2026-08-10T11:00:00+00:00',
                    owner_task_id='4242')
         _seed_due(db_path, test_id='owned', enqueued_at='2026-08-10T11:40:00+00:00')
 

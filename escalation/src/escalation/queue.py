@@ -4,27 +4,44 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import itertools
 import json
 import logging
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypedDict, TypeVar, get_args
 
+from shared import escalation_layout
+from shared.durability import durable_fsync
 from shared.timestamps import parse_timestamp_or_warn
 
-from escalation import archive
+from escalation.amendments import (
+    MAX_AMENDMENT_LINE_CHARS,
+    MAX_LATE_RESOLUTION_CHARS,
+    MAX_LATE_RESOLUTIONS,
+    RepeatScope,
+    append_amendment_capped,
+    append_late_resolution_capped,
+    build_late_resolution,
+    elide,
+    has_framing,
+    is_late_resolution_worth_capturing,
+    stamped_resolution_class,
+)
+from escalation.callback_delivery import Subscription, deliver
 
 # escalation.canonical is a LEAF (zero intra-package imports), which is what
 # makes this import legal at all: dedupe.py imports THIS module at module level,
 # so queue.py can never import dedupe.py, where the transform used to live.
 from escalation.canonical import canonical_root_cause
 from escalation.categories import require_registered_category
-from escalation.classify import classify_resolver_tier, default_resolution_class_for_resolver
 
 # The declared-pin field's normalisation (strip / drop blanks / order-preserving
 # de-dup) is ONE contract with two sides — this writer and the read-side
@@ -33,6 +50,7 @@ from escalation.classify import classify_resolver_tier, default_resolution_class
 # models only under TYPE_CHECKING), so there is no cycle.  Imported under its
 # real, public name for the same reason as `max_severity` below.
 from escalation.declared_pins import normalise_declarers
+from escalation.landing_index import IndexEntry, IndexTombstone, LandingIndex, TaskIndexRead
 
 # max_severity lives in models.py beside the KNOWN_SEVERITIES vocabulary it must
 # stay total over (task 3976), so server.py can share it without reaching for a
@@ -44,14 +62,33 @@ from escalation.models import (
     PERSIST_CHECK_UNREADABLE,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
-    Amendment,
+    CallerChannel,
+    DuplicateOfRefused,
     Escalation,
+    EscalationStatus,
+    FilingSite,
     LateResolution,
+    ResolutionEvent,
+    ResolveAction,
+    UnknownEscalationValue,
+    duplicate_of_conflict,
+    duplicate_of_survivor_conflict,
     max_severity,
-    note_to_file_class_conflict,
+    parse_action,
+    recut_action_conflict,
 )
+from escalation.resolution_events import resolution_event
+from escalation.scan import read_escalation_for_scan
+
+if TYPE_CHECKING:
+    import asyncio
 
 logger = logging.getLogger(__name__)
+
+#: A field :meth:`EscalationQueue.refresh_pending` may rewrite; never the claimant (task 8926).
+RefreshField = Literal['summary', 'detail', 'timestamp', 'dedupe_count']
+#: Every :data:`RefreshField`: what a refresh rewrites by default.
+REFRESH_FIELDS: frozenset[RefreshField] = frozenset(get_args(RefreshField))
 
 
 def _fd_still_names(fd: int, path: Path) -> bool:
@@ -87,7 +124,7 @@ def escalation_id_lock(queue_dir: Path, escalation_id: str) -> Iterator[None]:
 
     GLOB INVISIBILITY:
     The sidecar ends in ``.lock`` and does NOT match the ``esc-*.json`` glob
-    used by get_pending / get_by_task / make_id / iter_all_escalation_paths.
+    used by get_pending / get_by_task / make_id / scan.py::iter_all_escalation_paths.
     It is never RENAMED or replaced — that is the stable-inode contract above
     (task 1609) and the whole reason the sidecar exists.  It IS unlinked, in
     exactly one place: ``sweep.reap_orphan_locks``, the server-start pass that
@@ -132,6 +169,55 @@ def escalation_id_lock(queue_dir: Path, escalation_id: str) -> Iterator[None]:
     finally:
         os.close(fd)
 
+
+#: The sidecar-stem suffix of the filer's subject and root-cause locks.  It is
+#: not ``SEQ_COUNTER_SUFFIX`` and no ``esc-*.json`` record shares the stem, so
+#: ``escalation/sweep.py::reap_orphan_locks`` reaps a released sidecar at startup.
+_FILING_LOCK_SUFFIX = '.subject'
+#: The longest task_id (in UTF-8 bytes) a subject sidecar spells out: with the
+#: ``esc-`` prefix and the ``.subject.json.lock`` tail it stays under NAME_MAX (255).
+_READABLE_SUBJECT_MAX_BYTES = 200
+
+
+def _subject_lock_stem(task_id: str) -> str:
+    """The subject sidecar's stem: the task_id itself when it is a safe filename, else its hash.
+
+    A task_id may hold ``/`` (a pytest node id) or outgrow a filename; those
+    hash, as :func:`root_cause_lock` does, so every subject gets a lock.
+    """
+    if '/' not in task_id and '\0' not in task_id and (
+        len(task_id.encode()) <= _READABLE_SUBJECT_MAX_BYTES
+    ):
+        return f'esc-{task_id}{_FILING_LOCK_SUFFIX}'
+    digest = hashlib.sha256(task_id.encode()).hexdigest()[:16]
+    return f'esc-subject-sha256-{digest}{_FILING_LOCK_SUFFIX}'
+
+
+@contextlib.contextmanager
+def subject_lock(queue_dir: Path, task_id: str) -> Iterator[None]:
+    """Exclusive lock over filings about *task_id*: the filer's dedup check through its write.
+
+    Built on :func:`escalation_id_lock`, so it inherits its cross-process,
+    stable-inode, deletion-safe sidecar (named by :func:`_subject_lock_stem`).
+    Lock order: this (or :func:`root_cause_lock`) -> ``make_id``'s counter
+    lock -> the per-record lock; only ``escalation/filing.py::EscalationFiler``
+    takes it.
+    """
+    with escalation_id_lock(queue_dir, _subject_lock_stem(task_id)):
+        yield
+
+
+@contextlib.contextmanager
+def root_cause_lock(queue_dir: Path, canonical: str) -> Iterator[None]:
+    """Exclusive lock over filings sharing the canonical root cause *canonical*.
+
+    The sidecar stem hashes *canonical*, keeping its punctuation and spaces
+    out of a filename.  Same lock order as :func:`subject_lock`.
+    """
+    digest = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    with escalation_id_lock(queue_dir, f'esc-rootcause-{digest}{_FILING_LOCK_SUFFIX}'):
+        yield
+
 # Hard cap on EscalationQueue._archive_negative_cache (see _locate_path /
 # _cache_archive_negative).  A polling client hammering many distinct
 # nonexistent ids (typos, stale references, an adversarial sweep) must not
@@ -147,84 +233,12 @@ _ARCHIVE_NEGATIVE_CACHE_MAX_SIZE = 10_000
 # ``.json`` record, so it would otherwise look permanently orphaned).
 SEQ_COUNTER_SUFFIX = '.seq'
 
-# Hard cap on the NUMBER of Escalation.amendments entries (see
-# _append_amendment_capped, the single home of the append-and-trim policy for
-# every writer of that list).  Worst case is repeated folds of one cluster
-# inside a single AFK window, and amendments are deliberately NOT in the server's
-# compact projection, so they never inflate a watcher's drain no matter how deep
-# the list gets.  Past the cap the OLDEST are shed — the ORIGINAL framing is never
-# in this list at all (it lives permanently in the record's own immutable
-# root_cause/detail/options/summary), so the oldest amendment is the
-# least-informative entry and a rotation triaging NOW needs the most recent
-# framing.  Each drop increments the record's `amendments_truncated`, so the loss
-# is a durable structured fact rather than log-only.
-# SIZED AGAINST THE POST-CANONICALISATION FOLD RATE (task 3998), which raises the
-# fold rate BY DESIGN — a cap tuned to today's rate would be immediately wrong.
-_MAX_AMENDMENTS = 20
-
-# Per-ENTRY character caps.  An entry count alone is NOT a size bound: each
-# entry's `detail` is the promote's unbounded free-text `evidence` argument —
-# the very field compact mode exists to keep off the wire — so a hot-folding L2
-# could stay "inside the cap" while growing by hundreds of KB, and EVERY reader
-# of a full record pays that (get_escalation, get_pending_escalations(compact=
-# False), every sweep's JSON parse).  These caps are what make the envelope
-# ARITHMETIC rather than assertion:
-#
-#   kept text per entry <= 2*300 (root_cause + summary) + 1200 (detail)
-#                          + 6*300 (options)                    = 3600 chars
-#   + at most 9 elision markers (~70 chars each) + role/timestamp  ~  800 chars
-#   whole list <= _MAX_AMENDMENTS * ~4.4 KB                      ~=   88 KB
-#
-# root_cause and summary are one-LINERS by contract (a dedup key and a one-line
-# hypothesis), and each option is an 'A: ...' style choice, so they share one
-# line-sized cap; `detail` gets the larger share because it is the only field
-# meant to carry prose.  Elision is per-field and marked in-band; the characters
-# dropped are counted on the record in `amendments_chars_elided`, exactly as
-# shed ENTRIES are counted in `amendments_truncated` — the loss is a durable
-# structured fact either way, never log-only.
-_MAX_AMENDMENT_LINE_CHARS = 300
-_MAX_AMENDMENT_DETAIL_CHARS = 1200
-_MAX_AMENDMENT_OPTIONS = 6
-
-# Hard cap on the NUMBER of Escalation.late_resolutions entries — the
-# substantive resolutions that arrived after an automated sweep had already
-# closed the record (task 4495; see `_is_late_resolution_worth_capturing` for
-# why that is rare).  Same sole-writer/sole-trimmer, oldest-shed,
-# count-every-drop policy as `_MAX_AMENDMENTS` above: `resolve()`'s
-# already-terminal branch owns both, and each shed entry increments the
-# record's `late_resolutions_truncated` so the TRUE total
-# (`len(list) + truncated`) never plateaus.
-#
-# OLDEST-shed is right here for the same reason it is right for `amendments`:
-# these entries are strictly ADDITIONAL to the record's own immutable
-# status/resolution/resolved_by, so nothing anchoring is stored only in this
-# list, and a reader triaging NOW wants the most recent finding.
-#
-# SIZED SMALLER THAN `_MAX_AMENDMENTS` (20) on purpose: an L2 folds repeatedly
-# by design, but a SECOND late resolution on one already-swept record means the
-# race recurred on the same escalation — a shape that should be exceptional, so
-# a low cap costs nothing real and keeps the envelope tight.
-#   whole list <= 8 * (1200 kept + ~70 marker + ~180 timestamp/keys) ~= 11 KB
-# — the same order as `root_cause_variants` (~7 KB), far under `amendments`.
-_MAX_LATE_RESOLUTIONS = 8
-
-# Per-ENTRY character cap on a captured `resolution`.  An entry count alone is
-# NOT a size bound: `resolution` is unbounded caller free text (an agent's full
-# finding), so 8 uncapped entries could add hundreds of KB to a record every
-# reader of a full record then parses.  Shares `_MAX_AMENDMENT_DETAIL_CHARS`'s
-# sizing — both are the "prose" field of their entry — and the same in-band
-# marked elision, with the dropped characters counted on the record in
-# `late_resolutions_chars_elided` exactly as shed ENTRIES are counted in
-# `late_resolutions_truncated`.  The loss is a durable structured fact either
-# way, never log-only (INV-8).
-_MAX_LATE_RESOLUTION_CHARS = _MAX_AMENDMENT_DETAIL_CHARS
-
 # Hard cap on the NUMBER of Escalation.root_cause_variants entries — the DISTINCT
 # pre-canonical root_cause spellings one L2 has been addressed by (task 3998).
 # Same sole-writer/sole-trimmer, oldest-shed, count-every-drop policy as
-# `_MAX_AMENDMENTS` above, and sized against the same post-canonicalisation fold
-# rate; each entry is one elided LINE (a dedup key), so the whole list is bounded
-# by 20 * ~370 chars ~= 7 KB.
+# `escalation/src/escalation/amendments.py::MAX_AMENDMENTS`, and sized against
+# the same post-canonicalisation fold rate; each entry is one elided LINE (a
+# dedup key), so the whole list is bounded by 20 * ~370 chars ~= 7 KB.
 # DELIBERATELY WELL ABOVE the server's over-fold alarm threshold
 # (`_ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD = 5`): the cap must never be what
 # decides whether the signal fires, or a tighter cap would silently mute the
@@ -293,7 +307,8 @@ class AmendmentOutcome(TypedDict):
     """
 
     recorded: bool  # THIS call appended an amendment
-    dropped: int    # entries THIS call shed at the _MAX_AMENDMENTS cap
+    dropped: int    # entries THIS call shed at the amendment-count cap,
+                    # escalation/src/escalation/amendments.py::MAX_AMENDMENTS
     # THIS call added a previously-unseen PRE-canonical root_cause spelling
     # (task 3998).  Same TOCTOU argument as `recorded`: "is this spelling new to
     # the record" is only answerable against the record as it is INSIDE the lock.
@@ -312,7 +327,8 @@ class AmendWithRecord(TypedDict):
     status: Literal['amended', 'repeat_framing', 'not_pending']
     escalation: Escalation  # as amended, or as found when nothing was recorded
     recorded: bool          # THIS call appended an amendment
-    dropped: int            # entries THIS call shed at the _MAX_AMENDMENTS cap
+    dropped: int            # entries THIS call shed at the amendment-count cap,
+                            # escalation/src/escalation/amendments.py::MAX_AMENDMENTS
 
 
 class AmendWithoutRecord(TypedDict):
@@ -333,15 +349,121 @@ class AmendWithoutRecord(TypedDict):
 AmendResult = AmendWithRecord | AmendWithoutRecord
 
 
+#: What :meth:`EscalationQueue._mutate` did to one record.
+#: ``not_pending`` / ``not_terminal`` name a record the tier gate refused.
+#: ``not_in_root`` is the pending tier's answer when the queue root holds no
+#: file for the id: absent and archived are not told apart, because telling
+#: them apart means walking the archive (see :meth:`EscalationQueue._mutate`).
+MutationOutcome = Literal[
+    'mutated', 'unchanged', 'not_found', 'not_in_root', 'not_pending', 'not_terminal',
+    'unparseable',
+]
+
+
+@dataclass(frozen=True)
+class MutationResult:
+    """The outcome of one single-record mutation, and the record it concerns.
+
+    ``record`` is the record as written (``mutated``), as the mutate saw it
+    (``unchanged``), or as the tier gate found it (``not_pending`` /
+    ``not_terminal``).  It is ``None`` for ``not_found``, ``not_in_root`` and
+    ``unparseable``.
+    """
+
+    outcome: MutationOutcome
+    record: Escalation | None
+
+
+def _set_cascade_parent_if_unset(parent_id: str) -> Callable[[Escalation], bool]:
+    """The mutate behind both cascade-parent writers: name *parent_id* unless a parent is already named.
+
+    :meth:`EscalationQueue.mark_held_by_parent` (pending tier) and
+    :meth:`EscalationQueue.mark_closed_by_cascade` (terminal tier) differ only
+    in the tier they pass this to.
+    """
+    def set_if_unset(esc: Escalation) -> bool:
+        if esc.cascade_parent_id is not None:
+            return False
+        esc.cascade_parent_id = parent_id
+        return True
+
+    return set_if_unset
+
+
+def _set_filing_site_if_unset(site: FilingSite) -> Callable[[Escalation], bool]:
+    """The mutate behind :meth:`EscalationQueue.mark_filing_site`: name *site* unless a site is already named."""
+    def set_if_unset(esc: Escalation) -> bool:
+        if esc.filing_site is not None:
+            return False
+        esc.filing_site = site
+        return True
+
+    return set_if_unset
+
+
+# Side outputs of a mutate closure (see EscalationQueue._mutate). ONE idiom for
+# every closure: it assigns what it learned under the lock to an enclosing local
+# through `nonlocal`, read back after the mutation returns.  A single value is a
+# plain local; several values are one of these frozen holders, so a misspelt
+# field is a type error rather than a runtime KeyError on the mutated path only.
+@dataclass(frozen=True)
+class _LateCapture:
+    """What :meth:`EscalationQueue._capture_late_resolution`'s mutate appended."""
+
+    entry: LateResolution
+    prior_class: str | None
+    corrected: str | None
+    dropped: int
+    chars_elided: int
+
+
+@dataclass(frozen=True)
+class _MemberFold:
+    """What :meth:`EscalationQueue.add_members_to_l2`'s mutate wrote."""
+
+    appended: int
+    promoted: bool
+
+
+def _parse_record(escalation_id: str, text: str) -> Escalation | None:
+    """Parse one record's JSON text, or ``None`` with a WARNING naming the id."""
+    try:
+        return Escalation.from_json(text)
+    except (json.JSONDecodeError, KeyError, TypeError, UnknownEscalationValue) as e:
+        logger.warning(f'Failed to parse escalation {escalation_id}: {e}')
+        return None
+
+
+R = TypeVar('R')
+_Payload = TypeVar('_Payload')
+
+
+@dataclass(frozen=True)
+class ClaimResult(Generic[R]):
+    """What ONE :meth:`EscalationQueue.claim_policy_class` or :meth:`EscalationQueue.release_policy_class` call did.
+
+    ``record`` is the claimed (or released) record, or ``refusal`` is what the
+    caller's refuse callback returned; never both. Both ``None`` means the id
+    was not found in the queue root, failed to parse, or is not pending.
+    """
+
+    record: Escalation | None
+    refusal: R | None
+
+    def __post_init__(self) -> None:
+        if self.record is not None and self.refusal is not None:
+            raise ValueError('a claim cannot both succeed and be refused')
+
+
 class ResolveOutcome(TypedDict):
     """What ONE :meth:`EscalationQueue.resolve` call actually DID (task 4495).
 
-    An OUT-PARAM for exactly the reasons ``AmendmentOutcome`` above is one: the
-    ``Escalation`` is ``resolve()``'s primary return value and every existing
-    call site reads it directly, so widening the return into a tuple would churn
-    all of them — the member cascade, ``dismiss_all_pending``, the steward, the
-    five workflow auto-dismiss backstops — for a fact only ``server.resolve_issue``
-    wants.
+    An OUT-PARAM for exactly the reasons ``AmendmentOutcome`` above is one: only
+    ``server.resolve_issue`` and ``dismiss_all_pending`` want this fact, while the
+    ``Escalation`` is ``resolve()``'s primary return value and every other call
+    site reads it directly — the member cascade, the steward, the five workflow
+    auto-dismiss backstops — so widening the return into a tuple would churn all
+    of them.
 
     WHY IT EXISTS: ``resolve()``'s already-terminal branch is a no-op, so a caller
     whose text did NOT apply gets back a perfectly healthy-looking ``Escalation``
@@ -379,575 +501,47 @@ def blank_resolve_outcome() -> ResolveOutcome:
     }
 
 
-def _elide(text: str, limit: int, what: str = 'amendment field') -> tuple[str, int]:
-    """Return (*text* capped at *limit*, characters dropped).
+#: Where a queue directory's landing index lives, relative to it.
+LANDING_INDEX_SUBDIR = 'by-task'
 
-    The elision is MARKED IN-BAND and names both the count and the cap, so a
-    human reading a preserved framing can tell "this is all of it" from "this
-    is the head of it" without cross-referencing anything.  Silent truncation
-    of decision context would be the loud-over-silent norm inverted.
 
-    *what* names WHICH cap did the eliding, so a reader of a marker on a
-    late-resolution entry is not told it hit an "amendment field cap" it has
-    nothing to do with.  It defaults to the amendment wording, keeping every
-    pre-existing caller's output byte-identical.
+def landing_index_for(queue_dir: Path) -> LandingIndex:
+    """The landing index of *queue_dir*, ``<queue_dir>/by-task/``: the one statement of where it lives.
+
+    The queue writes a filed line at create and ensures one at archive;
+    ``archive.prune_archive`` appends tombstones and the startup sweep's
+    pass 0 repairs missing lines through this same location.
     """
-    if len(text) <= limit:
-        return text, 0
-    dropped = len(text) - limit
-    return (
-        f'{text[:limit]}\n[... {dropped} char(s) elided at the '
-        f'{limit}-char {what} cap ...]'
-    ), dropped
+    return LandingIndex(Path(queue_dir) / LANDING_INDEX_SUBDIR)
 
 
-def _stamped_resolution_class(
-    escalation: Escalation, resolution_class: str | None, resolved_by: str | None,
-) -> str | None:
-    """The class a terminal write stamps: *resolution_class*, else the resolver default.
+@dataclass(frozen=True)
+class TaskHistory:
+    """One task's records in a queue: the live ones, and the ones pruned past retention.
 
-    ``ValueError`` with ``models.note_to_file_class_conflict``'s message when
-    *escalation* cannot carry that class.
+    ``pruned`` holds the task's tombstones whose id is not among ``records``,
+    each as written by ``archive.prune_archive`` from the record it parsed, so
+    a pruned record that never had a filed line is still reported.
     """
-    stamped = (
-        resolution_class if resolution_class is not None
-        else default_resolution_class_for_resolver(resolved_by)
-    )
-    conflict = note_to_file_class_conflict(escalation, stamped)
-    if conflict is not None:
-        raise ValueError(conflict)
-    return stamped
+
+    records: tuple[Escalation, ...]
+    pruned: tuple[IndexTombstone, ...]
 
 
-def _is_late_resolution_worth_capturing(
-    esc: Escalation, resolution: str, resolved_by: str | None,
-) -> bool:
-    """Should this already-terminal ``resolve()`` PRESERVE its incoming text?
+def index_pending_l2_parents(records: Iterable[Escalation]) -> dict[str, frozenset[str]]:
+    """Map each member id to the ids of the pending level-2 records listing it.
 
-    The capture exists for one shape — the W9-δ auto-dismiss race (task 4495,
-    esc-3902-1) — and is deliberately narrow, because a forensic field is only
-    high-signal while it stays rare.  Every conjunct below suppresses a shape
-    that already happens routinely in this system:
-
-    - ``esc.status == 'dismissed'`` — a stored *resolve* already carries a
-      substantive finding of its own, so a second one displaces nothing.  Only a
-      DISMISSAL closed the record without one.
-
-    - stored tier is ``'reaper-sweep'`` — the close was AUTOMATED (a sweep that
-      never read the record), so the incoming text is strictly more informative
-      than what it lost the race to.  Without this, every ordinary idempotent
-      double-resolve of a human- or steward-closed record would append an entry.
-
-    - incoming tier is NOT ``'reaper-sweep'`` — an auto-dismisser re-closing an
-      already-auto-dismissed record is routine bookkeeping, not a lost finding.
-      This is what keeps ``orchestrator.workflow``'s idempotent auto-dismiss
-      backstops (five call sites) and ``test_workflow_escalated_steward_stall``'s
-      deliberate re-dismissals silent.
-
-    - the incoming ``resolution`` is non-empty and DIFFERENT from the stored one
-      — an empty or byte-identical retry preserves nothing the record lacks.
-
-    The ``'cascade'`` tier is deliberately NOT excluded on the incoming side
-    alongside ``'reaper-sweep'``, even though it is equally automated.  ``resolve()``'s L2 member cascade forwards
-    the L2's OWN resolution text to every member, so what reaches an
-    already-swept member can be a human's substantive finding about the whole
-    cluster — exactly the loss this capture exists to prevent, arriving through
-    a different door.  A cascade is not a RACE, though, so
-    ``_capture_late_resolution`` logs it at INFO as a cascade forward rather
-    than at WARNING as a late arrival: the rarity the field's signal depends on
-    is defended in the LOG, where the noise would otherwise be, not by dropping
-    a finding on the floor.
-
-    BOTH resolver-tier tests go through ``escalation.classify.classify_resolver_tier``
-    rather than re-deriving an ``'auto-dismissed'`` literal here, so the
-    reaper-sweep membership stays single-sited in classify.py (INV-5) and a
-    future member added to ``_REAPER_SWEEP_RESOLVERS`` is covered by construction
-    rather than silently starting to generate noise.
-
-    Pure — no I/O, no mutation.  The caller holds ``escalation_id_lock``, so
-    *esc* is the record as it is inside the critical section.
+    The one definition of an L1's parents (task 3587).  A member with two
+    entries is a co-parent shape: resolution cascades only downward, so when
+    one parent closes the other is left pending over dismissed members.
     """
-    if esc.status != 'dismissed':
-        return False
-    if classify_resolver_tier(esc.resolved_by) != 'reaper-sweep':
-        return False
-    if classify_resolver_tier(resolved_by) == 'reaper-sweep':
-        return False
-    return bool(resolution) and resolution != esc.resolution
-
-
-def _build_late_resolution(
-    *, resolution: str, resolved_by: str | None, dismiss: bool,
-    prior_resolution_class: str | None, timestamp: str,
-) -> tuple[LateResolution, int]:
-    """Build one :class:`~escalation.models.LateResolution`, size-bounded.
-
-    Modelled on :func:`_build_amendment`: the single site that maps a
-    ``resolve()`` argument set onto the entry's key names, and the single site
-    that applies the per-entry character cap (``_MAX_LATE_RESOLUTION_CHARS``)
-    that turns ``_MAX_LATE_RESOLUTIONS`` from an entry count into an actual size
-    bound.  Elision is marked in-band and the dropped total is returned so the
-    caller can make it durable on the record rather than log-only.
-
-    *timestamp* is passed in rather than read here so the queue's write
-    chokepoint owns the clock — a caller can never backdate a capture.
-
-    The arguments are exactly the facts ``resolve()`` receives.  The finer C1
-    action is NOT among them and the entry carries no key for it: the action is
-    stamped onto the record by ``server.resolve_issue`` before the call, on a
-    path an already-terminal record never takes (see the ``LateResolution``
-    docstring).
-
-    Returns ``(entry, chars_elided)``.
-    """
-    kept, lost = _elide(resolution, _MAX_LATE_RESOLUTION_CHARS, 'late-resolution')
-    entry: LateResolution = {
-        'timestamp': timestamp,
-        'resolution': kept,
-        'resolved_by': resolved_by,
-        'dismiss': dismiss,
-        'prior_resolution_class': prior_resolution_class,
-    }
-    return entry, lost
-
-
-def _build_amendment(
-    *, root_cause: str, summary: str, evidence: str, options: list[str] | None,
-    agent_role: str, timestamp: str,
-) -> tuple[Amendment, int]:
-    """Build one :class:`~escalation.models.Amendment`, size-bounded.
-
-    THE single site that maps the promote's ARGUMENT names onto the Amendment's
-    KEY names — notably *evidence* onto ``detail``, the same field the create
-    path writes that argument into.  It builds both the entry actually appended
-    AND the projection of the record's OWN framing that repeat detection
-    compares against (see :func:`_is_repeat_framing`), so those two can never
-    drift into comparing differently-shaped dicts — and, because BOTH sides are
-    elided by this one function, repeat detection keeps working verbatim on
-    framing large enough to be elided.
-
-    Every free-text field is capped (see ``_MAX_AMENDMENT_LINE_CHARS`` /
-    ``_MAX_AMENDMENT_DETAIL_CHARS``) and the options LIST is capped in length
-    (``_MAX_AMENDMENT_OPTIONS``), which is what turns ``_MAX_AMENDMENTS`` from
-    an entry count into an actual size bound.  Options past the cap are shed
-    whole and their full length counts as elided, so the returned total covers
-    everything the entry did not keep.
-
-    Returns ``(amendment, chars_elided)``.
-    """
-    kept_root_cause, rc_lost = _elide(root_cause, _MAX_AMENDMENT_LINE_CHARS)
-    kept_summary, sm_lost = _elide(summary, _MAX_AMENDMENT_LINE_CHARS)
-    kept_detail, dt_lost = _elide(evidence, _MAX_AMENDMENT_DETAIL_CHARS)
-
-    incoming_options = list(options or [])
-    # Shed the TAIL of an over-long options list, the opposite of the entry-cap
-    # policy: options are ordered proposals ('A: ...', 'B: ...'), so the leading
-    # ones are the ones a reader is being asked to choose between.
-    opt_lost = sum(len(o) for o in incoming_options[_MAX_AMENDMENT_OPTIONS:])
-    kept_options: list[str] = []
-    for option in incoming_options[:_MAX_AMENDMENT_OPTIONS]:
-        kept, lost = _elide(option, _MAX_AMENDMENT_LINE_CHARS)
-        kept_options.append(kept)
-        opt_lost += lost
-
-    amendment: Amendment = {
-        'timestamp': timestamp,
-        'agent_role': agent_role,
-        'root_cause': kept_root_cause,
-        'summary': kept_summary,
-        'detail': kept_detail,
-        'options': kept_options,
-    }
-    return amendment, rc_lost + sm_lost + dt_lost + opt_lost
-
-
-def _framing_view(a: Amendment) -> tuple[str, str, str, list[str]]:
-    """The comparable framing of *a*: WHAT was said, normalised.
-
-    ``agent_role`` is deliberately excluded — it records WHO said it, not WHAT
-    was said, and two roles submitting identical framing is not new framing.
-    ``timestamp`` likewise: the queue stamps it, so it always differs and would
-    defeat the comparison entirely.
-
-    ``root_cause`` is compared RAW-STRIPPED — deliberately NOT canonicalised,
-    even though ``find_pending_l2_by_root_cause`` now matches canonically (task
-    3998).  Canonicalising here would suppress exactly the record the system
-    needs: a fold whose root_cause differs only in case/whitespace/punctuation is
-    a re-SPELLING of the cause, and that pre-canonical spelling is the ONLY
-    evidence that canonicalisation folded it.  It must therefore read as NEW
-    framing and be recorded (the entry lands in ``Amendment.root_cause``, which
-    is documented as the pre-canonical incoming root cause, and feeds the
-    over-fold detector's distinct-variant count).  Treating it as a repeat would
-    make an over-fold — distinct causes silently merged under one canonical key —
-    unobservable, which is the failure mode canonicalisation introduces.
-
-    The cost is amendment-cap churn from trivial re-spellings; that is bounded by
-    ``_MAX_AMENDMENTS``, counted in ``amendments_truncated``, and was budgeted:
-    that constant is sized against the post-canonicalisation fold rate.
-
-    ``.strip()`` (rather than nothing) is kept because the create path stores
-    ``root_cause.strip()`` on the record itself, so comparing unstripped text
-    against a stripped field would report new framing for a pure no-op.
-    """
-    return (
-        a.get('root_cause', '').strip(),
-        a.get('summary', ''),
-        a.get('detail', ''),
-        list(a.get('options', [])),
-    )
-
-
-def _is_repeat_framing(esc: Escalation, candidate: Amendment) -> bool:
-    """True when *candidate* repeats the framing the record ALREADY carries.
-
-    A watcher rotation re-promoting the same cluster with UNCHANGED text has
-    contributed nothing: recording it again would (a) manufacture a spurious
-    ``updated_at`` bump and re-trigger the re-assess protocol on a true no-op —
-    the contract task 3976 pinned — and (b) burn cap budget, so that
-    ``_MAX_AMENDMENTS`` worth of identical rows would push genuinely-distinct
-    earlier framings out via the drop-oldest policy.  Both are the opposite of
-    what preserving framing is for.
-
-    THE BASELINE IS THE RECORD'S CURRENT POSITION, which is the LAST amendment
-    when there is one and **the record's OWN framing when there is not**.  The
-    empty-list case is not a special case to skip: an L2's first re-promote is
-    exactly the one most likely to carry text byte-identical to the create
-    (the watcher recomputes the same cluster and re-sends the same framing),
-    and treating "no amendments yet" as "nothing to compare against" recorded a
-    verbatim copy of the record's own root_cause/detail/options/summary — one
-    spurious ``updated_at`` bump per L2, one wasted cap slot, and a re-assess
-    re-triggered on a genuine no-op.  The record's own framing IS the implicit
-    ``amendments[-1]``, so it is projected through :func:`_build_amendment` and
-    compared the same way.
-
-    Compared against the LAST position only, not all of them: an A -> B -> A
-    reframing genuinely returns to a previous position and IS new relative to
-    what the record currently says.
-    """
-    if esc.amendments:
-        baseline = esc.amendments[-1]
-    else:
-        # Built through the SAME function as the candidate, so the record's own
-        # framing is elided identically — a re-promote of framing long enough to
-        # be elided still compares equal instead of reading as new every time.
-        baseline, _ = _build_amendment(
-            root_cause=esc.root_cause, summary=esc.summary, evidence=esc.detail,
-            options=esc.options, agent_role='', timestamp='',
-        )
-    return _framing_view(baseline) == _framing_view(candidate)
-
-
-def _has_framing(
-    *, root_cause: str, summary: str, evidence: str, options: list[str] | None,
-) -> bool:
-    """True when incoming framing carries anything an amendment could record.
-
-    THE one definition of "empty framing", read by every writer that must tell
-    a no-op apart from a write before it decides what to do: an empty amendment
-    carries no information and would still burn a ``_MAX_AMENDMENTS`` slot.
-    """
-    return bool(root_cause or summary or evidence or options)
-
-
-def _append_amendment_capped(
-    esc: Escalation, *, root_cause: str, summary: str, evidence: str,
-    options: list[str] | None, agent_role: str, caller: str,
-) -> tuple[bool, int]:
-    """Append one framing :class:`~escalation.models.Amendment` to *esc*, capped.
-
-    THE single home of the ``amendments`` append-and-trim policy, whichever
-    queue method carries the framing in: build the entry through
-    :func:`_build_amendment` (per-field elision), suppress it when
-    :func:`_is_repeat_framing`, count elided characters in
-    ``amendments_chars_elided``, and shed the OLDEST entries past
-    ``_MAX_AMENDMENTS`` into ``amendments_truncated``.  Every loss is a durable
-    structured fact on the record and a WARNING, never log-only.
-
-    Framing that fails :func:`_has_framing` records nothing.
-
-    Mutates *esc* in memory only.  The caller holds ``escalation_id_lock``, owns
-    the single ``_rewrite``, and decides whether to bump ``updated_at``, so the
-    append stays atomic with whatever else that caller writes.  The timestamp is
-    stamped HERE, so the write chokepoint owns the clock and no caller can
-    backdate an entry.  *caller* only prefixes the WARNING lines.
-
-    Returns ``(recorded, dropped)``: whether an entry was appended, and how many
-    oldest entries the cap shed.
-    """
-    if not _has_framing(
-        root_cause=root_cause, summary=summary, evidence=evidence, options=options,
-    ):
-        return False, 0
-    candidate, chars_elided = _build_amendment(
-        root_cause=root_cause, summary=summary, evidence=evidence,
-        options=options, agent_role=agent_role,
-        timestamp=datetime.now(UTC).isoformat(),
-    )
-    # Built BEFORE the repeat check, and the check reads the built entry: the
-    # stored form is what a later amendment will be compared against, so
-    # comparing anything else would let two entries the record cannot tell
-    # apart both be recorded.
-    if _is_repeat_framing(esc, candidate):
-        return False, 0
-    esc.amendments.append(candidate)
-    if chars_elided:
-        esc.amendments_chars_elided += chars_elided
-        logger.warning(
-            '%s: %s elided %d char(s) of incoming framing at the per-field '
-            "amendment caps (running total elided=%d); the record's own "
-            'framing is unaffected',
-            caller, esc.id, chars_elided, esc.amendments_chars_elided,
-        )
-    dropped = 0
-    if len(esc.amendments) > _MAX_AMENDMENTS:
-        dropped = len(esc.amendments) - _MAX_AMENDMENTS
-        del esc.amendments[:dropped]
-        esc.amendments_truncated += dropped
-        logger.warning(
-            '%s: %s shed %d oldest amendment(s) at the _MAX_AMENDMENTS=%d cap '
-            "(running total truncated=%d); the record's own original framing "
-            'is unaffected',
-            caller, esc.id, dropped, _MAX_AMENDMENTS, esc.amendments_truncated,
-        )
-    return True, dropped
-
-
-def amendment_room(esc: Escalation) -> int:
-    """How many more amendments *esc* takes before the cap sheds its oldest one."""
-    return max(0, _MAX_AMENDMENTS - len(esc.amendments))
-
-
-def iter_all_escalation_paths(escalations_dir: Path) -> Iterator[Path]:
-    """Yield all ``esc-*.json`` paths from *escalations_dir* and its archive subtree.
-
-    Two-tier scan with root precedence (mirrors the convention in
-    ``EscalationQueue.get_by_task``):
-
-    1. Queue root — ``escalations_dir.glob('esc-*.json')`` is iterated first.
-       Each yielded path's stem is added to ``seen``.
-    2. Archive subtree — ``escalations_dir/archive/`` (``archive.ARCHIVE_SUBDIR``)
-       is scanned with ``rglob('esc-*.json')``.  Paths whose stem is already in
-       ``seen`` (i.e. a root copy was found) are skipped so the root copy wins
-       on id collisions.  Stems are added to ``seen`` as they are yielded so
-       archive-only multi-date duplicates (same id under two dated subdirs) are
-       also deduplicated.
-
-    If *escalations_dir* does not exist or is not a directory, the iterator
-    yields nothing without raising an exception.  This matches the
-    dashboard's read-only usage: a missing or misconfigured path produces an
-    empty result rather than a hard failure.
-
-    Primary caller: ``dashboard.data.performance._load_escalations`` — bulk
-    read of all escalation files for performance aggregation.
-    """
-    escalations_dir = Path(escalations_dir)
-    if not escalations_dir.is_dir():
-        return
-
-    seen: set[str] = set()
-
-    # Tier 1: queue root
-    for path in escalations_dir.glob('esc-*.json'):
-        seen.add(path.stem)
-        yield path
-
-    # Tier 2: archive subtree (root wins on id collisions)
-    archive_root = escalations_dir / archive.ARCHIVE_SUBDIR
-    if archive_root.exists():
-        for path in archive_root.rglob('esc-*.json'):
-            if path.stem not in seen:
-                seen.add(path.stem)
-                yield path
-
-
-#: Parse-failure exceptions caught by ``queue.py``'s scan sites.  Deliberately
-#: NOT widened to bare ``ValueError``: a validation ``ValueError`` raised by
-#: ``Escalation.from_json`` must still surface to a queue caller.  ``sweep.py``
-#: catches the wider tuple and passes its own; see ``read_escalation_for_scan``.
-_SCAN_PARSE_ERRORS: tuple[type[BaseException], ...] = (json.JSONDecodeError, KeyError, TypeError)
-
-
-def read_escalation_for_scan(
-    path: Path, *, context: str,
-    parse_errors: tuple[type[BaseException], ...] = _SCAN_PARSE_ERRORS,
-) -> tuple[Escalation | None, str]:
-    """Read and parse one escalation file during an unlocked directory scan.
-
-    Returns ``(esc, 'ok')`` on success, or ``(None, reason)`` on failure.
-
-    THE TRI-STATE IS THE POINT.  Every unlocked ``glob``-then-read scan
-    snapshots a directory listing and then reads the files one at a time
-    holding NO lock, so a concurrent ``resolve()`` or archive sweep can
-    ``os.replace`` any of them out from under the read.  Swallowing that with
-    a blanket ``except OSError: continue`` would be the silent fail-soft this
-    repo's no-silent-fail-soft invariant forbids -- it would demote a real
-    permissions/EIO fault to the same treatment as a routine archival.  The
-    reason tag keeps the outcomes DISTINGUISHABLE at the call site, which is
-    also what lets ``sweep()`` count them into different report fields:
-
-    - ``'vanished'``   -- the file was relocated or pruned between the glob and
-      this read.  Logged at DEBUG, because it is EXPECTED concurrent
-      behaviour rather than corruption: the archive sweep and ``resolve()``
-      both move terminal records out of the queue root as a matter of course.
-      That severity is fully justified only for a ``status='pending'``
-      caller, where the record would have been filtered out anyway -- an
-      archived record is by definition no longer pending -- so warning would
-      only train operators to ignore the channel.  For an ARCHIVE-INCLUDING
-      scan, ``get_by_task`` globs the archive tier BEFORE the root read loop,
-      so a record relocated root -> ``archive/<date>/`` inside that window is
-      in NEITHER the snapshot taken for the archive tier NOR the still-live
-      root copy at read time.  Task 5118 closes that residual: such a caller
-      (``get_by_task`` with ``status != 'pending'`` -- e.g. ``server.py``'s
-      ``get_task_escalations`` when its caller passes no status, and
-      ``orchestrator.workflow``'s unfiltered ``get_by_task(self.task_id)``
-      sweeps) re-locates the id via a fresh ``_locate_path`` call and retries
-      the read once before giving up on it, so the listing recovers the
-      record instead of silently coming back short by one.  A
-      ``status='pending'`` caller does not get this recovery -- see above,
-      the record would be filtered out on status anyway.
-    - ``'unreadable'`` -- any OTHER ``OSError``: EACCES, EIO, fd exhaustion.
-      The file IS present and something is genuinely wrong.  Logged at
-      WARNING, in wording deliberately disjoint from the parse channel's so
-      an operator can tell an I/O fault from corrupt JSON at a glance.
-    - ``'unparsable'`` -- the file's CONTENT is not a valid escalation record:
-      either the bytes would not decode as UTF-8, or they decoded but did not
-      parse.  Logged at WARNING; operator-actionable, and the file is left
-      exactly where it was for them to look at.
-
-    HANDLER ORDER IS LOAD-BEARING, for one clause of the three.
-    ``FileNotFoundError`` subclasses ``OSError``, so an ``except OSError``
-    placed FIRST would swallow ENOENT and permanently merge the 'vanished' and
-    'unreadable' channels, silently demoting a real permissions/EIO fault to
-    the treatment a routine archival gets.  Do not "simplify" those two clauses
-    into one.  The ``parse_errors`` clause sits ahead of the broad
-    ``except OSError`` so that a content fault can never be misfiled as an I/O
-    fault even if some future caller passes a tuple containing an ``OSError``
-    subclass; for both tuples in use today the two families are disjoint, so
-    that placement is DEFENSIVE rather than a live hazard.
-
-    *context* names the calling scan (e.g. ``'queue.get_by_task'``) so a log
-    line identifies which scan hit the file.  *parse_errors* is a parameter,
-    not a constant, because ``queue.py`` and ``sweep.py`` deliberately catch
-    different parse tuples; hard-coding either would silently change the other
-    module's behaviour.
-
-    The read and the parse sit in SEPARATE ``try`` blocks so an I/O error can
-    never be misfiled as a parse failure or vice versa.
-
-    SCAN SITES, AND WHY THE OTHERS ARE NOT HERE.  Every read of an escalation
-    file in this package was audited when this helper was introduced; the
-    asymmetry below is deliberate, not an oversight.
-
-    FIXED -- the unlocked scans, all seven reads routed through this helper:
-    ``shadow_ruling.py::agreement_report`` (task 5374; the weekly shadow-ruling
-    count, which the watcher skill points at the LIVE ``data/escalations``
-    tree and which passes a WIDER ``parse_errors`` tuple than the default --
-    it adds ``ValueError`` so a truncated file's ``UnicodeDecodeError`` costs
-    one record rather than the whole measurement),
-    ``queue.py::EscalationQueue.get_by_task``,
-    ``queue.py::EscalationQueue.get_pending`` (which also backs
-    ``dismiss_all_pending``, so the startup L0 sweep inherits the fix),
-    ``queue.py::EscalationQueue.find_terminal_by_citation``,
-    ``sweep.py::reap_loose_archive_files``, and BOTH of ``sweep.py::sweep``'s
-    reads -- the root file, and the ARCHIVE copy its reconciliation branch
-    compares that file against.  The second one is not a glob-then-read but an
-    INDEX-then-read, and exposed for the same reason: ``_build_archive_index``
-    is an rglob snapshot taken before the loop, which a concurrent
-    ``archive.prune_archive`` invalidates wholesale by rmtree-ing a dated
-    subdir -- and ``run_startup_sweep`` runs prune as its own pass 3, so the
-    concurrent runner is a second orchestrator's startup sweep during a fleet
-    redeploy.
-
-    NOT THE WHOLE WINDOW, for sweep.py.  Guarding the READ leaves the MOVE
-    exposed: the record is read outside any lock and relocated a few lines
-    later, and ``os.replace``/``os.unlink`` raise ENOENT just as readily when a
-    concurrent ``resolve()`` gets there first.  That half is guarded in
-    sweep.py itself -- ``_source_vanished`` plus a ``FileNotFoundError`` catch
-    around each of the three movers -- rather than here, because it is not a
-    read at all.  Both halves feed the same ``SweepReport.skipped_vanished``.
-
-    NOT NEEDED -- protected by the LOCK rather than by exception handling.
-    The single-id read-modify-write methods in this module
-    (``add_members_to_l2``, ``stamp_triage``, ``attach_dedupe_child``,
-    ``patch_resolution_metadata``, ``note_suppressed_refile``) each open
-    ``escalation_id_lock`` BEFORE locating and reading the record, and BOTH
-    movers take that same per-id sidecar lock: ``queue.py::_archive_resolved``
-    is reached only from ``resolve()`` and ``submit_resolved()``, each inside
-    the lock, and ``sweep.py::_relocate_terminal`` locks around its move.
-    Relocation therefore cannot interleave with those reads for the same id,
-    and adding a catch there would imply a race that cannot occur.
-
-    ALREADY GUARDED elsewhere: ``watcher.py``'s two scan loops already catch
-    ``OSError`` (and ``UnicodeDecodeError`` in its text-read helper), so they
-    do not crash -- though they do so with no log at all.  That silence is a
-    separate, smaller concern, filed as a follow-up rather than widened into
-    this change.  Every cross-package consumer of ``iter_all_escalation_paths``
-    guards its own read already: ``dashboard.data.performance``
-    (``json.JSONDecodeError, OSError``), ``dashboard.data.escalation_analytics``,
-    ``orchestrator.digest`` and ``fused_memory.reconciliation.harness``
-    (``Exception``).
-
-    NOT ROUTED THROUGH THIS HELPER: ``EscalationQueue.get`` is
-    ``_locate_path``-then-read rather than glob-then-read.  Its blast radius
-    is the single record the caller asked about rather than a whole listing,
-    and the semantically correct repair is re-locate-and-retry -- the record
-    MOVED, it did not vanish -- which is a different shape from "skip and
-    continue".  Task 5118 implements exactly that repair directly in
-    ``get()`` (a bare ``FileNotFoundError`` catch around its own
-    locate-then-read sequence, retried once via a fresh ``_locate_path``)
-    rather than by routing through this tri-state helper, which exists for
-    glob-then-read listings and would need a different return shape to fit
-    a single-record caller.
-
-    DECODE FAULTS follow the caller's ``parse_errors``, by design and not by
-    accident.  ``UnicodeDecodeError`` from ``read_text`` on a truncated or
-    binary file subclasses ``ValueError`` and NOT ``OSError``, so it is raised
-    inside the read block and would escape a guard covering only
-    FileNotFoundError/OSError.  The ``except parse_errors`` clause there means
-    it is caught if and only if the caller's own tuple covers it, which
-    reproduces each module's pre-existing behaviour exactly: queue.py's
-    ``(JSONDecodeError, KeyError, TypeError)`` does not match it, so it still
-    propagates at ``get_by_task`` / ``get_pending`` /
-    ``find_terminal_by_citation``; sweep.py's tuple carries a bare
-    ``ValueError`` and does match it, so both sweep sites count it as
-    unparsable, warn once, and continue the pass.  Hard-coding
-    ``except UnicodeDecodeError`` instead would silently overturn the queue-side
-    half of that contract.
-    """
-    try:
-        text = path.read_text()
-    except FileNotFoundError:
-        logger.debug(
-            '%s: %s vanished mid-scan (archived or pruned concurrently); skipping',
-            context, path,
-        )
-        return None, 'vanished'
-    except parse_errors as e:
-        # A DECODE fault (non-UTF-8 / truncated / binary bytes) surfaces here
-        # rather than at from_json below, because read_text() decodes.  Gated
-        # on the caller's own tuple, never hard-coded to UnicodeDecodeError:
-        # that keeps the clause a no-op for queue.py's narrow tuple and a full
-        # restoration of sweep.py's wider one.  See the docstring.
-        logger.warning('%s: Failed to parse %s: %s', context, path, e)
-        return None, 'unparsable'
-    except OSError as e:
-        logger.warning('%s: failed to read %s: %s', context, path, e)
-        return None, 'unreadable'
-
-    try:
-        return Escalation.from_json(text), 'ok'
-    except parse_errors as e:
-        # Capitalised 'Failed to parse' is pinned by
-        # tests/test_queue.py::TestGetPendingParseFailure -- and the helper
-        # lives in queue.py so the logger name stays 'escalation.queue' for
-        # every caller, including sweep.py's.  That single logger name is why
-        # *context* is interpolated here as well as on the other two channels:
-        # sweep()'s and reap_loose_archive_files()' parse failures used to be
-        # distinguishable by their own wording on the 'escalation.sweep'
-        # logger, and without the prefix an operator could no longer tell which
-        # scan hit the file.
-        logger.warning('%s: Failed to parse %s: %s', context, path, e)
-        return None, 'unparsable'
+    parents: dict[str, set[str]] = {}
+    for record in records:
+        if record.level != 2 or record.status != 'pending':
+            continue
+        for member_id in record.members:
+            parents.setdefault(member_id, set()).add(record.id)
+    return {member_id: frozenset(ids) for member_id, ids in parents.items()}
 
 
 class EscalationQueue:
@@ -955,13 +549,19 @@ class EscalationQueue:
 
     Each escalation is a JSON file named {id}.json in the queue directory.
     Writes are atomic (tmp file + rename). Reads tolerate partial writes.
+    The read paths (``get`` / ``get_by_task`` / ``get_pending``) may run on
+    worker threads while writes run on the loop thread, which is why
+    iteration over the archive-listing memo is snapshot-based.
     """
 
     def __init__(self, queue_dir: Path):
         self.queue_dir = Path(queue_dir)
         self.queue_dir.mkdir(parents=True, exist_ok=True)
-        self._notify_callback: Callable[[Escalation], None] | None = None
-        self._resolve_callback: Callable[[Escalation], None] | None = None
+        self._notify_subscription: Subscription[Escalation] | None = None
+        self._resolve_subscription: Subscription[ResolutionEvent] | None = None
+        # Deliveries a closed loop refused; see dropped_callback_deliveries.
+        self._dropped_callback_deliveries = 0
+        self._dropped_lock = threading.Lock()
         # Archive listing cache (serves get()/_locate_path).
         # None = not yet built; dict = {dated-subdir-name: set-of-esc-id-stems}.
         # Lazy-built on first archive lookup; incrementally updated in _archive_resolved.
@@ -973,12 +573,63 @@ class EscalationQueue:
         # and hard-capped at _ARCHIVE_NEGATIVE_CACHE_MAX_SIZE.  See
         # _locate_path / _cache_archive_negative for the full rationale.
         self._archive_negative_cache: set[str] = set()
+        self._landing_index = landing_index_for(self.queue_dir)
 
-    def set_notify_callback(self, callback: Callable[[Escalation], None]) -> None:
-        self._notify_callback = callback
+    def set_notify_callback(
+        self, callback: Callable[[Escalation], None], *,
+        deliver_on: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Register the callback fired for a newly submitted or refreshed pending record.
 
-    def set_resolve_callback(self, callback: Callable[[Escalation], None]) -> None:
-        self._resolve_callback = callback
+        Delivery follows ``escalation/src/escalation/callback_delivery.py``:
+        without *deliver_on* the callback runs inline on the firing thread;
+        with it, the callback runs on that loop, so a ``submit()`` called off
+        the loop returns before the callback runs.
+        """
+        self._notify_subscription = Subscription(callback, deliver_on)
+
+    def set_resolve_callback(
+        self, callback: Callable[[ResolutionEvent], None], *,
+        deliver_on: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Register the callback fired when a record is resolved, dismissed or parked.
+
+        The callback receives one ``models.ResolutionEvent`` per record, built
+        by ``escalation/src/escalation/resolution_events.py::resolution_event``:
+        a copy of the record, plus the action its ruling record (itself, or the
+        cascade parent that closed or holds it) issued.
+
+        Delivery follows ``escalation/src/escalation/callback_delivery.py``:
+        without *deliver_on* the callback runs inline on the firing thread;
+        with it, the callback runs on that loop, so ``resolve()``, ``park()``
+        and ``submit_resolved()`` called off the loop return before the
+        callback runs.  An L2 and its cascade members still arrive in firing
+        order.
+        """
+        self._resolve_subscription = Subscription(callback, deliver_on)
+
+    @property
+    def dropped_callback_deliveries(self) -> int:
+        """How many callback deliveries a closed ``deliver_on`` loop refused."""
+        return self._dropped_callback_deliveries
+
+    def _deliver(
+        self, subscription: Subscription[_Payload] | None, payload: _Payload, *, record_id: str,
+    ) -> None:
+        """Deliver *payload*, about *record_id*, to *subscription*, if registered; count a dropped delivery."""
+        if subscription is None:
+            return
+        if not deliver(subscription, payload, record_id=record_id):
+            with self._dropped_lock:
+                self._dropped_callback_deliveries += 1
+
+    def _deliver_resolution(self, record: Escalation, *, parent: Escalation | None = None) -> None:
+        """Deliver *record*'s ``ResolutionEvent``, ruled by *parent* if given; build none with no callback registered."""
+        if self._resolve_subscription is None:
+            return
+        self._deliver(
+            self._resolve_subscription, resolution_event(record, parent=parent), record_id=record.id,
+        )
 
     def _scan_archive_listing(self) -> dict[str, set[str]]:
         """Build the archive listing from a single rglob scan.
@@ -987,7 +638,7 @@ class EscalationQueue:
         of esc-id stems (e.g. {'esc-1-1', 'esc-1-2'}) for all files under the
         archive root.  Returns an empty dict when the archive root does not exist.
         """
-        archive_root = self.queue_dir / archive.ARCHIVE_SUBDIR
+        archive_root = self.queue_dir / escalation_layout.ARCHIVE_SUBDIR
         listing: dict[str, set[str]] = {}
         if archive_root.exists():
             for path in archive_root.rglob('esc-*.json'):
@@ -1005,48 +656,36 @@ class EscalationQueue:
 
         Returns an empty iterator when the archive root does not exist, avoiding
         a spurious ``rglob`` call on a missing directory.  Centralising the
-        existence-check + rglob here means get() and get_by_task() both
-        benefit from any future caching or indexing added in one place.
+        existence-check + rglob here means its callers (``_locate_path``'s
+        re-probe, ``newest_terminal_by_task``, ``_recover_seq_from_disk``)
+        benefit from any future caching added in one place; get_by_task's
+        archive tier does not call it, reading through the landing index.
         Note: make_id() uses this only via ``_recover_seq_from_disk`` — i.e.
         when its counter file is absent or unparseable, which includes a
         brand-new task_id's first mint — never while the counter is intact;
         the counter remains authoritative in steady state.
         """
-        archive_root = self.queue_dir / archive.ARCHIVE_SUBDIR
+        archive_root = self.queue_dir / escalation_layout.ARCHIVE_SUBDIR
         if archive_root.exists():
             yield from archive_root.rglob(pattern)
 
     def submit(self, escalation: Escalation) -> str:
-        """Atomic write: {id}.tmp -> rename to {id}.json.
+        """Write *escalation* as a new pending record, notify, and return its id.
 
-        The write is serialized per-id by ``escalation_id_lock`` to prevent a
-        concurrent same-id submit from clobbering an in-progress RMW mutator
-        (add_members_to_l2, attach_dedupe_child, resolve).  The notify callback
-        fires OUTSIDE the lock so a callback that re-enters the queue for the
+        The write is atomic (``{id}.tmp`` renamed to ``{id}.json``), fsync'd
+        before return like the seq counter that names it, and serialized per id
+        by ``escalation_id_lock`` (``_write_created``).  The notify callback
+        fires outside the lock, so a callback that re-enters the queue for the
         same id does not deadlock.
 
-        Durability contract: the pending record is written with
-        ``durable=True`` — fsync-flushed (temp-file fd, then the containing
-        directory fd) before this call returns — so it is at least as
-        crash-durable as the per-task seq counter that names it
-        (``_write_seq_counter``, also durable=True). This closes the window
-        in which a machine-level crash / power-loss / storage fault (e.g.
-        during a merge-triggered service restart) could drop a just-filed
-        born-at-L2 gate escalation while its durable seq counter and the
-        orchestrator's ``gate_escalated_at`` stamp survived.
+        An id that does not start with ``esc-{task_id}-`` is legal and lands
+        unchanged; an INFO line records both values (see ``make_id``).
 
-        Divergence guard: when ``escalation.id`` does not start with
-        ``f'esc-{escalation.task_id}-'`` an INFO line records both values.  This
-        is OBSERVABILITY ONLY — it never rejects and never raises.  ``make_id``'s
-        argument is an id-namespace KEY rather than a task_id and five
-        production sites diverge deliberately, so a divergent submit is correct
-        and must land unchanged; the line exists only so the divergence is
-        visible where it is created.  See ``make_id`` for the full contract.
-
-        An unregistered ``escalation.category`` raises
-        ``UnregisteredEscalationCategory`` before anything is written (see
-        ``escalation.categories``).  A ``note_to_file`` record raises
-        ``ValueError`` before anything is written: it is never pending.
+        Raises:
+            UnregisteredEscalationCategory: an unregistered
+                ``escalation.category``, before anything is written.
+            ValueError: a ``note_to_file`` record, before anything is written;
+                it is never pending.
         """
         require_registered_category(escalation.category)
         if escalation.note_to_file:
@@ -1055,8 +694,7 @@ class EscalationQueue:
                 'is filed resolved via submit_resolved and is never pending; '
                 'submit() refused it'
             )
-        with escalation_id_lock(self.queue_dir, escalation.id):
-            self._atomic_write(escalation.id, escalation.to_json(), durable=True)
+        self._write_created(escalation)
         logger.info(f'Escalation submitted: {escalation.id} [{escalation.severity}]')
         # OBSERVABILITY ONLY — never rejects, never raises.  `make_id`'s argument
         # is an id-NAMESPACE key, not a task_id, and five production sites
@@ -1084,65 +722,35 @@ class EscalationQueue:
                 escalation.id, escalation.task_id,
             )
 
-        if self._notify_callback:
-            try:
-                self._notify_callback(escalation)
-            except Exception as e:
-                logger.warning(f'Notify callback failed for {escalation.id}: {e}')
-
+        self._deliver(self._notify_subscription, escalation, record_id=escalation.id)
         return escalation.id
 
     def _locate_path(self, escalation_id: str) -> Path | None:
-        """Return the on-disk path for *escalation_id*, or None if not found.
+        """Return the on-disk path for *escalation_id*, or None if it is in neither tier.
 
-        Lookup order:
-        1. ``queue_dir/{escalation_id}.json`` (queue root).
-        2. Archive subtree (``archive/YYYY-MM-DD/{escalation_id}.json``), resolved
-           via the memoised per-subdir listing:
-           - If exactly one candidate: return it.
-           - If multiple candidates (multi-date duplicates): emit a WARNING naming the id
-             and return the newest by ``parent.name`` lexicographic order
-             (YYYY-MM-DD sorts lexicographically == chronologically; non-date names fall back
-             to ``''`` and are treated as oldest).
-        3. Cross-process staleness fallback: when the memoised listing yields NO
-           candidates, the memo may simply predate another ``EscalationQueue``
-           instance (e.g. a long-lived escalation-server process) archiving this
-           id — a memo miss is therefore not authoritative on its own.  A single
-           TARGETED archive re-probe (``_iter_archive_paths``) is performed
-           before concluding the id is genuinely absent (unless the id is
-           already negative-cached — see below).  A re-probe HIT is folded
-           into the memoised listing (mirroring the incremental update in
-           ``_archive_resolved``) so a subsequent lookup for the same
-           archived-elsewhere id is a cache hit — bounding the re-probe to at
-           most one targeted rglob per id per instance lifetime FOR IDS THAT
-           EVENTUALLY RESOLVE TO AN ARCHIVED FILE.
+        1. The queue root, ``queue_dir/{escalation_id}.json``.
+        2. The archive, through the memoised per-dated-subdir listing.  Several
+           dated copies log a WARNING, and the newest ``YYYY-MM-DD`` parent wins
+           (a non-date parent name sorts oldest).
+        3. On a listing miss, one targeted archive re-probe, because the memo
+           can predate another instance's archival.  A hit is folded into the
+           memo.  A miss is negative-cached (``_cache_archive_negative``) and
+           not re-probed until this instance's next self-archival or the
+           ``_ARCHIVE_NEGATIVE_CACHE_MAX_SIZE`` reset.
 
-        Negative caching (genuinely-absent ids): a re-probe MISS is recorded
-        in ``self._archive_negative_cache`` (see ``_cache_archive_negative``)
-        so a repeatedly-polled nonexistent id (a typo, a stale client
-        reference, an already-swept id) does not re-trigger a full archive
-        rglob on *every* call — this is the path a polling client or a bad
-        id amplifies into repeated full-archive scans if left uncached. This
-        trades a bounded staleness window (an id negative-cached here that
-        some OTHER instance archives afterward will not be found by THIS
-        instance until the cache next clears) for that protection: the cache
-        is cleared wholesale on this instance's next self-archival
-        (``_archive_resolved``) and hard-capped at
-        ``_ARCHIVE_NEGATIVE_CACHE_MAX_SIZE``.
-
-        Shared by ``get()`` and ``patch_resolution_metadata()`` so that the archive
-        fallback and newest-by-date selection logic live in exactly one place.
+        Shared by ``get()`` and the terminal tier of ``_mutate()``; the pending
+        tier deliberately does not call it.
         """
         path = self.queue_dir / f'{escalation_id}.json'
         if path.exists():
             return path
         # Fall back to archive using the memoised per-subdir listing.
         # Reconstruct candidate paths from the listing without re-rglob-ing.
-        archive_root = self.queue_dir / archive.ARCHIVE_SUBDIR
+        archive_root = self.queue_dir / escalation_layout.ARCHIVE_SUBDIR
         listing = self._get_archive_listing()
         candidates = [
             archive_root / subdir / f'{escalation_id}.json'
-            for subdir, stems in listing.items()
+            for subdir, stems in list(listing.items())
             if escalation_id in stems
             and (archive_root / subdir / f'{escalation_id}.json').exists()
         ]
@@ -1216,44 +824,16 @@ class EscalationQueue:
         self._archive_negative_cache.add(escalation_id)
 
     def get(self, escalation_id: str) -> Escalation | None:
-        """Read a single escalation by ID.
+        """Read one escalation by id, from the queue root or else the archive.
 
-        Falls back to the archive directory when the file is not in the
-        queue root (i.e. the escalation has been resolved and archived).
-
-        The archive fallback uses a memoised per-dated-subdir listing
-        (_archive_listing) so that repeated get() calls for archived ids
-        scan the archive at most once per instance lifetime.  The listing
-        is lazily built on the first archive miss and incrementally updated
-        by _archive_resolved() when this instance archives a new escalation.
-
-        Cross-process freshness: an escalation resolved+archived by another
-        EscalationQueue instance (e.g. a concurrent process) after this
-        instance's listing was built is still found — a memo miss triggers a
-        single targeted archive re-probe in _locate_path (see its docstring)
-        rather than being treated as authoritative absence.  This closes the
-        window that previously made a just-archived-elsewhere escalation
-        appear to vanish from a long-lived instance (e.g. the escalation
-        server) until it happened to archive something itself.  A genuinely
-        nonexistent id is negative-cached after its first re-probe miss (see
-        _locate_path / _cache_archive_negative) — repeated get() calls for
-        that same nonexistent id do not re-scan the archive, at the cost of
-        a bounded staleness window that clears on this instance's next
-        self-archival.
-
-        TOCTOU retry (task 5118): ``_locate_path`` and ``read_text`` are two
-        separate filesystem operations with no lock held across them, so the
-        archive sweep (or a concurrent ``resolve()``) can relocate the record
-        in between -- ``_locate_path`` can return a path that is gone by the
-        time it is read.  That is a MOVE, not a vanish, so a single retry
-        re-locates (a fresh ``_locate_path`` call, which finds the record at
-        its new location via the archive fallback/re-probe logic above) and
-        re-reads before concluding the id is genuinely absent, rather than
-        raising ``FileNotFoundError`` or silently returning ``None`` on the
-        first miss.  This is the per-record case ``read_escalation_for_scan``'s
-        docstring named "EXPLICITLY OUT OF SCOPE" for that helper (this
-        method's blast radius is one record, not a whole listing); it is
-        handled here instead, with the same re-locate-and-retry shape.
+        Locates the record with ``_locate_path`` (root first, then the newest
+        archive copy, behind its re-probe and negative cache) and reads it
+        holding no lock.  A ``FileNotFoundError`` between locate and read means
+        the record moved, so ``get`` re-locates and retries the read once.
+        Returns None when the id is in neither tier, is gone after the retry,
+        or does not parse (``_parse_record`` logs a WARNING).  Any other
+        ``OSError`` from the read, or a ``UnicodeDecodeError`` decoding it,
+        propagates.
         """
         for attempt in range(2):
             path = self._locate_path(escalation_id)
@@ -1274,182 +854,184 @@ class EscalationQueue:
                     'treating as genuinely absent'
                 )
                 return None
-            try:
-                return Escalation.from_json(text)
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f'Failed to parse escalation {escalation_id}: {e}')
-                return None
+            return _parse_record(escalation_id, text)
         return None  # pragma: no cover - loop always returns within 2 attempts
 
     def get_by_task(
         self, task_id: str, status: str | None = None, level: int | None = None,
         agent_role: str | None = None,
     ) -> list[Escalation]:
-        """Scan dir for escalations matching a task ID.
+        """Return *task_id*'s records that pass the status / level / agent_role filters.
 
-        Two-tier scan:
-        - status == 'pending': scan queue root only (fast path, skips archive).
-        - status is None or another value: scan queue root PLUS archive/**/ to
-          include resolved/dismissed escalations that have been moved out.
+        - Root tier: every ``esc-*.json`` in the queue root, read tolerantly
+          and matched on the STORED task_id, never the filename.  With
+          ``status == 'pending'`` the read stops here: the root is the ground
+          truth for open records, whichever writer wrote them.
+        - Archive tier: the ids in the task's landing index that the root tier
+          did not answer, tombstoned ids skipped, each read through
+          :meth:`get` (which retries a record moved mid-read, so a root record
+          archived during the scan is still listed).  An unreadable record is
+          a WARNING and is skipped.  ``get()``'s archive listing is built once
+          per instance (one filename walk of the archive, no parse), so only an
+          instance's first archive-tier read walks the archive; a caller that
+          builds a fresh EscalationQueue per call pays that walk every time.
 
-        ``agent_role``, when given, restricts results to escalations filed by
-        that exact agent_role (None = no filter, full backward compatibility).
-        Applied in the same pass as status/level, BEFORE dedup/seen bookkeeping.
-
-        Deduplication: if the same escalation id appears in both the queue root
-        and the archive (e.g. crash mid-resolve), only the first occurrence that
-        passes all filters is returned and a DEBUG message is logged for any
-        later same-id path that also passes.  Filters (task_id / status / level)
-        are applied BEFORE adding to ``seen``, so a copy that fails its own
-        filter never shadows a matching copy in the other tier.  Iteration order
-        is queue root first, archive second, so the queue_dir copy wins when
-        both copies pass the filter.
-
-        Pre-scan warning: before applying any filter, if the same escalation id
-        appears in BOTH the queue_dir root AND the archive subtree, a single
-        WARNING is logged regardless of which (if any) copies pass the caller's
-        filter.  Note: the pre-scan covers only the paths that are actually
-        scanned — when ``status == 'pending'`` the archive is skipped entirely,
-        so a cross-tier duplicate is invisible to the pre-scan in that mode.
-
-        Mid-scan relocation recovery (task 5118): the path list above is a
-        snapshot; nothing holds a lock while the read loop below runs it, so
-        the archive sweep can relocate a record between the snapshot and its
-        read.  ``read_escalation_for_scan`` reports that as ``'vanished'``
-        rather than raising.  For an archive-including scan (``status !=
-        'pending'``) that is recoverable — the record MOVED, it did not
-        vanish — so the read loop re-locates it via a fresh ``_locate_path``
-        call and retries the read once before dropping it, instead of
-        silently returning a listing that is short by one.  For
-        ``status == 'pending'`` no recovery is attempted: the archive is
-        skipped by design there, and a record relocated out of the root is by
-        definition no longer pending, so recovering it would only add
-        archive I/O to the fast path for a record the filter would discard
-        anyway.
-
-        Recovery is further gated to a ``'vanished'`` path whose parent is
-        the queue ROOT (the same root/archive tier test the pre-scan above
-        already makes).  An archive-tier path going ``'vanished'`` is
-        overwhelmingly ``archive.prune_archive`` rmtree-ing its whole dated
-        subdir wholesale — a genuine deletion recovery cannot help with, not
-        the root -> archive move this recovery targets — and re-locating it
-        anyway would cost a full targeted archive rglob (the archive is
-        shared across every project) plus a negative-cache write for an id
-        that is genuinely gone.  This deliberately leaves a second,
-        archive-to-archive relocation (e.g. a re-date) unrecovered.
+        A root copy answers for its id, as in ``get()``.
         """
-        # Build the candidate path list.
-        paths: list[Path] = list(self.queue_dir.glob('esc-*.json'))
-        if status != 'pending':
-            paths.extend(self._iter_archive_paths('esc-*.json'))
+        index_read = None if status == 'pending' else self._read_task_index(task_id)
+        return self._records_for_task(
+            task_id, index_read, status=status, level=level, agent_role=agent_role,
+        )
 
-        # Pre-scan: detect ids that span both queue_dir root and archive subtree.
-        # Uses filename stems only (no JSON parsing) to avoid extra I/O.
-        #
-        # Tier-membership: classify each path by comparing its parent directory
-        # to self.queue_dir.  Files written by queue_dir.glob('esc-*.json') are
-        # non-recursive, so their parent IS self.queue_dir (root tier).  Files
-        # from _iter_archive_paths come from archive_root.rglob(...) and land
-        # inside a dated subdir (e.g. archive/2025-06-15/); their parent is that
-        # date dir, NOT self.queue_dir (archive tier).
-        #
-        # A single id can legitimately appear multiple times within the archive
-        # tier (the same stem in two different dated subdirs after a requeue or
-        # backup-restore).  That situation is handled by get()'s newest-by-date
-        # selection (queue.py:102-117) and is NOT a cross-tier inconsistency.
-        # We warn only when an id has members in BOTH tiers — that signals a
-        # crash-mid-resolve or backup-restore scenario requiring reconciliation.
-        id_to_paths: dict[str, list[Path]] = {}
-        for path in paths:
-            id_to_paths.setdefault(path.stem, []).append(path)
-        for esc_id, esc_paths in id_to_paths.items():
-            has_root = any(p.parent == self.queue_dir for p in esc_paths)
-            has_archive = any(p.parent != self.queue_dir for p in esc_paths)
-            if has_root and has_archive:
-                logger.warning(
-                    f'Escalation {esc_id!r} exists in both queue_dir and archive: '
-                    f'{[str(p) for p in esc_paths]}; reconciliation may be needed'
-                )
+    def get_task_history(self, task_id: str, *, level: int | None = None) -> TaskHistory:
+        """*task_id*'s default-read records and its pruned tombstones, both filtered by *level*.
 
+        ``records`` is what ``get_by_task(task_id, level=level)`` returns.  A
+        tombstone is filtered on its own level, and one whose id is a live
+        record is not reported pruned.  Records pruned before the landing index
+        began left no tombstone, so they appear in neither field.
+        """
+        index_read = self._read_task_index(task_id)
+        records = self._records_for_task(
+            task_id, index_read, status=None, level=level, agent_role=None,
+        )
+        live = {esc.id for esc in records}
+        pruned = tuple(
+            t for t in index_read.tombstones
+            if t.id not in live and (level is None or t.level == level)
+        )
+        return TaskHistory(tuple(records), pruned)
+
+    def _read_task_index(self, task_id: str) -> TaskIndexRead:
+        """*task_id*'s landing-index lines; an unreadable index file is a WARNING and reads empty."""
+        try:
+            return self._landing_index.read(task_id)
+        except OSError as exc:
+            logger.warning(
+                'Failed to read the landing index of task %r: %s; '
+                'its archived records are omitted from this read', task_id, exc,
+            )
+            return TaskIndexRead((), ())
+
+    def _records_for_task(
+        self, task_id: str, index_read: TaskIndexRead | None, *,
+        status: str | None, level: int | None, agent_role: str | None,
+    ) -> list[Escalation]:
+        """The root tier, then (unless *index_read* is None) the index-located archive tier."""
+
+        def wanted(esc: Escalation) -> bool:
+            return (
+                esc.task_id == task_id
+                and (status is None or esc.status == status)
+                and (level is None or esc.level == level)
+                and (agent_role is None or esc.agent_role == agent_role)
+            )
+
+        # handled: the ids whose root file answered for them; seen: the ids
+        # already returned, so two files carrying one id count once.
+        handled: set[str] = set()
         seen: set[str] = set()
-        results = []
-        for path in paths:
-            # The glob above snapshotted the listing; nothing holds a lock over
-            # these reads, so a concurrent resolve()/sweep can relocate any of
-            # them mid-scan.  read_escalation_for_scan keeps that case (DEBUG)
-            # distinguishable from a genuinely faulty file (WARNING).
+        results: list[Escalation] = []
+        for path in self.queue_dir.glob('esc-*.json'):
             esc, reason = read_escalation_for_scan(path, context='queue.get_by_task')
-            if reason == 'vanished' and status != 'pending' and path.parent == self.queue_dir:
-                # Task 5118 (follow-up to task 5111's amendment 8): for an
-                # archive-including scan, a record relocated root -> archive
-                # inside this window landed in NEITHER the pre-scan archive
-                # glob above nor this still-a-hit read, so it would otherwise
-                # drop out of the listing silently.  It MOVED, it did not
-                # vanish -- re-locate it fresh and retry the read once before
-                # giving up on it.
-                #
-                # Gated to the ROOT tier (path.parent == self.queue_dir), the
-                # same root/archive test the pre-scan above already uses.
-                # An ARCHIVE-tier path going 'vanished' is overwhelmingly
-                # archive.prune_archive rmtree-ing its whole dated subdir --
-                # a genuine deletion this recovery cannot help with, not the
-                # root -> archive move it targets. Recovering it anyway would
-                # cost a full targeted rglob (archive.py's archive is shared
-                # across every project) plus a negative-cache write for an id
-                # that is genuinely gone. This deliberately leaves a second,
-                # archive-to-archive relocation (e.g. a re-date) unrecovered.
-                relocated = self._locate_path(path.stem)
-                if relocated is not None:
-                    esc, reason = read_escalation_for_scan(
-                        relocated, context='queue.get_by_task (re-glob after vanish)',
-                    )
-                    if reason == 'ok' and esc is not None:
-                        logger.debug(
-                            f'get_by_task: recovered {path.stem!r} via re-glob after '
-                            f'mid-scan relocation from {path} to {relocated}'
-                        )
-            # esc is None iff reason != 'ok'; the second clause narrows the
-            # type without relying on an assert (stripped under -O).
-            if reason != 'ok' or esc is None:
+            # A vanished root record moved or was pruned mid-scan; leaving it
+            # unhandled lets the archive tier find it where it went.
+            if reason != 'vanished':
+                handled.add(path.stem)
+            if reason == 'ok' and esc is not None and wanted(esc) and esc.id not in seen:
+                seen.add(esc.id)
+                results.append(esc)
+        if index_read is None:
+            return results
+        tombstoned = index_read.tombstoned_ids
+        for entry in index_read.entries:
+            if entry.id in handled or entry.id in seen or entry.id in tombstoned:
                 continue
-            if esc.task_id != task_id:
-                continue
-            if status is not None and esc.status != status:
-                continue
-            if level is not None and esc.level != level:
-                continue
-            if agent_role is not None and esc.agent_role != agent_role:
-                continue
-            if esc.id in seen:
-                logger.debug(
-                    f'Duplicate escalation id {esc.id!r} at {path}; '
-                    'skipping (pre-scan WARNING already logged; queue_dir copy takes precedence)'
-                )
-                continue
-            seen.add(esc.id)
-            results.append(esc)
+            esc = self._get_for_scan(entry.id)
+            if esc is not None and wanted(esc) and esc.id not in seen:
+                seen.add(esc.id)
+                results.append(esc)
         return results
 
-    def has_open_l1(self, task_id: str, *, category: str | None = None) -> bool:
-        """Return True when the task has at least one pending level-1 escalation.
+    def _get_for_scan(self, escalation_id: str) -> Escalation | None:
+        """:meth:`get`, with a read fault it would propagate turned into a WARNING and None."""
+        try:
+            return self.get(escalation_id)
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning(
+                'Failed to read indexed record %s: %s; skipping it', escalation_id, exc,
+            )
+            return None
+
+    def has_open(
+        self,
+        task_id: str,
+        *,
+        level: int | None,
+        category: str | None = None,
+        agent_role: str | None = None,
+        dedupe_fingerprint: str | None = None,
+    ) -> bool:
+        """True when *task_id* has a pending record at *level* (any level when None) passing the filters.
+
+        ``category``, when given, keeps only records of that category (a
+        signature filter, task 2757: a new root cause is not suppressed by an
+        unrelated open record), and must be a registered
+        ``escalation.categories.EscalationCategory`` or this raises
+        ``UnregisteredEscalationCategory``.  ``agent_role`` and
+        ``dedupe_fingerprint`` keep only records carrying exactly that value.
+        Every pending record counts whatever its severity.
+        """
+        return bool(self.find_open(
+            task_id, level=level, category=category, agent_role=agent_role,
+            dedupe_fingerprint=dedupe_fingerprint,
+        ))
+
+    def find_open(
+        self,
+        task_id: str,
+        *,
+        level: int | None,
+        category: str | None = None,
+        agent_role: str | None = None,
+        dedupe_fingerprint: str | None = None,
+    ) -> list[Escalation]:
+        """The pending records :meth:`has_open` answers on, oldest first (timestamp, then id)."""
+        if category is not None:
+            require_registered_category(category)
+        open_records = self.get_by_task(
+            task_id, status='pending', level=level, agent_role=agent_role,
+        )
+        return sorted(
+            (
+                esc for esc in open_records
+                if (category is None or esc.category == category)
+                and (dedupe_fingerprint is None or esc.dedupe_fingerprint == dedupe_fingerprint)
+            ),
+            key=lambda esc: (esc.timestamp, esc.id),
+        )
+
+    def has_open_l1(
+        self,
+        task_id: str,
+        *,
+        category: str | None = None,
+        dedupe_fingerprint: str | None = None,
+    ) -> bool:
+        """:meth:`has_open` at level 1; S1 ω deletes this forward.
 
         Level-1 is the handed-to-human tier: the presence of one signals that
         the workflow must not auto-requeue the task — a human will unblock.
-
-        ``category``, when given, restricts the check to open L1s whose
-        ``.category`` matches — a signature filter (task 2757).  This lets a NEW
-        root cause (a different failure category) escape being silently
-        suppressed by an UNRELATED open L1.  Default None preserves the exact
-        prior behavior (any pending L1 counts).  A non-None ``category`` outside
-        ``escalation.categories.EscalationCategory`` raises
-        ``UnregisteredEscalationCategory``.
+        This counts EVERY pending L1 whatever its severity; the workflow's
+        hand-off gates instead admit an open L1 only when
+        ``escalation.pins.is_queue_handoff`` calls it a hand-off, so an info
+        L1 never holds a task there.  ``dedupe_fingerprint``'s first caller is
+        ``fused-memory/scripts/memory_eval_runner.py``, which files many
+        fingerprints under one synthetic task id.
         """
-        if category is not None:
-            require_registered_category(category)
-        open_l1s = self.get_by_task(task_id, status='pending', level=1)
-        if category is not None:
-            open_l1s = [esc for esc in open_l1s if esc.category == category]
-        return bool(open_l1s)
+        return self.has_open(
+            task_id, level=1, category=category, dedupe_fingerprint=dedupe_fingerprint,
+        )
 
     def dismiss_if_covered(self, esc: Escalation, *, resolver: str) -> list[str]:
         """Dismiss *esc* when an open L1 of its category covers its task.
@@ -1516,13 +1098,34 @@ class EscalationQueue:
         ``find_dedupe_parent`` falsy-key convention.  An absent identity is not
         an identity, and suppressing on one would collapse unrelated findings.
 
+        The scan itself, and why it is targeted, is ``newest_terminal_by_task``.
+
+        A *category* outside ``escalation.categories.EscalationCategory`` raises
+        ``UnregisteredEscalationCategory``.
+        """
+        require_registered_category(category)
+        if not citation_sha:
+            return None
+        return self.newest_terminal_by_task(
+            task_id, category, lambda esc: esc.citation_sha == citation_sha,
+        )
+
+    def newest_terminal_by_task(
+        self, task_id: str, category: str, matches: Callable[[Escalation], bool],
+    ) -> Escalation | None:
+        """Newest TERMINAL record of *task_id* and *category* that *matches* accepts, or None.
+
+        A PURE READ.  Terminal means ``resolved`` or ``dismissed``; a pending
+        record is never returned, whatever *matches* says.  The caller states
+        only its own identity rule in *matches*; newest is by ``resolved_at``.
+
         Cost — why the TARGETED per-task glob (``esc-{task_id}-*.json`` over
         the queue root plus ``_iter_archive_paths``, the shape
         ``_recover_seq_from_disk`` already uses) rather than
-        ``get_by_task``'s full-archive ``esc-*.json`` rglob: this runs on the
-        REJECT path, which is exactly the path that recurs every tick in the
-        storm case being fixed, over an archive shared across 7+ projects.  An
-        O(whole-archive) parse per tick would be the wrong bound.
+        ``get_by_task``'s full-archive ``esc-*.json`` rglob: callers run it on
+        paths that recur every tick or cycle in the storm case they suppress,
+        over an archive shared across 7+ projects.  An O(whole-archive) parse
+        per tick would be the wrong bound.
 
         The ``.json`` suffix is load-bearing for the same three reasons
         ``_recover_seq_from_disk`` lists: it excludes the
@@ -1536,8 +1139,6 @@ class EscalationQueue:
         ``UnregisteredEscalationCategory``.
         """
         require_registered_category(category)
-        if not citation_sha:
-            return None
 
         pattern = f'esc-{task_id}-*.json'
         newest: Escalation | None = None
@@ -1546,7 +1147,7 @@ class EscalationQueue:
             self.queue_dir.glob(pattern), self._iter_archive_paths(pattern),
         ):
             esc, reason = read_escalation_for_scan(
-                path, context='queue.find_terminal_by_citation',
+                path, context='queue.newest_terminal_by_task',
             )
             if reason != 'ok' or esc is None:
                 continue
@@ -1555,16 +1156,14 @@ class EscalationQueue:
                 continue
             if esc.category != category:
                 continue
-            if esc.citation_sha != citation_sha:
-                continue
-            if esc.status not in ('resolved', 'dismissed'):
+            if esc.status not in ('resolved', 'dismissed') or not matches(esc):
                 continue
             # Malformed stamps sort OLDEST (never dropped, never displacing a
             # well-formed newer match) and are logged loudly, not swallowed.
             ts, _ = parse_timestamp_or_warn(
                 esc.resolved_at,
                 fallback=datetime.min.replace(tzinfo=UTC),
-                context='queue.find_terminal_by_citation',
+                context='queue.newest_terminal_by_task',
             )
             # Strictly-newer displaces, so a TIE keeps the incumbent — and the
             # queue root is scanned first, matching get_by_task's "queue_dir
@@ -1604,13 +1203,34 @@ class EscalationQueue:
             grouped.setdefault(esc.task_id, []).append(esc)
         return grouped
 
+    def pending_l2_parents(self, member_ids: Iterable[str]) -> dict[str, frozenset[str]]:
+        """``index_pending_l2_parents`` over one pending scan, for *member_ids* only.
+
+        A requested id with no pending parent is absent from the result.
+        """
+        index = index_pending_l2_parents(self.get_pending())
+        return {
+            member_id: index[member_id]
+            for member_id in dict.fromkeys(member_ids)
+            if member_id in index
+        }
+
     def resolve(
         self, escalation_id: str, resolution: str, dismiss: bool = False,
         *, resolved_by: str | None = None, resolution_turns: int | None = None,
         resolution_class: str | None = None,
         granted_files: list[str] | None = None,
         resolution_action: str | None = None,
+        recut: bool = False,
         outcome: ResolveOutcome | None = None,
+        ruled_by_human: bool | None = None,
+        children: dict[str, dict] | None = None,
+        superseded_by: list[int] | None = None,
+        cascade_parent: Escalation | None = None,
+        duplicate_of: str | None = None,
+        resolved_via: CallerChannel | None = None,
+        resolver_detail: str | None = None,
+        guard: Callable[[Escalation], None] | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1624,10 +1244,52 @@ class EscalationQueue:
         ``resolution_action`` (task 6617): stamped onto the record when not
         ``None``, inside the locked critical section, so it lands atomically
         with the status flip — in the archived JSON and on the
-        ``_resolve_callback`` argument.  Never written on the already-terminal
-        path, and not propagated through the member cascade.  Legality is the
-        caller's job: ``escalation/action_effects.py::effect_for`` is the
-        authority ``escalation/server.py::resolve_issue`` consults first.
+        resolve callback's event.  Never written on the already-terminal
+        path, and not propagated through the member cascade: a member's event
+        carries its parent's action instead.  It is parsed
+        through ``models.parse_action`` before the lock (task 9687), so a value
+        outside ``ResolveAction`` raises ``UnknownEscalationValue`` and nothing
+        is written; the write boundary never persists an unparseable record.
+        Per-row legality stays the caller's: ``escalation/action_effects.py::effect_for``
+        is the authority ``escalation/server.py::resolve_issue`` consults first.
+
+        ``children`` / ``superseded_by`` (task 8145): an abandon's
+        cancel-with-children decisions, in their wire form, stamped like
+        ``granted_files`` when not ``None``: on the applied path only, never
+        on the already-terminal path, and not propagated through the member
+        cascade. The archived head is the record the harness's abandon reads
+        them from (plans/cancel-with-children-prd.md §4.12 step 3); shape
+        validation is the caller's, ``escalation/server.py::resolve_issue``.
+
+        ``recut`` (task 5516): qualifies a ``'restart'`` resolution — the next
+        dispatch re-cuts the task fresh off main.  Any other pairing
+        (``models.recut_action_conflict``) raises ``ValueError`` BEFORE the
+        lock, so nothing is persisted (INV-1).  Stamped beside
+        ``resolution_action`` on the applied path only; never on the
+        already-terminal path and not propagated through the member cascade —
+        a cascade member's event carries its parent's, as it does the action.
+
+        ``duplicate_of`` (S2 PRD C5): the id of the survivor this record
+        duplicates. A non-dismissing close or the record's own id
+        (``models.duplicate_of_conflict``), or a value that reads no record or
+        reads one under another id, an alias of this record included
+        (``models.duplicate_of_survivor_conflict``), raises
+        ``models.DuplicateOfRefused``, a ``ValueError``, BEFORE the lock, so
+        nothing is persisted (INV-1).
+        Stamped on the applied path only; never on the already-terminal path
+        and not propagated through the member cascade: a member is no
+        duplicate of the survivor.
+
+        ``resolved_via`` / ``resolver_detail`` (S2 PRD ε, C6, D11): the
+        escalation server passes its caller's channel and, for a human
+        identity, the caller's own ``resolved_by`` argument. On the applied
+        path both are written unconditionally, as ``cascade_parent_id`` is,
+        because they describe this close's call: a close that names no
+        channel (every in-process resolver) therefore clears a park's or a
+        promote's earlier stamp. The already-terminal path writes neither.
+        The member cascade passes this call's own ``resolved_via``, never the
+        head's stored one, so members inherit exactly what the call claimed
+        (OQ-8); ``resolver_detail`` stays on the head.
 
         ``resolution_class`` (plans/escalation-lifecycle-dashboard-prd.md Seam 1):
         an optional explicit ``'benign' | 'actionable'`` classification stamp,
@@ -1637,7 +1299,28 @@ class EscalationQueue:
         the caller's ``resolved_by`` (see ``escalation.classify.
         default_resolution_class_for_resolver``). A class the record cannot
         carry (``models.note_to_file_class_conflict``) raises ``ValueError``
-        inside the critical section before anything is written.
+        inside the critical section before anything is written. A record whose
+        level requires a class (``models.CLASS_REQUIRED_LEVELS``, level 2) closed
+        with neither an explicit class nor a non-null resolver default raises
+        ``models.ResolutionClassRequired`` there too, so the refusal writes nothing
+        (INV-1; plans/instruments-honesty-prd.md decision 8).
+
+        ``ruled_by_human`` (plans/instruments-honesty-prd.md decision 9): the
+        caller's assertion that a human ruled on this record, stamped beside
+        ``resolution_class`` on the applied path and forwarded through the
+        member cascade. The already-terminal path never moves the record's
+        flag: a captured late resolution records the assertion on its
+        ``late_resolutions`` entry, and an uncaptured call discards it with
+        its text.
+
+        ``guard`` (task 8477): called on the pending record as read under
+        ``escalation_id_lock``, before anything is written; any exception it
+        raises propagates, as ``ResolutionClassRequired`` does, leaving the
+        record and *outcome* untouched. It is never called on the
+        already-terminal path and not propagated through the member cascade.
+        It is opt-in, and its one caller is ``escalation/server.py::resolve_issue``,
+        which re-judges its identity gate there. The "Declared pins" argument
+        against raising below is about callers that never pass a guard.
 
         ``outcome`` (task 4495): an optional :class:`ResolveOutcome` dict filled
         in place with what this call DID — whether the resolution was actually
@@ -1646,24 +1329,22 @@ class EscalationQueue:
         return means the text took effect: the already-terminal branch below
         returns the STORED record unchanged.
 
-        Concurrency: the get → status-check → mutate → _atomic_write →
-        _archive_resolved critical section is serialized under
-        ``escalation_id_lock``.  Moving the idempotency status-check INSIDE
-        the lock ensures that two concurrent resolves for the same id
-        serialize and produce exactly one archive copy.
+        Concurrency: the close is a pending-tier mutation with
+        ``archive_after`` (:meth:`_mutate_pending`), so two concurrent resolves
+        for the same id serialize and produce exactly one archive copy.
 
         Already-terminal calls are a NON-LOSSY no-op (task 4495).  The record's
         ``status`` / ``resolution`` / ``resolved_at`` / ``resolved_by`` are never
         moved — downstream waiters have already consumed that terminal state —
         but when the stored close was an AUTOMATED sweep and the incoming call
         is a substantive human/agent resolution, the incoming text is appended to
-        ``late_resolutions`` and persisted IN PLACE at ``_locate_path``, inside
-        this same critical section so the capture is atomic with the
-        check-and-set it follows.  ``_is_late_resolution_worth_capturing`` is the
-        predicate, ``_capture_late_resolution`` the capture itself.
+        ``late_resolutions`` and persisted IN PLACE, root or archive, by a second,
+        terminal-tier mutation.  ``amendments.py::is_late_resolution_worth_capturing`` is the
+        predicate, ``_capture_late_resolution`` the capture itself.  A record
+        that vanishes between the two answers ``None``.
 
         Callbacks and cascade run AFTER releasing the lock:
-        - ``_resolve_callback`` fires after the lock is released, preventing
+        - The resolve callback fires after the lock is released, preventing
           re-entrant callback → resolve deadlocks.
         - The member cascade calls ``self.resolve(member_id, …)`` for each L1
           member; each cascaded call takes its OWN distinct sidecar lock
@@ -1671,10 +1352,17 @@ class EscalationQueue:
 
         Cascade: if the escalation is an L2 with a non-empty ``members`` list,
         after archiving the L2 each member id is resolved recursively with the
-        same *resolution* text.  The cascade uses
-        ``resolved_by='l2-cascade:{escalation_id}'`` so the audit trail
-        distinguishes direct resolves from cascades.  *dismiss* is propagated
-        so a dismissed L2 dismisses its members too.
+        same *resolution* text and the L2's own resolver.  The record field
+        ``cascade_parent_id``, never ``resolved_by``, is what distinguishes a
+        cascade close from a direct one.  *dismiss* is propagated so a
+        dismissed L2 dismisses its members too.
+
+        ``cascade_parent`` (S2 β2): the L2 record, as its own close wrote it,
+        whose cascade makes this close; passed only by the member cascade
+        below.  The applied path writes its id to ``cascade_parent_id``
+        unconditionally, so a direct close (``None``) clears a parent a park
+        left on a pending member: only a cascade-closed record names a parent.
+        The member's callback event is ruled by it (``resolution_event``).
 
         Cascade contract:
         - Recursion terminates because L1 members carry empty ``members`` lists.
@@ -1683,12 +1371,13 @@ class EscalationQueue:
         - ``resolve()`` is idempotent, so cascading to an already-resolved member
           is a safe no-op.
 
-        Ordering note (for ``_resolve_callback`` consumers):
-        ``_resolve_callback`` fires for the L2 **before** the cascade to member
-        L1s begins.  Consumers of the callback that inspect member state will see
-        members still pending at callback time; they should re-query member state
-        rather than assuming terminality.  This ordering is stable — do not rely
-        on members being resolved at the moment the L2 callback fires.
+        Ordering note (for resolve-callback consumers):
+        The L2's callback is DELIVERED before the cascade to member L1s begins,
+        but whether it RUNS before them depends on the subscription: inline
+        delivery runs it with every member still pending, while a ``deliver_on``
+        loop reached from another thread runs it later, usually after the whole
+        cascade has completed.  So members may or may not be terminal when the
+        L2 callback runs; re-query member state rather than assuming either.
 
         **Declared pins (task 4377): this method WARNS but never REFUSES.**
         Closing a record carrying ``pin_declared_by`` logs a WARNING naming the
@@ -1712,11 +1401,23 @@ class EscalationQueue:
         into an invisible one and potentially wedging a sentinel auto-clearing
         a record it filed itself.
         """
+        parsed_action = (
+            None if resolution_action is None
+            else parse_action(resolution_action, record_id=escalation_id)
+        )
         if resolution_class is not None and resolution_class not in RESOLUTION_CLASSES:
             raise ValueError(
                 f'invalid resolution_class {resolution_class!r}; '
                 f'expected one of {sorted(RESOLUTION_CLASSES)} or None'
             )
+        if (conflict := recut_action_conflict(parsed_action, recut)) is not None:
+            raise ValueError(conflict)
+        if (conflict := duplicate_of_conflict(escalation_id, duplicate_of, dismiss=dismiss)) is not None:
+            raise DuplicateOfRefused(conflict)
+        if duplicate_of is not None and (conflict := duplicate_of_survivor_conflict(
+            escalation_id, duplicate_of, self.get(duplicate_of),
+        )) is not None:
+            raise DuplicateOfRefused(f'{conflict} (store {self.queue_dir})')
 
         # Seed BEFORE the lock so the early returns below leave a complete dict
         # rather than a stale caller-supplied one (the add_members_to_l2
@@ -1726,56 +1427,58 @@ class EscalationQueue:
         if outcome is not None:
             outcome.update(blank_resolve_outcome())
 
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            esc = self.get(escalation_id)
-            if esc is None:
-                return None
-
-            if esc.status != 'pending':
-                if outcome is not None:
-                    outcome['prior_status'] = esc.status
-                    outcome['prior_resolved_by'] = esc.resolved_by
-                logger.info(
-                    f'Escalation {escalation_id} already {esc.status}; resolve() is a no-op'
-                )
-                # NON-LOSSY no-op (task 4495): the incoming text is refused, not
-                # DISCARDED.  See _is_late_resolution_worth_capturing for why the
-                # predicate is narrow, and _capture_late_resolution for what the
-                # capture does.  Both run inside escalation_id_lock, so the
-                # capture is atomic with the check-and-set it follows.
-                if _is_late_resolution_worth_capturing(esc, resolution, resolved_by):
-                    captured, corrected = self._capture_late_resolution(
-                        escalation_id, esc,
-                        resolution=resolution,
-                        resolved_by=resolved_by,
-                        dismiss=dismiss,
-                        resolution_class=resolution_class,
-                    )
-                    if captured and outcome is not None:
-                        outcome['late_resolution_captured'] = True
-                        outcome['resolution_class_corrected'] = corrected
-                return esc
-
-            stamped_class = _stamped_resolution_class(esc, resolution_class, resolved_by)
+        def apply(esc: Escalation) -> bool:
+            if guard is not None:
+                guard(esc)
+            esc.cascade_parent_id = cascade_parent.id if cascade_parent is not None else None
+            stamped_class = stamped_resolution_class(esc, resolution_class, resolved_by)
             if outcome is not None:
                 outcome['applied'] = True
                 outcome['prior_status'] = esc.status
-
-            esc.status = 'dismissed' if dismiss else 'resolved'
+            esc.status = EscalationStatus.DISMISSED if dismiss else EscalationStatus.RESOLVED
             esc.resolution = resolution
             esc.resolved_at = datetime.now(UTC).isoformat()
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
+            esc.resolved_via = resolved_via
+            esc.resolver_detail = resolver_detail
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             esc.resolution_class = stamped_class
+            if ruled_by_human is not None:
+                esc.ruled_by_human = ruled_by_human
             if granted_files is not None:
                 esc.granted_files = granted_files
-            if resolution_action is not None:
-                esc.resolution_action = resolution_action
+            if children is not None:
+                esc.children = children
+            if superseded_by is not None:
+                esc.superseded_by = superseded_by
+            if parsed_action is not None:
+                esc.resolution_action = parsed_action
+            if duplicate_of is not None:
+                esc.duplicate_of = duplicate_of
+            esc.recut = recut
+            return True
 
-            self._atomic_write(escalation_id, esc.to_json())
-            self._archive_resolved(escalation_id, esc.resolved_at)
+        result = self._mutate_pending(escalation_id, apply, archive_after=True)
+        if result.outcome in ('not_pending', 'not_in_root'):
+            # NON-LOSSY no-op (task 4495): the incoming text is refused, not
+            # DISCARDED.  See _capture_late_resolution.  A root miss is either
+            # archived or absent; only the capture's terminal tier tells which.
+            return self._capture_late_resolution(
+                escalation_id,
+                seen_terminal=result.outcome == 'not_pending',
+                resolution=resolution,
+                resolved_by=resolved_by,
+                dismiss=dismiss,
+                resolution_class=resolution_class,
+                ruled_by_human=ruled_by_human,
+                cascade_parent_id=cascade_parent.id if cascade_parent is not None else None,
+                outcome=outcome,
+            )
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None:
+            return None
 
         logger.info(f'Escalation {escalation_id} {esc.status}: {resolution[:100]}')
 
@@ -1791,24 +1494,22 @@ class EscalationQueue:
                 escalation_id, esc.status, ', '.join(esc.pin_declared_by), esc.pin_declared_reason,
             )
 
-        if self._resolve_callback:
-            try:
-                self._resolve_callback(esc)
-            except Exception as e:
-                logger.warning(f'Resolve callback failed for {escalation_id}: {e}')
+        self._deliver_resolution(esc, parent=cascade_parent)
 
         # Cascade to member L1s (L2 clusters only — L0/L1 have empty members).
         # Recursion is bounded: L1 members carry empty members[], so no deeper nesting.
         if esc.members:
-            cascade_resolved_by = f'l2-cascade:{escalation_id}'
             for member_id in esc.members:
                 try:
                     self.resolve(
                         member_id,
                         resolution,
                         dismiss=dismiss,
-                        resolved_by=cascade_resolved_by,
+                        resolved_by=esc.resolved_by,
+                        resolved_via=resolved_via,
                         resolution_class=esc.resolution_class,
+                        ruled_by_human=esc.ruled_by_human,
+                        cascade_parent=esc,
                     )
                 except Exception as e:
                     logger.warning(
@@ -1819,107 +1520,143 @@ class EscalationQueue:
         return esc
 
     def _capture_late_resolution(
-        self, escalation_id: str, esc: Escalation, *,
+        self, escalation_id: str, *, seen_terminal: bool,
         resolution: str, resolved_by: str | None, dismiss: bool,
-        resolution_class: str | None,
-    ) -> tuple[bool, str | None]:
-        """Preserve one late resolution on an already-terminal *esc*.
+        resolution_class: str | None, ruled_by_human: bool | None,
+        cascade_parent_id: str | None, outcome: ResolveOutcome | None,
+    ) -> Escalation | None:
+        """Preserve one late resolution on an already-terminal record; return the record.
 
-        THE one caller is :meth:`resolve`'s already-terminal branch, which has
-        already applied :func:`_is_late_resolution_worth_capturing` and holds
-        ``escalation_id_lock`` — so *esc* is the record as it is inside that
-        critical section and the capture is atomic with the check-and-set that
-        refused the incoming text.
+        *cascade_parent_id* names the L2 whose member cascade makes the
+        incoming close, as :meth:`resolve`'s ``cascade_parent`` states it, else None.
 
-        Extracted so ``resolve()`` reads as its own primary job (check-and-set,
-        then apply) rather than burying it between two halves of this
-        bookkeeping: the stamp-correction derivation, the entry build, the
-        append, the cap trim, the loud-loss WARNINGs, and the rollback.
+        THE one caller is :meth:`resolve`, after its pending mutation found the
+        record not pending, or found no file in the queue root.  Terminal is absorbing, so that stays true; the
+        capture is its own terminal-tier mutation (:meth:`_mutate_terminal`),
+        which re-reads the record under the lock, so the predicate
+        (:func:`escalation.amendments.is_late_resolution_worth_capturing`), the outcome fields and
+        the write all concern the same record.
 
-        Returns ``(captured, corrected)`` — whether the entry reached DISK, and
-        the ``resolution_class`` this call re-derived (None when it re-derived
-        nothing).  ``corrected`` is meaningful only when *captured*: a write
-        that did not land is rolled back in full, stamp included, so there is no
-        correction left to report.
+        Fails closed and loud, never crashing the ``resolve()`` it rode in on:
 
-        Mutates *esc* in place on the success path; the caller returns that same
-        object, so what it hands back matches what is on disk either way.
+        - a write that raises ``OSError`` → WARNING carrying the entry, and the
+          on-disk record (``get``) is returned, so nothing unpersisted is
+          handed back;
+        - the record gone before the capture (pruned between the two critical
+          sections) → WARNING carrying the text, and ``None``.  That needs
+          *seen_terminal*: the pending section READ a terminal record in the
+          root.  Without it the pending section only missed the root, so a
+          record found nowhere is most likely one that never existed, and a
+          resolve of an unknown id answers ``None`` and logs at INFO only.
+
+        Fills *outcome*'s ``prior_*`` keys from the record it reads, and
+        ``late_resolution_captured`` / ``resolution_class_corrected`` only when
+        the entry reached disk.
         """
-        prior_class = esc.resolution_class
-        # Correct the stamp ONLY when it is the one the automated
-        # dismissal DERIVED.  `default_resolution_class_for_resolver`
-        # maps the reaper-sweep tier to 'benign' — i.e. the sweep
-        # asserted "nothing actionable here" about a record whose
-        # real resolution is the text we are capturing, which is the
-        # esc-3902-1 harm.  An 'actionable' stamp is already the
-        # truth this aims at, and 'moot-terminal-subject' (task 2724)
-        # says something specific about WHY the record was closed
-        # that flattening would destroy — neither is touched.
-        #
-        # A candidate EQUAL to the stored stamp is not a correction
-        # either, so it is reported as none: `corrected` means "the
-        # stamp this call re-derived", and re-deriving the value
-        # already there re-derived nothing.  Two live routes reach
-        # that: an explicit `resolution_class='benign'` argument,
-        # and the L2 member cascade (see `resolve`) forwarding a
-        # reaper-sweep L2's own 'benign' stamp onto a member that
-        # was itself already auto-dismissed 'benign'.
-        corrected: str | None = None
-        if esc.resolution_class == 'benign':
-            # `resolution_class` was validated against RESOLUTION_CLASSES at
-            # the top of `resolve` and paired through _stamped_resolution_class,
-            # so the incoming value is known-legal here.
-            candidate = _stamped_resolution_class(esc, resolution_class or 'actionable', resolved_by)
-            corrected = candidate if candidate != esc.resolution_class else None
+        captured: _LateCapture | None = None
+        via_cascade = cascade_parent_id is not None
 
-        entry, chars_elided = _build_late_resolution(
-            resolution=resolution,
-            resolved_by=resolved_by,
-            dismiss=dismiss,
-            # Preserved so the correction destroys nothing and the
-            # original derivation stays auditable.
-            prior_resolution_class=prior_class if corrected else None,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-        prior_list = list(esc.late_resolutions)
-        prior_truncated = esc.late_resolutions_truncated
-        prior_elided = esc.late_resolutions_chars_elided
+        def capture(esc: Escalation) -> bool:
+            nonlocal captured
+            if outcome is not None:
+                outcome['prior_status'] = esc.status
+                outcome['prior_resolved_by'] = esc.resolved_by
+            logger.info(f'Escalation {escalation_id} already {esc.status}; resolve() is a no-op')
+            if not is_late_resolution_worth_capturing(
+                esc, resolution, resolved_by, via_cascade=via_cascade,
+            ):
+                return False
 
-        esc.late_resolutions.append(entry)
-        esc.late_resolutions_chars_elided += chars_elided
-        # Trim in the SAME critical section and the SAME single
-        # write as the append, so no over-cap list is ever durable.
-        # OLDEST-shed: these entries are strictly additional to the
-        # record's own immutable terminal state, and a reader
-        # triaging NOW wants the most recent finding.
-        dropped_entries = 0
-        if len(esc.late_resolutions) > _MAX_LATE_RESOLUTIONS:
-            dropped_entries = len(esc.late_resolutions) - _MAX_LATE_RESOLUTIONS
-            esc.late_resolutions = esc.late_resolutions[dropped_entries:]
-            esc.late_resolutions_truncated += dropped_entries
-        if corrected is not None:
-            esc.resolution_class = corrected
+            prior_class = esc.resolution_class
+            # Correct the stamp ONLY when it is the one the automated
+            # dismissal DERIVED.  `default_resolution_class_for_resolver`
+            # maps the reaper-sweep tier to 'benign' — i.e. the sweep
+            # asserted "nothing actionable here" about a record whose
+            # real resolution is the text we are capturing, which is the
+            # esc-3902-1 harm.  An 'actionable' stamp is already the
+            # truth this aims at, and 'moot-terminal-subject' (task 2724)
+            # says something specific about WHY the record was closed
+            # that flattening would destroy — neither is touched.
+            #
+            # A candidate EQUAL to the stored stamp is not a correction
+            # either, so it is reported as none: `corrected` means "the
+            # stamp this call re-derived", and re-deriving the value
+            # already there re-derived nothing.  Two live routes reach
+            # that: an explicit `resolution_class='benign'` argument,
+            # and the L2 member cascade (see `resolve`) forwarding a
+            # reaper-sweep L2's own 'benign' stamp onto a member that
+            # was itself already auto-dismissed 'benign'.
+            corrected: str | None = None
+            if esc.resolution_class == 'benign':
+                # `resolution_class` was validated against RESOLUTION_CLASSES at
+                # the top of `resolve` and paired through stamped_resolution_class,
+                # so the incoming value is known-legal here.
+                candidate = stamped_resolution_class(
+                    esc, resolution_class or 'actionable', resolved_by,
+                )
+                corrected = candidate if candidate != esc.resolution_class else None
 
-        if not self._write_late_resolution(escalation_id, esc):
-            # The write did not land, so nothing may be reported as
-            # captured — roll the in-memory record back to what is
-            # actually on disk, bookkeeping counters included.
-            esc.late_resolutions = prior_list
-            esc.late_resolutions_truncated = prior_truncated
-            esc.late_resolutions_chars_elided = prior_elided
-            esc.resolution_class = prior_class
-            return False, None
+            entry, chars_elided = build_late_resolution(
+                resolution=resolution,
+                resolved_by=resolved_by,
+                dismiss=dismiss,
+                # Preserved so the correction destroys nothing and the
+                # original derivation stays auditable.
+                prior_resolution_class=prior_class if corrected else None,
+                ruled_by_human=ruled_by_human,
+                timestamp=datetime.now(UTC).isoformat(),
+            )
+            # OLDEST-shed: these entries are strictly additional to the
+            # record's own immutable terminal state, and a reader triaging NOW
+            # wants the most recent finding.
+            dropped_entries = append_late_resolution_capped(
+                esc, entry, chars_elided=chars_elided,
+            )
+            if corrected is not None:
+                esc.resolution_class = corrected
+            captured = _LateCapture(
+                entry=entry, prior_class=prior_class, corrected=corrected,
+                dropped=dropped_entries, chars_elided=chars_elided,
+            )
+            return True
+
+        try:
+            result = self._mutate_terminal(escalation_id, capture)
+        except OSError as exc:
+            logger.warning(
+                'Failed to persist late resolution for %s: %s; it survives only in '
+                'this log line: %s',
+                escalation_id, exc, captured.entry if captured is not None else resolution,
+            )
+            return self.get(escalation_id)
+
+        if result.outcome == 'not_found':
+            logger.log(
+                logging.WARNING if seen_terminal else logging.INFO,
+                'Could not locate on-disk record for %s; late resolution NOT '
+                'persisted and survives only in this log line: %s',
+                escalation_id, resolution,
+            )
+            return None
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None or captured is None:
+            return esc
+
+        corrected = captured.corrected
+        if outcome is not None:
+            outcome['late_resolution_captured'] = True
+            outcome['resolution_class_corrected'] = corrected
 
         # An L2 member cascade is an ORDINARY close path, not a race: resolving
-        # an L2 re-resolves every member under `l2-cascade:<id>`, and a member a
-        # sweep had already auto-dismissed captures that forwarded text.  The
+        # an L2 re-resolves every member, stating the cascade explicitly
+        # (`cascade_parent`, hence *cascade_parent_id*), and a member a sweep had
+        # already auto-dismissed captures that forwarded text.  The
         # capture itself is still wanted (the L2's resolution can be a human's
-        # substantive finding — see _is_late_resolution_worth_capturing), but
+        # substantive finding — see is_late_resolution_worth_capturing), but
         # calling it a late arrival "after that automated dismissal" would
         # describe a race that did not happen, and at WARNING it would dilute
         # the signal the real thing is supposed to carry.  Same facts, honest
         # framing, routine level.
-        via_cascade = classify_resolver_tier(resolved_by) == 'cascade'
         logger.log(
             logging.INFO if via_cascade else logging.WARNING,
             'Escalation %s was already dismissed by %r; %s from %r has been '
@@ -1928,36 +1665,36 @@ class EscalationQueue:
             '%s): %s',
             escalation_id, esc.resolved_by,
             (
-                'an L2 CASCADE forward'
+                f'an L2 CASCADE forward from {cascade_parent_id}'
                 if via_cascade else
                 'a LATE resolution arriving after that automated dismissal'
             ),
             resolved_by,
             (
-                f'; resolution_class corrected {prior_class!r} -> '
+                f'; resolution_class corrected {captured.prior_class!r} -> '
                 f'{corrected!r}'
             ) if corrected is not None else '',
             resolution[:200],
         )
-        if dropped_entries:
+        if captured.dropped:
             logger.warning(
                 'resolve: %s shed %d oldest late resolution(s) at '
-                'the _MAX_LATE_RESOLUTIONS=%d cap (running total '
+                'the MAX_LATE_RESOLUTIONS=%d cap (running total '
                 "truncated=%d); the record's own terminal state is "
                 'unaffected',
-                escalation_id, dropped_entries, _MAX_LATE_RESOLUTIONS,
+                escalation_id, captured.dropped, MAX_LATE_RESOLUTIONS,
                 esc.late_resolutions_truncated,
             )
-        if chars_elided:
+        if captured.chars_elided:
             logger.warning(
                 'resolve: %s elided %d char(s) from a captured late '
-                'resolution at the _MAX_LATE_RESOLUTION_CHARS=%d cap '
+                'resolution at the MAX_LATE_RESOLUTION_CHARS=%d cap '
                 '(running total elided=%d); the kept text is the HEAD '
                 'of what was submitted and says so in-band',
-                escalation_id, chars_elided, _MAX_LATE_RESOLUTION_CHARS,
+                escalation_id, captured.chars_elided, MAX_LATE_RESOLUTION_CHARS,
                 esc.late_resolutions_chars_elided,
             )
-        return True, corrected
+        return esc
 
     def park(
         self,
@@ -1966,6 +1703,8 @@ class EscalationQueue:
         *,
         resolved_by: str | None = None,
         resolution_turns: int | None = None,
+        resolved_via: CallerChannel | None = None,
+        resolver_detail: str | None = None,
     ) -> Escalation | None:
         """Park an escalation: promote to level=2, stamp resolution_action='park',
         persist resolution text, keep status='pending' (NOT archived).
@@ -1976,12 +1715,15 @@ class EscalationQueue:
         - _archive_resolved is NOT called (record stays live in queue_dir)
         - resolved_at is NOT set (preserving the resolved_at=None ↔ status='pending' invariant)
 
-        After releasing the per-id lock, fires _resolve_callback(esc) to trigger the harness
+        After releasing the per-id lock, fires the resolve callback to trigger the harness
         teardown (kill workflow + set task 'blocked') — same callback, different escalation state.
 
-        For cluster L2s: fires _resolve_callback per member L1 with an in-memory
-        resolved_by='l2-cascade:<L2-id>' stamp (does NOT persist/archive member records —
-        members stay pending L1s covering their tasks).
+        For cluster L2s: persists ``cascade_parent_id=<L2-id>`` on each pending
+        member (:meth:`mark_held_by_parent`, which keeps a parent already named),
+        then fires the resolve callback per member with a ``'parked'`` event
+        ruled by the L2.  A held member's ``resolved_by`` stays unset.  Members
+        are never resolved or archived — they stay pending L1s covering their
+        tasks.
 
         Idempotent: returns existing record unchanged if either (a) status != 'pending'
         (already resolved/dismissed) or (b) resolution_action == 'park' AND resolution
@@ -1990,73 +1732,87 @@ class EscalationQueue:
         without falsely short-circuiting a first-time park() on an L2 whose
         resolution_action was pre-set to 'park' but resolution is still None.
         The first guard matches the contract of resolve().
+
+        ``resolved_via`` / ``resolver_detail`` (S2 PRD ε, C6, D11) are stamped
+        beside ``resolved_by`` when not ``None``, as :meth:`resolve` stamps them.
         """
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            esc = self.get(escalation_id)
-            if esc is None:
-                return None
-
-            if esc.status != 'pending' or (
-                esc.resolution_action == 'park' and esc.resolution is not None
-            ):
-                logger.info(
-                    'Escalation %s already %s (resolution_action=%r); park() is a no-op',
-                    escalation_id, esc.status, esc.resolution_action,
-                )
-                return esc
-
+        def stamp_park(esc: Escalation) -> bool:
+            if esc.resolution_action == 'park' and esc.resolution is not None:
+                return False
             # Promote to L2, stamp park metadata, keep status='pending'.
             esc.level = 2
-            esc.resolution_action = 'park'
+            esc.resolution_action = ResolveAction.PARK
             esc.resolution = resolution
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
+            if resolved_via is not None:
+                esc.resolved_via = resolved_via
+            if resolver_detail is not None:
+                esc.resolver_detail = resolver_detail
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             # resolved_at stays None — parked escalation is still open/pending.
+            return True
 
-            # In-place rewrite (no archive — record stays live in queue_dir).
-            self._atomic_write(escalation_id, esc.to_json())
+        result = self._mutate_pending(escalation_id, stamp_park)
+        if result.outcome == 'unparseable':
+            return None
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None:
+            # A root miss is never located by the mutation (archived, or
+            # absent); answer with the record as stored, if any.
+            found = esc if esc is not None else self.get(escalation_id)
+            if found is not None:
+                logger.info(
+                    'Escalation %s already %s (resolution_action=%r); park() is a no-op',
+                    escalation_id, found.status, found.resolution_action,
+                )
+            return found
 
         logger.info('Escalation %s parked (kept open at L2): %s', escalation_id, resolution[:100])
 
         # Fire resolve callback for the L2 itself to trigger harness teardown.
-        if self._resolve_callback:
-            try:
-                self._resolve_callback(esc)
-            except Exception as e:
-                logger.warning('Park callback failed for %s: %s', escalation_id, e)
+        self._deliver_resolution(esc)
 
-        # Cluster L2: fire per-member callback with in-memory l2-cascade stamp.
-        # Do NOT persist or resolve member records — members stay pending L1s.
+        # Cluster L2: persist the parent on each pending member, then fire the
+        # per-member callback with an event the L2 rules. Members are never
+        # resolved — they stay pending L1s.
         if esc.members:
             for member_id in esc.members:
                 try:
-                    member = self.get(member_id)
-                    if member is None:
-                        logger.warning(
-                            'park cascade: member %s of L2 %s not found — skipping',
-                            member_id, escalation_id,
-                        )
-                        continue
-                    if member.status != 'pending':
-                        # Mirror resolve()'s idempotent-member contract: skip members
-                        # that are already resolved/dismissed so that a terminal member
-                        # does not have its task driven to 'blocked' after closure.
-                        logger.debug(
-                            'park cascade: member %s of L2 %s already %s — skipping',
-                            member_id, escalation_id, member.status,
-                        )
-                        continue
-                    # In-memory cascade signal only; no disk write.
-                    member.resolved_by = f'l2-cascade:{escalation_id}'
-                    if self._resolve_callback:
-                        try:
-                            self._resolve_callback(member)
-                        except Exception as e:
+                    held = self.mark_held_by_parent(member_id, escalation_id)
+                    match held:
+                        case MutationResult(outcome='mutated' | 'unchanged', record=Escalation() as member):
+                            self._deliver_resolution(member, parent=esc)
+                        case MutationResult(outcome='not_pending', record=Escalation() as member):
+                            # Mirror resolve()'s idempotent-member contract: a member
+                            # already resolved/dismissed must not have its task
+                            # driven to 'blocked' after closure.
+                            logger.debug(
+                                'park cascade: member %s of L2 %s already %s — skipping',
+                                member_id, escalation_id, member.status,
+                            )
+                        case MutationResult(outcome='not_in_root'):
+                            archived = self.get(member_id)
+                            if archived is None:
+                                logger.warning(
+                                    'park cascade: member %s of L2 %s not found — skipping',
+                                    member_id, escalation_id,
+                                )
+                            else:
+                                logger.debug(
+                                    'park cascade: member %s of L2 %s already %s — skipping',
+                                    member_id, escalation_id, archived.status,
+                                )
+                        case MutationResult(outcome='unparseable'):
                             logger.warning(
-                                'Park cascade callback failed for member %s of L2 %s: %s',
-                                member_id, escalation_id, e,
+                                'park cascade: member %s of L2 %s is unparseable — skipping',
+                                member_id, escalation_id,
+                            )
+                        case _:
+                            logger.warning(
+                                'park cascade: member %s of L2 %s answered %s — skipping',
+                                member_id, escalation_id, held.outcome,
                             )
                 except Exception as e:
                     logger.warning(
@@ -2065,6 +1821,18 @@ class EscalationQueue:
                     )
 
         return esc
+
+    def mark_held_by_parent(self, member_id: str, parent_id: str) -> MutationResult:
+        """Persist that pending *member_id* is held by parked L2 *parent_id*; a parent already named is kept."""
+        return self._mutate_pending(member_id, _set_cascade_parent_if_unset(parent_id))
+
+    def mark_closed_by_cascade(self, member_id: str, parent_id: str) -> MutationResult:
+        """Persist that terminal *member_id* was closed by *parent_id*'s cascade; a parent already named is kept."""
+        return self._mutate_terminal(member_id, _set_cascade_parent_if_unset(parent_id))
+
+    def mark_filing_site(self, esc_id: str, site: FilingSite) -> MutationResult:
+        """Persist pending *esc_id*'s filing *site*; a site already named is kept."""
+        return self._mutate_pending(esc_id, _set_filing_site_if_unset(site))
 
     def submit_resolved(
         self,
@@ -2078,7 +1846,7 @@ class EscalationQueue:
 
         Unlike the two-call ``submit()`` + ``resolve()`` pattern, this helper
         performs a single file write (no transient pending intermediate) and
-        fires only ``_resolve_callback`` — never ``_notify_callback``.  This
+        fires only the resolve callback — never the notify callback.  This
         eliminates the spurious "pending escalation" wake that the two-call
         path emits before the resolve callback fires.
 
@@ -2088,7 +1856,7 @@ class EscalationQueue:
         mutated at all — an invalid value raises ``ValueError`` naming the
         legal values and leaves the passed-in object untouched (INV-1).  When
         ``None``, the stamp defaults per *resolved_by* via
-        ``_stamped_resolution_class``, the stamp site ``resolve()``,
+        ``amendments.py::stamped_resolution_class``, the stamp site ``resolve()``,
         ``submit_resolved`` and ``_capture_late_resolution`` share (INV-5).
         An unregistered ``escalation.category`` likewise raises
         ``UnregisteredEscalationCategory`` before any mutation (see
@@ -2101,12 +1869,12 @@ class EscalationQueue:
           **before** the disk write.  If the write raises (e.g. ENOSPC), the in-memory
           object is already in resolved state — callers must not reuse it after catching
           the exception.  Treat the input as consumed on call.
-        - Writes the resolved JSON atomically to ``queue_dir/{id}.json`` using
-          the same tmp+rename pattern as ``submit()``.
+        - Writes the resolved JSON durably to ``queue_dir/{id}.json`` through
+          the same creator write as ``submit()`` (``_write_created``).
         - Best-effort archives via ``os.replace`` into the dated archive subdir
           (same two-step design as ``resolve()``): if the archive move fails,
           the resolved file stays in ``queue_dir`` where ``get()`` can find it.
-        - Fires ``_resolve_callback`` once (if set); never fires ``_notify_callback``.
+        - Fires the resolve callback once (if set); never the notify callback.
         - Returns *escalation* (non-Optional — disk failures raise, no None case).
         """
         require_registered_category(escalation.category)
@@ -2115,23 +1883,19 @@ class EscalationQueue:
                 f'invalid resolution_class {resolution_class!r}; '
                 f'expected one of {sorted(RESOLUTION_CLASSES)} or None'
             )
-        stamped_class = _stamped_resolution_class(escalation, resolution_class, resolved_by)
+        stamped_class = stamped_resolution_class(escalation, resolution_class, resolved_by)
 
         # Step 1: mutate in memory
-        escalation.status = 'resolved'
+        escalation.status = EscalationStatus.RESOLVED
         escalation.resolution = resolution
         escalation.resolved_at = datetime.now(UTC).isoformat()
         if resolved_by is not None:
             escalation.resolved_by = resolved_by
         escalation.resolution_class = stamped_class
 
-        # Step 2: atomic write + best-effort archive under the per-id lock.
-        # The lock prevents a concurrent same-id RMW from clobbering this write.
-        # The resolve callback fires OUTSIDE the lock (see lock-scope design decision).
-        with escalation_id_lock(self.queue_dir, escalation.id):
-            self._atomic_write(escalation.id, escalation.to_json())
-            # Step 3: best-effort archive move
-            self._archive_resolved(escalation.id, escalation.resolved_at)
+        # Step 2: durable write + best-effort archive under the per-id lock.
+        # The resolve callback fires OUTSIDE the lock.
+        self._write_created(escalation)
 
         # Step 4: log
         logger.info(
@@ -2140,11 +1904,7 @@ class EscalationQueue:
         )
 
         # Step 5: fire resolve callback only — never notify callback
-        if self._resolve_callback:
-            try:
-                self._resolve_callback(escalation)
-            except Exception as e:
-                logger.warning(f'Resolve callback failed for {escalation.id}: {e}')
+        self._deliver_resolution(escalation)
 
         return escalation
 
@@ -2239,120 +1999,46 @@ class EscalationQueue:
         root_cause: str = '', evidence: str = '', options: list[str] | None = None,
         summary: str = '', agent_role: str = '',
         outcome: AmendmentOutcome | None = None,
+        resolved_via: CallerChannel | None = None,
     ) -> Escalation | None:
-        """Append *new_member_ids* to a pending L2 escalation's ``members`` list.
+        """Fold *new_member_ids* and any incoming framing into a pending L2 record.
 
-        **Concurrency contract (sidecar flock).**  The entire read-modify-write
-        of ``members`` is serialized per-id by ``escalation_id_lock``, so
-        concurrent appends from multiple processes are union-preserving — no
-        write clobbers another's additions.  The lock target is the stable
-        sidecar ``{escalation_id}.json.lock`` (see ``escalation_id_lock`` for
-        the PRD-D3 rationale).
+        One locked read-modify-write (:meth:`_mutate_pending`), so concurrent
+        folds from several processes preserve the union and every change below
+        lands in a single write.  A closed L2, archived or still in the root, is
+        refused rather than re-opened.
 
-        Loads the L2 directly from ``queue_dir/{escalation_id}.json`` (queue root
-        only).  This refuses archived L2s — they were already adjudicated by a
-        human; re-opening them via member append would resurrect a closed decision
-        (the same Defect-2 class of bug that motivated task 1498).  For the same
-        reason this method never falls back to the archive.
+        - ``members``: set-union.  *new_member_ids* is deduplicated in
+          first-seen order; each new id is stamped in ``member_folded_at`` with
+          the write time, and an id already present keeps its stamp.
+        - ``severity``: raised to *severity_floor* through ``max_severity``,
+          never lowered; with no floor it is untouched.
+        - Framing: the record's own ``root_cause`` / ``summary`` / ``detail`` /
+          ``options`` / ``timestamp`` are never overwritten.  Non-empty
+          incoming *root_cause* / *evidence* (stored as ``detail``) /
+          *options* / *summary* become one
+          :class:`~escalation.models.Amendment` through
+          ``escalation/src/escalation/amendments.py::append_amendment_capped``,
+          which elides each field, caps the list at ``MAX_AMENDMENTS``
+          (oldest shed, each drop counted) and skips framing identical to what
+          the record already says.
+        - ``root_cause_variants``: each distinct stripped pre-canonical
+          *root_cause* spelling, the record's own seeded first, oldest-shed at
+          ``_MAX_ROOT_CAUSE_VARIANTS`` with each drop counted in
+          ``root_cause_variants_truncated``.
+        - ``updated_at`` is bumped when a member, a severity rise, an amendment
+          or a variant is recorded, and only then: the watcher re-assesses on
+          ``updated_at > triaged_at``.
+        - ``resolved_via`` (S2 PRD ε, C6): the promoting caller's channel,
+          stamped beside ``updated_at`` when not ``None``, on the write path
+          only, so a fold that records nothing writes nothing.
 
-        Set-union semantics: member ids already present in ``esc.members`` are
-        not added again.  *new_member_ids* is also deduplicated internally via
-        ``dict.fromkeys`` so passing ``['a', 'a', 'b']`` adds 'a' exactly once.
-        New ids are appended in the order they first appear in *new_member_ids*.
-        Each appended id is stamped in ``member_folded_at`` with the same write
-        time as ``updated_at``; an id already present keeps its stamp.
+        *outcome*, when given, is filled on every return path with what this
+        call did to ``amendments`` and ``root_cause_variants``
+        (:class:`AmendmentOutcome`), computed inside the lock.
 
-        ``members`` is modified, and — when *severity_floor* is given —
-        ``severity`` is additionally promoted UPWARD via ``max_severity``.
-        The invariant is that **an L2's severity is monotonically
-        non-decreasing after mint**: the floor can raise the record but never
-        lower it, so it can only ever add human attention, never suppress it.
-        Omitting *severity_floor* leaves ``severity`` untouched (task 3976).
-        **Incoming framing is PRESERVED, not discarded (task 3997).**  The
-        record's own ``root_cause``, ``options``, ``summary``, ``detail`` and
-        ``timestamp`` are still never OVERWRITTEN — the human-facing decision
-        context stays the L2's original framing across repeated auto-watcher
-        triage passes.  But the framing a fold carries IN is no longer dropped
-        on the floor either (measured: 336,875 characters lost): when any of
-        *root_cause* / *evidence* / *options* / *summary* is non-empty, one
-        :class:`~escalation.models.Amendment` is APPENDED to ``esc.amendments``
-        recording it, alongside *agent_role* and a ``timestamp`` this method
-        stamps itself (the write chokepoint owns its clock, mirroring
-        ``stamp_triage``/``triaged_at``, so a caller cannot backdate one).
-        The incoming *evidence* is stored under the amendment's ``detail`` key —
-        the same field the create path writes that argument into.  Passing no
-        framing appends no amendment, so every existing two-positional-arg
-        caller is byte-unchanged.  Framing byte-identical to what the record
-        ALREADY says is likewise not re-recorded (see
-        :func:`_is_repeat_framing`): a re-promote with unchanged text has
-        contributed nothing, so it stays a true no-op and does NOT bump
-        ``updated_at``.  "What the record already says" is the LAST amendment
-        when there is one and **the record's OWN framing when there is not** —
-        so the FIRST re-promote of a freshly-created L2, the one most likely to
-        re-send the create's exact text, is a no-op too rather than a verbatim
-        copy of the record's own fields.
-
-        **Each entry is size-bounded too.**  Every free-text field is elided to
-        its named per-field cap (``_MAX_AMENDMENT_LINE_CHARS`` /
-        ``_MAX_AMENDMENT_DETAIL_CHARS``) with an in-band marker, and the options
-        list is capped at ``_MAX_AMENDMENT_OPTIONS`` — without that, the entry
-        count alone would bound nothing, since *evidence* is unbounded free
-        text.  Characters dropped are added to ``amendments_chars_elided``,
-        the byte-side counterpart of ``amendments_truncated``.
-
-        **The list is capped at** :data:`_MAX_AMENDMENTS`.  The trim happens at
-        write time (:func:`_append_amendment_capped`), in the same critical
-        section and the same single ``_rewrite`` as the append — so cap
-        enforcement is atomic with it and no over-cap list is ever durable.  It
-        sheds the OLDEST entries, which is
-        safe because the ORIGINAL framing is never in this list at all: it lives
-        permanently in the record's own immutable ``root_cause``/``detail``/
-        ``options``/``summary``.  The oldest amendment is therefore the
-        least-informative thing to shed, and a rotation triaging now needs the
-        most recent framing.  Every dropped entry increments
-        ``amendments_truncated`` and the event logs a WARNING, so the loss is a
-        durable structured fact rather than a silent one.
-
-        A severity promotion is a real content change, so it bumps
-        ``updated_at`` even when no new member id was appended — the watcher's
-        stamp-then-skip protocol keys off ``updated_at > triaged_at``, and a
-        record that silently got more severe would otherwise be skipped
-        forever.  A recorded amendment bumps it for the identical reason: new
-        framing IS the re-assess trigger.  A floor at or below the current
-        severity, with no new members and no framing, remains a true no-op and
-        does NOT bump.
-
-        Both the member append and the severity bump happen inside the same
-        ``escalation_id_lock`` and land in a single ``_rewrite``, so they are
-        atomic together — a second write after the fact would be racy against a
-        concurrent append.
-
-        Returns the updated ``Escalation`` (or the unchanged escalation when
-        there is nothing to append and no floor to apply).  Returns ``None``
-        when *escalation_id* is not found in the queue root (unknown id or
-        archived).
-
-        **Distinct root-cause spellings are tracked (task 3998).**  Since the
-        pending-L2 lookup matches on the CANONICAL form, a fold can arrive
-        spelled differently from the record's own ``root_cause``.  Every such
-        PRE-canonical spelling is accumulated in ``esc.root_cause_variants``
-        (the record's own spelling seeded first), because canonicalisation's
-        failure mode is OVER-folding — distinct causes silently merged under one
-        canonical key — and the set of mutually-distinct spellings one cluster
-        has been addressed by is that failure's only observable signature.  This
-        method is the SOLE writer and sole trimmer: the list is oldest-shed at
-        ``_MAX_ROOT_CAUSE_VARIANTS`` with every drop counted in
-        ``root_cause_variants_truncated``, so the TRUE distinct count
-        (``len(variants) + truncated``) stays readable from the record and never
-        plateaus.  It lands in the SAME single ``_rewrite`` as everything else
-        above.
-
-        Pass *outcome* to learn what this call did to ``amendments`` and to
-        ``root_cause_variants`` — whether it recorded an amendment, how many it
-        shed, whether it added a new spelling, and the running distinct total —
-        as computed HERE, inside the lock, rather than inferred by a caller from
-        a racy pre-read.  See :class:`AmendmentOutcome`.  It is filled on every
-        return path.
+        Returns the updated record, the unchanged record when there is nothing
+        to apply, or None when no pending record is in the queue root.
         """
         # Defaults FIRST: the two early returns below leave them as-is, so the
         # caller's dict is complete no matter which path this call takes.
@@ -2361,22 +2047,16 @@ class EscalationQueue:
             outcome['dropped'] = 0
             outcome['variant_added'] = False
             outcome['variants'] = 0
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            path = self.queue_dir / f'{escalation_id}.json'
-            if not path.exists():
-                return None
-            try:
-                esc = Escalation.from_json(path.read_text())
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f'Failed to parse L2 escalation {escalation_id}: {e}')
-                return None
+        folded: _MemberFold | None = None
 
-            incoming_framing = _has_framing(
+        def apply(esc: Escalation) -> bool:
+            nonlocal folded
+            incoming_framing = has_framing(
                 root_cause=root_cause, summary=summary, evidence=evidence,
                 options=options,
             )
             if not new_member_ids and severity_floor is None and not incoming_framing:
-                return esc  # no-op
+                return False
 
             existing = set(esc.members)
             appended = [m for m in dict.fromkeys(new_member_ids) if m not in existing]
@@ -2398,14 +2078,16 @@ class EscalationQueue:
             # OVER-folding — distinct causes silently merged under one canonical
             # key — and this list is that failure's only observable signature.
             # Written in the SAME critical section and folded into the SAME
-            # single _rewrite as the member append and the amendment: no second
+            # single write as the member append and the amendment: no second
             # write path, no new durability story, and cross-process
             # union-preservation is inherited from the lock rather than
             # re-established.
             variant_added = False
-            # STRIPPED, exactly as `_framing_view` compares root_cause and as the
-            # create path stores it: a key differing only in surrounding
-            # whitespace was folded by the lookup even BEFORE canonicalisation,
+            # STRIPPED, exactly as
+            # `escalation/src/escalation/amendments.py::_framing_view` compares
+            # root_cause and as the create path stores it: a key differing only
+            # in surrounding whitespace was folded by the lookup even BEFORE
+            # canonicalisation,
             # so it is not a distinct SPELLING and carries no over-fold
             # information.  Recording it would also contradict the pinned
             # contract that such a fold is a no-op (no spurious `updated_at`
@@ -2416,13 +2098,14 @@ class EscalationQueue:
                 # every spelling the cluster has EVER been addressed by rather
                 # than only the post-mint ones.
                 if not esc.root_cause_variants and esc.root_cause.strip():
-                    seeded, _ = _elide(esc.root_cause.strip(), _MAX_AMENDMENT_LINE_CHARS)
+                    seeded, _ = elide(esc.root_cause.strip(), MAX_AMENDMENT_LINE_CHARS)
                     esc.root_cause_variants.append(seeded)
                 # Elide through the SAME helper as amendment fields, so an
                 # over-long spelling is capped with the in-band marker rather
                 # than silently truncated — and so the comparison below is
-                # against the STORED form, exactly as _is_repeat_framing does.
-                incoming, _ = _elide(incoming_variant, _MAX_AMENDMENT_LINE_CHARS)
+                # against the STORED form, exactly as
+                # `escalation/src/escalation/amendments.py::_is_repeat_framing` does.
+                incoming, _ = elide(incoming_variant, MAX_AMENDMENT_LINE_CHARS)
                 if incoming not in esc.root_cause_variants:
                     esc.root_cause_variants.append(incoming)
                     variant_added = True
@@ -2443,34 +2126,13 @@ class EscalationQueue:
 
             # Preserve the incoming framing rather than discarding it, inside
             # the SAME critical section as the member append, so it lands in
-            # the same single _rewrite below.
-            amendment_recorded, dropped_entries = _append_amendment_capped(
+            # the same single write.
+            amendment_recorded, dropped_entries = append_amendment_capped(
                 esc, root_cause=root_cause, summary=summary, evidence=evidence,
                 options=options, agent_role=agent_role,
                 caller='add_members_to_l2',
             )
 
-            # A new variant is a real content change, so it joins the existing
-            # write condition rather than getting a write of its own — a fold
-            # that ONLY re-spells the cause must still be durable.
-            if appended or severity_changed or amendment_recorded or variant_added:
-                now = datetime.now(UTC).isoformat()
-                esc.members.extend(appended)
-                for member_id in appended:
-                    esc.member_folded_at[member_id] = now
-                esc.severity = new_severity
-                # Bump the "changed since triaged" signal — a member append, a
-                # severity promotion or a new framing amendment is exactly the
-                # re-assess trigger the watcher's stamp-then-skip protocol keys
-                # off (updated_at > triaged_at).
-                esc.updated_at = now
-                self._rewrite(escalation_id, esc)
-                logger.info(
-                    'add_members_to_l2: added %d new member(s) to %s '
-                    '(total=%d, severity=%s%s, amendments=%d)',
-                    len(appended), escalation_id, len(esc.members), esc.severity,
-                    ' [promoted]' if severity_changed else '', len(esc.amendments),
-                )
             # Reported from INSIDE the lock, so it describes THIS call's write
             # and cannot be invalidated by a concurrent fold.
             if outcome is not None:
@@ -2483,7 +2145,39 @@ class EscalationQueue:
                 outcome['variants'] = (
                     len(esc.root_cause_variants) + esc.root_cause_variants_truncated
                 )
-            return esc
+
+            # A new variant is a real content change, so it joins the existing
+            # write condition rather than getting a write of its own — a fold
+            # that ONLY re-spells the cause must still be durable.
+            if not (appended or severity_changed or amendment_recorded or variant_added):
+                return False
+            now = datetime.now(UTC).isoformat()
+            esc.members.extend(appended)
+            for member_id in appended:
+                esc.member_folded_at[member_id] = now
+            esc.severity = new_severity
+            # Bump the "changed since triaged" signal — a member append, a
+            # severity promotion or a new framing amendment is exactly the
+            # re-assess trigger the watcher's stamp-then-skip protocol keys
+            # off (updated_at > triaged_at).
+            esc.updated_at = now
+            if resolved_via is not None:
+                esc.resolved_via = resolved_via
+            folded = _MemberFold(appended=len(appended), promoted=severity_changed)
+            return True
+
+        result = self._mutate_pending(escalation_id, apply)
+        if result.outcome == 'mutated' and result.record is not None and folded is not None:
+            esc = result.record
+            logger.info(
+                'add_members_to_l2: added %d new member(s) to %s '
+                '(total=%d, severity=%s%s, amendments=%d)',
+                folded.appended, escalation_id, len(esc.members), esc.severity,
+                ' [promoted]' if folded.promoted else '', len(esc.amendments),
+            )
+        if result.outcome in ('mutated', 'unchanged'):
+            return result.record
+        return None
 
     def stamp_triage(
         self, escalation_id: str, *, triaged_by: str | None = None, triage_note: str = '',
@@ -2496,17 +2190,9 @@ class EscalationQueue:
         A {0,1}-level-capped connection that is forbidden to resolve a pending
         L2 can still stamp triage on it (see server.stamp_triage — ungated).
 
-        **Concurrency contract (sidecar flock).**  Serialized per-id by
-        ``escalation_id_lock``, mirroring ``add_members_to_l2`` /
-        ``attach_dedupe_child``.
-
-        Loads the record directly from ``queue_dir/{escalation_id}.json``
-        (queue root only) — does NOT use ``self.get()``, which falls back to
-        the archive. This refuses archived/resolved records: annotating a
-        closed decision is meaningless, and loading via the archive fallback
-        followed by ``_rewrite`` (which always targets the queue root) would
-        resurrect an archived record into the queue root — the same Defect-2
-        class of bug that motivated task 1498's ``add_members_to_l2`` guard.
+        A pending-tier mutation (:meth:`_mutate_pending`): annotating a closed
+        decision is meaningless, so a closed record is refused, never
+        resurrected.
 
         Sets ``triaged_at`` (now, UTC ISO). ``triaged_by`` is overwritten only
         when not ``None``, and ``triage_note`` is overwritten only when
@@ -2520,48 +2206,195 @@ class EscalationQueue:
         "changed since I triaged it" re-assess rule — are, exhaustively:
         ``add_members_to_l2`` (a real member append, severity promotion or
         recorded amendment; guarded, since a true no-op must not bump),
-        ``amend`` (a recorded explicit amendment; guarded the same way) and
+        ``amend`` (a recorded explicit amendment; guarded the same way),
         ``attach_dedupe_child`` (a dedupe fold; unconditional, since every
-        successful call appends a child and increments ``dedupe_count``).
+        successful call appends a child and increments ``dedupe_count``) and
+        ``release_merge_halt`` (a first release stamp; a repeat is a no-op).
 
         Returns the updated ``Escalation``, or ``None`` when *escalation_id*
         is not found in the queue root, fails to parse, or is not pending
         (archived/resolved/dismissed).
         """
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            path = self.queue_dir / f'{escalation_id}.json'
-            if not path.exists():
-                return None
-            try:
-                esc = Escalation.from_json(path.read_text())
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f'Failed to parse escalation {escalation_id}: {e}')
-                return None
-
-            if esc.status != 'pending':
-                return None
-
+        def stamp(esc: Escalation) -> bool:
             esc.triaged_at = datetime.now(UTC).isoformat()
             if triaged_by is not None:
                 esc.triaged_by = triaged_by
             if triage_note:
                 esc.triage_note = triage_note
-            self._rewrite(escalation_id, esc)
-            logger.info('stamp_triage: stamped triage ack on %s', escalation_id)
-            return esc
+            return True
+
+        result = self._mutate_pending(escalation_id, stamp)
+        if result.outcome != 'mutated':
+            return None
+        logger.info('stamp_triage: stamped triage ack on %s', escalation_id)
+        return result.record
+
+    def refresh_pending(
+        self, escalation_id: str, *, level: int, summary: str, detail: str,
+        fields: frozenset[str] = REFRESH_FIELDS,
+    ) -> Escalation | None:
+        """Refresh a pending record in place and count the repeat; ``None`` when there is none to refresh.
+
+        Rewrites the :data:`REFRESH_FIELDS` named in *fields* (all four by
+        default): ``summary``, ``detail``, ``timestamp`` (now, UTC) and
+        ``dedupe_count`` (plus one).  A name outside :data:`REFRESH_FIELDS`
+        raises ``ValueError`` naming it.  Keeps every other field, including ``id``,
+        ``filing_claimant_run_id`` and ``updated_at``: a refresh is not one of
+        the ``updated_at`` writers :meth:`stamp_triage` enumerates.
+
+        A pending-tier mutation (:meth:`_mutate_pending`), so a record closed
+        meanwhile is never resurrected and concurrent refreshes each count.
+        Returns ``None`` when the record is absent, not pending, or no longer
+        at *level*.
+
+        The write is durable, and notify fires outside the lock, both as in
+        :meth:`submit`.
+        """
+        unknown = sorted(fields - REFRESH_FIELDS)
+        if unknown:
+            raise ValueError(
+                f'refresh_pending: unknown refresh field(s) {unknown}; '
+                f'expected a subset of {sorted(REFRESH_FIELDS)}'
+            )
+
+        def refresh(esc: Escalation) -> bool:
+            if esc.level != level:
+                return False
+            if 'summary' in fields:
+                esc.summary = summary
+            if 'detail' in fields:
+                esc.detail = detail
+            if 'timestamp' in fields:
+                esc.timestamp = datetime.now(UTC).isoformat()
+            if 'dedupe_count' in fields:
+                esc.dedupe_count += 1
+            return True
+
+        result = self._mutate_pending(escalation_id, refresh, durable=True)
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None:
+            return None
+        logger.info(
+            'refresh_pending: refreshed %s (dedupe_count=%d)', escalation_id, esc.dedupe_count,
+        )
+        self._deliver(self._notify_subscription, esc, record_id=esc.id)
+        return esc
+
+    def claim_policy_class(
+        self, escalation_id: str, *, policy_class: str, claimed_by: str,
+        refuse: Callable[[Escalation], R | None],
+    ) -> ClaimResult[R]:
+        """Stamp a policy-class claim on a pending escalation (task 8422).
+
+        One of the two writers of ``policy_class`` / ``claimed_at`` /
+        ``claimed_by``: this method sets them, and :meth:`release_policy_class`
+        clears them. A pending-tier mutation (:meth:`_mutate_pending`), like
+        :meth:`stamp_triage`, and it leaves ``updated_at`` alone because a
+        claim is not a content change.
+
+        *refuse* is evaluated on the record as read under the lock, so a
+        check on the existing claim cannot race another claim. A non-``None``
+        return is handed back as the refusal and nothing is written. This
+        method owns ``claimed_at``'s clock, as :meth:`stamp_triage` owns
+        ``triaged_at``'s.
+        """
+        refusal: R | None = None
+
+        def claim(esc: Escalation) -> bool:
+            nonlocal refusal
+            refusal = refuse(esc)
+            if refusal is not None:
+                return False
+            esc.policy_class = policy_class
+            esc.claimed_at = datetime.now(UTC).isoformat()
+            esc.claimed_by = claimed_by
+            return True
+
+        result = self._mutate_pending(escalation_id, claim)
+        if refusal is not None:
+            return ClaimResult(record=None, refusal=refusal)
+        if result.outcome != 'mutated':
+            return ClaimResult(record=None, refusal=None)
+        logger.info(
+            'claim_policy_class: %s claimed %s as %s', claimed_by, escalation_id, policy_class,
+        )
+        return ClaimResult(record=result.record, refusal=None)
+
+    def release_policy_class(
+        self, escalation_id: str, *, refuse: Callable[[Escalation], R | None],
+    ) -> ClaimResult[R]:
+        """Clear the policy-class claim on a pending escalation (task 8477).
+
+        Sets ``policy_class``, ``claimed_at`` and ``claimed_by`` back to ``None``,
+        so the record is claimable again. A pending-tier mutation
+        (:meth:`_mutate_pending`) in :meth:`claim_policy_class`'s shape: *refuse*
+        is evaluated on the record as read under the lock, a non-``None`` return
+        is handed back as the refusal with nothing written, and ``updated_at`` is
+        left alone, as a claim leaves it.
+        """
+        refusal: R | None = None
+
+        def release(esc: Escalation) -> bool:
+            nonlocal refusal
+            refusal = refuse(esc)
+            if refusal is not None:
+                return False
+            esc.policy_class = None
+            esc.claimed_at = None
+            esc.claimed_by = None
+            return True
+
+        result = self._mutate_pending(escalation_id, release)
+        if refusal is not None:
+            return ClaimResult(record=None, refusal=refusal)
+        if result.outcome != 'mutated':
+            return ClaimResult(record=None, refusal=None)
+        logger.info('release_policy_class: released the claim on %s', escalation_id)
+        return ClaimResult(record=result.record, refusal=None)
+
+    def release_merge_halt(self, escalation_id: str, *, note: str) -> Escalation | None:
+        """Record that a pending merge-halt record stopped owning the queue halt (task 3876).
+
+        The sole writer of ``halt_released_at`` / ``halt_release_note``. It bumps
+        ``updated_at``: the record no longer halts the merge queue, a substantive
+        change the watcher's "changed since I triaged it" rule must see.
+
+        A pending-tier mutation (:meth:`_mutate_pending`), so a closed record
+        is refused rather than resurrected. Idempotent: a released record
+        is returned unchanged, keeping its first stamp. ``None`` when there is no
+        pending record to release.
+        """
+        def release(esc: Escalation) -> bool:
+            if esc.halt_released_at is not None:
+                return False
+            now = datetime.now(UTC).isoformat()
+            esc.halt_released_at = now
+            esc.updated_at = now
+            esc.halt_release_note = note
+            return True
+
+        result = self._mutate_pending(escalation_id, release)
+        if result.outcome == 'mutated':
+            logger.info('release_merge_halt: released the merge halt owned by %s', escalation_id)
+        if result.outcome in ('mutated', 'unchanged'):
+            return result.record
+        return None
 
     def amend(
         self, escalation_id: str, *, root_cause: str = '', summary: str = '',
         detail: str = '', options: list[str] | None = None, agent_role: str = '',
+        repeat_scope: RepeatScope = RepeatScope.RECORD_POSITION,
     ) -> AmendResult:
         """Append one framing :class:`~escalation.models.Amendment` to a pending record.
 
         The explicit counterpart of the framing a ``promote_to_l2`` fold carries
         in: a ruling made elsewhere can be written onto the record it rules on
         WITHOUT a fold's side effects.  APPEND-ONLY through
-        :func:`_append_amendment_capped`, so the per-field elision, repeat
-        suppression and ``_MAX_AMENDMENTS`` oldest-shed policy are exactly the
-        fold's.  *detail* lands under the amendment's ``detail`` key.
+        :func:`append_amendment_capped`, so the per-field elision, repeat
+        suppression and
+        ``escalation/src/escalation/amendments.py::MAX_AMENDMENTS`` oldest-shed
+        policy are exactly the fold's.  *detail* lands under the amendment's
+        ``detail`` key.
 
         It NEVER writes ``status``, ``severity``, ``level``, ``members``,
         ``resolution`` / ``resolved_at`` / ``resolved_by`` /
@@ -2570,53 +2403,59 @@ class EscalationQueue:
         not feed the over-fold signal).  There is NO severity floor, and it is
         category-agnostic.
 
-        PENDING-ONLY, parked records included.  Loads from the queue root ONLY
-        (never ``self.get()``), so an archived record is ``not_found`` and is
-        never resurrected — the ``stamp_triage`` guard.
+        PENDING-ONLY, parked records included: a pending-tier mutation
+        (:meth:`_mutate_pending`), so an archived record is ``not_found`` and is
+        never resurrected.
 
         An ``updated_at`` writer (see ``stamp_triage``'s enumeration), guarded:
         only a RECORDED amendment bumps it and rewrites the file.  A repeat of
         what the record already says and an all-empty framing write nothing.
 
-        Serialized per-id by ``escalation_id_lock``; the result is computed
-        inside it.  See :class:`AmendResult`.
+        *repeat_scope* is passed to :func:`append_amendment_capped` and decides
+        what counts as already said.  The default is the record's last
+        position.  A periodic writer re-stating one fact each pass passes
+        ``RepeatScope.ROLE_LATEST``, so its unchanged statement stays a repeat
+        whatever other roles amended in between (task 3587).  The check runs
+        here, under the per-id lock, against the freshly loaded record.
+
+        The result is computed inside the mutation's lock.  See
+        :class:`AmendResult`.
         """
-        if not _has_framing(
+        if not has_framing(
             root_cause=root_cause, summary=summary, evidence=detail, options=options,
         ):
             return {'status': 'no_framing', 'escalation': None, 'recorded': False, 'dropped': 0}
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            path = self.queue_dir / f'{escalation_id}.json'
-            if not path.exists():
-                return {'status': 'not_found', 'escalation': None, 'recorded': False, 'dropped': 0}
-            try:
-                esc = Escalation.from_json(path.read_text())
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f'Failed to parse escalation {escalation_id}: {e}')
-                return {'status': 'not_found', 'escalation': None, 'recorded': False, 'dropped': 0}
+        shed = 0
 
-            if esc.status != 'pending':
-                return {'status': 'not_pending', 'escalation': esc, 'recorded': False, 'dropped': 0}
-
-            recorded, dropped = _append_amendment_capped(
+        def append(esc: Escalation) -> bool:
+            nonlocal shed
+            recorded, dropped = append_amendment_capped(
                 esc, root_cause=root_cause, summary=summary, evidence=detail,
                 options=options, agent_role=agent_role, caller='amend',
+                repeat_scope=repeat_scope,
             )
-            # Framing already passed _has_framing above, so nothing recorded
-            # can only mean the record already says it.
             if not recorded:
-                return {
-                    'status': 'repeat_framing', 'escalation': esc, 'recorded': False,
-                    'dropped': 0,
-                }
-
+                return False
+            shed = dropped
             esc.updated_at = datetime.now(UTC).isoformat()
-            self._rewrite(escalation_id, esc)
-            logger.info(
-                'amend: %s recorded an amendment by %r (amendments=%d, shed=%d)',
-                escalation_id, agent_role, len(esc.amendments), dropped,
-            )
-            return {'status': 'amended', 'escalation': esc, 'recorded': True, 'dropped': dropped}
+            return True
+
+        result = self._mutate_pending(escalation_id, append)
+        esc = result.record
+        if esc is None:
+            # Absent, unparseable, or closed and archived: never read.
+            return {'status': 'not_found', 'escalation': None, 'recorded': False, 'dropped': 0}
+        if result.outcome == 'not_pending':
+            return {'status': 'not_pending', 'escalation': esc, 'recorded': False, 'dropped': 0}
+        if result.outcome == 'unchanged':
+            # Framing already passed has_framing above, so nothing recorded
+            # can only mean the record already says it.
+            return {'status': 'repeat_framing', 'escalation': esc, 'recorded': False, 'dropped': 0}
+        logger.info(
+            'amend: %s recorded an amendment by %r (amendments=%d, shed=%d)',
+            escalation_id, agent_role, len(esc.amendments), shed,
+        )
+        return {'status': 'amended', 'escalation': esc, 'recorded': True, 'dropped': shed}
 
     def declare_pin(
         self, escalation_id: str, *, declared_by: list[str], reason: str = '',
@@ -2651,17 +2490,9 @@ class EscalationQueue:
         ``triage_note``, so appending a second declarer with no new prose does
         not silently wipe the recorded rationale.
 
-        **Concurrency contract (sidecar flock).**  Serialized per-id by
-        ``escalation_id_lock``, mirroring ``stamp_triage`` /
-        ``add_members_to_l2`` / ``attach_dedupe_child``.
-
-        Loads the record directly from ``queue_dir/{escalation_id}.json``
-        (queue root ONLY) — deliberately NOT ``self.get()``, which falls back
-        to the archive.  Declaring a dependency on an already-closed record is
-        meaningless, and loading via the archive fallback followed by
-        ``_rewrite`` (which always targets the queue root) would RESURRECT an
-        archived record into the pending pile — the Defect-2 class of bug that
-        motivated task 1498's ``add_members_to_l2`` guard.
+        A pending-tier mutation (:meth:`_mutate_pending`): declaring a
+        dependency on an already-closed record is meaningless, so a closed
+        record is refused, never resurrected.
 
         Does NOT touch ``status``, ``level``, ``triaged_at`` or ``updated_at``
         — it is not among the ``updated_at`` writers ``stamp_triage``'s
@@ -2673,19 +2504,10 @@ class EscalationQueue:
         not found in the queue root, fails to parse, is not pending, or when
         *declared_by* normalises to nothing new.
         """
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            path = self.queue_dir / f'{escalation_id}.json'
-            if not path.exists():
-                return None
-            try:
-                esc = Escalation.from_json(path.read_text())
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f'Failed to parse escalation {escalation_id}: {e}')
-                return None
+        added: list[str] = []
 
-            if esc.status != 'pending':
-                return None
-
+        def declare(esc: Escalation) -> bool:
+            nonlocal added
             existing = list(esc.pin_declared_by)
             # Shared normalisation (strip / drop blanks / order-preserving
             # de-dup), then the write-side-only step: drop entries the record
@@ -2695,36 +2517,33 @@ class EscalationQueue:
                 if declarer not in existing
             ]
             if not added:
-                return None
-
+                return False
             esc.pin_declared_by = existing + added
             if reason:
                 esc.pin_declared_reason = reason
-            self._rewrite(escalation_id, esc)
-            logger.info(
-                'declare_pin: %s is now declared load-bearing by %s (reason=%r)',
-                escalation_id, ', '.join(added), esc.pin_declared_reason,
-            )
-            return esc
+            return True
+
+        result = self._mutate_pending(escalation_id, declare)
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None:
+            return None
+        logger.info(
+            'declare_pin: %s is now declared load-bearing by %s (reason=%r)',
+            escalation_id, ', '.join(added), esc.pin_declared_reason,
+        )
+        return esc
 
     def attach_dedupe_child(
         self, parent_id: str, child_id: str, *, child_severity: str = 'info',
     ) -> Escalation | None:
         """Append *child_id* to the pending parent's dedupe_children list.
 
-        **Concurrency contract (sidecar flock).**  All four mutations —
+        A pending-tier mutation (:meth:`_mutate_pending`): all four changes —
         ``dedupe_count``, ``dedupe_children``, ``severity`` and ``updated_at`` —
-        are serialized per-id by ``escalation_id_lock``.  Concurrent attaches from multiple
-        processes are therefore safe: no child is lost, no count is reverted,
-        and no severity promotion is undone.  The lock target is the stable
-        sidecar ``{parent_id}.json.lock`` (see ``escalation_id_lock`` for the
-        PRD-D3 rationale; different parent ids take different sidecars —
-        no cross-id contention).
-
-        Loads the parent directly from ``queue_dir/{parent_id}.json`` — it does
-        NOT fall back to the archive.  This ensures that resolved / dismissed
-        parents (which have been moved to the archive) are treated as
-        not-eligible and return ``None`` without any mutation.
+        land in one locked read-modify-write, so concurrent attaches from
+        several processes lose no child, revert no count and undo no severity
+        promotion.  A resolved or dismissed parent, archived or still in the
+        root, is not eligible and returns ``None`` without any mutation.
 
         On a successful attach:
         - ``parent.dedupe_children`` gains *child_id* (appended), and is capped
@@ -2741,14 +2560,12 @@ class EscalationQueue:
           ``updated_at is None`` would make an L1/L2 rotation applying the
           "newer than triaged_at" re-verify rule trust a stale triage note and
           skip a record that has materially changed.
-        - The updated parent is written back to disk via ``_rewrite()``.  Only
-          this final file-replace step is atomic (``tempfile.mkstemp`` +
-          ``os.rename``); the preceding in-memory mutations are not.
+        - The updated parent is written back to disk in one atomic
+          tmp+rename.
         - The updated ``Escalation`` object is returned.
 
-        Returns ``None`` when:
-        - The parent file does not exist in the queue root (unknown id or
-          already archived / resolved — refusing to touch archived parents).
+        Returns ``None`` when there is no pending parent in the queue root
+        (unknown id, unparseable, or already resolved / dismissed).
 
         **Recon reuse contract (A7a/A7b):**  ``dedupe.submit_or_dedupe`` calls
         this function for *both* infra and recon dedup.  Two invariants hold:
@@ -2758,7 +2575,7 @@ class EscalationQueue:
            steward can read ``dedupe_count`` as "this finding recurred N times".
 
         2. ``parent.dedupe_fingerprint`` is **preserved** across each
-           ``_rewrite()`` call — this function does not touch it.  The
+           write — this function does not touch it.  The
            invariant is that ``submit_or_dedupe`` can match successive folds
            to the same canonical parent by fingerprint without the parent ever
            losing its fingerprint identity after the first write.
@@ -2770,22 +2587,14 @@ class EscalationQueue:
            ``dedupe_count``, and ``sweep._pick_richer`` which ranks on it, must
            not be silently blunted by a provenance bound.
         """
-        with escalation_id_lock(self.queue_dir, parent_id):
-            path = self.queue_dir / f'{parent_id}.json'
-            if not path.exists():
-                return None
-            try:
-                parent = Escalation.from_json(path.read_text())
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f'Failed to parse parent escalation {parent_id}: {e}')
-                return None
+        def fold(parent: Escalation) -> bool:
             parent.dedupe_children.append(child_id)
             # Incremented BEFORE the trim below purely so the shed WARNING can
             # report THIS attach's count: a message whose job is to assert
             # "dedupe_count is unaffected" must not quote a value one behind.
             parent.dedupe_count += 1
             # Enforce the cap in the SAME critical section, so the trim lands in
-            # the same single _rewrite as the append and there is no durable
+            # the same single write as the append and there is no durable
             # window in which an over-cap list exists.  HEAD-PRESERVING: the
             # first _MAX_DEDUPE_CHILDREN_HEAD ids established the fold and are
             # the only record of where this parent came from, so unlike
@@ -2820,7 +2629,12 @@ class EscalationQueue:
             # only ever evaluate true, while implying to a reader that a silent
             # no-op path exists.
             parent.updated_at = datetime.now(UTC).isoformat()
-            self._rewrite(parent_id, parent)
+            return True
+
+        result = self._mutate_pending(parent_id, fold)
+        parent = result.record
+        if result.outcome != 'mutated' or parent is None:
+            return None
         logger.info(
             f'Dedupe: folded {child_id} into parent {parent_id} '
             f'(dedupe_count={parent.dedupe_count}, severity={parent.severity})'
@@ -2860,48 +2674,18 @@ class EscalationQueue:
         Returns the updated Escalation on success, or the unmodified Escalation when
         there is nothing to patch (every argument None, or the note already present).
 
-        Locking: the WHOLE read-modify-write — locate, parse, guard, mutate,
-        write — is serialized per-id by ``escalation_id_lock``, matching every
-        other mutator in this module.  The load-bearing reason is NOT that the
-        two patched fields need it in isolation (they are idempotent overwrites,
-        not increments): it is that this is an RMW on the FULL record, so an
-        unlocked interleave with any of the locked mutators drops the loser's
-        change WHOLESALE — every field its in-memory copy carried, not merely
-        the patched pair.  The sidecar ``{escalation_id}.json.lock`` is the
-        correct target BECAUSE ``_atomic_write_path`` is tmp+rename (a writer
-        that flock()s the data-file path binds to a stale inode — see
-        ``escalation_id_lock``'s PRD-D3 rationale), and it lives in
-        ``queue_dir`` regardless of whether the record currently sits in the
-        root or under ``archive/YYYY-MM-DD/``.
-        Pinned by ``tests/test_queue.py::TestPatchResolutionMetadataLock``.
+        A terminal-tier mutation (:meth:`_mutate_terminal`): one locked
+        read-modify-write of the FULL record, so an interleave with any other
+        mutator cannot drop either side's change.  Pinned by
+        ``tests/test_queue.py::TestPatchResolutionMetadataLock``.
         """
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            # Locate the file (shared helper — same root-first, archive-fallback,
-            # newest-by-date logic as get()).
-            path = self._locate_path(escalation_id)
-            if path is None:
-                return None
-
-            # Parse
-            try:
-                esc = Escalation.from_json(path.read_text())
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f'Failed to parse escalation {escalation_id}: {e}')
-                return None
-
-            # Guard: only patch resolved/dismissed escalations
-            if esc.status not in ('resolved', 'dismissed'):
-                return None
-
+        def patch(esc: Escalation) -> bool:
             note_needed = (
                 append_to_resolution is not None
                 and append_to_resolution not in (esc.resolution or '')
             )
-            # No-op early return: nothing to patch — avoid disk I/O.
             if resolved_by is None and resolution_turns is None and not note_needed:
-                return esc
-
-            # Apply patches
+                return False
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
             if resolution_turns is not None:
@@ -2911,10 +2695,12 @@ class EscalationQueue:
                     f'{esc.resolution}\n\n{append_to_resolution}'
                     if esc.resolution else append_to_resolution
                 )
+            return True
 
-            # Atomically rewrite AT THE SAME PATH (tmp file in path.parent, not queue root).
-            self._atomic_write_path(path, esc.to_json())
-        return esc
+        result = self._mutate_terminal(escalation_id, patch)
+        if result.outcome in ('mutated', 'unchanged'):
+            return result.record
+        return None
 
     def note_suppressed_refile(self, escalation_id: str) -> Escalation | None:
         """Record that this record's resolution absorbed one identical refile.
@@ -2945,60 +2731,142 @@ class EscalationQueue:
         non-zero only on already-adjudicated records has no business inflating
         every pending row.
 
-        The residual gap is DISCOVERY, not access: the counter accrues only on
-        RESOLVED/DISMISSED records, which no triage surface lists, so reading it
-        means knowing the id to ask about.  The suppression WARNING in
-        ``file_unattributed_landing_escalation`` names that id on every
-        suppression, which is the intended entry point; a listing surface or a
-        named operator query for "resolutions absorbing refiles" is genuine
-        follow-up work and is filed as such rather than being silently assumed.
+        DISCOVERY is a separate surface from access: the counter accrues only
+        on RESOLVED/DISMISSED records, which no triage surface lists.  The
+        suppression WARNING in ``file_unattributed_landing_escalation`` names
+        the id on every suppression; the listing of every record with a
+        non-zero counter is
+        ``escalation/src/escalation/refile_absorption.py::absorbing_resolutions``,
+        run as the named operator query in OPERATIONS.md §"Which resolutions
+        are absorbing refiles?".
 
-        Locking: the whole read-modify-write runs under ``escalation_id_lock``
-        — a concurrent same-id bump from another harness/worker process must not
-        be lost.  ``patch_resolution_metadata`` above takes the same lock (task
-        4885); what still distinguishes the two is why the lock matters MORE
-        here.  That method's patched fields are last-write-wins SETs, so a lost
-        write is at least idempotent under retry, whereas a lost INCREMENT is
-        invisible in the final value — the counter simply under-reports forever,
-        and under exactly the load that makes a storm likely.  The lock sidecar
-        lives in ``queue_dir`` and is stable regardless of whether the record
-        currently sits in the root or the archive.
-
-        Patches the record IN PLACE wherever it lives, via ``_locate_path`` +
-        ``_atomic_write_path`` — NOT ``_rewrite``/``_atomic_write``, which
-        always target the queue root and would resurrect an archived record
-        out of the archive.
+        A terminal-tier mutation (:meth:`_mutate_terminal`), patched in place
+        wherever the record lives, root or archive.  The lock matters more here
+        than for ``patch_resolution_metadata``: a lost INCREMENT is invisible in
+        the final value, so a concurrent same-id bump from another process
+        would leave the counter under-reporting forever, under exactly the load
+        that makes a storm likely.
 
         Returns None (writing nothing) when the record is missing, unparseable,
         or still pending — a pending record has absorbed nothing, since it is
         its own open-L1 veto that suppresses the refile.
         """
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            path = self._locate_path(escalation_id)
-            if path is None:
-                return None
-
-            try:
-                esc = Escalation.from_json(path.read_text())
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f'Failed to parse escalation {escalation_id}: {e}')
-                return None
-
-            if esc.status not in ('resolved', 'dismissed'):
-                return None
-
+        def bump(esc: Escalation) -> bool:
             esc.refiles_suppressed += 1
-            self._atomic_write_path(path, esc.to_json())
+            return True
 
+        result = self._mutate_terminal(escalation_id, bump)
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None:
+            return None
         logger.info(
             f'Escalation {escalation_id} has now absorbed '
             f'{esc.refiles_suppressed} identical refile(s)'
         )
         return esc
 
-    def _rewrite(self, escalation_id: str, escalation: Escalation) -> None:
-        """Atomically rewrite an escalation's JSON file."""
-        self._atomic_write(escalation_id, escalation.to_json())
+    def _mutate(
+        self, escalation_id: str, mutate: Callable[[Escalation], bool], *,
+        tier: Literal['pending', 'terminal'], archive_after: bool, durable: bool,
+    ) -> MutationResult:
+        """THE single-record read-modify-write: lock, locate, parse, gate, mutate, write.
+
+        Under ``escalation_id_lock``, in order:
+
+        1. Find the file. The pending tier looks in the queue root only, and a
+           root miss is ``not_in_root``. The terminal tier locates root then
+           archive (``_locate_path``), and nowhere is ``not_found``.
+        2. Read and parse (``_parse_record``) → ``unparseable`` on failure. A
+           file gone by the read (archived or pruned under another process) is
+           the tier's miss outcome again.
+        3. Tier gate: the pending tier needs ``status == 'pending'``, the
+           terminal tier anything else; a refusal carries the parsed record.
+        4. ``mutate(record)``; False → ``unchanged``, nothing written.
+        5. Write in place at the located path. With *archive_after*, then move
+           the record into the archive and ensure its task's landing index has
+           a line for it (``_index_record``); a mutate that left it pending raises
+           ``ValueError`` before the write (as does a missing ``resolved_at``),
+           since an archived pending record would vanish from the root scan.
+
+        Exceptions from *mutate* or the write propagate. Callbacks, cascades
+        and logging that read the result belong after this returns, outside
+        the lock.
+
+        Why the pending tier never locates into the archive: a pending record
+        lives only in the root, so the archive cannot change its answer, and
+        ``_locate_path`` on a root miss can rglob the whole archive while this
+        lock is held. Two pending-tier callers fold into a parent found moments
+        earlier (``add_members_to_l2`` from ``escalation/server.py::create_server``'s
+        async ``promote_to_l2``, and ``attach_dedupe_child`` from
+        ``escalation/dedupe.py::attach_to_parent``, which
+        ``escalation/filing.py::EscalationFiler`` calls off the loop), and their
+        parent being resolved in the find→write window is exactly the case they
+        guard. A
+        caller that wants the archived record asks for it after this returns:
+        ``park`` through ``get()``, ``resolve`` through its terminal-tier capture.
+
+        Not every holder of ``escalation_id_lock`` comes through here. Callers
+        outside this class take it and write on their own: the relocation
+        passes in ``escalation/src/escalation/sweep.py``,
+        ``fused-memory/src/fused_memory/recon_state/backlog_policy.py::BacklogPolicy._merge_onto_persisted``
+        and ``fused-memory/scripts/backfill_gate_backlog_summaries.py``.
+        """
+        root = self.queue_dir / f'{escalation_id}.json'
+        miss: MutationOutcome = 'not_in_root' if tier == 'pending' else 'not_found'
+        with escalation_id_lock(self.queue_dir, escalation_id):
+            if tier == 'pending':
+                path: Path | None = root if root.exists() else None
+            else:
+                path = self._locate_path(escalation_id)
+            if path is None:
+                return MutationResult(miss, None)
+            try:
+                text = path.read_text()
+            except FileNotFoundError:
+                return MutationResult(miss, None)
+            esc = _parse_record(escalation_id, text)
+            if esc is None:
+                return MutationResult('unparseable', None)
+            if (esc.status == 'pending') != (tier == 'pending'):
+                return MutationResult('not_pending' if tier == 'pending' else 'not_terminal', esc)
+            if not mutate(esc):
+                return MutationResult('unchanged', esc)
+            resolved_at = esc.resolved_at
+            if archive_after and (esc.status == 'pending' or resolved_at is None):
+                raise ValueError(
+                    f'refusing to archive {escalation_id}: the mutation left it '
+                    f'{str(esc.status)!r} with resolved_at={resolved_at!r}, and an '
+                    'archived open record leaves the root scan'
+                )
+            self._atomic_write_path(path, esc.to_json(), durable=durable)
+            if archive_after and resolved_at is not None:
+                self._archive_resolved(escalation_id, resolved_at)
+                # A record filed by an index-unaware writer has no line yet, and
+                # the archive tier finds a record only through its line.
+                self._index_record(esc, ensure=True)
+        return MutationResult('mutated', esc)
+
+    def _mutate_pending(
+        self, escalation_id: str, mutate: Callable[[Escalation], bool], *,
+        archive_after: bool = False, durable: bool = False,
+    ) -> MutationResult:
+        """Mutate a PENDING record in the queue root; see :meth:`_mutate`.
+
+        *mutate* returns whether it changed the record; only a change is
+        written. *archive_after* moves the written record into the archive and
+        requires the mutate to have closed it. *durable* fsyncs the write.
+        """
+        return self._mutate(
+            escalation_id, mutate, tier='pending', archive_after=archive_after, durable=durable,
+        )
+
+    def _mutate_terminal(
+        self, escalation_id: str, mutate: Callable[[Escalation], bool],
+    ) -> MutationResult:
+        """Mutate a resolved or dismissed record in place, root or archive; see :meth:`_mutate`."""
+        return self._mutate(
+            escalation_id, mutate, tier='terminal', archive_after=False, durable=False,
+        )
 
     def _atomic_write(self, escalation_id: str, json_text: str, *, durable: bool = False) -> None:
         """Write *json_text* atomically to ``queue_dir/{escalation_id}.json``.
@@ -3012,8 +2880,7 @@ class EscalationQueue:
         after) — the same durability guarantee ``_write_seq_counter`` already
         uses. Defaults to False so existing callers are byte-identical.
 
-        Callers: submit() (durable=True), resolve(), submit_resolved(), _rewrite()
-        (the latter three keep the default durable=False).
+        Callers: _write_created() (durable=True).
         """
         self._atomic_write_path(self.queue_dir / f'{escalation_id}.json', json_text, durable=durable)
 
@@ -3032,8 +2899,8 @@ class EscalationQueue:
         after this call returns.  Plain tmp+rename alone only guarantees the
         rename is atomic, not that it is durable yet.
 
-        Callers: _atomic_write() (root targets), patch_resolution_metadata()
-        (root or archive targets), _write_seq_counter() (durable=True).
+        Callers: _atomic_write() (root targets), _mutate() (root or archive
+        targets), _write_seq_counter() (durable=True).
         """
         fd, tmp_path_str = tempfile.mkstemp(
             suffix='.tmp', prefix=path.stem, dir=str(path.parent)
@@ -3043,7 +2910,7 @@ class EscalationQueue:
                 f.write(json_text)
                 if durable:
                     f.flush()
-                    os.fsync(f.fileno())
+                    durable_fsync(f.fileno())
             os.rename(tmp_path_str, str(path))
         except Exception:
             with contextlib.suppress(OSError):
@@ -3052,53 +2919,53 @@ class EscalationQueue:
         if durable:
             dir_fd = os.open(str(path.parent), os.O_RDONLY)
             try:
-                os.fsync(dir_fd)
+                durable_fsync(dir_fd)
             finally:
                 os.close(dir_fd)
 
-    def _write_late_resolution(self, escalation_id: str, esc: Escalation) -> bool:
-        """Persist a late-resolution capture IN PLACE.  Returns True if it landed.
+    def _write_created(self, escalation: Escalation) -> None:
+        """Write a NEW record durably to the queue root; archive it when it is born closed.
 
-        Writes to ``_locate_path(escalation_id)`` — wherever the record actually
-        lives — via ``_atomic_write_path``.  Deliberately NOT ``_atomic_write``,
-        which is hard-wired to ``queue_dir/{id}.json``: by the time a late
-        resolution arrives the record has been moved into the dated archive by
-        ``_archive_resolved``, so a root-targeted write would leave a SECOND copy
-        beside the archived one — resurrecting a closed record onto the
-        pending-scan surface and creating exactly the orphan state
-        ``TestResolveIdempotent`` exists to prevent.  Also NOT
-        ``_archive_resolved``, which would try to move an already-archived file.
-        ``patch_resolution_metadata`` is the established precedent for patching
-        an already-archived record in place.
-
-        FAIL-CLOSED and LOUD: a missing path or a failed write returns False
-        (the caller then drops the in-memory entry rather than reporting a
-        capture that is not on disk) and logs a WARNING carrying the text that
-        could not be persisted, so the resolution is at worst degraded to
-        log-only — never silently lost, and never reported as captured when it
-        was not.  A capture failure must not crash the resolve() it rode in on:
-        the caller's real business (reporting the record's terminal state) is
-        already done.
+        The one write path of the creators, :meth:`submit` and
+        :meth:`submit_resolved`.  Takes ``escalation_id_lock`` so a concurrent
+        same-id mutation cannot interleave with the write.  A new record is a
+        durable fact whether it is born pending or resolved, so the write is
+        fsync'd either way.
         """
-        path = self._locate_path(escalation_id)
-        if path is None:
-            logger.warning(
-                'Could not locate on-disk record for %s; late resolution NOT '
-                'persisted and survives only in this log line: %s',
-                escalation_id, esc.late_resolutions[-1] if esc.late_resolutions else None,
-            )
-            return False
+        with escalation_id_lock(self.queue_dir, escalation.id):
+            self._atomic_write(escalation.id, escalation.to_json(), durable=True)
+            self._index_record(escalation, ensure=False)
+            if escalation.status != 'pending' and escalation.resolved_at is not None:
+                self._archive_resolved(escalation.id, escalation.resolved_at)
+
+    def _index_record(self, escalation: Escalation, *, ensure: bool) -> None:
+        """Append *escalation*'s landing-index line; with *ensure*, only when its id has none.
+
+        Called under the record's lock, after the record is durable.  A failed
+        append is a WARNING, never a raise: the record is already written, the
+        root glob still finds it while pending, and the startup sweep's pass 0
+        indexes it.  A record with no task_id is never indexed, nor is one a
+        line cannot hold (a field not of its declared type), which is a WARNING.
+        """
         try:
-            self._atomic_write_path(path, esc.to_json())
-        except Exception as exc:
+            entry = IndexEntry.of(escalation)
+        except ValueError as exc:
             logger.warning(
-                'Failed to persist late resolution for %s to %s: %s; it survives '
-                'only in this log line: %s',
-                escalation_id, path, exc,
-                esc.late_resolutions[-1] if esc.late_resolutions else None,
+                'Escalation %s cannot be indexed in the landing index: %s; '
+                'its archived copy is not read by task', escalation.id, exc,
             )
-            return False
-        return True
+            return
+        if entry is None:
+            return
+        try:
+            if ensure and any(e.id == entry.id for e in self._landing_index.read(entry.task_id).entries):
+                return
+            self._landing_index.append_entry(entry)
+        except OSError as exc:
+            logger.warning(
+                'Failed to index escalation %s (task %r) in the landing index: %s; '
+                "indexed by the next startup sweep's pass 0", entry.id, entry.task_id, exc,
+            )
 
     def _archive_resolved(self, escalation_id: str, resolved_at: str) -> None:
         """Best-effort move ``queue_dir/{escalation_id}.json`` into the dated archive subdir.
@@ -3108,7 +2975,7 @@ class EscalationQueue:
         ``get()`` can still return it — no data is lost.  Failure logs a warning
         but does not abort the resolution.
 
-        Callers: resolve(), submit_resolved().
+        Callers: _mutate() (resolve's archive_after) and _write_created().
 
         This is also the checkpoint that clears ``_archive_negative_cache``
         (see ``_cache_archive_negative``): a self-archival is a natural
@@ -3118,7 +2985,7 @@ class EscalationQueue:
         """
         path = self.queue_dir / f'{escalation_id}.json'
         try:
-            archive_dir = archive.archive_dir_for_date(self.queue_dir, resolved_at)
+            archive_dir = escalation_layout.archive_dir_for_date(self.queue_dir, resolved_at)
             archive_dir.mkdir(parents=True, exist_ok=True)
             os.replace(str(path), str(archive_dir / f'{escalation_id}.json'))
             # Incrementally update the listing cache so get() finds the newly-archived
@@ -3175,16 +3042,17 @@ class EscalationQueue:
         notes survive for the orphan reaper
         (plans/info-l0-disposition-router-prd.md boundary #16).
 
-        Returns the number of escalations where resolve() returned non-None.
-        This is an UPPER BOUND on the records this call dismissed, not an exact
-        count.  Other processes, among them fused-memory's middlewares and
-        reconciliation, write this queue directory concurrently, so a record
-        one of them resolves between get_pending() and resolve() is still
-        counted: resolve() on an already-terminal record is a no-op that
-        returns the stored record.  Nor does the count distinguish the three
-        per-record outcomes — age-annotated, strand-stamped, or
-        ``pending_secs=unknown`` for a record whose timestamp would not parse;
-        a caller that needs that detail reads the resolved records themselves.
+        Returns the exact number of records THIS call dismissed: a record is
+        counted only when resolve()'s ``ResolveOutcome`` reports it applied.
+        Other processes, among them fused-memory's middlewares and
+        reconciliation, routinely write this queue directory, so a record one
+        of them resolves between get_pending() and resolve() is an
+        already-terminal no-op here and is not counted.  The stale-strand tally
+        in the INFO line is counted the same way.  The count does not
+        distinguish the three per-record outcomes — age-annotated,
+        strand-stamped, or ``pending_secs=unknown`` for a record whose
+        timestamp would not parse; a caller that needs that detail reads the
+        resolved records themselves.
         """
         pending = self.get_pending()
         now = now or datetime.now(UTC)
@@ -3215,14 +3083,16 @@ class EscalationQueue:
                 else:
                     is_strand = False
                     per_record = f'{resolution} [pending_secs=unknown severity={esc.severity}]'
-                resolved = self.resolve(
+                outcome = blank_resolve_outcome()
+                self.resolve(
                     esc.id,
                     per_record,
                     dismiss=True,
                     resolved_by='auto-dismissed',
                     resolution_class='stale-strand' if is_strand else None,
+                    outcome=outcome,
                 )
-                if resolved is not None:
+                if outcome['applied']:
                     count += 1
                     strands += int(is_strand)
             except Exception as e:
@@ -3244,76 +3114,22 @@ class EscalationQueue:
         self._atomic_write_path(path, str(value), durable=True)
 
     def _recover_seq_from_disk(self, key: str) -> int:
-        """Highest sequence observed on disk under *key*, or 0 if none.
+        """Highest sequence on disk under id-namespace *key* (see ``make_id``), or 0.
 
-        *key* is an id-NAMESPACE key, not a task_id — see ``make_id``, which is
-        the sole caller and whose docstring carries the full contract.
+        Run only when ``make_id`` finds the counter absent or unparseable, so
+        the counter stays the sole source of the next sequence in steady state;
+        a brand-new key's first mint takes this path once.
 
-        Consulted ONLY when the counter file is ABSENT or UNPARSEABLE, never
-        while it is present and parseable, so PRD C9's contract — the
-        counter, not a directory scan, is the sole source of the next
-        sequence — holds in steady state, and task 1879's retired per-mint
-        archive glob + ``_archive_max_seq_cache`` stays retired.  ``make_id``
-        immediately makes the result durable via ``_write_seq_counter``, so
-        this runs at most once per key per counter lifetime and never
-        gates a steady-state mint.
+        Scans the queue root plus a FRESH targeted archive rglob for
+        ``esc-{key}-*.json``.  Not the memoised archive listing: a stale memo
+        would under-report the maximum and mint a colliding id.  The ``.json``
+        suffix excludes the ``.seq`` counter, the ``.json.lock`` sidecars and
+        the ``.tmp`` staging files.  Extraction is prefix-anchored on the known
+        key, so key ``'1-2'`` ignores ``esc-1-2-3-9.json``, and the maximum is
+        numeric, never lexicographic.
 
-        Not *purely* a repair path, despite the framing above: the FIRST
-        mint for every brand-new key also lands on the absent-counter
-        branch and pays one scan.  See "Cost" below.
-
-        Scans both halves of the id namespace, because a key whose
-        escalations were all resolved has evidence ONLY in the archive — and
-        that is precisely the case ``get()``'s archive fallback would
-        otherwise resolve a re-minted id to (task 3238):
-
-        - queue root: ``esc-{key}-*.json``
-        - archive subtree: ``_iter_archive_paths('esc-{key}-*.json')``
-
-        The ``.json`` suffix in the pattern is load-bearing: it excludes the
-        ``esc-{key}.seq`` counter itself, the ``{id}.json.lock``
-        sidecars, and submit's ``{id}.tmp`` staging files.
-
-        Sequence extraction is PREFIX-ANCHORED: the literal
-        ``esc-{key}-`` is stripped from the stem and the remainder must
-        parse as an int.  The key is known, never parsed back out of a
-        filename, so this is hyphen-safe by construction — recovering key
-        ``'1-2'`` correctly ignores ``esc-1-2-3-9.json`` (key ``'1-2-3'``),
-        which the glob over-matches.  Reintroducing the retired
-        parse-after-last-hyphen derivation here would resurrect that bug.
-
-        THE SCOPED GLOB HERE IS CORRECT BECAUSE IT SCOPES ON THE KEY — the
-        thing that IS in the filename.  It would NOT be correct if it scoped
-        on a stored ``task_id``, which the filename does not encode; do not
-        read this argument as transferring to ``get_by_task`` (see
-        ``make_id``).  That is exactly the trap this paragraph is worded to
-        close.
-        The comparison is NUMERIC (``max`` over parsed ints, not over stem
-        suffixes as strings): lexicographically ``'9' > '10'``, which would
-        under-report the max and mint a colliding id.
-
-        Cost, and why the archive half is a FRESH targeted rglob rather than
-        the memoised ``_get_archive_listing()``: that memo is built once per
-        instance and can predate another ``EscalationQueue`` instance's
-        archival of records under this key.  ``_locate_path`` tolerates
-        that staleness because it is an EXISTENCE lookup — it verifies a
-        memo hit with ``.exists()`` and re-probes on a memo miss — but a
-        MAXIMUM derived from a merely-incomplete memo is wrong in the
-        collision-producing direction: it under-reports and mints an id an
-        archived record already holds, the exact defect this scan exists to
-        prevent.  The freshness is therefore deliberate, and the price is
-        one archive rglob per key per counter lifetime (so, in a
-        long-lived instance, once per new key) rather than one per
-        instance — paid off the steady-state mint path, under the per-counter
-        lock, and bounded by ``prune_archive`` retention.
-
-        Recovery observes SUBMITTED records only.  An id that was minted but
-        not yet submitted when the counter was lost is invisible here and
-        can therefore still be re-minted — a residual hole inherent to any
-        disk-derived recovery, and far narrower than the pre-3238 behaviour
-        of restarting from 1.  It is also why ``make_id``'s ``OSError``
-        branch is NOT routed here: there the counter still exists and
-        remains authoritative over disk.
+        Observes submitted records only: an id minted but not yet submitted
+        when the counter was lost can still be re-minted.
         """
         prefix = f'esc-{key}-'
         pattern = f'{prefix}*.json'
@@ -3334,97 +3150,30 @@ class EscalationQueue:
         return highest
 
     def make_id(self, key: str) -> str:
-        """Generate a unique escalation ID from a durable per-KEY counter.
+        """Mint the next escalation id, ``esc-{key}-{n}``, from a durable per-key counter.
 
-        *key* IS AN ID-NAMESPACE KEY, NOT A TASK_ID.  It names two things and
-        nothing more: the durable counter ``esc-{key}.seq`` and the id stem
-        ``esc-{key}-{n}``.  It NEED NOT equal the record's stored ``task_id``,
-        and five production sites diverge deliberately:
+        *key* is an id-namespace key, not a task_id: it names the counter
+        ``esc-{key}.seq`` and the id stem, and need not equal the record's
+        stored ``task_id`` (several production minters diverge deliberately).
+        Nothing may derive a task_id from a filename or an escalation id, so
+        ``get_by_task`` filters on the stored field over an unscoped glob
+        (pinned by
+        ``tests/test_queue.py::TestGetByTaskFindsRecordsWhoseStemDoesNotEncodeTaskId``).
 
-        - ``fused-memory/src/fused_memory/middleware/curator_escalator.py`` —
-          three sites, ``make_id('curator')`` with ``task_id='task-curator'``
-        - ``fused-memory/src/fused_memory/middleware/ticket_janitor.py`` —
-          two sites, both ``make_id('ticket-janitor')``, that differ in task_id:
-          ``ticket_janitor.py::TicketJanitor._surface_probe_defect`` stores the
-          literal ``task_id='task-curator'``; the second, in
-          ``ticket_janitor.py::TicketJanitor.tick``, stores the ticket's own
-          ``task_id`` whenever one is set and not ``'_unparseable_'``, and falls
-          back to ``'task-curator'`` only otherwise.  So the second site mints
-          stem ``esc-ticket-janitor-N`` carrying a REAL NUMERIC task_id (a live
-          specimen: stem ``esc-ticket-janitor-2`` with task_id ``'2859'``).
+        The counter file holds the last-issued sequence as integer text:
 
-        So the divergence is NOT confined to synthetic anchor ids: an ordinary
-        numeric task id can own a record whose stem does not encode it.
+        - present and parseable: authoritative, with no disk scan;
+        - unparseable: reconciled by ``_recover_seq_from_disk``, logged at ERROR;
+        - absent: reconciled the same way, silent when nothing is found (a new
+          key) and logged at ERROR when records under the key already exist;
+        - ``OSError`` reading an existing file: propagates, because a
+          momentarily unreadable counter is not evidence of loss.
 
-        THEREFORE NOTHING MAY DERIVE A TASK_ID FROM A FILENAME OR FROM AN
-        ESCALATION ID.  State the false identity plainly so a future reader
-        recognises it on sight: ``stem.startswith(f'esc-{record.task_id}-')`` is
-        FALSE — 42 of 2,972 corpus records violate it, and ``'task-curator'``
-        alone carries three stem families (``esc-curator-*``,
-        ``esc-ticket-janitor-*``, ``esc-task-curator-*``).  Believing it cost TWO
-        design cycles: task 3999's 2026-08-11 amendment and
-        ``plans/resume-charter-loss-remediation-prd.md``, both withdrawn
-        2026-08-20 under ruling esc-3999-2.
-
-        The practical consequence: ``get_by_task`` globs the UNSCOPED
-        ``esc-*.json`` and filters on the STORED ``task_id`` FIELD, and must not
-        be "optimised" to a scoped ``f'esc-{task_id}-*.json'`` glob.  That was
-        rejected on its own merits in esc-3999-2, and contract D11
-        (``index_drift_detector.py``, task 3709) put an opaque dedup key in the
-        task_id slot precisely BECAUSE get_by_task filters on the stored field.
-        Pinned by
-        ``tests/test_queue.py::TestGetByTaskFindsRecordsWhoseStemDoesNotEncodeTaskId``,
-        which fails under exactly that swap.
-
-        The counter file ``queue_dir/esc-{key}.seq`` holds the
-        last-issued sequence number as plain integer text. In steady state
-        this file is the SOLE source of the next sequence: unlike the
-        retired directory/archive-scan derivation, make_id() never globs the
-        archive to "catch up" — the counter is authoritative (PRD
-        task-status-authority-prd.md contract C9 / finding 10.4).
-
-        The four read outcomes, in full:
-
-        - Present and parseable (the steady state): authoritative, taken
-          verbatim, with ZERO disk scans of any kind.
-        - Unparseable contents (``ValueError``): reconciled from a one-shot
-          bounded ``_recover_seq_from_disk`` scan and logged as an ERROR.
-          Still ERROR, not WARNING — a corrupt counter is unrecoverable data
-          loss an operator must see — but it is now self-healing rather than
-          collision-producing.
-        - An absent file: reconciled the same way.  0 recovered is the
-          common, legitimate case (a brand-new key) and stays SILENT;
-          a non-zero recovery means the counter was LOST (aggressive
-          cleanup, fresh checkout, disk restore, accidental rm of the
-          non-.json sidecar) while escalations under this key already
-          exist, and is logged as an ERROR.  Note this branch is not only a
-          repair path — every brand-new key's FIRST mint takes it and
-          pays one reconciliation scan (see ``_recover_seq_from_disk``
-          "Cost"); every mint after that is counter-derived and scan-free.
-        - An ``OSError`` while reading an EXISTING file (transient I/O error,
-          EINTR, fd exhaustion, permission flap) is NOT reconciled — it is
-          allowed to propagate so the mint fails loudly.  A present-but-
-          momentarily-unreadable counter is not evidence of loss, and
-          reconciling there would derive a maximum from SUBMITTED records
-          only, silently rewinding the counter below any id that was minted
-          but never submitted.
-
-        Reconciliation returns ``max(observed sequence on disk) + 1``, so a
-        recovered id is strictly greater than every root and archived record
-        under this key — it can never be one that ``get()``'s archive
-        fallback resolves to a pre-existing, already-resolved record (task
-        3238).  The reconciled value is written durably BEFORE the id is
-        returned, which is what bounds the repair scan to once per key
-        per counter lifetime.  The residual hole: recovery observes
-        SUBMITTED records only, so an id minted but not yet submitted when
-        the counter was lost is invisible to it and can still be re-minted.
-
-        The read -> increment -> durable write (tmp+fsync+rename+dir-fsync,
-        see ``_write_seq_counter``) all happen inside
-        ``escalation_id_lock(queue_dir, f'esc-{key}.seq')`` so concurrent
-        OS processes minting ids under the SAME key serialize on the
-        stable ``esc-{key}.seq.json.lock`` sidecar inode and never
-        observe the same counter value.
+        A reconciled id is ``max(observed) + 1``, so it never collides with a
+        root or archived record.  The read, the increment and the durable write
+        (``_write_seq_counter``) happen under
+        ``escalation_id_lock(queue_dir, f'esc-{key}.seq')``, so concurrent
+        processes minting under one key never observe the same value.
         """
         counter_id = f'esc-{key}{SEQ_COUNTER_SUFFIX}'
         counter_path = self.queue_dir / counter_id
@@ -3522,9 +3271,10 @@ def observed_submit_response(
     a requested level=1).
 
     Lives in ``queue`` rather than ``dedupe`` because it re-reads a persisted
-    record and shapes a response — it has nothing to do with fold logic, and
-    ``server._submit_or_dedupe``'s born-at-L2 branch needs it precisely because
-    that branch does NOT route through dedupe.
+    record and shapes a response — it has nothing to do with fold logic.  Its
+    typed core is :func:`observe_persisted`, which
+    ``escalation/filing.py::EscalationFiler`` also reads, so a write that does
+    NOT route through dedupe (a born-at-L2 filing) is observed the same way.
 
     COST NOTE: this adds one ``queue.get()`` per successful submit.  For a
     just-written record that is a cheap queue-root hit, but ``get()`` falls
@@ -3537,6 +3287,57 @@ def observed_submit_response(
     report ``'accepted_unpersisted'`` for a record that legitimately landed and
     was archived between submit and re-read.
     """
+    observed = observe_persisted(queue, esc_id)
+    if isinstance(observed, UnconfirmedPersist):
+        return unpersisted_response(esc_id, fallback_level, observed.persist_check)
+    if observed.status == 'pending':
+        return queued_response(esc_id, observed.level)
+    return closed_at_filing_response(
+        esc_id, observed.status, observed.resolution, observed.resolved_by, observed.level,
+    )
+
+
+# The post-write response shapes.  Each has this one home: the dict paths here
+# and ``escalation/filing.py``'s outcome ``tool_response()`` methods both call
+# them, so the MCP door and the residual dict-returning filers cannot drift.
+
+
+def queued_response(esc_id: str, level: int) -> dict[str, Any]:
+    """The response for a record the re-read found pending."""
+    return {'id': esc_id, 'status': 'queued', 'level': level}
+
+
+def closed_at_filing_response(
+    esc_id: str, status: str, resolution: str | None, resolved_by: str | None, level: int,
+) -> dict[str, Any]:
+    """The response for a record already closed when the filing returned (auto-resolved, contained, raced)."""
+    return {
+        'id': esc_id,
+        'status': status,
+        'resolution': resolution,
+        'resolved_by': resolved_by,
+        'level': level,
+    }
+
+
+@dataclass(frozen=True)
+class UnconfirmedPersist:
+    """A post-write re-read that could not confirm the record: *persist_check* is a ``models.PERSIST_CHECKS`` verdict."""
+
+    persist_check: str
+
+
+def observe_persisted(queue: EscalationQueue, esc_id: str) -> Escalation | UnconfirmedPersist:
+    """Re-read *esc_id* after a write: the persisted record, or why its persistence is unconfirmed.
+
+    The typed core of :func:`observed_submit_response`, which projects it to
+    the tool-response dict; ``escalation/filing.py::EscalationFiler`` maps it
+    to its outcomes.  Never raises: a failed read is
+    ``UnconfirmedPersist('unreadable')``, a ``None`` read is classified
+    absent or unreadable by :func:`_classify_failed_reread`, each logged at
+    ERROR.  A record already closed at filing time is returned and logged at
+    WARNING.
+    """
     try:
         persisted = queue.get(esc_id)
     except Exception as exc:
@@ -3545,7 +3346,7 @@ def observed_submit_response(
             'UNCONFIRMED and it may never reach L1 or L2',
             esc_id, exc,
         )
-        return _unpersisted_response(esc_id, fallback_level, PERSIST_CHECK_UNREADABLE)
+        return UnconfirmedPersist(PERSIST_CHECK_UNREADABLE)
     if persisted is None:
         persist_check = _classify_failed_reread(queue, esc_id)
         if persist_check == PERSIST_CHECK_ABSENT:
@@ -3562,21 +3363,14 @@ def observed_submit_response(
                 'persistence is UNCONFIRMED and it may never reach L1 or L2',
                 esc_id,
             )
-        return _unpersisted_response(esc_id, fallback_level, persist_check)
-    if persisted.status == 'pending':
-        return {'id': esc_id, 'status': 'queued', 'level': persisted.level}
-    logger.warning(
-        'Escalation %s was already %s at filing time (resolved_by=%r); '
-        'reporting observed state instead of queued',
-        esc_id, persisted.status, persisted.resolved_by,
-    )
-    return {
-        'id': esc_id,
-        'status': persisted.status,
-        'resolution': persisted.resolution,
-        'resolved_by': persisted.resolved_by,
-        'level': persisted.level,
-    }
+        return UnconfirmedPersist(persist_check)
+    if persisted.status != 'pending':
+        logger.warning(
+            'Escalation %s was already %s at filing time (resolved_by=%r); '
+            'reporting observed state instead of queued',
+            esc_id, persisted.status, persisted.resolved_by,
+        )
+    return persisted
 
 
 def _classify_failed_reread(queue: EscalationQueue, esc_id: str) -> str:
@@ -3613,7 +3407,7 @@ def _classify_failed_reread(queue: EscalationQueue, esc_id: str) -> str:
     return PERSIST_CHECK_ABSENT if located is None else PERSIST_CHECK_UNREADABLE
 
 
-def _unpersisted_response(
+def unpersisted_response(
     esc_id: str,
     fallback_level: int | None,
     persist_check: str,

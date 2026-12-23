@@ -18,23 +18,26 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _curator_helpers import (
     agent_result,
-    empty_corpus,
     escalator_double,
     make_config,
     pool_with_ids,
     prepared,
 )
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.account_state import AccountPhase, PoolFrozen
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.invocation_outcome import AuthFailed, CapHit, InvocationOutcome
-from shared.usage_gate import PoolFrozen, UsageGate
+from shared.testing import drive_to
+from shared.usage_gate import UsageGate
 
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import DeferReason, scrub_defer_error
 from fused_memory.middleware.curator_types import (
     CuratorDecision,
     PreparedCandidate,
 )
 from fused_memory.middleware.task_curator import TaskCurator
+
+pytestmark = pytest.mark.medium
 
 DEADLINE_SECS = 30.0
 
@@ -50,22 +53,25 @@ def _frozen() -> PoolFrozen:
 
 
 async def _curate(curator: TaskCurator, bundle: PreparedCandidate) -> CuratorDecision:
-    return await asyncio.wait_for(
-        curator.curate(bundle.candidate, 'p', '/x', prepared=bundle),
-        DEADLINE_SECS,
+    [decision] = await asyncio.wait_for(
+        curator.curate_prepared([bundle], 'p', '/x'), DEADLINE_SECS,
     )
+    return decision
 
 
 async def _curate_batch(
     curator: TaskCurator, bundles: list[PreparedCandidate],
 ) -> list[CuratorDecision]:
     return await asyncio.wait_for(
-        curator.curate_batch_prepared(bundles, 'p', '/x'), DEADLINE_SECS,
+        curator.curate_prepared(bundles, 'p', '/x'), DEADLINE_SECS,
     )
 
 
-async def _frozen_gate(outcome: InvocationOutcome) -> UsageGate:
-    """A real one-account gate whose only account *outcome* has just closed."""
+def _frozen_gate(phase: AccountPhase) -> UsageGate:
+    """A real one-account gate whose only account has just closed in *phase*.
+
+    A CAPPED account is capped until a whole minute about an hour ahead.
+    """
     env = {'TEST_TOKEN_ACCT_A': 'fake-token-acct-a'}
     config = UsageCapConfig(
         accounts=[AccountConfig(name='acct-a', oauth_token_env='TEST_TOKEN_ACCT_A')],
@@ -74,18 +80,19 @@ async def _frozen_gate(outcome: InvocationOutcome) -> UsageGate:
     with patch.dict(os.environ, env):
         gate = UsageGate(config)
     gate._run_probe = AsyncMock(return_value=True)
-    async with gate.invoke_slot() as slot:
-        slot.report(outcome)
+    resets_at = _an_hour_ahead() if phase is AccountPhase.CAPPED else None
+    drive_to(gate, 'acct-a', phase, resets_at=resets_at)
     return gate
 
 
-def _cap_until_later() -> CapHit:
-    return CapHit(resets_at=datetime.now(UTC) + timedelta(hours=1), reason='test cap')
+def _an_hour_ahead() -> datetime:
+    later = datetime.now(UTC) + timedelta(hours=1)
+    return later.replace(second=0, microsecond=0)
 
 
 FROZEN_OUTCOMES = [
-    pytest.param(_cap_until_later, DeferReason.ALL_ACCOUNTS_CAPPED, id='capped'),
-    pytest.param(lambda: AuthFailed(status=401), DeferReason.ACCOUNTS_AUTH_FAILED, id='auth-failed'),
+    pytest.param(AccountPhase.CAPPED, DeferReason.ALL_ACCOUNTS_CAPPED, id='capped'),
+    pytest.param(AccountPhase.AUTH_FAILED, DeferReason.ACCOUNTS_AUTH_FAILED, id='auth-failed'),
 ]
 
 
@@ -114,6 +121,33 @@ class TestDeferDecision:
             CuratorDecision(action='defer')
         with pytest.raises(ValueError, match='defer_reason'):
             CuratorDecision(action='create', defer_reason=DeferReason.ALL_ACCOUNTS_CAPPED)
+
+    def test_deferred_carries_its_error(self):
+        decision = CuratorDecision.deferred(DeferReason.LLM_FAILED, error='RuntimeError: boom')
+
+        assert decision.defer_error == 'RuntimeError: boom'
+
+    def test_deferred_stores_the_scrubbed_error(self):
+        error = 'HTTPStatusError: Client error for url https://h.invalid/v1/embeddings?api-key=SECRET'
+
+        decision = CuratorDecision.deferred(DeferReason.CORPUS_FAILED, error=error)
+
+        assert decision.defer_error == scrub_defer_error(error)
+        assert 'SECRET' not in (decision.defer_error or '')
+
+    def test_deferred_without_an_error_has_none(self):
+        assert CuratorDecision.deferred(DeferReason.LLM_FAILED).defer_error is None
+
+    def test_defer_error_only_on_a_defer(self):
+        with pytest.raises(ValueError, match='defer_error') as excinfo:
+            CuratorDecision(action='create', defer_error='x')
+
+        assert "'create'" in str(excinfo.value)
+
+    def test_log_fields_carry_the_defer_error(self):
+        decision = CuratorDecision.deferred(DeferReason.LLM_FAILED, error='RuntimeError: boom')
+
+        assert decision.to_log_fields()['defer_error'] == 'RuntimeError: boom'
 
     @pytest.mark.asyncio
     async def test_the_model_cannot_emit_defer(self):
@@ -145,6 +179,7 @@ class TestCurateDefersOnUnavailablePool:
 
         assert decision.action == 'defer'
         assert decision.defer_reason is DeferReason.ALL_ACCOUNTS_CAPPED
+        assert (decision.defer_error or '').startswith(type(error()).__name__)
         escalator.report_failure.assert_not_awaited()
         escalator.report_consecutive_degraded.assert_not_awaited()
 
@@ -188,9 +223,9 @@ class TestCurateDefersOnUnavailablePool:
         assert escalator.report_consecutive_degraded.await_args.kwargs['streak'] == 5
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(('outcome', 'reason'), FROZEN_OUTCOMES)
-    async def test_frozen_real_gate_defers_without_parking(self, tmp_path, outcome, reason):
-        gate = await _frozen_gate(outcome())
+    @pytest.mark.parametrize(('phase', 'reason'), FROZEN_OUTCOMES)
+    async def test_frozen_real_gate_defers_without_parking(self, tmp_path, phase, reason):
+        gate = _frozen_gate(phase)
         curator = _gated_curator(gate, tmp_path)
 
         decision = await _curate(curator, prepared('T'))
@@ -201,11 +236,11 @@ class TestCurateDefersOnUnavailablePool:
 
 class TestBatchDefersOnUnavailablePool:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(('outcome', 'reason'), FROZEN_OUTCOMES)
+    @pytest.mark.parametrize(('phase', 'reason'), FROZEN_OUTCOMES)
     async def test_frozen_real_gate_defers_every_llm_bound_candidate(
-        self, tmp_path, outcome, reason,
+        self, tmp_path, phase, reason,
     ):
-        gate = await _frozen_gate(outcome())
+        gate = _frozen_gate(phase)
         curator = _gated_curator(gate, tmp_path)
 
         decisions = await _curate_batch(curator, [prepared('A'), prepared('B')])
@@ -234,15 +269,18 @@ class TestBatchDefersOnUnavailablePool:
         invoke = AsyncMock(side_effect=[batch_failed, _capped(), _capped()])
 
         curator = TaskCurator(config=make_config(), taskmaster=None, invoke=invoke)
-        with patch.object(curator, '_build_corpus', side_effect=empty_corpus):
-            decisions = await _curate_batch(curator, [prepared('A'), prepared('B')])
+        decisions = await _curate_batch(curator, [prepared('A'), prepared('B')])
 
-        assert [d.action for d in decisions] == ['defer', 'defer']
-        assert invoke.await_count == 3
+        assert [(d.action, d.defer_reason) for d in decisions] == [
+            ('defer', DeferReason.ALL_ACCOUNTS_CAPPED), ('defer', DeferReason.ALL_ACCOUNTS_CAPPED),
+        ]
+        assert [call.kwargs['role'] for call in invoke.await_args_list] == [
+            'task_curator_batch', 'task_curator', 'task_curator',
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('error', [_capped, _frozen], ids=['capped', 'frozen'])
-    async def test_curate_batch_prepared_never_raises_pool_unavailable(self, error):
+    async def test_curate_prepared_never_raises_pool_unavailable(self, error):
         escalator = escalator_double()
         curator = TaskCurator(
             config=make_config(), taskmaster=None, escalator=escalator,
@@ -252,4 +290,5 @@ class TestBatchDefersOnUnavailablePool:
         decisions = await _curate_batch(curator, [prepared('A'), prepared('B')])
 
         assert [d.action for d in decisions] == ['defer', 'defer']
+        assert all((d.defer_error or '').startswith(type(error()).__name__) for d in decisions)
         escalator.report_failure.assert_not_awaited()

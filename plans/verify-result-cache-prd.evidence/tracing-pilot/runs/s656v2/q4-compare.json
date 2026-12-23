@@ -1,0 +1,595 @@
+{
+ "summary": {
+  "tests_compared": 655,
+  "tests_with_any_repo_path_missed": 27,
+  "secs_any": 42.614999999999995,
+  "tests_with_a_tracked_file_missed": 3,
+  "secs_tracked": 6.68,
+  "reasons_paths": [
+   [
+    "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)",
+    22
+   ],
+   [
+    "other (path/stat, dynamic)",
+    13
+   ],
+   [
+    "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)",
+    12
+   ],
+   [
+    "other (path/lstat, dynamic)",
+    4
+   ],
+   [
+    "openat by a dynamically linked program, not seen (direct syscall or libc-internal call)",
+    3
+   ],
+   [
+    "access by a dynamically linked program, not seen (direct syscall or libc-internal call)",
+    2
+   ],
+   [
+    "other (path/chdir, dynamic)",
+    1
+   ]
+  ],
+  "reasons_tests": [
+   [
+    "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)",
+    22
+   ],
+   [
+    "other (path/stat, dynamic)",
+    3
+   ],
+   [
+    "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)",
+    3
+   ],
+   [
+    "openat by a dynamically linked program, not seen (direct syscall or libc-internal call)",
+    2
+   ],
+   [
+    "other (path/lstat, dynamic)",
+    2
+   ],
+   [
+    "access by a dynamically linked program, not seen (direct syscall or libc-internal call)",
+    1
+   ],
+   [
+    "other (path/chdir, dynamic)",
+    1
+   ]
+  ],
+  "programs": [
+   [
+    "python",
+    32
+   ],
+   [
+    "git",
+    17
+   ],
+   [
+    "python3",
+    8
+   ]
+  ]
+ },
+ "per_test": {
+  "scripts/tests/test_allowance_reserve_report.py:TestReportStates:test_a_process_started_before_the_reported_weeks_is_active": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_allowance_reserve_report.py:TestState:test_runs_by_path_under_the_system_interpreter": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/python3",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_audit_wiped_metadata_files.py:test_main_audits_an_event_log_whose_sort_spills_when_no_file_can_be_written": [
+   {
+    "path": "<scratch>/clone/pyproject.toml",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "openat",
+    "why": "openat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/_checkout.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/_task_db_scan.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/audit_wiped_metadata_files.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/shared/src/shared",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/shared/src/shared/__init__.abi3.so",
+    "class": "repo_absent",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/shared/src/shared/__init__.cpython-313-x86_64-linux-gnu.so",
+    "class": "repo_absent",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/shared/src/shared/__init__.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/shared/src/shared/__init__.so",
+    "class": "repo_absent",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/shared/src/shared/project_layout.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/shared/src/shared/sqlite_readonly.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/shared/src/shared/tasks_db_readonly.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   }
+  ],
+  "scripts/tests/test_check_memory_metadata_census_reporting.py:test_bad_arguments_exit_nonzero_with_usage_before_probing[infinite]": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/python3",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_memory_metadata_census_reporting.py:test_last_run_just_outside_window_fails": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/python3",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_memory_metadata_census_reporting.py:test_present_but_unloaded_unit_is_not_called_not_installed[masked-MASKED-systemctl --user unmask memory-metadata-coverage-census.service]": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/python3",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_memory_metadata_census_reporting.py:test_unreadable_history_fails_loud_naming_path[stamp-missing]": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/python3",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_write_triage_attach_consumption.py:TestConsumptionProbe:test_the_designated_pair_never_names_the_evidence_child": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_write_triage_attach_consumption.py:TestJudgeModuleAttachTarget:test_a_judge_that_raises_before_rendering_is_read_statically": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_write_triage_attach_consumption.py:TestThePassNamesItsBranch:test_a_fail_names_no_branch": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_write_triage_enabled.py:test_anything_but_boolean_true_fails_closed[unparseable]": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_write_triage_flip_preconditions.py:TestEchoedArgumentIsNotATarget:test_echoed_free_text_parameter_does_not_satisfy_option_b": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_write_triage_flip_preconditions.py:TestOptionAAcceptance:test_stricter_parser_demanding_a_candidate_id_also_passes": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_write_triage_flip_preconditions.py:TestRequiredInterveningParameters:test_required_positional_intervening_parameter_still_passes": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_check_write_triage_readiness_gate.py:test_a_subcheck_is_argv_and_its_exit_code_is_a_requirement": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_drain_check.py:test_cli_fresh_window_defaults_to_120": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/python3",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_fm_wedge_forensics.py:test_cli_json_carries_the_same_episode_records": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/python3",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_laptop_battery_guard.py:TestCliQuiet:test_not_discharging_takes_no_action[Not charging-3]": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_recon_busy_check.py:test_cli_busy_prints_word_then_one_detail_line_per_cycle": [
+   {
+    "path": "<scratch>/clone",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/python3",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "scripts/tests/test_repaired_delivered_check_descriptors.py:test_quality_boundary_gate_follows_the_test_file_not_the_prose[prose-only]": [
+   {
+    "path": "<scratch>/clone/.git",
+    "class": "git_bare_probe",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/.git/HEAD",
+    "class": "git_store",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/.git/commondir",
+    "class": "git_store",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/.git/config",
+    "class": "git_store",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "openat",
+    "why": "openat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/.git/index",
+    "class": "git_store",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "openat",
+    "why": "openat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/.git/objects",
+    "class": "git_store",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "access",
+    "why": "access by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/.git/refs",
+    "class": "git_store",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "access",
+    "why": "access by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/.git",
+    "class": "repo_absent",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/.git/HEAD",
+    "class": "repo_absent",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/HEAD",
+    "class": "repo_absent",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/tests",
+    "class": "tracked_dir_probe",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "chdir",
+    "why": "other (path/chdir, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/tests/.git",
+    "class": "repo_absent",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/tests/.git/HEAD",
+    "class": "repo_absent",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   },
+   {
+    "path": "<scratch>/clone/scripts/tests/HEAD",
+    "class": "repo_absent",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "tests/scripts/test_mock_fspath_dir_isolation.py:TestEveryMockDerivedShapeIsGitIgnored:test_the_repr_file_shape_is_ignored[Mock-]": [
+   {
+    "path": "<scratch>/clone/<Mock id='128880220853584'>",
+    "class": "repo_absent",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "tests/scripts/test_mock_fspath_dir_isolation.py:TestEveryMockDerivedShapeIsGitIgnored:test_the_repr_file_shape_is_ignored[ThreadingMock-]": [
+   {
+    "path": "<scratch>/clone/<ThreadingMock id='127625228427552'>",
+    "class": "repo_absent",
+    "program": "/usr/bin/git",
+    "kind": "path",
+    "call": "newfstatat",
+    "why": "newfstatat by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "tests/scripts/test_review_all_program_apply_return.py:test_b16_an_investigate_return_applies_as_one_minted_ruling": [
+   {
+    "path": "<scratch>/clone/skills/review-all/scripts/program/fixture",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "lstat",
+    "why": "other (path/lstat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/skills/review-all/scripts/program/fixture/fake_store.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/skills/review-all/scripts/program/fixture/store.json",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "lstat",
+    "why": "other (path/lstat, dynamic)"
+   }
+  ],
+  "tests/scripts/test_review_all_program_watch_sessions.py:test_a_hand_back_is_final_iff_its_outcome_is_terminal_and_its_record_exited[in-progress-exited]": [
+   {
+    "path": "<scratch>/clone/skills/review-all/scripts/program/fixture",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "lstat",
+    "why": "other (path/lstat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/skills/review-all/scripts/program/fixture/fake_store.py",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "stat",
+    "why": "other (path/stat, dynamic)"
+   },
+   {
+    "path": "<scratch>/clone/skills/review-all/scripts/program/fixture/store.json",
+    "class": "tracked_file",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "lstat",
+    "why": "other (path/lstat, dynamic)"
+   }
+  ],
+  "tests/scripts/test_systemd_unit_environment.py:test_a_live_environ_that_reads_empty_is_unreadable_not_an_empty_environment": [
+   {
+    "path": "<scratch>/clone/tests",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "tests/scripts/test_systemd_unit_environment.py:test_not_running_is_decided_before_unmodelled_inputs": [
+   {
+    "path": "<scratch>/clone/tests",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ],
+  "tests/scripts/test_systemd_unit_environment.py:test_the_operations_recipe_runs_verbatim_and_reports_the_unit": [
+   {
+    "path": "<scratch>/clone/tests",
+    "class": "tracked_dir_probe",
+    "program": "<scratch>/clone/.venv/bin/python",
+    "kind": "path",
+    "call": "readlink",
+    "why": "readlink by a dynamically linked program, not seen (direct syscall or libc-internal call)"
+   }
+  ]
+ }
+}

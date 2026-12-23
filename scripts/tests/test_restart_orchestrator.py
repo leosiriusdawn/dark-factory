@@ -23,6 +23,8 @@ import pytest
 # would bind a module-scoped copy that shadows the conftest's session-scoped one.
 from df_pytest_isolation import assert_synthetic_units, synthetic_unit
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = Path(__file__).parent.parent / "restart-orchestrator.sh"
 # SYNTHETIC (task 3950), replacing the real `orchestrator-dark-factory.service`
 # this used to be. Task 3799 audited this fake-systemctl family and left this

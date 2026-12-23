@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _dt_helpers import fixed_clock, installed_clock
 from starlette.testclient import TestClient
 
 from dashboard.data.metrics import METRICS_SCHEMA
@@ -36,7 +37,7 @@ _PATCH_TARGET = 'dashboard.data.metrics.mcp_tool_call'
 _HEALTHY_GATE = {'paused': False, 'paused_reason': None, 'soonest_open_at': None, 'account_count': 0}
 
 # Convenience patch target for get_curator_state (resolved in the app namespace).
-_PATCH_CURATOR_STATE = 'dashboard.app.memory_data.get_curator_state'
+_PATCH_CURATOR_STATE = 'dashboard.data.memory.get_curator_state'
 
 ACCOUNT_EVENTS_SCHEMA = """\
 CREATE TABLE IF NOT EXISTS account_events (
@@ -64,7 +65,13 @@ def _make_config(tmp_path: Path, *, fused_memory_urls=None, known_project_roots=
 
 @contextmanager
 def _override_client(config):
-    """Context manager: yield a TestClient with app.state.config overridden."""
+    """Context manager: yield a TestClient with app.state.config overridden.
+
+    Its lifespan starts no sampler because
+    dashboard/tests/_dashboard_helpers.py::apply_isolated_env defaults them
+    off: the metrics sampler dials ``dashboard.data.metrics.mcp_tool_call``,
+    the seam these tests patch.
+    """
     from dashboard.app import app
 
     with TestClient(app) as c:
@@ -126,13 +133,13 @@ def test_curator_endpoint_returns_envelope_shape(client):
 def test_curator_pending_list_from_list_tickets_fanout(tmp_path: Path):
     """CURATOR_STATE.pending is built from the list_tickets MCP fan-out.
 
-    Config has one root (tmp_path). The mock returns one ticket for that root.
-    Assertions: pending list has length 1; row fields are correct;
-    state.pending_total == 1.
+    Config has one root (tmp_path). The mock returns one ticket for that root,
+    created 120s before the instant the app's clock is pinned to.
+    Assertions: pending list has length 1; row fields are correct, its age
+    measured from the installed clock; state.pending_total == 1.
     """
-    now = datetime.now(UTC)
-    created_at_dt = now - timedelta(seconds=120)
-    created_at = created_at_dt.isoformat()
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    created_at = (now - timedelta(seconds=120)).isoformat()
 
     ticket_row = {
         'ticket_id': 'tkt_a',
@@ -141,11 +148,14 @@ def test_curator_pending_list_from_list_tickets_fanout(tmp_path: Path):
     }
     mcp_result = {'project_id': 'proj_p', 'count': 1, 'tickets': [ticket_row]}
 
+    from dashboard.app import app
+
     config = _make_config(tmp_path)
     with (
         _override_client(config) as c,
         patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_result)),
         patch(_PATCH_CURATOR_STATE, new=AsyncMock(return_value=_HEALTHY_GATE)),
+        installed_clock(app, fixed_clock(now)),
     ):
         resp = c.get('/api/v2/dashboard/curator')
 
@@ -158,8 +168,7 @@ def test_curator_pending_list_from_list_tickets_fanout(tmp_path: Path):
     assert row['title'] == 'task A'
     assert row['files'] == []
     assert row['created_at'] == created_at
-    assert isinstance(row['age_seconds'], (int, float))
-    assert abs(row['age_seconds'] - 120) < 10  # allow small tolerance
+    assert row['age_seconds'] == 120
 
     assert cs['state']['pending_total'] == 1
 
@@ -338,7 +347,7 @@ def test_api_curator_delegates_to_compute_capped_now_and_windows(tmp_path: Path)
     with (
         _override_client(config) as c,
         patch(_PATCH_TARGET, new=empty_result),
-        patch('dashboard.app.compute_capped_now_and_windows', new=mock_helper),
+        patch('dashboard.api.curator.compute_capped_now_and_windows', new=mock_helper),
         patch(_PATCH_CURATOR_STATE, new=AsyncMock(return_value=_HEALTHY_GATE)),
     ):
         resp = c.get('/api/v2/dashboard/curator')
@@ -541,9 +550,9 @@ def test_api_curator_runs_fanout_and_db_concurrently(tmp_path: Path):
     returns 200 in BOTH cases — status_code alone cannot distinguish sequential
     from concurrent.  The mcp_timed_out flag is the only definitive signal.
 
-    NOTE: patch target for get_curator_sparks is dashboard.app.get_curator_sparks
+    NOTE: patch target for get_curator_sparks is dashboard.api.curator.get_curator_sparks
     (not dashboard.data.metrics.get_curator_sparks) because api_curator looks up
-    the name bound in the dashboard.app module namespace (imported at line ~61-73).
+    the name bound in its own module namespace by its from-import.
     """
     config = _make_config(tmp_path)
     sparks_started = asyncio.Event()
@@ -556,7 +565,7 @@ def test_api_curator_runs_fanout_and_db_concurrently(tmp_path: Path):
         'p99': {'labels': [], 'values': []},
     }
 
-    async def _mock_sparks(db, *, days):
+    async def _mock_sparks(db, *, days, now=None):
         sparks_started.set()
         return _empty_sparks
 
@@ -571,7 +580,7 @@ def test_api_curator_runs_fanout_and_db_concurrently(tmp_path: Path):
 
     with (
         _override_client(config) as c,
-        patch('dashboard.app.get_curator_sparks', new=_mock_sparks),
+        patch('dashboard.api.curator.get_curator_sparks', new=_mock_sparks),
         patch(_PATCH_TARGET, new=_mock_mcp),
         patch(_PATCH_CURATOR_STATE, new=AsyncMock(return_value=_HEALTHY_GATE)),
     ):
@@ -638,7 +647,7 @@ def test_api_curator_db_resolution_failure_degrades_per_leg(tmp_path: Path):
     """DB resolution failure must degrade only sparks/intervals legs, not 500.
 
     RED baseline: `metrics_db = await pool.get(...)` and
-    `cost_dbs_raw = await _cost_dbs(...)` run BEFORE asyncio.gather with no
+    `cost_dbs_raw = await cost_dbs(...)` run BEFORE asyncio.gather with no
     error handling.  An OSError from pool.get propagates out of api_curator
     → 500.  The fix moves these resolutions into per-leg wrapper coroutines
     inside the gather so safe_gather_result absorbs the failure per-leg.
@@ -653,7 +662,7 @@ def test_api_curator_db_resolution_failure_degrades_per_leg(tmp_path: Path):
 
     DbPool.get is patched at the class (dashboard.data.db.DbPool.get) because
     api_curator resolves pool.get on the app.state.db instance — patching the
-    class method covers metrics_db AND _cost_dbs→_project_scoped_dbs in one shot.
+    class method covers metrics_db AND cost_dbs→project_scoped_dbs in one shot.
 
     Expected post-fix behaviour:
     - status 200 (no 500)
@@ -737,7 +746,7 @@ def test_curator_endpoint_flows_paused_reason_from_mcp(tmp_path: Path):
 
     with (
         patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_tickets)),
-        patch('dashboard.app.memory_data.get_curator_state',
+        patch('dashboard.data.memory.get_curator_state',
               new=AsyncMock(return_value=curator_state_payload)),
         _override_client(config) as client,
     ):
@@ -763,7 +772,7 @@ def test_curator_endpoint_paused_reason_none_when_helper_offline(tmp_path: Path)
 
     with (
         patch(_PATCH_TARGET, new=AsyncMock(return_value=mcp_tickets)),
-        patch('dashboard.app.memory_data.get_curator_state',
+        patch('dashboard.data.memory.get_curator_state',
               new=AsyncMock(return_value=offline_payload)),
         _override_client(config) as client,
     ):
@@ -1020,10 +1029,10 @@ def test_api_curator_accounts_summary_failure_logs_warning(tmp_path: Path, caplo
         patch(_PATCH_TARGET, new=empty_result),
         patch(_PATCH_CURATOR_STATE, new=AsyncMock(return_value=_HEALTHY_GATE)),
         patch(
-            'dashboard.app.summarize_accounts',
+            'dashboard.api.curator.summarize_accounts',
             side_effect=RuntimeError('simulated summarize_accounts failure'),
         ),
-        caplog.at_level(logging.WARNING, logger='dashboard.app'),
+        caplog.at_level(logging.WARNING, logger='dashboard.api.curator'),
     ):
         resp = c.get('/api/v2/dashboard/curator')
 

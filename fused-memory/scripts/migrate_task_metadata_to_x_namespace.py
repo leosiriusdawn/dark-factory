@@ -97,17 +97,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-import importlib.util
 import json
 import os
 import sys
 import traceback
-import types
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from shared.mcp_session import McpToolSession
+
 DEFAULT_SERVER = 'http://127.0.0.1:8002'
+#: clientInfo.name sent at handshake; fused-memory files this script's writes under it.
+CLIENT_NAME = 'migrate-task-metadata-to-x-namespace'
 DEFAULT_PROJECT_ROOT = '/home/leo/src/dark-factory'
 
 # Where an omitted --backup-path resolves. A named constant rather than a
@@ -150,34 +152,23 @@ DEFAULT_KEYS: tuple[str, ...] = (
     'origin_reify_task',
 )
 
-# `SqliteTaskBackend.update_task` strips two families of key from the INCOMING
-# metadata payload in EVERY mode, replace included, before the write lands. So
-# a stored blob carrying one comes back lighter than the blob we sent. That is
-# the backend doing the right thing, NOT a corrupted write, so the read-back
-# must report it as information rather than raising a false corruption alarm
-# after an already-committed write.
+# `SqliteTaskBackend.update_task` strips leaked call-flags (task 2682; source of
+# truth `_RESERVED_METADATA_CONTROL_KEYS`) from the INCOMING metadata payload in
+# EVERY mode, replace included, before the write lands. So a stored blob
+# carrying one comes back lighter than the blob we sent. That is the backend
+# doing the right thing, NOT a corrupted write: the task-2682/2735 defect class
+# that `strip_leaked_control_keys.py` exists to repair, in this same corpus. The
+# read-back reports it as information rather than raising a false corruption
+# alarm after an already-committed write.
 #
-# - Leaked call-flags (task 2682; source of truth
-#   `_RESERVED_METADATA_CONTROL_KEYS`): the task-2682/2735 defect class that
-#   `strip_leaked_control_keys.py` exists to repair, in this same corpus. The
-#   stored blob was carrying a leak and is now clean.
-# - Wait anchors (task 3816; source of truth `_MACHINE_AUTHORED_METADATA_KEYS`):
-#   machine-authored keys only the status chokepoints and the v4->v5 back-fill
-#   may write. A replace deliberately drops the stored anchor, and the status
-#   chokepoints re-stamp it on the next pending transition.
+# The wait anchors are not in this set: a replace carries the stored ones
+# across (sqlite_task_backend.py::carry_machine_authored_metadata), so they read
+# back like any sibling.
 #
-# Both live in fused_memory/backends/sqlite_task_backend.py. Duplicated as
-# literals here (rather than imported) to keep the heavy backend package off
-# this module's import path — the same reason `_load_sibling_client` is lazy.
-# The test suite imports the backend constants and asserts they stay in
-# lockstep.
-BACKEND_STRIPPED_CONTROL_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode'})
-BACKEND_STRIPPED_WAIT_ANCHOR_KEYS: frozenset[str] = frozenset(
-    {'pending_since', 'pending_since_backfilled'},
-)
-BACKEND_STRIPPED_KEYS: frozenset[str] = (
-    BACKEND_STRIPPED_CONTROL_KEYS | BACKEND_STRIPPED_WAIT_ANCHOR_KEYS
-)
+# Duplicated as a literal here (rather than imported) to keep the heavy backend
+# package off this module's import path. The test suite imports the backend
+# constant and asserts they stay in lockstep.
+BACKEND_STRIPPED_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode', 'text_mode'})
 
 
 class WriteRejectedError(RuntimeError):
@@ -508,31 +499,13 @@ def recovery_pointer(backup_path: Path) -> str:
     )
 
 
-def _load_sibling_client() -> type:
-    """Reuse ``FusedMemoryClient`` from ``strip_leaked_control_keys.py``.
+def open_client(server_url: str) -> McpToolSession:
+    """The production task-store client at *server_url*: the shared MCP session.
 
-    Loaded lazily and by path: the sibling script imports the fused_memory
-    backend package at module scope, and keeping that off this module's import
-    path lets the pure transform, the payload builder and the CLI parser be
-    imported (and unit-tested) with no heavy dependencies. Deliberately NOT a
-    second protocol client — there is one JSON-RPC handshake in this repo.
+    Entering it runs the handshake. It is :func:`main_async`'s default
+    ``open_client``, a parameter so the end-to-end tests can open a fake.
     """
-    sibling = Path(__file__).parent / 'strip_leaked_control_keys.py'
-    mod_name = 'strip_leaked_control_keys'
-    existing = sys.modules.get(mod_name)
-    if existing is not None and hasattr(existing, 'FusedMemoryClient'):
-        return existing.FusedMemoryClient
-    spec = importlib.util.spec_from_file_location(mod_name, sibling)
-    if spec is None or spec.loader is None:
-        raise ImportError(f'Cannot load the JSON-RPC client from {sibling}')
-    module: types.ModuleType = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
-    try:
-        spec.loader.exec_module(module)  # type: ignore[union-attr]
-    except Exception:
-        sys.modules.pop(mod_name, None)
-        raise
-    return module.FusedMemoryClient
+    return McpToolSession(server_url, client_name=CLIENT_NAME)
 
 
 async def _fetch_task(client, task_id: str, project_root: str) -> dict:
@@ -587,27 +560,17 @@ def _verify_read_back(
         if key in after_meta:
             problems.append(f'(b) old spelling {key} still present')
 
-    # The backend drops both strip families from any incoming payload, so those
-    # keys are expected to be absent from the read-back even though we sent
-    # them. Discount them before the key-set comparison instead of reporting a
-    # write that did the right thing as corruption — one note per family, so a
-    # sweep log tells a leaked flag from a dropped anchor at a glance.
-    stripped_control = sorted(set(expected_meta) & BACKEND_STRIPPED_CONTROL_KEYS)
+    # The backend drops leaked control keys from any incoming payload, so they
+    # are expected to be absent from the read-back even though we sent them.
+    # Discount them before the key-set comparison instead of reporting a write
+    # that did the right thing as corruption.
+    stripped_control = sorted(set(expected_meta) & BACKEND_STRIPPED_KEYS)
     if stripped_control:
         notes.append(
             f'(i) backend stripped its reserved control key(s) {stripped_control} '
             f'from the written blob — expected: update_task removes these from every '
             f'incoming payload (sqlite_task_backend._RESERVED_METADATA_CONTROL_KEYS). '
             f'The stored blob was carrying a leaked control key and is now clean.'
-        )
-    stripped_anchors = sorted(set(expected_meta) & BACKEND_STRIPPED_WAIT_ANCHOR_KEYS)
-    if stripped_anchors:
-        notes.append(
-            f'(i) backend dropped the stored wait-anchor key(s) {stripped_anchors} — '
-            f'expected: update_task strips machine-authored keys from every incoming '
-            f'payload (sqlite_task_backend._MACHINE_AUTHORED_METADATA_KEYS), so a '
-            f'replace drops the stored anchor; the status chokepoints re-stamp it on '
-            f'the next pending transition.'
         )
     expected_keys = set(expected_meta) - BACKEND_STRIPPED_KEYS
 
@@ -637,7 +600,7 @@ def _verify_read_back(
     return problems, notes
 
 
-async def main_async(args: argparse.Namespace) -> int:
+async def main_async(args: argparse.Namespace, *, open_client=open_client) -> int:
     project_root = args.project_root or os.environ.get(
         'DARK_FACTORY_PROJECT_ROOT', DEFAULT_PROJECT_ROOT,
     )
@@ -672,8 +635,7 @@ async def main_async(args: argparse.Namespace) -> int:
     else:
         print('  [warn] --force: key-safety validation SKIPPED')
 
-    client_cls = _load_sibling_client()
-    async with client_cls(args.server_url) as client:
+    async with open_client(args.server_url) as client:
         before_task = await _fetch_task(client, args.task_id, project_root)
         before_meta = _coerce_metadata(before_task)
 
@@ -726,7 +688,7 @@ async def main_async(args: argparse.Namespace) -> int:
         print(f'  pre-write snapshot saved: {backup_path}')
 
         # The write call itself is already past the point of no return: the
-        # sibling client is an `httpx.AsyncClient(timeout=30.0)` and this is a
+        # shared session's default call timeout is 30 s and this is a
         # whole-blob replace of a row that runs to tens of KB, so a read
         # timeout on a POST the server DID apply is the most plausible way to
         # reach "committed but UNVERIFIED" at all — likelier than the

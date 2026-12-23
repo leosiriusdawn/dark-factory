@@ -14,22 +14,22 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, TypeVar
 
+from shared.project_layout import offline_lane_dir
 from shared.safe_io import atomic_write_text
 
+from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key
+from orchestrator.offline_lane_names import (
+    LEGACY_INFRA_COMMAND as LEGACY_INFRA_COMMAND,  # debt: ticket tkt_0RXPEG2QGT341K0N1XSF8ENC17
+)
+from orchestrator.offline_lane_names import (
+    LEGACY_NUMERIC_COMMAND as LEGACY_NUMERIC_COMMAND,  # debt: ticket tkt_0RXPEG2QGT341K0N1XSF8ENC17
+)
 from orchestrator.verify_classify import is_external_kill_rc
 
 logger = logging.getLogger(__name__)
 
-RECORD_RETENTION = timedelta(days=14)
+RECORD_RETENTION = timedelta(days=60)
 FIRST_LINE_MAX_CHARS = 300
-
-# Underscored because command_key's alphabet cannot produce '_', so no slug is a
-# legacy key; a generic pass named exactly a legacy name is refused by
-# RunRecordStore.allocate_pass. Distinct names that slug alike share a directory
-# until task 4078's name validator lands, and reads filter on the header command.
-LEGACY_NUMERIC_COMMAND = 'legacy_numeric'
-LEGACY_INFRA_COMMAND = 'legacy_infra'
-LEGACY_COMMANDS: frozenset[str] = frozenset({LEGACY_NUMERIC_COMMAND, LEGACY_INFRA_COMMAND})
 
 _FAILURE_KINDS = frozenset({'failed', 'error'})
 _PASS_ID_TIMESTAMP_FORMAT = '%Y%m%dT%H%M%S'
@@ -54,6 +54,7 @@ class Leg(StrEnum):
 class EndedBy(StrEnum):
     EXIT = 'exit'
     SIGNAL = 'signal'
+    TIMEOUT = 'timeout'
 
 
 class ProbeKind(StrEnum):
@@ -76,13 +77,6 @@ def classify_exit(returncode: int) -> EndedBy:
     return EndedBy.EXIT
 
 
-def command_key(name: str) -> str:
-    """The directory and sentinel-id slug of a command name; legacy names pass through."""
-    if name in LEGACY_COMMANDS:
-        return name
-    return re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-') or 'command'
-
-
 def records_root(project_root: str | Path | None) -> Path:
     if not project_root or str(project_root) == 'None':
         fallback = Path(tempfile.mkdtemp(prefix='offline-lane-records-'))
@@ -92,7 +86,7 @@ def records_root(project_root: str | Path | None) -> Path:
             fallback,
         )
         return fallback
-    return Path(project_root, 'data', 'orchestrator', 'offline-lane')
+    return offline_lane_dir(project_root)
 
 
 def pass_id_for(started_at: datetime, head: str) -> str:
@@ -186,6 +180,35 @@ class ProbeResult:
         )
 
 
+def _non_negative_number(fields: Mapping[str, Any], key: str) -> float:
+    value = fields.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        raise ValueError(f"'pressure' {key!r} must be a non-negative number, got {value!r}")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class WindowPressure:
+    """Mean percentages of a sub-run's wall time during which some host task stalled on CPU or IO."""
+
+    cpu_some_percent: float
+    io_some_percent: float
+
+    @classmethod
+    def from_json(cls, payload: object) -> WindowPressure:
+        fields = _mapping(payload, 'pressure')
+        return cls(
+            cpu_some_percent=_non_negative_number(fields, 'cpu_some_percent'),
+            io_some_percent=_non_negative_number(fields, 'io_some_percent'),
+        )
+
+
+def _pressure_from_json(fields: Mapping[str, Any]) -> WindowPressure | None:
+    """Absent or null for a record written before the lane took window readings (task 12679)."""
+    reading = fields.get('pressure')
+    return None if reading is None else WindowPressure.from_json(reading)
+
+
 @dataclass(frozen=True)
 class RunRecord:
     command: str
@@ -203,6 +226,7 @@ class RunRecord:
     outcomes: dict[str, str] | None
     session_complete: bool
     probe: ProbeResult | None
+    pressure: WindowPressure | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -221,6 +245,7 @@ class RunRecord:
             'outcomes': self.outcomes,
             'session_complete': self.session_complete,
             'probe': None if self.probe is None else asdict(self.probe),
+            'pressure': None if self.pressure is None else asdict(self.pressure),
         }
 
     @classmethod
@@ -248,6 +273,7 @@ class RunRecord:
             outcomes=outcomes,
             session_complete=_get(fields, 'session_complete', bool),
             probe=None if probe is None else ProbeResult.from_json(probe),
+            pressure=_pressure_from_json(fields),
         )
 
 
@@ -400,6 +426,7 @@ class RunRecordStore:
         return self._clock()
 
     def pass_directory(self, command: str, pass_id: str) -> Path:
+        """Under ``command_key(command)``, a key no two ``config.py::LaneCommand`` names share."""
         return self.root / command_key(command) / pass_id
 
     def allocate_pass(self, command: str, leg: Leg | str, head: str) -> LanePass:

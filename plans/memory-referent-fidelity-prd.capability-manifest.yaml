@@ -172,7 +172,7 @@ tasks:
       kind: grep
       pattern: _verify_episode_referents
       paths:
-      - fused-memory/src/fused_memory/services/memory_service.py
+      - fused-memory/src/fused_memory/services/episode_identity.py
       expect: present
   - name: set-membership-and-per-edge-pairing
     binding: capability→producer — producer:ζ; both checks per resolved decision 7

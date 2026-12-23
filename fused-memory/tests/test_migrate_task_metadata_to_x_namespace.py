@@ -8,9 +8,10 @@ This suite covers the script's PURE transform (``plan_x_namespace_migration``),
 its write-payload builder (``build_update_payload``), its read-back proof
 (``_verify_read_back``), its ``--keys`` safety guard
 (``validate_migration_keys``), its pre-write snapshot (``write_backup``) and
-its CLI contract. No network, no live DB: the live httpx/JSON-RPC plumbing is
-reused wholesale from strip_leaked_control_keys.py and is exercised
-operationally.
+its CLI contract. No live DB: ``main_async`` takes its client from an
+``open_client`` keyword, so the end-to-end runs pass a fake, and one test
+drives the default opener over a real-socket ``StubMcpServer`` to pin the
+script's own handshake.
 
 The payload-builder tests are load-bearing safety, not ceremony. Task 3083
 carries a one-of-a-kind ~6 KB hand-curated evidence log in its `description`
@@ -29,7 +30,9 @@ from pathlib import Path
 
 import pytest
 from _fm_helpers import load_script_module
+from shared.mcp_session import MCP_PROTOCOL_VERSION
 from shared.task_metadata import parse_metadata
+from shared.testing_mcp_stub import StubMcpServer
 
 SCRIPT_PATH = (
     Path(__file__).parent.parent / 'scripts' / 'migrate_task_metadata_to_x_namespace.py'
@@ -42,8 +45,6 @@ build_update_payload = _mod.build_update_payload
 build_parser = _mod.build_parser
 DEFAULT_KEYS = _mod.DEFAULT_KEYS
 BACKEND_STRIPPED_KEYS = _mod.BACKEND_STRIPPED_KEYS
-BACKEND_STRIPPED_CONTROL_KEYS = _mod.BACKEND_STRIPPED_CONTROL_KEYS
-BACKEND_STRIPPED_WAIT_ANCHOR_KEYS = _mod.BACKEND_STRIPPED_WAIT_ANCHOR_KEYS
 MigrationCollisionError = _mod.MigrationCollisionError
 assert_write_accepted = _mod.assert_write_accepted
 WriteRejectedError = _mod.WriteRejectedError
@@ -510,63 +511,57 @@ def test_verify_read_back_reports_backend_stripped_control_keys_as_info():
     assert notes[0].startswith('(i)')
 
 
-def test_read_back_treats_a_stripped_wait_anchor_as_a_note_not_drift():
-    """A stored wait anchor dropped by the backend must not read as corruption.
+def test_read_back_verifies_a_carried_wait_anchor_like_any_sibling():
+    """A replace carries the stored wait anchor across (task 13268), so the
+    anchor comes back exactly as stored and needs no note.
 
-    `SqliteTaskBackend.update_task` strips caller-supplied `pending_since` /
-    `pending_since_backfilled` in every mode (task 3816), so a replace write
-    drops the stored anchor by design. Every done task that was pending at the
-    v4->v5 back-fill carries both keys, so this is the common case for a
-    corpus sweep, not an edge.
+    Every done task that was pending at the v4->v5 back-fill carries both
+    keys, so this is the common case for a corpus sweep, not an edge.
     """
     problems, notes = _run_verify(
         extra_before={
             'pending_since': '2026-09-04T14:42:35.252Z',
             'pending_since_backfilled': True,
         },
-        mutate=lambda m: (m.pop('pending_since'), m.pop('pending_since_backfilled')),
+    )
+
+    assert problems == []
+    assert notes == []
+
+
+def test_read_back_reports_a_changed_anchor_as_value_drift():
+    problems, _ = _run_verify(
+        extra_before={'pending_since': '2026-09-04T14:42:35.252Z'},
+        mutate=lambda m: m.__setitem__('pending_since', '2000-01-01T00:00:00.000Z'),
+    )
+
+    assert '(c) value drift on pending_since' in problems
+
+
+def test_backend_stripped_keys_match_the_backend_source_of_truth():
+    """The literal in the script must not drift from the backend's frozenset.
+
+    The script hard-codes the set to keep the heavy backend package off its
+    import path; this is the anti-drift guard that buys that back.
+    """
+    from fused_memory.backends.sqlite_task_backend import _RESERVED_METADATA_CONTROL_KEYS
+
+    assert BACKEND_STRIPPED_KEYS == _RESERVED_METADATA_CONTROL_KEYS
+
+
+def test_read_back_notes_a_stripped_control_key_and_verifies_the_carried_anchor():
+    """A blob carrying a leaked control key and a wait anchor gets exactly one
+    note, for the control key; the anchor verifies like any sibling."""
+    problems, notes = _run_verify(
+        extra_before={'append': True, 'pending_since': '2026-09-04T14:42:35.252Z'},
+        mutate=lambda m: m.pop('append'),
     )
 
     assert problems == [], problems
     assert len(notes) == 1
     assert notes[0].startswith('(i)')
-    assert 'pending_since' in notes[0]
-    assert 'pending_since_backfilled' in notes[0]
-
-
-def test_backend_stripped_keys_match_the_backend_source_of_truth():
-    """The literal in the script must not drift from the backend's frozensets.
-
-    The script hard-codes the set to keep the heavy backend package off its
-    import path; this is the anti-drift guard that buys that back. It covers
-    both strip families: leaked call-flags (task 2682) and machine-authored
-    wait anchors (task 3816).
-    """
-    from fused_memory.backends.sqlite_task_backend import (
-        _MACHINE_AUTHORED_METADATA_KEYS,
-        _RESERVED_METADATA_CONTROL_KEYS,
-    )
-    assert BACKEND_STRIPPED_KEYS == (
-        _RESERVED_METADATA_CONTROL_KEYS | _MACHINE_AUTHORED_METADATA_KEYS
-    )
-    assert BACKEND_STRIPPED_CONTROL_KEYS == _RESERVED_METADATA_CONTROL_KEYS
-    assert BACKEND_STRIPPED_WAIT_ANCHOR_KEYS == _MACHINE_AUTHORED_METADATA_KEYS
-
-
-def test_read_back_reports_each_strip_family_in_its_own_note():
-    """A blob carrying both a leaked control key and a wait anchor gets one
-    note per family, so an operator can tell them apart without parsing."""
-    problems, notes = _run_verify(
-        extra_before={'append': True, 'pending_since': '2026-09-04T14:42:35.252Z'},
-        mutate=lambda m: (m.pop('append'), m.pop('pending_since')),
-    )
-
-    assert problems == [], problems
-    assert len(notes) == 2
-    assert all(note.startswith('(i)') for note in notes)
-    control_note, anchor_note = notes
-    assert 'append' in control_note and 'pending_since' not in control_note
-    assert 'pending_since' in anchor_note and 'append' not in anchor_note
+    assert 'append' in notes[0]
+    assert 'pending_since' not in notes[0]
 
 
 # --- case 10: --keys safety validation --------------------------------------
@@ -624,25 +619,24 @@ def test_cli_exposes_force_to_override_key_validation():
 
 
 @pytest.mark.asyncio
-async def test_unsafe_keys_abort_before_the_server_is_even_contacted(monkeypatch, capsys):
+async def test_unsafe_keys_abort_before_the_server_is_even_contacted(capsys):
     """The guard's value is entirely in its POSITION.
 
     Validating after the fetch (or worse, after the write) would be useless: by
     then the damage is either imminent or done. This pins that `main_async`
-    returns non-zero without ever constructing the JSON-RPC client — asserted by
-    making client construction explode.
+    returns non-zero without ever opening the MCP client — asserted by making
+    the opener explode.
 
     Awaited under pytest-asyncio (the suite runs `asyncio_mode = "strict"`)
     rather than via a bare `asyncio.run`, which would build and tear down its
     own loop inside a suite full of async tests.
     """
-    def _boom():
+    def _boom(url: str):
         raise AssertionError('the server must not be contacted with unsafe --keys')
 
-    monkeypatch.setattr(_mod, '_load_sibling_client', _boom)
     args = build_parser().parse_args(['--task-id', '3083', '--keys', 'files', '--apply'])
 
-    assert await _mod.main_async(args) == 1
+    assert await _mod.main_async(args, open_client=_boom) == 1
     assert 'files' in capsys.readouterr().err
 
 
@@ -800,12 +794,11 @@ class _FakeClient:
         raise AssertionError(f'unexpected tool call: {name!r}')
 
 
-def _fake_client_cls(client: _FakeClient) -> type:
-    """Wrap one fake in the CLASS shape `main_async` expects.
+def _opener(client: _FakeClient) -> type:
+    """An ``open_client`` for `main_async` that opens *client*.
 
-    `main_async` resolves `client_cls = _load_sibling_client()` and then does
-    `async with client_cls(url) as client`, so the monkeypatch seam has to
-    yield a class, not an instance. Binding that class to a single shared
+    `main_async` does `async with open_client(url) as client`, so the opener
+    maps a URL to an async context manager. Binding it to a single shared
     `_FakeClient` is what lets two consecutive `main_async` runs see ONE
     evolving task row.
     """
@@ -821,11 +814,6 @@ def _fake_client_cls(client: _FakeClient) -> type:
             return await client.__aexit__(*exc)
 
     return _BoundFakeClient
-
-
-def _install_fake_client(monkeypatch, client: _FakeClient) -> _FakeClient:
-    monkeypatch.setattr(_mod, '_load_sibling_client', lambda: _fake_client_cls(client))
-    return client
 
 
 def test_default_backup_path_is_stamped_per_run():
@@ -865,7 +853,7 @@ async def test_documented_per_task_rerun_keeps_the_true_pre_migration_backup(
     nothing into a shared /tmp; `_utcnow` is pinned to two instants so "two
     runs, minutes apart" needs no sleep and the assertion stays exact.
     """
-    _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     monkeypatch.setattr(_mod, 'DEFAULT_BACKUP_DIR', tmp_path)
     stamps = iter([
         datetime(2026, 8, 15, 9, 30, 0, tzinfo=UTC),
@@ -876,11 +864,11 @@ async def test_documented_per_task_rerun_keeps_the_true_pre_migration_backup(
     first = build_parser().parse_args(
         ['--task-id', '3083', '--keys', 'origin_escalation', '--apply'],
     )
-    assert await _mod.main_async(first) == 0
+    assert await _mod.main_async(first, open_client=_opener(client)) == 0
     second = build_parser().parse_args(
         ['--task-id', '3083', '--keys', 'origin_reify_task', '--apply'],
     )
-    assert await _mod.main_async(second) == 0
+    assert await _mod.main_async(second, open_client=_opener(client)) == 0
 
     written = sorted(tmp_path.glob('*.json'))
     assert len(written) == 2, f'each run must get its own snapshot; got {written}'
@@ -941,7 +929,7 @@ async def test_main_async_refuses_the_write_when_the_backup_path_is_already_take
     if it is also fatal — a refusal that let the write proceed would leave the
     operator with a committed change and someone else's backup.
     """
-    client = _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     occupied = tmp_path / 'before.json'
     sentinel = '{"an earlier run": "wrote this"}'
     occupied.write_text(sentinel)
@@ -951,7 +939,7 @@ async def test_main_async_refuses_the_write_when_the_backup_path_is_already_take
         '--apply', '--backup-path', str(occupied),
     ])
 
-    assert await _mod.main_async(args) == 1
+    assert await _mod.main_async(args, open_client=_opener(client)) == 1
     assert 'update_task' not in client.tools_called, 'no write without a fresh snapshot'
 
     err = capsys.readouterr().err
@@ -993,7 +981,7 @@ async def test_dry_run_advertises_the_shape_it_cannot_yet_resolve(
     run that resolved an instant at all would blow up here rather than quietly
     printing a stale one.
     """
-    _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     monkeypatch.setattr(_mod, 'DEFAULT_BACKUP_DIR', tmp_path)
 
     def _no_clock_in_a_dry_run():
@@ -1002,7 +990,7 @@ async def test_dry_run_advertises_the_shape_it_cannot_yet_resolve(
     monkeypatch.setattr(_mod, '_utcnow', _no_clock_in_a_dry_run)
 
     args = build_parser().parse_args(['--task-id', '3083', '--keys', 'origin_escalation'])
-    assert await _mod.main_async(args) == 0
+    assert await _mod.main_async(args, open_client=_opener(client)) == 0
 
     out = capsys.readouterr().out
     assert '<UTC-stamp>' in out
@@ -1021,13 +1009,13 @@ async def test_an_explicit_backup_path_is_printed_verbatim_in_a_dry_run(
     time. `--backup-path` is knowable — it was typed — and rehearsing it has to
     show exactly the file the apply will create.
     """
-    _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     chosen = tmp_path / 'chosen.json'
 
     args = build_parser().parse_args(
         ['--task-id', '3083', '--keys', 'origin_escalation', '--backup-path', str(chosen)],
     )
-    assert await _mod.main_async(args) == 0
+    assert await _mod.main_async(args, open_client=_opener(client)) == 0
 
     out = capsys.readouterr().out
     assert str(chosen) in out
@@ -1046,7 +1034,7 @@ async def test_a_same_second_default_collision_steps_aside_instead_of_aborting(
     script can simply pick the next free name — the create stays exclusive, so
     the safety property (never replace an existing snapshot) is untouched.
     """
-    _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     monkeypatch.setattr(_mod, 'DEFAULT_BACKUP_DIR', tmp_path)
     monkeypatch.setattr(
         _mod, '_utcnow', lambda: datetime(2026, 8, 15, 9, 30, 0, tzinfo=UTC),
@@ -1055,11 +1043,11 @@ async def test_a_same_second_default_collision_steps_aside_instead_of_aborting(
     first = build_parser().parse_args(
         ['--task-id', '3083', '--keys', 'origin_escalation', '--apply'],
     )
-    assert await _mod.main_async(first) == 0
+    assert await _mod.main_async(first, open_client=_opener(client)) == 0
     second = build_parser().parse_args(
         ['--task-id', '3083', '--keys', 'origin_reify_task', '--apply'],
     )
-    assert await _mod.main_async(second) == 0, 'a machine-chosen collision must not abort'
+    assert await _mod.main_async(second, open_client=_opener(client)) == 0, 'a machine-chosen collision must not abort'
 
     stamped = tmp_path / 'task-3083-metadata-before-20260815T093000Z.json'
     stepped_aside = tmp_path / 'task-3083-metadata-before-20260815T093000Z-2.json'
@@ -1112,11 +1100,11 @@ def _apply_args(backup_path, keys: str = 'origin_escalation'):
 
 
 class _SimulatedTransportFailure(Exception):
-    """Stands in for an `httpx.ReadTimeout` on the write POST.
+    """Stands in for the client's lost reply to the write POST.
 
-    Spelled locally rather than raising the real httpx type: this module is
-    deliberately importable with no network stack, and the guard under test
-    catches `Exception`, so the concrete class is not what is being pinned.
+    Spelled locally rather than as the shared session's TRANSPORT
+    ``McpCallError``: the guard under test catches `Exception`, so the
+    concrete class is not what is being pinned.
     """
 
 
@@ -1137,11 +1125,11 @@ async def test_read_back_fetch_failure_still_prints_the_recovery_pointer(
     for, so this exit must name it — not hand back a traceback and a non-zero
     exit for the operator to interpret.
     """
-    client = _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     client.get_task_script = [None, {'unexpected': 'shape'}]
     backup = tmp_path / 'fetch-failure.json'
 
-    assert await _mod.main_async(_apply_args(backup)) == 1
+    assert await _mod.main_async(_apply_args(backup), open_client=_opener(client)) == 1
 
     err = capsys.readouterr().err
     assert str(backup) in err
@@ -1160,7 +1148,7 @@ async def test_read_back_verification_exception_still_prints_the_recovery_pointe
     stored blob that is not a dict, which is a real shape a damaged row can
     have.
     """
-    _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
 
     def _boom(**kwargs):
         raise RuntimeError('boom')
@@ -1168,7 +1156,7 @@ async def test_read_back_verification_exception_still_prints_the_recovery_pointe
     monkeypatch.setattr(_mod, '_verify_read_back', _boom)
     backup = tmp_path / 'verify-exception.json'
 
-    assert await _mod.main_async(_apply_args(backup)) == 1
+    assert await _mod.main_async(_apply_args(backup), open_client=_opener(client)) == 1
 
     err = capsys.readouterr().err
     assert str(backup) in err
@@ -1188,17 +1176,17 @@ async def test_recovery_pointer_is_identical_on_the_drift_exit_and_the_exception
     rendered sentence VERBATIM on both exits rather than substring-matching a
     fragment in each.
     """
-    drift_client = _install_fake_client(monkeypatch, _FakeClient())
+    drift_client = _FakeClient()
     drift_client.get_task_script = [None, _drop_a_sibling_key]
     drift_backup = tmp_path / 'drift.json'
-    assert await _mod.main_async(_apply_args(drift_backup)) == 1
+    assert await _mod.main_async(_apply_args(drift_backup), open_client=_opener(drift_client)) == 1
     drift_err = capsys.readouterr().err
     assert 'key-set drift' in drift_err, 'this must be the EXISTING reported-drift exit'
 
-    crash_client = _install_fake_client(monkeypatch, _FakeClient())
+    crash_client = _FakeClient()
     crash_client.get_task_script = [None, {'unexpected': 'shape'}]
     crash_backup = tmp_path / 'crash.json'
-    assert await _mod.main_async(_apply_args(crash_backup)) == 1
+    assert await _mod.main_async(_apply_args(crash_backup), open_client=_opener(crash_client)) == 1
     crash_err = capsys.readouterr().err
 
     assert recovery_pointer(drift_backup) in drift_err
@@ -1214,11 +1202,11 @@ async def test_read_back_exception_still_surfaces_the_underlying_cause(
     The complaint is that a stack trace arrives INSTEAD of the recovery
     instruction; the fix is both, not a trade.
     """
-    client = _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     client.get_task_script = [None, {'unexpected': 'shape'}]
     backup = tmp_path / 'cause.json'
 
-    assert await _mod.main_async(_apply_args(backup)) == 1
+    assert await _mod.main_async(_apply_args(backup), open_client=_opener(client)) == 1
 
     err = capsys.readouterr().err
     assert 'get_task returned an unexpected payload' in err
@@ -1232,19 +1220,19 @@ async def test_write_call_that_never_returns_still_prints_the_recovery_pointer(
     """The write POST raised; the server may have committed anyway.
 
     This is the likeliest real instance of "committed but UNVERIFIED": the
-    sibling client is an `httpx.AsyncClient(timeout=30.0)` and the payload is a
+    shared session's default call timeout is 30 s and the payload is a
     whole-blob replace of a ~20 KB row, so a read timeout on a write the server
     did apply is far more plausible than the malformed read-back payloads the
     tests above drive. The fake mutates the row BEFORE raising, exactly as a
     server that committed and then lost the reply.
     """
-    client = _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     client.update_task_error = _SimulatedTransportFailure(
         'ReadTimeout: the server sent no reply within 30.0s',
     )
     backup = tmp_path / 'transport-failure.json'
 
-    assert await _mod.main_async(_apply_args(backup)) == 1
+    assert await _mod.main_async(_apply_args(backup), open_client=_opener(client)) == 1
 
     err = capsys.readouterr().err
     assert recovery_pointer(backup) in err
@@ -1268,7 +1256,7 @@ async def test_a_rejected_write_does_not_print_the_recovery_pointer(
     snapshot anyway would teach an operator to discount the sentence on the
     exits where it is load-bearing.
     """
-    client = _install_fake_client(monkeypatch, _FakeClient())
+    client = _FakeClient()
     client.update_task_result = {
         'success': False,
         'error': 'metadata replace refused',
@@ -1276,9 +1264,34 @@ async def test_a_rejected_write_does_not_print_the_recovery_pointer(
     }
     backup = tmp_path / 'rejected.json'
 
-    assert await _mod.main_async(_apply_args(backup)) == 1
+    assert await _mod.main_async(_apply_args(backup), open_client=_opener(client)) == 1
 
     err = capsys.readouterr().err
     assert 'was REJECTED by the server' in err
     assert 'recover from there' not in err, 'nothing committed, so nothing to recover'
     assert client.row['metadata'] == _PENDING_TASK_ROW['metadata'], 'the row is untouched'
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+async def test_the_default_opener_handshakes_with_the_shared_protocol_under_its_own_name(capsys):
+    row = _deep_copy(_PENDING_TASK_ROW)
+
+    def tools(name, arguments):
+        if name != 'get_task':
+            raise AssertionError(f'a dry run must only read; got {name}')
+        return row
+
+    args = build_parser().parse_args(['--task-id', '3083', '--project-root', '/p'])
+    with StubMcpServer(stateful=False, tools=tools) as server:
+        args.server_url = server.url
+        code = await _mod.main_async(args)
+        initializes = [r.body for r in server.requests if isinstance(r.body, dict) and r.body.get('method') == 'initialize']
+        read = server.tool_call_arguments('get_task')
+
+    assert code == 0
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == 'migrate-task-metadata-to-x-namespace'
+    assert read == ({'id': '3083', 'project_root': '/p'},)
+    assert 'DRY RUN' in capsys.readouterr().out

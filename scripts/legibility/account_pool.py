@@ -4,10 +4,10 @@
 
 ONE JOB: build the gate from the roster (``config/usage-accounts.yaml``) and
 the unit's ``.env`` alone — no orchestrator config is loaded or needed — for
-the two scripts/ consumers that draw on the fleet's pool:
-``legibility/session_runner.py`` (every trickle and census call, run through
-the orchestrator's own ``shared.cli_invoke.invoke_with_cap_retry``) and
-``sitting/nightly_prepare.py`` (one lease for its headless run). Rotation,
+the two scripts/ consumers that draw on the fleet's pool, both through the
+orchestrator's own ``shared.cli_invoke.invoke_with_cap_retry``:
+``legibility/session_runner.py`` (every trickle and census call) and
+``sitting/nightly_prepare.py`` (its 05:30 headless run). Rotation,
 cap detection and account phase are all ``shared.usage_gate``'s; nothing
 here decides policy.
 
@@ -20,21 +20,12 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from pathlib import Path
 
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute -- same reasoning and same form as
-# coder.py and census.py (tasks 2881/2882/3329). An editable install puts the
-# MAIN checkout's shared/src on sys.path for a bare `python3`, so without this
-# a copy running from a worktree would build the MAIN checkout's gate.
-_SHARED_SRC = Path(__file__).resolve().parents[2] / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from dotenv import load_dotenv  # noqa: E402
-from shared.config_models import UsageCapConfig  # noqa: E402
-from shared.usage_gate import UsageGate  # noqa: E402
+import _checkout as _checkout
+from dotenv import load_dotenv
+from shared.config_models import UsageCapConfig
+from shared.usage_gate import UsageGate
 
 logger = logging.getLogger("legibility.account_pool")
 
@@ -48,12 +39,16 @@ def default_accounts_file() -> Path:
     the pool (the orchestrator and fused-memory reconciliation both point
     ``usage_cap.accounts_file`` at it). Resolved ``__file__``-relatively and
     never as a hardcoded absolute, so a copy of this script running from a
-    worktree reads its own roster — same reasoning as coder.py's ``shared``
-    bootstrap (tasks 2881/2882/3329). ABSOLUTE by construction, which
-    matters: ``UsageCapConfig``'s validator ``.resolve()``s a relative path
-    against the CWD, and the trickle's CWD is the systemd unit's.
+    worktree reads its own roster, just as the ``import _checkout as
+    _checkout`` binding above (``scripts/_checkout.py``) makes it import its
+    own ``shared``. ABSOLUTE by construction: ``UsageCapConfig`` anchors a
+    relative path at the checkout ``shared`` was imported from, which that
+    binding makes this one unless ``shared`` was imported first; an absolute
+    path removes that dependency.
     """
-    return _REPO_ROOT / "config" / "usage-accounts.yaml"
+    from shared.project_layout import usage_accounts_file
+
+    return usage_accounts_file(_REPO_ROOT)
 
 
 def build_pool(*, accounts_file=None, env_file=None) -> UsageGate:
@@ -88,16 +83,18 @@ def build_pool(*, accounts_file=None, env_file=None) -> UsageGate:
     naming this exact condition). What must never happen is the quiet
     version.
     """
+    from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV
+
     load_dotenv(env_file if env_file is not None else _REPO_ROOT / ".env")
     os.environ.pop("ANTHROPIC_API_KEY", None)
 
-    resolved = accounts_file or os.environ.get("USAGE_ACCOUNTS_FILE") or str(
-        default_accounts_file()
+    resolved = str(
+        accounts_file or os.environ.get(USAGE_ACCOUNTS_FILE_ENV) or default_accounts_file()
     )
     try:
-        config = _pool_config(accounts_file=str(Path(resolved).resolve()))
+        config = _pool_config(accounts_file=resolved)
         gate = UsageGate(config)
-    except Exception as exc:  # noqa: BLE001 — a bad roster defers the night, never crashes it
+    except Exception as exc:  # a bad roster defers the night, never crashes it
         logger.warning(
             "legibility account pool could not load its roster %s (%s: %s) — "
             "every invocation will defer for want of an account; there is no "
@@ -116,7 +113,7 @@ def build_pool(*, accounts_file=None, env_file=None) -> UsageGate:
             "(configured: %s) — every invocation will defer for want of an "
             "account; there is no ~/.claude fallback. Check the unit's "
             "EnvironmentFile supplies those CLAUDE_OAUTH_TOKEN_* vars.",
-            resolved, ", ".join(configured) or "<none>",
+            config.accounts_file, ", ".join(configured) or "<none>",
         )
     else:
         logger.info(

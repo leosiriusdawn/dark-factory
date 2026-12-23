@@ -1,4 +1,4 @@
-"""Worktree identity helpers — guard against task-id recycling collisions.
+"""Worktree identity helpers: which task a worktree holds.
 
 Otherwise standalone (no other orchestrator imports) so both :mod:`git_ops`
 and the harness can use it without re-introducing an import cycle. The one
@@ -9,20 +9,17 @@ cycle-safe because ``artifacts.py`` imports only :mod:`orchestrator.config`
 (a leaf with no orchestrator imports) and never imports :mod:`git_ops` or
 this module, so ``worktree_identity -> artifacts -> config`` is a DAG.
 
-A worktree is keyed purely on its numeric task id.  When an id is recycled —
-an abandoned task is deleted and its id re-minted onto unrelated work (reify
-task 3770) — an orphaned worktree on disk can be adopted for the WRONG task,
-because the only structural guard compares ``plan.task_id`` to the directory
-name (both equal the recycled id).  These helpers compare the worktree's
-STORED title against the live DB task's title so a content mismatch is caught.
+A worktree's identity is the task id its lane root records:
+:func:`worktree_records_another_task`.  A title is display text that
+retitles change, so it never decides identity.
 
-Match on **title only** — descriptions get edited/truncated, which would
-produce false-positive quarantines.
+:func:`identities_match` and :func:`read_worktree_title` remain only for the
+title-compare sites task 5493 will migrate onto
+:func:`worktree_records_another_task`.
 """
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -65,34 +62,35 @@ def identities_match(stored: str | None, live: str | None) -> bool:
 
 
 def read_worktree_title(worktree: Path) -> str | None:
-    """Read the worktree's stored task title — new-root-then-legacy-root.
+    """The worktree's stored task title: its lane root, then the legacy one.
 
-    Resolves the sibling ``.task-meta/<name>`` root first (via the single
-    derivation owner :meth:`TaskArtifacts.meta_root_for`, W11 epsilon1),
-    falling back to the legacy in-worktree ``<worktree>/.task`` sidecar for
-    the compat window. Within EACH root, prefers ``metadata.json`` ``title``,
-    falling back to ``plan.json`` ``title`` — mirroring the new-then-old
-    idiom of ``TaskArtifacts._read_path``. Task 3154 left this title
-    resolution unchanged: only the disk backstop's lane->task MATCH key
-    moved to ``metadata.json``.
+    Reads the lane ``.task-meta/<name>`` root (:meth:`TaskArtifacts.meta_root_for`),
+    then the compat-window ``<worktree>/.task``; within each,
+    :meth:`TaskArtifacts.read_title` prefers ``metadata.json`` over ``plan.json``.
 
-    Returns ``None`` if no root/file is readable or carries a non-blank
-    title — callers treat ``None`` as "unprovable", which
-    :func:`identities_match` fails open on.
+    Returns ``None`` if no root carries a non-blank title — callers treat
+    ``None`` as "unprovable", which :func:`identities_match` fails open on.
     """
-    roots = (
-        TaskArtifacts.meta_root_for(worktree.parent, worktree.name),
-        worktree / '.task',
+    views = (
+        TaskArtifacts(worktree, TaskArtifacts.meta_root_for(worktree.parent, worktree.name)),
+        TaskArtifacts(worktree),
     )
-    for root in roots:
-        for rel in ('metadata.json', 'plan.json'):
-            path = root / rel
-            try:
-                data = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue
-            if isinstance(data, dict):
-                title = data.get('title')
-                if isinstance(title, str) and title.strip():
-                    return title
+    for view in views:
+        title = view.read_title()
+        if title is not None:
+            return title
     return None
+
+
+def worktree_records_another_task(worktree: Path, task_id: str) -> bool:
+    """Whether *worktree*'s lane root records a task id other than *task_id*.
+
+    A task's id is never reissued (sqlite ``id_counters``), while its title is
+    display text that a premise correction, a ruling or ``update_task`` can
+    change; so the title is never consulted.  A lane that records no task id
+    answers ``False``: it is no evidence of another owner, and no evidence of
+    *task_id*'s ownership either.
+    """
+    meta_root = TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
+    recorded = TaskArtifacts.read_lane_task_id(meta_root)
+    return recorded is not None and recorded != task_id

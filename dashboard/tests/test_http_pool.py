@@ -6,7 +6,7 @@ connection parked in NEW or ACTIVE state satisfies none of the three
 predicates httpcore reclaims on, so it holds a pool slot and a socket for the
 life of the process. The dashboard mints those routinely because it cancels
 in-flight requests by design (``active_tasks``'s per-project and total
-budgets, ``task_runtime``'s probe budget, ``mcp_fanout``'s lock-acquire
+budgets, ``task_runtime``'s probe budget, ``ttl_cache``'s lock-acquire
 timeout).
 
 WHY THE REPRODUCTION IS DETERMINISTIC. The trigger is a cancellation landing
@@ -33,7 +33,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -41,12 +41,14 @@ from unittest.mock import AsyncMock, patch
 import httpcore
 import httpx
 import pytest
-from _dashboard_helpers import apply_isolated_env
+from _dashboard_helpers import IDLE_BACKGROUND_LOOPS, apply_isolated_env
 from fastapi import FastAPI
 from starlette.datastructures import State
 
 from dashboard import http_pool
 from dashboard.app import lifespan
+
+pytestmark = pytest.mark.medium
 
 # The shipped pool's shape, for a small install where
 # ``app.py::_HTTP_MIN_CONNECTIONS`` is the binding term. Copied as literals
@@ -806,7 +808,7 @@ class TestReaperLoop:
     ) -> None:
         """The house pattern for a background task that must outlive its errors.
 
-        ``_burndown_loop`` and ``_metrics_loop`` both wrap each cycle in
+        ``burndown_loop`` and ``metrics_loop`` both wrap each cycle in
         ``try/except Exception: logger.warning(..., exc_info=True)`` for the
         same reason: a loop that dies on its first bad cycle is a loop that
         silently stopped doing its job.
@@ -834,7 +836,7 @@ class TestReaperLoop:
         assert len(failures) == 1, f'expected one WARNING for the failed sweep, got {failures}'
         assert failures[0].exc_info is not None, (
             'the traceback is the whole diagnostic value of this line; log it with '
-            'exc_info=True as _burndown_loop and _metrics_loop do'
+            'exc_info=True as burndown_loop and metrics_loop do'
         )
 
     async def test_a_broken_pool_warns_once_across_the_loops_sweeps(
@@ -1232,12 +1234,11 @@ async def _run_lifespan_with_a_recording_reaper(
 
     with (
         patch('dashboard.app.httpx.AsyncClient', _recording_async_client),
-        patch('dashboard.app.reaper_loop', _recording_reaper_loop),
         patch('dashboard.app.reap_detached_refreshes', _observing_reap_detached),
-        patch('dashboard.loops.collect_snapshot', new=AsyncMock(return_value=None)),
-        patch('dashboard.loops.collect_metrics_snapshot', new=AsyncMock(return_value=None)),
     ):
-        async with lifespan(run.app):
+        async with lifespan(
+            run.app, loops=replace(IDLE_BACKGROUND_LOOPS, reaper=_recording_reaper_loop)
+        ):
             await _step_until(
                 lambda: run.reaper_task is not None, what='the reaper task starting'
             )
@@ -1271,7 +1272,7 @@ class TestLifespanWiresTheReaper:
     ) -> None:
         """Task 3771's split-binding invariant: handles bind to ARGUMENTS.
 
-        Stated in full in ``_metrics_loop``'s docstring and pinned for the
+        Stated in full in ``metrics_loop``'s docstring and pinned for the
         other two loops by ``tests/test_lifespan_resource_binding.py``. An
         ``app.state`` read-back would hand the reaper an overlapping
         lifespan's client — closed, in this suite — and the sweep would fail
@@ -1353,14 +1354,9 @@ class TestWiringTheReaperKeepsTheExitPathGuarantee:
                 'dashboard.app.reap_detached_refreshes',
                 new=AsyncMock(side_effect=RuntimeError(self._BOOM)),
             ),
-            patch('dashboard.loops.collect_snapshot', new=AsyncMock(return_value=None)),
-            patch(
-                'dashboard.loops.collect_metrics_snapshot',
-                new=AsyncMock(return_value=None),
-            ),
             pytest.raises(RuntimeError, match=self._BOOM),
         ):
-            async with lifespan(app):
+            async with lifespan(app, loops=IDLE_BACKGROUND_LOOPS):
                 pass
 
         assert app.state.http_client.is_closed, (

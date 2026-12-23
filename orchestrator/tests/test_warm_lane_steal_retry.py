@@ -23,63 +23,35 @@ Convention note: this module keeps its OWN local copies of the ``wl_git_repo``
 fixture and the warm-lane script/pool helpers rather than cross-importing from
 ``test_warm_lane_pool.py`` / ``test_git_ops.py`` — the same local-copy
 convention ``test_warm_lane_structural_exhaustion.py`` follows (see its
-``_init_repo`` / ``wl_git_repo`` at module scope).
+``wl_git_repo`` at module scope).
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
 
 import pytest
+from _git_fixtures import seed_repo
 from _orch_helpers import assert_isolated_git_repo
+from _seed_script_stubs import seed_default_warm_base
+from _warm_lane_assignment import assert_map_matches_record
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeInfo, _run
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Local fixtures / helpers (see module docstring for the local-copy convention)
 # ---------------------------------------------------------------------------
 
 
-async def _init_repo(repo: Path) -> None:
-    """Minimal git repo with one commit (mirrors test_warm_lane_pool.py).
-
-    esc-3072-3: the :func:`assert_isolated_git_repo` pre-flight cannot run
-    before ``git init`` — it refuses any directory that is not ALREADY a repo
-    root, which is precisely what that call creates.  So the guard runs
-    immediately AFTER the init and ahead of every other subprocess, which is
-    the earliest point at which it is evaluable and the point that matters:
-    ``git init`` only ever writes into its own ``cwd`` (it never adopts an
-    enclosing repo), whereas the ``git add -A`` + ``git commit`` below WOULD
-    retarget whatever encloses *repo* if *repo* were not a root.  Same
-    ordering rationale as ``test_branch_work_landed.py::_Repo.init``.
-    """
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    assert_isolated_git_repo(repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def wl_git_repo(tmp_path: Path) -> Path:
-    """A git repo whose default warm-lane base + pool-storage sentinel exist so
-    ``acquire_warm_lane``'s pre-acquire base-health gate sees
-    ``WarmBaseHealth.OK`` and the mount-presence guard does not false-trip
-    (mirrors test_warm_lane_structural_exhaustion.py::wl_git_repo)."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    # esc-3072-3 guard lives inside _init_repo, immediately after `git init`
-    # (the earliest point the pre-flight is evaluable) — see its docstring.
-    asyncio.run(_init_repo(repo))
-    default_base = repo / '.worktrees' / '_merge-verify' / 'target'
-    default_base.mkdir(parents=True, exist_ok=True)
-    (default_base / '.keep').write_text('warm base sentinel\n')
-    (repo / '.worktrees' / '.pool-root').touch()
+    """A git repo with the default warm-lane base and pool-storage sentinel."""
+    repo = seed_repo(tmp_path / 'repo')
+    seed_default_warm_base(repo)
     return repo
 
 
@@ -163,7 +135,6 @@ async def _setup_pool(
         git_ops.warm_lane_dispatched_predicate = lambda b: False
 
     return git_ops, lanes, start_ref
-
 
 
 # ---------------------------------------------------------------------------
@@ -541,12 +512,15 @@ class TestStealRetriesAnotherLane:
         )
         hostile_lane = next(iter(hostile))
         assert pool.state(hostile_lane) is LaneState.FREE, (
-            f'the vetoed lane {hostile_lane} was only HELD to see past it and '
-            f'must be handed back FREE, not leaked ASSIGNED'
+            f'the vetoed lane {hostile_lane} must be left FREE, not leaked ASSIGNED'
+        )
+        assert hostile_lane not in pool.assignments_snapshot().values(), (
+            f'no task may stay mapped to the vetoed lane {hostile_lane}'
         )
         assert seen.count(hostile_lane) == 1, (
             f'the hostile lane must not be re-handed: {seen}'
         )
+        assert_map_matches_record(git_ops, 'Z', result)
 
 
 # ---------------------------------------------------------------------------
@@ -605,7 +579,7 @@ class TestStealFailedSentinel:
         must NOT walk the census / _note_structural_exhaustion path.
 
         Today one acquire reaches the reclaim-returned-None branch at most
-        once, so it bumps ``_consecutive_exhausted`` at most once. With up to
+        once, so it bumps ``_exhaustion_streak`` at most once. With up to
         _WARM_LANE_STEAL_MAX_ATTEMPTS attempts per acquire, a single
         hostile-lane event on a small or heavily-pinned pool would bump the
         counter on every retry too, driving it toward the L2 threshold and
@@ -620,7 +594,7 @@ class TestStealFailedSentinel:
         git_ops._on_structural_exhaustion = (
             lambda count, census: fires.append((count, census))
         )
-        git_ops._consecutive_exhausted = 0
+        git_ops._exhaustion_streak.clear(None)
         seen = _install_selective_seed_failure(git_ops, fail_lanes=set(lanes))
 
         result = await git_ops.acquire_warm_lane('Z', start_ref)
@@ -636,9 +610,9 @@ class TestStealFailedSentinel:
             f'the retry must NOT fire the structural-exhaustion callback; '
             f'fired {fires!r}'
         )
-        assert git_ops._consecutive_exhausted == 0, (
+        assert git_ops._exhaustion_streak.value(None) == 0, (
             f'the retry must NOT bump the consecutive-exhausted counter; it '
-            f'is {git_ops._consecutive_exhausted}'
+            f'is {git_ops._exhaustion_streak.value(None)}'
         )
 
     async def test_first_attempt_no_victim_still_exhausted(
@@ -648,7 +622,7 @@ class TestStealFailedSentinel:
 
         With no eligible victim at all the steal path never fires, so the
         existing backpressure signal — EXHAUSTED, the census WARNING, and the
-        _consecutive_exhausted bump — must survive the new retry loop intact.
+        _exhaustion_streak bump — must survive the new retry loop intact.
         """
         from orchestrator.git_ops import WarmLaneUnavailable
 
@@ -662,7 +636,7 @@ class TestStealFailedSentinel:
         git_ops._on_structural_exhaustion = (
             lambda count, census: fires.append((count, census))
         )
-        git_ops._consecutive_exhausted = 0
+        git_ops._exhaustion_streak.clear(None)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             result = await git_ops.acquire_warm_lane('Z', start_ref)
@@ -671,9 +645,9 @@ class TestStealFailedSentinel:
             f'a genuine first-attempt exhaustion must still be EXHAUSTED; '
             f'got {result!r}'
         )
-        assert git_ops._consecutive_exhausted == 1, (
+        assert git_ops._exhaustion_streak.value(None) == 1, (
             f'the existing backpressure counter must still increment; it is '
-            f'{git_ops._consecutive_exhausted}'
+            f'{git_ops._exhaustion_streak.value(None)}'
         )
         messages = [r.getMessage() for r in caplog.records]
         assert any(
@@ -702,7 +676,7 @@ class TestCreateWorktreeMapping:
         await _add_warm_lane_scripts(repo)
         git_ops = GitOps(_warm_config(), repo, warm_lane_pool_size=1)
 
-        async def _acquire(branch_name, start_ref, *, expected_title=None):
+        async def _acquire(branch_name, start_ref, *, expected_title=None, stack_on=None):
             return sentinel
 
         git_ops.acquire_warm_lane = _acquire  # type: ignore[method-assign]

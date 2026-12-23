@@ -8,9 +8,14 @@ import sys
 from pathlib import Path
 
 import pytest
+from _external_submit_producers import EXTERNAL_SUBMIT_PRODUCERS, ExternalSubmitProducer
+from _submit_callers import record_submit_callers
 
 from escalation import submit
+from escalation.models import HARNESS_SENTINEL_ROLE_PREFIXES
 from escalation.queue import EscalationQueue
+
+pytestmark = pytest.mark.medium
 
 
 class TestSubmitCli:
@@ -22,11 +27,11 @@ class TestSubmitCli:
         Verifies:
         - return code is 0
         - exactly one pending escalation exists in the queue
-        - level == 2 (CLI stamps L2 directly since it bypasses the server)
+        - level == 2 (the filer's born-at-L2 rule for a sentinel role)
         - task_id, severity, category, summary, detail are passed through
         - status == 'pending'
         - agent_role starts with 'orchestrator-' (default sentinel role)
-        - severity is NOT downgraded (CLI bypasses server downgrade logic)
+        - severity is NOT downgraded (the role is a sentinel role)
         """
         rc = submit.main([
             'submit',
@@ -55,13 +60,78 @@ class TestSubmitCli:
             f'Expected sentinel role starting with orchestrator-, got {esc.agent_role!r}'
         )
 
-    def test_submit_rejects_non_sentinel_agent_role(self, tmp_path: Path):
+    def test_submit_main_files_through_the_filing_door(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Row 11: the CLI's one write is the filer's, not a direct queue.submit."""
+        callers = record_submit_callers(monkeypatch)
+
+        rc = submit.main([
+            'submit',
+            '--queue-dir', str(tmp_path),
+            '--task', '4242',
+            '--severity', 'urgent',
+            '--category', 'infra_issue',
+            '--summary', 'self-restart OnFailure',
+        ])
+
+        assert rc == 0
+        assert callers == ['escalation.filing']
+        [esc] = EscalationQueue(tmp_path).get_pending()
+        assert (esc.level, esc.severity, esc.summary) == (2, 'urgent', 'self-restart OnFailure')
+        assert esc.filing_claimant_run_id is None
+
+    def test_a_contained_filing_is_not_logged_as_submitted(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        """An eval-fixture --task is written resolved close_only, and the log line says so."""
+        with caplog.at_level('INFO', logger=submit.__name__):
+            rc = submit.main([
+                'submit',
+                '--queue-dir', str(tmp_path),
+                '--task', 'df_task_7',
+                '--severity', 'critical',
+                '--category', 'infra_issue',
+                '--summary', 'an eval fixture filing',
+            ])
+
+        assert rc == 0
+        queue = EscalationQueue(tmp_path)
+        assert queue.get_pending() == []
+        [esc] = queue.get_by_task('df_task_7')
+        assert esc.status != 'pending'
+        lines = [r.getMessage() for r in caplog.records if r.name == submit.__name__]
+        assert not [line for line in lines if line.startswith('Submitted')]
+        [line] = [line for line in lines if line.startswith('Contained born-at-L2 escalation')]
+        assert esc.id in line and 'fixture-task-id:df_task_7' in line
+
+    @pytest.mark.parametrize(
+        ('flag', 'value'),
+        [('--category', 'no_such_category'), ('--task', '__no_such_sentinel__')],
+    )
+    def test_a_draft_refusal_exits_2_before_any_write(
+        self, tmp_path: Path, capsys, flag: str, value: str,
+    ):
+        """An unregistered category or dunder task id is refused at the argument boundary."""
+        args = {
+            '--queue-dir': str(tmp_path), '--task': '5', '--severity': 'critical',
+            '--category': 'infra_issue', '--summary': 's',
+        } | {flag: value}
+        with pytest.raises(SystemExit) as exc:
+            submit.main(['submit', *(token for pair in args.items() for token in pair)])
+
+        assert exc.value.code == 2
+        assert repr(value) in capsys.readouterr().err
+        assert EscalationQueue(tmp_path).get_pending() == []
+        assert list(tmp_path.glob('*.json')) == []
+
+    def test_submit_rejects_non_sentinel_agent_role(self, tmp_path: Path, capsys):
         """Non-sentinel --agent-role is rejected before any disk write.
 
-        The CLI stamps level=2 directly, bypassing server.py's _chokepoint_or_submit
-        downgrade gate.  A non-sentinel role (not harness-* or orchestrator-*) would
-        produce a born-at-L2 record that violates the sentinel-namespace invariant, so
-        submit.py rejects it via parser.error() (exit code 2) before any disk write.
+        The filer would downgrade a non-sentinel role's critical/urgent severity to
+        a blocking L1, defeating the CLI's one purpose, so submit.py rejects a role
+        that is not harness-* or orchestrator-* via parser.error() (exit code 2)
+        before any disk write.
         """
         with pytest.raises(SystemExit) as exc:
             submit.main([
@@ -76,10 +146,30 @@ class TestSubmitCli:
         assert exc.value.code == 2, (
             f'Expected SystemExit(2) for non-sentinel agent_role, got {exc.value.code}'
         )
+        err = capsys.readouterr().err
+        assert "'some-agent'" in err
+        assert str(HARNESS_SENTINEL_ROLE_PREFIXES) in err
         # Nothing should have been written to the queue
         assert EscalationQueue(tmp_path).get_pending() == [], (
             'No escalation should be written when agent_role is rejected'
         )
+
+    def test_non_l2_severity_refusal_names_plain_values(self, tmp_path: Path, capsys):
+        """argparse's refusal lists critical/urgent as plain words, never enum reprs."""
+        with pytest.raises(SystemExit) as exc:
+            submit.main([
+                'submit',
+                '--queue-dir', str(tmp_path),
+                '--task', '5',
+                '--severity', 'blocking',
+                '--category', 'infra_issue',
+                '--summary', 's',
+            ])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert 'critical' in err
+        assert 'urgent' in err
+        assert 'Severity.' not in err
 
     def test_submit_rejects_non_l2_severity(self, tmp_path: Path):
         """Non-BORN_AT_L2_SEVERITIES severity is rejected before any disk write.
@@ -208,3 +298,31 @@ class TestSubmitCli:
         assert len(pending) == 1
         assert pending[0].level == 2
         assert pending[0].severity == 'critical'
+
+
+class TestExternalSubmitProducers:
+    @pytest.mark.parametrize('producer', EXTERNAL_SUBMIT_PRODUCERS, ids=lambda p: p.locator)
+    def test_the_producers_whole_call_files_one_pending_l2(
+        self, tmp_path: Path, producer: ExternalSubmitProducer,
+    ):
+        """Another repository's exact `escalation submit` call is accepted unchanged."""
+        rc = submit.main(producer.submit_argv(tmp_path))
+        assert rc == 0
+
+        (filed,) = EscalationQueue(tmp_path).get_pending()
+        assert (filed.status, filed.level) == ('pending', 2)
+        assert (
+            filed.task_id,
+            filed.severity,
+            filed.category,
+            filed.agent_role,
+            filed.summary,
+            filed.detail,
+        ) == (
+            producer.task,
+            producer.severity,
+            producer.category,
+            producer.agent_role,
+            producer.summary,
+            producer.detail,
+        )

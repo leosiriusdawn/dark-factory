@@ -22,6 +22,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from reconciliation.stage_builders import build_stage
 
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import (
@@ -138,8 +139,8 @@ class TestDisallowListForAmendAndEpisodeTools:
     integrity check) held a live Mem0 silent-rewrite primitive. Its agent_id
     `recon-stage-integrity_check` matches `Mem0UpdateConfig`'s default
     `content_amend_allowed_agent_prefixes` via its `recon-stage-` entry, and
-    `config/config.yaml` leaves that list commented out (only the metadata-patch
-    list is active there), so that default applies — Stage 3 both passed the
+    `config/config.yaml` leaves that list commented out (since task 6431 the
+    whole `mem0_update:` block is), so that default applies — Stage 3 both passed the
     authz gate and held the tool.
 
     This class is a PER-TOOL contract for these three advertised tools. The
@@ -196,17 +197,16 @@ class TestDisallowListForAmendAndEpisodeTools:
         recon call site and exercise (not dodge) `build_claude_argv`'s
         schema-wildcard branch (the `'*'` -> `--tools ''` substitution, which
         removes built-in and deferred tools but not MCP). That branch only
-        rewrites disallowed_tools when '*' is present; DISALLOW_BUILTIN (['Bash', 'Edit', 'Write',
-        'NotebookEdit']) carries no '*', so STAGE3_DISALLOWED renders as a
+        rewrites disallowed_tools when '*' is present; DISALLOW_BUILTIN carries
+        no '*', so STAGE3_DISALLOWED renders as a
         straight passthrough here — confirmed against today's code.
         """
-        from shared.cli_invoke import build_claude_argv
+        from shared.claude_argv import build_claude_argv
         from test_stages import _mock_stage_deps
 
-        from fused_memory.models.reconciliation import StageId
-        from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+        from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 
-        stage = IntegrityCheck(StageId.integrity_check, **_mock_stage_deps())
+        stage = build_stage(IntegrityCheck, _mock_stage_deps())
         disallowed_tools = stage.get_disallowed_tools()
 
         cmd, temp_files = build_claude_argv(
@@ -316,10 +316,11 @@ class TestMem0UpdateConfigDefaultAdmitsEveryReconStage:
     the schema default and re-commented the YAML block — which is why the
     default now carries two entries.
 
-    Since task 6181 the YAML `mem0_update:` block is active again, but for the
-    metadata-patch list only (adding `link-heal-`, per
-    plans/write-triage-link-healing-prd.md H1). The content-amend list these
-    tests guard is still the schema default.
+    Task 6181 briefly activated the YAML block for the metadata-patch list only
+    (adding `link-heal-`, per plans/write-triage-link-healing-prd.md H1). Since
+    task 6431 the whole block is commented out again and `link-heal-` lives in
+    the metadata arm's schema default. The content-amend list these tests
+    guard is still the schema default.
     """
 
     def test_schema_default_content_amend_prefixes_are_recon_stage_and_curator(
@@ -334,7 +335,7 @@ class TestMem0UpdateConfigDefaultAdmitsEveryReconStage:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """config/config.yaml leaves `mem0_update.content_amend_allowed_agent_prefixes`
-        commented out (only the metadata-patch list is active there), so the
+        commented out (since task 6431 the whole block is), so the
         schema default pinned above — not an operator override this test cannot
         see — is what actually governs production. Loads the REAL on-disk config the same way
         test_config_schema.py's TestConfigYamlEnablesRequireDoneProvenance does,
@@ -370,3 +371,52 @@ class TestMem0UpdateConfigDefaultAdmitsEveryReconStage:
             'this is the premise that makes the CLI-level DISALLOW_MEMORY_WRITES '
             'denial load-bearing rather than redundant.'
         )
+
+
+class TestRedactionPreReadReachesAnyEpisode:
+    """The redaction norm's pre-read names a tool that can reach any episode (task 4119).
+
+    get_episodes is a recency read, so a norm naming it as the pre-read made
+    an aged episode unredactable. Pins wire identifiers only (the tool name
+    and its episode_uuid parameter), never prose.
+    """
+
+    _TOOL = 'get_episode_by_uuid'
+
+    def test_the_norm_names_a_registered_read_stage1_and_stage2_hold(self) -> None:
+        from _fused_memory_tool_surface import (
+            FUSED_MEMORY_TOOL_PREFIX,
+            denied_fused_memory_tool_names,
+            fused_memory_tool_names_mentioned,
+            registered_fused_memory_tools,
+        )
+
+        from fused_memory.reconciliation.cli_stage_runner import (
+            STAGE1_DISALLOWED,
+            STAGE2_DISALLOWED,
+        )
+        from fused_memory.reconciliation.prompts import STALE_KNOWLEDGE_ANNOTATION_NORM
+
+        assert self._TOOL in fused_memory_tool_names_mentioned(STALE_KNOWLEDGE_ANNOTATION_NORM)
+        assert f'{FUSED_MEMORY_TOOL_PREFIX}{self._TOOL}' in registered_fused_memory_tools()
+        assert self._TOOL not in denied_fused_memory_tool_names(STAGE1_DISALLOWED, STAGE2_DISALLOWED)
+
+    def test_the_read_takes_the_id_the_redaction_takes(self) -> None:
+        from _fused_memory_tool_surface import (
+            FUSED_MEMORY_TOOL_PREFIX,
+            registered_fused_memory_tools,
+        )
+
+        tools = registered_fused_memory_tools()
+        for name in (self._TOOL, 'redact_episode_content'):
+            assert 'episode_uuid' in tools[f'{FUSED_MEMORY_TOOL_PREFIX}{name}'].inputSchema['properties'], name
+
+    def test_listed_in_the_stage1_available_tools(self) -> None:
+        from fused_memory.reconciliation.prompts import AMEND_AND_EPISODE_TOOLS_BLOCK
+
+        assert f'mcp__fused-memory__{self._TOOL}' in AMEND_AND_EPISODE_TOOLS_BLOCK
+        assert f'mcp__fused-memory__{self._TOOL}' in STAGE1_SYSTEM_PROMPT
+
+    @pytest.mark.parametrize('project_id', ['dark_factory', 'autopilot_video'])
+    def test_listed_in_both_stage2_branches(self, project_id: str) -> None:
+        assert f'mcp__fused-memory__{self._TOOL}' in build_stage2_system_prompt(project_id)

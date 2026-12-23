@@ -5,7 +5,9 @@
 # Blocks:
 #   A — CLI guard: --help exits 0 and prints usage; unknown flag exits 2; a
 #         MISSING sibling scripts/lib_live_refs.sh fails LOUD with exit 2
-#         (wiring error) before argv is parsed (task 5572 review)
+#         (wiring error) before argv is parsed (task 5572 review); --help
+#         renders the retired worktrees env names from the lib's
+#         WARM_LANE_WORKTREES_RETIRED array (A5, task 14277)
 #   B — fail-open: non-existent --mount dir → exit 0, warn on stderr, gc-script NOT invoked
 #   C — happy path: existing --mount dir → exit 0, gc-script invoked as
 #         reclaim --mount <dir>
@@ -64,6 +66,11 @@
 #         runs; `full` and empty mean the default. Z6 drives the REAL gc.sh in
 #         the production shape (no seed script) to prove the mode never needs
 #         one.
+#   E — the worktrees-dir input contract (task 8635): --mount defaults to
+#         REIFY_WARM_LANE_WORKTREES, else REIFY_WARM_LANE_MOUNT/worktrees; with
+#         neither the sweep exits 2 (no built-in path); the retired
+#         REIFY_WARM_LANE_GC_SWEEP_MOUNT exits 2 before the trash reaper acts;
+#         a copy missing lib_warm_lane_worktrees.sh exits 2 on --help.
 #
 # Driven by orchestrator/tests/test_warm_lane_bash_suite.py (PORTED_TESTS).
 
@@ -86,11 +93,24 @@ source "$SCRIPT_DIR/test_helpers.sh"
 # (see the BRIDGE-COST SEAM comment above run_sweep). Read from the lib rather
 # than written here as a literal for the same reason as in the sibling gc suite:
 # a literal would be a hand-maintained mirror of PROTECTED_PREFIXES sitting
-# outside TestProtectGlobFallbackDrift's gate.
+# outside TestProtectGlobFallbackDrift's gate and the byte-equality gate this
+# pin relies on, TestProtectGlobFallbackIsAVerbatimRender (both in
+# orchestrator/tests/test_lane_state_lib.py).
 # shellcheck source=orchestrator/scripts/warm-lane/lib_lane_state.sh
 source "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh"
 
 echo "=== scripts/warm-lane-gc-sweep.sh hermetic tests (task 4863) ==="
+
+# Ambient-env hygiene (task 8635): scrub every warm-lane worktrees name, current
+# and retired, before the first invocation. Once gc reclaim gains an ambient
+# default, an inherited value would point a no-mount CLI case at a real pool.
+# Caller-side inline prefixes are set after this scrub and are unaffected.
+unset REIFY_WARM_LANE_WORKTREES || true
+unset REIFY_WARM_LANE_MOUNT || true
+unset REIFY_WARM_LANE_GC_MOUNT || true
+unset REIFY_WARM_LANE_GC_WORKTREES_DIR || true
+unset REIFY_WARM_LANE_GC_SWEEP_MOUNT || true
+unset REIFY_LANE_LEAK_WORKTREES || true
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Shared temp state + cleanup
@@ -110,8 +130,9 @@ _TMPDIRS+=("$ERR_FILE")
 
 # ── run_sweep: invoke the sweep script, capture OUT/ERR_OUT/RC ────────────────
 #
-# BRIDGE-COST SEAM (task 3292) — the same seam as the sibling gc suite's
-# run_helper; see the long rationale there (tests/warm-lane/test_warm_lane_gc.sh).
+# BRIDGE-COST SEAM (task 3292) — the same seam as the gc suites' shared
+# run_helper; see the long rationale there
+# (tests/warm-lane/lib_warm_lane_gc_harness.sh).
 # Kept as one idiom on purpose so the two files do not drift into two unrelated
 # ones.
 #
@@ -270,6 +291,30 @@ assert "A4: missing sibling lib_live_refs.sh exits 2 (wiring error, not runtime 
     test "$A4_RC" -eq 2
 assert "A4: stderr names the missing library (fail LOUD, not silent)" \
     bash -c 'printf "%s\n" "$1" | grep -qF "lib_live_refs.sh not found"' _ "$A4_ERR"
+
+# A5 (task 14277 review, dark-factory-native): mirrors test_warm_lane_gc.sh's
+# A14. --help's exit-2 entry renders the retired worktrees env names from
+# WARM_LANE_WORKTREES_RETIRED in scripts/lib_warm_lane_worktrees.sh, the list's
+# one home. The copy stages both libs and appends a made-up fifth name to the
+# copied lib's array: --help must name it.
+A5_DIR="$(mktemp -d /tmp/test-gc-sweep-a5-XXXXXX)"
+_TMPDIRS+=("$A5_DIR")
+cp "$SCRIPT" "$A5_DIR/warm-lane-gc-sweep.sh"
+cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" \
+    "$A5_DIR/"
+printf '%s\n' 'WARM_LANE_WORKTREES_RETIRED+=(DF_TEST_A5_RETIRED_PROBE)' \
+    >> "$A5_DIR/lib_warm_lane_worktrees.sh"
+A5_RC=0
+A5_ERR="$(bash "$A5_DIR/warm-lane-gc-sweep.sh" --help 2>&1 >/dev/null)" || A5_RC=$?
+assert "A5: --help exits 0 with a fifth retired name in the lib's array" \
+    test "$A5_RC" -eq 0
+assert "A5: --help names a retired name added only to the lib's array" \
+    bash -c 'printf "%s\n" "$1" | grep -qF DF_TEST_A5_RETIRED_PROBE' _ "$A5_ERR"
+assert "A5: --help names every retired name in the shipped lib's array" \
+    bash -c 'source "$2/lib_warm_lane_worktrees.sh" || exit 1
+             for n in "${WARM_LANE_WORKTREES_RETIRED[@]}"; do
+                 printf "%s\n" "$1" | grep -qF "$n" || exit 1
+             done' _ "$A5_ERR" "$WARM_LANE_SCRIPTS_DIR"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block B — fail-open: non-existent --mount dir
@@ -1460,5 +1505,107 @@ for _z6_arm in above below; do
             bash -c 'printf "%s\n" "$1" | grep -qE "^reclaim: reset=1 "' _ "$OUT"
     fi
 done
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block E — the worktrees-dir input contract (task 8635; PRD
+# docs/prds/v0_6/warm-lane-scripts-one-lock-one-env-one-oracle.md L2)
+# ──────────────────────────────────────────────────────────────────────────────
+# The sweep's --mount is the WORKTREES dir. Its default is
+# REIFY_WARM_LANE_WORKTREES, else REIFY_WARM_LANE_MOUNT/worktrees (the XFS mount
+# names base/ + worktrees/); there is no built-in path any more — the installed
+# unit passes --mount. Every case uses the Block C argv-logging gc stub and an
+# ample-space df stub, so a sweep that runs logs exactly one plain reclaim.
+echo ""
+echo "--- Block E: worktrees-dir input contract (task 8635) ---"
+
+_e_gc_stub() {
+    cat > "$1" << 'STUB_EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$GC_LOG"
+exit 0
+STUB_EOF
+    chmod +x "$1"
+}
+
+E_ROOT="$(mktemp -d /tmp/test-gc-sweep-e-XXXXXX)"
+_TMPDIRS+=("$E_ROOT")
+E_DIR="$E_ROOT/worktrees"
+mkdir -p "$E_DIR" "$E_ROOT/base"
+E_GC_STUB="$E_ROOT/gc_stub.sh"
+_e_gc_stub "$E_GC_STUB"
+E_DF_STUB="$E_ROOT/df_stub.sh"
+_df_stub "$E_DF_STUB" 107374182400  # 100 GiB avail: plain reclaim, no --disk-pressure
+
+# E1 (a): REIFY_WARM_LANE_WORKTREES names the worktrees dir, no --mount.
+E1_GC_LOG="$E_ROOT/e1_gc_calls.log"
+GC_LOG="$E1_GC_LOG" REIFY_WARM_LANE_WORKTREES="$E_DIR" \
+    run_sweep --gc-script "$E_GC_STUB" --df "$E_DF_STUB"
+assert "E1: REIFY_WARM_LANE_WORKTREES and no --mount exits 0" test "$RC" -eq 0
+assert "E1: ...and the gc stub was invoked exactly as 'reclaim --mount <worktrees>'" \
+    bash -c '[ -f "$1" ] && [ "$(cat "$1")" = "reclaim --mount $2" ]' _ "$E1_GC_LOG" "$E_DIR"
+
+# E2 (b): REIFY_WARM_LANE_MOUNT names the XFS mount; the sweep derives worktrees/.
+E2_GC_LOG="$E_ROOT/e2_gc_calls.log"
+GC_LOG="$E2_GC_LOG" REIFY_WARM_LANE_MOUNT="$E_ROOT" \
+    run_sweep --gc-script "$E_GC_STUB" --df "$E_DF_STUB"
+assert "E2: REIFY_WARM_LANE_MOUNT=<XFS mount> and no --mount exits 0" test "$RC" -eq 0
+assert "E2: ...and the gc stub got 'reclaim --mount <mount>/worktrees'" \
+    bash -c '[ -f "$1" ] && [ "$(cat "$1")" = "reclaim --mount $2/worktrees" ]' _ "$E2_GC_LOG" "$E_ROOT"
+
+# E3 (c): no --mount and neither env name (Block-top scrub) is a wiring error,
+# not a fail-open skip of a blank path. TRIPWIRE: an unknown
+# REIFY_WARM_LANE_GC_SWEEP_MODE is set too. The unresolved-dir check must fire
+# first, so a correct sweep still exits 2 naming REIFY_WARM_LANE_WORKTREES; but
+# a sweep that regained a built-in default could never reach that LIVE pool's
+# trash reaper from this case — the mode check exits 2 before the reaper acts.
+E3_GC_LOG="$E_ROOT/e3_gc_calls.log"
+GC_LOG="$E3_GC_LOG" REIFY_WARM_LANE_GC_SWEEP_MODE=e3-tripwire-not-a-mode \
+    run_sweep --gc-script "$E_GC_STUB" --df "$E_DF_STUB"
+assert "E3: no worktrees dir resolved exits 2" test "$RC" -eq 2
+assert "E3: ...stderr names REIFY_WARM_LANE_WORKTREES" \
+    bash -c 'printf "%s\n" "$1" | grep -qF REIFY_WARM_LANE_WORKTREES' _ "$ERR_OUT"
+assert "E3: ...stderr names --mount" \
+    bash -c 'printf "%s\n" "$1" | grep -qF -- "--mount"' _ "$ERR_OUT"
+assert "E3: ...the gc stub was never invoked" test ! -e "$E3_GC_LOG"
+assert "E3: ...and stderr names no built-in default path" \
+    bash -c '! printf "%s\n" "$1" | grep -qF /home/leo/src/warm-lanes/worktrees' _ "$ERR_OUT"
+
+# E4 (d): the retired REIFY_WARM_LANE_GC_SWEEP_MOUNT is refused before acting,
+# even beside a valid --mount: the gc stub never runs and a stranded dead-PID
+# trash entry (Block T's shape) is NOT reaped.
+true &
+E4_DEAD_PID=$!
+wait "$E4_DEAD_PID" 2>/dev/null || true
+assert "E4: fixture — the trash entry's encoded PID is dead" \
+    bash -c '! kill -0 "$1" 2>/dev/null' _ "$E4_DEAD_PID"
+E4_ENTRY="$E_DIR/.reseed-trash/_lane-1.$E4_DEAD_PID"
+mkdir -p "$E4_ENTRY"
+touch "$E4_ENTRY/stranded-file"
+E4_GC_LOG="$E_ROOT/e4_gc_calls.log"
+GC_LOG="$E4_GC_LOG" REIFY_WARM_LANE_GC_SWEEP_MOUNT=x \
+    run_sweep --mount "$E_DIR" --gc-script "$E_GC_STUB" --df "$E_DF_STUB"
+assert "E4: REIFY_WARM_LANE_GC_SWEEP_MOUNT set exits 2 (retired)" test "$RC" -eq 2
+assert "E4: ...stderr names REIFY_WARM_LANE_GC_SWEEP_MOUNT" \
+    bash -c 'printf "%s\n" "$1" | grep -qF REIFY_WARM_LANE_GC_SWEEP_MOUNT' _ "$ERR_OUT"
+assert "E4: ...stderr names its replacement REIFY_WARM_LANE_WORKTREES" \
+    bash -c 'printf "%s\n" "$1" | grep -qF REIFY_WARM_LANE_WORKTREES' _ "$ERR_OUT"
+assert "E4: ...the gc stub was never invoked" test ! -e "$E4_GC_LOG"
+assert "E4: ...and the dead-PID trash entry was NOT reaped (refused before acting)" \
+    test -d "$E4_ENTRY"
+
+# E5 (e): a copy with lib_live_refs.sh but NOT lib_warm_lane_worktrees.sh is the
+# same fail-LOUD wiring error as A4, even for --help.
+E5_DIR="$(mktemp -d /tmp/test-gc-sweep-e5-XXXXXX)"
+_TMPDIRS+=("$E5_DIR")
+cp "$SCRIPT" "$E5_DIR/warm-lane-gc-sweep.sh"
+cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$E5_DIR/lib_live_refs.sh"
+assert "E5: fixture — the copy has lib_live_refs.sh but no lib_warm_lane_worktrees.sh" \
+    bash -c '[ -f "$1/lib_live_refs.sh" ] && [ ! -e "$1/lib_warm_lane_worktrees.sh" ]' _ "$E5_DIR"
+E5_RC=0
+E5_ERR="$(bash "$E5_DIR/warm-lane-gc-sweep.sh" --help 2>&1 >/dev/null)" || E5_RC=$?
+assert "E5: missing sibling lib_warm_lane_worktrees.sh exits 2 (wiring error)" \
+    test "$E5_RC" -eq 2
+assert "E5: stderr names the missing library" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "lib_warm_lane_worktrees.sh not found"' _ "$E5_ERR"
 
 test_summary

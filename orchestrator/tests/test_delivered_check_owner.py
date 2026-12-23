@@ -2,9 +2,10 @@
 
 The module answers one question for a ``DEP_CAPABILITY_NOT_DELIVERED`` record:
 which task owns the failing ``metadata.delivered_checks`` entry, and where
-else is it declared. ``derive_check_owner`` and ``render_check_owner`` are
-pure; ``verify_check_owner`` reads the owner's sidecar from ``main`` of a real
-git repo.
+else is it declared. ``derive_check_owner`` resolves the owner's sidecar path
+under the project root, as the commit_planning stamper does;
+``render_check_owner`` is pure; ``verify_check_owner`` reads the owner's
+sidecar from ``main`` of a real git repo.
 """
 
 from __future__ import annotations
@@ -17,13 +18,15 @@ from typing import Any
 import pytest
 import yaml
 from escalation.models import DeliveredCheckOwner, SidecarOnMain
-from shared.capability_manifest import sidecar_path
+from shared.capability_manifest import sidecar_for, sidecar_path
 
 from orchestrator.delivered_check_owner import (
     derive_check_owner,
     render_check_owner,
     verify_check_owner,
 )
+
+pytestmark = pytest.mark.medium
 
 _PRD_PATH = 'docs/prds/v0_6/eradicate-silent-undef.md'
 _SIDECAR_PATH = 'docs/prds/v0_6/eradicate-silent-undef.capability-manifest.yaml'
@@ -99,11 +102,12 @@ def _owner(on_main: SidecarOnMain = 'unverified') -> DeliveredCheckOwner:
 
 
 class TestDeriveCheckOwner:
-    def test_a_prd_path_derives_the_sidecar_through_the_single_rule(self) -> None:
+    def test_a_prd_path_derives_the_sidecar_through_the_single_rule(self, tmp_path: Path) -> None:
         owner = derive_check_owner(
             dep_id=_DEP_ID,
             dep_metadata={'prd_path': _PRD_PATH},
             check_name=_CHECK_NAME,
+            project_root=tmp_path,
         )
 
         assert owner == {
@@ -113,17 +117,44 @@ class TestDeriveCheckOwner:
         }
 
     @pytest.mark.parametrize('metadata', [{}, {'prd_path': ''}, {'prd_path': None}, {'prd_path': 7}])
-    def test_a_missing_empty_or_non_str_prd_path_leaves_no_sidecar(self, metadata) -> None:
-        owner = derive_check_owner(dep_id=_DEP_ID, dep_metadata=metadata, check_name=_CHECK_NAME)
+    def test_a_missing_empty_or_non_str_prd_path_leaves_no_sidecar(self, tmp_path: Path, metadata) -> None:
+        owner = derive_check_owner(
+            dep_id=_DEP_ID, dep_metadata=metadata, check_name=_CHECK_NAME, project_root=tmp_path
+        )
 
         assert owner['sidecar'] is None
         assert owner['task_id'] == _DEP_ID
 
-    def test_the_task_id_is_the_dep_id_passed_in_never_the_metadata(self) -> None:
+    @pytest.mark.parametrize(
+        'prd_path',
+        [
+            pytest.param('plans/x-prd.md', id='plain'),
+            pytest.param('./plans/x-prd.md', id='dot-slash'),
+            pytest.param('plans/../plans/x-prd.md', id='dotdot-in-root'),
+            pytest.param('plans/x-prd', id='no-md'),
+            pytest.param('../outside-prd.md', id='escaping'),
+            pytest.param(lambda root: str(root / 'plans' / 'x-prd.md'), id='absolute-in-root'),
+            pytest.param('plans/x.prd.md', id='dot-prd-md-stem'),
+            pytest.param('plans/a\x00b-prd.md', id='nul'),
+        ],
+    )
+    def test_the_sidecar_is_the_one_the_stamper_admits(self, tmp_path: Path, prd_path) -> None:
+        if callable(prd_path):
+            prd_path = prd_path(tmp_path)
+        expected = sidecar_for(prd_path, tmp_path)
+
+        owner = derive_check_owner(
+            dep_id=_DEP_ID, dep_metadata={'prd_path': prd_path}, check_name=_CHECK_NAME, project_root=tmp_path
+        )
+
+        assert owner['sidecar'] == (None if expected is None else {'path': expected, 'on_main': 'unverified'})
+
+    def test_the_task_id_is_the_dep_id_passed_in_never_the_metadata(self, tmp_path: Path) -> None:
         owner = derive_check_owner(
             dep_id=_DEP_ID,
             dep_metadata={'prd_path': _PRD_PATH, 'task_id': '9999', 'id': '9999'},
             check_name=_CHECK_NAME,
+            project_root=tmp_path,
         )
 
         assert owner['task_id'] == _DEP_ID
@@ -249,7 +280,8 @@ Check owner: task 5405, the dependency. The blocked task does not declare this c
 Declared in: task 5405 metadata.delivered_checks, entry 'pattern-module-substrate'.
 Sidecar: docs/prds/v0_6/eradicate-silent-undef.capability-manifest.yaml declares it too on main; a correction edits both.
 Remedy: if the capability is already on main, the check is stale or mis-authored; correct it at task 5405's sites above. If the capability is missing from main, the gap is task 5405's.
-Blocked dependents are NOT auto-re-pended — set task 5542 back to pending once the check passes on main."""
+Blocked dependents are NOT auto-re-pended — set task 5542 back to pending once the check passes on main.
+Exception: if the blocked task stops depending on task 5405, task 5405 is re-opened, or task 5405 no longer declares 'pattern-module-substrate', the orchestrator dismisses this record as stale-premise and re-pends the blocked task itself within one deterministic recon sweep."""
 
 
 class TestRenderCheckOwner:
@@ -277,7 +309,8 @@ class TestRenderCheckOwner:
             ),
             (
                 None,
-                'Sidecar: none (task 5405 has no prd_path); the task metadata is the only site.',
+                'Sidecar: none (task 5405 has no prd_path naming a sidecar in this project); '
+                'the task metadata is the only site.',
             ),
         ],
         ids=['declares', 'does_not_declare', 'unverified', 'no-sidecar'],
@@ -292,7 +325,7 @@ class TestRenderCheckOwner:
         lines = render_check_owner(owner, dependent_id='5542').splitlines()
 
         assert lines[2] == expected_line
-        assert len(lines) == 5
+        assert len(lines) == 6
 
     def test_no_owner_renders_only_the_re_pend_line(self) -> None:
         rendered = render_check_owner(None, dependent_id='5542')
@@ -311,7 +344,7 @@ class TestRenderCheckOwner:
             None,
         ],
     )
-    def test_the_dependent_appears_on_exactly_the_last_line(self, sidecar) -> None:
+    def test_the_dependent_appears_on_exactly_the_re_pend_line(self, sidecar) -> None:
         owner: DeliveredCheckOwner = {
             'task_id': _DEP_ID,
             'check_name': _CHECK_NAME,
@@ -323,4 +356,9 @@ class TestRenderCheckOwner:
             render_check_owner(None, dependent_id='5542'),
         ):
             lines = rendered.splitlines()
-            assert [i for i, line in enumerate(lines) if '5542' in line] == [len(lines) - 1]
+            re_pend = [
+                i for i, line in enumerate(lines)
+                if line.startswith('Blocked dependents are NOT auto-re-pended')
+            ]
+            assert len(re_pend) == 1
+            assert [i for i, line in enumerate(lines) if '5542' in line] == re_pend

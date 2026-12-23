@@ -31,6 +31,8 @@ from manifest_drift_fixtures import (
 )
 from shared.task_statuses import TERMINAL, TaskStatus
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # load_task_store_scan — ONE read of tasks.db feeds BOTH directions.
 #
@@ -41,9 +43,10 @@ from shared.task_statuses import TERMINAL, TaskStatus
 # orchestrator makes to the live store in between.
 # ---------------------------------------------------------------------------
 
-def test_scan_binds_a_manifest_bearing_task_to_its_derived_sidecar(make_tasks_db):
-    """The binding carries what the label-binding direction reports: the task,
-    its status, its label verbatim, and the sidecar the stamper would open."""
+def test_scan_binds_a_manifest_bearing_task_carrying_its_prd_path(make_tasks_db):
+    """The binding carries what the label-binding direction needs: the task,
+    its status, its label verbatim, and its prd_path verbatim. The sweep turns
+    that prd_path into the sidecar with shared.capability_manifest.sidecar_for."""
     db = make_tasks_db([labelled_row(7, status="pending", label="γ1")])
 
     scan = load_task_store_scan(str(db))
@@ -51,26 +54,23 @@ def test_scan_binds_a_manifest_bearing_task_to_its_derived_sidecar(make_tasks_db
     assert isinstance(scan, TaskStoreScan)
     assert scan.manifest_bindings == (
         ManifestBinding(task_id=7, status="pending", label="γ1",
-                        manifest="plans/x-prd.capability-manifest.yaml"),
+                        prd_path="plans/x-prd.md"),
     )
 
 
-@pytest.mark.parametrize("prd_path,derived", [
-    ("plans/x-prd.md", "plans/x-prd.capability-manifest.yaml"),
-    # No `.md` suffix: the stamper's re.sub strips nothing and just appends.
-    ("plans/x-prd", "plans/x-prd.capability-manifest.yaml"),
-], ids=["md-suffix", "no-md-suffix"])
-def test_scan_derives_the_sidecar_by_the_stampers_rule(make_tasks_db, prd_path, derived):
-    """``re.sub(r'\\.md$', '', prd_path) + '.capability-manifest.yaml'`` —
-    manifest_stamping.py::_stamp_capability_manifests_impl step 1, exactly. The
-    scan stops there: resolving that path against the project root is step 2,
-    which the sweep applies (see
-    test_the_derived_sidecar_is_resolved_against_the_root_as_the_stamper_does)."""
+@pytest.mark.parametrize("prd_path", ["plans/x-prd.md", "plans/x-prd"],
+                         ids=["md-suffix", "no-md-suffix"])
+def test_scan_keeps_the_prd_path_verbatim(make_tasks_db, prd_path):
+    """The scan is a pure tasks.db read and derives nothing: derivation and
+    containment belong to sidecar_for, which the sweep applies against the
+    project root (B1 in shared/tests/test_capability_manifest_sidecar_surface.py
+    pins the rule; B6 in scripts/tests/test_sidecar_admission_agreement.py pins
+    the audit's agreement with the stamper)."""
     db = make_tasks_db([labelled_row(7, prd_path=prd_path)])
 
     (binding,) = load_task_store_scan(str(db)).manifest_bindings
 
-    assert binding.manifest == derived
+    assert binding.prd_path == prd_path
 
 
 @pytest.mark.parametrize("metadata", [
@@ -101,12 +101,13 @@ def test_scan_mirrors_the_stampers_falsy_admission_gate(make_tasks_db, metadata)
     {"prd_path": "plans/x-prd.md", "prd_task_label": True},
 ], ids=["int-path", "list-path", "int-label", "list-label", "bool-label"])
 def test_scan_admits_no_truthy_non_string_key(make_tasks_db, metadata):
-    """THE ONE DELIBERATE DIVERGENCE from the stamper, which would admit these.
+    """This audit admits only a str prd_path and a str label (D6 of the S25 PRD).
 
-    It would then fail to derive a sidecar path from a non-string prd_path, or
-    never match a non-string label against the sidecar's string labels — so
-    such a row can neither be bound nor usefully reported. No live row has this
-    shape.
+    A non-str prd_path is refused by the stamper too, through sidecar_for, so
+    the two populations agree there. A non-str LABEL is still a divergence:
+    the stamper admits it but can never match it against the sidecar's string
+    labels, so such a row can neither be bound nor usefully reported. No live
+    row has this shape.
     """
     db = make_tasks_db([{"id": 7, "status": "pending", "metadata": metadata}])
 
@@ -229,7 +230,8 @@ def test_a_task_whose_derived_sidecar_is_not_tracked_is_no_row(
     """No sidecar, no promise. The stamper's step 2 opens only a sidecar that
     exists, so a task whose derived sidecar is absent is a complete no-op. An
     UNTRACKED file is not part of the corpus this sweep reads (see
-    _tracked_manifest_paths). Neither case is an unbound label."""
+    shared.capability_manifest.tracked_sidecar_paths). Neither case is an
+    unbound label."""
     root = make_project(
         tmp_path, make_tasks_db,
         tasks=[labelled_row(7, prd_path="plans/absent-prd.md", label="α"),

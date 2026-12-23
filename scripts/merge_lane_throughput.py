@@ -6,14 +6,16 @@ as one runnable report, so the PRD's downstream decompositions read one table
 instead of each hand-writing its own SQL (and each getting a slightly different
 answer).
 
-Sections: landings/day, the four-segment lead-time split, verify duration by
+Sections: landings/day, the lead-time split, verify duration by
 runner, remote-host occupancy (three estimators, side by side), heartbeat queue
 depth, merge_attempt/merge_finalized outcome mixes, and — behind flags — the
-speculation and merge-ahead-chain sections.
+speculation and merge-ahead-chain sections, plus `--policy`: the lane policy
+signals of `plans/merge-lane-policy-prd.md` D10.
 
-STRICTLY READ-ONLY.  Every connection is a `mode=ro` SQLite URI
-(:func:`_connect_ro`); this script writes nothing, files nothing, and emits no
-events.  It is safe to run against a live store while the orchestrator is
+STRICTLY READ-ONLY.  Every connection is opened by
+shared/src/shared/runs_read/query.py::open_runs_db, which never writes and
+never creates a missing store; this script writes nothing, files nothing, and
+emits no events.  It is safe to run against a live store while the orchestrator is
 merging.
 
 WHAT THIS DOES NOT DO: it asserts no numeric target.  It reproduces a *dated*
@@ -30,105 +32,30 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
+from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
+from _report_stats import (
+    NOT_AVAILABLE,
+    WINDOW_GRAMMAR,
+    format_stat,
+    interpolated_percentile,
+    parse_instant,
+    parse_window,
+)
+from shared.merge_outcomes import NON_TERMINAL_OUTCOMES
 from shared.project_layout import default_project_root, runs_db
-
-# `<N>d`, N a positive integer.  Anchored: '14' and '14x' must both be
-# rejected rather than silently truncated to 14 days.
-_RELATIVE_RE = re.compile(r'^(\d+)d$')
-
-_RANGE_SEP = '..'
-
-
-def _iso(dt: datetime) -> str:
-    """Format *dt* in the exact ISO-8601 spelling the events table stores.
-
-    `event_store.py::EventStore.emit` writes
-    ``datetime.now(UTC).isoformat()``, which renders the offset as ``+00:00``
-    (never ``Z``).  Because that column is TEXT and the spelling is fixed, the
-    result of this function can be used directly as a SQL string comparand and
-    the comparison is a correct chronological one.
-    """
-    return dt.astimezone(UTC).isoformat()
-
-
-def _parse_endpoint(text: str, spec: str) -> datetime:
-    """Parse one ISO-8601 endpoint of a `<iso>..<iso>` window spec.
-
-    A naive endpoint is interpreted as UTC — operators write the PRD's dated
-    bounds both ways, and silently treating a naive endpoint as *local* time
-    would shift the window by the host's offset without saying so.
-    """
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f'bad --window {spec!r}: endpoint {text!r} is not ISO-8601 '
-            f'({exc}). Expected e.g. 2026-08-20T16:10:00+00:00, or <N>d.'
-        ) from exc
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
-def parse_window(spec: str, now: datetime) -> tuple[datetime, datetime]:
-    """Resolve a `--window` *spec* against an injected *now* into `(lo, hi)`.
-
-    Two forms:
-      ``<N>d``          -> ``(now - N days, now)``
-      ``<iso>..<iso>``  -> exactly those two instants
-
-    Both endpoints of the returned pair are tz-aware UTC.  *now* is a
-    parameter, never `datetime.now()` read inside, so every caller (and every
-    test) fixes the clock explicitly.
-
-    Raises :class:`argparse.ArgumentTypeError` — echoing the offending spec —
-    for an empty, malformed, zero-length or reversed window.  A reversed range
-    is rejected rather than silently swapped: it far more often means the
-    operator pasted the bounds backwards than that they wanted the same window.
-    """
-    relative = _RELATIVE_RE.match(spec)
-    if relative:
-        days = int(relative.group(1))
-        if days <= 0:
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: window must span at least one day.'
-            )
-        return (now - timedelta(days=days), now)
-
-    if _RANGE_SEP in spec:
-        parts = spec.split(_RANGE_SEP)
-        if len(parts) != 2 or not all(p.strip() for p in parts):
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: the dated form takes exactly two '
-                f'ISO-8601 endpoints separated by "..".'
-            )
-        lo = _parse_endpoint(parts[0].strip(), spec)
-        hi = _parse_endpoint(parts[1].strip(), spec)
-        if lo >= hi:
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: start {_iso(lo)} is not before end '
-                f'{_iso(hi)}.'
-            )
-        return (lo, hi)
-
-    raise argparse.ArgumentTypeError(
-        f'bad --window {spec!r}: expected "<N>d" (e.g. 14d, relative to now) '
-        f'or "<iso>..<iso>" (e.g. '
-        f'2026-08-20T16:10:00+00:00..2026-09-03T16:10:00+00:00, which is how '
-        f'a dated baseline is reproduced exactly).'
-    )
-
+from shared.run_events import EventType
+from shared.runs_read.events import MalformedEventRow, events_of_types
+from shared.runs_read.query import open_runs_db, producer_timestamp, run_query
+from shared.tasks_db_readonly import TaskDbUnreadable
 
 # ---------------------------------------------------------------------------
 # I/O rim — the ONLY part of this module that touches a database or a clock.
@@ -136,109 +63,37 @@ def parse_window(spec: str, now: datetime) -> tuple[datetime, datetime]:
 # ---------------------------------------------------------------------------
 
 
-def _connect_ro(path: str | Path) -> sqlite3.Connection:
-    """Open *path* strictly read-only, via a `mode=ro` SQLite URI.
-
-    `mode=ro` (rather than a bare `sqlite3.connect`) is the house convention
-    for a script that reads a LIVE store — see
-    `scripts/audit_wiped_metadata_files.py`, `scripts/census_tagger_debris.py`
-    and `scripts/scan_task_toolcall_leaks.py`. It buys two things a bare
-    connect does not: a write attempted through this connection fails loudly
-    instead of mutating an orchestrator's event store, and a typo'd path
-    raises rather than silently creating an empty database that would then
-    report every section as "no data".
-    """
-    uri = f'file:{Path(path).resolve()}?mode=ro'
-    return sqlite3.connect(uri, uri=True)
-
-
 def load_events(
-    conn: sqlite3.Connection, event_type: str, lo: datetime, hi: datetime
+    conn: sqlite3.Connection, event_type: EventType | str, lo: datetime, hi: datetime
 ) -> list[dict[str, Any]]:
-    """Load `event_type` rows whose timestamp falls in ``[lo, hi)``.
+    """Load `event_type` rows whose timestamp falls in ``[lo, hi)``, on *conn*.
 
     Returns a list of ``{'timestamp', 'task_id', 'data'}`` dicts ordered by
-    ``id`` (insertion order), with ``data`` parsed from JSON.
+    ``id`` (insertion order): ``timestamp`` is the row's ISO-8601 text,
+    ``data`` a plain dict of the parsed payload ({} when it is NULL).
 
-    The window is half-open — ``lo`` inclusive, ``hi`` exclusive — so
-    consecutive windows tile without double-counting the boundary row.  Bounds
-    are compared as strings against the TEXT `timestamp` column using
-    :func:`_iso`; that is a correct chronological comparison because
-    `event_store.py::EventStore.emit` writes one fixed ISO-8601 spelling
-    (always UTC, always a `+00:00` offset, never `Z`), which sorts
-    lexicographically. The predicate hits `idx_events_type`.
-
-    Malformed JSON, a NULL payload, or a payload that parses to a non-object
-    all degrade to an empty dict rather than raising: `emit` is
-    fire-and-forget, so a truncated or corrupt row is possible and must not
-    abort the read of every other row in the window.
+    The read is shared/src/shared/runs_read/events.py::events_of_types, so the
+    half-open window (``lo`` inclusive, ``hi`` exclusive, so consecutive
+    windows tile without double-counting the boundary row), the producers'
+    timestamp spelling and the row decoder each have their one home there.
+    *event_type* is coerced through ``EventType(...)``, so a string that names
+    no member raises ValueError instead of answering no rows. A row whose
+    payload is not a JSON object raises MalformedEventRow naming
+    ``events row <id>``.
     """
-    rows = conn.execute(
-        'SELECT timestamp, task_id, data FROM events '
-        'WHERE event_type=? AND timestamp>=? AND timestamp<? ORDER BY id',
-        (event_type, _iso(lo), _iso(hi)),
-    ).fetchall()
-    out: list[dict[str, Any]] = []
-    for ts, task_id, data in rows:
-        parsed: Any = {}
-        if data:
-            try:
-                parsed = json.loads(data)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                parsed = {}
-        if not isinstance(parsed, dict):
-            parsed = {}
-        out.append({'timestamp': ts, 'task_id': task_id, 'data': parsed})
-    return out
+    rows = run_query(conn, events_of_types([EventType(event_type)], since=lo, until=hi))
+    return [
+        {'timestamp': row.timestamp.isoformat(), 'task_id': row.task_id, 'data': dict(row.data)}
+        for row in rows
+    ]
 
 
-# ---------------------------------------------------------------------------
-# Shared numeric helpers.
-# ---------------------------------------------------------------------------
-
-
-def _percentile(values: Sequence[float], pct: float) -> float | None:
-    """Return the *pct*-th percentile of *values*, or ``None`` when empty.
-
-    Linear interpolation between the two nearest order statistics (the
-    ``numpy.percentile`` default, and what `statistics.quantiles` approximates)
-    on the ascending sort of *values*: with ``k = (n - 1) * pct / 100``, the
-    result is ``s[floor(k)] + (k - floor(k)) * (s[ceil(k)] - s[floor(k)])``.
-
-    Returns ``None`` — never ``0.0`` — for an empty series.  `scripts/
-    mint_hard_v2_fixtures.py::_percentile` returns 0.0 there; that would render
-    "no laptop verify ran in this window" as a p50 of zero minutes, which is
-    the single most consequential misreading this report can produce.
-    """
-    if not values:
-        return None
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return float(ordered[0])
-    k = (len(ordered) - 1) * (pct / 100.0)
-    lo_i = math.floor(k)
-    hi_i = math.ceil(k)
-    if lo_i == hi_i:
-        return float(ordered[lo_i])
-    return float(ordered[lo_i] + (k - lo_i) * (ordered[hi_i] - ordered[lo_i]))
-
-
-def _parse_ts(raw: str | None) -> datetime | None:
-    """Parse an events-table `timestamp` into a tz-aware UTC datetime.
-
-    A row whose timestamp is absent or unparseable yields ``None`` and is
-    skipped by its caller rather than aborting the section — same
-    fire-and-forget rationale as :func:`load_events`'s JSON degradation.
-    """
-    if not raw:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+_COLLECTED_TYPES = (
+    EventType.merge_queued, EventType.merge_dequeued, EventType.merge_verify,
+    EventType.merge_finalized, EventType.merge_heartbeat, EventType.merge_attempt,
+    EventType.speculative_merge, EventType.verdict_voided, EventType.merge_verify_cancelled,
+)
+"""The event types :func:`collect_project` loads, one :func:`load_events` read each."""
 
 
 # ---------------------------------------------------------------------------
@@ -319,7 +174,7 @@ def compute_landings_per_day(
     for event in finalized_events:
         if event.get('data', {}).get('state') != 'done':
             continue
-        ts = _parse_ts(event.get('timestamp'))
+        ts = parse_instant(event.get('timestamp'))
         if ts is None:
             continue
         key = ts.date().isoformat()
@@ -329,7 +184,7 @@ def compute_landings_per_day(
     counts = list(per_day.values())
     return {
         'per_day': per_day,
-        'median': _percentile([float(c) for c in counts], 50),
+        'median': interpolated_percentile([float(c) for c in counts], 50),
         'max': max(counts),
         'n_days': len(counts),
         'partial_trailing_day': partial_trailing_day,
@@ -339,8 +194,8 @@ def compute_landings_per_day(
 def _series(values: Sequence[float]) -> dict[str, Any]:
     """Summarise a duration series as p50/p90/min/max/n, all ``None`` if empty."""
     return {
-        'p50': _percentile(values, 50),
-        'p90': _percentile(values, 90),
+        'p50': interpolated_percentile(values, 50),
+        'p90': interpolated_percentile(values, 90),
         'min': min(values) if values else None,
         'max': max(values) if values else None,
         'n': len(values),
@@ -350,9 +205,9 @@ def _series(values: Sequence[float]) -> dict[str, Any]:
 def _by_task(events: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Index events by their ``task_id`` COLUMN, preserving row order.
 
-    The COLUMN is the only join key available: `merge_queued` / `merge_dequeued`
-    carry just ``{branch, queue_depth}``, with no ``request_id`` (that key
-    exists on `merge_finalized` alone), so a request-scoped join is impossible.
+    The COLUMN is the join key used here: rows written before task 9908 carry
+    just ``{branch, queue_depth}`` on `merge_queued` / `merge_dequeued`, with no
+    ``request_id``, so a request-scoped join covers only newer rows.
     Rows with a NULL task_id (e.g. `merge_heartbeat`) are dropped.
     """
     index: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -370,7 +225,7 @@ def _last_before(
     """The latest event strictly before *cutoff*, with its parsed timestamp."""
     best: tuple[datetime, dict[str, Any]] | None = None
     for event in events:
-        ts = _parse_ts(event.get('timestamp'))
+        ts = parse_instant(event.get('timestamp'))
         if ts is None or ts >= cutoff:
             continue
         if best is None or ts > best[0]:
@@ -390,29 +245,64 @@ def _any_between(
     with an unparseable timestamp is skipped, matching :func:`_last_before`.
     """
     for event in events:
-        ts = _parse_ts(event.get('timestamp'))
+        ts = parse_instant(event.get('timestamp'))
         if ts is not None and lo < ts < hi:
             return True
     return False
 
 
-def _first_at_or_after(
-    events: Sequence[dict[str, Any]], cutoff: datetime
-) -> tuple[datetime, dict[str, Any]] | None:
-    """The earliest event at or after *cutoff*, with its parsed timestamp."""
-    best: tuple[datetime, dict[str, Any]] | None = None
-    for event in events:
-        ts = _parse_ts(event.get('timestamp'))
-        if ts is None or ts < cutoff:
-            continue
-        if best is None or ts < best[0]:
-            best = (ts, event)
-    return best
+def _rows_in(
+    events: Sequence[dict[str, Any]], lo: datetime, hi: datetime
+) -> list[tuple[datetime, dict[str, Any]]]:
+    """Events stamped in the half-open ``[lo, hi)``, in time order, with timestamps."""
+    stamped = [(parse_instant(event.get('timestamp')), event) for event in events]
+    in_span = [(ts, event) for ts, event in stamped if ts is not None and lo <= ts < hi]
+    return sorted(in_span, key=lambda pair: pair[0])
+
+
+def _minutes(earlier: datetime, later: datetime) -> float:
+    return (later - earlier).total_seconds() / 60.0
 
 
 # ---------------------------------------------------------------------------
-# Section: the four-segment lead-time split.
+# Section: the lead-time split.
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LandingSplit:
+    """One landing's lead time in minutes; ``None`` is unattributable, not 0."""
+
+    lead: float
+    wait: float | None
+    requeued: float | None
+    verify: float | None
+    residual: float | None
+    last_verify_to_land: float | None
+
+
+def _split_landing(
+    queued_ts: datetime,
+    finalized_ts: datetime,
+    dequeue_rows: Sequence[dict[str, Any]],
+    verify_rows: Sequence[dict[str, Any]],
+) -> LandingSplit:
+    dispatches = [ts for ts, _ in _rows_in(dequeue_rows, queued_ts, finalized_ts)]
+    attempt_start = dispatches[-1] if dispatches else queued_ts
+    attempt = [
+        (ts, minutes)
+        for ts, row in _rows_in(verify_rows, attempt_start, finalized_ts)
+        if (minutes := _duration_minutes(row.get('data', {}))) is not None
+    ]
+    lead = _minutes(queued_ts, finalized_ts)
+    verify = sum(minutes for _, minutes in attempt) if attempt else None
+    to_land = _minutes(attempt[-1][0], finalized_ts) if attempt else None
+    if not dispatches:
+        return LandingSplit(lead, None, None, verify, None, to_land)
+    wait = _minutes(queued_ts, dispatches[0])
+    requeued = _minutes(dispatches[0], dispatches[-1])
+    residual = lead - wait - requeued - (verify or 0.0)
+    return LandingSplit(lead, wait, requeued, verify, residual, to_land)
 
 
 def compute_lead_time(
@@ -423,9 +313,9 @@ def compute_lead_time(
     lo: datetime,
     hi: datetime,
 ) -> dict[str, Any]:
-    """Split merge lead time into queue wait, verify, and a finalize+CAS residual.
+    """Split merge lead time into queue wait, re-queued, verify and finalize+CAS.
 
-        merge_queued -> merge_dequeued -> sum(merge_verify) -> merge_finalized
+        merge_queued -> merge_dequeued+ -> sum(merge_verify) -> merge_finalized
 
     THE JOIN (plan decision 2, validated live).  For each landing — a
     `merge_finalized` row with ``data['state'] == 'done'`` — the lead-time
@@ -442,65 +332,57 @@ def compute_lead_time(
     timestamp, so every duration here is a difference of row ``timestamp``
     columns.  Verify time is the sum of ``data['duration_ms']`` — read via
     :func:`_duration_minutes`, NOT the events table's ``duration_ms`` COLUMN,
-    which `event_store.py` leaves NULL for this event type — over the task's
-    `merge_verify` rows in ``[queued_ts, finalized_ts)``.
+    which `event_store.py` leaves NULL for this event type.
 
-    THE VERIFY SUM IS SCOPED TO THE JOINED ATTEMPT, for the same reason the
-    lead join is.  A task that re-queued has `merge_verify` rows from its
-    earlier, superseded attempts still in the window under the same task_id;
-    summing every one of them charges this attempt for work it did not do, and
-    the residual then goes negative — a task queued 00:00, verified 50 min,
-    re-queued 02:00, verified 5 min and landed 02:20 gives lead 20.0, wait
-    2.0, verify 55.0 and a meaningless residual of -37.0.  Restricting the sum
-    to the joined attempt's span is what makes ``lead = wait + verify +
-    residual`` an actual decomposition.  This is not a hypothetical: over the
-    dated window below, the unscoped sum gave a NEGATIVE residual on 20 of 199
-    landings (worst -124.3 min) and inflated verify p90 from 52.5 to 70.3;
-    scoped, 0 of 199 are negative and the residual's own minimum is +0.08.  A
-    residual could still go negative if a single verify's duration reached
-    back before its own queue row (the event is emitted at completion, so a
-    long verify straddling the join is timestamped in-span), so
-    ``n_negative_residual`` counts them rather than letting them hide inside a
-    percentile.
+    THE DISPATCHES.  An internal re-queue
+    (`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._requeue_request`)
+    emits no `merge_queued`, so it shows only as a further `merge_dequeued`
+    under the same joined queue row.  :func:`_split_landing` cuts each landing
+    at its dispatches, the `merge_dequeued` rows in ``[queued_ts,
+    finalized_ts)``: queue wait runs to the first, re-queued from the first to
+    the last (aborted attempts plus their re-queue waits), and
+    ``lead = wait + requeued + verify + residual``.  A dequeue stamped at or
+    after the landing (a stale duplicate request later found already_merged)
+    is no landing's wait.
+
+    THE VERIFY SUM IS SCOPED TO THE LANDING ATTEMPT, ``[last dispatch,
+    finalized_ts)`` (``[queued_ts, finalized_ts)`` without a dispatch), for
+    the same reason the lead join is: earlier attempts' `merge_verify` rows
+    are still in the window under the same task_id, and re-queued already
+    holds their time, so summing them too drives the residual negative.  Over
+    the PRD's dated window an unscoped sum gave a NEGATIVE residual on 20 of
+    199 landings (worst -124.3 min) and inflated verify p90 from 52.5 to 70.3.
+    One verify whose duration reaches back before its own dispatch (the event
+    is emitted at completion) still can, so ``n_negative_residual`` counts
+    them rather than letting them hide inside a percentile.
 
     Segment availability differs per task, so each series carries its own ``n``:
       lead      every matched landing
-      wait      landings with a `merge_dequeued` at or after the joined queue row
-      verify    landings with at least one in-window `merge_verify` row — a task
-                with none is EXCLUDED rather than contributing 0.0, which would
-                read as an instantaneous verify
-      residual  lead - wait - verify, over landings that have a wait (without
-                one the remainder is not attributable to finalize+CAS).  A
-                missing verify counts as 0 there, so a task whose verify rows
-                fell outside the window inflates its residual.
+      wait      landings with at least one dispatch
+      requeued  the same landings; 0.0 for a single dispatch
+      verify    landings with a usable `merge_verify` row in the attempt scope
+                — one with none is EXCLUDED, not 0.0 (an instantaneous verify)
+      residual  lead - wait - requeued - verify (a missing verify counts as 0),
+                over landings with a dispatch: without one it is not finalize+CAS
+      last_verify_to_land
+                landing minus the attempt's latest `merge_verify` row, over the
+                verify landings: finalize time alone.  NOT additive, because the
+                residual also holds the gap from the last dispatch to its verify.
 
     WINDOW EDGE.  A landing early in the window is often `unmatched` only
     because its `merge_queued` row predates *lo*; that is a truncation
     artefact, not evidence the task was never queued.  The resolved bounds are
     returned so a caller can say so.
 
-    RE-MEASURED on this branch against the live dark_factory store over the
-    PRD's dated window 2026-08-20T16:10:00+00:00..2026-09-03T16:10:00+00:00
-    (n=199 matched landings, 1 unmatched at the window's leading edge):
-    lead p50/p90 = 49.9/172.0 min against the PRD's 50.0/171.7, and queue wait
-    p50/p90 = 0.0/110.7 against the PRD's "~0 / 110.4".  Verify p50/p90 =
-    40.7/52.5 and residual p50/p90 = 2.0/24.6, with no negative residual.
-    Neither the lead nor the wait figure moved when the verify sum was scoped
-    — those two are joins, not sums — so the PRD rows this reproduces are
-    unaffected by that correction.
-
-    Returns ``{'lead', 'wait', 'verify', 'residual', 'matched', 'unmatched',
-    'unmatched_task_ids', 'n_negative_residual', 'window'}``; the four series
-    are :func:`_series` dicts.
+    Returns the six :func:`_series` dicts keyed by the :class:`LandingSplit`
+    field names, plus ``'matched'``, ``'unmatched'``, ``'unmatched_task_ids'``,
+    ``'n_negative_residual'`` and ``'window'``.
     """
     queued_by_task = _by_task(queued_events)
     dequeued_by_task = _by_task(dequeued_events)
     verify_by_task = _by_task(verify_events)
 
-    lead: list[float] = []
-    wait: list[float] = []
-    verify: list[float] = []
-    residual: list[float] = []
+    columns: dict[str, list[float]] = {f.name: [] for f in fields(LandingSplit)}
     matched = 0
     unmatched_task_ids: list[str] = []
 
@@ -508,7 +390,7 @@ def compute_lead_time(
         if event.get('data', {}).get('state') != 'done':
             continue
         task_id = event.get('task_id')
-        finalized_ts = _parse_ts(event.get('timestamp'))
+        finalized_ts = parse_instant(event.get('timestamp'))
         if task_id is None or finalized_ts is None:
             continue
         task_id = str(task_id)
@@ -517,50 +399,24 @@ def compute_lead_time(
         if joined is None:
             unmatched_task_ids.append(task_id)
             continue
-        queued_ts, _ = joined
         matched += 1
-
-        lead_min = (finalized_ts - queued_ts).total_seconds() / 60.0
-        lead.append(lead_min)
-
-        # Scoped to THIS attempt, exactly as the lead join is.  A task that
-        # re-queues has `merge_verify` rows from its earlier, superseded
-        # attempts still sitting in the window under the same task_id; summing
-        # all of them charges the current attempt for work it did not do and
-        # can drive the residual negative, which is meaningless as a
-        # "finalize+CAS" figure.  So only rows in [queued_ts, finalized_ts) —
-        # the span the lead was measured over — count.
-        verify_min: float | None = None
-        attempt_minutes: list[float] = []
-        for row in verify_by_task.get(task_id, []):
-            row_ts = _parse_ts(row.get('timestamp'))
-            if row_ts is None or row_ts < queued_ts or row_ts >= finalized_ts:
-                continue
-            minutes = _duration_minutes(row.get('data', {}))
-            if minutes is not None:
-                attempt_minutes.append(minutes)
-        if attempt_minutes:
-            verify_min = sum(attempt_minutes)
-            verify.append(verify_min)
-
-        dequeued = _first_at_or_after(dequeued_by_task.get(task_id, []), queued_ts)
-        if dequeued is not None:
-            wait_min = (dequeued[0] - queued_ts).total_seconds() / 60.0
-            wait.append(wait_min)
-            residual.append(lead_min - wait_min - (verify_min or 0.0))
+        split = _split_landing(
+            joined[0], finalized_ts,
+            dequeued_by_task.get(task_id, []), verify_by_task.get(task_id, []),
+        )
+        for name, value in asdict(split).items():
+            if value is not None:
+                columns[name].append(value)
 
     return {
-        'lead': _series(lead),
-        'wait': _series(wait),
-        'verify': _series(verify),
-        'residual': _series(residual),
+        **{name: _series(values) for name, values in columns.items()},
         'matched': matched,
         'unmatched': len(unmatched_task_ids),
         'unmatched_task_ids': unmatched_task_ids,
-        # Surfaced, not swallowed: a negative residual means the three
-        # segments did not decompose the lead for that landing.
-        'n_negative_residual': sum(1 for value in residual if value < 0),
-        'window': (_iso(lo), _iso(hi)),
+        # Surfaced, not swallowed: a negative residual means the segments did
+        # not decompose the lead for that landing.
+        'n_negative_residual': sum(1 for value in columns['residual'] if value < 0),
+        'window': (producer_timestamp(lo), producer_timestamp(hi)),
     }
 
 
@@ -709,7 +565,7 @@ def compute_occupancy(
 
     samples: dict[str, list[tuple[datetime, str]]] = defaultdict(list)
     for event in heartbeat_events:
-        ts = _parse_ts(event.get('timestamp'))
+        ts = parse_instant(event.get('timestamp'))
         if ts is None:
             continue
         hosts = event.get('data', {}).get('hosts')
@@ -960,7 +816,7 @@ def compute_speculation(
     dead_links: Counter[str] = Counter()
     for void in chain_dead:
         dead_links[str(void.get('data', {}).get('dead_link') or UNKNOWN)] += 1
-        void_ts = _parse_ts(void.get('timestamp'))
+        void_ts = parse_instant(void.get('timestamp'))
         raw_task = void.get('task_id')
         if void_ts is None or raw_task is None:
             # Its own arm, NOT pre_verify. This row was not read as a cheap
@@ -1000,7 +856,7 @@ def compute_speculation(
     for event in finalized_events:
         if event.get('data', {}).get('state') != 'done':
             continue
-        finalized_ts = _parse_ts(event.get('timestamp'))
+        finalized_ts = parse_instant(event.get('timestamp'))
         task_id = event.get('task_id')
         if finalized_ts is None or task_id is None:
             continue
@@ -1059,17 +915,6 @@ def compute_speculation(
 # Section: queue depth and the outcome/state mixes.
 # ---------------------------------------------------------------------------
 
-# Mirrors `orchestrator/src/orchestrator/merge_lane/types.py::_NON_TERMINAL_OUTCOMES` — the OutcomeKind members
-# for which the attempt/merge is still live. Copied as literal strings, NOT
-# imported: scripts/ must stay importable without the orchestrator package
-# (this module's test gate runs under `uv run --project shared`). The set is
-# documented there as a FROZEN CONTRACT that names this copy as its mirror,
-# so a change there must update this set in the same commit.
-_NON_TERMINAL_OUTCOMES = frozenset({
-    'cas_retry', 'gate_retry', 'post_merge_generation_chained',
-    'plan_files_narrowed',
-})
-
 
 def compute_queue_depth(
     heartbeat_events: Sequence[dict[str, Any]],
@@ -1114,15 +959,15 @@ def compute_mixes(
     Values are tallied AS OBSERVED, never validated against an imported
     vocabulary.  Two reasons: `scripts/` must import without the orchestrator
     package, and — more importantly — the vocabularies are not closed in
-    practice.  `merge_types.py::OutcomeKind` is the documented outcome
-    vocabulary, but `workflow.py` emits ``'superseded'`` deliberately OUTSIDE
-    it; `MergeOutcome.status` is the finalize-state Literal, to which
+    practice.  `shared/src/shared/merge_outcomes.py::OutcomeKind` is the
+    documented outcome vocabulary, but `workflow.py` emits ``'superseded'``
+    deliberately OUTSIDE it; `MergeOutcome.status` is the finalize-state Literal, to which
     `event_store.py` documents ``'abandoned'`` as an addition.  A value this
     script has never seen must appear in the report, not vanish from it.  A
     row with the key missing buckets under :data:`UNKNOWN`.
 
     Outcomes are additionally split terminal / non-terminal (see
-    :data:`_NON_TERMINAL_OUTCOMES`): ``gate_retry`` and ``cas_retry`` mean the
+    :data:`NON_TERMINAL_OUTCOMES`): ``gate_retry`` and ``cas_retry`` mean the
     attempt is still live, so folding them in with terminal outcomes makes the
     mix read as a landing tally when it is not.
 
@@ -1133,9 +978,9 @@ def compute_mixes(
     )
     counts: dict[str, int] = outcomes['counts']
     non_terminal = {
-        k: v for k, v in counts.items() if k in _NON_TERMINAL_OUTCOMES
+        k: v for k, v in counts.items() if k in NON_TERMINAL_OUTCOMES
     }
-    terminal = {k: v for k, v in counts.items() if k not in _NON_TERMINAL_OUTCOMES}
+    terminal = {k: v for k, v in counts.items() if k not in NON_TERMINAL_OUTCOMES}
     outcomes.update({
         'non_terminal': non_terminal,
         'terminal': terminal,
@@ -1227,11 +1072,194 @@ def compute_chains(
 
 
 # ---------------------------------------------------------------------------
+# Section: lane policy signals (--policy) — merge-lane-policy PRD D10.
+# ---------------------------------------------------------------------------
+
+
+def _usable_number(raw: Any) -> float | None:
+    """*raw* as a float, or ``None`` for a missing, null, bool or non-numeric value."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return float(raw)
+
+
+def _observed(events: Iterable[dict[str, Any]], key: str) -> dict[str, Any]:
+    """Tally ``data[key]`` as observed; a missing or null value is :data:`UNKNOWN`."""
+    return _tally(str(e.get('data', {}).get(key) or UNKNOWN) for e in events)
+
+
+def _cancelled_verifies(cancelled_events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    datas = [e.get('data', {}) for e in cancelled_events]
+    elapsed = [ms for d in datas if (ms := _usable_number(d.get('elapsed_ms'))) is not None]
+    fractions = [f for d in datas if (f := _usable_number(d.get('fraction'))) is not None]
+    return {
+        'n': len(datas),
+        'causes': _observed(cancelled_events, 'cause'),
+        'elapsed_hours': sum(elapsed) / 3_600_000.0,
+        'fraction_p50': interpolated_percentile(fractions, 50),
+    }
+
+
+def _killer_site(data: dict[str, Any]) -> str:
+    killer = data.get('killer')
+    site = killer.get('site') if isinstance(killer, dict) else None
+    return str(site or UNKNOWN)
+
+
+def _void_provenance(voided_events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    datas = [e.get('data', {}) for e in voided_events]
+    return {
+        'n': len(datas),
+        'n_with_item_commit': sum(1 for d in datas if d.get('item_commit')),
+        'killer_sites': _tally(_killer_site(d) for d in datas),
+    }
+
+
+def _queue_to_land(finalized_events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    done = [
+        e.get('data', {}) for e in finalized_events
+        if e.get('data', {}).get('state') == 'done'
+    ]
+    secs = [s for d in done if (s := _usable_number(d.get('queue_to_land_secs'))) is not None]
+    return {**_series(secs), 'n_missing': len(done) - len(secs)}
+
+
+@dataclass(frozen=True)
+class _VerifySpan:
+    """One verify's wall-clock span on one host, and the base it recorded."""
+
+    start: datetime
+    end: datetime
+    host: str
+    base_relation: str | None
+    anchor_reason: str | None
+
+
+_UNSTACKED_RELATIONS = frozenset({'main', 'stale'})
+
+
+def _verify_span(event: dict[str, Any], host_key: str, elapsed_key: str) -> _VerifySpan | None:
+    """*event*'s span, *elapsed_key* milliseconds back from its timestamp, or
+    None when the row lacks a usable timestamp, duration or host."""
+    data = event.get('data', {})
+    end = parse_instant(event.get('timestamp'))
+    elapsed_ms = _usable_number(data.get(elapsed_key))
+    host = data.get(host_key)
+    if end is None or elapsed_ms is None or not host:
+        return None
+    return _VerifySpan(
+        start=end - timedelta(milliseconds=elapsed_ms), end=end, host=str(host),
+        base_relation=data.get('base_relation'), anchor_reason=data.get('anchor_reason'),
+    )
+
+
+def _overlapping_pairs(spans: Iterable[_VerifySpan]) -> Iterable[tuple[_VerifySpan, _VerifySpan]]:
+    """Every pair of *spans* on different hosts that overlap, earlier-started first."""
+    ordered = sorted(spans, key=lambda span: span.start)
+    for i, earlier in enumerate(ordered):
+        for later in ordered[i + 1:]:
+            if later.start >= earlier.end:
+                break
+            if later.host != earlier.host:
+                yield earlier, later
+
+
+def compute_unstacked_overlap(
+    verify_events: Sequence[dict[str, Any]],
+    cancelled_events: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Of the time two verifies ran at once on different hosts, how much the
+    later-started one spent built on main or a stale base (task 11002).
+
+    A ``merge_verify`` row spans ``duration_ms`` back from its timestamp and
+    a ``merge_verify_cancelled`` row ``elapsed_ms`` back from its own. For
+    each overlapping pair the LATER-started verify is unstacked when its
+    recorded ``base_relation`` is main or stale, and unknown when it has
+    none, as a cancelled row never does.  Two verifies are related by that
+    recorded base_relation, the dispatcher's own reading of the verified base
+    against main and the in-flight frontier, not by git ancestry, so the
+    instrument runs without git.
+
+    ``unstacked_share`` is a share of the CLASSIFIED overlap only, the
+    overlap less its unknown hours. An unknown hour is neither stacked nor
+    unstacked, and a cascade cancels the later, downstream verifies, so
+    counting unknown hours would bias the share low. ``unknown_share`` says
+    how much of the overlap that leaves out.
+
+    Returns ``{'overlap_hours', 'classified_hours', 'unstacked_hours',
+    'unknown_hours', 'unknown_share', 'unstacked_share',
+    'unstacked_hours_by_anchor_reason'}``; a share is None when its
+    denominator is zero.
+    """
+    spans = [
+        span for span in (
+            *(_verify_span(e, 'runner', 'duration_ms') for e in verify_events),
+            *(_verify_span(e, 'host', 'elapsed_ms') for e in cancelled_events),
+        )
+        if span is not None
+    ]
+    overlap = unstacked = unknown = 0.0
+    by_reason: defaultdict[str, float] = defaultdict(float)
+    for earlier, later in _overlapping_pairs(spans):
+        hours = (min(earlier.end, later.end) - later.start).total_seconds() / 3600.0
+        overlap += hours
+        if later.base_relation is None:
+            unknown += hours
+        elif later.base_relation in _UNSTACKED_RELATIONS:
+            unstacked += hours
+            by_reason[str(later.anchor_reason or UNKNOWN)] += hours
+    classified = overlap - unknown
+    return {
+        'overlap_hours': overlap,
+        'classified_hours': classified,
+        'unstacked_hours': unstacked,
+        'unknown_hours': unknown,
+        'unknown_share': unknown / overlap if overlap else None,
+        'unstacked_share': unstacked / classified if classified else None,
+        'unstacked_hours_by_anchor_reason': dict(by_reason),
+    }
+
+
+def compute_policy_signals(
+    verify_events: Sequence[dict[str, Any]],
+    cancelled_events: Sequence[dict[str, Any]],
+    voided_events: Sequence[dict[str, Any]],
+    finalized_events: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """The merge-lane-policy PRD D10 signals the lane has emitted since task 8523.
+
+    Values are read AS OBSERVED, like :func:`compute_mixes`: no vocabulary is
+    imported from the orchestrator.  A row written before the instrumentation
+    landed lacks the key and buckets under :data:`UNKNOWN`, as does a null.
+
+    ``cancelled.elapsed_hours`` sums the verify time each cancel threw away;
+    ``fraction_p50`` is over the rows whose host had a median to divide by.
+    ``queue_to_land`` covers ``state == 'done'`` rows only, with
+    ``n_missing`` counting landings that predate the key.
+
+    ``unstacked_overlap`` is :func:`compute_unstacked_overlap` over the
+    verify and cancelled rows.
+
+    Returns ``{'runner_reason', 'base_relation', 'anchor_reason', 'cancelled',
+    'voided', 'queue_to_land', 'unstacked_overlap'}``.
+    """
+    return {
+        'runner_reason': _observed(verify_events, 'runner_reason'),
+        'base_relation': _observed(verify_events, 'base_relation'),
+        'anchor_reason': _observed(verify_events, 'anchor_reason'),
+        'cancelled': _cancelled_verifies(cancelled_events),
+        'voided': _void_provenance(voided_events),
+        'queue_to_land': _queue_to_land(finalized_events),
+        'unstacked_overlap': compute_unstacked_overlap(verify_events, cancelled_events),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Multi-project rim: one runs.db per project root, one labelled bundle each.
 # ---------------------------------------------------------------------------
 
-# The always-on sections, in report order. `chains` and `speculation` are
-# behind flags and appended after these.
+# The always-on sections, in report order. `speculation`, `chains` and
+# `policy_signals` are behind flags and appended after these.
 _ALWAYS_ON_SECTIONS = (
     'landings_per_day', 'lead_time', 'verify_by_runner',
     'occupancy', 'queue_depth', 'mixes',
@@ -1279,6 +1307,7 @@ def collect_project(
     *,
     chains: bool = False,
     speculation: bool = False,
+    policy: bool = False,
 ) -> dict[str, Any]:
     """Read one project's runs.db and return one LABELLED result bundle.
 
@@ -1305,7 +1334,7 @@ def collect_project(
     bundle: dict[str, Any] = {
         'project_root': str(root_path),
         'runs_db': str(db_path),
-        'window': (_iso(lo), _iso(hi)),
+        'window': (producer_timestamp(lo), producer_timestamp(hi)),
         'error': None,
         'sections': {},
     }
@@ -1318,23 +1347,19 @@ def collect_project(
         return bundle
 
     try:
-        conn = _connect_ro(db_path)
-    except sqlite3.Error as exc:
+        conn = open_runs_db(db_path)
+    except (TaskDbUnreadable, sqlite3.Error) as exc:
         bundle['error'] = f'cannot open {db_path} read-only: {exc}'
         return bundle
 
     try:
         loaded = {
-            event_type: load_events(conn, event_type, lo, hi)
-            for event_type in (
-                'merge_queued', 'merge_dequeued', 'merge_verify',
-                'merge_finalized', 'merge_heartbeat', 'merge_attempt',
-                'speculative_merge', 'verdict_voided',
-            )
+            event_type.value: load_events(conn, event_type, lo, hi)
+            for event_type in _COLLECTED_TYPES
         }
-    except sqlite3.Error as exc:
-        # A file that is not a database, or a truncated one, fails on the
-        # first query rather than at connect time.
+    except (sqlite3.Error, MalformedEventRow) as exc:
+        # A truncated store can still fail on the first query rather than at
+        # open; a row the producer could not have written is named, not skipped.
         bundle['error'] = f'cannot read {db_path}: {exc}'
         return bundle
     finally:
@@ -1366,6 +1391,11 @@ def collect_project(
         sections['chains'] = compute_chains(
             loaded['merge_finalized'], loaded['merge_verify']
         )
+    if policy:
+        sections['policy_signals'] = compute_policy_signals(
+            loaded['merge_verify'], loaded['merge_verify_cancelled'],
+            loaded['verdict_voided'], loaded['merge_finalized'],
+        )
     bundle['sections'] = sections
     return bundle
 
@@ -1377,6 +1407,7 @@ def collect_projects(
     *,
     chains: bool = False,
     speculation: bool = False,
+    policy: bool = False,
 ) -> list[dict[str, Any]]:
     """One :func:`collect_project` bundle per root, in the order given.
 
@@ -1385,7 +1416,9 @@ def collect_projects(
     the operator the other project's rows.
     """
     return [
-        collect_project(root, lo, hi, chains=chains, speculation=speculation)
+        collect_project(
+            root, lo, hi, chains=chains, speculation=speculation, policy=policy,
+        )
         for root in roots
     ]
 
@@ -1460,8 +1493,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--window', default='14d', metavar='SPEC',
         help=(
-            '"<N>d" relative to now (default: %(default)s), or '
-            '"<iso>..<iso>" to reproduce a dated baseline exactly.'
+            f'"{WINDOW_GRAMMAR}": <N>h or <N>d relative to now (default: '
+            '%(default)s), or <iso>..<iso> to reproduce a dated baseline exactly.'
         ),
     )
     parser.add_argument(
@@ -1475,6 +1508,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--speculation', action='store_true',
         help='Add the speculation section, incl. void rate by project (off by default).',
+    )
+    parser.add_argument(
+        '--policy', action='store_true',
+        help=(
+            'Add the merge-lane-policy PRD D10 section: runner_reason, '
+            'base_relation, cancelled verifies, void provenance, queue-to-land '
+            '(off by default).'
+        ),
     )
     return parser
 
@@ -1499,6 +1540,7 @@ SECTION_TITLES = {
     'mixes': 'outcome mixes',
     'speculation': 'speculation',
     'chains': 'merge-ahead chains',
+    'policy_signals': 'lane policy signals',
 }
 
 VOID_RATE_BY_PROJECT_TITLE = 'void rate by project'
@@ -1510,21 +1552,16 @@ def _section(title: str, window: tuple[str, str] | list[str]) -> str:
     return f'{SECTION_PREFIX}{title}  [{lo} .. {hi}] --'
 
 
-def _num(value: float | None, digits: int = 1) -> str:
-    """A float, or ``n/a`` — never ``0.0`` — when the series was empty."""
-    return 'n/a' if value is None else f'{value:.{digits}f}'
-
-
 def _count(value: int | None) -> str:
-    return 'n/a' if value is None else str(value)
+    return NOT_AVAILABLE if value is None else str(value)
 
 
 def _pct(value: float | None, digits: int = 1) -> str:
-    return 'n/a' if value is None else f'{value * 100:.{digits}f}%'
+    return NOT_AVAILABLE if value is None else f'{value * 100:.{digits}f}%'
 
 
 def _rate(value: float | None) -> str:
-    return 'n/a' if value is None else f'{value:.3f}'
+    return NOT_AVAILABLE if value is None else f'{value:.3f}'
 
 
 def _format_landings(
@@ -1532,7 +1569,7 @@ def _format_landings(
 ) -> list[str]:
     lines = [_section(SECTION_TITLES['landings_per_day'], window)]
     lines.append(
-        f"  median {_num(section['median'])}  max {_count(section['max'])}"
+        f"  median {format_stat(section['median'])}  max {_count(section['max'])}"
         f"  over {section['n_days']} complete UTC day bucket(s)"
     )
     if section['partial_trailing_day']:
@@ -1557,19 +1594,20 @@ def _format_lead_time(
         '    segment           p50      p90      min      max      n  (minutes)'
     )
     for label, key in (
-        ('lead', 'lead'), ('queue wait', 'wait'),
+        ('lead', 'lead'), ('queue wait', 'wait'), ('re-queued', 'requeued'),
         ('verify', 'verify'), ('finalize+CAS', 'residual'),
+        ('verify->land', 'last_verify_to_land'),
     ):
         series = section[key]
         lines.append(
-            f"    {label:<14}{_num(series['p50']):>7}  {_num(series['p90']):>7}"
-            f"  {_num(series['min']):>7}  {_num(series['max']):>7}"
+            f"    {label:<14}{format_stat(series['p50']):>7}  {format_stat(series['p90']):>7}"
+            f"  {format_stat(series['min']):>7}  {format_stat(series['max']):>7}"
             f"  {series['n']:>5}"
         )
     if section['n_negative_residual']:
         lines.append(
             f"  WARNING {section['n_negative_residual']} landing(s) have a "
-            'NEGATIVE finalize+CAS residual — the three segments did not '
+            'NEGATIVE finalize+CAS residual — the segments did not '
             'decompose the lead for those, so the residual row is not '
             'finalize+CAS time'
         )
@@ -1585,8 +1623,8 @@ def _format_verify_by_runner(
     for name in sorted(section['runners']):
         runner = section['runners'][name]
         lines.append(
-            f"    {name:<12} p50 {_num(runner['p50']):>7}"
-            f"  p90 {_num(runner['p90']):>7}  n {runner['n']}"
+            f"    {name:<12} p50 {format_stat(runner['p50']):>7}"
+            f"  p90 {format_stat(runner['p90']):>7}  n {runner['n']}"
             f" (with a duration: {runner['n_durations']})"
             f"  pass {_rate(runner['pass_rate'])}"
         )
@@ -1641,7 +1679,7 @@ def _format_queue_depth(
 ) -> list[str]:
     return [
         _section(SECTION_TITLES['queue_depth'], window),
-        f"  p50 {_num(section['p50'])}  p90 {_num(section['p90'])}"
+        f"  p50 {format_stat(section['p50'])}  p90 {format_stat(section['p90'])}"
         f"  min {_count(section['min'])}  max {_count(section['max'])}"
         f"  over {section['n']} heartbeat(s)",
     ]
@@ -1750,9 +1788,55 @@ def _format_chains(
         )
     lines.append(
         f"      chain_items distribution: {items['distribution']};"
-        f" items per deep verify: {_num(items['items_per_deep_verify'], 2)}"
+        f" items per deep verify: {format_stat(items['items_per_deep_verify'], 2)}"
         f" over {items['n_deep']} deep verify(s)"
     )
+    return lines
+
+
+def _format_policy_signals(
+    section: dict[str, Any], window: tuple[str, str] | list[str]
+) -> list[str]:
+    cancelled = section['cancelled']
+    voided = section['voided']
+    queue_to_land = section['queue_to_land']
+    lines = [_section(SECTION_TITLES['policy_signals'], window)]
+    for key in ('runner_reason', 'base_relation', 'anchor_reason'):
+        lines.append(f"    merge_verify {key} (n={section[key]['total']}):")
+        lines += _format_tally(section[key])
+    lines += _format_unstacked_overlap(section['unstacked_overlap'])
+    lines.append(
+        f"    merge_verify_cancelled {cancelled['n']}: "
+        f"{format_stat(cancelled['elapsed_hours'], 2)} verify-hour(s) thrown away, "
+        f"fraction p50 {format_stat(cancelled['fraction_p50'], 2)}"
+    )
+    lines += _format_tally(cancelled['causes'])
+    lines.append(
+        f"    verdict_voided {voided['n']}, {voided['n_with_item_commit']} with "
+        f"item_commit; killer sites:"
+    )
+    lines += _format_tally(voided['killer_sites'])
+    lines.append(
+        f"    queue-to-land (done): p50 {format_stat(queue_to_land['p50'])}s"
+        f"  p90 {format_stat(queue_to_land['p90'])}s over {queue_to_land['n']} "
+        f"landing(s), {queue_to_land['n_missing']} without the key"
+    )
+    return lines
+
+
+def _format_unstacked_overlap(overlap: dict[str, Any]) -> list[str]:
+    lines = [
+        f"    verifies at once on different hosts: {format_stat(overlap['overlap_hours'], 2)} "
+        f"overlap-hour(s), {format_stat(overlap['unknown_hours'], 2)} unknown "
+        f"({_pct(overlap['unknown_share'])} of overlap), "
+        f"{format_stat(overlap['unstacked_hours'], 2)} unstacked of "
+        f"{format_stat(overlap['classified_hours'], 2)} classified",
+        f"    unstacked share of classified overlap: {_pct(overlap['unstacked_share'])}"
+        " (the share task 11002's signal reads); unstacked by anchor_reason:",
+    ]
+    by_reason = overlap['unstacked_hours_by_anchor_reason']
+    for reason, hours in sorted(by_reason.items(), key=lambda kv: (-kv[1], kv[0])):
+        lines.append(f"      {reason} {format_stat(hours, 2)} h")
     return lines
 
 
@@ -1765,11 +1849,12 @@ _SECTION_FORMATTERS = {
     'mixes': _format_mixes,
     'speculation': _format_speculation,
     'chains': _format_chains,
+    'policy_signals': _format_policy_signals,
 }
 
 # Report order. A bundle only renders the sections it actually carries, so the
 # flagged ones simply do not appear unless they were requested.
-_SECTION_ORDER = (*_ALWAYS_ON_SECTIONS, 'speculation', 'chains')
+_SECTION_ORDER = (*_ALWAYS_ON_SECTIONS, 'speculation', 'chains', 'policy_signals')
 
 
 def format_report(bundles: Sequence[dict[str, Any]]) -> str:
@@ -1840,7 +1925,7 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
     """CLI entry point. Returns 0, or non-zero when a project could not be read.
 
     *now* is injectable so a caller (and every test) can fix the clock that
-    ``--window <N>d`` resolves against; production passes nothing and gets
+    a relative ``--window`` resolves against; production passes nothing and gets
     ``datetime.now(UTC)``.
 
     Exit codes: ``2`` for a malformed ``--window`` (nothing is printed to
@@ -1858,7 +1943,8 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
 
     roots = resolve_project_roots(args.project_root)
     bundles = collect_projects(
-        roots, lo, hi, chains=args.chains, speculation=args.speculation
+        roots, lo, hi,
+        chains=args.chains, speculation=args.speculation, policy=args.policy,
     )
     for bundle in bundles:
         if bundle['error'] is not None:
@@ -1873,7 +1959,7 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
         # run (empty without --speculation) so the schema is stable for the
         # downstream decompositions that consume this.
         print(json.dumps({
-            'window': [_iso(lo), _iso(hi)],
+            'window': [producer_timestamp(lo), producer_timestamp(hi)],
             'projects': {b['project_root']: b for b in bundles},
             'void_rate_by_project': void_rate_by_project(bundles),
         }, indent=2, default=str))

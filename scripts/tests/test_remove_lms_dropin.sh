@@ -20,12 +20,12 @@
 # LMS_SELFTEST_TEMPLATE is a TEST SEAM, not a tuning knob, and it is
 # LOAD-BEARING rather than cosmetic: a run against the DEFAULT template is NOT
 # SAFE TO EXECUTE CONCURRENTLY.  Every instance would write and `rm` the same
-# absolute unit path under the one shared ~/.config/systemd/user, and case 4's
+# absolute unit path under the one shared $XDG_RUNTIME_DIR/systemd/user, and case 4's
 # `rm -f "$UNIT"` would tear down a sibling run's fixture mid-test.  Measured
 # under task 4200: two concurrent default-template runs BOTH fail
 # deterministically ("drop-in still present after refusal", "template survives
 # the re-run", and a WorkingDirectory resolving to the OTHER run's mktemp dir).
-# The fleet runs max_concurrent_tasks: 48 against one $HOME, so the wrapper
+# The fleet runs max_concurrent_tasks: 48 against one user manager, so the wrapper
 # passes a unique per-invocation name through this seam.  Three concurrent runs
 # with distinct templates all pass 12/12.
 #
@@ -36,13 +36,13 @@
 # of them and the script under test 2 more, and a solo run costs 5.20s -- so a
 # run is essentially all daemon-reload and its wall clock scales LINEARLY in
 # the number of concurrent runs, unique names or not.  The wrapper therefore
-# holds an flock over ~/.config/systemd/user/.lms-dropin-selftest.lock for the
+# holds an flock over $XDG_RUNTIME_DIR/systemd/user/.lms-dropin-selftest.lock for the
 # whole cycle, so at most one process on the host drives this file at a time.
 # Running it BY HAND does not take that lock; expect to slow (not break) a
 # concurrent verify if you do.  A by-hand run SIGKILLed before its
 # `trap cleanup EXIT` fires strands the default template's unit and drop-in
-# in ~/.config/systemd/user; the wrapper's prune now reaps that residue after
-# _STALE_AFTER_S instead of leaving it there permanently.
+# in $XDG_RUNTIME_DIR/systemd/user, a tmpfs; the wrapper's prune reaps that
+# residue after _STALE_AFTER_S.
 #
 # Usage: scripts/tests/test_remove_lms_dropin.sh
 #        LMS_SELFTEST_TEMPLATE='lms-dropin-selftest-<unique>@' scripts/tests/test_remove_lms_dropin.sh
@@ -51,7 +51,10 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="$REPO_ROOT/scripts/remove-lms-arm-worktree-dropin.sh"
-UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+# The --user manager reads $XDG_RUNTIME_DIR/systemd/user from its own environment,
+# while a test's HOME/XDG_CONFIG_HOME may be a masked dir it never reads (docs/test-environment.md).
+UNIT_BASE="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must name the runtime directory of the systemd --user manager}"
+UNIT_DIR="$UNIT_BASE/systemd/user"
 
 # This default is now LOAD-BEARING for the Python wrapper, not just a
 # fallback: scripts/tests/test_remove_lms_dropin_wrapper.py::_DEFAULT_TEMPLATE
@@ -79,6 +82,17 @@ check() {  # check <label> <expected> <actual>
     else
         echo "  FAIL: $1 -- expected '$2', got '$3'" >&2
         fails=$((fails + 1))
+    fi
+}
+
+run_script() {  # run_script <repo_root>: sets rc, prints the script's output indented
+    local out
+    set +e
+    out="$(XDG_CONFIG_HOME="$UNIT_BASE" LMS_UNIT_TEMPLATE="$TEMPLATE" LMS_REPO_ROOT="$1" "$SCRIPT" 2>&1)"
+    rc=$?
+    set -e
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" | sed 's/^/    | /'
     fi
 }
 
@@ -113,19 +127,12 @@ wd="$(systemctl --user show -p WorkingDirectory --value "${TEMPLATE}probe.servic
 check "drop-in is in effect before the run" "/nonexistent/selftest-worktree" "$wd"
 
 echo "== case 1: REFUSES when the launcher is absent from the repo root =="
-set +e
-LMS_UNIT_TEMPLATE="$TEMPLATE" LMS_REPO_ROOT="/nonexistent/not-a-repo" \
-    "$SCRIPT" >/dev/null 2>&1
-rc=$?
-set -e
+run_script "/nonexistent/not-a-repo"
 check "exit code is 1" "1" "$rc"
 check "drop-in still present after refusal" "yes" "$([ -e "$DROPIN" ] && echo yes || echo no)"
 
 echo "== case 2: REMOVES and verifies when the launcher is present =="
-set +e
-LMS_UNIT_TEMPLATE="$TEMPLATE" LMS_REPO_ROOT="$FAKE_REPO" "$SCRIPT" >/dev/null 2>&1
-rc=$?
-set -e
+run_script "$FAKE_REPO"
 check "exit code is 0" "0" "$rc"
 check "drop-in removed" "no" "$([ -e "$DROPIN" ] && echo yes || echo no)"
 check "drop-in dir removed" "no" "$([ -d "$DROPIN_DIR" ] && echo yes || echo no)"
@@ -134,20 +141,14 @@ wd="$(systemctl --user show -p WorkingDirectory --value "${TEMPLATE}probe.servic
 check "WorkingDirectory now resolves to the repo root" "$FAKE_REPO" "$wd"
 
 echo "== case 3: idempotent re-run is a clean no-op =="
-set +e
-LMS_UNIT_TEMPLATE="$TEMPLATE" LMS_REPO_ROOT="$FAKE_REPO" "$SCRIPT" >/dev/null 2>&1
-rc=$?
-set -e
+run_script "$FAKE_REPO"
 check "exit code is 0 on re-run" "0" "$rc"
 check "template survives the re-run" "yes" "$([ -f "$UNIT" ] && echo yes || echo no)"
 
 echo "== case 4: REFUSES when the template is missing =="
 rm -f "$UNIT"
 systemctl --user daemon-reload
-set +e
-LMS_UNIT_TEMPLATE="$TEMPLATE" LMS_REPO_ROOT="$FAKE_REPO" "$SCRIPT" >/dev/null 2>&1
-rc=$?
-set -e
+run_script "$FAKE_REPO"
 check "exit code is 1 when template absent" "1" "$rc"
 
 echo

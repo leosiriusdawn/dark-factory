@@ -12,15 +12,18 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from pydantic import ValidationError
 from shared.project_layout import scheduler_state_json
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, UnlimitedHolderLocksConfig
 from orchestrator.event_store import EventType
-from orchestrator.overrides import OverrideStore
+from orchestrator.lock_table import UNLIMITED_HOLDERS, ModuleLockTable, one_holder_per_key
 from orchestrator.pin_reservation import PinOrder
-from orchestrator.scheduler import ModuleLockTable, Scheduler
+from orchestrator.scheduler import Scheduler
 
 # ---------------------------------------------------------------------------
 # Reuse the _RecordingEventStore test double from test_scheduler.py
@@ -79,19 +82,21 @@ class TestReserveNowArmedDiffEmit:
     """_emit_override_diff_events fires reserve_now_armed on False→True transition."""
 
     @pytest.mark.asyncio
-    async def test_reserve_now_armed_emitted_on_false_to_true_transition(self, tmp_path):
+    async def test_reserve_now_armed_emitted_on_false_to_true_transition(self, schedulers: Schedulers, tmp_path):
         """reserve_now_armed fires when reserve_now transitions False→True between ticks.
 
         Tick 1: no override → no event (seeds _overrides_initialized).
         Tick 2: set reserve_now=True on X → exactly one reserve_now_armed with task_id='X'.
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -118,15 +123,17 @@ class TestReserveNowArmedDiffEmit:
         assert armed_after_tick2[0][1]['task_id'] == 'X'
 
     @pytest.mark.asyncio
-    async def test_boost_only_change_does_not_emit_reserve_now_armed(self, tmp_path):
+    async def test_boost_only_change_does_not_emit_reserve_now_armed(self, schedulers: Schedulers, tmp_path):
         """A boost_tier change with no reserve_now transition must not emit reserve_now_armed."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -152,7 +159,7 @@ class TestReserveNowConsumedShortCircuit:
     """reserve_now_consumed is emitted when parks are installed via the short-circuit."""
 
     @pytest.mark.asyncio
-    async def test_reserve_now_consumed_emitted_when_parks_install(self, tmp_path):
+    async def test_reserve_now_consumed_emitted_when_parks_install(self, schedulers: Schedulers, tmp_path):
         """reserve_now_consumed fires when parks are installed for reserve_now=True task.
 
         Mirrors TestReserveNowShortCircuit setup: A's modules are pre-held so
@@ -168,6 +175,7 @@ class TestReserveNowConsumedShortCircuit:
 
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -551,7 +559,9 @@ _SNAPSHOT_KEYS = frozenset({
     'skip_counts', 'parks', 'park_stacks', 'effective_priorities',
     'pin_queue', 'overrides', 'current_holders', 'lock_depth', 'snapshot_at',
     'is_paused', 'pause_reason', 'pause_class', 'requeue_cooldowns',
-    'pin_reservations',
+    'pin_reservations', 'held_by_task', 'holder_limits', 'successor_of',
+    'holder_roles', 'built_on', 'start_first_queue', 'active_holds',
+    'pin_orders', 'base_tiers', 'passed_over_counts',
 })
 
 
@@ -578,12 +588,15 @@ class TestGetStateSnapshotShape:
         scheduler.finish_startup()
         snap = scheduler.get_state_snapshot()
         assert snap.skip_counts == {}
+        assert snap.passed_over_counts == {}
         assert snap.parks == {}
         assert snap.park_stacks == {}
         assert snap.effective_priorities == {}
         assert snap.pin_queue == ()
+        assert snap.start_first_queue == ()
         assert snap.overrides == {}
         assert snap.current_holders == {}
+        assert snap.held_by_task == {}
         assert snap.requeue_cooldowns == {}
         assert snap.pin_reservations == {}
         assert snap.snapshot_at is not None
@@ -677,6 +690,46 @@ class TestGetStateSnapshotShape:
             snap.is_paused = True
 
 
+@pytest.mark.usefixtures('code_default_config')
+class TestGetStateSnapshotNamesEveryHolder:
+    @pytest.mark.parametrize('order', [('A', 'B'), ('B', 'A')])
+    def test_both_holders_of_an_unlimited_key_are_published(self, order):
+        first, second = order
+        scheduler = Scheduler(OrchestratorConfig(
+            max_per_module=1,
+            unlimited_holder_locks=UnlimitedHolderLocksConfig(root_markdown=True),
+        ))
+        scheduler.finish_startup()
+        assert scheduler.lock_table.try_acquire(first, ['OPERATIONS.md'])
+        assert scheduler.lock_table.try_acquire(second, ['OPERATIONS.md'])
+
+        snap = scheduler.get_state_snapshot()
+
+        assert snap.held_by_task == {
+            first: ('OPERATIONS.md',),
+            second: ('OPERATIONS.md',),
+        }
+        assert snap.current_holders == one_holder_per_key(snap.held_by_task)
+        assert snap.holder_task_ids() == {first, second}
+        round_tripped = SchedulerStateSnapshot.from_json(json.loads(json.dumps(snap.to_json())))
+        assert round_tripped.holder_task_ids() == {first, second}
+
+    def test_the_unlimited_keys_holder_limit_is_published(self):
+        scheduler = Scheduler(OrchestratorConfig(
+            max_per_module=1,
+            unlimited_holder_locks=UnlimitedHolderLocksConfig(root_markdown=True),
+        ))
+        scheduler.finish_startup()
+        assert scheduler.lock_table.try_acquire('A', ['OPERATIONS.md'])
+        assert scheduler.lock_table.try_acquire('B', ['OPERATIONS.md'])
+
+        snap = scheduler.get_state_snapshot()
+
+        assert snap.holder_limits == {'OPERATIONS.md': UNLIMITED_HOLDERS}
+        round_tripped = SchedulerStateSnapshot.from_json(json.loads(json.dumps(snap.to_json())))
+        assert round_tripped.holder_limit('OPERATIONS.md') == UNLIMITED_HOLDERS
+
+
 # ===========================================================================
 # Step-13: get_state_snapshot() with populated state after real ticks
 # ===========================================================================
@@ -686,20 +739,21 @@ class TestGetStateSnapshotPopulated:
 
     @pytest.mark.asyncio
     async def test_snapshot_after_real_tick_with_skips_parks_overrides_holders(
-        self, tmp_path
+        self, schedulers: Schedulers, tmp_path
     ):
         """Full integration: snapshot reflects real data after two acquire_next ticks.
 
         Setup:
         - T1 (medium): boost_tier='high' override → effective priority 'high'
         - T2 (medium): pinned=True → pin_queue entry with order 1
-        - T3 (critical): pre-hold T3's modules → accumulates skip then park
+        - T3 (critical): reserve_now=True, modules pre-held → parks its
+          modules through reserve_now and accumulates a skip
 
         Tick 1: T2 dispatches (pinned, bypasses scored loop).
         Tick 2: T3 is top scored (critical > high), can't acquire (modules
                 pre-held by 'holder').  T1 (high) dispatches instead.
-                T3 skip counter bumped; skip_threshold(critical)=0 so parks
-                installed after 1 skip.
+                T3 skip counter bumped.  No skip installs a park (task
+                12326), so T3's park comes from its reserve_now override.
 
         Assertions mirror the step-13 spec exactly.
         """
@@ -710,9 +764,11 @@ class TestGetStateSnapshotPopulated:
         store.set_override('/proj', 'T1', boost_tier='high')
         # T2 gets pinned (auto-assigns pin_order=1).
         store.set_override('/proj', 'T2', pinned=True)
+        # T3 is armed to park its modules (reserve_now).
+        store.set_override('/proj', 'T3', reserve_now=True)
 
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             config,
             override_store=store,
             event_store=event_store,  # type: ignore[arg-type]
@@ -722,7 +778,7 @@ class TestGetStateSnapshotPopulated:
             # required as the OverrideStore lookup key for set_override
             # ('/proj', ...) above.
             state_snapshot_path=tmp_path / 'scheduler_state.json',
-        )
+        ))
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -739,7 +795,8 @@ class TestGetStateSnapshotPopulated:
         # Tick 1: T2 dispatches (pinned — bypasses the scored candidate loop).
         await scheduler.acquire_next()
 
-        # Tick 2: T3 is top scored (critical), modules pre-held → skip+park.
+        # Tick 2: T3 is top scored (critical), modules pre-held → skip (and
+        #          its reserve_now park).
         #          T1 (high boosted) acquires its free modules.
         await scheduler.acquire_next()
 
@@ -1206,7 +1263,7 @@ class TestSnapshotWriteThrottle:
         # with a counter that always returns a unique string, making the time-throttle
         # gate the SOLE mechanism bounding writes.
         _dedup_counter = [0]
-        def _unique_payload(state=None):  # noqa: E301
+        def _unique_payload(state=None):
             _dedup_counter[0] += 1
             return str(_dedup_counter[0])
         scheduler._build_snapshot_payload = _unique_payload

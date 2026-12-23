@@ -1,0 +1,2625 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dark-factory.local/orchestrator/evals/shadow_report.schema.json",
+  "title": "Shadow-eval report machine forms (plans/live-shadow-eval-prd.md C5)",
+  "description": "The single home of the --json forms of `eval-shadow report` and `eval-shadow consequence-view`, discriminated by kind.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/shadow_report"
+    },
+    {
+      "$ref": "#/$defs/consequence_view"
+    }
+  ],
+  "$defs": {
+    "paired_difference": {
+      "type": "object",
+      "description": "A paired mean difference over n pairs, with its 95% bootstrap interval and observed sample variance.",
+      "additionalProperties": false,
+      "required": [
+        "n",
+        "mean_difference",
+        "ci95_low",
+        "ci95_high",
+        "variance"
+      ],
+      "properties": {
+        "n": {
+          "type": "integer",
+          "description": "Pairs the difference is taken over.",
+          "minimum": 0
+        },
+        "mean_difference": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Mean of the per-pair differences; null with no pair."
+        },
+        "ci95_low": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Lower bound of the 95% bootstrap interval; null below two pairs."
+        },
+        "ci95_high": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Upper bound of the 95% bootstrap interval; null below two pairs."
+        },
+        "variance": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Observed n-1 sample variance of the per-pair differences; null below two pairs."
+        }
+      }
+    },
+    "primary_outcome": {
+      "type": "object",
+      "description": "A line's primary outcome as a paired difference against production.",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "n",
+        "mean_difference",
+        "ci95_low",
+        "ci95_high",
+        "variance"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The outcome: 'usable' (C4) on a workflow line, 'planned' on an architect line.",
+          "enum": [
+            "usable",
+            "planned"
+          ]
+        },
+        "n": {
+          "type": "integer",
+          "description": "Pairs the difference is taken over.",
+          "minimum": 0
+        },
+        "mean_difference": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Mean of the per-pair differences; null with no pair."
+        },
+        "ci95_low": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Lower bound of the 95% bootstrap interval; null below two pairs."
+        },
+        "ci95_high": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Upper bound of the 95% bootstrap interval; null below two pairs."
+        },
+        "variance": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Observed n-1 sample variance of the per-pair differences; null below two pairs."
+        }
+      }
+    },
+    "ratio_difference": {
+      "type": "object",
+      "description": "A dollar ratio-of-sums difference ($ per outcome, arm minus against), bootstrapped over tasks.",
+      "additionalProperties": false,
+      "required": [
+        "n",
+        "usd_difference",
+        "ci95_low",
+        "ci95_high",
+        "undefined_resamples",
+        "usd_imputed"
+      ],
+      "properties": {
+        "n": {
+          "type": "integer",
+          "description": "Tasks the ratio is taken over.",
+          "minimum": 0
+        },
+        "usd_difference": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Arm $/outcome minus against $/outcome; null when either side has no outcome."
+        },
+        "ci95_low": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Lower bound of the 95% bootstrap interval; null when undefined."
+        },
+        "ci95_high": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Upper bound of the 95% bootstrap interval; null when undefined."
+        },
+        "undefined_resamples": {
+          "type": "integer",
+          "description": "Resamples dropped because an arm had zero outcomes in them.",
+          "minimum": 0
+        },
+        "usd_imputed": {
+          "type": "boolean",
+          "description": "Whether either side carries an imputed (subscription) dollar."
+        }
+      }
+    },
+    "cost_per_outcome": {
+      "type": "object",
+      "description": "Spend per outcome on one side of a comparison.",
+      "additionalProperties": false,
+      "required": [
+        "usd_per_outcome",
+        "usd_imputed",
+        "credits_per_outcome",
+        "cost_basis"
+      ],
+      "properties": {
+        "usd_per_outcome": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Dollars per outcome; null with no outcome."
+        },
+        "usd_imputed": {
+          "type": "boolean",
+          "description": "Whether the dollars are a list price modelled onto credits, not measured."
+        },
+        "credits_per_outcome": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Subscription credits per outcome; null on a metered basis or with no outcome."
+        },
+        "cost_basis": {
+          "type": "string",
+          "description": "How the side is billed (PRD decision 16).",
+          "enum": [
+            "metered",
+            "subscription"
+          ]
+        }
+      }
+    },
+    "window": {
+      "type": "object",
+      "description": "Which cells were read: started running in [running_from, running_before), served by served_model.",
+      "additionalProperties": false,
+      "required": [
+        "running_from",
+        "running_before",
+        "served_model"
+      ],
+      "properties": {
+        "running_from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Inclusive lower bound on running_at, ISO-8601 with offset; null for open."
+        },
+        "running_before": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Exclusive upper bound on running_at, ISO-8601 with offset; null for open."
+        },
+        "served_model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The cell's own served model to keep; null for any."
+        }
+      }
+    },
+    "missing_result": {
+      "type": "object",
+      "description": "A settled cell whose result could not be read; it is counted in no column.",
+      "additionalProperties": false,
+      "required": [
+        "cell_id",
+        "task_id",
+        "result_path",
+        "detail"
+      ],
+      "properties": {
+        "cell_id": {
+          "type": "string",
+          "description": "The cell."
+        },
+        "task_id": {
+          "type": "string",
+          "description": "The cell's task."
+        },
+        "result_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Where the result should be; null when the row names none."
+        },
+        "detail": {
+          "type": "string",
+          "description": "Why it could not be read."
+        }
+      }
+    },
+    "landed_tests": {
+      "type": "object",
+      "description": "Production's landed tests over a line's paired cells' records: counts by disposition and shares of all tests.",
+      "additionalProperties": false,
+      "required": [
+        "tests",
+        "harness_gaps",
+        "tasks",
+        "counts",
+        "base_pass",
+        "ran_unmodified",
+        "adapted",
+        "pass_unmodified",
+        "pass_after_adaptation",
+        "pass_adapted_only",
+        "not_portable",
+        "behavioural_failure"
+      ],
+      "properties": {
+        "tests": {
+          "type": "integer",
+          "description": "Measured tests.",
+          "minimum": 0
+        },
+        "harness_gaps": {
+          "type": "integer",
+          "description": "Tests the harness could not measure.",
+          "minimum": 0
+        },
+        "tasks": {
+          "type": "integer",
+          "description": "Tasks with a measured record.",
+          "minimum": 0
+        },
+        "counts": {
+          "type": "object",
+          "description": "Tests by disposition; every disposition present.",
+          "additionalProperties": false,
+          "required": [
+            "passed_unmodified",
+            "passed_adapted",
+            "not_portable",
+            "behavioural_failure",
+            "still_cannot_run",
+            "hollowed",
+            "audit_weakened",
+            "adapter_unmeasured",
+            "harness_gap"
+          ],
+          "properties": {
+            "passed_unmodified": {
+              "type": "integer",
+              "description": "Tests whose disposition is passed_unmodified.",
+              "minimum": 0
+            },
+            "passed_adapted": {
+              "type": "integer",
+              "description": "Tests whose disposition is passed_adapted.",
+              "minimum": 0
+            },
+            "not_portable": {
+              "type": "integer",
+              "description": "Tests whose disposition is not_portable.",
+              "minimum": 0
+            },
+            "behavioural_failure": {
+              "type": "integer",
+              "description": "Tests whose disposition is behavioural_failure.",
+              "minimum": 0
+            },
+            "still_cannot_run": {
+              "type": "integer",
+              "description": "Tests whose disposition is still_cannot_run.",
+              "minimum": 0
+            },
+            "hollowed": {
+              "type": "integer",
+              "description": "Tests whose disposition is hollowed.",
+              "minimum": 0
+            },
+            "audit_weakened": {
+              "type": "integer",
+              "description": "Tests whose disposition is audit_weakened.",
+              "minimum": 0
+            },
+            "adapter_unmeasured": {
+              "type": "integer",
+              "description": "Tests whose disposition is adapter_unmeasured.",
+              "minimum": 0
+            },
+            "harness_gap": {
+              "type": "integer",
+              "description": "Tests whose disposition is harness_gap.",
+              "minimum": 0
+            }
+          }
+        },
+        "base_pass": {
+          "type": "integer",
+          "description": "Tests that passed on the original base.",
+          "minimum": 0
+        },
+        "ran_unmodified": {
+          "type": "integer",
+          "description": "Tests that ran unmodified in the arm.",
+          "minimum": 0
+        },
+        "adapted": {
+          "type": "integer",
+          "description": "Tests the adapter adapted.",
+          "minimum": 0
+        },
+        "pass_unmodified": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Share of all tests: pass unmodified; null with no test."
+        },
+        "pass_after_adaptation": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Share of all tests: pass after adaptation; null with no test."
+        },
+        "pass_adapted_only": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Share of all tests: pass adapted only; null with no test."
+        },
+        "not_portable": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Share of all tests: not portable; null with no test."
+        },
+        "behavioural_failure": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Share of all tests: behavioural failure; null with no test."
+        }
+      }
+    },
+    "landed_tests_unreadable": {
+      "type": "object",
+      "description": "A paired cell whose stored landed-test record could not be read.",
+      "additionalProperties": false,
+      "required": [
+        "cell_id",
+        "task_id",
+        "candidate",
+        "path",
+        "detail"
+      ],
+      "properties": {
+        "cell_id": {
+          "type": "string",
+          "description": "The cell."
+        },
+        "task_id": {
+          "type": "string",
+          "description": "The cell's task."
+        },
+        "candidate": {
+          "type": "string",
+          "description": "The cell's candidate."
+        },
+        "path": {
+          "type": "string",
+          "description": "The record path."
+        },
+        "detail": {
+          "type": "string",
+          "description": "Why it could not be read."
+        }
+      }
+    },
+    "all_settled": {
+      "type": "object",
+      "description": "Usable over every readable settled cell of the line, referenced or not.",
+      "additionalProperties": false,
+      "required": [
+        "settled",
+        "unreviewed",
+        "usable",
+        "usable_rate"
+      ],
+      "properties": {
+        "settled": {
+          "type": "integer",
+          "description": "Readable settled cells.",
+          "minimum": 0
+        },
+        "unreviewed": {
+          "type": "integer",
+          "description": "Settled cells with no decided review.",
+          "minimum": 0
+        },
+        "usable": {
+          "type": "integer",
+          "description": "Settled cells C4 calls usable.",
+          "minimum": 0
+        },
+        "usable_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "usable over decided (settled minus unreviewed); null when none is decided."
+        }
+      }
+    },
+    "iterations_per_step": {
+      "type": "object",
+      "description": "Implementation iterations per plan step over the line's cells that measured both.",
+      "additionalProperties": false,
+      "required": [
+        "cells",
+        "ratio",
+        "max"
+      ],
+      "properties": {
+        "cells": {
+          "type": "integer",
+          "description": "Cells that measured iterations and plan_steps.",
+          "minimum": 0
+        },
+        "ratio": {
+          "type": "number",
+          "description": "Sum of iterations over sum of plan_steps."
+        },
+        "max": {
+          "type": "number",
+          "description": "Largest single cell's iterations per step."
+        }
+      }
+    },
+    "cell_time": {
+      "type": "object",
+      "description": "Mean seconds per cell over the cells that measured it.",
+      "additionalProperties": false,
+      "required": [
+        "mean",
+        "cells"
+      ],
+      "properties": {
+        "mean": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Mean seconds; null when no cell measured it."
+        },
+        "cells": {
+          "type": "integer",
+          "description": "Cells that measured it.",
+          "minimum": 0
+        }
+      }
+    },
+    "count_map": {
+      "type": "object",
+      "description": "Counts keyed by an open vocabulary (terminal kinds).",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "line_tags": {
+      "type": "array",
+      "description": "A line's tags.",
+      "items": {
+        "type": "string",
+        "enum": [
+          "CONTROL",
+          "UNDERPOWERED",
+          "result_missing",
+          "landed_tests_unreadable"
+        ]
+      }
+    },
+    "stratum_line": {
+      "type": "object",
+      "description": "One line's figures over one stratum's cells, from the line's own summariser.",
+      "additionalProperties": false,
+      "required": [
+        "stratum",
+        "pairs",
+        "unpaired",
+        "primary_outcome",
+        "candidate_cost",
+        "incumbent_cost",
+        "tags"
+      ],
+      "properties": {
+        "stratum": {
+          "type": "array",
+          "description": "(repo, kind, path).",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "pairs": {
+          "type": "integer",
+          "description": "Pairs in the stratum.",
+          "minimum": 0
+        },
+        "unpaired": {
+          "type": "integer",
+          "description": "Settled cells with no landed reference in the stratum.",
+          "minimum": 0
+        },
+        "primary_outcome": {
+          "$ref": "#/$defs/primary_outcome",
+          "description": "The stratum's primary outcome against production."
+        },
+        "candidate_cost": {
+          "$ref": "#/$defs/cost_per_outcome",
+          "description": "The candidate's spend per outcome on the stratum's pairs."
+        },
+        "incumbent_cost": {
+          "description": "Production's spend per outcome; null on an architect line.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/cost_per_outcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "$ref": "#/$defs/line_tags",
+          "description": "The stratum's tags."
+        }
+      }
+    },
+    "workflow_line": {
+      "type": "object",
+      "description": "One workflow line (C5): a candidate paired against production.",
+      "additionalProperties": false,
+      "required": [
+        "shape",
+        "candidate",
+        "incumbent",
+        "cost_basis",
+        "pairs",
+        "unpaired",
+        "unreviewed",
+        "cap_excluded",
+        "stuck",
+        "expired",
+        "failed",
+        "lost_to_restarts",
+        "rerun",
+        "abandoned_cost_usd",
+        "abandoned_cost_credits",
+        "primary_outcome",
+        "candidate_cost",
+        "incumbent_cost",
+        "terminal_kind",
+        "leg_one_ended",
+        "tags",
+        "result_missing",
+        "landed_tests",
+        "landed_tests_unreadable",
+        "all_settled",
+        "iterations_per_step",
+        "active_secs",
+        "waited_secs",
+        "strata"
+      ],
+      "properties": {
+        "shape": {
+          "type": "string",
+          "description": "The workflow shape.",
+          "enum": [
+            "implementer",
+            "architect-consequence",
+            "end-to-end"
+          ]
+        },
+        "candidate": {
+          "type": "string",
+          "description": "The candidate config name (opaque)."
+        },
+        "incumbent": {
+          "type": "string",
+          "description": "The incumbent config the cell shadows."
+        },
+        "cost_basis": {
+          "type": "string",
+          "description": "The candidate arm's billing basis.",
+          "enum": [
+            "metered",
+            "subscription"
+          ]
+        },
+        "pairs": {
+          "type": "integer",
+          "description": "Settled cells paired against a landed production reference.",
+          "minimum": 0
+        },
+        "unpaired": {
+          "type": "integer",
+          "description": "Settled, decided cells with no landed reference.",
+          "minimum": 0
+        },
+        "unreviewed": {
+          "type": "integer",
+          "description": "Settled cells with no decided review, never paired.",
+          "minimum": 0
+        },
+        "cap_excluded": {
+          "type": "integer",
+          "description": "Cells excluded at a usage cap (stuck cells apart).",
+          "minimum": 0
+        },
+        "stuck": {
+          "type": "integer",
+          "description": "Cells the stuck-catcher ended.",
+          "minimum": 0
+        },
+        "expired": {
+          "type": "integer",
+          "description": "Cells whose settle deadline passed.",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "description": "Cells that failed (restart losses apart).",
+          "minimum": 0
+        },
+        "lost_to_restarts": {
+          "type": "integer",
+          "description": "Failed cells orchestrator restarts ended (task 11773).",
+          "minimum": 0
+        },
+        "rerun": {
+          "type": "integer",
+          "description": "Cells re-opened after a restart (attempts > 1).",
+          "minimum": 0
+        },
+        "abandoned_cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Spend of abandoned attempts, shown beside the cost, never in it; null while any is unmeasured."
+        },
+        "abandoned_cost_credits": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Credits of abandoned attempts; null while any is unmeasured."
+        },
+        "primary_outcome": {
+          "$ref": "#/$defs/primary_outcome",
+          "description": "Usable against production on the pairs."
+        },
+        "candidate_cost": {
+          "$ref": "#/$defs/cost_per_outcome",
+          "description": "The candidate's spend per usable outcome on the pairs."
+        },
+        "incumbent_cost": {
+          "$ref": "#/$defs/cost_per_outcome",
+          "description": "Production's spend per usable outcome on the pairs."
+        },
+        "terminal_kind": {
+          "$ref": "#/$defs/count_map",
+          "description": "Terminal kinds of the line's readable settled cells; leg 1's for a consequence line."
+        },
+        "leg_one_ended": {
+          "type": "object",
+          "description": "A consequence line's leg-1 cells that ended unsettled, by how.",
+          "propertyNames": {
+            "enum": [
+              "cap_excluded",
+              "stuck",
+              "expired",
+              "failed",
+              "lost_to_restarts"
+            ]
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "tags": {
+          "$ref": "#/$defs/line_tags",
+          "description": "The line's tags."
+        },
+        "result_missing": {
+          "type": "array",
+          "description": "Settled cells with no readable result.",
+          "items": {
+            "$ref": "#/$defs/missing_result"
+          }
+        },
+        "landed_tests": {
+          "description": "Landed-test shares of the paired cells' records; null when no pair has one.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/landed_tests"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "landed_tests_unreadable": {
+          "type": "array",
+          "description": "Paired cells whose landed-test record could not be read.",
+          "items": {
+            "$ref": "#/$defs/landed_tests_unreadable"
+          }
+        },
+        "all_settled": {
+          "$ref": "#/$defs/all_settled",
+          "description": "The secondary all-settled figure."
+        },
+        "iterations_per_step": {
+          "description": "Iterations per plan step; null when no cell measured both.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/iterations_per_step"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "active_secs": {
+          "$ref": "#/$defs/cell_time",
+          "description": "Mean active seconds per cell."
+        },
+        "waited_secs": {
+          "$ref": "#/$defs/cell_time",
+          "description": "Mean waited seconds per cell."
+        },
+        "strata": {
+          "type": "array",
+          "description": "The line's figures per stratum.",
+          "items": {
+            "$ref": "#/$defs/stratum_line"
+          }
+        }
+      }
+    },
+    "architect_line": {
+      "type": "object",
+      "description": "One architect (leg 1) line.",
+      "additionalProperties": false,
+      "required": [
+        "shape",
+        "candidate",
+        "incumbent",
+        "cost_basis",
+        "pairs",
+        "unpaired",
+        "cap_excluded",
+        "stuck",
+        "expired",
+        "failed",
+        "lost_to_restarts",
+        "rerun",
+        "abandoned_cost_usd",
+        "abandoned_cost_credits",
+        "primary_outcome",
+        "plan_quality",
+        "candidate_cost",
+        "terminal_kind",
+        "tags",
+        "result_missing",
+        "strata"
+      ],
+      "properties": {
+        "shape": {
+          "type": "string",
+          "description": "The architect (leg 1) shape.",
+          "const": "architect"
+        },
+        "candidate": {
+          "type": "string",
+          "description": "The candidate config name (opaque)."
+        },
+        "incumbent": {
+          "type": "string",
+          "description": "The incumbent config the cell shadows."
+        },
+        "cost_basis": {
+          "type": "string",
+          "description": "The candidate arm's billing basis.",
+          "enum": [
+            "metered",
+            "subscription"
+          ]
+        },
+        "pairs": {
+          "type": "integer",
+          "description": "Settled cells paired against a landed production reference.",
+          "minimum": 0
+        },
+        "unpaired": {
+          "type": "integer",
+          "description": "Settled, decided cells with no landed reference.",
+          "minimum": 0
+        },
+        "cap_excluded": {
+          "type": "integer",
+          "description": "Cells excluded at a usage cap (stuck cells apart).",
+          "minimum": 0
+        },
+        "stuck": {
+          "type": "integer",
+          "description": "Cells the stuck-catcher ended.",
+          "minimum": 0
+        },
+        "expired": {
+          "type": "integer",
+          "description": "Cells whose settle deadline passed.",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "description": "Cells that failed (restart losses apart).",
+          "minimum": 0
+        },
+        "lost_to_restarts": {
+          "type": "integer",
+          "description": "Failed cells orchestrator restarts ended (task 11773).",
+          "minimum": 0
+        },
+        "rerun": {
+          "type": "integer",
+          "description": "Cells re-opened after a restart (attempts > 1).",
+          "minimum": 0
+        },
+        "abandoned_cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Spend of abandoned attempts, shown beside the cost, never in it; null while any is unmeasured."
+        },
+        "abandoned_cost_credits": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Credits of abandoned attempts; null while any is unmeasured."
+        },
+        "primary_outcome": {
+          "$ref": "#/$defs/primary_outcome",
+          "description": "Planned minus production (1) on the pairs."
+        },
+        "plan_quality": {
+          "type": "object",
+          "description": "Secondary mean plan_quality over landed, reference-judged cells.",
+          "additionalProperties": false,
+          "required": [
+            "n",
+            "mean"
+          ],
+          "properties": {
+            "n": {
+              "type": "integer",
+              "description": "Cells judged.",
+              "minimum": 0
+            },
+            "mean": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Mean score; null with none judged."
+            }
+          }
+        },
+        "candidate_cost": {
+          "$ref": "#/$defs/cost_per_outcome",
+          "description": "The candidate's spend per planned outcome; no production cost is carried."
+        },
+        "terminal_kind": {
+          "$ref": "#/$defs/count_map",
+          "description": "Terminal kinds of the line's readable settled cells."
+        },
+        "tags": {
+          "$ref": "#/$defs/line_tags",
+          "description": "The line's tags."
+        },
+        "result_missing": {
+          "type": "array",
+          "description": "Settled cells with no readable result.",
+          "items": {
+            "$ref": "#/$defs/missing_result"
+          }
+        },
+        "strata": {
+          "type": "array",
+          "description": "The line's figures per stratum.",
+          "items": {
+            "$ref": "#/$defs/stratum_line"
+          }
+        }
+      }
+    },
+    "arm_key": {
+      "type": "object",
+      "description": "An arm: a candidate on one billing basis.",
+      "additionalProperties": false,
+      "required": [
+        "candidate",
+        "cost_basis"
+      ],
+      "properties": {
+        "candidate": {
+          "type": "string",
+          "description": "The candidate config name."
+        },
+        "cost_basis": {
+          "type": "string",
+          "description": "The billing basis.",
+          "enum": [
+            "metered",
+            "subscription"
+          ]
+        }
+      }
+    },
+    "arm_comparison": {
+      "type": "object",
+      "description": "One arm against another over the tasks both scored (settled, readable, decided).",
+      "additionalProperties": false,
+      "required": [
+        "shape",
+        "outcome_name",
+        "arm",
+        "against",
+        "shared",
+        "headline",
+        "outcome",
+        "cost_difference",
+        "arm_cost",
+        "against_cost",
+        "active_secs_difference",
+        "waited_secs_difference",
+        "tags"
+      ],
+      "properties": {
+        "shape": {
+          "type": "string",
+          "description": "The shape compared.",
+          "enum": [
+            "implementer",
+            "architect",
+            "architect-consequence",
+            "end-to-end"
+          ]
+        },
+        "outcome_name": {
+          "type": "string",
+          "description": "The shape's outcome.",
+          "enum": [
+            "usable",
+            "planned"
+          ]
+        },
+        "arm": {
+          "$ref": "#/$defs/arm_key",
+          "description": "The first side."
+        },
+        "against": {
+          "$ref": "#/$defs/arm_key",
+          "description": "The second side; the control on a headline comparison."
+        },
+        "shared": {
+          "type": "integer",
+          "description": "Tasks both arms scored.",
+          "minimum": 0
+        },
+        "headline": {
+          "type": "boolean",
+          "description": "Whether this is an arm against the control (shadow_eval.control)."
+        },
+        "outcome": {
+          "$ref": "#/$defs/paired_difference",
+          "description": "Outcome difference, arm minus against."
+        },
+        "cost_difference": {
+          "$ref": "#/$defs/ratio_difference",
+          "description": "$ per outcome difference, arm minus against."
+        },
+        "arm_cost": {
+          "$ref": "#/$defs/cost_per_outcome",
+          "description": "The arm's spend per outcome on the shared tasks."
+        },
+        "against_cost": {
+          "$ref": "#/$defs/cost_per_outcome",
+          "description": "The against side's spend per outcome on the shared tasks."
+        },
+        "active_secs_difference": {
+          "$ref": "#/$defs/paired_difference",
+          "description": "Active seconds, arm minus against, over pairs both measured."
+        },
+        "waited_secs_difference": {
+          "$ref": "#/$defs/paired_difference",
+          "description": "Waited seconds, arm minus against, over pairs both measured."
+        },
+        "tags": {
+          "type": "array",
+          "description": "The comparison's tags.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "HEADLINE",
+              "UNDERPOWERED"
+            ]
+          }
+        }
+      }
+    },
+    "block_completeness": {
+      "type": "object",
+      "description": "One shape's blocks and each slate candidate's missed blocks by gap.",
+      "additionalProperties": false,
+      "required": [
+        "shape",
+        "blocks",
+        "complete",
+        "arms"
+      ],
+      "properties": {
+        "shape": {
+          "type": "string",
+          "description": "The shape.",
+          "enum": [
+            "implementer",
+            "architect",
+            "architect-consequence",
+            "end-to-end"
+          ]
+        },
+        "blocks": {
+          "type": "integer",
+          "description": "Tasks with a cell of the shape or an arm-gate skip for it.",
+          "minimum": 0
+        },
+        "complete": {
+          "type": "integer",
+          "description": "Blocks every slate candidate scored.",
+          "minimum": 0
+        },
+        "arms": {
+          "type": "array",
+          "description": "Per-candidate rows, filtered by --candidate.",
+          "items": {
+            "type": "object",
+            "description": "One candidate's missed blocks.",
+            "additionalProperties": false,
+            "required": [
+              "candidate",
+              "missing",
+              "gaps"
+            ],
+            "properties": {
+              "candidate": {
+                "type": "string",
+                "description": "The candidate."
+              },
+              "missing": {
+                "type": "integer",
+                "description": "Blocks it missed; the gaps sum to this.",
+                "minimum": 0
+              },
+              "gaps": {
+                "type": "object",
+                "description": "Missed blocks by their one gap; every BlockGap present.",
+                "additionalProperties": false,
+                "required": [
+                  "cap_excluded",
+                  "stuck",
+                  "failed",
+                  "lost_to_restarts",
+                  "expired",
+                  "in_flight",
+                  "unreviewed",
+                  "result_missing",
+                  "no_credentials",
+                  "credits_exhausted",
+                  "no_cell"
+                ],
+                "properties": {
+                  "cap_excluded": {
+                    "type": "integer",
+                    "description": "Blocks missed as cap_excluded.",
+                    "minimum": 0
+                  },
+                  "stuck": {
+                    "type": "integer",
+                    "description": "Blocks missed as stuck.",
+                    "minimum": 0
+                  },
+                  "failed": {
+                    "type": "integer",
+                    "description": "Blocks missed as failed.",
+                    "minimum": 0
+                  },
+                  "lost_to_restarts": {
+                    "type": "integer",
+                    "description": "Blocks missed as lost_to_restarts.",
+                    "minimum": 0
+                  },
+                  "expired": {
+                    "type": "integer",
+                    "description": "Blocks missed as expired.",
+                    "minimum": 0
+                  },
+                  "in_flight": {
+                    "type": "integer",
+                    "description": "Blocks missed as in_flight.",
+                    "minimum": 0
+                  },
+                  "unreviewed": {
+                    "type": "integer",
+                    "description": "Blocks missed as unreviewed.",
+                    "minimum": 0
+                  },
+                  "result_missing": {
+                    "type": "integer",
+                    "description": "Blocks missed as result_missing.",
+                    "minimum": 0
+                  },
+                  "no_credentials": {
+                    "type": "integer",
+                    "description": "Blocks missed as no_credentials.",
+                    "minimum": 0
+                  },
+                  "credits_exhausted": {
+                    "type": "integer",
+                    "description": "Blocks missed as credits_exhausted.",
+                    "minimum": 0
+                  },
+                  "no_cell": {
+                    "type": "integer",
+                    "description": "Blocks missed as no_cell.",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "judging_report": {
+      "type": "object",
+      "description": "The stored blind side-by-side judgements (shadow_judge_report.py::JudgingReport, task 11771); the one machine form for both the full report's judging and `eval-shadow judge --json`.",
+      "additionalProperties": false,
+      "required": [
+        "lines",
+        "both_passed_lines",
+        "swap",
+        "flip_ceiling",
+        "unmeasured",
+        "incomplete",
+        "unreadable",
+        "unjudged",
+        "skipped",
+        "complete"
+      ],
+      "properties": {
+        "lines": {
+          "type": "array",
+          "description": "Each candidate against the control.",
+          "items": {
+            "type": "object",
+            "description": "One candidate against one control, by both judges.",
+            "additionalProperties": false,
+            "required": [
+              "candidate",
+              "control",
+              "tasks",
+              "tallies",
+              "agreement",
+              "gap"
+            ],
+            "properties": {
+              "candidate": {
+                "type": "string",
+                "description": "The candidate."
+              },
+              "control": {
+                "type": "string",
+                "description": "The control."
+              },
+              "tasks": {
+                "type": "integer",
+                "description": "Judged tasks.",
+                "minimum": 0
+              },
+              "tallies": {
+                "type": "object",
+                "description": "Each judge's tally.",
+                "propertyNames": {
+                  "enum": [
+                    "opus",
+                    "sol"
+                  ]
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "One judge's verdicts on a line's pairs.",
+                  "additionalProperties": false,
+                  "required": [
+                    "wins",
+                    "losses",
+                    "ties",
+                    "unmeasured",
+                    "win_rate"
+                  ],
+                  "properties": {
+                    "wins": {
+                      "type": "integer",
+                      "description": "Candidate wins.",
+                      "minimum": 0
+                    },
+                    "losses": {
+                      "type": "integer",
+                      "description": "Control wins.",
+                      "minimum": 0
+                    },
+                    "ties": {
+                      "type": "integer",
+                      "description": "Ties.",
+                      "minimum": 0
+                    },
+                    "unmeasured": {
+                      "type": "integer",
+                      "description": "Verdicts not measured.",
+                      "minimum": 0
+                    },
+                    "win_rate": {
+                      "type": "object",
+                      "description": "The candidate's win rate (win 1, tie 0.5, loss 0) over measured verdicts.",
+                      "additionalProperties": false,
+                      "required": [
+                        "n",
+                        "mean",
+                        "ci_low",
+                        "ci_high"
+                      ],
+                      "properties": {
+                        "n": {
+                          "type": "integer",
+                          "description": "Measured verdicts.",
+                          "minimum": 0
+                        },
+                        "mean": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Mean score; null with none."
+                        },
+                        "ci_low": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Lower 95% bound; null below two."
+                        },
+                        "ci_high": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Upper 95% bound; null below two."
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "agreement": {
+                "type": "object",
+                "description": "How often the judges named the same winner over pairs both measured.",
+                "additionalProperties": false,
+                "required": [
+                  "both_measured",
+                  "agreed",
+                  "rate"
+                ],
+                "properties": {
+                  "both_measured": {
+                    "type": "integer",
+                    "description": "Pairs both judges measured.",
+                    "minimum": 0
+                  },
+                  "agreed": {
+                    "type": "integer",
+                    "description": "Pairs they agreed on.",
+                    "minimum": 0
+                  },
+                  "rate": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "description": "agreed over both_measured; null with none."
+                  }
+                }
+              },
+              "gap": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Opus win rate minus sol win rate; null when either is unmeasured."
+              }
+            }
+          }
+        },
+        "both_passed_lines": {
+          "type": "array",
+          "description": "The same over pairs where both cells were usable (C4).",
+          "items": {
+            "type": "object",
+            "description": "One candidate against one control, by both judges.",
+            "additionalProperties": false,
+            "required": [
+              "candidate",
+              "control",
+              "tasks",
+              "tallies",
+              "agreement",
+              "gap"
+            ],
+            "properties": {
+              "candidate": {
+                "type": "string",
+                "description": "The candidate."
+              },
+              "control": {
+                "type": "string",
+                "description": "The control."
+              },
+              "tasks": {
+                "type": "integer",
+                "description": "Judged tasks.",
+                "minimum": 0
+              },
+              "tallies": {
+                "type": "object",
+                "description": "Each judge's tally.",
+                "propertyNames": {
+                  "enum": [
+                    "opus",
+                    "sol"
+                  ]
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "One judge's verdicts on a line's pairs.",
+                  "additionalProperties": false,
+                  "required": [
+                    "wins",
+                    "losses",
+                    "ties",
+                    "unmeasured",
+                    "win_rate"
+                  ],
+                  "properties": {
+                    "wins": {
+                      "type": "integer",
+                      "description": "Candidate wins.",
+                      "minimum": 0
+                    },
+                    "losses": {
+                      "type": "integer",
+                      "description": "Control wins.",
+                      "minimum": 0
+                    },
+                    "ties": {
+                      "type": "integer",
+                      "description": "Ties.",
+                      "minimum": 0
+                    },
+                    "unmeasured": {
+                      "type": "integer",
+                      "description": "Verdicts not measured.",
+                      "minimum": 0
+                    },
+                    "win_rate": {
+                      "type": "object",
+                      "description": "The candidate's win rate (win 1, tie 0.5, loss 0) over measured verdicts.",
+                      "additionalProperties": false,
+                      "required": [
+                        "n",
+                        "mean",
+                        "ci_low",
+                        "ci_high"
+                      ],
+                      "properties": {
+                        "n": {
+                          "type": "integer",
+                          "description": "Measured verdicts.",
+                          "minimum": 0
+                        },
+                        "mean": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Mean score; null with none."
+                        },
+                        "ci_low": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Lower 95% bound; null below two."
+                        },
+                        "ci_high": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Upper 95% bound; null below two."
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "agreement": {
+                "type": "object",
+                "description": "How often the judges named the same winner over pairs both measured.",
+                "additionalProperties": false,
+                "required": [
+                  "both_measured",
+                  "agreed",
+                  "rate"
+                ],
+                "properties": {
+                  "both_measured": {
+                    "type": "integer",
+                    "description": "Pairs both judges measured.",
+                    "minimum": 0
+                  },
+                  "agreed": {
+                    "type": "integer",
+                    "description": "Pairs they agreed on.",
+                    "minimum": 0
+                  },
+                  "rate": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "description": "agreed over both_measured; null with none."
+                  }
+                }
+              },
+              "gap": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Opus win rate minus sol win rate; null when either is unmeasured."
+              }
+            }
+          }
+        },
+        "swap": {
+          "type": "object",
+          "description": "Each judge's swap check.",
+          "propertyNames": {
+            "enum": [
+              "opus",
+              "sol"
+            ]
+          },
+          "additionalProperties": {
+            "type": "object",
+            "description": "One judge's swap re-judgements against the flip ceiling.",
+            "additionalProperties": false,
+            "required": [
+              "verdicts",
+              "checked",
+              "flips",
+              "shifts",
+              "flip_share",
+              "tag"
+            ],
+            "properties": {
+              "verdicts": {
+                "type": "integer",
+                "description": "Verdicts.",
+                "minimum": 0
+              },
+              "checked": {
+                "type": "integer",
+                "description": "Measured swap checks.",
+                "minimum": 0
+              },
+              "flips": {
+                "type": "integer",
+                "description": "Flipped winners.",
+                "minimum": 0
+              },
+              "shifts": {
+                "type": "integer",
+                "description": "Shifted confidences.",
+                "minimum": 0
+              },
+              "flip_share": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "flips over checked; null with none."
+              },
+              "tag": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "UNRELIABLE over the ceiling, UNCHECKED with verdicts but no check.",
+                "enum": [
+                  "UNRELIABLE",
+                  "UNCHECKED",
+                  null
+                ]
+              }
+            }
+          }
+        },
+        "flip_ceiling": {
+          "type": "number",
+          "description": "The flip share above which a judge is UNRELIABLE."
+        },
+        "unmeasured": {
+          "type": "integer",
+          "description": "Unmeasured verdicts.",
+          "minimum": 0
+        },
+        "incomplete": {
+          "type": "integer",
+          "description": "Records missing a verdict or a swap check.",
+          "minimum": 0
+        },
+        "unreadable": {
+          "type": "array",
+          "description": "Unreadable records.",
+          "items": {
+            "type": "object",
+            "description": "A stored record that could not be read.",
+            "additionalProperties": false,
+            "required": [
+              "cell_id",
+              "task_id",
+              "path",
+              "detail"
+            ],
+            "properties": {
+              "cell_id": {
+                "type": "string",
+                "description": "The candidate cell."
+              },
+              "task_id": {
+                "type": "string",
+                "description": "Its task."
+              },
+              "path": {
+                "type": "string",
+                "description": "The record path."
+              },
+              "detail": {
+                "type": "string",
+                "description": "Why."
+              }
+            }
+          }
+        },
+        "unjudged": {
+          "type": "array",
+          "description": "Unjudged pairs.",
+          "items": {
+            "type": "object",
+            "description": "A judgeable pair with no record.",
+            "additionalProperties": false,
+            "required": [
+              "cell_id",
+              "task_id",
+              "candidate"
+            ],
+            "properties": {
+              "cell_id": {
+                "type": "string",
+                "description": "The candidate cell."
+              },
+              "task_id": {
+                "type": "string",
+                "description": "Its task."
+              },
+              "candidate": {
+                "type": "string",
+                "description": "The candidate."
+              }
+            }
+          }
+        },
+        "skipped": {
+          "type": "array",
+          "description": "Skipped cells.",
+          "items": {
+            "type": "object",
+            "description": "A finished candidate cell the judging population left out.",
+            "additionalProperties": false,
+            "required": [
+              "cell_id",
+              "task_id",
+              "candidate",
+              "reason"
+            ],
+            "properties": {
+              "cell_id": {
+                "type": "string",
+                "description": "The candidate cell."
+              },
+              "task_id": {
+                "type": "string",
+                "description": "Its task."
+              },
+              "candidate": {
+                "type": "string",
+                "description": "The candidate."
+              },
+              "reason": {
+                "type": "string",
+                "description": "Why.",
+                "enum": [
+                  "no_control",
+                  "no_tip",
+                  "no_result_path",
+                  "inputs_missing"
+                ]
+              }
+            }
+          }
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "Every record complete and read, every judgeable pair recorded."
+        }
+      }
+    },
+    "shape_entry": {
+      "type": "object",
+      "description": "One shape's sections.",
+      "additionalProperties": false,
+      "required": [
+        "shape",
+        "lines",
+        "architect_lines",
+        "judging",
+        "arms",
+        "completeness"
+      ],
+      "properties": {
+        "shape": {
+          "type": "string",
+          "description": "The phase shape.",
+          "enum": [
+            "implementer",
+            "architect",
+            "architect-consequence",
+            "end-to-end"
+          ]
+        },
+        "lines": {
+          "type": "array",
+          "description": "Workflow lines against production; empty for the architect shape.",
+          "items": {
+            "$ref": "#/$defs/workflow_line"
+          }
+        },
+        "architect_lines": {
+          "type": "array",
+          "description": "Architect (leg 1) lines; empty for every other shape.",
+          "items": {
+            "$ref": "#/$defs/architect_line"
+          }
+        },
+        "judging": {
+          "description": "Stored side-by-side judgements; implementer only, null when none is stored.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/judging_report"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "arms": {
+          "type": "array",
+          "description": "Arm comparisons; headline ones first.",
+          "items": {
+            "$ref": "#/$defs/arm_comparison"
+          }
+        },
+        "completeness": {
+          "$ref": "#/$defs/block_completeness",
+          "description": "The shape's block completeness."
+        }
+      }
+    },
+    "all_in_ratio": {
+      "type": "object",
+      "description": "sum(candidate all-in) / sum(control all-in) over the shared tasks, with its percentile-bootstrap interval over tasks (paired_stats.py::RatioOfSums).",
+      "additionalProperties": false,
+      "required": [
+        "n",
+        "ratio",
+        "ci90_low",
+        "ci90_high",
+        "undefined_resamples"
+      ],
+      "properties": {
+        "n": {
+          "type": "integer",
+          "description": "Shared tasks.",
+          "minimum": 0
+        },
+        "ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The ratio; null when the control sums to zero."
+        },
+        "ci90_low": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Lower 90% bound; null below two tasks."
+        },
+        "ci90_high": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Upper 90% bound; null below two tasks."
+        },
+        "undefined_resamples": {
+          "type": "integer",
+          "description": "Resamples dropped because the control summed to zero in them.",
+          "minimum": 0
+        }
+      }
+    },
+    "all_in_basis": {
+      "type": "object",
+      "description": "One all-in line's figures on one basis (shadow_all_in.py::BasisFigure).",
+      "additionalProperties": false,
+      "required": [
+        "basis",
+        "arm_usd_per_finished_task",
+        "control_usd_per_finished_task",
+        "arm_usd_imputed",
+        "control_usd_imputed",
+        "ratio",
+        "interval_below_one",
+        "unpriced",
+        "partial"
+      ],
+      "properties": {
+        "basis": {
+          "type": "string",
+          "description": "What the operator pays (plan) or list price (list).",
+          "enum": [
+            "plan",
+            "list"
+          ]
+        },
+        "arm_usd_per_finished_task": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The arm's all-in dollars per finished task; null when unpriced or with no task."
+        },
+        "control_usd_per_finished_task": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The control's all-in dollars per finished task over the same tasks; null on the control's own line."
+        },
+        "arm_usd_imputed": {
+          "type": "boolean",
+          "description": "The arm's dollars are list prices modelled onto credits."
+        },
+        "control_usd_imputed": {
+          "type": "boolean",
+          "description": "The control's dollars are list prices modelled onto credits."
+        },
+        "ratio": {
+          "description": "Candidate over control; null on the control's own line or when unpriced.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/all_in_ratio"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "interval_below_one": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether the whole 90% interval lies below 1; null without an interval."
+        },
+        "unpriced": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why this basis has no figure; null when priced."
+        },
+        "partial": {
+          "type": "boolean",
+          "description": "A list basis read without a price sheet: model spend plus fallback, no verify or escalation term."
+        }
+      }
+    },
+    "all_in_landed_line": {
+      "type": "object",
+      "description": "Production's landed tests on the arm and the control over the line's tasks (landed_test_report.py::LandedTestLine).",
+      "additionalProperties": false,
+      "required": [
+        "candidate",
+        "tasks",
+        "arm",
+        "control",
+        "unmeasured_records",
+        "tag"
+      ],
+      "properties": {
+        "candidate": {
+          "type": "string",
+          "description": "The arm."
+        },
+        "tasks": {
+          "type": "array",
+          "description": "Tasks both measured.",
+          "items": {
+            "type": "string",
+            "description": "A task id."
+          }
+        },
+        "arm": {
+          "$ref": "#/$defs/landed_tests"
+        },
+        "control": {
+          "$ref": "#/$defs/landed_tests"
+        },
+        "unmeasured_records": {
+          "type": "integer",
+          "description": "The arm's unmeasured records.",
+          "minimum": 0
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The audit tag; null for none."
+        }
+      }
+    },
+    "all_in_line": {
+      "type": "object",
+      "description": "One arm's all-in cost per finished task (shadow_all_in.py::AllInLine); control is null on the control's own line.",
+      "additionalProperties": false,
+      "required": [
+        "arm",
+        "control",
+        "tasks",
+        "not_shared",
+        "unmeasured",
+        "plan",
+        "list",
+        "active_minutes",
+        "judging",
+        "judging_unreadable",
+        "landed",
+        "landed_unreadable"
+      ],
+      "properties": {
+        "arm": {
+          "$ref": "#/$defs/arm_key"
+        },
+        "control": {
+          "description": "The control arm; null on its own line.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/arm_key"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tasks": {
+          "type": "array",
+          "description": "The tasks the figures cover.",
+          "items": {
+            "type": "string",
+            "description": "A task id."
+          }
+        },
+        "not_shared": {
+          "type": "integer",
+          "description": "The arm's tasks with no decided scored cell on both sides.",
+          "minimum": 0
+        },
+        "unmeasured": {
+          "type": "array",
+          "description": "Cells whose pricing inputs were not recorded, left out of the figures.",
+          "items": {
+            "type": "string",
+            "description": "A cell id."
+          }
+        },
+        "plan": {
+          "$ref": "#/$defs/all_in_basis"
+        },
+        "list": {
+          "$ref": "#/$defs/all_in_basis"
+        },
+        "active_minutes": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Active minutes per finished task under the same fallback; null when any is unmeasured."
+        },
+        "judging": {
+          "description": "The blind side-by-side judging of the arm against the control; null for none.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/judging_report/properties/lines/items"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "judging_unreadable": {
+          "type": "array",
+          "description": "The line's cells whose stored judgement could not be read, left out of judging.",
+          "items": {
+            "type": "string",
+            "description": "A cell id."
+          }
+        },
+        "landed": {
+          "description": "Production's landed tests on the line's tasks; null for none.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/all_in_landed_line"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "landed_unreadable": {
+          "type": "array",
+          "description": "The line's cells whose stored landed-test record could not be read, left out of landed.",
+          "items": {
+            "type": "string",
+            "description": "A cell id."
+          }
+        }
+      }
+    },
+    "all_in_level_two_share": {
+      "type": "object",
+      "description": "The measured level-2 share of implementer-caused failures, with its window and method.",
+      "additionalProperties": false,
+      "required": [
+        "share",
+        "window_from",
+        "window_before",
+        "failed_runs",
+        "method"
+      ],
+      "properties": {
+        "share": {
+          "type": "number",
+          "description": "The share.",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "window_from": {
+          "type": "string",
+          "description": "First day of the measured window.",
+          "format": "date"
+        },
+        "window_before": {
+          "type": "string",
+          "description": "Day after the measured window.",
+          "format": "date"
+        },
+        "failed_runs": {
+          "type": "integer",
+          "description": "The population measured.",
+          "minimum": 1
+        },
+        "method": {
+          "type": "string",
+          "description": "How it was measured."
+        }
+      }
+    },
+    "all_in_price_sheet": {
+      "type": "object",
+      "description": "The price sheet the section used, or why none was read (price_sheet.py).",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "read",
+        "missing_reason",
+        "escalation_charge_usd",
+        "level_two_share",
+        "verify_usd_per_hour"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Where the sheet was looked for."
+        },
+        "read": {
+          "type": "boolean",
+          "description": "A sheet was read."
+        },
+        "missing_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why no sheet was read; null when one was."
+        },
+        "escalation_charge_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Charge per implementer-caused level-2 escalation; null without a sheet."
+        },
+        "level_two_share": {
+          "description": "The measured level-2 share; null without a sheet.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/all_in_level_two_share"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verify_usd_per_hour": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Price of one hour of merge verify; null without a sheet."
+        }
+      }
+    },
+    "all_in_report": {
+      "type": "object",
+      "description": "All-in cost per finished task, each candidate against the control (shadow_all_in.py::AllInReport, task 11779).",
+      "additionalProperties": false,
+      "required": [
+        "control",
+        "no_control",
+        "confidence",
+        "price_sheet",
+        "lines",
+        "control_lines"
+      ],
+      "properties": {
+        "control": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The control (shadow_eval.control); null for none."
+        },
+        "no_control": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why there are no lines; null when the control scored."
+        },
+        "confidence": {
+          "type": "number",
+          "description": "The ratio interval's confidence.",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "price_sheet": {
+          "$ref": "#/$defs/all_in_price_sheet"
+        },
+        "lines": {
+          "type": "array",
+          "description": "Each candidate arm against each control arm.",
+          "items": {
+            "$ref": "#/$defs/all_in_line"
+          }
+        },
+        "control_lines": {
+          "type": "array",
+          "description": "The control arm's own line.",
+          "items": {
+            "$ref": "#/$defs/all_in_line"
+          }
+        }
+      }
+    },
+    "shadow_report": {
+      "type": "object",
+      "description": "`eval-shadow report --json`: the full multi-shape report (shadow_full_report.py).",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "project_id",
+        "db_path",
+        "n_min",
+        "control",
+        "window",
+        "complete",
+        "shapes",
+        "all_in"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "Discriminator.",
+          "const": "shadow_report"
+        },
+        "project_id": {
+          "type": "string",
+          "description": "The project reported."
+        },
+        "db_path": {
+          "type": "string",
+          "description": "The runs.db read."
+        },
+        "n_min": {
+          "type": "integer",
+          "description": "Pairs below which a line is UNDERPOWERED (provisional, PRD open question 2).",
+          "minimum": 0
+        },
+        "control": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The control arm (shadow_eval.control); null for none."
+        },
+        "window": {
+          "description": "The window every cell read was filtered by; null for every cell.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/window"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "No line of any shape has a missing result; judging completeness does not enter."
+        },
+        "shapes": {
+          "type": "array",
+          "description": "One entry per requested shape, in ShadowShape order.",
+          "items": {
+            "$ref": "#/$defs/shape_entry"
+          }
+        },
+        "all_in": {
+          "description": "The implementer shape's all-in cost per finished task; null when that shape was not requested.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/all_in_report"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "consequence_arm": {
+      "type": "object",
+      "description": "One candidate architect's whole consequence population.",
+      "additionalProperties": false,
+      "required": [
+        "candidate",
+        "cost_per_usable",
+        "usable",
+        "leg_one_cost_usd",
+        "leg_two_cost_usd",
+        "abandoned",
+        "abandoned_cost_usd",
+        "abandoned_cost_credits",
+        "leg_one",
+        "leg_two"
+      ],
+      "properties": {
+        "candidate": {
+          "type": "string",
+          "description": "The candidate architect."
+        },
+        "cost_per_usable": {
+          "$ref": "#/$defs/cost_per_outcome",
+          "description": "All-in: every leg-1 and leg-2 cell's spend over usable leg-2 outcomes."
+        },
+        "usable": {
+          "type": "integer",
+          "description": "Usable leg-2 outcomes.",
+          "minimum": 0
+        },
+        "leg_one_cost_usd": {
+          "type": "number",
+          "description": "Spend of every leg-1 cell, declines and ended cells included."
+        },
+        "leg_two_cost_usd": {
+          "type": "number",
+          "description": "Spend of every leg-2 cell."
+        },
+        "abandoned": {
+          "type": "boolean",
+          "description": "Whether any attempt was abandoned."
+        },
+        "abandoned_cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Abandoned spend, beside the all-in cost; null while any is unmeasured."
+        },
+        "abandoned_cost_credits": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Abandoned credits; null while any is unmeasured."
+        },
+        "leg_one": {
+          "type": "object",
+          "description": "An arm's leg-1 population.",
+          "additionalProperties": false,
+          "required": [
+            "terminal_kinds",
+            "cap_excluded",
+            "stuck",
+            "expired",
+            "failed",
+            "lost_to_restarts",
+            "rerun"
+          ],
+          "properties": {
+            "terminal_kinds": {
+              "$ref": "#/$defs/count_map",
+              "description": "Terminal kinds of its settled leg-1 cells."
+            },
+            "cap_excluded": {
+              "type": "integer",
+              "description": "Cells excluded at a usage cap (stuck cells apart).",
+              "minimum": 0
+            },
+            "stuck": {
+              "type": "integer",
+              "description": "Cells the stuck-catcher ended.",
+              "minimum": 0
+            },
+            "expired": {
+              "type": "integer",
+              "description": "Cells whose settle deadline passed.",
+              "minimum": 0
+            },
+            "failed": {
+              "type": "integer",
+              "description": "Cells that failed (restart losses apart).",
+              "minimum": 0
+            },
+            "lost_to_restarts": {
+              "type": "integer",
+              "description": "Failed cells orchestrator restarts ended (task 11773).",
+              "minimum": 0
+            },
+            "rerun": {
+              "type": "integer",
+              "description": "Cells re-opened after a restart (attempts > 1).",
+              "minimum": 0
+            }
+          }
+        },
+        "leg_two": {
+          "type": "object",
+          "description": "An arm's leg-2 cells that did not score cleanly.",
+          "additionalProperties": false,
+          "required": [
+            "cap_excluded",
+            "stuck",
+            "expired",
+            "failed",
+            "lost_to_restarts",
+            "rerun",
+            "unreferenced",
+            "unreviewed",
+            "in_flight"
+          ],
+          "properties": {
+            "cap_excluded": {
+              "type": "integer",
+              "description": "Cells excluded at a usage cap (stuck cells apart).",
+              "minimum": 0
+            },
+            "stuck": {
+              "type": "integer",
+              "description": "Cells the stuck-catcher ended.",
+              "minimum": 0
+            },
+            "expired": {
+              "type": "integer",
+              "description": "Cells whose settle deadline passed.",
+              "minimum": 0
+            },
+            "failed": {
+              "type": "integer",
+              "description": "Cells that failed (restart losses apart).",
+              "minimum": 0
+            },
+            "lost_to_restarts": {
+              "type": "integer",
+              "description": "Failed cells orchestrator restarts ended (task 11773).",
+              "minimum": 0
+            },
+            "rerun": {
+              "type": "integer",
+              "description": "Cells re-opened after a restart (attempts > 1).",
+              "minimum": 0
+            },
+            "unreferenced": {
+              "type": "integer",
+              "description": "Settled leg-2 cells with no landed reference.",
+              "minimum": 0
+            },
+            "unreviewed": {
+              "type": "integer",
+              "description": "Settled leg-2 cells with no decided review.",
+              "minimum": 0
+            },
+            "in_flight": {
+              "type": "integer",
+              "description": "Leg-2 cells not yet ended.",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "outcome_delta": {
+      "type": "object",
+      "description": "One leg-2 outcome's paired difference, arm minus against.",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "usd",
+        "n",
+        "mean_difference",
+        "ci95_low",
+        "ci95_high",
+        "variance"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The outcome.",
+          "enum": [
+            "usable",
+            "tests_pass",
+            "review_blocking_issues",
+            "iterations",
+            "leg2_cost_usd",
+            "chain_cost_usd"
+          ]
+        },
+        "usd": {
+          "type": "boolean",
+          "description": "Whether it is a dollar figure."
+        },
+        "n": {
+          "type": "integer",
+          "description": "Pairs the difference is taken over.",
+          "minimum": 0
+        },
+        "mean_difference": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Mean of the per-pair differences; null with no pair."
+        },
+        "ci95_low": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Lower bound of the 95% bootstrap interval; null below two pairs."
+        },
+        "ci95_high": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Upper bound of the 95% bootstrap interval; null below two pairs."
+        },
+        "variance": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Observed n-1 sample variance of the per-pair differences; null below two pairs."
+        }
+      }
+    },
+    "consequence_view": {
+      "type": "object",
+      "description": "`eval-shadow consequence-view --json`: two candidate architects over their consequence chains.",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "project_id",
+        "n_min",
+        "window",
+        "arm",
+        "against",
+        "pairs",
+        "tags",
+        "complete",
+        "deltas",
+        "cost_difference",
+        "result_missing"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "Discriminator.",
+          "const": "consequence_view"
+        },
+        "project_id": {
+          "type": "string",
+          "description": "The project."
+        },
+        "n_min": {
+          "type": "integer",
+          "description": "Pairs below which the view is UNDERPOWERED.",
+          "minimum": 0
+        },
+        "window": {
+          "description": "The window; null for every cell.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/window"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "arm": {
+          "$ref": "#/$defs/consequence_arm",
+          "description": "The first candidate."
+        },
+        "against": {
+          "$ref": "#/$defs/consequence_arm",
+          "description": "The second candidate."
+        },
+        "pairs": {
+          "type": "integer",
+          "description": "Tasks where both arms have a scored leg 2.",
+          "minimum": 0
+        },
+        "tags": {
+          "type": "array",
+          "description": "The view's tags.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "UNDERPOWERED"
+            ]
+          }
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "No cell read has a missing result."
+        },
+        "deltas": {
+          "type": "array",
+          "description": "Leg-2 deltas, arm minus against.",
+          "items": {
+            "$ref": "#/$defs/outcome_delta"
+          }
+        },
+        "cost_difference": {
+          "$ref": "#/$defs/ratio_difference",
+          "description": "Chain $ per usable, arm minus against."
+        },
+        "result_missing": {
+          "type": "array",
+          "description": "Cells with no readable result.",
+          "items": {
+            "$ref": "#/$defs/missing_result"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,34 +1,37 @@
 """A degraded review checkpoint says so: a cap skip keeps its trigger, a missing briefing is announced.
 
 Drives ``ReviewCheckpoint`` only through its public trigger and run seams
-(``record_merge``, ``should_trigger``, ``should_run_full``, ``run_focused``,
-``run_full``) against a real scratch directory, with Phase 1 and the deep
-reviewer replaced by fakes.
+(``due_review``, ``run_focused``, ``run_full``) against a real scratch
+directory and a real EventStore the landings are written to, with Phase 1 and
+the deep reviewer replaced by fakes.
 """
 
 from __future__ import annotations
 
 import json
 import tempfile
-import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
-from _recording_event_store import _RecordingEventStore
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from _review_landings import record_landing
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore
+from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import (
     NO_BRIEFING_NOTICE,
     ReviewCheckpoint,
     ReviewOutcome,
 )
 from orchestrator.verify import VerifyResult
+
+pytestmark = pytest.mark.medium
 
 _BRIEFING_PATH = 'review/briefing.yaml'
 _YAML_FENCE = '```yaml'
@@ -46,12 +49,15 @@ def review_root() -> Iterator[Path]:
         yield root
 
 
-def _make_checkpoint(review_root: Path, tmp_path: Path) -> ReviewCheckpoint:
+def _make_checkpoint(
+    review_root: Path, tmp_path: Path, *, full_review_on_complete: bool = True,
+) -> ReviewCheckpoint:
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.project_root = review_root
     config.module_configs_or_empty = {}
     config.review = ReviewConfig(
         interval=2,
+        full_review_on_complete=full_review_on_complete,
         full_review_min_interval_secs=86400.0,
         full_review_min_tasks=2,
         briefing_path=_BRIEFING_PATH,
@@ -71,7 +77,7 @@ def _make_checkpoint(review_root: Path, tmp_path: Path) -> ReviewCheckpoint:
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
 
     cp = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
-    cp.event_store = cast(EventStore, _RecordingEventStore())
+    cp.event_store = EventStore(tmp_path / 'runs.db', 'run-A')
     return cp
 
 
@@ -106,6 +112,16 @@ def _uncap(reviewer: AsyncMock) -> None:
     reviewer.side_effect = None
 
 
+def _land_two(checkpoint: ReviewCheckpoint) -> None:
+    assert checkpoint.event_store is not None
+    record_landing(checkpoint.event_store, '1', None)
+    record_landing(checkpoint.event_store, '2', None)
+
+
+def _due(checkpoint: ReviewCheckpoint) -> ReviewMode | None:
+    return checkpoint.due_review(datetime.now(UTC))
+
+
 def _prompt(reviewer: AsyncMock) -> str:
     assert reviewer.await_args is not None, 'the deep reviewer was never invoked'
     return reviewer.await_args.kwargs['prompt']
@@ -124,53 +140,35 @@ def _write_briefing(review_root: Path, content: str) -> None:
 @pytest.mark.asyncio
 class TestCapSkippedCheckpointIsDeferred:
     async def test_capped_focused_review_is_skipped_and_keeps_its_trigger(
-        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
+        self, review_root: Path, tmp_path: Path, reviewer: AsyncMock,
     ) -> None:
-        checkpoint.record_merge(['pkg/a'])
-        checkpoint.record_merge(['pkg/a'])
-        assert checkpoint.should_trigger()
+        checkpoint = _make_checkpoint(review_root, tmp_path, full_review_on_complete=False)
+        _land_two(checkpoint)
+        assert _due(checkpoint) is ReviewMode.FOCUSED
         _cap(reviewer)
 
         report = await checkpoint.run_focused()
 
         assert report.outcome is ReviewOutcome.SKIPPED_CAPPED
-        assert checkpoint.should_trigger()
+        assert _due(checkpoint) is ReviewMode.FOCUSED
 
-    async def test_next_focused_review_carries_the_skipped_modules(
+    async def test_capped_full_review_keeps_the_full_review_due(
         self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
     ) -> None:
-        checkpoint.record_merge(['pkg/a'])
-        checkpoint.record_merge(['pkg/a'])
-        _cap(reviewer)
-        await checkpoint.run_focused()
-
-        checkpoint.record_merge(['pkg/b'])
-        _uncap(reviewer)
-        report = await checkpoint.run_focused()
-
-        assert report.outcome is ReviewOutcome.RAN
-        assert report.changed_modules == ['pkg/a', 'pkg/b']
-        assert 'pkg/a' in _prompt(reviewer)
-        assert not checkpoint.should_trigger()
-
-    async def test_capped_full_review_keeps_the_full_review_gate_open(
-        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
-    ) -> None:
-        checkpoint.record_merge(['pkg/a'])
-        checkpoint.record_merge(['pkg/b'])
-        assert checkpoint.should_run_full(time.monotonic())
+        _land_two(checkpoint)
+        assert _due(checkpoint) is ReviewMode.FULL
         _cap(reviewer)
 
         skipped = await checkpoint.run_full()
 
         assert skipped.outcome is ReviewOutcome.SKIPPED_CAPPED
-        assert checkpoint.should_run_full(time.monotonic())
+        assert _due(checkpoint) is ReviewMode.FULL
 
         _uncap(reviewer)
         ran = await checkpoint.run_full()
 
         assert ran.outcome is ReviewOutcome.RAN
-        assert not checkpoint.should_run_full(time.monotonic())
+        assert _due(checkpoint) is None
 
     async def test_a_review_that_ran_persists_its_outcome(
         self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, tmp_path: Path,

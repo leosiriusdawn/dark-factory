@@ -10,7 +10,6 @@ undeclared kwarg fails loudly instead of being absorbed by a patch.
 
 from __future__ import annotations
 
-import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -18,9 +17,12 @@ import pytest_asyncio
 
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
+from fused_memory.server.grouped_read import GroupedSearchReply
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.write_journal import WriteJournal
+from server.grouped_read_doubles import childless_read_service
+from server.journal_rows import search_rows
 
 _PROJECT_ID = 'dark_factory'
 
@@ -75,34 +77,18 @@ def _two_results() -> list[MemoryResult]:
 
 def _make_server(write_journal, *, results=None, raises: Exception | None = None):
     """create_mcp_server over a mocked service and a REAL journal."""
-    mock_service = AsyncMock()
+    mock_service = childless_read_service()
     if raises is not None:
         mock_service.search = AsyncMock(side_effect=raises)
     else:
         mock_service.search = AsyncMock(
             return_value=results if results is not None else SearchResults(_two_results())
         )
-    # Grouping (task 3129) runs at this boundary and asks the service how many
-    # children a hit has; 0 keeps the grouped payload equal to the base entries
-    # so these tests isolate TELEMETRY rather than re-testing grouped_read.
-    mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
     return mock_service, create_mcp_server(mock_service, None, write_journal)
 
 
-async def _search_rows(journal: WriteJournal) -> list[dict]:
-    db = journal._require_access().connection
-    async with db.execute(
-        "SELECT * FROM write_ops WHERE operation = 'search' ORDER BY created_at"
-    ) as cursor:
-        rows = [dict(r) for r in await cursor.fetchall()]
-    for row in rows:
-        row['params'] = json.loads(row['params'] or '{}')
-        row['result_summary'] = json.loads(row['result_summary'] or '{}')
-    return rows
-
-
 async def _one_search_row(journal: WriteJournal) -> dict:
-    rows = await _search_rows(journal)
+    rows = await search_rows(journal)
     assert len(rows) == 1, f'Expected exactly one journalled search row, got {rows!r}'
     return rows[0]
 
@@ -342,8 +328,8 @@ class TestGroupedPayloadIsWhatIsSummarised:
         parent_id = '44444444-4444-4444-8444-444444444444'
         folded_child_id = '55555555-5555-4555-8555-555555555555'
 
-        async def _fake_group(_service, _project_id, _results):
-            return [
+        async def _fake_group(_service, _project_id, _results, **_kwargs):
+            return GroupedSearchReply([
                 {
                     'id': parent_id,
                     'content': 'canonical body',
@@ -360,9 +346,9 @@ class TestGroupedPayloadIsWhatIsSummarised:
                         'sighting_count': 0,
                     },
                 }
-            ]
+            ], None)
 
-        monkeypatch.setattr(tools_mod, 'group_search_results', _fake_group)
+        monkeypatch.setattr(tools_mod, 'group_search_reply', _fake_group)
         _, server = _make_server(write_journal)
 
         await server._tool_manager.call_tool(
@@ -550,6 +536,44 @@ class TestTelemetryFaultCannotBreakSearch:
             f'fallback must not KeyError a consumer written to that contract. {summary!r}'
         )
         assert summary.get('results') == [], f'RED: got {summary!r}'
+
+    @pytest.mark.asyncio
+    async def test_the_fallback_counts_what_the_caller_was_shown(
+        self, write_journal, monkeypatch
+    ):
+        """A fold shortens the payload, so the raw hit count would over-report it."""
+        import fused_memory.server.tools as tools_mod
+
+        async def _fold_into_one(_service, _project_id, _results, **_kwargs):
+            return GroupedSearchReply([
+                {
+                    'id': _RESULT_A_ID,
+                    'content': 'canonical body',
+                    'source_store': 'mem0',
+                    'relevance_score': 0.91,
+                    'metadata': {},
+                    'topic_anchored': False,
+                }
+            ], None)
+
+        def _boom(*_args, **_kwargs):
+            raise ValueError('summariser exploded')
+
+        monkeypatch.setattr(tools_mod, 'group_search_reply', _fold_into_one)
+        monkeypatch.setattr(tools_mod, 'summarize_search_results', _boom)
+        _, server = _make_server(write_journal)
+
+        result = await server._tool_manager.call_tool(
+            'search', {'query': _LONG_QUERY, 'project_id': _PROJECT_ID}
+        )
+
+        assert len(result['results']) == 1, f'PRECONDITION: one grouped entry, got {result!r}'
+        summary = (await _one_search_row(write_journal))['result_summary']
+        assert summary.get('count') == 1, (
+            'The fallback row must count the payload the caller received, not the '
+            f'two raw hits it was grouped from, got {summary!r}'
+        )
+        assert summary.get('telemetry_error') is True, f'got {summary!r}'
 
 
 # ── Item (5): journal drops are visible to a reader ─────────────────

@@ -15,6 +15,8 @@ from _dashboard_helpers import live_aiosqlite_worker_threads
 
 from dashboard.data.db import DbPool, with_db
 
+pytestmark = pytest.mark.medium
+
 
 async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
     """Poll *predicate* until it is true, or fail the enclosing wait_for.
@@ -112,6 +114,13 @@ class TestDbPool:
         pool = DbPool()
         conn = await pool.get(tmp_path / 'nonexistent' / 'nope.db')
         assert conn is None
+
+    async def test_get_missing_file_in_existing_dir_creates_nothing(self, tmp_path):
+        absent = tmp_path / 'absent.db'
+        pool = DbPool()
+        conn = await pool.get(absent)
+        assert conn is None
+        assert not absent.exists()
 
     async def test_get_reuses_connection(self, tmp_path):
         db_path = tmp_path / 'test.db'
@@ -658,7 +667,7 @@ class TestDbPool:
         ``test_concurrent_get_same_path_opens_once``.
 
         Production reachability is real: ``/healthz``'s ``_probe_db``
-        (dashboard/app.py) is the cancelling getter and ``_metrics_loop``'s
+        (dashboard/app.py) is the cancelling getter and ``metrics_loop``'s
         ``_run_once`` gets the very same paths on its poll cycle.
         """
         db_path = tmp_path / 'test.db'

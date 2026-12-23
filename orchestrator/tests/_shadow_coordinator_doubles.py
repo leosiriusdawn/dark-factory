@@ -4,20 +4,24 @@ Imported by bare module name (``from _shadow_coordinator_doubles import ...``),
 like ``_merge_queue_doubles`` -- ``orchestrator/tests/`` has no ``__init__.py``.
 
 Only the coordinator's effect boundaries are faked: the runner, the clock, the
-escalation sink, the host sample and the isolation probe. The stores are real,
-on one tmp ``runs.db``, so a test observes the rows and events production would.
+escalation sink, the host sample, the isolation probe, the live task read and
+the production plan read. A steward test passes its own runner (the real
+``StewardShadowRunner``) and the steward shape's deps bundle.
+The stores are real, on one tmp ``runs.db``, so a test observes the rows and
+events production would.
 """
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
+from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import (
@@ -25,20 +29,29 @@ from orchestrator.evals.configs import (
     GLM_MODEL,
     MINIMAX_BASE_URL,
     MINIMAX_MODEL,
+    NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS,
     EvalConfig,
 )
-from orchestrator.evals.metrics import EvalMetrics
+from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.run_store import RunStore
-from orchestrator.shadow_eval import (
-    CellRequest,
-    CellRunOutcome,
-    RunEnd,
-    ShadowCoordinator,
-    ShadowCoordinatorDeps,
-    StormTrip,
+from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.shadow_budget import BudgetPricer, BudgetSpend
+from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
+from orchestrator.shadow_storm_escalation import storm_escalator
+from orchestrator.shadow_storm_policy import StormTrip
+from orchestrator.shadow_types import (
+    CostBasis,
+    PlanSource,
+    ReferenceKind,
+    ShadowCellState,
+    ShadowShape,
 )
-from orchestrator.shadow_types import ShadowShape
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
+    from orchestrator.shadow_eval import StewardShapeDeps
 
 PROJECT_ID = 'dark_factory'
 RUN_ID = 'run-shadow-live'
@@ -69,6 +82,10 @@ def metered_native_config() -> EvalConfig:
     return EvalConfig('claude-sonnet-max', 'claude', 'sonnet', 'max')
 
 
+def architect_role_config() -> EvalConfig:
+    return EvalConfig('architect-opus-max', 'claude', 'opus', 'max', role=RoleUnderTest.ARCHITECT)
+
+
 def glm_subscription_config(token: str = 'zai-test-token') -> EvalConfig:
     return EvalConfig(
         'glm-5.3-endpoint', 'claude', GLM_MODEL, 'high',
@@ -78,7 +95,7 @@ def glm_subscription_config(token: str = 'zai-test-token') -> EvalConfig:
 
 def minimax_metered_config(token: str = 'minimax-test-token') -> EvalConfig:
     return EvalConfig(
-        'minimax-m3-endpoint', 'claude', MINIMAX_MODEL, 'high',
+        'minimax-m3.1-flash-endpoint', 'claude', MINIMAX_MODEL, 'high',
         env_overrides={'ANTHROPIC_BASE_URL': MINIMAX_BASE_URL, 'ANTHROPIC_AUTH_TOKEN': token},
     )
 
@@ -93,6 +110,7 @@ def completed(
     cost_usd: float = 0.25,
     cost_credits: float = 0.0,
     plan: dict | None = None,
+    served_model: str | None = None,
     **metrics: Any,
 ) -> CellRunOutcome:
     fields = {'tests_pass': True, 'lint_clean': True, 'typecheck_clean': True, 'plan_steps': 2}
@@ -104,6 +122,7 @@ def completed(
         cost_usd=cost_usd,
         cost_credits=cost_credits,
         plan=plan,
+        served_model=served_model,
     )
 
 
@@ -112,6 +131,8 @@ class Script:
     """What the fake runner does for one (shape, candidate)."""
 
     outcome: CellRunOutcome | None = None
+    outcome_for: Callable[[CellRequest], CellRunOutcome] | None = None
+    """Builds each run's outcome from its request, e.g. to write a result under the cell that ran."""
     prepare_raises: BaseException | None = None
     after_prepare: Callable[[CellRequest], None] | None = None
     run_raises: BaseException | None = None
@@ -130,6 +151,8 @@ class FakeRunner:
         self.prepared: list[CellRequest] = []
         self.ran: list[CellRequest] = []
         self.released: list[tuple[CellRequest, Path]] = []
+        # Every prepare, run and release in call order: (op, cell_id, worktree).
+        self.ops: list[tuple[str, str, Path | None]] = []
         self.run_started = asyncio.Event()
 
     def script(self, shape: ShadowShape, candidate: str, **kwargs: Any) -> Script:
@@ -141,10 +164,13 @@ class FakeRunner:
         return self.scripts.get((request.cell.shape, request.cell.candidate), Script())
 
     def worktree_for(self, request: CellRequest) -> Path:
-        return self.worktree_root / f'shadow_{request.cell.task_id}_{request.cell.cell_id}'
+        """One worktree per attempt, so a re-run's is told apart from the one it replaced."""
+        cell = request.cell
+        return self.worktree_root / f'shadow_{cell.task_id}_{cell.cell_id}' / f'attempt-{cell.attempts}'
 
     async def prepare(self, request: CellRequest) -> Path:
         self.prepared.append(request)
+        self.ops.append(('prepare', request.cell.cell_id, None))
         script = self._script_for(request)
         if script.prepare_raises is not None:
             raise script.prepare_raises
@@ -154,6 +180,7 @@ class FakeRunner:
 
     async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
         self.ran.append(request)
+        self.ops.append(('run', request.cell.cell_id, worktree))
         self.run_started.set()
         script = self._script_for(request)
         if script.block is not None:
@@ -162,16 +189,65 @@ class FakeRunner:
             script.before_return(request)
         if script.run_raises is not None:
             raise script.run_raises
+        if script.outcome_for is not None:
+            return script.outcome_for(request)
         return script.outcome or self.default
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         self.released.append((request, worktree))
+        self.ops.append(('release', request.cell.cell_id, worktree))
         script = self._script_for(request)
         if script.release_raises is not None:
             raise script.release_raises
 
     def released_cell_ids(self) -> list[str]:
         return [request.cell.cell_id for request, _ in self.released]
+
+
+class FakeTaskReader:
+    """The coordinator's live task read: answers from ``tasks``, recording every read.
+
+    It raises ``raises`` when set, or ``raises_for[task_id]`` for that task
+    alone, and waits on ``block`` first when set.
+    """
+
+    def __init__(self) -> None:
+        self.tasks: dict[str, dict] = {}
+        self.reads: list[str] = []
+        self.raises: BaseException | None = None
+        self.raises_for: dict[str, BaseException] = {}
+        self.block: asyncio.Event | None = None
+        self.read_started = asyncio.Event()
+
+    async def __call__(self, task_id: str) -> TaskRead:
+        self.reads.append(task_id)
+        self.read_started.set()
+        if self.block is not None:
+            await self.block.wait()
+        raises = self.raises or self.raises_for.get(task_id)
+        if raises is not None:
+            raise raises
+        task = self.tasks.get(task_id)
+        return TaskAbsent() if task is None else TaskFound(task)
+
+
+class FakePlanReader:
+    """The coordinator's production plan read: answers from ``plans``, recording every read.
+
+    Synchronous, as the coordinator calls it inside the workflow's own notify.
+    An unknown task has no plan (``None``); ``raises`` is raised when set.
+    """
+
+    def __init__(self) -> None:
+        self.plans: dict[str, dict] = {}
+        self.reads: list[str] = []
+        self.raises: BaseException | None = None
+
+    def __call__(self, task_id: str) -> dict | None:
+        self.reads.append(task_id)
+        if self.raises is not None:
+            raise self.raises
+        return self.plans.get(task_id)
 
 
 class RecordingEscalator:
@@ -185,6 +261,65 @@ class RecordingEscalator:
         self.trips.append(trip)
         if self.raises is not None:
             raise self.raises
+
+
+class FilingEscalator(RecordingEscalator):
+    """A recording escalator that also files each trip through the real storm_escalator into *queue*."""
+
+    def __init__(self, queue: EscalationQueue) -> None:
+        super().__init__()
+        self._file = storm_escalator(queue, PROJECT_ID)
+
+    async def __call__(self, trip: StormTrip) -> None:
+        await super().__call__(trip)
+        await self._file(trip)
+
+
+METERED_CANDIDATE = 'claude-sonnet-max'
+"""The metered candidate ``shadow_config`` samples by default."""
+
+SEEDED_REASONS: dict[ShadowCellState, str] = {
+    ShadowCellState.FAILED: 'runner_raised:RuntimeError',
+    ShadowCellState.EXPIRED: 'settle_deadline',
+}
+"""The reason a seeded cell in a terminal failure state carries unless a test names one."""
+
+
+def seed_cell(
+    rig: CoordinatorRig,
+    state: ShadowCellState,
+    *,
+    task_id: str,
+    cost_usd: float = 0.0,
+    candidate: str = METERED_CANDIDATE,
+    reason: str | None = None,
+) -> ShadowCell:
+    """Store a metered implementer cell already in *state*, opened at the rig's clock; the clock then moves a minute."""
+    now = rig.clock.now()
+    cell = ShadowCell(
+        cell_id=f'seed-{task_id}',
+        project_id=PROJECT_ID,
+        task_id=task_id,
+        shape=ShadowShape.IMPLEMENTER,
+        candidate=candidate,
+        incumbent=INCUMBENTS[ShadowShape.IMPLEMENTER],
+        stratum=('df', 'feature', 'full'),
+        base_sha='a' * 40,
+        state=state,
+        cost_basis=CostBasis.METERED,
+        configured_model='sonnet',
+        plan_source=PlanSource.PRODUCTION,
+        reason=reason or SEEDED_REASONS.get(state),
+        reference_kind=ReferenceKind.NONE if state is ShadowCellState.SETTLED else None,
+        cost_usd=cost_usd,
+        run_id=RUN_ID,
+        opened_at=now,
+        settle_deadline=now + timedelta(hours=168),
+        settled_at=now if state.stamps_settled_at else None,
+    )
+    rig.store.insert_shadow_cell(cell)
+    rig.clock.advance(timedelta(minutes=1))
+    return cell
 
 
 def make_task(
@@ -204,7 +339,6 @@ def shadow_config(**overrides: Any) -> ShadowEvalConfig:
         'sample_rate': 1.0,
         'shapes': [ShadowShape.IMPLEMENTER],
         'candidates': ['claude-sonnet-max'],
-        'max_concurrent': 10,
     }
     fields.update(overrides)
     return ShadowEvalConfig(**fields)
@@ -223,16 +357,27 @@ class CoordinatorRig:
     store: RunStore
     events: EventStore
     costs: CostStore
-    runner: FakeRunner
+    runner: Any
     clock: FakeClock
     escalator: RecordingEscalator
     candidates: dict[str, EvalConfig]
+    reader: FakeTaskReader
+    plans: FakePlanReader
     host: list[PsiSample] = field(default_factory=list)
     isolation: list[bool] = field(default_factory=list)
 
     def events_of(self, event_type: EventType) -> list[dict]:
         """Every *event_type* row on the db, across runs, oldest first."""
         return self.events.fetch_events_by_type_all_runs(event_type)
+
+
+INCUMBENT_IMPLEMENTER = 'implementer-opus-xhigh-control'
+"""The default ``shadow_eval.consequence_implementer``, which ``default_candidates`` resolves."""
+
+
+def incumbent_implementer_config() -> EvalConfig:
+    [incumbent] = [c for c in NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS if c.name == INCUMBENT_IMPLEMENTER]
+    return incumbent
 
 
 def default_candidates() -> dict[str, EvalConfig]:
@@ -242,8 +387,15 @@ def default_candidates() -> dict[str, EvalConfig]:
             metered_native_config(),
             glm_subscription_config(),
             minimax_metered_config(),
+            architect_role_config(),
+            incumbent_implementer_config(),
         )
     }
+
+
+def _rig_at_list(cells: Sequence[ShadowCell]) -> BudgetSpend:
+    """The rig's default budget pricer: every counted cell at list dollars, as with no price sheet."""
+    return BudgetSpend.all_at_list(cells, 'coordinator rig: no price sheet')
 
 
 def build_coordinator(
@@ -253,13 +405,19 @@ def build_coordinator(
     config: ShadowEvalConfig | None = None,
     candidates: dict[str, EvalConfig] | None = None,
     resolve_candidate: Callable[[str], EvalConfig | None] | None = None,
-    runner: FakeRunner | None = None,
+    runner: ShadowRunner | None = None,
     clock: FakeClock | None = None,
     escalator: RecordingEscalator | None = None,
     store: RunStore | None = None,
     run_id: str = RUN_ID,
     psi_config: PsiAdmissionConfig | None = None,
     isolation_probe: Callable[[], bool] | None = None,
+    read_host_sample: Callable[[], PsiSample] | None = None,
+    reader: FakeTaskReader | None = None,
+    plan_reader: FakePlanReader | None = None,
+    steward: StewardShapeDeps | None = None,
+    budget_spend: BudgetPricer | None = None,
+    chatgpt_login: Callable[[], bool] | None = None,
 ) -> CoordinatorRig:
     db_path = tmp_path / 'runs.db'
     config = config or shadow_config()
@@ -267,6 +425,8 @@ def build_coordinator(
     runner = runner or FakeRunner(tmp_path / 'eval-worktrees')
     clock = clock or FakeClock()
     escalator = escalator or RecordingEscalator()
+    reader = reader or FakeTaskReader()
+    plan_reader = plan_reader or FakePlanReader()
     store = store or RunStore(db_path)
     events = EventStore(db_path, run_id)
     host = [calm_sample()]
@@ -279,9 +439,14 @@ def build_coordinator(
         escalate=escalator,
         clock=clock.now,
         isolation=isolation_probe or (lambda: isolation[0]),
-        read_host_sample=lambda: host[0],
+        read_host_sample=read_host_sample or (lambda: host[0]),
         psi_config=psi_config or PsiAdmissionConfig(),
         resolve_candidate=resolve_candidate or candidates.get,
+        read_task=reader,
+        read_production_plan=plan_reader,
+        budget_spend=budget_spend or _rig_at_list,
+        steward=steward,
+        chatgpt_login=chatgpt_login or (lambda: True),
     )
     coordinator = ShadowCoordinator(
         config, deps, project_id=PROJECT_ID, run_id=run_id, incumbents=INCUMBENTS,
@@ -296,6 +461,35 @@ def build_coordinator(
         clock=clock,
         escalator=escalator,
         candidates=candidates,
+        reader=reader,
+        plans=plan_reader,
         host=host,
         isolation=isolation,
+    )
+
+
+def restarted(
+    rig: CoordinatorRig,
+    tmp_path: Path,
+    costs: CostStore,
+    *,
+    run_id: str,
+    runner: ShadowRunner | None = None,
+    config: ShadowEvalConfig | None = None,
+) -> CoordinatorRig:
+    """A fresh coordinator over *rig*'s stores, clock, task and plan reads, as after a restart.
+
+    It gets a fresh runner, so a test sees what the new process prepares.
+    """
+    return build_coordinator(
+        tmp_path,
+        costs,
+        config=config or rig.config,
+        candidates=rig.candidates,
+        runner=runner,
+        clock=rig.clock,
+        store=rig.store,
+        run_id=run_id,
+        reader=rig.reader,
+        plan_reader=rig.plans,
     )

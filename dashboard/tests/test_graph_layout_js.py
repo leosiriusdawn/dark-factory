@@ -6,7 +6,9 @@ plain-JS redux module, and the same glob runs the jsdom render suite
 (dom_harness.test.mjs, jsx_render.test.mjs), which renders the real .jsx tabs.
 This wrapper subprocess-runs `node --test` over that directory, so the JS
 suite is surfaced as part of the normal pytest run (and therefore CI) instead
-of requiring a separate invocation.
+of requiring a separate invocation. The run is bounded by
+``_node_suite.SUITE_BOUNDS``: a deadline with a process-group kill, a per-file
+``--test-timeout``, a V8 heap cap and a per-process data limit.
 
 Hard-fails (does not skip) when node is missing: node v22.22.3 is a verified
 part of the host/CI toolchain, so an absent node indicates an environment
@@ -23,8 +25,12 @@ from __future__ import annotations
 
 import re
 import shutil
-import subprocess
 from pathlib import Path
+
+import pytest
+from _node_suite import PYTEST_TIMEOUT_S, run_node_tests
+
+pytestmark = pytest.mark.large
 
 # node's TAP reporter emits a `# tests N` summary line. Matched against
 # stdout to confirm the suite actually executed tests — see the docstring
@@ -50,6 +56,7 @@ def _suite_files() -> list[str]:
     ]
 
 
+@pytest.mark.timeout(PYTEST_TIMEOUT_S, func_only=True)
 def test_graph_layout_js_suite_passes() -> None:
     """Run `node --test` over dashboard/tests/js/ and assert a clean exit.
 
@@ -69,34 +76,25 @@ def test_graph_layout_js_suite_passes() -> None:
     files = _suite_files()
     assert files, f'no {_JS_TESTS_GLOB} under {_JS_TESTS_DIR}'
 
-    result = subprocess.run(
-        [node, '--test', *files],
-        capture_output=True,
-        text=True,
-        cwd=str(_JS_TESTS_DIR.parent),
-    )
+    run = run_node_tests(node, files, cwd=_JS_TESTS_DIR.parent)
 
-    assert result.returncode == 0, (
-        f'node --test {_JS_TESTS_GLOB} exited {result.returncode}\n'
-        f'--- stdout ---\n{result.stdout}\n'
-        f'--- stderr ---\n{result.stderr}'
-    )
+    assert not run.timed_out and run.returncode == 0, f'{_JS_TESTS_GLOB}: {run.report()}'
 
     # A zero-match glob (e.g. from a rename to .test.js, a moved js/ dir, or a
     # path-resolution change) makes `node --test` run zero tests and still
     # exit 0 — verified empirically: `# tests 0` / returncode 0. Without this
     # check, that failure mode would pass silently forever. Require at least
     # one test to actually have run.
-    tests_summary = _TESTS_SUMMARY_RE.search(result.stdout)
+    tests_summary = _TESTS_SUMMARY_RE.search(run.stdout)
     assert tests_summary is not None, (
         f"could not find a '# tests N' summary line in node --test output — "
         f'unable to confirm the suite actually ran\n'
-        f'--- stdout ---\n{result.stdout}'
+        f'--- stdout ---\n{run.stdout}'
     )
     tests_run = int(tests_summary.group(1))
     assert tests_run > 0, (
         f'node --test {_JS_TESTS_GLOB} exited 0 but reported 0 tests — the '
         f'glob likely matched no test files, which would silently drop all '
         f'JS layout coverage from CI\n'
-        f'--- stdout ---\n{result.stdout}'
+        f'--- stdout ---\n{run.stdout}'
     )

@@ -1,59 +1,47 @@
-"""Stage 2: Task-Knowledge Sync — reconcile task state against memory state.
-Stage 3: Cross-System Integrity Check — read-only verification."""
+"""Stage 2: Task-Knowledge Sync — reconcile task state against memory state."""
 
 from __future__ import annotations
 
 import asyncio
 import heapq
 import itertools
-import json
 import logging
-import sys
 from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
-    from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.services.memory_service import MemoryService
 
+from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
+from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 
-from fused_memory.backends.task_backend_errors import (
-    DuplicateCandidateKeyError,
-    LeakedEnvelopeMarkupError,
-)
 from fused_memory.middleware.task_creation_journal import read_run_creation_outcomes
-from fused_memory.middleware.task_interceptor import TERMINAL_STATUSES
 from fused_memory.models.reconciliation import (
     ReconciliationEvent,
     StageId,
     StageReport,
     Watermark,
 )
-from fused_memory.models.scope import ProjectRoot, ProjectScope, resolve_main_checkout
+from fused_memory.models.scope import ProjectRoot, ProjectScope
+from fused_memory.recon_state.recon_pool_map import (
+    STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
+)
 from fused_memory.reconciliation.blocked_gate_audit_section import (
     render_blocked_gate_audit_section,
 )
 from fused_memory.reconciliation.capped_task_list import render_capped_task_list
-from fused_memory.reconciliation.citation_verifier import STAGE_STAT_PREFIX
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE2_DISALLOWED,
-    STAGE3_DISALLOWED,
-    STAGE3_REPORT_SCHEMA,
 )
-from fused_memory.reconciliation.cross_run_citation_scan import scan_cross_run_citations
-from fused_memory.reconciliation.dangling_citation import build_dangling_citation_finding
 from fused_memory.reconciliation.flag_dedup import (
-    _content_fingerprint,
-    _normalize_content_description,
     acknowledge_resolved_flags,
+)
+from fused_memory.reconciliation.flag_identity import (
     compute_flag_signature,
-    filter_blocked_snapshot_findings,
-    filter_contamination_ceiling_findings,
-    filter_false_phantom_task_creation_flags,
-    filter_snapshot_stat_edge_findings,
+    content_fingerprint,
+    normalize_description,
 )
 from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_MARKER_KIND
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
@@ -66,67 +54,47 @@ from fused_memory.reconciliation.mem0_tombstone import (
     is_protected_mirror_record,
     record_mem0_deletion_tombstones,
 )
-from fused_memory.reconciliation.policies import is_snapshot_write_blocked
+from fused_memory.reconciliation.policies.briefing_refresh import run_briefing_refresh
 from fused_memory.reconciliation.prompts import (
-    _STAGE2_PROJECT_ID_GUIDELINE,
-    _STAGE3_PROJECT_ID_GUIDELINE,
     FLAG_FOR_STAGE2_MARKER_KIND,
+    PROJECT_ID_GUIDELINE,
 )
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.recon_pool_map import (
-    STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
-)
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
 )
-from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
-from fused_memory.reconciliation.standing_decision_constants import (
-    EXPIRY_REASON_GROWTH,
-    STATE_ACTIVE,
+from fused_memory.reconciliation.stage_report_format import (
+    format_flagged_items,
+    format_stage_report,
 )
-from fused_memory.reconciliation.standing_decision_writer import (
-    expire_entity_standing_decision,
+from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
+from fused_memory.reconciliation.standing_decision_growth_sweep import (
+    ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY,
+    ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY,
+    maybe_escalate_growth_sweep_failures,
+    sweep_entity_standing_decision_growth,
 )
 from fused_memory.reconciliation.summary_pool import (
     trailing_incomplete_agent_run_ids,
     write_cycle_summary,
 )
-from fused_memory.reconciliation.task_count_snapshot_cadence import (
-    SNAPSHOT_PRUNE_ENUMERATED_STAT_KEY,
-    SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY,
-    SNAPSHOT_PRUNE_TRUNCATED_STAT_KEY,
-    SNAPSHOT_PRUNED_STAT_KEY,
-    SNAPSHOT_WRITTEN_STAT_KEY,
-    TASK_COUNT_SNAPSHOT_CATEGORY,
-    TASK_COUNT_SNAPSHOT_KIND,
-    build_task_count_snapshot_content,
-    build_task_count_snapshot_unavailable_content,
-)
 from fused_memory.reconciliation.task_filter import (
     FilteredTaskTree,
-    detect_task_dump_contamination,
     filter_task_tree,
     format_task_list,
     id_key,
     render_active_section,
     render_retained_done_tasks,
     select_done_since_boundary,
+    status_rank,
+    tree_unavailable_notice,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.utils.async_utils import gather_collect
 
-try:
-    from escalation.models import Escalation  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - escalation package is optional
-    Escalation = None  # type: ignore[assignment,misc]
-
 logger = logging.getLogger(__name__)
 
-
-# Projects allowed to use the briefing-refresh hook.  This is a reify-specific
-# feature; gating on project_id prevents accidental triggering by other projects
-# that happen to have the same file layout.  Extend when needed.
-_BRIEFING_REFRESH_PROJECT_ALLOWLIST: frozenset[str] = frozenset({'reify'})
 
 # Persistence-threshold constant for FIX D (stale-flag escalation guard).
 # A flag that has survived this many Stage 2 cycles without being deleted is
@@ -222,7 +190,7 @@ async def _acknowledge_resolved_stage1_markers(
     project_id: str,
     run_id: str,
     flag_deleted_records: object,
-    rendered_flags: object,
+    rendered_flags: Sequence[dict],
 ) -> int:
     """Best-effort: tag Channel-1 ``stage1_flag_marker``(s) for flags Stage 2 resolved.
 
@@ -241,9 +209,9 @@ async def _acknowledge_resolved_stage1_markers(
     (no ``rendered_flags`` entry with that ``flag_id``, or a match missing
     ``task_id``/``flag_type``) are skipped.
 
-    Best-effort and non-raising: a malformed/absent *flag_deleted_records* or
-    *rendered_flags* (not a non-empty list) short-circuits to ``0`` with no
-    I/O; any exception raised while acknowledging is caught and logged at
+    Best-effort and non-raising: a malformed/absent *flag_deleted_records*
+    (not a non-empty list) or an empty *rendered_flags* short-circuits to
+    ``0`` with no I/O; any exception raised while acknowledging is caught and logged at
     WARNING, returning ``0``.
 
     Args:
@@ -252,14 +220,16 @@ async def _acknowledge_resolved_stage1_markers(
         run_id: Current reconciliation run identifier.
         flag_deleted_records: ``report.stats['flag_deleted_records']`` from
             this Stage 2 run.
-        rendered_flags: The ``combined_flags`` Stage 2 rendered this run.
+        rendered_flags: The ``combined_flags`` Stage 2 rendered this run, as
+            any sequence (the payload carry is a tuple); entries that are not
+            dicts carrying a ``flag_id`` are skipped.
 
     Returns:
         Count of Channel-1 markers acknowledged (0 on no-op/failure).
     """
     if not isinstance(flag_deleted_records, list) or not flag_deleted_records:
         return 0
-    if not isinstance(rendered_flags, list) or not rendered_flags:
+    if not rendered_flags:
         return 0
 
     by_flag_id = {
@@ -472,7 +442,7 @@ async def _query_stage2_flags(
         The partition check requires ``metadata.run_id`` to be **truthy**
         before comparing — an empty-string ``run_id`` is treated as absent and
         placed in the stale partition even when ``current_run_id`` is also
-        empty.  This prevents a falsy ``_current_run_id`` from silently
+        empty.  This prevents a falsy current run id from silently
         classifying all empty-string markers as "current".
 
     .. warning::
@@ -667,7 +637,7 @@ def _query_recon_report_findings(
     Dropping rather than merely deprioritising is load-bearing:
     ``assemble_payload``'s poll loop dedups FIRST-WINS on signature/content
     fingerprint, so a superseded finding appearing earlier in this run-scoped
-    list would SHADOW its own replacement; and ``_format_flagged`` truncates
+    list would SHADOW its own replacement; and ``format_flagged_items`` truncates
     the TAIL at a fixed char budget, so a retained-but-dead row can also push
     the live one off the end.
 
@@ -786,20 +756,6 @@ async def write_stage2_cycle_summary(
         remediation=remediation,
     )
 
-
-# Audit tag for _write_task_count_snapshot's deterministic write (task 2325)
-# — makes the Mem0 task_count_snapshot write structural (a plain Python
-# add_memory call at the end of run()) instead of depending on the Stage-2
-# LLM remembering the memory-stored Snapshot Discipline norm. Mirrors
-# write_cycle_summary's internal-service idiom (task 2229).
-_TASK_COUNT_SNAPSHOT_WRITE_SOURCE = 'stage2_task_count_snapshot_write'
-
-# Audit tag for _prune_task_count_snapshots's prune-before-write delete pass
-# (task 2429) — makes the recurring task_count_snapshot near-duplicate
-# accumulation self-correcting: every kind='task_count_snapshot' Mem0 record
-# is deleted immediately before _write_task_count_snapshot's add_memory call,
-# so at most one canonical snapshot survives per project per cycle.
-_TASK_COUNT_SNAPSHOT_PRUNE_SOURCE = 'stage2_task_count_snapshot_prune'
 
 # Age-based GC for the stage2_persistence_marker Channel-3 persistence-counter
 # family (task 2095), mirroring the stage1_flag_marker age-GC above (task 1944).
@@ -954,7 +910,7 @@ _FLAG_FOR_STAGE2_ENUM_FILTERS: dict = {'flag_for_stage2': True}
 # the string 'true'. The GC filter above is type-EXACT (boolean True only),
 # because Qdrant payload filters are type-sensitive. Nothing at the
 # add_memory write boundary normalizes this key's type (it is an LLM
-# tool-call argument, and only ``_normalize_task_id_metadata`` runs
+# tool-call argument, and only ``memory_metadata_policy.py::normalize_task_id_metadata`` runs
 # server-side) — so a producer writing the string 'true' instead of the
 # boolean is not structurally prevented. Such a marker would be rendered
 # and consumed normally by _query_stage2_flags but INVISIBLE to the GC
@@ -963,49 +919,6 @@ _FLAG_FOR_STAGE2_ENUM_FILTERS: dict = {'flag_for_stage2': True}
 # log loudly rather than let it grow unbounded and silent.
 _FLAG_FOR_STAGE2_STRING_VARIANT_FILTERS: dict = {'flag_for_stage2': 'true'}
 
-# --- Entity-standing-decision growth-freshness sweep (task 2899 ζ) -----------
-# PRD plans/stage1-entity-standing-decision-prd.md §Staleness: a standing
-# decision's decision-time edge-count snapshot (``edge_count_at_decision``) is
-# corroborated against the LIVE graph at each Stage-2 tail. An ACTIVE row is
-# flipped to expired/growth when the entity has grown materially since the
-# decision:
-#     live > edge_count_at_decision * FACTOR
-#     OR live >= edge_count_at_decision + ABS_DELTA
-# (whichever trips first). The two-armed rule keeps a small entity from expiring
-# on a single-edge wobble (the ABS_DELTA floor) while still catching proportional
-# growth on a large entity (the FACTOR). These are the PRD contract defaults; each
-# is overridable PER RECORD via optional payload keys ``growth_factor`` /
-# ``growth_abs_delta`` (α's row-schema override path) — a local sweep constant
-# mirrors the file's existing convention (STAGE1_FLAG_MARKER_MEM0_MAX_AGE_DAYS).
-STANDING_DECISION_GROWTH_FACTOR: float = 1.25
-STANDING_DECISION_GROWTH_ABS_DELTA: int = 15
-
-# Per-cycle Stage-2 stats recorded by the growth sweep (explicit-zero, like the
-# marker-sweep stats): whether >=1 active row could not be verified this cycle
-# (fail-safe: the row is left ACTIVE) and how many rows were flipped to
-# expired/growth.
-ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY = (
-    'entity_standing_decision_growth_sweep_failed'
-)
-ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY = (
-    'entity_standing_decision_growth_expired'
-)
-
-# Consecutive-failure streak (in full+completed cycles) at which the growth
-# sweep files a recon escalation (INV-4). Mirrors the task-count-snapshot
-# miss-streak threshold; recomputed from the journal each cycle (no stored
-# counter), so any successful sweep resets it.
-GROWTH_SWEEP_FAILURE_STREAK_THRESHOLD: int = 3
-
-# Escalation category for the growth-sweep failure streak (INV-4). Free-form str
-# on ``Escalation.category``; kept distinct from the Stage-1/Stage-2 recon
-# categories (reconciliation_stale_human_operator / reconciliation_stale_flag /
-# recon_stale_task_count_snapshot) so it can be filtered independently.
-ENTITY_STANDING_DECISION_GROWTH_SWEEP_ESCALATION_CATEGORY = (
-    'reconciliation_growth_sweep_failure'
-)
-
-
 async def _resolve_terminal_task_ids(
     taskmaster,
     scope: ProjectScope,
@@ -1013,7 +926,7 @@ async def _resolve_terminal_task_ids(
 ) -> list[str]:
     """Resolve the terminal-status task ids for *scope* via ONE bulk status read.
 
-    Feeds :meth:`fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`'s
+    Feeds :meth:`fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`'s
     ``terminal_task_ids`` argument (task 2228 W5-κ). Replaces the per-marker
     ``taskmaster.get_task`` loop previously used by the now-deleted
     ``_sweep_terminal_task_flag_markers``: a single bulk
@@ -1048,11 +961,14 @@ async def _resolve_terminal_task_ids(
 
     try:
         statuses = await taskmaster.get_statuses(scope.project_root)
+        if not isinstance(statuses, dict):
+            raise TypeError(f'get_statuses returned {type(statuses).__name__}, not dict')
         return sorted(str(tid) for tid, status in statuses.items() if status in TERMINAL_STATUSES)
-    except Exception:
+    except Exception as exc:
         logger.warning(
-            'reconciliation._resolve_terminal_task_ids: get_statuses failed for project_id=%s',
+            'reconciliation._resolve_terminal_task_ids: get_statuses failed for project_id=%s: %s',
             scope.project_id,
+            exc,
             extra={'project_id': scope.project_id, 'run_id': run_id},
         )
         return []
@@ -1072,7 +988,7 @@ async def _gc_recon_markers(
     Replaces three of the original four Mem0 sweeps — the now-deleted
     ``_sweep_stale_fixc_markers``, ``_sweep_stale_flag_markers``, and
     ``_sweep_terminal_task_flag_markers`` — with a single
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc` call
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc` call
     (task 2228 W5-κ): the ledger's ``expires_at < now`` clause replaces the
     age-based sweeps and the fixc residue delete, and its
     ``record_kind IN MARKER_KINDS AND task_id IN terminal_task_ids`` clause
@@ -1092,7 +1008,7 @@ async def _gc_recon_markers(
 
     **Bounding (task 2228 W5-κ amendment)**: before being forwarded to
     ``gc()``, a non-empty ``terminal_task_ids`` is intersected with
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.marker_task_ids`
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.marker_task_ids`
     — the set of task ids that actually have a marker row in the ledger right
     now. A terminal id with no marker row can never match ``gc()``'s
     ``task_id IN (...)`` clause, so dropping it keeps the DELETE's
@@ -1112,12 +1028,12 @@ async def _gc_recon_markers(
     ``'12,15'``) never matches even when every cited task is terminal. This is
     an intentional, fail-safe simplification: such markers are reaped via the
     ``expires_at`` TTL path instead of promptly on terminal transition. See
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc` for
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc` for
     the full rationale.
 
     Args:
         memory_service: Service that may expose a ``recon_ledger``
-            (:class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore`)
+            (:class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore`)
             attribute. Missing/``None`` => no-op (returns ``0``).
         taskmaster: Forwarded to :func:`_resolve_terminal_task_ids`. Falsy => no-op there.
         scope: ``ProjectScope`` supplying ``project_id`` (ledger scope) and
@@ -1358,7 +1274,7 @@ async def _sweep_stale_mem0_pool(
     required to cite a ``metadata.task_id`` that is confirmed TERMINAL before
     it may be retired, mirroring on the Mem0 side the ``task_id IN (...)``
     arm that
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`
     already applies to ledger rows. The semantics are AND, never OR: the gate
     is ADDITIONAL to — never an alternative to — the age cutoff and the two
     protected-record guards above.
@@ -2033,7 +1949,7 @@ async def _sweep_stale_mem0_flag_markers(
 
     Task 2406 retired the Mem0 ``stage1_flag_marker`` mirror write — markers
     now persist only to the ``recon_ledger`` SQLite table, reaped by
-    :func:`_gc_recon_markers` / :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`.
+    :func:`_gc_recon_markers` / :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`.
     Task 2228 W5-κ deleted the prior in-cycle Mem0 sweeps for this source
     (the old ``_sweep_stale_flag_markers`` and
     ``_sweep_terminal_task_flag_markers``) on the assumption that the ledger
@@ -2191,7 +2107,7 @@ async def _sweep_stale_mem0_flag_for_stage2_markers(
     written ONLY to Mem0 by the Stage-1 flag_dedup/LLM ``add_memory`` path
     (``metadata.flag_for_stage2=true``), with no code path that ever upserts
     a ``flag_for_stage2`` row into the ``recon_ledger`` SQLite table. This
-    means :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`
+    means :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`
     STRUCTURALLY cannot reap it — its ``record_kind IN (...)`` clause never
     matches — even though ``recon_self_model.MARKER_LIFECYCLE`` classifies
     ``flag_for_stage2`` as ``deleter=DELETER_GC`` (see that module for the
@@ -2414,776 +2330,6 @@ async def retire_flag_markers_for_terminal_task(
         log_name='retire_flag_markers_for_terminal_task',
         now=now,
     )
-
-
-async def _sweep_entity_standing_decision_growth(
-    memory_service,
-    project_id: str,
-    run_id: str,
-) -> dict:
-    """Corroborate each ACTIVE entity_standing_decision against the live graph (ζ).
-
-    The growth-freshness sweep (task 2899), a sibling of the Stage-2-tail marker
-    sweeps. For each ACTIVE ``entity_standing_decision`` row it fetches the
-    entity's LIVE edge count via graphiti and EXPIRES the row (reason='growth',
-    through the single-source :func:`expire_entity_standing_decision` flip helper)
-    when the entity has grown materially past its decision-time snapshot:
-
-        live > edge_count_at_decision * factor
-        OR live >= edge_count_at_decision + abs_delta
-
-    ``factor`` / ``abs_delta`` default to :data:`STANDING_DECISION_GROWTH_FACTOR`
-    / :data:`STANDING_DECISION_GROWTH_ABS_DELTA` and are overridable per row via
-    optional payload keys ``growth_factor`` / ``growth_abs_delta`` (a non-numeric
-    override is ignored in favour of the default).
-
-    **Fail-safe (never raises):**
-
-    * Unwired ledger (``memory_service.recon_ledger`` is ``None``) ⇒
-      ``{'checked': 0, 'expired': 0, 'failed': False}`` — the sweep did not run,
-      which is NOT a failure (mirrors the writer's ledger-None convention).
-    * A failure LISTING the active rows ⇒ ``failed=True`` (nothing checked).
-    * A per-row error (unparseable/incomplete payload, live-edge fetch failure,
-      or flip failure) ⇒ that row is LEFT ACTIVE (TTL-bounded; re-verified next
-      cycle) and ``failed=True``; the sweep continues to the next row. Leaving a
-      row active on unverified information is strictly safer than expiring it —
-      the marker sweeps' uncertain⇒keep direction.
-
-    ``failed=True`` is the signal the Stage-2 tail feeds to the consecutive-
-    failure streak escalation (:func:`_maybe_escalate_growth_sweep_failures`).
-
-    Returns ``{'checked': int, 'expired': int, 'failed': bool}``.
-    """
-    ledger = getattr(memory_service, 'recon_ledger', None)
-    if ledger is None:
-        return {'checked': 0, 'expired': 0, 'failed': False}
-
-    log_extra = {'project_id': project_id, 'run_id': run_id}
-    try:
-        rows = await ledger.list_entity_standing_decisions(project_id, state=STATE_ACTIVE)
-    except Exception:
-        logger.warning(
-            '_sweep_entity_standing_decision_growth: listing active standing '
-            'decisions failed for project_id=%s (sweep did not run)',
-            project_id, extra=log_extra, exc_info=True,
-        )
-        return {'checked': 0, 'expired': 0, 'failed': True}
-
-    checked = 0
-    expired = 0
-    failed = False
-    for row in rows:
-        checked += 1
-
-        # Reconstruct the decision-time snapshot + optional per-record overrides.
-        try:
-            payload = json.loads(row.payload_json)
-            decision_count = payload['edge_count_at_decision']
-        except Exception:
-            failed = True
-            logger.warning(
-                '_sweep_entity_standing_decision_growth: unreadable payload/snapshot '
-                'for entity_uuid=%s project_id=%s (left active)',
-                row.entity_uuid, project_id, extra=log_extra, exc_info=True,
-            )
-            continue
-        if not isinstance(decision_count, (int, float)):
-            failed = True
-            logger.warning(
-                '_sweep_entity_standing_decision_growth: non-numeric '
-                'edge_count_at_decision=%r for entity_uuid=%s project_id=%s (left active)',
-                decision_count, row.entity_uuid, project_id, extra=log_extra,
-            )
-            continue
-        factor = payload.get('growth_factor')
-        if not isinstance(factor, (int, float)):
-            factor = STANDING_DECISION_GROWTH_FACTOR
-        abs_delta = payload.get('growth_abs_delta')
-        if not isinstance(abs_delta, (int, float)):
-            abs_delta = STANDING_DECISION_GROWTH_ABS_DELTA
-
-        # Sample the live edge count — a fetch failure leaves the row ACTIVE.
-        try:
-            edges = await memory_service.graphiti.get_valid_edges_for_node(
-                row.entity_uuid, group_id=project_id
-            )
-            live = len(edges)
-        except Exception:
-            failed = True
-            logger.warning(
-                '_sweep_entity_standing_decision_growth: live edge fetch failed for '
-                'entity_uuid=%s project_id=%s (left active, TTL-bounded)',
-                row.entity_uuid, project_id, extra=log_extra, exc_info=True,
-            )
-            continue
-
-        if live > decision_count * factor or live >= decision_count + abs_delta:
-            try:
-                await expire_entity_standing_decision(
-                    ledger, row, reason=EXPIRY_REASON_GROWTH
-                )
-                expired += 1
-            except Exception:
-                failed = True
-                logger.warning(
-                    '_sweep_entity_standing_decision_growth: flip to expired/growth '
-                    'failed for entity_uuid=%s project_id=%s (left active)',
-                    row.entity_uuid, project_id, extra=log_extra, exc_info=True,
-                )
-
-    return {'checked': checked, 'expired': expired, 'failed': failed}
-
-
-# ── Growth-sweep failure-streak escalation (task 2899 ζ, INV-4) ──────────────
-# Pure helpers mirroring task_count_snapshot_cadence's streak-on-miss shape,
-# INVERTED to streak-on-failure: the counted flag is True=sweep-failed (a
-# Graphiti error left >=1 active row unverified this cycle), not False=miss. The
-# streak is recomputed from journalled prior-run stats each cycle (no persisted
-# counter), so any successful sweep resets it and it survives a restart.
-
-
-def _extract_growth_sweep_failed(stage_report: object) -> bool | None:
-    """Read the growth-sweep failed flag off a Stage-2 report.
-
-    Accepts a real ``StageReport`` (attribute access), a raw dict shape (a
-    journal-reconstructed report or test double), or ``None``.
-
-    Returns ``True`` when
-    ``stats[ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY] == 1``,
-    ``False`` when ``== 0``, and ``None`` when the report is ``None``, its
-    ``stats`` is absent, or the key itself is absent — "unknown", never
-    miscounted as a confirmed failure or a confirmed success.
-    """
-    if stage_report is None:
-        return None
-    if isinstance(stage_report, dict):
-        stats = stage_report.get('stats') or {}
-    else:
-        stats = getattr(stage_report, 'stats', None) or {}
-    value = stats.get(ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY)
-    if value == 1:
-        return True
-    if value == 0:
-        return False
-    return None
-
-
-def _compute_growth_sweep_failure_streak(recent_flags: list[bool | None]) -> int:
-    """Count the leading run of consecutive failures in *recent_flags*.
-
-    *recent_flags* is most-recent-first. Counts consecutive ``True`` entries
-    from the start, stopping at the first ``False`` (a successful sweep resets
-    the streak) or ``None`` (unknown — stop, fail-safe: an inconclusive cycle
-    must never be counted as either a failure or a reset).
-    """
-    streak = 0
-    for flag in recent_flags:
-        if flag is True:
-            streak += 1
-        else:
-            break
-    return streak
-
-
-def _evaluate_growth_sweep_escalation(
-    current_failed: bool | None,
-    prior_flags: list[bool | None],
-    *,
-    threshold: int = GROWTH_SWEEP_FAILURE_STREAK_THRESHOLD,
-) -> dict:
-    """Decide whether the current cycle's sweep failure should escalate.
-
-    Fail-safe short-circuit (checked before the streak is computed): when
-    *current_failed* is not ``True`` (i.e. ``False`` — the sweep succeeded this
-    cycle — or ``None`` — it did not run / was inconclusive) the streak is ``0``
-    and there is no escalation. Only a CONFIRMED current failure can trigger.
-
-    Otherwise the streak is ``_compute_growth_sweep_failure_streak(prior_flags)
-    + 1`` (the "+1" is the current confirmed failure) and ``escalate`` is
-    ``streak >= threshold``.
-
-    Returns ``{'streak': int, 'escalate': bool}``.
-    """
-    if current_failed is not True:
-        return {'streak': 0, 'escalate': False}
-    streak = _compute_growth_sweep_failure_streak(prior_flags) + 1
-    return {'streak': streak, 'escalate': streak >= threshold}
-
-
-async def _maybe_escalate_growth_sweep_failures(
-    escalation_queue,
-    journal,
-    project_id: str,
-    run_id: str,
-    current_failed: bool | None,
-    *,
-    threshold: int = GROWTH_SWEEP_FAILURE_STREAK_THRESHOLD,
-) -> bool:
-    """File a level-1 recon escalation on a sustained growth-sweep failure streak.
-
-    Mirrors ``stage1_stall_detector.maybe_escalate_stalled_tasks`` (a Stage may
-    file a recon escalation directly via ``self._escalation_queue``) and the
-    harness's ``_maybe_escalate_stale_task_count_snapshot`` journal-recompute:
-    the consecutive-failure streak is recomputed each cycle from
-    ``journal.get_recent_runs`` rather than a stored counter, so it resets on any
-    successful sweep and survives a restart with no new schema.
-
-    * Fail-safe short-circuit: only a CONFIRMED current failure
-      (*current_failed* is ``True``) is eligible — a successful or inconclusive
-      cycle returns ``False`` WITHOUT a journal read (cheap steady state).
-    * Prior runs are filtered to full-cycle COMPLETED runs only, EXCLUDING the
-      current *run_id* (a remediation/targeted or still-running run neither
-      counts toward nor resets the streak — matching the snapshot cadence).
-    * On reaching *threshold*, a single ``Escalation`` (level=1) is filed under
-      a STABLE per-project synthetic key ``recon-esd-growth-sweep:<project_id>``
-      and deduped via ``escalation_queue.has_open_l1`` so a persistent streak
-      folds into one open escalation rather than re-filing every cycle.
-
-    Fails open — never raises (the journal read is wrapped too), so a journal
-    hiccup never aborts the Stage-2 tail. Returns whether a NEW escalation was
-    filed. No-op (``False``) when the ``escalation`` package is unavailable or
-    *escalation_queue* is ``None``.
-    """
-    if Escalation is None or escalation_queue is None:
-        return False
-    if current_failed is not True:
-        return False
-    try:
-        recent = await journal.get_recent_runs(project_id, limit=max(20, threshold * 4))
-        prior_runs = [
-            r for r in recent
-            if getattr(r, 'id', None) != run_id
-            and str(getattr(r, 'run_type', '')) == 'full'
-            and str(getattr(r, 'status', '')) == 'completed'
-        ]
-        # Defensive re-sort most-recent-first: get_recent_runs already orders by
-        # started_at DESC, but _compute_growth_sweep_failure_streak depends on it.
-        prior_runs.sort(
-            key=lambda r: getattr(r, 'started_at', None) or datetime.min.replace(tzinfo=UTC),
-            reverse=True,
-        )
-        prior_flags: list[bool | None] = []
-        for r in prior_runs:
-            stage_reports = getattr(r, 'stage_reports', None)
-            report = stage_reports.get('task_knowledge_sync') if isinstance(stage_reports, dict) else None
-            prior_flags.append(_extract_growth_sweep_failed(report))
-
-        result = _evaluate_growth_sweep_escalation(current_failed, prior_flags, threshold=threshold)
-        if not result['escalate']:
-            return False
-
-        key = f'recon-esd-growth-sweep:{project_id}'
-        if escalation_queue.has_open_l1(key):
-            logger.info(
-                'reconciliation.growth_sweep_failure_escalation_suppressed: '
-                'project_id=%s already has an open level-1 escalation',
-                project_id, extra={'project_id': project_id, 'run_id': run_id},
-            )
-            return False
-
-        streak = result['streak']
-        esc = Escalation(
-            id=escalation_queue.make_id(key),
-            task_id=key,
-            agent_role='reconciliation-stage2',
-            severity='blocking',
-            category=ENTITY_STANDING_DECISION_GROWTH_SWEEP_ESCALATION_CATEGORY,
-            summary=(
-                f'entity_standing_decision growth sweep failed for {streak} '
-                f'consecutive full cycles (project {project_id})'
-            ),
-            detail=(
-                'The reconciliation Stage-2 entity_standing_decision '
-                'growth-freshness sweep left >=1 ACTIVE row unverified (a Graphiti '
-                f'error) for {streak} consecutive completed full reconciliation '
-                f'cycles for project {project_id!r} (latest run_id={run_id}). '
-                'Active standing decisions may be growing stale without '
-                'corroboration; investigate Graphiti reachability for this project.'
-            ),
-            level=1,
-        )
-        escalation_queue.submit(esc)
-        return True
-    except Exception as e:
-        logger.warning(
-            'reconciliation.growth_sweep_failure_escalation_failed',
-            extra={'project_id': project_id, 'run_id': run_id, 'error': str(e)},
-        )
-        return False
-
-
-async def _verify_task_count_snapshot_written(
-    memory_service,
-    project_id: str,
-    run_window_start: datetime | None,
-    *,
-    scroll_limit: int = 1000,
-) -> bool | None:
-    """Best-effort freshness check: was a task_count_snapshot written this run window?
-
-    Enumerates existing ``kind='task_count_snapshot'`` Mem0 records via
-    ``get_memories_by_metadata`` (deterministic Qdrant scroll, NOT semantic
-    search) and checks whether any record's ``created_at`` falls within the
-    current run window via :func:`_marker_is_within_run_window`.
-
-    The existing snapshot write does not reliably carry ``metadata.run_id``,
-    so this checks the write's *timestamp* against the run window rather than
-    matching on run_id (which would read 0 forever).
-
-    Follows this module's never-raises, best-effort, WARNING-on-failure
-    contract, including the crucial distinction between a
-    CONFIRMED miss (``False``) and an inconclusive check (``None``).
-
-    Unlike that helper, this one passes an explicit ``limit`` (mirroring
-    :func:`_sweep_stale_persistence_markers`'s ``scroll_limit`` idiom —
-    task_count_snapshot has no GC or pool-cap, so its record count grows
-    unbounded over cycles) and treats a
-    saturated page as INCONCLUSIVE rather than a confirmed miss: Qdrant's
-    scroll orders by point id, not ``created_at``, so once matches exceed
-    *scroll_limit* the freshest record can fall outside the returned page —
-    misreading that as a confirmed miss would eventually fire a false
-    stale-snapshot escalation even though a fresh snapshot exists. A ``True``
-    result is unaffected by truncation: finding a match anywhere in a
-    (possibly partial) page is still real evidence of a fresh write.
-
-    Args:
-        memory_service: Service with ``get_memories_by_metadata``.
-        project_id: Project scope for the query.
-        run_window_start: Start of the current run window, or ``None`` when
-            unknown.
-        scroll_limit: Max records to enumerate in one scroll (default 1000,
-            matching the sibling GC helpers in this module).
-
-    Returns:
-        ``True`` when a record's ``created_at`` falls within the run window
-        (confirmed fresh). ``False`` when the query succeeded, the page was
-        NOT saturated (fewer than *scroll_limit* records), and no record
-        falls within the window (confirmed miss). ``None`` when
-        *run_window_start* is ``None`` (window unknown), the query itself
-        raised (transient failure), or no match was found in a saturated
-        (possibly-truncated) page — "unknown", never miscounted as a
-        confirmed miss.
-    """
-    if run_window_start is None:
-        return None
-    try:
-        members = await memory_service.get_memories_by_metadata(
-            project_id=project_id,
-            filters={'kind': TASK_COUNT_SNAPSHOT_KIND},
-            limit=scroll_limit,
-        )
-    except Exception:
-        logger.warning(
-            'reconciliation._verify_task_count_snapshot_written: '
-            'get_memories_by_metadata failed for project_id=%s; absence NOT '
-            'confirmed (transient failure, not treated as a miss)',
-            project_id,
-            extra={'project_id': project_id},
-        )
-        return None
-    found = any(
-        _marker_is_within_run_window(member.get('created_at'), run_window_start)
-        for member in members
-    )
-    if found:
-        return True
-    if len(members) >= scroll_limit:
-        logger.warning(
-            'reconciliation._verify_task_count_snapshot_written: enumerated '
-            '%d of scroll_limit=%d task_count_snapshot records with none in '
-            'the current run window — Qdrant scroll is point-id ordered, NOT '
-            'created_at ordered, so a truncated page may exclude the '
-            'freshest record; treating as unknown rather than a confirmed '
-            'miss. Re-run with a higher scroll_limit.',
-            len(members), scroll_limit,
-            extra={'project_id': project_id},
-        )
-        return None
-    return False
-
-
-async def _prune_task_count_snapshots(
-    memory_service,
-    project_id: str,
-    run_id: str,
-    *,
-    scroll_limit: int = 1000,
-    stats: dict | None = None,
-) -> int:
-    """Delete every existing ``kind='task_count_snapshot'`` Mem0 record (task 2429).
-
-    Called by :func:`_write_task_count_snapshot` immediately before its
-    ``add_memory`` call, so the net effect of one cycle is exactly one
-    canonical snapshot surviving per project — self-correcting the
-    near-duplicate accumulation that manual/LLM-driven cleanups failed to
-    keep pruned.
-
-    Enumerates deterministically via ``memory_service.get_memories_by_metadata``
-    (Qdrant payload-filter scroll) — NEVER semantic search, which silently
-    drops low-similarity rows and is unsuitable for exhaustive GC. Unlike
-    :func:`_sweep_stale_persistence_markers`, this applies NO age cutoff:
-    every enumerated ``kind='task_count_snapshot'`` match is deleted —
-    including LLM-authored duplicates — so the caller's subsequent
-    ``add_memory`` leaves exactly one canonical snapshot.
-
-    Multi-cycle convergence on a large backlog (task 2429 review): when the
-    existing backlog exceeds *scroll_limit* records — precisely the
-    accumulation this change targets — only the first *scroll_limit*
-    matches are pruned in a given cycle (see the saturation WARNING
-    below); the remainder drains at up to *scroll_limit* per subsequent
-    cycle rather than being fully pruned in one run. This is an accepted
-    trade-off, not a bug: it is loudly logged (no silent truncation) and
-    strictly improves on the unbounded pre-2429 accumulation either way.
-
-    Best-effort and never raises: an enumeration failure or a per-item
-    delete failure degrades to a WARNING log and is excluded from the
-    returned count, rather than aborting the caller's write.
-
-    Args:
-        memory_service: Service with ``get_memories_by_metadata`` and
-            ``delete_memory``.
-        project_id: Project scope for enumeration and delete calls.
-        run_id: Current reconciliation run identifier used as ``causation_id``
-            in the audit journal.
-        scroll_limit: Max records to enumerate in one scroll (default 1000).
-        stats: Optional dict to populate with this cycle's runtime-observability
-            counts — see ``task_count_snapshot_cadence.SNAPSHOT_PRUNE_ENUMERATED_STAT_KEY``
-            / ``SNAPSHOT_PRUNED_STAT_KEY`` / ``SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY``
-            / ``SNAPSHOT_PRUNE_TRUNCATED_STAT_KEY`` (task 2646; the last one
-            added in the amendment round). Left untouched when ``None`` (the
-            default).
-
-    Returns:
-        Number of memories successfully deleted (0 if nothing matched, or
-        on enumeration failure).
-    """
-    enumeration_ok = True
-    try:
-        members = await memory_service.get_memories_by_metadata(
-            project_id=project_id,
-            filters={'kind': TASK_COUNT_SNAPSHOT_KIND},
-            limit=scroll_limit,
-        )
-    except Exception:
-        logger.warning(
-            'reconciliation._prune_task_count_snapshots: '
-            'get_memories_by_metadata failed for project_id=%s; skipping prune',
-            project_id,
-            extra={'project_id': project_id, 'run_id': run_id},
-        )
-        enumeration_ok = False
-        members = []
-
-    # Silent-empty enumeration guard (task 2655, 5th recorded recurrence).
-    # Mem0Backend.scroll_by_metadata swallows TimeoutError and returns []
-    # (mem0_client.py:392-407), while its sibling count_by_metadata lets
-    # timeouts propagate (mem0_client.py:296-339) -- so an empty,
-    # NON-exceptional scroll page is ambiguous: it could be a genuine empty
-    # pool, or a swallowed Qdrant read timeout that would otherwise let the
-    # caller's canonical write proceed without ever pruning the prior
-    # snapshot(s), growing the byte-identical duplicate pile. Cross-check
-    # via count_memories_by_metadata, which propagates timeouts: a raised
-    # cross-check, or a confirmed count > 0, is the swallowed-timeout
-    # fingerprint. Only runs on an empty scroll -- a non-empty page skips
-    # the extra count call entirely. Best-effort: never raises.
-    #
-    # Benign false-positive note (reviewer finding, amendment round): the
-    # fingerprint assumes scroll and count agree for committed records. If a
-    # task_count_snapshot was authored earlier in this SAME cycle by the
-    # still-live Stage-2 LLM path (see the duplicate-write note in run()) and
-    # Qdrant's scroll vs. count views momentarily disagree under eventual
-    # consistency, this guard can flip enumeration_ok to 0 against an
-    # otherwise healthy pool. That is an accepted, self-correcting trigger --
-    # it costs one skipped write, recovered next cycle -- so not every
-    # enumeration_ok == 0 log below is a confirmed Qdrant timeout.
-    if enumeration_ok and not members:
-        try:
-            snapshot_count = await memory_service.count_memories_by_metadata(
-                project_id=project_id,
-                filters={'kind': TASK_COUNT_SNAPSHOT_KIND},
-            )
-            enumeration_confirmed_empty = snapshot_count <= 0
-        except Exception:
-            logger.warning(
-                'reconciliation._prune_task_count_snapshots: '
-                'count_memories_by_metadata cross-check failed for project_id=%s '
-                'after an empty scroll; treating enumeration as not-ok rather '
-                'than a confirmed empty pool (possible swallowed Qdrant read '
-                'timeout, task 2655)',
-                project_id,
-                extra={'project_id': project_id, 'run_id': run_id},
-            )
-            enumeration_ok = False
-        else:
-            if not enumeration_confirmed_empty:
-                logger.warning(
-                    'reconciliation._prune_task_count_snapshots: '
-                    'get_memories_by_metadata scroll returned 0 task_count_snapshot '
-                    'records for project_id=%s but count_memories_by_metadata '
-                    'reports %d existing -- swallowed Qdrant read timeout '
-                    'fingerprint (task 2655); treating enumeration as not-ok '
-                    'rather than a genuine empty pool',
-                    project_id, snapshot_count,
-                    extra={'project_id': project_id, 'run_id': run_id},
-                )
-                enumeration_ok = False
-
-    if len(members) >= scroll_limit:
-        logger.warning(
-            'reconciliation._prune_task_count_snapshots: enumerated %d of scroll_limit=%d '
-            'task_count_snapshot records — scroll cap reached; older stale snapshots may '
-            'remain unpruned this cycle; re-run with a higher scroll_limit.',
-            len(members), scroll_limit,
-            extra={'project_id': project_id, 'run_id': run_id},
-        )
-
-    ids = [member['id'] for member in members if member.get('id')]
-
-    success_count = 0
-    if ids:
-        # Two-tier check via gather_collect (fused_memory.utils.async_utils).
-        # Pass 1 (inside gather_collect): re-raises structured-cancellation
-        # signals — this preserves the structured-cancellation contract and
-        # prevents this delete pass from silently converting a shutdown
-        # signal into an under-counted deletion tally.
-        # Pass 2 (below): per-item degrade-to-warning on ordinary Exceptions.
-        results = await gather_collect(
-            memory_service.delete_memory(
-                memory_id=mid,
-                store='mem0',
-                project_id=project_id,
-                causation_id=run_id,
-                _source=_TASK_COUNT_SNAPSHOT_PRUNE_SOURCE,
-            )
-            for mid in ids
-        )
-
-        for mid, result in zip(ids, results, strict=True):
-            if isinstance(result, Exception):
-                logger.warning(
-                    'reconciliation._prune_task_count_snapshots: delete failed for memory_id=%s; not counted',
-                    mid,
-                    extra={'project_id': project_id, 'memory_id': mid, 'run_id': run_id},
-                )
-            else:
-                success_count += 1
-
-        if success_count:
-            logger.info(
-                'reconciliation._prune_task_count_snapshots: pruned %d stale task_count_snapshot '
-                'record(s) for project_id=%s prior to canonical write',
-                success_count, project_id,
-                extra={'project_id': project_id, 'run_id': run_id},
-            )
-
-    if stats is not None:
-        stats[SNAPSHOT_PRUNE_ENUMERATED_STAT_KEY] = len(members)
-        stats[SNAPSHOT_PRUNED_STAT_KEY] = success_count
-        stats[SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY] = 1 if enumeration_ok else 0
-        stats[SNAPSHOT_PRUNE_TRUNCATED_STAT_KEY] = 1 if len(members) >= scroll_limit else 0
-
-    return success_count
-
-
-async def _write_task_count_snapshot(
-    memory_service,
-    taskmaster,
-    project_root: str,
-    project_id: str,
-    run_id: str,
-    run_window_start: datetime | None,
-    *,
-    stats: dict | None = None,
-) -> bool | None:
-    """Deterministically write this cycle's task_count_snapshot Mem0 record.
-
-    Makes the Mem0 ``task_count_snapshot`` write structural (task 2325): a
-    plain Python ``add_memory`` call performed unconditionally at the end of
-    ``run()`` for non-blocked projects, rather than depending on the Stage-2
-    LLM remembering the memory-stored "Snapshot Discipline" norm.
-
-    Self-pruning (task 2429): immediately before ``add_memory``, calls
-    :func:`_prune_task_count_snapshots` to delete every existing
-    ``kind='task_count_snapshot'`` record for this project, so the net
-    effect of one cycle is at most ONE canonical snapshot surviving —
-    self-correcting the near-duplicate accumulation that manual/LLM-driven
-    cleanups repeatedly failed to keep pruned. The prune runs after the
-    ``taskmaster is None`` early-return and after ``content`` is derived, so
-    a skipped/failed fetch never deletes existing snapshots without a
-    replacement in hand; the prune helper is itself best-effort and never
-    raises, so a prune failure cannot abort this write.
-
-    Accepted zero-snapshot window (task 2429 review): if the prune
-    succeeds but the subsequent ``add_memory`` call itself then fails
-    (e.g. a transient mem0 outage), this cycle deletes the prior
-    snapshot(s) without landing a replacement, leaving zero
-    ``task_count_snapshot`` records until the next cycle's write
-    succeeds. This is an accepted, self-correcting trade-off rather than
-    an oversight: the alternative (write-then-prune-all-but-the-just-
-    written-id) avoids the window but must exclude the just-written id
-    under Qdrant scroll eventual-consistency, which is more complex and
-    race-prone for no material safety gain (see the task 2429 plan's
-    design decisions). The window is also no worse than today's
-    escalation path — a failed write already makes
-    ``_verify_task_count_snapshot_written`` return ``None``
-    (inconclusive) rather than a confirmed miss, so it cannot spuriously
-    grow the consecutive-miss streak that drives the stale-snapshot
-    escalation. Pinned by
-    ``test_add_memory_failure_after_successful_prune_returns_none``.
-
-    Enumeration-failure write-gate (task 2655; supersedes task 2646's note
-    that the write proceeds regardless of the prune's enumeration outcome):
-    if :func:`_prune_task_count_snapshots` reports
-    ``SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY == 0`` — including the silent-
-    empty-scroll case caught by its count cross-check — this function logs a
-    structured WARNING and returns ``None`` BEFORE calling ``add_memory``.
-    Writing a fresh snapshot when the prior one(s) could not be confirmed
-    enumerated/pruned is exactly what grows the byte-identical duplicate
-    pile (the recurring incident this task exists to fix); skipping is
-    self-correcting, since the next healthy cycle enumerates and prunes all
-    accumulated duplicates before writing one. Pinned by
-    ``TestWriteTaskCountSnapshotEnumerationGate``.
-
-    Counts are derived by self-fetching via ``taskmaster.get_tasks`` and
-    filtering with :func:`filter_task_tree` — mirroring
-    ``assemble_payload``'s own self-fetch fallback idiom — rather than
-    reusing any tree stashed by ``assemble_payload``, which can be
-    short-circuited or skipped and would then be stale.
-
-    Uses the internal ``memory_service.add_memory`` idiom directly, NOT the
-    MCP layer, so the ``ReconSnapshotWriteRejected`` temporal_facts guard
-    never applies here.
-
-    Best-effort: never raises. Returns ``True`` (wrote) or ``None``
-    (skipped — no taskmaster — or failed); NEVER ``False``, so a failed
-    best-effort write stays "inconclusive" for the caller rather than being
-    recorded as a confirmed miss (which would spuriously grow the
-    consecutive-miss streak that drives the stale-snapshot escalation).
-
-    Args:
-        memory_service: Service with ``add_memory``.
-        taskmaster: Service with ``get_tasks``, or ``None``.
-        project_root: Project root for the ``get_tasks`` call.
-        project_id: Project scope for the write.
-        run_id: Current reconciliation run identifier — both the write's
-            ``metadata.run_id`` and its ``causation_id``.
-        run_window_start: Start of the current run window, or ``None`` when
-            unknown — used only to derive the content's ``as_of`` date.
-        stats: Optional dict forwarded to ``_prune_task_count_snapshots`` to
-            populate with this cycle's prune runtime-observability counts
-            (task 2646). Populated only when the prune is actually reached —
-            left untouched if *taskmaster* is ``None`` or the fetch/filter
-            step fails before the prune call. Callers reading these keys
-            back out of ``report.stats`` MUST use ``.get(key, default)``
-            rather than direct indexing — see the "Conditional presence"
-            note on
-            ``task_count_snapshot_cadence.SNAPSHOT_PRUNE_TRUNCATED_STAT_KEY``
-            (amendment round, task 2646 review). Also read back internally
-            (task 2655) immediately after the prune call to decide the
-            enumeration-failure write-gate below — a throwaway local dict is
-            used for this when the caller passes ``None``, so the gate reads
-            correctly even when the caller doesn't want the stats.
-
-    Returns:
-        ``True`` on a successful write; ``None`` when *taskmaster* is
-        ``None``, the prune could not confirm a clean enumeration (task
-        2655 write-gate), or any step of the fetch/filter/write fails.
-    """
-    if taskmaster is None:
-        return None
-    try:
-        tasks_data = await taskmaster.get_tasks(project_root=project_root)
-        tree = filter_task_tree(tasks_data)
-        as_of = (
-            run_window_start.date().isoformat()
-            if isinstance(run_window_start, datetime)
-            else None
-        )
-        # Task 2738: SqliteTaskBackend.get_tasks auto-creates an empty
-        # tasks.db and returns {'tasks': []} for ANY project_root (never
-        # raising), so a zero-count tree at a non-git project_root (e.g. a
-        # project whose repo was deleted) is a false census, not a
-        # genuinely empty project -- indistinguishable from one at the data
-        # layer. Gate ONLY on total_count == 0 so the common non-empty path
-        # stays byte-identical and never pays the git-subprocess cost.
-        # Note: resolve_main_checkout raises ValueError for two distinct
-        # causes -- project_root not inside any git working tree, OR the
-        # `git` executable being missing from the host entirely (it wraps
-        # FileNotFoundError) -- and does not distinguish between them. On a
-        # host with no git binary, EVERY zero-count project would take this
-        # branch, including a genuinely empty git-backed one that would
-        # otherwise get its legitimate numeric "0 total" record. This repo's
-        # hosts always have git installed, so it is not a live bug here, and
-        # "unavailable" is the fail-safe direction if it ever were (loud
-        # sentinel over a silently-wrong zero census) -- but be aware the two
-        # causes are conflated should resolve_main_checkout ever need to
-        # expose them separately.
-        snapshot_unavailable = False
-        if tree.total_count == 0:
-            try:
-                resolve_main_checkout(project_root)
-            except ValueError:
-                snapshot_unavailable = True
-        if snapshot_unavailable:
-            content = build_task_count_snapshot_unavailable_content(
-                project_id, project_root, as_of=as_of,
-            )
-        else:
-            content = build_task_count_snapshot_content(
-                project_id,
-                total=tree.total_count,
-                done=tree.done_count,
-                cancelled=tree.cancelled_count,
-                active=len(tree.active_tasks),
-                other=tree.other_count,
-                highest_task_id=tree.max_task_id,
-                as_of=as_of,
-            )
-        # prune_stats is ALWAYS a real dict (never None) so the write-gate
-        # below can read SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY back
-        # regardless of whether the caller wanted the observability stats
-        # (task 2655). When the caller passed a real `stats` dict (e.g.
-        # run()'s report.stats), prune_stats IS that same object, so the
-        # four prune stats still surface there unchanged.
-        prune_stats = stats if stats is not None else {}
-        await _prune_task_count_snapshots(
-            memory_service, project_id, run_id, stats=prune_stats,
-        )
-        if prune_stats.get(SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY) == 0:
-            logger.warning(
-                'reconciliation._write_task_count_snapshot: '
-                'prune enumeration failed for project_id=%s run_id=%s; '
-                'skipping this cycle\'s snapshot write to avoid growing the '
-                'duplicate pile (task 2655) -- the next healthy cycle will '
-                'prune and write normally',
-                project_id, run_id,
-                extra={'project_id': project_id, 'run_id': run_id},
-            )
-            return None
-        metadata = {
-            'kind': TASK_COUNT_SNAPSHOT_KIND,
-            'stage': 'task_knowledge_sync',
-            'run_id': run_id,
-        }
-        if snapshot_unavailable:
-            metadata['snapshot_status'] = 'unavailable'
-        await memory_service.add_memory(
-            content=content,
-            category=TASK_COUNT_SNAPSHOT_CATEGORY,
-            project_id=project_id,
-            metadata=metadata,
-            causation_id=run_id,
-            _source=_TASK_COUNT_SNAPSHOT_WRITE_SOURCE,
-        )
-    except Exception:
-        logger.warning(
-            'reconciliation._write_task_count_snapshot: '
-            'deterministic write failed for project_id=%s run_id=%s',
-            project_id, run_id,
-            extra={'project_id': project_id, 'run_id': run_id},
-        )
-        return None
-    return True
 
 
 async def _track_flag_persistence(
@@ -3419,6 +2565,9 @@ class TaskKnowledgeSync(BaseStage):
         RequiredSection('### Live-Workflow Signals', '_build_live_workflow_section'),
     )
 
+    # FIX D's escalate_blocker is the one sanctioned escalation action in any stage.
+    CONNECTS_ESCALATION_SERVER = True
+
     # Remediation support — set by harness for second pass
     remediation_mode: bool = False
 
@@ -3440,67 +2589,6 @@ class TaskKnowledgeSync(BaseStage):
     # no-silent-caps principle.
     MAX_DONE_AUDIT_RENDERED: int = 60
 
-    # Current reconciliation run_id — set by run() so assemble_payload can use
-    # it for stale-flag persistence markers (FIX D).
-    # Sentinel None means run() has not yet been called; assemble_payload raises
-    # loudly in that case so test authors are reminded to set this attribute.
-    _current_run_id: str | None = None
-
-    # Start of the current run's window (journal started_at) — stashed by
-    # assemble_payload() (task-2047 Gap 2) so run() can forward it, after
-    # super().run() returns, to _write_task_count_snapshot's freshness check.
-    # Mirrors the _current_run_id stash pattern. Reset to None at the top of
-    # run() so a prior run's value can never leak into a cycle whose
-    # assemble_payload call is skipped or short-circuited.
-    _run_window_start: datetime | None = None
-
-    # Count of Stage 2 markers with absent/empty metadata.run_id that were routed
-    # to the stale_missing_run_id bucket in the current assemble_payload() call
-    # (task 1257).  Non-zero indicates Stage 1 producer drift from a PRIOR cycle —
-    # the LLM omitted the required run_id field.  Reset to 0 at the top of run()
-    # and injected into report.stats after super().run() returns (same per-run
-    # counter reset-then-inject pattern used throughout this class).
-    # Note (task-1369): same-cycle markers with absent run_id whose Mem0 created_at
-    # is within the current run window are rescued to partition.current by
-    # _query_stage2_flags and are NOT counted here.
-    _stale_missing_run_id_markers: int = 0
-
-    # Count of Stage 2 markers rescued to partition.current by the run-window guard
-    # in _query_stage2_flags (task 1369).  Non-zero indicates Stage 1 producer drift
-    # within the CURRENT cycle — the LLM omitted or mis-stamped metadata.run_id on a
-    # flag it wrote during this run.  The marker was still surfaced to the Stage 2 LLM
-    # (not swept), but the drift is recorded here for operator observability.  Reset
-    # to 0 at the top of run() and injected into report.stats after super().run()
-    # returns (same per-run counter reset-then-inject pattern used throughout this
-    # class).
-    _rescued_in_window_markers: int = 0
-
-    # Count of prior-run markers carried forward because their run's Stage 2
-    # agent did not complete (task 5984); same reset-then-inject pattern.
-    _markers_carried_forward: int = 0
-
-    # Count of systemic_pattern findings polled from the recon_report channel
-    # (task-1966) that were newly APPENDED to combined_flags in the current
-    # assemble_payload() call — i.e. survived compute_flag_signature dedup
-    # against the Mem0/Stage-1 channel.  A finding whose signature already
-    # exists in combined_flags is deduped and does NOT increment this counter.
-    # Reset to 0 at the top of run() and injected into
-    # report.stats['stage2_recon_report_systemic_polled'] after super().run()
-    # returns (same per-run counter reset-then-inject pattern used throughout
-    # this class).
-    _recon_report_systemic_polled: int = 0
-
-    # Combined Stage 2 flags (Stage 1 items + surviving Mem0 active-query flags)
-    # assembled by assemble_payload() during the current run (task-2029 scenario
-    # b).  Read via getattr(self, '_stage2_combined_flags', []) by the post-run
-    # guard flow to join report.stats['flag_deleted_records'] on flag_id and
-    # recover (task_id, flag_type) for Channel-1 tagging.  Reset to [] at the
-    # top of run() (amendment round 2, reviewer finding: robustness) so that a
-    # run whose assembly is skipped/short-circuited can never leave a PRIOR
-    # run's flags visible to the join — the getattr default only covers the
-    # never-set case, not the stale-from-a-prior-run case.
-    _stage2_combined_flags: list[dict] | None = None
-
     def get_system_prompt(self) -> str:
         return build_stage2_system_prompt(self.project_id)
 
@@ -3512,14 +2600,35 @@ class TaskKnowledgeSync(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
-        resume_session_id: str | None = None,
+        run: RunContext,
     ) -> StageReport:
-        """Capture run_id, run briefing-refresh hook, delegate to BaseStage.run(), then
-        apply the same-run Stage 1 human_operator_required dedup post-processor.
+        """Run the pre-agent briefing-refresh hook, then delegate to BaseStage.run().
 
-        Post-processing: after ``super().run()`` returns, any Stage 2 items whose
+        The run inputs are checked first, so a wrong context or watermark is
+        refused before the hook queues any task.
+        """
+        self._check_run_inputs(watermark, run)
+        await run_briefing_refresh(
+            self.taskmaster,
+            self.scope,
+            filtered_task_tree=self.filtered_task_tree,
+            run_id=run.run_id,
+        )
+        return await super().run(events, watermark, prior_reports, run)
+
+    async def after_report(
+        self,
+        report: StageReport,
+        payload: PayloadResult[tuple[dict[str, Any], ...]],
+        run: RunContext,
+        *,
+        events: Sequence[ReconciliationEvent],
+        prior_reports: Sequence[StageReport],
+    ) -> None:
+        """Apply the same-run Stage 1 human_operator_required dedup post-processor, then
+        the post-flight guards, cycle summary and sweeps.
+
+        Post-processing: after BaseStage.run's agent turn, any Stage 2 items whose
         ``(task_id, flag_type, resolution_status='human_operator_required')`` 3-tuple
         matches a Stage 1 item flagged ``human_operator_required`` in the same run are
         dropped from ``report.items_flagged``.  An INFO log
@@ -3530,44 +2639,6 @@ class TaskKnowledgeSync(BaseStage):
         ``prior_reports`` is empty, ``prior_reports[0].stage`` is not
         ``memory_consolidator``, or Stage 1's ``items_flagged`` is empty.
         """
-        self._current_run_id = run_id
-        # Reset per-run counters so cross-invocation contamination is impossible
-        # (mirrors _current_run_id overwrite pattern).
-        self._stale_missing_run_id_markers = 0
-        self._rescued_in_window_markers = 0
-        self._markers_carried_forward = 0
-        self._recon_report_systemic_polled = 0
-        # Reset BEFORE super().run() (task-2047 Gap 2) so a run whose
-        # assemble_payload call is skipped or short-circuited can never forward
-        # a PRIOR run's run_window_start into this cycle's sweep — falls back to
-        # the age-only sweep instead (backward compatible).
-        self._run_window_start = None
-        # Amendment round 2 (reviewer finding: robustness): reset BEFORE
-        # super().run() so a run whose assemble_payload call is skipped or
-        # short-circuited can never leave a PRIOR run's combined_flags visible
-        # to the post-flight guard's flag_deleted_records join.
-        self._stage2_combined_flags = []
-        await self._maybe_queue_briefing_refresh_tasks(run_id=run_id)
-        report = await super().run(
-            events, watermark, prior_reports, run_id, model=model,
-            resume_session_id=resume_session_id,
-        )
-
-        # --- missing-run_id marker stat (task 1257) ---
-        # Explicit zero is required so downstream consumers never need
-        # .get(..., 0) fallbacks.
-        report.stats['stale_missing_run_id_markers'] = self._stale_missing_run_id_markers
-        # --- rescued-in-window marker stat (task-1369 amendment) ---
-        # Non-zero when the run-window guard rescued same-cycle Stage-1 markers
-        # whose run_id was omitted/mis-stamped.  They reached Stage 2 fine (not
-        # swept), but the count is observable here for operator diagnostics.
-        # Explicit zero so downstream consumers never need .get(..., 0) fallbacks.
-        report.stats['rescued_in_window_markers'] = self._rescued_in_window_markers
-        report.stats['stage2_markers_carried_forward'] = self._markers_carried_forward
-        # --- recon_report systemic_pattern channel poll stat (task-1966) ---
-        # Explicit zero so downstream consumers never need .get(..., 0) fallbacks.
-        report.stats['stage2_recon_report_systemic_polled'] = self._recon_report_systemic_polled
-
         # --- same-run Stage 1 human_operator_required dedup (task 1154) ---
         # Guard on stage identity so a future reorder of prior_reports doesn't
         # accidentally dedup against the wrong stage (suggestion 3).
@@ -3584,7 +2655,7 @@ class TaskKnowledgeSync(BaseStage):
                 logger.info(
                     'reconciliation.stage2_suppressed_stage1_dup_flags',
                     extra={
-                        'run_id': run_id,
+                        'run_id': run.run_id,
                         'project_id': self.project_id,
                         'suppressed_count': len(suppressed),
                     },
@@ -3596,7 +2667,7 @@ class TaskKnowledgeSync(BaseStage):
                 report.stats['stage2_stage1_dups_suppressed'] = len(suppressed)
 
         # --- post-flight guards (task 1137) ---
-        await self._apply_post_flight_guards(report, run_id)
+        await self._apply_post_flight_guards(report, run.run_id, rendered_flags=payload.carry or ())
 
         # --- deterministic per-cycle summary write (task 2229 W5-λ) ---
         # Python writes the authoritative cycle_summary ledger row directly
@@ -3643,7 +2714,7 @@ class TaskKnowledgeSync(BaseStage):
             self.memory,
             self.project_id,
             report,
-            run_id,
+            run.run_id,
             remediation=self.remediation_mode,
         )
         # Named "..._ledger_written", not "..._written" (reviewer finding
@@ -3655,92 +2726,6 @@ class TaskKnowledgeSync(BaseStage):
         # mirror was in fact written — the "_ledger_" qualifier makes that
         # distinction explicit instead of implying "no summary at all".
         report.stats['stage2_cycle_summary_ledger_written'] = 1 if ledger_written else 0
-
-        # --- task_count_snapshot deterministic write + freshness stat (task 2325,
-        # follow-up to task 2278) ---
-        # Makes the Mem0 task_count_snapshot write structural rather than
-        # depending on the Stage-2 LLM remembering the memory-stored "Snapshot
-        # Discipline" norm: for a non-blocked project we WRITE the snapshot
-        # ourselves (deterministic Python, no LLM involved) and trust that
-        # write directly rather than re-querying Mem0 for it — Qdrant's scroll
-        # is point-id-ordered, so an immediate re-read can false-miss a write
-        # we just performed. Blocked projects (SNAPSHOT_WRITE_BLOCKED_PROJECTS
-        # — the per-project census is not in use there, so absence is
-        # correct-by-design) and any write failure fall back to the
-        # pre-existing best-effort freshness read below.
-        # run_window_start forwards whatever assemble_payload stashed on
-        # self._run_window_start this cycle.
-        # written is None when blocked+unverified, the run window is unknown,
-        # or the freshness query itself failed transiently, in which case the
-        # stat key is left absent entirely so the harness
-        # (_maybe_escalate_stale_task_count_snapshot) can distinguish a
-        # CONFIRMED miss (0) from "unknown" (never miscounted as a miss).
-        #
-        # Duplicate-write note (reviewer finding, amendment round): a
-        # memory-stored Stage-2 norm ("the corrected 2026-07-01 norm",
-        # dark_factory procedural_knowledge) separately tells the Stage-2 LLM
-        # to author this same kind='task_count_snapshot' observation as its
-        # own final action each cycle. This task does not retire that norm
-        # in-repo (it is runtime Mem0 content, not source under this task's
-        # locks), so for a non-blocked project the LLM path and this
-        # deterministic path can both fire in the same cycle. That is
-        # tolerated, not silently assumed away: (a) task_count_snapshot has
-        # no pool cap/GC (unlike e.g. stage1_flag_marker), so an extra record
-        # is inert rather than a leak; (b) neither this stat nor the
-        # harness's evaluate_snapshot_cadence()/build_stale_snapshot_finding()
-        # (task_count_snapshot_cadence.py) look at record *count* — only
-        # presence-within-window (verify path, skipped here on a successful
-        # write) or the directly-trusted True below — so a duplicate cannot
-        # change either outcome; (c) historically the LLM has fired only
-        # sporadically (a handful of snapshots recorded over several weeks of
-        # reify reconciliation cycles), so same-cycle collisions are expected
-        # to stay rare even though the norm itself has not been retired.
-        run_window_start = getattr(self, '_run_window_start', None)
-        task_count_snapshot_written: bool | None = None
-        if not is_snapshot_write_blocked(self.project_id):
-            task_count_snapshot_written = await _write_task_count_snapshot(
-                self.memory, self.taskmaster, self.project_root, self.project_id,
-                run_id, run_window_start, stats=report.stats,
-            )
-        # Task 2655 step-6: if the prune couldn't enumerate (enumeration_ok
-        # == 0 -- the swallowed-Qdrant-timeout fingerprint), _write_task_
-        # count_snapshot already skipped its write above (step-4) rather than
-        # risk another duplicate. Don't fall back to verify in that case
-        # either: _verify_task_count_snapshot_written's scroll swallows
-        # timeouts the same way and would mis-read the empty page as a
-        # CONFIRMED miss (False), spuriously growing the harness's
-        # consecutive-stale-snapshot streak. Leave the stat key absent
-        # (inconclusive) instead. When the key is absent entirely (taskmaster
-        # None, or write-blocked project -- the prune never ran) or
-        # enumeration_ok == 1, behavior is unchanged: verify still runs.
-        #
-        # Accepted trade-off (reviewer finding, amendment round): a
-        # SUSTAINED enumeration failure (e.g. a Qdrant read timeout that
-        # persists across cycles) is now invisible to the harness's
-        # consecutive-stale-snapshot escalation -- every affected cycle skips
-        # both the write and the verify fallback, so 'task_count_snapshot_
-        # written' stays absent (never a CONFIRMED miss) and the streak never
-        # advances. The only signal is the per-cycle WARNING logged in
-        # _prune_task_count_snapshots / _write_task_count_snapshot. Before
-        # this change a sustained timeout still produced a fresh (duplicated)
-        # snapshot each cycle, so freshness was maintained at the cost of the
-        # duplicate pile this task exists to stop. A bounded backstop --
-        # escalate once consecutive enumeration_ok == 0 cycles cross a
-        # threshold, mirroring the harness's existing consecutive-miss streak
-        # -- would close this blind spot; it needs a harness-side consumer of
-        # the prune stats and is left as a possible follow-up rather than
-        # folded into this task.
-        if (
-            task_count_snapshot_written is None
-            and report.stats.get(SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY) != 0
-        ):
-            task_count_snapshot_written = await _verify_task_count_snapshot_written(
-                self.memory, self.project_id, run_window_start,
-            )
-        if task_count_snapshot_written is not None:
-            report.stats[SNAPSHOT_WRITTEN_STAT_KEY] = (
-                1 if task_count_snapshot_written else 0
-            )
 
         # --- recon_ledger marker GC: single DELETE pass (task 2228 W5-κ) ---
         # Collapses what were two separate stage1_flag_marker sweeps —
@@ -3766,7 +2751,7 @@ class TaskKnowledgeSync(BaseStage):
         # the Mem0 arm. It is fail-safe to [] (see that helper), which the
         # Mem0 sweep reads as "gate active, nothing terminal" => full KEEP.
         terminal_task_ids = await _resolve_terminal_task_ids(
-            self.taskmaster, self.scope, run_id,
+            self.taskmaster, self.scope, run.run_id,
         )
 
         # WARNING — this stat counts SQLite recon_ledger ROWS ONLY. It never
@@ -3781,7 +2766,7 @@ class TaskKnowledgeSync(BaseStage):
         # reporting green. See RCA §4.3,
         # plans/reify-flag-marker-backlog-rca-2026-07-22.md.
         report.stats['recon_markers_gc_swept'] = await _gc_recon_markers(
-            self.memory, self.taskmaster, self.scope, run_id,
+            self.memory, self.taskmaster, self.scope, run.run_id,
             terminal_task_ids=terminal_task_ids,
         )
 
@@ -3795,7 +2780,7 @@ class TaskKnowledgeSync(BaseStage):
         # cycle alongside the ledger gc() pass; explicit zero for the same
         # reason as above.
         report.stats['stale_persistence_markers_gc_swept'] = await _sweep_stale_persistence_markers(
-            self.memory, self.project_id, run_id,
+            self.memory, self.project_id, run.run_id,
         )
 
         # Legacy Mem0 stage1_flag_marker pool (task 2853): task 2406 retired
@@ -3818,7 +2803,7 @@ class TaskKnowledgeSync(BaseStage):
         # self-heals its own legacy pool; explicit zero for the same reason
         # as the two GC stats above.
         report.stats['stale_mem0_flag_markers_gc_swept'] = await _sweep_stale_mem0_flag_markers(
-            self.memory, self.project_id, run_id,
+            self.memory, self.project_id, run.run_id,
         )
 
         # Mem0-only flag_for_stage2 relay pool (task 2966): its only writer is
@@ -3835,7 +2820,7 @@ class TaskKnowledgeSync(BaseStage):
         # 4995); _sweep_stale_mem0_flag_for_stage2_markers' docstring owns the rule.
         report.stats['stale_mem0_flag_for_stage2_markers_gc_swept'] = (
             await _sweep_stale_mem0_flag_for_stage2_markers(
-                self.memory, self.project_id, run_id,
+                self.memory, self.project_id, run.run_id,
                 terminal_task_ids=terminal_task_ids,
             )
         )
@@ -3846,9 +2831,7 @@ class TaskKnowledgeSync(BaseStage):
         # decision's decision-time edge-count snapshot against the live graph and
         # expires grown rows (reason='growth'); records explicit-zero stats and,
         # on a full non-remediation cycle, evaluates the failure-streak escalation.
-        await self._run_entity_standing_decision_growth_sweep(report, run_id)
-
-        return report
+        await self._run_entity_standing_decision_growth_sweep(report, run.run_id)
 
     async def _run_entity_standing_decision_growth_sweep(
         self,
@@ -3857,7 +2840,7 @@ class TaskKnowledgeSync(BaseStage):
     ) -> None:
         """Run the ζ growth-freshness sweep and record its per-cycle stats (task 2899).
 
-        Delegates the row work to :func:`_sweep_entity_standing_decision_growth`
+        Delegates the row work to :func:`sweep_entity_standing_decision_growth`
         (best-effort, never raises), then records explicit-zero stats — the
         ``failed`` flag (``1``/``0``) that the streak escalation reads next cycle
         and the count of rows flipped to expired/growth — so downstream consumers
@@ -3865,11 +2848,11 @@ class TaskKnowledgeSync(BaseStage):
 
         The consecutive-failure streak escalation is evaluated ONLY on a full,
         non-remediation cycle with a wired escalation queue: a remediation/targeted
-        pass must not inflate or reset the streak (mirroring the task-count-snapshot
-        cadence), and an unwired queue has nothing to file to. The filer itself is
+        pass must not inflate or reset the streak, and an unwired queue has
+        nothing to file to. The filer itself is
         journal-recompute + ``has_open_l1``-deduped and never raises.
         """
-        result = await _sweep_entity_standing_decision_growth(
+        result = await sweep_entity_standing_decision_growth(
             self.memory, self.project_id, run_id,
         )
         report.stats[ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY] = (
@@ -3878,7 +2861,7 @@ class TaskKnowledgeSync(BaseStage):
         report.stats[ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY] = result['expired']
 
         if not self.remediation_mode and self._escalation_queue is not None:
-            await _maybe_escalate_growth_sweep_failures(
+            await maybe_escalate_growth_sweep_failures(
                 self._escalation_queue,
                 self.journal,
                 self.project_id,
@@ -3886,7 +2869,9 @@ class TaskKnowledgeSync(BaseStage):
                 result['failed'],
             )
 
-    async def _apply_post_flight_guards(self, report: StageReport, run_id: str) -> None:
+    async def _apply_post_flight_guards(
+        self, report: StageReport, run_id: str, *, rendered_flags: Sequence[dict] = (),
+    ) -> None:
         """Acknowledge resolved Stage 1 flag markers and ground Stage 2's counters.
 
         The flag-processing counters ``stage1_analytical_findings_processed``
@@ -3903,14 +2888,18 @@ class TaskKnowledgeSync(BaseStage):
         a counter UPWARD only.
 
         Args:
-            report: The ``StageReport`` returned by ``super().run()``.
-                Mutated in place.
+            report: The ``StageReport`` from BaseStage.run's agent turn, with
+                the payload stats already merged in. Mutated in place.
             run_id: Current reconciliation run identifier.
+            rendered_flags: The combined flags this run's assemble_payload
+                rendered, i.e. its ``PayloadResult.carry``. The acknowledgment
+                joins resolved flags against them.
         """
         # ── Stage-1 flag-marker acknowledgment (task-2029 scenario b) ──────────
         # flag_deleted_records names the flags Stage 2 resolved via FIX C
-        # deletion this run.  Join those against the
-        # combined_flags rendered by assemble_payload (stashed on self) to
+        # deletion this run.  Join those against *rendered_flags*, the
+        # combined_flags this run's assemble_payload rendered (its
+        # PayloadResult.carry), to
         # recover each resolved flag's (task_id, flag_type), then tag the
         # originating Channel-1 stage1_flag_marker addressed_by=run_id so it
         # no longer needs manual per-cycle disambiguation.  Additive and
@@ -3920,7 +2909,7 @@ class TaskKnowledgeSync(BaseStage):
             self.project_id,
             run_id,
             report.stats.get('flag_deleted_records', []),
-            getattr(self, '_stage2_combined_flags', []) or [],
+            rendered_flags,
         )
 
         report.stats.setdefault('stage1_analytical_findings_processed', 0)
@@ -3938,70 +2927,7 @@ class TaskKnowledgeSync(BaseStage):
             journal=journal,
         ))
 
-    async def _maybe_queue_briefing_refresh_tasks(self, run_id: str = '') -> None:
-        """Best-effort: queue 'Refresh briefing' tasks for each briefing-known-gaps mismatch.
-
-        Silently skips if taskmaster is absent, or if project_id is not in
-        ``_BRIEFING_REFRESH_PROJECT_ALLOWLIST`` (reify-specific feature). Any
-        exception is caught and logged as a WARNING so a broken script can
-        never abort Stage 2.
-        """
-        if not self.taskmaster:
-            return
-        if self.project_id not in _BRIEFING_REFRESH_PROJECT_ALLOWLIST:
-            return
-        try:
-            mismatches = await _run_briefing_known_gaps_script(self.scope.project_root)
-            if not mismatches:
-                return
-            # Avoid a redundant get_tasks round-trip when the harness has
-            # already injected the full task tree into self.filtered_task_tree.
-            existing_tasks: list[dict] | None = None
-            if self.filtered_task_tree is not None:
-                existing_tasks = list(
-                    itertools.chain(
-                        self.filtered_task_tree.active_tasks,
-                        self.filtered_task_tree.done_tasks,
-                        self.filtered_task_tree.cancelled_tasks,
-                    )
-                )
-            summary = await queue_briefing_refresh_tasks(
-                self.taskmaster,
-                self.scope.project_root,
-                mismatches,
-                existing_tasks=existing_tasks,
-                run_id=run_id,
-            )
-            # Extract values inside the try/except so a contract violation
-            # (e.g. summary being None due to a future refactor) is caught
-            # here rather than propagating out of this method.
-            created_ids = summary.get('created', [])
-            skipped_ids = summary.get('skipped', [])
-            failed_ids = summary.get('failed', [])
-        except Exception:
-            logger.warning(
-                'briefing_refresh_hook_failed',
-                exc_info=True,
-                extra={'project_root': self.project_root},
-            )
-            return
-        # Logging is intentionally outside the try/except above so a logging
-        # bug (e.g. a reserved-name collision in `extra`) surfaces as a real
-        # error rather than being swallowed as a misleading
-        # 'briefing_refresh_hook_failed' WARNING. Note: 'created' is a
-        # reserved LogRecord attribute (the timestamp), so we use
-        # 'created_ids'/'skipped_ids'/'failed_ids' here.
-        logger.info(
-            'briefing_refresh_tasks_queued',
-            extra={
-                'project_root': self.project_root,
-                'created_ids': created_ids,
-                'skipped_ids': skipped_ids,
-                'failed_ids': failed_ids,
-            },
-        )
-
-    async def _resolve_task_tree(self) -> tuple[FilteredTaskTree, datetime]:
+    async def _resolve_task_tree(self, run_id: str) -> tuple[FilteredTaskTree, datetime]:
         """The task tree this payload renders, paired with the instant it was read.
 
         Uses the harness-injected tree when there is one (task 455); otherwise
@@ -4011,7 +2937,7 @@ class TaskKnowledgeSync(BaseStage):
             read_at = resolve_tree_read_instant(
                 self.filtered_task_tree_fetched_at,
                 event='reconciliation.task_tree_read_instant_missing',
-                extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                extra={'project_id': self.project_id, 'run_id': run_id},
             )
             return self.filtered_task_tree, read_at
 
@@ -4029,28 +2955,12 @@ class TaskKnowledgeSync(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-    ) -> str:
-        # Guard: reject calls without a run_id before any I/O.  With an empty
-        # run_id, _query_stage2_flags would classify ALL existing Mem0 markers
-        # as stale (the partition treats an empty-string run_id as absent — see
-        # its docstring), so every marker would be excluded from what's shown
-        # to the Stage 2 LLM even though no flags are actually stale this
-        # cycle.  Raising here short-circuits before any filter_task_tree /
-        # Mem0 / Taskmaster I/O, ensuring _track_flag_persistence and
-        # _write_escalation_markers never write records stamped with an empty
-        # run_id.
-        if not self._current_run_id:
-            raise RuntimeError(
-                'TaskKnowledgeSync.assemble_payload() called without a run_id: '
-                '_current_run_id is not set.  In production this is set '
-                'automatically by run().  In tests, assign '
-                'stage._current_run_id = "test-run" before calling '
-                'assemble_payload() directly.'
-            )
-
+        run: RunContext,
+    ) -> PayloadResult[tuple[dict[str, Any], ...]]:
         stage1_report = prior_reports[0] if prior_reports else None
 
-        filtered, tree_read_at = await self._resolve_task_tree()
+        filtered, tree_read_at = await self._resolve_task_tree(run.run_id)
+        unavailable_notice = tree_unavailable_notice(filtered)
 
         # Defensive invariant check (task-782): see _check_filtered_tree_invariant.
         self._check_filtered_tree_invariant(filtered)
@@ -4076,17 +2986,23 @@ class TaskKnowledgeSync(BaseStage):
 
         proactive_sample_section = ''
         if not self.remediation_mode:
-            # Pool intentionally excludes unknown-status tasks (dropped by
-            # filter_task_tree) and caps done_tasks at MAX_DONE_TASKS_RETAINED.
-            sample = _select_proactive_sample(
-                itertools.chain(
-                    filtered.active_tasks, filtered.done_tasks, filtered.cancelled_tasks
-                ),
-                self.MIN_TASK_SAMPLE,
-            )
-            proactive_sample_section = (
-                f'\n### Proactive Task Sample ({len(sample)} tasks)\n{format_task_list(sample)}\n'
-            )
+            if unavailable_notice is not None:
+                proactive_sample_section = (
+                    f'\n### Proactive Task Sample\n{unavailable_notice}\n'
+                )
+            else:
+                # Pool intentionally excludes unknown-status tasks (dropped by
+                # filter_task_tree) and caps done_tasks at MAX_DONE_TASKS_RETAINED.
+                sample = _select_proactive_sample(
+                    itertools.chain(
+                        filtered.active_tasks, filtered.done_tasks, filtered.cancelled_tasks
+                    ),
+                    self.MIN_TASK_SAMPLE,
+                )
+                proactive_sample_section = (
+                    f'\n### Proactive Task Sample ({len(sample)} tasks)\n'
+                    f'{format_task_list(sample)}\n'
+                )
 
         # Done-Task Completion-Memory Audit — enumerate EVERY task that
         # transitioned to `done` inside the task-change window, which starts when
@@ -4100,36 +3016,41 @@ class TaskKnowledgeSync(BaseStage):
         # (remediation is a focused second pass, not general sync).
         done_audit_section = ''
         if not self.remediation_mode:
-            boundary = watermark.last_task_change_timestamp
-            audit_tasks = select_done_since_boundary(filtered.all_done_tasks, boundary)
-            total_audit = len(audit_tasks)
-            boundary_label = (
-                boundary.isoformat()
-                if boundary is not None
-                else 'no prior full-run boundary (first cycle — all done tasks in scope)'
-            )
-            # select_done_since_boundary sorts most-recent-first (and parse-failures
-            # to the front), so a clip drops only the oldest tasks.
-            audit_body = render_capped_task_list(
-                audit_tasks,
-                cap=self.MAX_DONE_AUDIT_RENDERED,
-                cap_name='MAX_DONE_AUDIT_RENDERED',
-                omitted_noun='done task(s) since the boundary',
-                dropped_first='the oldest since-boundary tasks',
-                log_event='reconciliation.done_task_audit_render_capped',
-                log_extra={
-                    'project_id': self.project_id,
-                    'run_id': self._current_run_id,
-                    'total_since_boundary': total_audit,
-                    'boundary': boundary_label,
-                },
-            )
-            done_audit_section = (
-                f'\n### Done-Task Completion-Memory Audit '
-                f'({total_audit} since last cycle)\n'
-                f'Boundary (previous full run started): {boundary_label}\n'
-                f'{audit_body}'
-            )
+            if unavailable_notice is not None:
+                done_audit_section = (
+                    f'\n### Done-Task Completion-Memory Audit\n{unavailable_notice}\n'
+                )
+            else:
+                boundary = watermark.last_task_change_timestamp
+                audit_tasks = select_done_since_boundary(filtered.all_done_tasks, boundary)
+                total_audit = len(audit_tasks)
+                boundary_label = (
+                    boundary.isoformat()
+                    if boundary is not None
+                    else 'no prior full-run boundary (first cycle — all done tasks in scope)'
+                )
+                # select_done_since_boundary sorts most-recent-first (and parse-failures
+                # to the front), so a clip drops only the oldest tasks.
+                audit_body = render_capped_task_list(
+                    audit_tasks,
+                    cap=self.MAX_DONE_AUDIT_RENDERED,
+                    cap_name='MAX_DONE_AUDIT_RENDERED',
+                    omitted_noun='done task(s) since the boundary',
+                    dropped_first='the oldest since-boundary tasks',
+                    log_event='reconciliation.done_task_audit_render_capped',
+                    log_extra={
+                        'project_id': self.project_id,
+                        'run_id': run.run_id,
+                        'total_since_boundary': total_audit,
+                        'boundary': boundary_label,
+                    },
+                )
+                done_audit_section = (
+                    f'\n### Done-Task Completion-Memory Audit '
+                    f'({total_audit} since last cycle)\n'
+                    f'Boundary (previous full run started): {boundary_label}\n'
+                    f'{audit_body}'
+                )
 
         # Every blocked gate, not the MIN_TASK_SAMPLE survivors: in-progress tasks
         # sort ahead of blocked ones and evict them from the sample. Remediation-gated
@@ -4137,7 +3058,7 @@ class TaskKnowledgeSync(BaseStage):
         gate_audit_section = ''
         if not self.remediation_mode:
             gate_audit_section = render_blocked_gate_audit_section(
-                filtered.active_tasks, project_id=self.project_id, run_id=self._current_run_id
+                filtered.active_tasks, project_id=self.project_id, run_id=run.run_id
             )
 
         # Inference-bearing sections (see REQUIRED_SECTIONS), bound here so their probes run first.
@@ -4195,10 +3116,10 @@ class TaskKnowledgeSync(BaseStage):
         # same-cycle Stage-1 markers whose run_id was omitted/mis-stamped by the LLM
         # producer are rescued (routed to current) rather than swept.  Best-effort:
         # any failure leaves run_window_start=None (window guard dormant this cycle).
-        run_id_for_markers = self._current_run_id
+        run_id_for_markers = run.run_id
         run_window_start: datetime | None = None
         try:
-            _run = await self.journal.get_run(self._current_run_id)
+            _run = await self.journal.get_run(run.run_id)
             _sa = getattr(_run, 'started_at', None)
             if isinstance(_sa, datetime):
                 if _sa.tzinfo is None:
@@ -4207,23 +3128,15 @@ class TaskKnowledgeSync(BaseStage):
                         'naive datetime (tzinfo=None) — journal contract requires a tz-aware '
                         'UTC datetime; normalizing to UTC here and in _marker_is_within_run_window '
                         'as defence-in-depth so the run-window sweep guard remains active',
-                        extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                        extra={'project_id': self.project_id, 'run_id': run.run_id},
                     )
                 run_window_start = _assume_utc(_sa)
         except Exception:
             logger.warning(
                 'reconciliation.assemble_payload: journal.get_run failed; '
                 'run-window sweep guard disabled this cycle',
-                extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                extra={'project_id': self.project_id, 'run_id': run.run_id},
             )
-        # Stash on the instance (task-2047 Gap 2) so run() can forward this cycle's
-        # run_window_start into the task_count_snapshot write/verify helpers
-        # (_write_task_count_snapshot / _verify_task_count_snapshot_written) after
-        # super().run() returns — mirrors the _current_run_id stash pattern. Stays
-        # None (set at the top of run()) when the journal lookup above failed or
-        # returned a non-datetime started_at, which disables the run-window guard
-        # and falls those helpers back to their window-agnostic behaviour.
-        self._run_window_start = run_window_start
         carry_forward_run_ids = await trailing_incomplete_agent_run_ids(
             getattr(self.memory, 'recon_ledger', None),
             self.project_id,
@@ -4235,21 +3148,26 @@ class TaskKnowledgeSync(BaseStage):
             carry_forward_run_ids=carry_forward_run_ids,
         )
         active_flags = partition.current
-        self._stale_missing_run_id_markers = len(partition.stale_missing_run_id_ids)
+        # Missing-run_id markers (task 1257): non-zero means Stage 1 producer drift
+        # from a PRIOR cycle. Same-cycle ones in the run window are rescued instead
+        # (task 1369) and counted below.
+        stale_missing_run_id_markers = len(partition.stale_missing_run_id_ids)
         # Single source of truth for the rescued count: read directly from
         # partition.rescued_ids, which is populated exclusively by the run-window
         # guard branches inside _query_stage2_flags (task-1381).  Avoids re-deriving
         # the partition predicate here, so any future change to the guard logic
         # automatically flows through to this counter without drift.
-        self._rescued_in_window_markers = len(partition.rescued_ids)
-        self._markers_carried_forward = len(partition.carried_forward_ids)
-        if self._markers_carried_forward:
+        rescued_in_window_markers = len(partition.rescued_ids)
+        # Prior-run markers carried forward because their run's Stage 2 agent did
+        # not complete (task 5984).
+        markers_carried_forward = len(partition.carried_forward_ids)
+        if markers_carried_forward:
             logger.info(
                 'reconciliation.stage2_markers_carried_forward',
                 extra={
                     'project_id': self.project_id,
                     'run_id': run_id_for_markers,
-                    'count': self._markers_carried_forward,
+                    'count': markers_carried_forward,
                     'owed_run_ids': sorted(carry_forward_run_ids),
                 },
             )
@@ -4357,7 +3275,7 @@ class TaskKnowledgeSync(BaseStage):
             if (fp := _flag_content_fingerprint(flag)) is not None
         }
         polled_systemic_findings = _query_recon_report_findings(
-            self._recon_report_state, self._current_run_id
+            self._recon_report_state, run.run_id
         )
         appended = 0
         for finding in polled_systemic_findings:
@@ -4380,7 +3298,7 @@ class TaskKnowledgeSync(BaseStage):
                     'content': finding.get('description'),
                     # Hook B (task 2897 δ): carry the standing-decision
                     # annotation through this re-projection so it renders into
-                    # the Stage 2 payload (_format_flagged json.dumps verbatim);
+                    # the Stage 2 payload (format_flagged_items json.dumps verbatim);
                     # None when the finding was not adjudicated.
                     'standing_decision_id': finding.get('standing_decision_id'),
                 }
@@ -4390,16 +3308,9 @@ class TaskKnowledgeSync(BaseStage):
             if fp is not None:
                 existing_content_fps.add(fp)
             appended += 1
-        self._recon_report_systemic_polled = appended
 
-        flagged_text = _format_flagged(combined_flags, run_stage='stage2')
+        flagged_text = format_flagged_items(combined_flags, run_stage='stage2')
 
-        # Stash for the post-run guard flow (task-2029 scenario b): run()'s
-        # _apply_post_flight_guards joins report.stats['flag_deleted_records']
-        # against this list on flag_id to recover (task_id, flag_type) for
-        # each FIX-C-deleted flag, so the originating Channel-1
-        # stage1_flag_marker can be tagged addressed_by=<run_id>.
-        self._stage2_combined_flags = combined_flags
 
         # Emit per-flag warnings and build the stale-flag section.
         stale_section = ''
@@ -4449,7 +3360,7 @@ class TaskKnowledgeSync(BaseStage):
         )
 
         # Step 5 in the Your Task block below prescribes a PLAIN ADDITIVE
-        # attach (append=True, metadata_mode OMITTED) for every task in the
+        # attach (metadata_mode='additive') for every task in the
         # hint-attention section, legacy-list rows included.  That is
         # sufficient because the additive branch of _merge_metadata
         # (sqlite_task_backend.py) runs apply_migrations over memory_hints on
@@ -4468,19 +3379,26 @@ class TaskKnowledgeSync(BaseStage):
         # 197893d5-90ad-4c9d-8da9-9706d85d5921, which supersedes the earlier
         # record that grounded the obsolete instruction.
         #
-        # Two guards remain, and item 5 / item 4 still carry them: a bare
-        # append=False is rejected by the task-2180 metadata-wipe guard in
-        # _resolve_metadata_mode, and metadata_mode='merge' alongside
-        # append=True is rejected too (task 3581) because honouring 'merge'
-        # shallow-overwrote a task's whole memory_hints key.  The memory
+        # Items 4 and 5 say metadata_mode='additive', never 'merge', because
+        # 'merge' shallow-overwrites a task's whole memory_hints key (task
+        # 3581); every metadata write states its mode.  The memory
         # id is kept here rather than in the prompt string so the LLM is not
         # burdened with an opaque reference it cannot look up, and the
         # traceability survives prompt rewording.
-        return f"""## Stage 2: Task-Knowledge Sync
+        # Each count is explicit, zero included, so a consumer never needs .get(..., 0).
+        stats = {
+            'stale_missing_run_id_markers': stale_missing_run_id_markers,
+            'rescued_in_window_markers': rescued_in_window_markers,
+            'stage2_markers_carried_forward': markers_carried_forward,
+            # systemic_pattern findings polled from the recon_report channel
+            # (task 1966) that survived dedup and were appended.
+            'stage2_recon_report_systemic_polled': appended,
+        }
+        return PayloadResult(text=f"""## Stage 2: Task-Knowledge Sync
 ## Project: {self.project_id}
 
 {remediation_note}### Stage 1 Report Summary
-{_format_report(stage1_report)}
+{format_stage_report(stage1_report)}
 
 ### Stage 1 Flagged Items (Task-Relevant)
 {flagged_text}
@@ -4496,33 +3414,32 @@ Reconcile task state against memory:
 1. For completed tasks: verify knowledge was captured. If sparse, search for related memories \
 to check context, then write appropriate memories.
 2. For tasks whose assumptions were invalidated by Stage 1 findings: modify, re-scope, or \
-delete tasks. Update dependent tasks.
+cancel tasks as the system prompt's cancelling rules direct: `{GET_CANCEL_CHILDREN_TOOL}` first, \
+then one `set_task_status` carrying `children`.
 3. For AI-generated tasks: cross-reference against knowledge graph for factual consistency.
 4. Attach memory_hints to tasks that would benefit from knowledge context at execution time. \
 Use entity references + semantic queries, NOT inline content. Request the ADDITIVE merge by \
-passing `append=True` ALONE or the equivalent `metadata_mode='additive'` — never `append=True` \
-together with `metadata_mode='merge'`, which is a contradiction the backend now rejects.
+passing `metadata_mode='additive'` — never `metadata_mode='merge'`, which would overwrite the \
+task's whole `memory_hints` key.
 5. For tasks listed in **Tasks Needing Memory Hint Attention**: attach hints with the plain \
 additive call from step 4 — \
-`update_task(metadata={{'memory_hints': {{'entities': [...], 'queries': [...]}}}}, append=True)` \
-with `metadata_mode` OMITTED. That one call serves every task in the section, whether it has no \
+`update_task(metadata={{'memory_hints': {{'entities': [...], 'queries': [...]}}}}, metadata_mode='additive')`. \
+That one call serves every task in the section, whether it has no \
 hints yet or stores them in the LEGACY list format: the backend unions your entries with any \
 hints already on the row, preserves all sibling metadata keys, and auto-converts a legacy \
-list-format row to the canonical `{{entities, queries}}` dict shape. Do NOT use a bare \
-`append=False` (the task-2180 metadata-wipe guard rejects it).
+list-format row to the canonical `{{entities, queries}}` dict shape.
 6. Proactively review the **Proactive Task Sample** regardless of Stage 1 findings: check \
 in-progress tasks for completion knowledge to capture, blocked tasks for unblock conditions \
 that may now be met, and done tasks for missing knowledge capture. **For each done task, \
-call count_memories_by_metadata(project_id, {{'task_id': str(task_id), 'stage2_suppress': True}}) \
+call `count_memories_by_metadata(project_id=..., filters={{'task_id': str(task_id), 'stage2_suppress': True}})` \
 FIRST** — if count > 0, skip the task entirely (no search, no write, no finding).
 7. Check if any knowledge implies new tasks should be created or existing tasks unblocked.
 8. Hints on completed tasks are static — don't update them.
-9. When you have completed your work, produce your final structured report as your response.
 
-{_STAGE2_PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
+{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
 Use project_root="{self.project_root}" for tasks scoped to this project.
 For cross-project routing see "Known Projects" above.
-"""
+""", stats=stats, carry=tuple(combined_flags))
 
     async def _build_live_workflow_section(
         self, filtered: FilteredTaskTree, tree_read_at: datetime,
@@ -4538,6 +3455,7 @@ For cross-project routing see "Known Projects" above.
         """
         return await render_live_workflow_section(
             filtered.active_tasks, self.scope.project_root, claims_read_at=tree_read_at,
+            max_worktree_age_hours=self.config.live_workflow_max_worktree_age_hours,
         )
 
     async def _render_required_sections(
@@ -4621,244 +3539,6 @@ For cross-project routing see "Known Projects" above.
         )
 
 
-class IntegrityCheck(BaseStage):
-    """Stage 3: Read-only cross-system consistency verification."""
-
-    # Active task tree — injected by harness before run() (mirrors Stage 1/2 wiring).
-    # Used by record_task_dump_spot_check to spot-check the cached task dump source.
-    filtered_task_tree: FilteredTaskTree | None = None
-
-    def get_system_prompt(self) -> str:
-        from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-
-        return STAGE3_SYSTEM_PROMPT
-
-    def get_disallowed_tools(self) -> list[str]:
-        return STAGE3_DISALLOWED
-
-    def get_report_schema(self) -> dict:
-        return STAGE3_REPORT_SCHEMA
-
-    async def run(
-        self,
-        events: list[ReconciliationEvent],
-        watermark: Watermark,
-        prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
-        resume_session_id: str | None = None,
-    ) -> StageReport:
-        """Execute Stage 3 and post-process with task-dump spot-check.
-
-        Calls super().run() first (LLM agent + report extraction), then:
-        1. Applies filter_blocked_snapshot_findings() to suppress false-positive
-           task-count snapshot findings for projects with blocked-by-design write
-           paths (e.g. autopilot_video).  Records
-           report.stats['blocked_snapshot_findings_dropped'] = before - after.
-        2. Applies filter_false_phantom_task_creation_flags() to drop
-           phantom-tasks_created findings corroborated by a task that was
-           legitimately created in a different known project via cross-project
-           routing.  Records
-           report.stats['phantom_task_creation_findings_dropped'] = before - after.
-        3. Applies filter_contamination_ceiling_findings() to suppress
-           false-positive missing_knowledge/memory_stale findings asserting a
-           retired Stage-1 task-ID contamination-ceiling guardrail memory is
-           missing or stale, for projects whose ceiling is retired-by-design
-           (e.g. autopilot_video; task 2818/2826).  Records
-           report.stats['contamination_ceiling_findings_dropped'] = before - after.
-        4. Applies filter_snapshot_stat_edge_findings() to drop findings that
-           read a Mem0-only task-count snapshot stat as evidence of a missing
-           Graphiti temporal_facts edge, for every project (task 3487).  Records
-           report.stats['snapshot_stat_edge_findings_dropped'] = before - after.
-        5. Calls scan_cross_run_citations() and appends one finding per
-           confirmed-absent mem0 citation on a settled run's finding, recording
-           the scan's stage3_cross_run_* stats (task 5749).
-        6. Calls record_task_dump_spot_check() to record a non-destructive
-           observability stat when the cached task tree contains contamination
-           signals.
-
-        Mirrors MemoryConsolidator.run() override structure (Stage 1).
-        """
-        report = await super().run(
-            events, watermark, prior_reports, run_id, model=model,
-            resume_session_id=resume_session_id,
-        )
-
-        # Layer 3 (finding-side) gate for blocked-snapshot false positives.
-        # Mirrors the filter_stale_count_snapshot_corrections idiom in
-        # MemoryConsolidator.run() (stages/memory_consolidator.py:115-150).
-        if report.items_flagged:
-            _before = len(report.items_flagged)
-            report.items_flagged = filter_blocked_snapshot_findings(
-                report.items_flagged, project_id=self.project_id
-            )
-            report.stats['blocked_snapshot_findings_dropped'] = (
-                _before - len(report.items_flagged)
-            )
-        else:
-            report.stats['blocked_snapshot_findings_dropped'] = 0
-
-        # Layer 3 (finding-side) gate for false phantom-tasks_created findings
-        # (task-2525): drop a finding only when a cited task is positively
-        # confirmed present in a different known project (cross-project routing).
-        if report.items_flagged:
-            _before = len(report.items_flagged)
-            report.items_flagged = await filter_false_phantom_task_creation_flags(
-                taskmaster=self.taskmaster,
-                known_projects=self.known_projects,
-                flags=report.items_flagged,
-            )
-            report.stats['phantom_task_creation_findings_dropped'] = (
-                _before - len(report.items_flagged)
-            )
-        else:
-            report.stats['phantom_task_creation_findings_dropped'] = 0
-
-        # Layer 3 (finding-side) gate for retired-contamination-ceiling false
-        # positives (task 2818/2826): for projects whose Stage-1 task-ID
-        # contamination ceiling is retired-by-design, drop
-        # missing_knowledge/memory_stale findings asserting the (correctly absent)
-        # ceiling guardrail memory is missing or stale.  Mirrors the two gates
-        # above.
-        if report.items_flagged:
-            _before = len(report.items_flagged)
-            report.items_flagged = filter_contamination_ceiling_findings(
-                report.items_flagged, project_id=self.project_id
-            )
-            report.stats['contamination_ceiling_findings_dropped'] = (
-                _before - len(report.items_flagged)
-            )
-        else:
-            report.stats['contamination_ceiling_findings_dropped'] = 0
-
-        # Layer 3 (finding-side) gate for snapshot-stat/missing-edge false
-        # positives (task 3487): project-agnostic, since no project ever
-        # persists a task-count snapshot as a Graphiti edge.
-        _before = len(report.items_flagged)
-        report.items_flagged = filter_snapshot_stat_edge_findings(report.items_flagged)
-        report.stats['snapshot_stat_edge_findings_dropped'] = (
-            _before - len(report.items_flagged)
-        )
-
-        scan = await scan_cross_run_citations(
-            self.journal, self.memory, project_id=self.project_id
-        )
-        report.items_flagged.extend(build_dangling_citation_finding(r) for r in scan.dangling)
-        report.stats.update(scan.as_stats(STAGE_STAT_PREFIX[self.stage_id]))
-
-        self.record_task_dump_spot_check(report)
-        return report
-
-    def record_task_dump_spot_check(self, report: StageReport) -> None:
-        """Spot-check the harness-injected filtered_task_tree for contamination signals.
-
-        If self.filtered_task_tree is set, builds a synthetic raw-dump dict from the
-        tree's task lists, runs detect_task_dump_contamination against it, and — when
-        contamination is detected — records report.stats['task_dump_spot_check'] and
-        emits a WARNING for operator triage.
-
-        Non-destructive: never empties the task tree or affects subsequent stages.
-        Only records the stat key when contaminated=True (clean cycles leave stats
-        untouched, matching the Stage 1 census-inconsistency pattern).
-        """
-        if self.filtered_task_tree is None:
-            return
-
-        tree = self.filtered_task_tree
-        # Build a synthetic dump from the tree's task lists, stamping self.project_id so
-        # the dump mirrors what get_tasks now returns (task-1661 envelope stamp).
-        #
-        # Note on project_mismatch signal: through this code path the dump is always
-        # stamped with self.project_id and compared against the same value, so
-        # project_mismatch can never be non-None here.  The stamped-project_id mismatch
-        # signal is delegated to the Stage-3 LLM via the prompt's cross_project_routing
-        # guard (stage3.py).  The title-plausibility heuristic (step_pattern_title_ids)
-        # remains the active in-process signal.
-        raw_tasks = list(tree.active_tasks) + list(tree.done_tasks) + list(tree.cancelled_tasks)
-        dump: dict = {'project_id': self.project_id, 'tasks': raw_tasks}
-
-        result = detect_task_dump_contamination(dump, expected_project_id=self.project_id)
-        if not result['contaminated']:
-            return
-
-        stat_payload = {
-            'contaminated': True,
-            'project_mismatch': result.get('project_mismatch'),
-            'step_pattern_title_ids': result.get('step_pattern_title_ids', []),
-        }
-        report.stats['task_dump_spot_check'] = stat_payload
-        logger.warning(
-            'reconciliation.task_dump_contamination',
-            extra={
-                'project_id': self.project_id,
-                'project_mismatch': result.get('project_mismatch'),
-                'step_pattern_title_ids': result.get('step_pattern_title_ids', []),
-            },
-        )
-
-    async def assemble_payload(
-        self,
-        events: list[ReconciliationEvent],
-        watermark: Watermark,
-        prior_reports: list[StageReport],
-    ) -> str:
-        stage1_report = prior_reports[0] if len(prior_reports) > 0 else None
-        stage2_report = prior_reports[1] if len(prior_reports) > 1 else None
-
-        flagged = []
-        if stage1_report:
-            flagged.extend(stage1_report.items_flagged)
-        if stage2_report:
-            flagged.extend(stage2_report.items_flagged)
-
-        flagged_text = _format_flagged(flagged, run_stage='stage3')
-        known_projects_section = render_known_projects_section(
-            self.known_projects, current_project_id=self.project_id
-        )
-
-        return f"""## Stage 3: Cross-System Integrity Check
-## Project: {self.project_id}
-
-### Stage 1 Report
-{_format_report(stage1_report)}
-
-### Stage 2 Report
-{_format_report(stage2_report)}
-
-### Items Flagged for Cross-System Verification ({len(flagged)})
-{flagged_text}{known_projects_section}
-
-## Your Task
-Verify consistency across all three systems:
-1. Spot-check: do recently modified tasks align with current memory state?
-2. Spot-check: do recently written memories align with task state?
-3. For flagged items: investigate and classify as consistent/inconsistent.
-4. Report all findings. Inconsistencies found here will be addressed in the next cycle's \
-Stage 1 and Stage 2.
-5. When you have completed your work, produce your final structured report as your response.
-
-{_STAGE3_PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
-Use project_root="{self.project_root}" for tasks scoped to this project.
-"""
-
-
-def _format_report(report: StageReport | None) -> str:
-    if report is None:
-        return 'No report available.'
-    duration = (report.completed_at - report.started_at).total_seconds()
-    return (
-        f'Stage: {report.stage.value}\n'
-        f'Duration: {duration:.1f}s | LLM calls: {report.llm_calls} | '
-        f'Tokens: {report.tokens_used}\n'
-        f'Agent outcome: {report.agent_outcome or "unrecorded"}\n'
-        f'Stats: {json.dumps(report.stats, default=str)}\n'
-        f'Items flagged: {len(report.items_flagged)}'
-    )
-
-
-_FLAGGED_ITEMS_CHAR_BUDGET = 40_000
-
-
 def _inject_flag_id(flag: dict) -> dict:
     """Promote a Mem0 id to the canonical ``flag_id`` key if absent.
 
@@ -4895,16 +3575,12 @@ def _flag_content_fingerprint(item: dict) -> str | None:
     polled recon_report_systemic finding (keyed on ``description``).
 
     Deliberately NOT a call site of
-    :func:`~fused_memory.reconciliation.flag_dedup.compute_content_fingerprint_signature`:
+    :func:`~fused_memory.reconciliation.flag_identity.compute_content_fingerprint_signature`:
     that helper is gated on ``task_id``/``cited_tasks`` being absent and
     returns a ``(fp, flag_type)`` tuple for marker write/match in
     ``dedup_flags``, whereas this helper is ungated (any item with non-blank
     text qualifies, regardless of task_id) and returns the bare ``fp`` for a
-    same-cycle payload-assembly join. Both delegate to the same underlying
-    :func:`~fused_memory.reconciliation.flag_dedup._content_fingerprint` /
-    :func:`~fused_memory.reconciliation.flag_dedup._normalize_content_description`
-    primitives — if that normalization contract ever changes, cross-check
-    both call sites so the two dedup keys don't silently drift apart.
+    same-cycle payload-assembly join.
 
     Text is read as ``item.get('content') or item.get('description') or ''``
     so either field name resolves to the same fingerprint for identical text
@@ -4917,76 +3593,7 @@ def _flag_content_fingerprint(item: dict) -> str | None:
     Pure, sync, no I/O.
     """
     text = str(item.get('content') or item.get('description') or '')
-    if not _normalize_content_description(text):
-        return None
-    return _content_fingerprint(text)
-
-
-def _format_flagged(
-    items: list[dict],
-    *,
-    budget_chars: int = _FLAGGED_ITEMS_CHAR_BUDGET,
-    run_stage: str | None = None,
-) -> str:
-    """Render flagged items as a bullet list, capped by *budget_chars*.
-
-    Returns the rendered bullet-list text.  The per-render breakdown
-    (``rendered``, ``dropped``, ``first_item_fragmented``) is emitted in the
-    structured warning's ``extra`` when truncation fires — callers that need
-    telemetry should read it from the warning record, not the return value.
-
-    When *run_stage* is provided it is embedded in the warning's ``extra`` dict
-    so ops can correlate the drop to its call site without a separate
-    stage-specific shortfall warning.
-
-    Edge case: if the very first item's JSON alone exceeds *budget_chars*, a
-    truncated fragment is always rendered (with a ``… [item truncated]`` marker)
-    so the LLM receives at least some signal rather than an opaque footer-only
-    body.  ``rendered`` stays 0 (the fragment is not a full render) and the
-    warning's ``extra`` includes ``first_item_fragmented=True`` so
-    callers/telemetry can distinguish fragmented-first-item from all-dropped.
-    """
-    if not items:
-        return 'No flagged items.'
-    lines: list[str] = []
-    running_chars = 0
-    first_item_fragmented = False
-    for idx, item in enumerate(items):
-        json_str = json.dumps(item, default=str)
-        line = f'- {json_str}'
-        # +1 for the '\n' separator between lines
-        separator = 1 if lines else 0
-        if running_chars + separator + len(line) > budget_chars:
-            # Budget exceeded — stop and emit a truncation footer + warning.
-            if idx == 0:
-                # First item alone exceeds the budget.  Always show at least a
-                # truncated fragment so the LLM has some signal rather than an
-                # opaque footer-only body.
-                marker = '… [item truncated]'
-                available = budget_chars - len('- ') - len(marker)
-                if available > 0:
-                    lines.append(f'- {json_str[:available]}{marker}')
-                    first_item_fragmented = True
-            dropped = len(items) - idx
-            # Footer shows only items that are completely absent (not the
-            # fragmented first item, which already appears as a truncated line).
-            completely_missing = dropped - (1 if first_item_fragmented else 0)
-            if completely_missing > 0:
-                lines.append(f'... and {completely_missing} more (truncated: char budget)')
-            extra: dict = {
-                'total': len(items),
-                'rendered': idx,
-                'dropped': dropped,
-                'budget_chars': budget_chars,
-                'first_item_fragmented': first_item_fragmented,
-            }
-            if run_stage is not None:
-                extra['run_stage'] = run_stage
-            logger.warning('reconciliation.flagged_items_truncated', extra=extra)
-            return '\n'.join(lines)
-        lines.append(line)
-        running_chars += separator + len(line)
-    return '\n'.join(lines)
+    return content_fingerprint(text) if normalize_description(text) else None
 
 
 _DONE_PROVENANCE_SECTION_CHAR_BUDGET = 20_000
@@ -5014,7 +3621,7 @@ async def _render_done_provenance_section(
     - Without either: emits ``provenance: unknown (legacy)``.
 
     The section as a whole is additionally capped at *section_budget_chars*,
-    mirroring :func:`_format_flagged`'s pattern: once appending the next
+    mirroring :func:`format_flagged_items`'s pattern: once appending the next
     task's block would exceed the budget, rendering stops, a ``... and N
     more (truncated: section char budget)`` footer line is appended, and a
     ``reconciliation.done_provenance_section_truncated`` warning is logged
@@ -5210,13 +3817,8 @@ def _select_proactive_sample(tasks: Iterable[dict], n: int) -> list[dict]:
     FilteredTaskTree.active_tasks/done_tasks/cancelled_tasks fields, which
     filter_task_tree already pre-validates to be dict-only.
     """
-    # Import from task_filter — the single source of truth for status priority
-    from fused_memory.reconciliation.task_filter import _STATUS_PRIORITY  # noqa: PLC0415
-
     def sort_key(t: dict) -> tuple[int, int]:
-        status = t.get('status', 'pending')
-        priority = _STATUS_PRIORITY.get(status, len(_STATUS_PRIORITY))
-        return (priority, -id_key(t))
+        return (status_rank(t.get('status', 'pending')), -id_key(t))
 
     return heapq.nsmallest(n, tasks, key=sort_key)
 
@@ -5236,17 +3838,16 @@ def _needs_hint_attention(task: dict) -> bool:
        already-converted — narrowing to dict is a separable robustness change.
 
     ONE action serves BOTH True branches: a plain additive attach —
-    ``update_task(metadata={'memory_hints': ...}, append=True)`` with
-    ``metadata_mode`` OMITTED. No reshape read-modify-write is required, because
+    ``update_task(metadata={'memory_hints': ...}, metadata_mode='additive')``.
+    No reshape read-modify-write is required, because
     the additive branch runs ``apply_migrations`` over ``memory_hints`` on BOTH
     sides before merging (``sqlite_task_backend.py::_merge_metadata``), so a legacy
     list-format row is normalised to the canonical dict shape and unioned with the
     incoming hints automatically, siblings intact. ``metadata_mode='replace'`` is
     deliberately NOT prescribed here: it returns the incoming blob verbatim and
-    bypasses the corrupt-blob guard that 'merge'/'additive' enforce. (A bare
-    ``append=False`` is rejected by the task-2180 metadata-wipe guard, and
-    ``metadata_mode='merge'`` alongside ``append=True`` by the task-3581
-    nested-clobber guard.) Canonical norm: Mem0 memory
+    bypasses the corrupt-blob guard that 'merge'/'additive' enforce, and
+    'merge' would shallow-overwrite the whole ``memory_hints`` key (task 3581).
+    Canonical norm: Mem0 memory
     ``197893d5-90ad-4c9d-8da9-9706d85d5921``, which supersedes the earlier record
     whose discard premise this docstring used to carry and which the migration
     above falsifies.
@@ -5279,193 +3880,3 @@ def select_tasks_needing_hint_attention(
         if _needs_hint_attention(t)
         and not has_live_claimant(t, claims_read_at, DEFAULT_CLAIMANT_HEARTBEAT_TTL)
     ]
-
-
-async def _run_briefing_known_gaps_script(project_root: ProjectRoot) -> list[dict] | None:
-    """Run reify's refresh_briefing_known_gaps.py in --json mode.
-
-    Returns a list of mismatch dicts when mismatches are present, an empty list
-    when none are found, or None when the script is absent (non-reify project),
-    the briefing file is missing, or the subprocess fails.
-
-    Exit codes:
-    - 0: no mismatches → return []
-    - 1: mismatches present → return parsed JSON list
-    - 2+: script error → log WARNING, return None
-    """
-    script_path = Path(project_root) / 'scripts' / 'refresh_briefing_known_gaps.py'
-    if not script_path.exists():
-        return None
-
-    briefing_path = Path(project_root) / 'review' / 'briefing.yaml'
-    if not briefing_path.exists():
-        return None
-
-    tasks_path = Path(project_root) / '.taskmaster' / 'tasks' / 'tasks.json'
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(script_path),
-            '--briefing',
-            str(briefing_path),
-            '--tasks',
-            str(tasks_path),
-            '--json',
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
-        except TimeoutError:
-            proc.kill()
-            logger.warning(
-                'briefing_known_gaps_script_timeout',
-                extra={'project_root': project_root},
-            )
-            return None
-    except FileNotFoundError:
-        logger.warning(
-            'briefing_known_gaps_script_not_found',
-            extra={'project_root': project_root},
-        )
-        return None
-    except Exception as exc:
-        logger.warning(
-            'briefing_known_gaps_script_error',
-            extra={'project_root': project_root, 'error': str(exc)},
-        )
-        return None
-
-    if proc.returncode not in (0, 1):
-        logger.warning(
-            'briefing_known_gaps_script_failed',
-            extra={
-                'project_root': project_root,
-                'returncode': proc.returncode,
-                'stderr': stderr.decode('utf-8', errors='replace')[:500],
-            },
-        )
-        return None
-
-    try:
-        return json.loads(stdout.decode('utf-8', errors='replace'))
-    except json.JSONDecodeError as exc:
-        logger.warning(
-            'briefing_known_gaps_script_bad_json',
-            extra={'project_root': project_root, 'error': str(exc)},
-        )
-        return None
-
-
-async def queue_briefing_refresh_tasks(
-    taskmaster: TaskBackendProtocol,
-    project_root: ProjectRoot,
-    mismatches: list[dict],
-    existing_tasks: list[dict] | None = None,
-    run_id: str = '',
-) -> dict:
-    """Create 'Refresh briefing: remove task N from known_gaps' tasks for each mismatch.
-
-    Each mismatch is a dict carrying the ``task_id`` still listed in a
-    briefing's known_gaps, its ``subproject``, its ``title``, and the gap
-    text ``what``; one refresh task is filed per mismatch.
-
-    Skips creation when a task with status 'pending' and the same canonical title
-    already exists (exact-title de-dup, case-sensitive string equality).
-
-    ``existing_tasks`` may be pre-supplied by the caller (e.g. derived from
-    the harness-injected ``filtered_task_tree``) to avoid a redundant
-    ``get_tasks`` round-trip.  When ``None``, the function fetches the tree
-    itself.
-
-    ``run_id`` is written into task metadata as ``_causation_id`` so the
-    created tasks are traceable back to the reconciliation run that filed them.
-
-    Returns ``{"created": [task_ids], "skipped": [task_ids], "failed": [task_ids]}``.
-    """
-    if existing_tasks is None:
-        existing_raw = await taskmaster.get_tasks(project_root=project_root)
-        existing_tasks = existing_raw.get('tasks', []) if isinstance(existing_raw, dict) else []
-    pending_titles = {t.get('title', '') for t in existing_tasks if t.get('status') == 'pending'}
-
-    created: list[str] = []
-    skipped: list[str] = []
-    failed: list[str] = []
-
-    task_metadata: str | None = (
-        json.dumps({'_causation_id': run_id, 'agent_id': 'recon-stage-task_knowledge_sync'})
-        if run_id
-        else None
-    )
-
-    for mismatch in mismatches:
-        task_id = str(mismatch.get('task_id', ''))
-        title = f'Refresh briefing: remove task {task_id} from known_gaps'
-
-        if title in pending_titles:
-            skipped.append(task_id)
-            continue
-
-        subproject = mismatch.get('subproject', '')
-        task_title = mismatch.get('title', '')
-        what = mismatch.get('what', '')
-        description = f'Subproject: {subproject}\nTask title: {task_title}\nGap: {what}'
-        try:
-            result = await taskmaster.add_task(
-                project_root=project_root,
-                title=title,
-                description=description,
-                metadata=task_metadata,
-            )
-            id_val = result.get('id') if isinstance(result, dict) else None
-            if isinstance(id_val, str) and id_val and id_val.strip() == id_val:
-                created.append(id_val)
-            else:
-                logger.warning(
-                    'briefing_refresh_add_task_unexpected_shape',
-                    extra={
-                        'project_root': project_root,
-                        'task_id': task_id,
-                        'result_type': type(result).__name__,
-                    },
-                )
-                failed.append(task_id)
-        except DuplicateCandidateKeyError as exc:
-            # The store's index-independent dedup guard (or, when the
-            # partial UNIQUE index is present, the index itself) rejected
-            # this insert as a duplicate of an existing non-cancelled row.
-            # PRD decision #3: a candidate_key collision is a successful
-            # dedup, not a failure -- fold it into `skipped` rather than
-            # `failed` so this direct add_task path (bypassing the curator
-            # entirely) matches the interceptor's combined resolution.
-            logger.info(
-                'briefing_refresh_add_task_deduped',
-                extra={
-                    'project_root': project_root,
-                    'task_id': task_id,
-                    'existing_id': exc.existing_id,
-                },
-            )
-            skipped.append(task_id)
-        except LeakedEnvelopeMarkupError as exc:
-            logger.warning(
-                'briefing_refresh_add_task_refused_leaked_markup',
-                extra={
-                    'project_root': project_root,
-                    'task_id': task_id,
-                    'column': exc.column,
-                    'fragment': exc.fragment,
-                    'recovered': exc.recovered,
-                },
-            )
-            failed.append(task_id)
-        except Exception:
-            logger.warning(
-                'briefing_refresh_add_task_failed',
-                exc_info=True,
-                extra={'project_root': project_root, 'task_id': task_id},
-            )
-            failed.append(task_id)
-
-    return {'created': created, 'skipped': skipped, 'failed': failed}

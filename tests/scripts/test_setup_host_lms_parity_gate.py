@@ -26,6 +26,8 @@ from setup_host_parsing import (
     shell_statements,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 CHECKER = "check_lms_unit_parity.py"
 LOG_TAG = "[lms_unit_parity]"
 

@@ -9,9 +9,10 @@ the CALLER's basename.
 Fake `uv` binaries are plain `#!/bin/sh` files: the lib only tests `-x` and
 never execs them.
 
-The wiring rows run a COPY of each real caller from a tmp tree, beside a stub
-lib that announces itself. Every one of them carries a safety net, because a
-mis-wired caller could otherwise reach live systems: the cgl wrapper sources
+The wiring rows run a COPY of each real caller from a tmp tree, beside the real
+sibling libs and a stub resolver that announces itself. Every one of them
+carries a safety net, because a mis-wired caller could otherwise reach live
+systems: the cgl wrapper sources
 the MAIN checkout's .env and halts real schedulers, and the sync script stops
 the live orchestrator fleet. See _caller_env.
 """
@@ -25,6 +26,9 @@ from pathlib import Path
 
 import pytest
 from git_checkout_root import checkout_root_or_skip
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIB_RELPATH = "scripts/lib/resolve_uv.sh"
@@ -36,6 +40,8 @@ CALLERS = (
     "fused-memory/scripts/cgl_eta_auto_apply.sh",
     "scripts/sync-orchestrator-env.sh",
     "scripts/memory-metadata-coverage-census.sh",
+    "scripts/fused-memory-link-heal.sh",
+    "scripts/fused-memory-overtaken-claims.sh",
 )
 
 STUB_MARKER = "STUB-RESOLVER-CALLED"
@@ -255,17 +261,23 @@ def test_require_reaches_its_diagnostic_with_home_unset(tmp_path):
 def _caller_tree(tmp_path: Path, relpath: str, *, with_stub_lib: bool) -> Path:
     """Copy one caller into tmp_path/tree at its repo-relative path; return the copy.
 
-    A caller that finds the stub has located the lib relative to its OWN
-    location: a $REPO-, cwd- or main-checkout-relative source never sees it.
+    Every real scripts/lib/*.sh but the resolver is copied beside it, so a
+    caller still sources the real sibling libs and only the resolver is
+    stubbed (or absent). A caller that finds the stub has located the lib
+    relative to its OWN location: a $REPO-, cwd- or main-checkout-relative
+    source never sees it.
     """
     tree = tmp_path / "tree"
     copied = tree / relpath
     copied.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO_ROOT / relpath, copied)
+    lib_dir = tree / LIB.parent.relative_to(REPO_ROOT)
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    for sibling in LIB.parent.glob("*.sh"):
+        if sibling != LIB:
+            shutil.copy2(sibling, lib_dir / sibling.name)
     if with_stub_lib:
-        stub = tree / LIB_RELPATH
-        stub.parent.mkdir(parents=True, exist_ok=True)
-        stub.write_text(_STUB_LIB_SRC)
+        (tree / LIB_RELPATH).write_text(_STUB_LIB_SRC)
     return copied
 
 
@@ -283,9 +295,9 @@ def _caller_env(tmp_path: Path) -> dict[str, str]:
     - systemctl, pgrep and sleep are fakes FIRST on PATH: systemctl only logs,
       and pgrep always reports "still alive", which makes the sync script
       abort before any `uv sync`.
-    - The census wrapper's two command seams are popped, so it reaches
-      require_uv_bin rather than an ambient seam, and CENSUS_COMMIT=0 keeps a
-      mis-wired copy of it away from git.
+    - The census wrapper's two command seams, and the link-heal wrapper's,
+      are popped, so each reaches require_uv_bin rather than an ambient seam,
+      and CENSUS_COMMIT=0 keeps a mis-wired copy of the census away from git.
     """
     fake_bin = tmp_path / "fake-bin"
     _write_fake_tool(fake_bin / "systemctl", 'echo "$*" >> "$FAKE_SYSTEMCTL_LOG"\nexit 0')
@@ -305,6 +317,7 @@ def _caller_env(tmp_path: Path) -> dict[str, str]:
     env.pop("FLAG_MARKER_SWEEP_CMD", None)
     env.pop("COVERAGE_CENSUS_CMD", None)
     env.pop("RETRO_STAMP_CMD", None)
+    env.pop("LINK_HEAL_SWEEP_CMD", None)
     env["CENSUS_COMMIT"] = "0"
     env.pop("DASHBOARD_KNOWN_PROJECT_ROOTS", None)
     return env

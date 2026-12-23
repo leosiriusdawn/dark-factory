@@ -17,12 +17,14 @@ import yaml
 from _code_default_hatch import require_code_default_config
 from click.testing import CliRunner
 from pydantic import ValidationError
-from shared.cli_invoke import AgentResult
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD, InvocationBudgetBelowFloor
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 
 import orchestrator.routing as routing_module
 from orchestrator.cli import main
 from orchestrator.config import (
+    DEFAULT_ALLOWED_MODELS,
     RELOADABLE_FIELDS,
     BackendsConfig,
     ModelsConfig,
@@ -33,7 +35,6 @@ from orchestrator.config import (
 )
 from orchestrator.evals.reviewer_trial.variants import VARIANT_FABLE51_SOLO
 from orchestrator.routing import (
-    DEFAULT_ALLOWED_MODELS,
     DEFAULT_PROBE_BUDGET_USD,
     FABLE_CANDIDATE_MODEL,
     ProbeReport,
@@ -44,9 +45,9 @@ from orchestrator.routing import (
 
 @pytest.mark.usefixtures("code_default_config")
 class TestRoutingConfigDefaults:
-    """RoutingConfig is attached to OrchestratorConfig with the routing.py
-    allowlist default (mirrors the ModelsConfig/PsiAdmissionConfig submodel
-    pattern, config.py:141/473)."""
+    """RoutingConfig is attached to OrchestratorConfig with the
+    config.DEFAULT_ALLOWED_MODELS allowlist default (mirrors the
+    ModelsConfig/PsiAdmissionConfig submodel pattern)."""
 
     def test_default_allowed_models_attached_on_orchestrator_config(self):
         cfg = OrchestratorConfig()
@@ -111,15 +112,12 @@ class TestRoutingAllowlistReloadDisposition:
         """A reload that WIDENS routing.allowed_models (adds back a model
         already in use) applies cleanly: reloaded=True, the leaf lands in
         applied, live is updated in place."""
-        # module_tagger defaults to 'haiku' (task 2540 flip); pin it to an
-        # already-allowed model in `live` so this config -- whose allowlist
-        # deliberately omits 'haiku' before the widening reload -- is valid.
         live = OrchestratorConfig(
-            models=ModelsConfig(architect='opus', module_tagger='sonnet'),
+            models=ModelsConfig(architect='opus'),
             routing=RoutingConfig(allowed_models=['sonnet', 'opus']),
         )
         fresh = OrchestratorConfig(
-            models=ModelsConfig(architect='opus', module_tagger='sonnet'),
+            models=ModelsConfig(architect='opus'),
             routing=RoutingConfig(allowed_models=['haiku', 'sonnet', 'opus']),
         )
         report = apply_reload(live, fresh)
@@ -514,6 +512,28 @@ class TestProbeModelsBudgetForwarding:
         assert cli.calls, 'expected at least one probe invocation'
         assert all(call['max_budget_usd'] == 0.25 for call in cli.calls)
 
+    @pytest.mark.defect('review:9793:517175e8da12')
+    def test_a_sub_floor_budget_is_refused_before_any_probe(self):
+        """A budget below the invocation cost floor would make every pair's
+        argv build raise InvocationBudgetBelowFloor inside the per-pair
+        ``except Exception`` and record a uniformly wrong 'invoke_error'
+        artifact. It must be refused once, loudly, before any probing.
+        """
+        accounts = [AccountConfig(name='max-x', oauth_token_env='MAX_X_TOKEN')]
+        cli = _ScriptedProbeCli()
+
+        with pytest.raises(InvocationBudgetBelowFloor) as excinfo:
+            asyncio.run(probe_models(
+                accounts, ['haiku'],
+                invoke_fn=cli,
+                token_resolver={'MAX_X_TOKEN': 'tok-x'}.get,
+                budget_usd=0.05,
+            ))
+
+        assert excinfo.value.budget_usd == 0.05
+        assert excinfo.value.floor_usd == INVOCATION_COST_FLOOR_USD
+        assert cli.calls == [], 'a sub-floor ceiling must never reach invoke_fn'
+
 
 class TestProbeModelsMissingToken:
     """An account whose env token cannot be resolved yields a distinct
@@ -633,7 +653,7 @@ def _invoke_probe_models_cli(monkeypatch, tmp_path, report: ProbeReport,
     the assertion for a parse-time rejection.
     """
     fake_config = _fake_probe_cli_config(tmp_path)
-    monkeypatch.setattr('orchestrator.cli.load_config', lambda _path: fake_config)
+    monkeypatch.setattr('orchestrator.cli_config.load_config', lambda _path: fake_config)
 
     calls: list[dict] = []
 
@@ -696,18 +716,40 @@ class TestProbeModelsCliBudgetOption:
         assert result.exit_code != 0
         assert '--budget-usd' in result.output
         # A VALUE rejection, not an unknown-option one: click's 'Invalid
-        # value' prefix is what proves the FloatRange constraint fired rather
+        # value' prefix is what proves the parse-time floor check fired rather
         # than the option simply not existing (which is how this same test
         # would pass vacuously before the option is added).
         assert 'Invalid value' in result.output
         assert probe_calls == [], 'a rejected ceiling must never reach probe_models'
 
+    @pytest.mark.defect('review:9793:517175e8da12')
+    def test_a_sub_floor_budget_is_rejected_before_probing(self, monkeypatch, tmp_path):
+        """A positive ceiling below the invocation cost floor is refused at
+        parse time: past it, every pair would raise InvocationBudgetBelowFloor
+        and the run would write an all-'invoke_error' artifact and exit 0.
+        """
+        result, probe_calls = self._run(monkeypatch, tmp_path, ['--budget-usd', '0.05'])
+
+        assert result.exit_code != 0
+        assert 'Invalid value' in result.output
+        assert '--budget-usd' in result.output
+        assert str(INVOCATION_COST_FLOOR_USD) in result.output
+        assert probe_calls == [], 'a sub-floor ceiling must never reach probe_models'
+
+    def test_a_budget_at_the_floor_is_accepted(self, monkeypatch, tmp_path):
+        result, probe_calls = self._run(
+            monkeypatch, tmp_path, ['--budget-usd', str(INVOCATION_COST_FLOOR_USD)])
+
+        assert result.exit_code == 0, result.output
+        assert [call['budget_usd'] for call in probe_calls] == [INVOCATION_COST_FLOOR_USD]
+
 
 @pytest.mark.usefixtures("code_default_config")
 class TestProbeModelsCliBudgetAbortWarning:
     """The half of the defect a parse-time check cannot catch: a POSITIVE but
-    mis-sized ceiling. `--budget-usd 0.05` -- the exact value that caused this
-    bug -- clears FloatRange, so every fable pair records 'budget_too_low' and
+    mis-sized ceiling. `--budget-usd 0.3` clears the parse-time floor check yet
+    can still undershoot one fable turn, so every fable pair records
+    'budget_too_low' and
     the command would otherwise print 'Wrote ...' and exit 0. The artifact is
     honest to whoever opens the YAML; the operator who RAN the probe must not
     have to open it to learn the run produced no availability evidence.
@@ -725,7 +767,7 @@ class TestProbeModelsCliBudgetAbortWarning:
                               FABLE_CANDIDATE_MODEL: 'budget_too_low'},
                 },
             ),
-            ['--budget-usd', '0.05'],
+            ['--budget-usd', '0.3'],
         )
 
         # Partial evidence is still evidence: a run with SOME usable rows
@@ -737,7 +779,7 @@ class TestProbeModelsCliBudgetAbortWarning:
         # The count and the ceiling that produced it, so the remedy needs no
         # second command to work out.
         assert '2 of 4' in result.stderr
-        assert '0.05' in result.stderr
+        assert '0.3' in result.stderr
         assert '--budget-usd' in result.stderr
         # On stderr, so redirecting stdout to a file cannot swallow it.
         assert 'WARNING' not in result.stdout
@@ -766,7 +808,7 @@ class TestProbeModelsCliBudgetAbortWarning:
                 accounts={'max-x': {'haiku': 'budget_too_low',
                                     FABLE_CANDIDATE_MODEL: 'budget_too_low'}},
             ),
-            ['--budget-usd', '0.05'],
+            ['--budget-usd', '0.3'],
         )
 
         assert result.exit_code != 0

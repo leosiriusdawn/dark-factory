@@ -42,7 +42,7 @@ tasks:
       - orchestrator/src/orchestrator/config.py
       expect: present
   - name: closed-reason-vocabulary-as-an-enum
-    binding: capability→producer (α) — event_store.py::EventType is a StrEnum with
+    binding: capability→producer (α) — shared/src/shared/run_events.py::EventType is a StrEnum with
       no registry and no full-set pinning test, so the vocabulary must carry its own
       collision discipline (INV-1)
     verdict: PASS
@@ -50,7 +50,7 @@ tasks:
       kind: grep
       pattern: shadow_cell_skipped
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
   - name: per-task-production-outcome-accessor
     binding: OPEN — task_results' only accessor today is RunStore.get_task_cost (cost
@@ -147,7 +147,7 @@ tasks:
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: gpt-6-astra
+      pattern: ^CODEX_(SOL|ASTRA)_MODEL = 'gpt-6\.[0-9]+-(sol|astra)'
       paths:
       - orchestrator/src/orchestrator/evals/configs.py
       expect: present
@@ -356,9 +356,14 @@ tasks:
     verdict: OPEN
     delivered_check:
       kind: grep
-      pattern: orphaned_by_restart
+      # Task 11773 retired orphaned_by_restart: a dead run's held row is now
+      # re-opened or ended lost_to_restarts. The old token stays as an
+      # alternative only so the check reads green both before and after
+      # 11773 lands (esc-11773-1); task 5387's record carries the same pattern.
+      pattern: LOST_TO_RESTARTS|orphaned_by_restart
       paths:
       - orchestrator/src/orchestrator/shadow_eval.py
+      - orchestrator/src/orchestrator/shadow_run_contract.py
       expect: present
   - name: cost-ratio-guard-does-not-compare-unlike-bases
     binding: FAIL-shaped as originally specified, resolved in ε1 — cost_ratio_ceiling
@@ -540,7 +545,7 @@ tasks:
       kind: grep
       pattern: run_architect_eval
       paths:
-      - orchestrator/src/orchestrator/shadow_eval.py
+      - orchestrator/src/orchestrator/evals/shadow_invocation.py
       expect: present
   - name: leg1-leg2-linked-by-a-column
     binding: 'FAIL as specified, resolved — the PRD linked legs ''by cell_id prefix''

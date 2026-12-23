@@ -31,6 +31,8 @@ from _delivered_check_fixtures import install_delivered_check_script, script_che
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow
 from orchestrator.merge_lane.worker import reconcile_landed_task
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared helpers (mirrors test_merge_queue_landed_reconciler.py)
 # ---------------------------------------------------------------------------
@@ -227,6 +229,37 @@ class TestReconcileLandedTaskAlreadyDonePruned:
         assert outbox.lookup('Z') is None, (
             'already-done row must still be pruned (RC-3), just without a done-write'
         )
+
+
+@pytest.mark.asyncio
+class TestReconcileLandedTaskParked:
+    """Row on main + parked status => gate, no mark_done, row kept (task 4646).
+
+    ``reconcile_landed_task``'s False tuple deliberately does NOT name
+    ``'skipped_parked'``: the parked task's work already landed, so
+    dispatching an agent would redo landed work. A grep cannot assert a
+    considered non-edit; this test does.
+    """
+
+    async def test_parked_gates_without_mark_done_and_keeps_the_row(
+        self, tmp_path: Path,
+    ) -> None:
+        outbox = LandedOutbox(tmp_path / 'landed_outbox.json')
+        row = LandedRow(
+            task_id='Z', branch_tip_sha='tip', advanced_sha='ADV', landed_at=1.0,
+        )
+        outbox.record(row)
+
+        git_ops = _reconciler_git_ops(main_sha='MAIN', is_ancestor_result=True)
+        scheduler = _fake_scheduler(get_status_result='merge-deferred')
+
+        result = await reconcile_landed_task(
+            'Z', git_ops=git_ops, scheduler=scheduler, outbox=outbox,
+        )
+
+        assert result is True, 'a landed parked task must not be dispatched'
+        scheduler.mark_done.assert_not_called()
+        assert outbox.lookup('Z') == row, 'the parked row is the proof of landing'
 
 
 # ---------------------------------------------------------------------------

@@ -1,118 +1,30 @@
 """Shared plumbing for the READ-ONLY tasks.db sweep scripts.
 
-Home of the tasks.db discovery ladder, the leak-scanner CLI skeleton and the
-audit-script CLI skeleton that were previously copied across
-``scan_task_toolcall_leaks.py``, ``scan_provenance_note_log_leaks.py``,
-``audit_wiped_metadata_files.py`` and ``audit_combine_gate_marker_loss.py``
-(tasks 3336 and 3616, closing task 3286's "~134 identical lines" finding).
-Every function body here was lifted from those copies verbatim, so "pure
-extraction, no behaviour change" stays checkable by diff.
-
 This module is NOT a CLI in its own right — the leading underscore marks it as
 importable-by-sibling-scripts only. It hosts three tiers:
 
-* **Tier 1, discovery** (:func:`tasks_db_path`, :func:`runs_db_path`,
+* **Tier 1, discovery**: :func:`tasks_db_path`, :func:`runs_db_path`,
   :func:`decode_metadata`, :func:`resolve_project_roots`,
-  :func:`discover_project_roots`, :func:`discover_db_paths`) — adopted by ALL
-  FOUR sweep scripts, plus ``census_tagger_debris.py`` (task 4525). The store
-  paths and the known/default roots delegate to ``shared.project_layout``
-  (task 6713). :func:`decode_metadata` is the exception to "adopted by all four": it is
-  used only by the two AUDIT scripts (task 4782), which are the only ones
-  that decode a ``metadata`` column at all. :func:`connect_ro`, with
-  :class:`TaskDbUnreadable` and :class:`TaskDbProblem`, is the same tier's
-  "…and OPEN it" half (task 5330): Tier 1 owned the path and nothing owned the
-  open, so ~10 call sites spell it themselves and none turns a wrong path into
-  an actionable message. Both kinds of reader open through it. A forensic
-  reader of ONE named store lets the refusal surface; the sweep tiers below
-  catch it through :data:`UNREADABLE_STORE_ERRORS` and warn-and-skip that one
-  store. Discovery still drops a MISSING store silently, before any open.
-* **Tier 2, leak-scanner CLI plumbing** (:func:`sweep_databases`,
-  :func:`run_scan_cli`, :func:`add_db_discovery_args`,
-  :data:`NO_DB_RESOLVED_MESSAGE`, :func:`format_json`, :func:`truncate`,
-  :func:`group_matches_by_db`) — adopted by the two LEAK SCANNERS only. It
-  sweeps DB PATHS and collects MATCHES; the audit scripts sweep PROJECT ROOTS
-  and collect one audit per root, which is Tier 3.
-* **Tier 3, audit-script CLI plumbing** (:func:`run_audit_cli`,
-  :func:`sweep_project_roots`, the ``AUDIT_EXIT_*`` codes,
-  :data:`NO_PROJECT_ROOT_RESOLVED_MESSAGE`, :func:`format_kv_line`,
-  :func:`format_coverage_block`) — adopted by ``audit_wiped_metadata_files.py``
-  and ``audit_combine_gate_marker_loss.py`` (task 3616), and PARTIALLY by
-  ``census_tagger_debris.py`` (task 4525), which takes :func:`sweep_project_roots`
-  and the ``AUDIT_EXIT_*`` numbering but deliberately NOT :func:`run_audit_cli`.
-  Its reason is the SAME exit-1 semantic collision recorded at :66-72 for the
-  repair script, arriving from the other direction: :data:`AUDIT_EXIT_FINDINGS`
-  means "the read-only sweep found something dirty", but the census ALWAYS finds
-  records (507 measured across the six corpora when it landed), so routing
-  through :func:`run_audit_cli` would make its mandated user-observable signal —
-  "re-running the script reproduces the counts (exit 0)" — structurally
-  unreachable. It reuses 1 for a different meaning ("the committed artifact is
-  stale") while keeping 0/2/3 in numeric lockstep, enforced by a test in
-  ``tests/scripts/test_census_tagger_debris.py`` that imports these constants.
+  :func:`discover_project_roots`, :func:`discover_db_paths`,
+  :func:`discover_or_report_no_default_root` and
+  :data:`UNREADABLE_STORE_ERRORS`. Store paths and the known/default roots come
+  from ``shared.project_layout``; stores are opened through
+  ``shared.tasks_db_readonly.connect_ro``, whose refusal the sweep tiers catch
+  through :data:`UNREADABLE_STORE_ERRORS` to warn-and-skip one store.
+* **Tier 2, leak-scanner CLI plumbing**: :func:`run_scan_cli` /
+  :func:`sweep_databases` (db PATHS → MATCHES), :class:`ScanExit`,
+  :data:`SCAN_EXIT_MEANINGS` / :data:`SCAN_EXIT_CODE_EPILOG`,
+  :func:`add_db_discovery_args`, :data:`NO_DB_RESOLVED_MESSAGE`,
+  :func:`format_json`, :func:`truncate` and :func:`group_matches_by_db`.
+* **Tier 3, audit-script CLI plumbing**: :func:`run_audit_cli` /
+  :func:`sweep_project_roots` (project ROOTS → one audit each),
+  :class:`AuditExit`, :func:`audit_exit_meanings`,
+  :data:`NO_PROJECT_ROOT_RESOLVED_MESSAGE`, :func:`format_kv_line` and
+  :func:`format_coverage_block`.
 
-Both audit scripts deliberately keep their own ``format_report`` /
-``format_json`` / ``_build_parser``. What remains genuinely per-script, and
-must NOT be folded in here: the two ``--project-root``/``--json`` parsers and
-their two epilogs (one speaks of candidates, the other of ACTIONABLE findings
-and terminal-row suppression); wiped's ``--min-fidelity`` filter; both scripts'
-object-shaped rather than array-shaped JSON; combine's ``--project-id``
-handling; and each COVERAGE block's caveat PROSE and label set — only the
-block's alignment is shared, because those labels say what each script could
-not see. Folding any of them in would silently delete those semantics.
-
-Exit 3 is NOT among the differences: task 3474 gave :func:`run_scan_cli` the
-same "nothing was scanned/audited, so this is not a clean run" semantics that
-the audit scripts had, so ``docs/legibility/design-invariants.md``'s
-no-silent-fail-soft rule is honoured by every tier here. Tiers 2 and 3 spell
-the exit-3 GATE differently on purpose — see :func:`run_audit_cli`'s docstring
-for why the audit spelling does not port to Tier 2 and vice versa.
-
-THE THIRD COPY OF THE TIER-3 SKELETON, AND WHY IT STAYS OUT (task 3817).
-``repair_wiped_metadata_files.py`` — the WRITE counterpart to
-``audit_wiped_metadata_files.py`` — keeps its own ``EXIT_*`` ladder and its own
-per-root skip loop inside ``main_async`` instead of adopting
-:func:`run_audit_cli`. That is a decision, not an oversight. It reaches Tier 1
-discovery only second-hand, through the ``discover_project_roots`` re-export in
-``audit_wiped_metadata_files.py``. Its ONE direct import from this module is
-:data:`UNREADABLE_STORE_ERRORS`, so its per-root loop skips exactly what this
-tier skips. Four things Tier 3 cannot express, each measured in the source:
-
-1. ``main_async`` is ``async`` and awaits ``repair_project`` (itself
-   ``async def``), while :func:`run_audit_cli` and :func:`sweep_project_roots`
-   are synchronous — so adoption means adding an async TWIN of this whole tier
-   HERE, growing the shared module in order to shrink one caller, which inverts
-   task 3286's goal.
-2. On ``--apply`` an MCP client entered via ``contextlib.AsyncExitStack``
-   brackets the entire roots loop and can short-circuit with a FIFTH code,
-   ``EXIT_SERVER_UNREACHABLE``, in the window between root resolution and the
-   sweep; the only hook in that window, *on_roots*, returns None, so it can
-   neither supply that resource, nor abort with a caller-chosen code, nor tear
-   it down afterwards.
-3. Exit 1 collides SEMANTICALLY: :data:`AUDIT_EXIT_FINDINGS` means "the
-   read-only sweep found something dirty", ``EXIT_WRITE_FAILED`` means "a write
-   was attempted and REJECTED" — a distinction that script's epilog and its
-   ``test_main_apply_is_the_only_way_to_write`` both pin. The predicate's SHAPE
-   is not the obstacle (its ``bool(failed)`` maps onto an is-dirty check fine);
-   the MEANING is, and routing through one would make this tier's own
-   documented sense of 1 false for that adopter.
-4. :func:`run_audit_cli` prints its rendered report UNCONDITIONALLY, whereas the
-   repair suppresses it on a non-JSON empty run (its ``elif results:`` guard),
-   and the repair's exit-2/exit-3 stderr carry write-flavoured suffixes
-   ("NOTHING was examined" / "examined or written") that this tier's strings do
-   not.
-
-Because the write script stays out, no write-script control flow and no
-write-script dependency enters this module — so the "READ-ONLY tasks.db sweep
-scripts" framing this docstring opens with is CORRECT AS WRITTEN, a consequence
-of the decision rather than an oversight left standing. Nothing here needs
-rewording to accommodate a write caller, because there is none.
-
-The duplication that decision accepts is WATCHED, not merely tolerated. The
-numeric lockstep between this tier's ``AUDIT_EXIT_*`` codes and the repair's
-``EXIT_*`` codes is enforced by tests in
-``tests/scripts/test_repair_wiped_metadata_files.py``, so renumbering either
-copy fails CI instead of drifting silently. A reviewer who notices the third
-copy should land HERE rather than re-file the question: 3817 asked it,
-measured all four blockers, and closed it.
+Scripts that keep their own exit ladder, and why: task 3817's record in
+``plans/review-all-s25-scripts-instruments-prd.md`` (D12) for the repair
+script, and ``census_tagger_debris.py``'s CLI comment for the census.
 
 IMPORT-RESOLUTION CONTRACT — read before moving this file.
 This module MUST stay a flat sibling at ``scripts/_task_db_scan.py``. The
@@ -122,9 +34,12 @@ sweep scripts' CLI tests drive ``main()`` by shelling out
 processes. They resolve ``import _task_db_scan`` solely because a
 DIRECTLY-EXECUTED script places its own directory at ``sys.path[0]``.
 Therefore: never relocate this module into a package, and never invoke any of
-the three sweep scripts via ``python -m`` — either change breaks every CLI
-test at once. (In-process pytest resolution is separately handled by
+the sweep scripts via ``python -m`` — either change breaks every CLI test at
+once. ``_exit_table``, ``_plan_scope`` and ``_checkout`` are flat siblings under
+the same contract. (In-process pytest resolution is separately handled by
 ``scripts/tests/conftest.py``, which already puts ``scripts/`` on sys.path.)
+Its ``shared.*`` imports resolve through the ``_checkout`` binding, not
+``sys.path[0]``, so they leave this contract unchanged.
 """
 from __future__ import annotations
 
@@ -133,13 +48,16 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Callable, Sequence
-from enum import Enum
+from collections.abc import Callable, Mapping, Sequence
+from enum import IntEnum, unique
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import _checkout as _checkout
+from _exit_table import never_clean, render_exit_table
 from shared.project_layout import (
+    CheckoutRootError,
     StrPath,
     default_project_root,
     known_project_roots,
@@ -147,8 +65,10 @@ from shared.project_layout import (
     tasks_db,
 )
 
+from shared import tasks_db_readonly
+
 # ---------------------------------------------------------------------------
-# Tier 1 — tasks.db discovery (adopted by all three sweep scripts).
+# Tier 1 — tasks.db discovery.
 # ---------------------------------------------------------------------------
 
 
@@ -184,135 +104,12 @@ def decode_metadata(raw: object) -> dict:
     return payload
 
 
-class TaskDbProblem(Enum):
-    """Why :func:`connect_ro` refused a path — the discriminator to branch on.
-
-    An enum member rather than a substring of the message, so callers and
-    tests never grow an ad-hoc parser of prose that is free to improve.
-    """
-
-    ABSENT = "absent"
-    IS_A_DIRECTORY = "is_a_directory"
-    EMPTY_STUB = "empty_stub"
-    NO_TABLES = "no_tables"
-    NOT_A_DATABASE = "not_a_database"
-
-
-_REFUSAL_REMEDY = {
-    TaskDbProblem.ABSENT: (
-        "no such file. The live task store is the MAIN checkout's "
-        ".taskmaster/tasks/tasks.db; .taskmaster/ is not tracked in git, so it "
-        "never exists inside a worktree. `git worktree list --porcelain` names "
-        "the main checkout on its first line."
-    ),
-    TaskDbProblem.IS_A_DIRECTORY: (
-        "a directory, not a file. Two spellings land here: naming the "
-        "CONTAINING directory (.taskmaster/tasks) instead of the store inside "
-        "it (.taskmaster/tasks/tasks.db), and an EMPTY path string, which "
-        "resolves to the current working directory. sqlite opens neither — it "
-        "reports `disk I/O error`, which names no path and suggests a failing "
-        "disk rather than a mistyped argument."
-    ),
-    TaskDbProblem.EMPTY_STUB: (
-        "0 bytes — an empty stub, not a task store. Opening it read-only would "
-        "succeed and then answer `no such table: tasks`. Two things produce "
-        "one: the decoy .taskmaster/tasks.db that sits one directory ABOVE the "
-        "live .taskmaster/tasks/tasks.db, and a read-write sqlite3.connect of a "
-        "path that did not exist."
-    ),
-    TaskDbProblem.NO_TABLES: (
-        "a readable sqlite database with NO tables in it, so every query "
-        "against it answers `no such table: tasks`. This is what pointing at "
-        "the wrong .db file looks like from the inside — and it is also what "
-        "the 0-byte decoy above the live store becomes the moment any process "
-        "opens it read-write, which is why size alone cannot catch it."
-    ),
-    TaskDbProblem.NOT_A_DATABASE: (
-        "not a sqlite database at all — its bytes carry no database header, "
-        "so no query of any shape will run against it. A reader who lands "
-        "here is pointing at something other than a task store; the live one "
-        "is the MAIN checkout's .taskmaster/tasks/tasks.db."
-    ),
-}
-
-
-_SQLITE_NOTADB_ERRORCODE = 26
-
-TABLE_NAMES_SQL = (
-    "SELECT name FROM sqlite_master "
-    "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-)
-
-
-class TaskDbUnreadable(Exception):
-    """*path* is not a readable task store, for the structured *reason*.
-
-    Carries the resolved :attr:`path` and a :class:`TaskDbProblem`
-    :attr:`reason` as fields; the formatted message is for the human only.
-
-    Deliberately NOT a ``sqlite3.Error`` subclass, so a one-store reader's
-    broad ``except sqlite3.Error`` cannot swallow the refusal. This module's
-    sweep tiers skip it on purpose instead, by naming it explicitly in
-    :data:`UNREADABLE_STORE_ERRORS`.
-    """
-
-    def __init__(self, path: Path, reason: TaskDbProblem) -> None:
-        self.path = path
-        self.reason = reason
-        super().__init__(f"{path}: {_REFUSAL_REMEDY[reason]}")
-
-
 # What a multi-store sweep treats as ONE unreadable store, to warn about and
 # skip: a sqlite failure, or a connect_ro refusal.
-UNREADABLE_STORE_ERRORS: tuple[type[Exception], ...] = (sqlite3.Error, TaskDbUnreadable)
-
-
-def connect_ro(path: str | Path) -> sqlite3.Connection:
-    """Open *path* strictly read-only, or refuse with :class:`TaskDbUnreadable`.
-
-    Raises rather than returning a connection whose first query answers
-    ``no such table: tasks`` — an error that reads as "this store is empty"
-    when it in fact means "you are looking at the wrong file".
-
-    A store that cannot be OPENED for some other reason — permissions, a lock,
-    a file that vanished mid-call — propagates as the original
-    :class:`sqlite3.Error`. Only sqlite's own ``SQLITE_NOTADB`` becomes a
-    refusal, because only that code means the bytes are not a database;
-    ``SQLITE_IOERR`` for a directory is caught EARLIER, by ``is_dir()``, since
-    that code is indistinguishable from a genuinely failing disk;
-    :class:`sqlite3.OperationalError` is a SUBCLASS of
-    :class:`sqlite3.DatabaseError`, so branching on the exception class would
-    report every unreadable store as "not a database".
-
-    The URI is built from the RESOLVED absolute path, so a relative one cannot
-    be re-resolved against a different cwd by a subprocess or a later chdir —
-    the ``unable to open database file`` shape of the same confusion.
-
-    This is the single home for the read-only tasks.db open. The sweep scripts
-    adopt it too: their tiers catch the refusal through
-    :data:`UNREADABLE_STORE_ERRORS` and warn-and-skip that one store. A reader
-    that cannot import this module keeps its own open and says so at the site.
-    """
-    resolved = Path(path).resolve()
-    if not resolved.exists():
-        raise TaskDbUnreadable(resolved, TaskDbProblem.ABSENT)
-    if resolved.is_dir():
-        raise TaskDbUnreadable(resolved, TaskDbProblem.IS_A_DIRECTORY)
-    if resolved.stat().st_size == 0:
-        raise TaskDbUnreadable(resolved, TaskDbProblem.EMPTY_STUB)
-
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
-    try:
-        first_table = conn.execute(f"{TABLE_NAMES_SQL} LIMIT 1").fetchone()
-    except sqlite3.DatabaseError as exc:
-        conn.close()
-        if exc.sqlite_errorcode != _SQLITE_NOTADB_ERRORCODE:
-            raise
-        raise TaskDbUnreadable(resolved, TaskDbProblem.NOT_A_DATABASE) from exc
-    if first_table is None:
-        conn.close()
-        raise TaskDbUnreadable(resolved, TaskDbProblem.NO_TABLES)
-    return conn
+UNREADABLE_STORE_ERRORS: tuple[type[Exception], ...] = (
+    sqlite3.Error,
+    tasks_db_readonly.TaskDbUnreadable,
+)
 
 
 def resolve_project_roots(
@@ -331,6 +128,10 @@ def resolve_project_roots(
     filter on different things: :func:`discover_db_paths` drops a missing
     ``tasks.db``, while :func:`discover_project_roots` drops the ROOT owning
     one.
+
+    Raises ``shared.project_layout.CheckoutRootError`` when neither
+    *project_roots* nor the env names a root and the default cannot be
+    derived, because this copy sits in no git checkout.
     """
     if project_roots is not None:
         return list(project_roots)
@@ -351,8 +152,8 @@ def discover_project_roots(
     ``DASHBOARD_KNOWN_PROJECT_ROOTS`` (comma-separated, read from *env*,
     defaulting to the real ``os.environ``) > the dark-factory default root.
 
-    A root whose ``tasks.db`` does not exist is silently dropped — this never
-    raises on a missing or not-yet-set-up project.
+    A missing store is dropped silently; an underivable default root raises
+    ``CheckoutRootError`` (see :func:`resolve_project_roots`).
     """
     return [
         root
@@ -372,8 +173,8 @@ def discover_db_paths(
     ``DASHBOARD_KNOWN_PROJECT_ROOTS`` (read from *env*, defaulting to the
     real ``os.environ`` when *env* is None) > the dark-factory default root.
 
-    A resolved db path that does not exist on disk is silently skipped —
-    this never raises on a missing/not-yet-set-up project.
+    A missing store is dropped silently; an underivable default root raises
+    ``CheckoutRootError`` (see :func:`resolve_project_roots`).
     """
     if explicit_dbs is not None:
         candidates = list(explicit_dbs)
@@ -386,34 +187,25 @@ def discover_db_paths(
     return [path for path in candidates if os.path.exists(path)]
 
 
+def discover_or_report_no_default_root(discover: Callable[[], list[str]]) -> list[str]:
+    """What *discover* finds, or [] after saying on stderr why the default project root could not be derived.
+
+    The CLI tiers map [] to their exit-2 no-root outcome.
+    """
+    try:
+        return discover()
+    except CheckoutRootError as exc:
+        print(f"the dark-factory default project root could not be derived: {exc}", file=sys.stderr)
+        return []
+
+
 # ---------------------------------------------------------------------------
-# Tier 2 — leak-scanner CLI plumbing (the two leak scanners only).
+# Tier 2 — leak-scanner CLI plumbing.
 #
-# The AUDIT scripts do not adopt THIS tier, and should not: it sweeps db
-# PATHS and accumulates MATCHES, while they sweep project ROOTS and collect
-# exactly one audit object per root. That difference is load-bearing rather
-# than cosmetic — it is why the two tiers' exit-3 gates are spelled
-# differently (see run_scan_cli's comment below and run_audit_cli's
-# docstring). Their shared main() body is Tier 3 instead.
-#
-# Exit 3 (every resolved target failed, kept distinct from 0 per
-# docs/legibility/design-invariants.md's no-silent-fail-soft rule) is common
-# to both tiers as of task 3474, which is what makes this shared plumbing
-# consistent with the invariant rather than an exception to it.
-#
-# WHY THIS TIER RETURNS BARE 0/1/2/3 while Tier 3 returns named AUDIT_EXIT_*
-# constants: the two tiers' NUMBERS are identical and must stay in lockstep
-# (0 clean / 1 found something / 2 nothing resolved / 3 resolved but nothing
-# scanned-or-audited), but each number's SENTENCE is per-tier -- here 2 is "no
-# tasks.db resolvable" and 3 is "every resolved DATABASE was unreadable",
-# where Tier 3 speaks of project ROOTS. run_scan_cli's four returns all sit
-# inside one ~30-line body next to the comment that names each outcome, so the
-# literals stay readable in place; Tier 3 needed names because
-# audit_combine_gate_marker_loss.py ALIASES them into its own EXIT_* vocabulary
-# across a module boundary, where a re-spelled literal could silently drift
-# from what is actually returned. Left inline deliberately, not overlooked --
-# a shared tier-neutral set would have to be vague enough to cover both
-# wordings, losing exactly the precision AUDIT_EXIT_* carries.
+# Sweeps db PATHS and accumulates MATCHES, unlike Tier 3, which sweeps project
+# ROOTS and collects one audit per root. That difference is why the two tiers'
+# exit-3 gates are spelled differently (see run_scan_cli's comment below and
+# run_audit_cli's docstring).
 # ---------------------------------------------------------------------------
 
 # The exit-2 signal, emitted verbatim by both leak scanners.
@@ -422,28 +214,36 @@ NO_DB_RESOLVED_MESSAGE = (
     "DASHBOARD_KNOWN_PROJECT_ROOTS / the dark-factory default)"
 )
 
-# The shared --help epilog for both leak scanners' argparse parsers, spelling
-# out the same 0/1/2/3 contract run_scan_cli() actually returns (see its
-# docstring below). Hoisted here (task 3744, a follow-up to 3547's in-scope
-# mitigation) so the two scanners' _build_parser() import one copy instead of
-# each carrying its own byte-parallel prose that nothing kept in lockstep.
-#
-# THE HOIST DEDUPLICATED THE EPILOGS, NOT THE WHOLE CONTRACT. This constant is
-# the only --help-visible copy, but the same 0/1/2/3 numbers are still restated
-# in prose in THREE other places, and nothing enforces the lockstep -- edit
-# them together: run_scan_cli()'s docstring below, and each scanner's main()
-# docstring (scan_task_toolcall_leaks.py, scan_provenance_note_log_leaks.py).
-#
-# Preserve the wording verbatim if this ever needs editing: exit 3 is "EVERY
-# resolved tasks.db was unreadable" -- a single unreadable db among several is
-# NOT exit 3, it is a warn-and-continue skip (see run_scan_cli below).
-SCAN_EXIT_CODE_EPILOG = (
-    "exit codes: 0 = clean, no leaks found; 1 = at least one leak found; "
-    "2 = no tasks.db could be resolved from --db / --project-root / "
-    "DASHBOARD_KNOWN_PROJECT_ROOTS / the dark-factory default; 3 = every "
-    "resolved tasks.db was unreadable, so NOTHING was scanned (never treat "
-    "3 as a clean run)."
-)
+
+@unique
+class ScanExit(IntEnum):
+    """What :func:`run_scan_cli` returns: the leak scanners' exit codes."""
+
+    CLEAN = 0
+    MATCHES = 1
+    NO_DB = 2
+    NOTHING_SCANNED = 3
+
+
+# What each ScanExit member means, as both leak scanners' --help states it.
+# Exit 3 is "EVERY resolved tasks.db was unreadable" -- a single unreadable db
+# among several is NOT exit 3, it is a warn-and-continue skip (see
+# run_scan_cli below).
+SCAN_EXIT_MEANINGS: Mapping[ScanExit, str] = MappingProxyType({
+    ScanExit.CLEAN: "clean, no leaks found",
+    ScanExit.MATCHES: "at least one leak found",
+    ScanExit.NO_DB: (
+        "no tasks.db could be resolved from --db / --project-root / "
+        "DASHBOARD_KNOWN_PROJECT_ROOTS / the dark-factory default"
+    ),
+    ScanExit.NOTHING_SCANNED: (
+        "every resolved tasks.db was unreadable, so NOTHING was scanned "
+        f"({never_clean(ScanExit.NOTHING_SCANNED)})"
+    ),
+})
+
+# The shared --help epilog for both leak scanners' argparse parsers.
+SCAN_EXIT_CODE_EPILOG = render_exit_table(SCAN_EXIT_MEANINGS)
 
 
 def format_json(matches: Sequence[NamedTuple]) -> str:
@@ -538,13 +338,11 @@ def run_scan_cli(
     parser: argparse.ArgumentParser,
     scan_fn: Callable[[str], list[Any]],
     render: Callable[[list[Any], argparse.Namespace], str],
-) -> int:
+) -> ScanExit:
     """Shared leak-scanner ``main()`` body.
 
-    Exit codes: 0 = clean, 1 = at least one match found, 2 = no tasks.db could
-    be resolved from --db / --project-root / DASHBOARD_KNOWN_PROJECT_ROOTS /
-    the dark-factory default, 3 = every resolved database was unreadable, so
-    NOTHING was scanned (never treat 3 as a clean run).
+    Returns a :class:`ScanExit` member; :data:`SCAN_EXIT_MEANINGS` says what
+    each one means.
 
     A SINGLE unreadable database among several is not exit 3: it stays a
     warn-and-continue skip, and the readable remainder decides 0 vs 1.
@@ -566,10 +364,12 @@ def run_scan_cli(
     """
     args = parser.parse_args(argv)
 
-    db_paths = discover_db_paths(explicit_dbs=args.dbs, project_roots=args.project_roots)
+    db_paths = discover_or_report_no_default_root(
+        lambda: discover_db_paths(explicit_dbs=args.dbs, project_roots=args.project_roots)
+    )
     if not db_paths:
         print(NO_DB_RESOLVED_MESSAGE, file=sys.stderr)
-        return 2
+        return ScanExit.NO_DB
 
     matches, unreadable = sweep_databases(db_paths, scan_fn)
 
@@ -590,26 +390,22 @@ def run_scan_cli(
             "scanned (this is not a clean result)",
             file=sys.stderr,
         )
-        return 3
+        return ScanExit.NOTHING_SCANNED
 
-    return 1 if matches else 0
+    return ScanExit.MATCHES if matches else ScanExit.CLEAN
 
 
 # ---------------------------------------------------------------------------
-# Tier 3 — audit-script CLI plumbing (the two audit scripts).
+# Tier 3 — audit-script CLI plumbing.
 #
-# Adopted by audit_wiped_metadata_files.py and audit_combine_gate_marker_loss.py
-# (task 3616, closing task 3286's follow-on finding that the two audit main()s
-# were ~65 near-identical lines). This tier sweeps PROJECT ROOTS rather than db
-# paths, and its per-root callback returns exactly ONE audit object per root —
-# see sweep_project_roots' contract, which is what the exit-3 gate rests on.
-#
-# Each script keeps what genuinely differs: its own --project-root/--json
-# parser and epilog wording, its own report/JSON renderers, its own
-# "is this dirty?" predicate, and (for wiped) the --min-fidelity filter.
+# Sweeps PROJECT ROOTS rather than db paths, and its per-root callback returns
+# exactly ONE audit object per root — see sweep_project_roots' contract, which
+# is what the exit-3 gate rests on. Each adopter keeps its own parser, renderers
+# and "is this dirty?" predicate, and states its own OK/FINDINGS meanings
+# through audit_exit_meanings.
 # ---------------------------------------------------------------------------
 
-# The exit-2 signal, emitted verbatim by both audit scripts. Named to parallel
+# The exit-2 signal, emitted verbatim by every audit script. Named to parallel
 # NO_DB_RESOLVED_MESSAGE above, which carries the db-flavoured spelling.
 NO_PROJECT_ROOT_RESOLVED_MESSAGE = (
     "no project root resolvable with a readable tasks.db (checked "
@@ -617,16 +413,39 @@ NO_PROJECT_ROOT_RESOLVED_MESSAGE = (
     "dark-factory default)"
 )
 
-# Named rather than spelled inline so each script's epilog, its main()
-# docstring and run_audit_cli's returns can never drift into disagreeing about
-# what a number means — the property audit_combine_gate_marker_loss.py's
-# per-script EXIT_* names were introduced for, preserved here now that the
-# returns live behind a module boundary. Each denotes EXACTLY ONE outcome;
-# that is the whole reason 3 exists rather than being folded into 0.
-AUDIT_EXIT_OK = 0                # audited; nothing dirty found
-AUDIT_EXIT_FINDINGS = 1          # at least one dirty result (is_dirty fired)
-AUDIT_EXIT_NO_ROOT = 2           # no project root resolved to a readable tasks.db
-AUDIT_EXIT_NOTHING_AUDITED = 3   # roots resolved but EVERY one failed to audit
+
+@unique
+class AuditExit(IntEnum):
+    """What :func:`run_audit_cli` returns: the audit scripts' exit codes.
+
+    An adopter states what OK and FINDINGS mean for it through
+    :func:`audit_exit_meanings`; NO_ROOT and NOTHING_AUDITED mean the same for
+    every adopter. Each member denotes EXACTLY ONE outcome, which is the whole
+    reason NOTHING_AUDITED exists rather than being folded into OK.
+    """
+
+    OK = 0
+    FINDINGS = 1
+    NO_ROOT = 2
+    NOTHING_AUDITED = 3
+
+
+def audit_exit_meanings(*, ok: str, findings: str) -> Mapping[AuditExit, str]:
+    """An adopter's read-only :class:`AuditExit` meanings for its --help.
+
+    *ok* and *findings* are the adopter's own sentences; the NO_ROOT and
+    NOTHING_AUDITED sentences are this tier's.
+    """
+    return MappingProxyType({
+        AuditExit.OK: ok,
+        AuditExit.FINDINGS: findings,
+        AuditExit.NO_ROOT: "no project root resolved to a readable tasks.db",
+        AuditExit.NOTHING_AUDITED: (
+            "roots resolved but every one failed to audit, so NOTHING was "
+            f"audited ({never_clean(AuditExit.NOTHING_AUDITED)})"
+        ),
+    })
+
 
 
 def sweep_project_roots(
@@ -686,14 +505,12 @@ def run_audit_cli(
     render: Callable[[list[Any], argparse.Namespace], str],
     is_dirty: Callable[[list[Any]], bool],
     on_roots: Callable[[list[str], argparse.Namespace], None] | None = None,
-) -> int:
+) -> AuditExit:
     """Shared audit-script ``main()`` body.
 
-    Exit codes: :data:`AUDIT_EXIT_OK` (0) = audited, nothing dirty;
-    :data:`AUDIT_EXIT_FINDINGS` (1) = *is_dirty* fired;
-    :data:`AUDIT_EXIT_NO_ROOT` (2) = no project root resolved to a readable
-    tasks.db; :data:`AUDIT_EXIT_NOTHING_AUDITED` (3) = roots resolved but EVERY
-    one failed to audit, so NOTHING was audited (never treat 3 as a clean run).
+    Returns an :class:`AuditExit` member: FINDINGS when *is_dirty* fires, and
+    see :func:`audit_exit_meanings` for the tier-owned NO_ROOT and
+    NOTHING_AUDITED.
 
     A SINGLE unreadable project among several is not exit 3: it stays a
     warn-and-continue skip, and the readable remainder decides 0 vs 1.
@@ -746,14 +563,16 @@ def run_audit_cli(
     args = parser.parse_args(argv)
 
     # dest="project_roots" is the PARSER CONTRACT above, not an accident.
-    roots = discover_project_roots(project_roots=args.project_roots)
+    roots = discover_or_report_no_default_root(
+        lambda: discover_project_roots(project_roots=args.project_roots)
+    )
 
     if on_roots is not None:
         on_roots(roots, args)
 
     if not roots:
         print(NO_PROJECT_ROOT_RESOLVED_MESSAGE, file=sys.stderr)
-        return AUDIT_EXIT_NO_ROOT
+        return AuditExit.NO_ROOT
 
     audits, unreadable = sweep_project_roots(roots, lambda root: audit_fn(root, args))
 
@@ -766,9 +585,9 @@ def run_audit_cli(
             "audited (this is not a clean result)",
             file=sys.stderr,
         )
-        return AUDIT_EXIT_NOTHING_AUDITED
+        return AuditExit.NOTHING_AUDITED
 
-    return AUDIT_EXIT_FINDINGS if is_dirty(audits) else AUDIT_EXIT_OK
+    return AuditExit.FINDINGS if is_dirty(audits) else AuditExit.OK
 
 
 # --- Tier 3 reporting primitives (LAYOUT only, never the prose) -------------

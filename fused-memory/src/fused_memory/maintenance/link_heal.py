@@ -6,8 +6,8 @@ holds rows 0-5, and :data:`_VERDICT_TABLE` plus the half-link children guard in
 :func:`_verdict_row` hold the rest. Row 0 detaches an orchestrator completion
 record linked as a child. The orchestrator writes no link key, so triage
 stamped such a record's contest too, which is why row 0 outranks row 2. The
-kinds and the contested key are imported from ``server/grouped_read.py`` and
-never respelled.
+kinds are imported from ``memory_metadata.py`` and the contested key from
+``server/grouped_read.py``, never respelled.
 
 Row 2 protects a hand-declared contest only; a contest stamped by write triage
 (``TRIAGE_CONTESTED_METADATA_KEY``) is adjudicated and healed by detach only
@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from pathlib import Path
@@ -31,6 +31,7 @@ from types import MappingProxyType
 from typing import Any
 
 from fused_memory.maintenance.link_heal_store import (
+    CreatedWindow,
     LinkCensus,
     LinkHealStore,
     LiveRecord,
@@ -38,16 +39,14 @@ from fused_memory.maintenance.link_heal_store import (
     StoreReadFailed,
 )
 from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
+    CHILD_KINDS,
+    PARENT_ID_KEY,
+    SIGHTING_KIND,
     TRIAGE_CONTESTED_METADATA_KEY,
     is_orchestrator_completion_record,
 )
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CHILD_KINDS,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 KIND_KEY = 'kind'
 PEER_KIND = 'peer'
@@ -658,7 +657,20 @@ class RunCounts:
     ``unexamined`` counts the examined links that reached the verdict rows with no basis.
     ``adjudications_reused`` counts the adjudicator verdicts already ledgered at the
     texts a link shows; ``adjudication_failed`` the links the adjudicator was asked
-    about and gave no verdict.
+    about and gave no verdict. ``adjudications_asked`` counts the pairs put to the
+    adjudicator this run, failed ones included; ``adjudication_capped`` the
+    candidates the run did not ask because it reached its adjudication cap.
+    Capped candidates are also counted in ``unexamined`` and leave the run partial,
+    so a sweep holds its window until they have been asked.
+    ``withheld_uncalibrated`` counts the heals a writing sweep's plan run or an
+    apply run withheld because the adjudicator behind their verdict has no passing
+    calibration: a policy refusal, not a failure, so it leaves a run complete.
+    ``superseded`` counts the pending heals a plan run retired because its own
+    ruling on their link, at the texts they rest on, no longer plans them.
+    ``left_out_of_scope`` counts, by project, the pending heals of an apply run's
+    source in projects outside its scope: the scope at work, so a run stays complete.
+    ``left_dry_run_only`` counts, by project, the in-scope pending heals an
+    unattended apply left because only a ``--dry-run`` stands behind them; also policy.
     """
 
     links_total: int = 0
@@ -667,10 +679,13 @@ class RunCounts:
     unexamined: int = 0
     adjudications_reused: int = 0
     adjudication_failed: int = 0
+    adjudications_asked: int = 0
+    adjudication_capped: int = 0
     planned: int = 0
     planned_by_action: Mapping[str, int] = field(default_factory=dict)
     already_pending: int = 0
     undo_suppressed: int = 0
+    not_enabled: int = 0
     bases_unlinked: int = 0
     read_failed: int = 0
     applied: int = 0
@@ -678,6 +693,8 @@ class RunCounts:
     skipped_cap: int = 0
     failed: int = 0
     not_attempted: int = 0
+    withheld_uncalibrated: int = 0
+    superseded: int = 0
     stale_rating: int = 0
     contested_reported: int = 0
     chain_reported: int = 0
@@ -691,11 +708,12 @@ class RunCounts:
     caps_bit: tuple[str, ...] = ()
     stopped_by: str | None = None
     approved_plan_sha256: str | None = None
+    left_out_of_scope: Mapping[str, int] = field(default_factory=dict)
+    left_dry_run_only: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, 'planned_by_action', MappingProxyType(dict(self.planned_by_action)),
-        )
+        for name in ('planned_by_action', 'left_out_of_scope', 'left_dry_run_only'):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
         object.__setattr__(self, 'would_escape', tuple(self.would_escape))
         object.__setattr__(
             self, 'escaped', tuple(MappingProxyType(dict(entry)) for entry in self.escaped),
@@ -710,12 +728,15 @@ class RunCounts:
             self.skipped_cap,
             self.not_attempted,
             self.adjudication_failed,
+            self.adjudication_capped,
         )
         return not any(partial) and self.stopped_by is None
 
     def as_json(self) -> dict[str, Any]:
         document: dict[str, Any] = {item.name: getattr(self, item.name) for item in fields(self)}
         document['planned_by_action'] = dict(self.planned_by_action)
+        document['left_out_of_scope'] = dict(self.left_out_of_scope)
+        document['left_dry_run_only'] = dict(self.left_dry_run_only)
         document['would_escape'] = list(self.would_escape)
         document['escaped'] = [dict(entry) for entry in self.escaped]
         document['caps_bit'] = list(self.caps_bit)
@@ -724,9 +745,62 @@ class RunCounts:
 
 
 @dataclass(frozen=True)
+class LinkDecision:
+    """One examined link: as read, the verdict matched to it, and the table's outcome.
+
+    ``planned`` is the heal the outcome plans, set exactly when ``decision`` is a
+    :class:`HealAction`.
+    """
+
+    state: LinkState
+    basis: LinkBasis | None
+    decision: HealAction | Report
+    planned: PlannedAction | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.decision, HealAction) != (self.planned is not None):
+            raise ValueError(f'{self.decision} plans a heal exactly when it is a HealAction')
+
+    @property
+    def basis_ref(self) -> tuple[BasisSource | None, str | None]:
+        """The source and key the decision rests on: its heal's, else the matched verdict's."""
+        if self.planned is not None:
+            return self.planned.basis_source, self.planned.basis_key
+        if self.basis is not None:
+            return self.basis.source, self.basis.key
+        return None, None
+
+    def rules_on(self, heal: PlannedAction) -> bool:
+        """Whether this decision is a ruling on *heal*'s link at the texts *heal* rests
+        on: the same link, the child text read now, and the parent text read now unless
+        *heal* rests on the child alone. An unexamined link and a stale rating rule on
+        nothing."""
+        if self.decision in _NO_RULING:
+            return False
+        state = self.state
+        parent_sha256 = None if state.parent is None else state.parent.text_sha256
+        return (
+            heal.project_id == state.project_id
+            and heal.child_id == state.child.memory_id
+            and heal.pre_image.parent_id == state.link.parent_id
+            and heal.child_sha256 == state.child.text_sha256
+            and heal.parent_sha256 in (None, parent_sha256)
+        )
+
+
+#: The outcomes that judge nothing at the texts a link shows: no basis, or one
+#: that judges other texts.
+_NO_RULING = frozenset({Report.UNEXAMINED, Report.STALE_RATING})
+
+
+@dataclass(frozen=True)
 class Plan:
-    actions: tuple[PlannedAction, ...]
+    decisions: tuple[LinkDecision, ...]
     counts: RunCounts
+
+    @property
+    def actions(self) -> tuple[PlannedAction, ...]:
+        return tuple(item.planned for item in self.decisions if item.planned is not None)
 
 
 async def read_link_state(
@@ -779,14 +853,31 @@ class LinkReads:
 
 
 async def read_links(
-    store: LinkHealStore, census: LinkCensus, projects: Sequence[str],
+    store: LinkHealStore,
+    census: LinkCensus,
+    projects: Sequence[str],
+    created_in: CreatedWindow | None = None,
+    *,
+    presence_projects: Sequence[str] = (),
+    revisit: Mapping[str, Collection[str]] = MappingProxyType({}),
 ) -> LinkReads:
+    """Every live link of *projects*, only those whose child *created_in* admits
+    when it is given, then the children *revisit* names for each project, whatever
+    *created_in* says. Each child is read once; one that is no longer a link reads
+    as nothing, as a census child does.
+
+    A parent missing from its child's project is looked for in *projects* and in
+    *presence_projects*, so a subset run still reads a parent hosted elsewhere as
+    in another project rather than absent.
+    """
+    universe = tuple(dict.fromkeys((*projects, *presence_projects)))
     states: list[LinkState] = []
     unread: list[tuple[str, str]] = []
     for project_id in projects:
-        for child_id in await census.linked_ids(project_id):
+        census_ids = await census.linked_ids(project_id, created_in)
+        for child_id in dict.fromkeys((*census_ids, *revisit.get(project_id, ()))):
             try:
-                state = await read_link_state(store, project_id, child_id, projects)
+                state = await read_link_state(store, project_id, child_id, universe)
             except StoreReadFailed:
                 unread.append((project_id, child_id))
                 continue
@@ -811,9 +902,11 @@ async def build_plan(
     store: LinkHealStore,
     census: LinkCensus,
     projects: Sequence[str],
+    created_in: CreatedWindow | None = None,
 ) -> Plan:
-    """Decide every live link of *projects* against *bases*. Writes nothing."""
-    return plan_links(await read_links(store, census, projects), bases)
+    """Decide every live link of *projects* (narrowed by *created_in*, as in
+    :func:`read_links`) against *bases*. Writes nothing."""
+    return plan_links(await read_links(store, census, projects, created_in), bases)
 
 
 def _link_key(project_id: str, child_id: str, parent_id: str | None) -> tuple[str, str, str | None]:
@@ -832,15 +925,13 @@ class _PlanTally:
         self._matched: set[tuple[str, str, str | None]] = set()
         self._unread: set[tuple[str, str]] = set()
         self._reports: Counter[Report] = Counter()
-        self._actions: list[PlannedAction] = []
-        self._examined = 0
+        self._decisions: list[LinkDecision] = []
         self._adjudicated = 0
 
     def record_read_failure(self, project_id: str, child_id: str) -> None:
         self._unread.add((project_id, child_id))
 
     def record(self, state: LinkState) -> None:
-        self._examined += 1
         key = _link_key(state.project_id, state.child.memory_id, state.link.parent_id)
         basis = self._bases.get(key)
         if basis is not None:
@@ -848,10 +939,14 @@ class _PlanTally:
             if not is_stale(state, basis):
                 self._adjudicated += 1
         decision = decide(state, basis)
+        planned = None
         if isinstance(decision.outcome, HealAction):
-            self._actions.append(_planned_action(state, decision.outcome, decision.basis_source, basis))
+            planned = _planned_action(state, decision.outcome, decision.basis_source, basis)
         else:
             self._reports[decision.outcome] += 1
+        self._decisions.append(
+            LinkDecision(state=state, basis=basis, decision=decision.outcome, planned=planned),
+        )
 
     def _bases_unlinked(self) -> int:
         return sum(
@@ -862,17 +957,19 @@ class _PlanTally:
 
     def plan(self) -> Plan:
         reported: dict[str, Any] = {report.value: self._reports[report] for report in Report}
+        decisions = tuple(self._decisions)
+        actions = [item.planned for item in decisions if item.planned is not None]
         counts = RunCounts(
-            links_total=self._examined + len(self._unread),
-            examined=self._examined,
+            links_total=len(decisions) + len(self._unread),
+            examined=len(decisions),
             adjudicated=self._adjudicated,
-            planned=len(self._actions),
-            planned_by_action=Counter(action.action.value for action in self._actions),
+            planned=len(actions),
+            planned_by_action=Counter(action.action.value for action in actions),
             bases_unlinked=self._bases_unlinked(),
             read_failed=len(self._unread),
             **reported,
         )
-        return Plan(actions=tuple(self._actions), counts=counts)
+        return Plan(decisions=decisions, counts=counts)
 
 
 def _planned_action(

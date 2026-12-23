@@ -14,7 +14,7 @@ B9  — terminate= parameter: resolve_issue returns error dict naming 5 actions
 B10 — startup-sweep replay: stranded_blocked L1 filed, resolving flips to pending
 B11 — re-block guard threshold trip: 4th same-signature flip withheld + L2 urgent
 B12 — re-block guard signature reset: new signature resets counter to 1
-B13 — chokepoint downgrade vs sentinel: implementer/critical → blocking+suffix; sentinel keeps L2
+B13 — chokepoint downgrade vs sentinel: implementer/critical → blocking+original_severity; sentinel keeps L2
 B14 — legacy in-process dismiss: resolution_action=None + dismissed → close_only → no flip
 B15 — /unblock park protection: blocked task with open pending L1 → sweep files nothing
 """
@@ -27,6 +27,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import mock_lock_table, wire_scheduler_liveness_mock
 from _workflow_helpers import (
     PLAN,
@@ -34,6 +35,7 @@ from _workflow_helpers import (
     _build_workflow_with_escalation,
     _init_repo,
 )
+from escalation.abandon_children import ABANDON_REASON_NOTE
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
@@ -58,6 +60,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import WorkflowOutcome, _is_gating_escalation
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures — pre-2
@@ -386,8 +390,8 @@ class TestEscalationServerSeamB9B13:
         self, tmp_path: Path, caplog
     ):
         """[B13] escalate_blocker with implementer role + critical severity →
-        record severity='blocking', summary ends with '[downgraded:critical]',
-        WARNING logged (C4/D3 downgrade)."""
+        record severity='blocking', original_severity='critical', the summary
+        as written, WARNING logged (C4/D3 downgrade)."""
         server, queue = make_escalation_server(tmp_path)
         tool = await server.get_tool('escalate_blocker')
         assert tool is not None
@@ -411,8 +415,9 @@ class TestEscalationServerSeamB9B13:
         assert filed.level == 0, (
             f'Downgraded record must be level 0; got level={filed.level}'
         )
-        assert filed.summary.endswith('[downgraded:critical]'), (
-            f"Summary must end with '[downgraded:critical]'; got {filed.summary!r}"
+        assert filed.summary == 'boom', f'Summary must be kept as written; got {filed.summary!r}'
+        assert filed.original_severity == 'critical', (
+            f"original_severity must record the request; got {filed.original_severity!r}"
         )
 
         warning_msgs = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
@@ -443,8 +448,8 @@ class TestEscalationServerSeamB9B13:
         assert filed.level == 2, (
             f'Sentinel critical must be born-at-L2 (level=2); got level={filed.level}'
         )
-        assert '[downgraded' not in filed.summary, (
-            f'Sentinel summary must not contain downgrade marker; got {filed.summary!r}'
+        assert filed.original_severity is None, (
+            f'Sentinel severity was not downgraded, so no original_severity; got {filed.original_severity!r}'
         )
 
 
@@ -465,7 +470,7 @@ class TestSimpleDispatchB7B8B14:
             task_id=task_id,
             resolution_action='resume',
             status='resolved',
-            resolved_by='steward',  # NOT l2-cascade prefix → orphan path
+            resolved_by='steward',  # no cascade_parent_id → orphan path
             level=2,
         )
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
@@ -473,7 +478,7 @@ class TestSimpleDispatchB7B8B14:
         # Not in _escalation_events → orphan-unblock path fires.
         harness._escalation_events.clear()
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -491,7 +496,7 @@ class TestSimpleDispatchB7B8B14:
                 resolved_by='interactive',
                 level=level,
             )
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
             harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -508,7 +513,7 @@ class TestSimpleDispatchB7B8B14:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -664,11 +669,11 @@ class TestClusterActionsB4B5:
         )
         # Submit and mark as already resolved (simulating a real abandon).
         # We drive the harness callback directly.
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason={'kind': 'moot', 'note': ABANDON_REASON_NOTE},
         )
 
         # Sweep: task is 'cancelled' — sweep never touches it.
@@ -760,7 +765,7 @@ class TestRestartLiveWorkflowB6:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
@@ -809,7 +814,7 @@ class TestRestartLiveWorkflowB6:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
@@ -845,7 +850,8 @@ class TestReblockGuardB11B12:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -861,14 +867,14 @@ class TestReblockGuardB11B12:
         set_status_calls: list = []
         original_set = harness.scheduler.set_task_status
 
-        async def spy_set(task_id, status, **kw):  # noqa: F841
+        async def spy_set(task_id, status, **kw):
             set_status_calls.append(status)
             await original_set(task_id, status, **kw)
 
         harness.scheduler.set_task_status = spy_set  # type: ignore[method-assign]
 
         with caplog.at_level(logging.WARNING):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         # 4th flip must be WITHHELD.
@@ -905,7 +911,8 @@ class TestReblockGuardB11B12:
             task_id=task_id,
             category='infra_issue',
             summary='old problem',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         old_sig = Harness._reblock_signature(old_esc)
 
@@ -914,7 +921,8 @@ class TestReblockGuardB11B12:
             task_id=task_id,
             category='task_failure',
             summary='new failure mode',
-            resolved_by='l2-cascade:esc-200-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-200-1',
         )
         new_sig = Harness._reblock_signature(new_esc)
         assert new_sig != old_sig, 'Test setup error: signatures must differ'
@@ -930,13 +938,13 @@ class TestReblockGuardB11B12:
         set_status_calls: list = []
         original_set = harness.scheduler.set_task_status
 
-        async def spy_set(task_id, status, **kw):  # noqa: F841
+        async def spy_set(task_id, status, **kw):
             set_status_calls.append(status)
             await original_set(task_id, status, **kw)
 
         harness.scheduler.set_task_status = spy_set  # type: ignore[method-assign]
 
-        harness._on_escalation_resolved(new_esc)
+        deliver(harness, new_esc, parent=cascade_parent(new_esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must proceed (signature changed → reset to 1, not at threshold).
@@ -962,7 +970,8 @@ class TestReblockGuardB11B12:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         task_state, _ = _make_clobber_fake_scheduler(
             harness,
@@ -973,7 +982,7 @@ class TestReblockGuardB11B12:
         )
 
         # 1st flip.
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')
@@ -983,7 +992,7 @@ class TestReblockGuardB11B12:
         task_state['status'] = 'blocked'
 
         # 2nd flip.
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')

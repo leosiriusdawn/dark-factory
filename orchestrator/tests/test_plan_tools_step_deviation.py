@@ -28,8 +28,9 @@ from orchestrator.mcp.plan_tools import (
     _record_step_deviation,
 )
 
+pytestmark = pytest.mark.medium
+
 #: pytest finds a fixture by its name in the requesting module's namespace.
-plan_artifacts = _plan_markup_fixtures.plan_artifacts
 isolate_the_refusal_memo = _plan_markup_fixtures.isolate_the_refusal_memo
 
 _RECORD_KEYS = {
@@ -166,6 +167,7 @@ class TestRecordStepDeviation:
 class TestRecordedBy:
     def test_the_agent_session_sidecar_wins(self, artifacts):
         _seed_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-1')
         artifacts.write_agent_session(
             'claude-sess-1', 'implementer', '2026-10-15T07:00:00+00:00',
@@ -178,6 +180,7 @@ class TestRecordedBy:
 
     def test_falls_back_to_the_plan_session_id(self, artifacts):
         _seed_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-1')
 
         _record(artifacts)

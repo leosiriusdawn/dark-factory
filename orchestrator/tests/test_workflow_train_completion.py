@@ -41,6 +41,8 @@ from orchestrator.workflow import (
     WorkflowState,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_merge_provenance():
@@ -164,7 +166,7 @@ def _make(
     )
 
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.worktree = Path(f'/tmp/wt-{task_id}')
     wf.event_store = None
 

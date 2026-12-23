@@ -79,6 +79,7 @@ from _workflow_helpers import (
     _make,
     _make_review,
     _make_warmlane_workflow,
+    agent_side_artifacts,
     fixed_prompt,
 )
 from escalation.models import Escalation
@@ -87,15 +88,18 @@ from shared.task_statuses import TaskStatus
 from shared.task_transitions import ActorClass, is_legal_transition, outcome_allows_status
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.agents.roles import _FAMILY_TOOL_PREFIXES, ROLES, AgentRole
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.agents.roles import _FAMILY_TOOL_PREFIXES, LEAF_OWNER, ROLES, AgentRole
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import TaskReport
+from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig, TrialArms
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.module_charter import derive_modules
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import BlastRadiusResult, SetTaskStatusRejected, TaskAssignment
+from orchestrator.slot_lease import SlotLease
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
@@ -104,6 +108,7 @@ from orchestrator.workflow_types import (
     STATE_TO_STATUS,
     BlockDisposition,
     IllegalTransition,
+    PublishedStewardOutcome,
     RequeueKind,
     StewardInterrupted,
     StewardResolved,
@@ -115,6 +120,8 @@ from orchestrator.workflow_types import (
     _lookup_disposition,
     classify_failure,
 )
+
+pytestmark = pytest.mark.medium
 
 
 @pytest.fixture(autouse=True)
@@ -269,11 +276,10 @@ class TestGuardCollapseEquivalence:
         # isolation this exact shape resolves has_work=True — see
         # test_workflow_merge_provenance.py's
         # main_implementer_nonempty_steps_completed classification case).
-        f.artifacts.append_iteration_log({
-            'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'oldbase',
-        })
+        f.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='oldbase', summary='s1',
+        ))
 
         # Producer-level: SHA equality (wt_head == base_commit == 'oldbase')
         # must veto the log noise directly.
@@ -467,6 +473,33 @@ def _force_blocked_exit_over_a_done_row(
     )
 
 
+def _land_abandon_after_the_yield_read(
+    scheduler: FakeScheduler, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An abandon that stamped before the workflow blocked, but whose
+    'cancelled' write lands only after the workflow's yield read: that read
+    sees the claimed row, every later read sees 'cancelled'.
+    """
+    real_set = scheduler.set_task_status
+    real_get = scheduler.get_status
+    armed = {'abandon': False}
+
+    async def set_task_status(task_id, status, **kwargs):
+        if status == 'blocked' and scheduler.blocked_writes_suppressed(task_id):
+            armed['abandon'] = True
+        await real_set(task_id, status, **kwargs)
+
+    async def get_status(task_id):
+        status = await real_get(task_id)
+        if armed['abandon']:
+            armed['abandon'] = False
+            await real_set(task_id, 'cancelled')
+        return status
+
+    monkeypatch.setattr(scheduler, 'set_task_status', set_task_status)
+    monkeypatch.setattr(scheduler, 'get_status', get_status)
+
+
 class _WideningArchitectStub(AgentStub):
     """Architect whose plan.files reaches a module the task does not lock, so
     ``_plan`` must ask the scheduler for an additional lock."""
@@ -475,9 +508,9 @@ class _WideningArchitectStub(AgentStub):
         plan = dict(PLAN)
         plan['files'] = ['lib.py', 'locked_module.py']
         plan['_schema_version'] = 1
-        task_dir = TaskArtifacts(cwd).root
-        task_dir.mkdir(parents=True, exist_ok=True)
-        (task_dir / 'plan.json').write_text(json.dumps(plan, indent=2) + '\n')
+        plan_path = agent_side_artifacts(cwd).artifact_path('plan.json')
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        plan_path.write_text(json.dumps(plan, indent=2) + '\n')
         return AgentResult(success=True, output='Plan created', cost_usd=0.50)
 
 
@@ -497,6 +530,7 @@ class _WideningReplanStub(AgentStub):
             self._blocked = True
             review = _make_review(role, 'ISSUES_FOUND', [{
                 'severity': 'blocking',
+                'kind': 'test_quality',
                 'location': 'lib.py:5',
                 'category': 'missing_edge_case',
                 'description': 'No test for empty name',
@@ -508,7 +542,7 @@ class _WideningReplanStub(AgentStub):
         )
 
     async def _architect(self, cwd: Path) -> AgentResult:
-        plan_path = TaskArtifacts(cwd).root / 'plan.json'
+        plan_path = agent_side_artifacts(cwd).artifact_path('plan.json')
         if plan_path.exists():
             plan = json.loads(plan_path.read_text())
             plan['files'] = [*plan['files'], 'locked_module.py']
@@ -602,8 +636,8 @@ def _wire_simple_task_run(
         stub.calls.append('simple_task')
         if simple_widens:
             cwd: Path = kwargs['cwd']
-            root = TaskArtifacts(cwd, TaskArtifacts.meta_root_for(cwd.parent, cwd.name)).root
-            root.mkdir(parents=True, exist_ok=True)
+            plan_path = agent_side_artifacts(cwd).artifact_path('plan.json')
+            plan_path.parent.mkdir(parents=True, exist_ok=True)
             plan = {
                 **PLAN, '_schema_version': 1,
                 'files': ['lib.py', 'locked_module.py'],
@@ -612,7 +646,7 @@ def _wire_simple_task_run(
                     for step in PLAN['steps']
                 ],
             }
-            (root / 'plan.json').write_text(json.dumps(plan, indent=2) + '\n')
+            plan_path.write_text(json.dumps(plan, indent=2) + '\n')
         return AgentResult(success=True, output='Simple task done', cost_usd=0.30)
 
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', _invoke)
@@ -638,6 +672,81 @@ def _drive_simple_task_into_lock_conflict(
         simple_widens=True, conflict=conflict,
     )
     return workflow, scheduler
+
+
+def _leaf_owner_plan(files: list[str]) -> dict:
+    return {
+        **PLAN, '_schema_version': 1, 'files': files,
+        'steps': [{**step, 'status': 'done', 'commit': 'abc123'} for step in PLAN['steps']],
+    }
+
+
+def _wire_leaf_owner_run(
+    config: OrchestratorConfig,
+    git_ops: GitOps,
+    task_assignment: TaskAssignment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    leaf_plan_files: list[str] | None,
+    trial_arms: TrialArms = TrialArms.OFF,
+    task_id: str | None = None,
+    declare: bool = True,
+    lock_grants: bool = False,
+) -> tuple[TaskWorkflow, FakeScheduler, AgentStub, list[str], AsyncMock]:
+    """Wire a real run() for a task declaring ``execution_path: leaf_owner``.
+
+    The LEAF_OWNER session is recognised by its system prompt. With
+    *leaf_plan_files* it completes a plan over those files with every step
+    done; with None it writes nothing and gives up. Any architect that runs
+    widens, and unless *lock_grants* the scheduler reports every lock request
+    as a conflict, as in :func:`_wire_simple_task_run`.
+    Returns the workflow, scheduler, stub, the ordered ``order`` log of
+    emitted event types and agent calls, and the verify mock.
+    """
+    stub = _WideningArchitectStub()
+    task_id = task_id or task_assignment.task_id
+    metadata = dict(task_assignment.task['metadata'])
+    if declare:
+        metadata['execution_path'] = 'leaf_owner'
+    assignment = replace(
+        task_assignment, task_id=task_id,
+        task={**task_assignment.task, 'id': task_id, 'metadata': metadata},
+    )
+    config = config.model_copy(update={'leaf_owner_path': LeafOwnerPathConfig(trial_arms=trial_arms)})
+    workflow, scheduler = _build_workflow(config, git_ops, assignment, stub)
+    scheduler.blast_radius_result = BlastRadiusResult(applied=lock_grants)
+    order: list[str] = []
+    event_store = MagicMock()
+    event_store.emit.side_effect = lambda event_type, *a, **kw: order.append(str(event_type))
+    workflow.event_store = event_store
+
+    async def _invoke(**kwargs: Any) -> AgentResult:
+        order.append('agent')
+        if kwargs['system_prompt'] != LEAF_OWNER.system_prompt:
+            return await stub.invoke_agent(**kwargs)
+        stub.calls.append('leaf_owner')
+        if leaf_plan_files is not None:
+            plan_path = agent_side_artifacts(kwargs['cwd']).artifact_path('plan.json')
+            plan_path.parent.mkdir(parents=True, exist_ok=True)
+            plan_path.write_text(json.dumps(_leaf_owner_plan(leaf_plan_files), indent=2) + '\n')
+        return AgentResult(success=True, output='Leaf owned', cost_usd=3.0)
+
+    verify = AsyncMock(return_value=VerifyResult(
+        passed=True, test_output='OK', lint_output='', type_output='', summary='All checks passed',
+    ))
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', _invoke)
+    monkeypatch.setattr('orchestrator.workflow.run_scoped_verification', verify)
+    return workflow, scheduler, stub, order, verify
+
+
+def _path_selections(workflow: TaskWorkflow) -> list[dict]:
+    """The ``execution_path_selected`` payloads *workflow*'s recording event store saw."""
+    event_store = workflow.event_store
+    assert isinstance(event_store, MagicMock)
+    return [
+        c.kwargs['data'] for c in event_store.emit.call_args_list
+        if c.args and c.args[0] == EventType.execution_path_selected
+    ]
 
 
 @pytest.mark.asyncio
@@ -800,10 +909,12 @@ class TestStateMachineLegalityAndConsistency:
     async def test_row6_exit_while_an_action_teardown_owns_the_row_is_unjudged(
         self, config, git_ops, task_assignment, monkeypatch, caplog,
     ):
-        """A Table-B restart tears the slot down mid-run: the harness writes
-        'pending' and absorbs this workflow's own 'blocked' write.  The row is
-        the teardown's, so the outcome<->status half goes unjudged — the same
-        carve-out as eval mode and a hard cancel."""
+        """A Table-B abandon tears the slot down mid-run: it absorbs this
+        workflow's own 'blocked' write, and its 'cancelled' write lands only
+        after the workflow's yield read.  The SOFT_CANCELLED exit then sits
+        over a 'cancelled' row, and only the teardown carve-out leaves the
+        outcome<->status half unjudged — the same carve-out as eval mode and a
+        hard cancel."""
         from shared.cli_invoke import AllAccountsCappedException
 
         stub = AgentStub()
@@ -814,7 +925,6 @@ class TestStateMachineLegalityAndConsistency:
 
         async def raise_cap_exc(*args, **kwargs):
             scheduler.blocked_write_suppressed_ids.add(tid)
-            await scheduler.set_task_status(tid, 'pending')
             raise AllAccountsCappedException(
                 retries=3, elapsed_secs=120.0, label='Task 42 [architect]',
             )
@@ -824,12 +934,16 @@ class TestStateMachineLegalityAndConsistency:
             'orchestrator.workflow.run_scoped_verification',
             AsyncMock(side_effect=AssertionError('run_scoped_verification must not be called')),
         )
+        _land_abandon_after_the_yield_read(scheduler, monkeypatch)
         caplog.set_level(logging.WARNING, logger=_EXIT_CONTRACT_LOGGER)
 
         report = await workflow.run()
 
-        assert report.outcome == WorkflowOutcome.BLOCKED
-        assert scheduler.statuses[tid][-1] == 'pending'
+        assert report.outcome == WorkflowOutcome.SOFT_CANCELLED
+        assert report.phase == workflow.machine.state
+        last = scheduler.statuses[tid][-1]
+        assert last == 'cancelled'
+        assert not outcome_allows_status(report.outcome, last)
         assert _exit_contract_records(caplog, 'violation') == []
         assert _exit_contract_events(event_store) == []
 
@@ -1036,10 +1150,35 @@ class TestStateMachineLegalityAndConsistency:
         report = await workflow.run()
 
         assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
         assert scheduler.statuses[workflow.task_id][-1] == 'pending'
         assert _exit_contract_records(caplog, 'store_unavailable') == []
         assert _exit_contract_records(caplog, 'violation') == []
         assert _exit_contract_events(event_store) == []
+
+    @pytest.mark.parametrize(
+        'drive', [
+            _drive_plan_into_lock_conflict,
+            _drive_replan_into_lock_conflict,
+            _drive_simple_task_into_lock_conflict,
+        ],
+        ids=['plan', 'replan', 'simple'],
+    )
+    @pytest.mark.parametrize('counts', [True, False], ids=['counted', 'uncounted'])
+    async def test_row6_lock_conflict_carries_whether_its_requeue_counts(
+        self, drive, counts, config, git_ops, task_assignment, monkeypatch,
+    ):
+        """A widening only sealed attempts refused requeues without a count (plans/start-on-queued-work-prd.md row 33)."""
+        workflow, _scheduler = drive(
+            config, git_ops, task_assignment, monkeypatch,
+            BlastRadiusResult(applied=False, counts_against_requeue_cap=counts),
+        )
+
+        report = await workflow.run()
+
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
+        assert report.counts_against_requeue_cap is counts
 
     async def test_row6_simple_task_give_up_falls_through_to_the_architect(
         self, config, git_ops, task_assignment, monkeypatch,
@@ -1166,9 +1305,9 @@ class TestStateMachineLegalityAndConsistency:
 
         async def _agent_reports_unactionable(*, cwd: Path, **kwargs) -> AgentResult:
             dispatched.append(cwd)
-            TaskArtifacts(
-                cwd, TaskArtifacts.meta_root_for(cwd.parent, cwd.name),
-            ).write_unactionable_task(reason='the spec contradicts itself', evidence='ev')
+            agent_side_artifacts(cwd).write_unactionable_task(
+                reason='the spec contradicts itself', evidence='ev',
+            )
             return AgentResult(success=True, output='', cost_usd=0.5)
 
         monkeypatch.setattr(scheduler, 'set_task_status', _cancelled_row_refuses_the_park)
@@ -1290,7 +1429,7 @@ class TestHarnessConsumesTerminalReport:
                 modules=[],
             )
             sem = asyncio.Semaphore(1)
-            result = await harness._run_slot(assignment, sem)
+            result = await harness._run_slot(assignment, SlotLease(assignment.task_id, harness.scheduler, sem))
 
         assert result is not None
         return result
@@ -1486,12 +1625,12 @@ class TestStewardOutcomeRouting:
     ):
         wf = _make_workflow(tmp_path=tmp_path)
         wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(
-            StewardResolved(resolution_text='fixed the flaky import'),
-        )
+        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
+            'esc-2253-1', StewardResolved(resolution_text='fixed the flaky import'),
+        ))
         wf.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        outcome = await wf._await_steward_completion()
+        outcome = await wf._await_steward_completion(escalation_id=None)
 
         assert outcome == StewardResolved(resolution_text='fixed the flaky import')
 
@@ -1501,13 +1640,13 @@ class TestStewardOutcomeRouting:
         """The SINGLE isinstance dispatch (workflow.py:8685-8759):
         StewardResolved -> REQUEUED via ``_requeue()``/pending, with NO
         timestamp-window/queue-forensics read — ``escalation_queue.get_by_task``
-        is never consulted for this outcome."""
+        is consulted only for the open-L1 hand-off override's level-1 read."""
         wf = _make_workflow(tmp_path=tmp_path, with_escalation_queue=True)
         wf._steward = MagicMock()
         wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(
-            StewardResolved(resolution_text='fixed it'),
-        )
+        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
+            'esc-2253-1', StewardResolved(resolution_text='fixed it'),
+        ))
         wf.scheduler.get_status = AsyncMock(return_value='blocked')
 
         outcome = await wf._mark_blocked('agent hit a transient failure')
@@ -1516,7 +1655,10 @@ class TestStewardOutcomeRouting:
         wf.scheduler.set_task_status.assert_any_call(  # type: ignore[attr-defined]
             wf.task_id, 'pending',
         )
-        wf.escalation_queue.get_by_task.assert_not_called()  # type: ignore[union-attr]
+        queue = wf.escalation_queue
+        assert isinstance(queue, MagicMock)
+        reads = queue.get_by_task.call_args_list
+        assert all(c.kwargs.get('level') == 1 for c in reads), reads
 
     # -- Row 8: StewardTerminalDecision --------------------------------------
 
@@ -1532,12 +1674,12 @@ class TestStewardOutcomeRouting:
         wf._steward_outcome_channel = asyncio.Queue()
         # An unrelated outcome sits on the channel; the terminal/deferred
         # status read still wins.
-        wf._steward_outcome_channel.put_nowait(
-            StewardResolved(resolution_text='irrelevant — status overrides'),
-        )
+        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
+            'esc-2253-1', StewardResolved(resolution_text='irrelevant — status overrides'),
+        ))
         wf.scheduler.get_status = AsyncMock(return_value=status)
 
-        outcome = await wf._await_steward_completion()
+        outcome = await wf._await_steward_completion(escalation_id=None)
 
         assert outcome == StewardTerminalDecision(new_status=TaskStatus(status))
 
@@ -1547,9 +1689,9 @@ class TestStewardOutcomeRouting:
         wf = _make_workflow(tmp_path=tmp_path, with_escalation_queue=True)
         wf._steward = MagicMock()
         wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(
-            StewardResolved(resolution_text='irrelevant — status overrides'),
-        )
+        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
+            'esc-2253-1', StewardResolved(resolution_text='irrelevant — status overrides'),
+        ))
         wf.scheduler.get_status = AsyncMock(return_value='done')
 
         outcome = await wf._mark_blocked('agent hit a transient failure')
@@ -1568,9 +1710,9 @@ class TestStewardOutcomeRouting:
         wf = _make_workflow(tmp_path=tmp_path, with_escalation_queue=True)
         wf._steward = MagicMock()
         wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(
-            StewardResolved(resolution_text='irrelevant — status overrides'),
-        )
+        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
+            'esc-2253-1', StewardResolved(resolution_text='irrelevant — status overrides'),
+        ))
         wf.scheduler.get_status = AsyncMock(return_value='cancelled')
         wf._ensure_l1_escalation_for_blocked = AsyncMock()
 
@@ -1589,9 +1731,9 @@ class TestStewardOutcomeRouting:
         wf = _make_workflow(tmp_path=tmp_path, with_escalation_queue=True)
         wf._steward = MagicMock()
         wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(
-            StewardInterrupted('attempt_cap', wip_commits_present=True),
-        )
+        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
+            'esc-2253-1', StewardInterrupted('attempt_cap', wip_commits_present=True),
+        ))
         wf.scheduler.get_status = AsyncMock(return_value='blocked')
         pending_l0 = MagicMock(id='esc-orig-0')
         wf.escalation_queue.get_by_task.return_value = [pending_l0]  # type: ignore[union-attr]
@@ -1643,18 +1785,19 @@ class TestStewardOutcomeRouting:
         filed at level 1 — now possible via ``escalate_blocker(level=1)`` —
         survives it BY CONSTRUCTION, with no ``agent_role`` predicate to
         defeat.  This pins that structural property against a future widening
-        of the sweep's scope.
+        of the sweep's scope.  The L1 is info so the open-L1 hand-off override
+        lets the requeue reach the sweep; a blocking one would divert it.
         """
         wf = _make_workflow(tmp_path=tmp_path, with_escalation_queue=True)
         wf._steward = MagicMock()
         wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(
-            StewardInterrupted('timeout', wip_commits_present=True),
-        )
+        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
+            'esc-2253-1', StewardInterrupted('timeout', wip_commits_present=True),
+        ))
         wf.scheduler.get_status = AsyncMock(return_value='blocked')
         l0 = _make_escalation(id='esc-42-1', level=0, agent_role='orchestrator')
         l1 = _make_escalation(
-            id='esc-42-2', level=1, agent_role='steward',
+            id='esc-42-2', level=1, agent_role='steward', severity='info',
             category='infra_issue', summary='steward re-escalation',
         )
         wf.escalation_queue.get_by_task.side_effect = (  # type: ignore[union-attr]
@@ -1690,9 +1833,9 @@ class TestStewardOutcomeRouting:
         wf = _make_workflow(tmp_path=tmp_path, with_escalation_queue=True)
         wf._steward = MagicMock()
         wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(
-            StewardInterrupted('timeout', wip_commits_present=True),
-        )
+        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
+            'esc-2253-1', StewardInterrupted('timeout', wip_commits_present=True),
+        ))
         wf.scheduler.get_status = AsyncMock(return_value='blocked')
         swept = [
             _make_escalation(id='esc-42-1', level=0, agent_role='orchestrator'),
@@ -1777,8 +1920,10 @@ class TestStewardOutcomeRouting:
 
         mock_invoke.assert_not_called()
         steward.escalation_queue.submit.assert_not_called()  # type: ignore[attr-defined]  # no L1 filed
-        assert channel.get_nowait() == StewardInterrupted(
-            reason='attempt_cap', wip_commits_present=True,
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardInterrupted(
+                reason='attempt_cap', wip_commits_present=True,
+            ),
         )
 
     # -- Row 9 cancel-safety guard --------------------------------------------
@@ -1813,7 +1958,7 @@ class TestStewardOutcomeRouting:
 
 # ---------------------------------------------------------------------------
 # Boundary rows 10-11 — BlockDisposition (``classify_failure`` PRODUCER ↔ the
-# four independent ``AllAccountsCappedException`` cap-catch-site CONSUMERs),
+# three independent ``AllAccountsCappedException`` cap-catch-site CONSUMERs),
 # BD-1 / BD-2.
 # ---------------------------------------------------------------------------
 
@@ -1842,9 +1987,8 @@ def _public_exception_types(module):
 
 class TestBlockDispositionOneClassifierAndCompleteness:
     """Boundary rows 10-11 (PRD §9): ``classify_failure`` (PRODUCER) ↔ the
-    four independent ``AllAccountsCappedException`` cap-catch sites —
-    ``workflow.run()``, ``steward._pre_triage_suggestions``,
-    ``review_checkpoint.run_focused``, ``dry_run_unblock.run_dry_run_unblock``
+    three independent ``AllAccountsCappedException`` cap-catch sites —
+    ``workflow.run()``, ``review_checkpoint.run_focused``, ``dry_run_unblock.run_dry_run_unblock``
     (CONSUMERs) — plus the BD-2 completeness sweep, BD-1 / BD-2.
     """
 
@@ -1853,7 +1997,7 @@ class TestBlockDispositionOneClassifierAndCompleteness:
     def test_row10_two_distinct_cap_instances_classify_identically(self):
         """classify_failure is a function of the exception's TYPE alone —
         payload (retries/elapsed_secs/label) never affects the resolved
-        disposition, so all four cap sites below are guaranteed to consult
+        disposition, so all three cap sites below are guaranteed to consult
         an IDENTICAL BlockDisposition regardless of instance payload."""
         from shared.cli_invoke import AllAccountsCappedException
 
@@ -1899,48 +2043,12 @@ class TestBlockDispositionOneClassifierAndCompleteness:
         assert mark_blocked_spy.await_args is not None
         assert mark_blocked_spy.await_args.kwargs.get('escalate_to_human', False) is False
 
-    # -- Row 10 (BD-1): the other three sites consult the SAME classifier ----
+    # -- Row 10 (BD-1): the other two sites consult the SAME classifier ------
     # (sentinel-patched — proves consultation rather than a coincidental
     # literal match; reuses each sibling seam's own exposed helper factories,
     # imported function-locally — a local `from X import Y` binds Y only in
     # this function's namespace, so it does not collide with this module's
     # own row-8 `_make_escalation` module-level name.)
-
-    @pytest.mark.asyncio
-    async def test_row10_steward_pre_triage_consults_shared_classifier(self, caplog, make_steward):
-        import json
-        import logging
-
-        from shared.cli_invoke import AllAccountsCappedException
-        from test_suggestion_triage import _make_escalation, _make_suggestions
-
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        escalation = _make_escalation(detail=json.dumps(suggestions))
-        cap_exc = AllAccountsCappedException(
-            retries=2, elapsed_secs=30.0, label='Steward for task 42 [pre-triage]',
-        )
-        sentinel = BlockDisposition(
-            category=FailureCategory.NONE,
-            escalate_to_human=False,
-            requeue_kind=RequeueKind.BLOCK,
-            counts_against_requeue_cap=True,
-            reason_prefix='SENTINEL_steward_cap',
-            block_class=BlockClass.AGENT_FAILURE,
-        )
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry', AsyncMock(side_effect=cap_exc),
-        ), patch(
-            'orchestrator.steward.classify_failure', lambda _e: sentinel,
-        ), caplog.at_level(logging.WARNING, logger='orchestrator.steward'):
-            result = await steward._pre_triage_suggestions(escalation)
-
-        assert result is escalation
-        warning_texts = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any('sentinel_steward_cap' in t.lower() for t in warning_texts), (
-            f'Expected warning single-sourced from classify_failure, got: {warning_texts}'
-        )
 
     @pytest.mark.asyncio
     async def test_row10_review_checkpoint_consults_shared_classifier(
@@ -2263,3 +2371,82 @@ class TestCapabilityWiringImportAssert:
             f"Expected no 'plan-tools' server wired (role.mcp_families=frozenset()) "
             f'but found one in mcp_config={mcp_config!r}.'
         )
+
+
+@pytest.mark.asyncio
+class TestLeafOwnerDispatch:
+    """The leaf-owner path through the public run() seam (task 5372)."""
+
+    async def test_a_leaf_owner_that_writes_no_plan_falls_through_to_the_architect(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, stub, _order, _verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=None,
+        )
+
+        report = await workflow.run()
+
+        assert stub.calls[:2] == ['leaf_owner', 'architect']
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.detail.startswith('Plan expansion blocked')
+
+    async def test_a_completed_leaf_owner_plan_skips_the_architect_and_reaches_verify(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, stub, _order, verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=['lib'], lock_grants=True,
+        )
+
+        await workflow.run()
+
+        assert stub.calls[0] == 'leaf_owner'
+        assert 'architect' not in stub.calls
+        verify.assert_awaited()
+
+    async def test_the_odd_id_control_arm_runs_the_full_pipeline(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, stub, _order, _verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=['lib.py'],
+            trial_arms=TrialArms.TASK_ID_PARITY, task_id='43',
+        )
+
+        await workflow.run()
+
+        assert stub.calls[0] == 'architect'
+        assert 'leaf_owner' not in stub.calls
+        assert [(d['path'], d['reason'], d['trial_arm']) for d in _path_selections(workflow)] == [
+            ('pipeline', 'trial_control', 'pipeline'),
+        ]
+
+    async def test_one_selection_event_precedes_the_first_agent_call(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, _stub, order, _verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=None,
+        )
+
+        await workflow.run()
+
+        assert _path_selections(workflow) == [{
+            'path': 'leaf_owner', 'reason': 'declared', 'trial_arm': None,
+            'declared_execution_path': 'leaf_owner',
+            'declared_files': task_assignment.task['metadata']['files'],
+        }]
+        assert order.index(str(EventType.execution_path_selected)) < order.index('agent')
+
+    async def test_an_undeclared_task_records_the_pipeline(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, _scheduler, stub, _order, _verify = _wire_leaf_owner_run(
+            config, git_ops, task_assignment, monkeypatch, leaf_plan_files=None, declare=False,
+        )
+
+        await workflow.run()
+
+        assert stub.calls[0] == 'architect'
+        assert _path_selections(workflow) == [{
+            'path': 'pipeline', 'reason': 'undeclared', 'trial_arm': None,
+            'declared_execution_path': None,
+            'declared_files': task_assignment.task['metadata']['files'],
+        }]

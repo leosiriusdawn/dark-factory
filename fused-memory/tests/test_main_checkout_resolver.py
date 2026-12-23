@@ -11,6 +11,8 @@ import pytest
 from fused_memory.models import scope
 from fused_memory.models.scope import resolve_main_checkout
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 
 @pytest.fixture(autouse=True)
 def clear_resolver_cache():

@@ -1,6 +1,6 @@
 """Contract tests for ``conftest.py`` correctness.
 
-This module guards seven invariants that would silently regress under refactoring
+This module guards nine invariants that would silently regress under refactoring
 and are NOT already covered by other tests:
 
 1. **sys.path ordering / module resolution** — ``conftest.py`` must insert
@@ -27,7 +27,7 @@ and are NOT already covered by other tests:
 
 5. **``mock_orch_config.overrides_db_path`` is a real ``Path``** — the
    fixture must set a concrete ``Path`` under ``tmp_path`` for
-   ``overrides_db_path`` so ``OverrideStore.from_config(config)`` can call
+   ``overrides_db_path`` so ``OverrideStore(config.overrides_db_path)`` can call
    ``.parent.mkdir()`` and ``sqlite3.connect(str(...))`` without crashing.
 
 6. **``make_steward`` owns its worktree** — the shared steward factory (the
@@ -43,15 +43,25 @@ and are NOT already covered by other tests:
 
 7. **No real cold pre-provision** — ``_isolate_orch_config`` empties the host-reaching ``verify_cold_preprovision_command``, so no test runs a real ``uv sync``; an explicit kwarg still opts in.
 
+8. **The shared mock-derived stray-dir guard is bound** — see
+   ``TestTheMockDerivedStrayDirGuardIsWired``.
+
+9. **No real roster file** — ``_isolate_orch_config`` pins ``ORCH_VERIFY_HOSTS_FILE`` absent, and refuses any load
+   that would still resolve the session's default ``verify-hosts.yaml`` (one that stripped the pin).
+
 Tests of plain attribute defaults (e.g. ``mock.usage_cap.enabled is False``)
 are deliberately omitted — they would just duplicate literals from
 ``conftest.py`` two lines away.
 """
 
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+from orchestrator.config import load_config
+from orchestrator.verify_host_roster_file import roster_file_path
 
 
 def test_syspath_block_precedes_guarded_imports():
@@ -127,7 +137,7 @@ def test_pydantic_spec_exposes_user_property_descriptors():
     """pydantic_spec exposes @property descriptors declared on the user's pydantic model.
 
     Regression pin for the bug introduced by task 1313: ``Harness.__init__:218``
-    calls ``OverrideStore.from_config(config)``, which dereferences
+    calls ``OverrideStore(config.overrides_db_path)``, which dereferences
     ``config.overrides_db_path`` — a ``@property`` on ``OrchestratorConfig``
     (config.py:741).  Without this fix, ``MagicMock(spec_set=pydantic_spec(
     OrchestratorConfig))`` rejects both read and write of ``overrides_db_path``
@@ -309,7 +319,7 @@ def test_mock_orch_config_overrides_db_path_default(mock_orch_config, tmp_path):
     """mock_orch_config seeds overrides_db_path with a real Path under tmp_path.
 
     Guards the fixture-level cleanup (step-4): ``Harness.__init__`` calls
-    ``OverrideStore.from_config(config)`` unconditionally, which does
+    ``OverrideStore(config.overrides_db_path)`` unconditionally, which does
     ``self.db_path.parent.mkdir(...)`` and ``sqlite3.connect(str(self.db_path))``.
     A child ``MagicMock`` value for ``overrides_db_path`` would let ``.parent``
     and ``.mkdir()`` silently no-op but then cause ``sqlite3.connect`` to open a
@@ -344,6 +354,50 @@ def test_no_test_inherits_a_cold_preprovision_command(tmp_path, monkeypatch):
     assert OrchestratorConfig().verify_cold_preprovision_command == ''
 
 
+def test_the_autouse_pin_hides_a_roster_at_the_default_path(tmp_path, monkeypatch):
+    """A roster at the default path never reaches load_config.
+
+    The roster names the yaml's project, and ORCH_VERIFY_RUNNERS stays at the
+    autouse '[]', so a read would load a runner rather than conflict.
+    """
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    default_roster = tmp_path / 'xdg' / 'orchestrator' / 'verify-hosts.yaml'
+    default_roster.parent.mkdir(parents=True)
+    default_roster.write_text(
+        'hosts:\n'
+        '  box:\n'
+        '    ssh_host: verify-box\n'
+        '    df_checkout_path: /srv/box/dark-factory\n'
+        '    projects:\n'
+        '      p:\n'
+        '        git_remote: verify-box-p\n'
+    )
+    project_root = tmp_path / 'p'
+    project_root.mkdir()
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(project_root))
+    yaml_path = tmp_path / 'orch.yaml'
+    yaml_path.write_text('{}\n')
+
+    assert load_config(yaml_path).verify_runners == []
+    assert roster_file_path(os.environ) != default_roster
+
+
+@pytest.mark.skipif(
+    not (os.environ.get('XDG_CONFIG_HOME') or os.environ.get('HOME')),
+    reason='the session locates no operator roster, so the guard has none to refuse',
+)
+def test_a_load_that_strips_the_pin_fails_rather_than_reading_the_operators_roster(
+    tmp_path, monkeypatch,
+):
+    """A test that rebuilds its environment without ORCH_VERIFY_HOSTS_FILE is refused."""
+    monkeypatch.delenv('ORCH_VERIFY_HOSTS_FILE')
+    yaml_path = tmp_path / 'orch.yaml'
+    yaml_path.write_text('{}\n')
+
+    with pytest.raises(AssertionError, match="operator's roster file"):
+        load_config(yaml_path)
+
+
 def test_an_explicit_preprovision_command_still_wins():
     """Feature tests opt into provisioning with an explicit kwarg."""
     from orchestrator.config import OrchestratorConfig
@@ -369,7 +423,7 @@ class TestMakeStewardFixture:
 
     - the default worktree is fixture-owned, created, and distinct per call, so
       repeated default builds cannot share ``.task/``, the ``.task-meta`` sibling
-      that holds ``verdicts/triage.json``, or the derived escalation ``queue_dir``;
+      that holds ``verdicts/``, or the derived escalation ``queue_dir``;
     - a caller-supplied worktree is rejected unless it is strictly below
       ``tmp_path``, checked *before* any ``mkdir``;
     - ``config_overrides`` is applied last (the row-9 ``steward_max_attempts=1``
@@ -445,7 +499,7 @@ class TestMakeStewardFixture:
         """``config_overrides`` wins over the defaults, and does not leak between builds.
 
         This is the row-9 boundary variant's only real divergence from the
-        triage variant (``steward_max_attempts`` 1 vs 3), so it is the
+        default variant (``steward_max_attempts`` 1 vs 3), so it is the
         regression pin for the override channel that lets one factory serve
         both.  A sibling default-built steward must still report 3.
         """
@@ -540,9 +594,8 @@ class TestMakeStewardFixture:
         Sharing one directory would be exactly the shared mutable state the
         fixture otherwise defends against: both stewards would write the same
         ``.task/`` and, via the ``<worktree.parent>/.task-meta/<worktree.name>``
-        sibling, the same ``verdicts/triage.json`` — whose staleness semantics
-        ``test_pre_triage_clears_stale_verdict_before_spawn``
-        (test_suggestion_triage.py) depends on.  No call site builds two default
+        sibling, the same ``verdicts/`` directory, whose stale-verdict clearing
+        is per worktree.  No call site builds two default
         stewards today; this pins isolation before one does.
         """
         first, second = make_steward(), make_steward()
@@ -773,4 +826,16 @@ class TestMakeStewardFixture:
         assert real_queue.queue_dir == own_dir, (
             f'the fixture must not re-stamp queue_dir on a caller-supplied queue — '
             f'expected {own_dir}, got {real_queue.queue_dir}'
+        )
+
+
+class TestTheMockDerivedStrayDirGuardIsWired:
+    """The shared guard from ``df_pytest_isolation`` is live in this suite (task 5145)."""
+
+    def test_it_is_registered_for_every_test(self, request):
+        assert '_df_no_mock_derived_stray_dirs' in request.fixturenames, (
+            'call arm_test_root_isolation(config) from '
+            'orchestrator/tests/conftest.py\'s pytest_configure, which arms '
+            '_df_no_mock_derived_stray_dirs. Without it an orchestrator run can materialise an '
+            'AsyncMock/ or MagicMock/ tree silently (tasks 3223 and 4592).'
         )

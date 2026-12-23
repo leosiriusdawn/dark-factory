@@ -25,7 +25,9 @@ import pytest
 import startup_completion_fixtures as scf
 from _oauth_accounts import ALL_TOKEN_LETTERS, available_tokens
 
-from shared import cli_invoke
+from shared import transcript
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # Live re-probe gate — account scan single-homed in _oauth_accounts (task 3700);
 # see its module docstring for the history and for the two letter sets.
@@ -241,7 +243,7 @@ class TestReportedCountsMatchTheCorpus:
 
     def test_no_build_or_uv_wedge_is_killed_today(self):
         # F2's load-bearing negative claim: today's kill is already inert on the
-        # wedge shapes its own source comment says it catches.
+        # wedge shapes the kill was originally believed to catch.
         for row in scf.load_startup_completion_corpus():
             if row['wedge_shape'] in {'from_source_build', 'uv_resolving'}:
                 assert row['substrate_returns']['count_transcript_turns'] is None, (
@@ -459,11 +461,11 @@ class TestSnapshotSampler:
 class TestCorpusSecretHygiene:
     """The committed artifacts must not carry credential material.
 
-    Load-bearing, not theatre: the healthy observation is captured from a real
-    ``CLAUDE_CONFIG_DIR`` whose ``.credentials.json`` holds a live OAuth access
-    token (``TaskConfigDir.write_credentials``).  The probe redacts at capture
-    time; this asserts over what is actually committed, so a later hand-edit
-    cannot reintroduce a token.
+    Load-bearing, not theatre: the committed healthy observations were captured
+    from a real ``CLAUDE_CONFIG_DIR`` while ``TaskConfigDir`` still wrote a live
+    OAuth access token to its ``.credentials.json``.  The probe redacts at
+    capture time; this asserts over what is actually committed, so a later
+    hand-edit cannot reintroduce a token.
     """
 
     # Synthetic, obviously-fake stand-ins for each real credential shape.
@@ -839,18 +841,18 @@ class TestPredicateDiscrimination:
         config_dir, session_id = scf.materialize_config_dir(row, tmp_path)
         recorded = row['substrate_returns']
 
-        assert cli_invoke.transcript_exists(config_dir, session_id) is (
+        assert transcript.transcript_exists(config_dir, session_id) is (
             recorded['transcript_exists']
         ), f'{row["id"]}: transcript_exists differs from the recorded observation'
 
-        records = cli_invoke.read_transcript_records(config_dir, session_id)
+        records = transcript.read_transcript_records(config_dir, session_id)
         assert (records is None) is recorded['read_transcript_records_is_none'], (
             f'{row["id"]}: read_transcript_records None-ness differs'
         )
         assert (None if records is None else len(records)) == recorded['record_count'], (
             f'{row["id"]}: record_count differs'
         )
-        assert cli_invoke.count_transcript_turns(config_dir, session_id) == (
+        assert transcript.count_transcript_turns(config_dir, session_id) == (
             recorded['count_transcript_turns']
         ), f'{row["id"]}: count_transcript_turns differs'
 
@@ -900,7 +902,7 @@ class TestPredicateDiscrimination:
         # The tri-state contract C5's conservative degrade rests on: "cannot
         # locate/read the transcript" must never be folded into True or False.
         config_dir, session_id = scf.materialize_config_dir(row, tmp_path)
-        unreadable = cli_invoke.read_transcript_records(config_dir, session_id) is None
+        unreadable = transcript.read_transcript_records(config_dir, session_id) is None
         verdict = scf.evaluate_startup_completion_predicate(config_dir, session_id)
         if unreadable:
             assert verdict is None, (

@@ -4,7 +4,7 @@ plans/adaptive-model-routing-prd.md Phase 4, boundary test 8).
 RED (step-5) until the rule is added to defaults.yaml's ``routing.rules``
 (step-6). Exercises the rule end-to-end through the *shipped default*
 ``OrchestratorConfig`` (not a hand-built ``RoutingConfig``): once a SIMPLE_TASK
-dispatch exhausts its turn cap, ``workflow._stamp_simple_saturated`` stamps
+dispatch exhausts its turn cap, ``workflow._stamp_single_session_saturated`` stamps
 ``metadata.routing.simple_saturated=True`` (ν's flag), and THIS rule turns that
 flag into a policy-rule attribution on the architect's routing decision — the
 architect is always the first agent on the full path, so its
@@ -15,7 +15,7 @@ condition already exists (task ε substrate); only the defaults.yaml rule is new
 The rule sets ``model: opus`` (source_layer=policy_rule for unambiguous
 attribution); since the architect's config model is already opus, this is
 byte-equivalent — the actual re-route to the full path is done by the
-SIMPLE_TASK gate (``_should_run_simple_task``), not by this rule's model set.
+execution-path selector (``orchestrator/execution_path.py::select_execution_path``), not by this rule's model set.
 
 Fixtures are kept MODULE-LOCAL (not conftest.py) -- mirrors test_routing.py's
 documented rationale (a conftest.py edit forces verify.py's has_conftest to

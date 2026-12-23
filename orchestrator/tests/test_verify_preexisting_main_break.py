@@ -14,17 +14,23 @@ introduced by this task).  Tests are organised as:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import subprocess
 from pathlib import Path
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _main_probe_doubles import PROBE_MODULES, MainProbeHarness
 
 from orchestrator import verify as verify_module
-from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.git_ops import EphemeralWorktreeError, GitOps, WorktreeKind
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_fallback_floor import NO_TESTS_RAN_CATEGORY
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers / constants
@@ -71,15 +77,17 @@ DIFFERENT_RESULT = VerifyResult(
 )
 
 
-def _seed_probe_verdict(failing: VerifyResult, verdict: bool) -> None:
-    """Pre-seed verify's signature-probe cache: *failing* on MAIN_SHA is *verdict*."""
+def _seed_probe_verdict(
+    failing: VerifyResult, verdict: bool, *, role: Literal['merge', 'task'],
+) -> None:
+    """Pre-seed *role*'s signature-probe cache: *failing* on MAIN_SHA is *verdict*."""
     import time as time_module
 
     from orchestrator import verify as verify_module
     from orchestrator.workflow import _normalize_cause_hint as _norm
 
     key = (MAIN_SHA, failing.category or '', _norm(failing.cause_hint))
-    verify_module._PROBE_CACHE[key] = (time_module.monotonic(), verdict)
+    verify_module._signature_probe_cache(role)[key] = (time_module.monotonic(), verdict)
 
 
 def _make_config(tmp_path: Path) -> OrchestratorConfig:
@@ -139,12 +147,57 @@ class TestVerifyFailureIsPreexistingOnMain:
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, task_files,
                     FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
         assert result == (True, MAIN_SHA), (
             f'Expected (True, {MAIN_SHA!r}) — same signature reproduced on main means inherited; got {result!r}'
         )
+
+
+class TestNoTestsRanIsNeverInheritedFromMain:
+    """A no_tests_ran failure reproduces on main whenever main runs the same fallback
+    over the same files, so a signature match there would halt the queue for a
+    property of the diff's scoping (task 7041)."""
+
+    def test_identical_signature_on_main_is_not_probed(self, tmp_path: Path) -> None:
+        config = _make_config(tmp_path)
+        worktree = tmp_path / 'task-wt'
+        worktree.mkdir()
+        failing_result = VerifyResult(
+            passed=False,
+            test_output='',
+            lint_output='',
+            type_output='',
+            summary='no tests ran',
+            category=NO_TESTS_RAN_CATEGORY,
+            cause_hint='no_tests_ran: pkg/mod.py',
+        )
+
+        git_ops = GitOps(config.git, config.project_root)
+        get_main_sha = AsyncMock(return_value=MAIN_SHA)
+        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
+        probe = AsyncMock(return_value=failing_result)
+
+        async def _fake_run(cmd, **kwargs):
+            return (0, '', '')
+
+        with (
+            patch.object(git_ops, 'get_main_sha', new=get_main_sha),
+            patch.object(verify_module, 'run_scoped_verification', new=probe),
+            patch('orchestrator.git_ops._run', side_effect=_fake_run),
+        ):
+            result = asyncio.run(
+                verify_module.verify_failure_is_preexisting_on_main(
+                    worktree, config, [], ['pkg/mod.py'], failing_result, git_ops,
+                    role='task',
+                )
+            )
+
+        assert result == (False, '')
+        get_main_sha.assert_not_awaited()
+        probe.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +234,7 @@ class TestVerifyFailureIsPreexistingFalseCases:
             return asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -242,6 +296,7 @@ class TestVerifyFailureIsPreexistingLifecycle:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -285,6 +340,7 @@ class TestVerifyFailureIsPreexistingLifecycle:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -295,6 +351,106 @@ class TestVerifyFailureIsPreexistingLifecycle:
         assert len(remove_calls) == 1, (
             f'Cleanup must run even when probe raises; remove calls: {remove_calls}'
         )
+
+
+# ---------------------------------------------------------------------------
+# The typed probe tells a dropped probe from an answer (review:12427:62f66a42cf8f)
+# ---------------------------------------------------------------------------
+
+
+def _main_sha_raises() -> dict[str, Any]:
+    return {'get_main_sha': AsyncMock(side_effect=RuntimeError('main sha unreadable'))}
+
+
+def _main_sha_empty() -> dict[str, Any]:
+    return {'get_main_sha': AsyncMock(return_value='')}
+
+
+def _probe_worktree_unavailable() -> dict[str, Any]:
+    return {'ephemeral_worktree': MagicMock(side_effect=EphemeralWorktreeError('worktree add failed'))}
+
+
+async def _raising_verify(*args, **kwargs) -> VerifyResult:
+    raise RuntimeError('simulated probe crash')
+
+
+class TestMainProbeVerdictTellsADropFromAnAnswer:
+    """``main_probe_verdict`` answers PREEXISTING, NOT_MAIN or DROPPED; the (bool, sha) wrapper is unchanged."""
+
+    def _git_ops(self, config: OrchestratorConfig) -> GitOps:
+        git_ops = GitOps(config.git, config.project_root)
+        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
+        return git_ops
+
+    def _ask(
+        self, tmp_path: Path, failing: VerifyResult, *, drop=None, main_verify=None,
+    ) -> tuple[MainProbeVerdict, tuple[bool, str]]:
+        config = _make_config(tmp_path)
+        worktree = tmp_path / 'task-wt'
+        worktree.mkdir(exist_ok=True)
+        git_ops = self._git_ops(config)
+        overrides: dict[str, Any] = {'get_main_sha': AsyncMock(return_value=MAIN_SHA)}
+        if drop is not None:
+            overrides.update(drop())
+
+        async def _fake_run(cmd, **kwargs):
+            return (0, '', '')
+
+        async def ask() -> tuple[MainProbeVerdict, tuple[bool, str]]:
+            args = (worktree, config, [], ['src/foo.tsx'], failing, git_ops)
+            verdict = await verify_module.main_probe_verdict(*args, role='task')
+            pair = await verify_module.verify_failure_is_preexisting_on_main(*args, role='task')
+            return verdict, pair
+
+        with (
+            patch.object(
+                verify_module, 'run_scoped_verification',
+                side_effect=main_verify or AsyncMock(return_value=PASSING_RESULT),
+            ),
+            patch('orchestrator.git_ops._run', side_effect=_fake_run),
+            patch.multiple(git_ops, **overrides),
+        ):
+            return asyncio.run(ask())
+
+    @pytest.mark.defect('review:12427:62f66a42cf8f')
+    @pytest.mark.parametrize(
+        ('drop', 'main_verify'),
+        [
+            pytest.param(_main_sha_raises, None, id='main sha raises'),
+            pytest.param(_main_sha_empty, None, id='main sha empty'),
+            pytest.param(_probe_worktree_unavailable, None, id='probe worktree add fails'),
+            pytest.param(None, _raising_verify, id='signature probe verify raises'),
+        ],
+    )
+    def test_a_probe_that_cannot_answer_is_dropped(self, tmp_path: Path, drop, main_verify) -> None:
+        verdict, pair = self._ask(tmp_path, FAILING_RESULT, drop=drop, main_verify=main_verify)
+
+        assert verdict.answer is MainProbeAnswer.DROPPED
+        assert verdict.main_sha == ''
+        assert pair == (False, '')
+
+    def test_main_passing_is_not_main(self, tmp_path: Path) -> None:
+        verdict, _ = self._ask(tmp_path, FAILING_RESULT, main_verify=AsyncMock(return_value=PASSING_RESULT))
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
+
+    def test_a_seeded_match_is_preexisting(self, tmp_path: Path) -> None:
+        _seed_probe_verdict(FAILING_RESULT, True, role='task')
+
+        verdict, pair = self._ask(tmp_path, FAILING_RESULT)
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)
+        assert pair == (True, MAIN_SHA)
+
+    def test_no_tests_ran_is_never_main(self, tmp_path: Path) -> None:
+        failing = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='', summary='no tests ran',
+            category=NO_TESTS_RAN_CATEGORY, cause_hint='no_tests_ran: src/foo.tsx',
+        )
+
+        verdict, _ = self._ask(tmp_path, failing)
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +502,7 @@ class TestVerifyFailureProbeWorktreePlacement:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -452,6 +609,7 @@ class TestVerifyFailureIsPreexistingIntegration:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     task_wt, config, [], ['file.txt'], FAILING_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -529,6 +687,7 @@ class TestVerifyFailureProbeWarmSeed:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -558,7 +717,7 @@ class TestVerifyFailureProbeWarmSeed:
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
-        captured: dict[str, object] = {}
+        captured: dict[str, Any] = {}
 
         async def _fake_run(cmd, **kwargs):
             return (0, '', '')
@@ -575,6 +734,7 @@ class TestVerifyFailureProbeWarmSeed:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -624,6 +784,7 @@ class TestVerifyFailureProbeWarmSeed:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -836,6 +997,73 @@ class TestMainBaselineFailingIds:
             f'got {len(probe_calls)} call(s)'
         )
 
+    @staticmethod
+    def _probe_main_twice(
+        tmp_path: Path, probe_result: VerifyResult,
+    ) -> tuple[frozenset[str] | None, int]:
+        """The first answer for MAIN_SHA, and how many probes two asks made."""
+        config = _make_config(tmp_path)
+        git_ops = GitOps(config.git, config.project_root)
+        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
+        probe_calls: list[dict] = []
+
+        async def _fake_verify(*args, **kwargs) -> VerifyResult:
+            probe_calls.append(kwargs)
+            return probe_result
+
+        with (
+            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
+            patch('orchestrator.git_ops._run', side_effect=_fake_git_run),
+        ):
+            first = asyncio.run(
+                verify_module.main_baseline_failing_ids(config, [], git_ops, MAIN_SHA)
+            )
+            asyncio.run(
+                verify_module.main_baseline_failing_ids(config, [], git_ops, MAIN_SHA)
+            )
+        return first, len(probe_calls)
+
+    @pytest.mark.parametrize('host_category', sorted(INFRA_TRANSIENT_CATEGORIES))
+    @pytest.mark.parametrize(
+        'recorded_as',
+        [
+            pytest.param(
+                lambda host: ('test_failure', ['test_failure', host]),
+                id='behind-a-test-failure-leg',
+            ),
+            pytest.param(lambda host: (host, None), id='run-category-only'),
+        ],
+    )
+    def test_a_probe_that_hit_a_host_failure_is_unconfirmable_and_not_cached(
+        self, tmp_path: Path, host_category: str, recorded_as,
+    ) -> None:
+        category, leg_categories = recorded_as(str(host_category))
+        host_hit = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='',
+            summary='main side', failing_test_ids=['m::1'],
+            category=category, failing_leg_categories=leg_categories,
+        )
+
+        answer, probes = self._probe_main_twice(tmp_path, host_hit)
+
+        assert answer is None
+        assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset()
+        assert verify_module.cached_main_baseline_failing_ids(MAIN_SHA) is None
+        assert probes == 2
+
+    def test_a_red_probe_with_only_code_verdict_legs_is_cached(self, tmp_path: Path) -> None:
+        code_red = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='',
+            summary='main side', failing_test_ids=['m::1'],
+            category='test_failure', failing_leg_categories=['test_failure', 'lint_error'],
+        )
+
+        answer, probes = self._probe_main_twice(tmp_path, code_red)
+
+        assert answer == frozenset({'m::1'})
+        assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset({'m::1'})
+        assert probes == 1
+
     # Task 5627: a SHA is immutable, so its baseline is valid for as long as
     # that SHA can be main's tip. The cache is bounded by recency, not by a
     # wall-clock TTL.
@@ -897,101 +1125,10 @@ class TestMainBaselineFailingIds:
 # registered (unchanged) command, all inside ONE MAIN_PROBE worktree.
 # ---------------------------------------------------------------------------
 
-RED_PROBE_MODULES = {
-    prefix: ModuleConfig(
-        prefix=prefix, test_command=f'pytest {prefix.lower()}/tests',
-        lint_command=None, type_check_command=None,
-    )
-    for prefix in ('A', 'B', 'C')
-}
-
-
-class _MainProbeHarness:
-    """Doubles for probing main: a recording MAIN_PROBE worktree, a per-module
-    main-side ``run_verification`` and a whole-tree ``run_scoped_verification``.
-
-    ``main_ids[prefix]`` is what that module fails on main: a list, ``None``
-    (no junit collected) or an exception to raise. ``whole_tree_ids`` left at
-    ``None`` means the whole-tree probe must not run.
-    """
-
-    def __init__(self, tmp_path: Path) -> None:
-        self.config = _make_config(tmp_path)
-        self.main_ids: dict[str, list[str] | None | Exception] = {}
-        self.whole_tree_ids: list[str] | None = None
-        self.worktrees: list[tuple[WorktreeKind, str, bool]] = []
-        self.module_runs: list[tuple[ModuleConfig, dict]] = []
-        self.whole_tree_runs: list[dict] = []
-        self.git_ops = MagicMock()
-        self.git_ops.ephemeral_worktree = self._ephemeral_worktree
-        self.git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)
-        self._probe_dir = tmp_path / 'main-probe'
-        self._probe_dir.mkdir()
-        self._held: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
-
-    def hold(self, prefix: str) -> tuple[asyncio.Event, asyncio.Event]:
-        """Park *prefix*'s main-side runs; returns (entered, release).
-
-        *entered* is set once a run has parked, and setting *release* lets it answer.
-        """
-        entered, release = asyncio.Event(), asyncio.Event()
-        self._held[prefix] = (entered, release)
-        return entered, release
-
-    @contextlib.asynccontextmanager
-    async def _ephemeral_worktree(self, kind, sha, *, warm_seed=False):
-        self.worktrees.append((kind, sha, warm_seed))
-        yield self._probe_dir
-
-    async def run_verification(self, worktree, config, module_config=None, **kwargs):
-        assert module_config is not None
-        self.module_runs.append((module_config, kwargs))
-        if module_config.prefix in self._held:
-            entered, release = self._held[module_config.prefix]
-            entered.set()
-            await release.wait()
-        outcome = self.main_ids[module_config.prefix]
-        if isinstance(outcome, Exception):
-            raise outcome
-        return VerifyResult(
-            passed=not outcome, test_output='', lint_output='', type_output='',
-            summary='main side', failing_test_ids=outcome,
-            failing_test_ids_by_module=(
-                None if outcome is None else {module_config.prefix: outcome}
-            ),
-        )
-
-    async def run_scoped_verification(self, worktree, config, module_configs, task_files=None, **kwargs):
-        self.whole_tree_runs.append({'task_files': task_files, **kwargs})
-        if self.whole_tree_ids is None:
-            raise AssertionError('the whole-tree probe must not run on this path')
-        return VerifyResult(
-            passed=False, test_output='', lint_output='', type_output='',
-            summary='main side', failing_test_ids=self.whole_tree_ids,
-        )
-
-    async def probe(self, *red_module_prefixes: str) -> frozenset[str] | None:
-        return await verify_module.main_baseline_failing_ids(
-            self.config, list(RED_PROBE_MODULES.values()), self.git_ops, MAIN_SHA,
-            red_module_prefixes=frozenset(red_module_prefixes),
-        )
-
-    def baseline(self, *red_module_prefixes: str) -> frozenset[str] | None:
-        return asyncio.run(self.probe(*red_module_prefixes))
-
-    def probed_prefixes(self) -> list[str]:
-        return [mc.prefix for mc, _ in self.module_runs]
-
-
 @pytest.fixture
 def main_probe(tmp_path: Path):
-    harness = _MainProbeHarness(tmp_path)
-    with (
-        patch.object(verify_module, 'run_verification', side_effect=harness.run_verification),
-        patch.object(
-            verify_module, 'run_scoped_verification', side_effect=harness.run_scoped_verification,
-        ),
-    ):
+    harness = MainProbeHarness(_make_config(tmp_path), MAIN_SHA, tmp_path / 'main-probe')
+    with harness.patched():
         yield harness
 
 
@@ -1000,7 +1137,7 @@ class TestMainBaselineRedModuleProbe:
     with the command the branch gate ran, never an id-selected one."""
 
     def test_only_the_red_module_is_probed_with_its_registered_command(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         main_probe.main_ids = {'B': ['b1']}
 
@@ -1008,14 +1145,14 @@ class TestMainBaselineRedModuleProbe:
 
         assert main_probe.worktrees == [(WorktreeKind.MAIN_PROBE, MAIN_SHA, True)]
         [(module_config, kwargs)] = main_probe.module_runs
-        assert module_config == RED_PROBE_MODULES['B']
+        assert module_config == PROBE_MODULES['B']
         assert module_config.test_command == 'pytest b/tests'
         assert kwargs.get('role') == 'merge'
         assert kwargs.get('max_retries') == 0
         assert kwargs.get('is_merge_verify') is not True
         assert main_probe.whole_tree_runs == []
 
-    def test_a_known_module_is_not_probed_again(self, main_probe: _MainProbeHarness) -> None:
+    def test_a_known_module_is_not_probed_again(self, main_probe: MainProbeHarness) -> None:
         main_probe.main_ids = {'B': ['b1'], 'C': ['c1']}
         main_probe.baseline('B')
 
@@ -1028,7 +1165,7 @@ class TestMainBaselineRedModuleProbe:
         assert len(main_probe.worktrees) == 2
 
     def test_red_modules_share_one_worktree_and_their_ids_are_unioned(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         main_probe.main_ids = {'A': ['a1'], 'C': ['c1', 'c2']}
 
@@ -1037,21 +1174,21 @@ class TestMainBaselineRedModuleProbe:
         assert sorted(main_probe.probed_prefixes()) == ['A', 'C']
         assert len(main_probe.worktrees) == 1
 
-    def test_a_whole_tree_seed_answers_without_probing(self, main_probe: _MainProbeHarness) -> None:
+    def test_a_whole_tree_seed_answers_without_probing(self, main_probe: MainProbeHarness) -> None:
         verify_module.seed_main_baseline(MAIN_SHA, frozenset())
 
         assert main_probe.baseline('B') == frozenset()
         assert main_probe.worktrees == []
         assert main_probe.module_runs == []
 
-    def test_no_red_module_needs_no_probe(self, main_probe: _MainProbeHarness) -> None:
+    def test_no_red_module_needs_no_probe(self, main_probe: MainProbeHarness) -> None:
         assert main_probe.baseline() == frozenset()
         assert main_probe.worktrees == []
         assert main_probe.module_runs == []
         assert main_probe.whole_tree_runs == []
 
     def test_an_unregistered_prefix_falls_back_to_the_whole_tree_probe(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         main_probe.whole_tree_ids = ['m::1']
 
@@ -1064,7 +1201,7 @@ class TestMainBaselineRedModuleProbe:
         assert verify_module.cached_main_baseline_failing_ids(MAIN_SHA) == frozenset({'m::1'})
 
     def test_a_module_that_collects_nothing_degrades_and_is_not_cached(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         main_probe.main_ids = {'B': None, 'C': ['c1']}
 
@@ -1078,7 +1215,7 @@ class TestMainBaselineRedModuleProbe:
         assert len(main_probe.module_runs) == probes_so_far
 
     def test_a_probe_that_raises_degrades_and_caches_nothing(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         main_probe.main_ids = {'B': RuntimeError('probe blew up')}
 
@@ -1087,8 +1224,31 @@ class TestMainBaselineRedModuleProbe:
         assert main_probe.baseline('B') is None
         assert main_probe.probed_prefixes() == ['B', 'B']
 
+    @pytest.mark.parametrize(
+        ('c_outcome', 'c_leg_categories'),
+        [
+            pytest.param(['c1'], ['test_failure', 'env_transient'], id='with-junit'),
+            pytest.param(None, ['env_transient'], id='no-junit'),
+        ],
+    )
+    def test_a_host_failure_in_any_probed_module_leaves_the_whole_probe_uncached(
+        self, main_probe: MainProbeHarness,
+        c_outcome: list[str] | None, c_leg_categories: list[str],
+    ) -> None:
+        main_probe.main_ids = {'B': ['b1'], 'C': c_outcome}
+        main_probe.leg_categories = {'C': c_leg_categories}
+
+        assert main_probe.baseline('B', 'C') is None
+        assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset()
+        assert verify_module.cached_main_baseline_failing_ids(
+            MAIN_SHA, red_module_prefixes=frozenset({'B'}),
+        ) is None
+
+        main_probe.baseline('B', 'C')
+        assert sorted(main_probe.probed_prefixes()) == ['B', 'B', 'C', 'C']
+
     def test_the_peek_answers_only_scopes_it_knows_completely(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         peek = verify_module.cached_main_baseline_failing_ids
         main_probe.main_ids = {'B': ['b1']}
@@ -1114,7 +1274,7 @@ class TestMainBaselineRedModuleProbe:
         assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset({'w'})
 
     def test_a_degraded_module_leaves_its_scope_unknown(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         peek = verify_module.cached_main_baseline_failing_ids
         main_probe.main_ids = {'B': None, 'C': ['c1']}
@@ -1126,12 +1286,12 @@ class TestMainBaselineRedModuleProbe:
         assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset({'c1'})
 
     def test_without_red_modules_the_whole_tree_probe_runs(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         main_probe.whole_tree_ids = ['w1']
 
         served = asyncio.run(verify_module.main_baseline_failing_ids(
-            main_probe.config, list(RED_PROBE_MODULES.values()), main_probe.git_ops, MAIN_SHA,
+            main_probe.config, list(PROBE_MODULES.values()), main_probe.git_ops, MAIN_SHA,
         ))
 
         assert served == frozenset({'w1'})
@@ -1139,7 +1299,7 @@ class TestMainBaselineRedModuleProbe:
         assert main_probe.module_runs == []
 
     def test_concurrent_probes_of_one_sha_keep_each_others_modules(
-        self, main_probe: _MainProbeHarness,
+        self, main_probe: MainProbeHarness,
     ) -> None:
         main_probe.main_ids = {'B': ['b1'], 'C': ['c1']}
         b_entered, b_release = main_probe.hold('B')
@@ -1156,7 +1316,7 @@ class TestMainBaselineRedModuleProbe:
             MAIN_SHA, red_module_prefixes=frozenset({'B', 'C'}),
         ) == frozenset({'b1', 'c1'})
 
-    def test_a_seed_landing_mid_probe_is_kept(self, main_probe: _MainProbeHarness) -> None:
+    def test_a_seed_landing_mid_probe_is_kept(self, main_probe: MainProbeHarness) -> None:
         main_probe.main_ids = {'B': ['b1']}
         b_entered, b_release = main_probe.hold('B')
 
@@ -1218,17 +1378,18 @@ class TestPreexistingForkProbesOnlyRedModules:
 
     @staticmethod
     def _classify(
-        main_probe: _MainProbeHarness, tmp_path: Path, failing_result: VerifyResult,
+        main_probe: MainProbeHarness, tmp_path: Path, failing_result: VerifyResult,
     ) -> tuple[bool, str]:
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
         return asyncio.run(verify_module.verify_failure_is_preexisting_on_main(
-            worktree, main_probe.config, list(RED_PROBE_MODULES.values()),
+            worktree, main_probe.config, list(PROBE_MODULES.values()),
             ['b/src/x.py'], failing_result, main_probe.git_ops,
+            role='merge',
         ))
 
     def test_red_ids_wholly_on_main_in_their_one_module(
-        self, main_probe: _MainProbeHarness, tmp_path: Path,
+        self, main_probe: MainProbeHarness, tmp_path: Path,
     ) -> None:
         main_probe.main_ids = {'B': ['b1', 'b2']}
         branch = self._branch_red(['b1'], {'A': [], 'B': ['b1'], 'C': []})
@@ -1237,7 +1398,7 @@ class TestPreexistingForkProbesOnlyRedModules:
         assert main_probe.probed_prefixes() == ['B']
 
     def test_a_red_id_main_does_not_have_blames_the_branch(
-        self, main_probe: _MainProbeHarness, tmp_path: Path,
+        self, main_probe: MainProbeHarness, tmp_path: Path,
     ) -> None:
         main_probe.main_ids = {'B': []}
         branch = self._branch_red(['b1'], {'A': [], 'B': ['b1'], 'C': []})
@@ -1246,7 +1407,7 @@ class TestPreexistingForkProbesOnlyRedModules:
         assert main_probe.probed_prefixes() == ['B']
 
     def test_two_red_modules_are_answered_by_their_union(
-        self, main_probe: _MainProbeHarness, tmp_path: Path,
+        self, main_probe: MainProbeHarness, tmp_path: Path,
     ) -> None:
         main_probe.main_ids = {'A': ['a1'], 'C': ['c1']}
         branch = self._branch_red(['a1', 'c1'], {'A': ['a1'], 'C': ['c1']})
@@ -1265,7 +1426,7 @@ class TestPreexistingForkProbesOnlyRedModules:
     )
     def test_unattributable_red_ids_fall_back_to_the_whole_tree_probe(
         self,
-        main_probe: _MainProbeHarness,
+        main_probe: MainProbeHarness,
         tmp_path: Path,
         failing_test_ids: list[str],
         by_module: dict[str, list[str]] | None,
@@ -1280,7 +1441,7 @@ class TestPreexistingForkProbesOnlyRedModules:
         assert main_probe.module_runs == []
 
     def test_a_red_with_no_failing_ids_needs_no_probe(
-        self, main_probe: _MainProbeHarness, tmp_path: Path,
+        self, main_probe: MainProbeHarness, tmp_path: Path,
     ) -> None:
         branch = self._branch_red([], {'A': []})
 
@@ -1336,6 +1497,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
+                    role='merge',
                 )
             )
         return result, baseline_mock, legacy_probe_mock
@@ -1410,6 +1572,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
+                    role='merge',
                 )
             )
 
@@ -1449,6 +1612,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='merge',
                 )
             )
 
@@ -1495,6 +1659,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
+                    role='merge',
                 )
             )
 
@@ -1592,6 +1757,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1650,6 +1816,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1696,6 +1863,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, opaque_main_result,
+                    role='task',
                 )
             )
 
@@ -1739,6 +1907,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, lint_shaped_main_result,
+                    role='task',
                 )
             )
 
@@ -1762,6 +1931,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, [], LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1808,6 +1978,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1842,6 +2013,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1889,6 +2061,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, co_occurring_lint_break,
+                    role='task',
                 )
             )
 
@@ -1934,6 +2107,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, co_occurring_type_break,
+                    role='task',
                 )
             )
 
@@ -2008,6 +2182,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, two_group_main_result,
+                    role='task',
                 )
             )
 
@@ -2123,6 +2298,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, ['src/foo.py'],
                     LOAD_FLAKE_MAIN_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -2141,9 +2317,10 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             assert PROBE_NODE_ID in called_mc.test_command, called_mc.test_command
 
             # (c) part 1: the downgrade must not be cached
-            assert verify_module._PROBE_CACHE == {}, (
+            task_cache = verify_module._signature_probe_cache('task')
+            assert task_cache == {}, (
                 f'Downgraded verdict must NOT be cached (transient host '
-                f'state, not a fact about main); got {verify_module._PROBE_CACHE!r}'
+                f'state, not a fact about main); got {task_cache!r}'
             )
 
             # (d) exactly one new suppressed-flake record, tagged distinctly
@@ -2183,6 +2360,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, ['src/foo.py'],
                     LOAD_FLAKE_MAIN_RESULT, git_ops,
+                    role='task',
                 )
             )
             assert second_result == (False, ''), second_result
@@ -2232,6 +2410,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, ['src/foo.py'],
                     LOAD_FLAKE_MAIN_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -2239,7 +2418,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             f'Expected the preexisting verdict PRESERVED when the isolated '
             f're-run still fails; got {result!r}'
         )
-        assert verify_module._PROBE_CACHE != {}, (
+        assert verify_module._signature_probe_cache('task') != {}, (
             'Expected the (True, main_sha) verdict to be cached, same as pre-3597'
         )
         new_records = verify_module._suppressed_flake_records[pre_run_registry_len:]
@@ -2274,11 +2453,12 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
         assert result == (True, MAIN_SHA), f'Expected (True, {MAIN_SHA!r}), got {result!r}'
-        assert verify_module._PROBE_CACHE != {}, 'Expected the verdict to be cached'
+        assert verify_module._signature_probe_cache('task') != {}, 'Expected the verdict to be cached'
         isolated_rerun_mock.assert_not_awaited()
 
     def test_gate_never_runs_when_main_passes(self, tmp_path: Path) -> None:
@@ -2309,6 +2489,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -2341,6 +2522,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -2348,7 +2530,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         isolated_rerun_mock.assert_not_awaited()
 
     def test_cache_hit_path_untouched(self, tmp_path: Path) -> None:
-        """(step-7d) A pre-seeded _PROBE_CACHE True entry short-circuits to
+        """(step-7d) A pre-seeded task-role cache True entry short-circuits to
         (True, MAIN_SHA) without running the probe or the gate."""
         from orchestrator import verify as verify_module
 
@@ -2359,7 +2541,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
-        _seed_probe_verdict(FAILING_RESULT, True)
+        _seed_probe_verdict(FAILING_RESULT, True, role='task')
 
         scoped_probe_mock = AsyncMock(return_value=PASSING_RESULT)
         isolated_rerun_mock = AsyncMock(return_value=PASSING_RESULT)
@@ -2371,6 +2553,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -2591,12 +2774,12 @@ class TestMainBaselineSkippedIds:
 
 class TestIdDiffFastPathSkippedOnMainGuard:
     """Cases seed BOTH real baselines (so main_baseline_failing_ids is a cache
-    hit and no probe worktree is ever minted) and seed _PROBE_CACHE with a
-    known signature verdict, so "did we fall through?" is observable in the
-    returned tuple rather than inferred."""
+    hit and no probe worktree is ever minted) and seed the merge-role
+    signature cache with a known signature verdict, so "did we fall through?"
+    is observable in the returned tuple rather than inferred."""
 
     # A failing result whose (category, cause_hint) signature is what the
-    # seeded _PROBE_CACHE entries below are keyed on.
+    # seeded signature-cache entries below are keyed on.
     CATEGORY = 'test_failure'
     CAUSE_HINT = 'AssertionError in t::x'
 
@@ -2624,8 +2807,8 @@ class TestIdDiffFastPathSkippedOnMainGuard:
             cause_hint=self.CAUSE_HINT, category=self.CATEGORY,
             failing_test_ids=branch_ids,
         )
-        _seed_probe_verdict(failing_result, signature_verdict)
-        # Would mint a probe worktree if the seeded _PROBE_CACHE entry were
+        _seed_probe_verdict(failing_result, signature_verdict, role='merge')
+        # Would mint a probe worktree if the seeded signature-cache entry were
         # somehow missed — asserted un-awaited so a real probe can't hide.
         legacy_probe_mock = AsyncMock(return_value=DIFFERENT_RESULT)
 
@@ -2636,6 +2819,7 @@ class TestIdDiffFastPathSkippedOnMainGuard:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.py'], failing_result, mock_git_ops,
+                    role='merge',
                 )
             )
         return result, legacy_probe_mock
@@ -2664,7 +2848,7 @@ class TestIdDiffFastPathSkippedOnMainGuard:
 
     def test_id_main_ran_and_passed_still_returns_task_fault(self, tmp_path: Path) -> None:
         """Byte-identical to today: an id absent from BOTH baselines means main
-        RAN it and it passed, so the branch broke it.  The seeded _PROBE_CACHE
+        RAN it and it passed, so the branch broke it.  The seeded signature-cache
         entry says (True, MAIN_SHA) — getting (False, '') proves the fast path
         returned directly rather than falling through."""
         result, legacy_probe_mock = self._run(

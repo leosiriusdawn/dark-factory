@@ -14,10 +14,12 @@ This module adds tests only: no production module changes with it.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import signal
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from _offline_lane_red_path_fixtures import (
@@ -36,12 +38,16 @@ from _offline_lane_red_path_fixtures import (
     effect_of,
     ended,
     lane_test_timeout,
+    offered,
 )
+from _pytest_output_shapes import CONFTEST_IMPORT_ERROR
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 
 from orchestrator.offline_lane_episode_state import EPISODES_FILE, unconfirmable_node
 from orchestrator.offline_lane_filing import HEAD_PREFIX_CHARS, SPAWN_CONTEXT, EvidenceNote
+from orchestrator.offline_lane_records import PassRecord
 
-pytestmark = [pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 
 @pytest.mark.asyncio
@@ -96,6 +102,42 @@ async def test_scenario_02_a_signal_ended_sub_run_is_unconfirmable(tmp_path, mon
     }
     if phase == 'detect':
         assert record.confirm is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+@pytest.mark.parametrize('phase', ['detect', 'confirm'])
+async def test_a_sub_run_killed_while_the_lane_stops_leaves_its_pass_with_no_effect(tmp_path, monkeypatch, phase):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, stopping=True)
+    killed = Run(failed={A: 'AssertionError: a'}, signal=signal.SIGTERM, junit=False, complete=False)
+    runs = (killed,) if phase == 'detect' else (RED_A, killed)
+
+    record = await lane.advance(*runs)
+
+    run = record.detect if phase == 'detect' else record.confirm
+    assert run is not None
+    assert run.ended_by == 'signal'
+    assert run.returncode in (-signal.SIGTERM, 128 + signal.SIGTERM)
+    assert (record.outcome, record.effect) == (None, None)
+    if phase == 'detect':
+        assert record.confirm is None
+    assert lane.episode(unconfirmable_node(lane.command_name)) is None
+    assert lane.episode(A) is None
+    assert lane.store.lane_tasks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+async def test_a_stopping_lane_still_records_an_exit_ended_pass(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, stopping=True)
+
+    record = await lane.advance(RED_A, RED_A)
+
+    assert record.outcome == {
+        'arm': 'confirmed', 'mode': 'narrowed', 'reproduced': [A], 'cleared': [], 'inconclusive': [],
+    }
+    assert effect_of(record)['tests_counted'] == [A]
+    assert lane.episode(A) is not None
 
 
 @pytest.mark.asyncio
@@ -505,6 +547,71 @@ async def test_scenario_20_main_idle_one_recheck_per_head_and_a_never_extended_e
     assert (B, 'expired') in ended(expiring)
 
 
+#: What a gated command prints when it chose not to run, as the subset replay does at its daily cap.
+DID_NOT_RUN = Run(printed=('# lane-suite: did not run: capped',), junit=False, complete=False, exit=NO_VERDICT_EXIT_STATUS)
+
+
+class _Recheck(NamedTuple):
+    """A red held at one counted pass, then its same-head recheck 30 minutes later."""
+
+    lane: RedPathLane
+    red: PassRecord
+    recheck: PassRecord
+    green_head_before: str | None
+
+
+async def _red_then_recheck(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recheck_run: Run) -> _Recheck:
+    """Hold a red of A, then drive the idle tick whose recheck detect is *recheck_run*: it ran once, no confirm."""
+    lane = await RedPathLane.open(tmp_path, monkeypatch, command=OPAQUE_COMMAND)
+    red = await lane.advance(RED_A, RED_A)
+    green_head_before = lane.record().last_green_head
+    invocations = len(lane.stub.invocations())
+
+    [recheck] = await lane.tick(recheck_run, minutes=30)
+
+    assert recheck.head == red.head
+    assert len(lane.stub.invocations()) == invocations + 1
+    assert recheck.outcome is None
+    return _Recheck(lane, red, recheck, green_head_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=3))
+async def test_a_recheck_that_gives_no_verdict_neither_clears_nor_counts_a_held_red(tmp_path, monkeypatch):
+    """Task 15015: a same-head recheck that did not run leaves the held red to be filed."""
+    lane, red, recheck, green_head_before = await _red_then_recheck(tmp_path, monkeypatch, DID_NOT_RUN)
+
+    assert effect_of(recheck)['tests_counted'] == []
+    assert (ended(recheck), offered(recheck)) == ([], [])
+    assert lane.store.lane_tasks() == []
+    episode = lane.episode(A)
+    assert episode is not None and episode.ended_at is None
+    assert episode.counted_passes == (red.pass_id,)
+    assert lane.record().last_green_head == green_head_before
+
+    reproduced = await lane.advance(RED_A, RED_A, minutes=30)
+
+    [task] = lane.store.lane_tasks()
+    assert effect_of(reproduced)['tests_counted'] == [A]
+    assert effect_of(reproduced)['tasks_filed'] == [task['id']]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2))
+async def test_a_recheck_that_did_not_run_but_exits_0_ends_the_held_red_as_a_recovery(tmp_path, monkeypatch):
+    """The contrast: the behaviour a gated command exiting 0 used to trigger (task 15015).
+
+    The episode ends as passed at the head that reproduced it, which the ledger reads as a recovery
+    and offers flake debt for a test that never re-ran.
+    """
+    _lane, _red, recheck, _green_head = await _red_then_recheck(
+        tmp_path, monkeypatch, dataclasses.replace(DID_NOT_RUN, exit=0),
+    )
+
+    assert ended(recheck) == [(A, 'passed')]
+    assert offered(recheck) == [(A, 'recovered')]
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(lane_test_timeout(drives=4))
 async def test_scenario_21_an_unreadable_episode_store_files_at_most_one_duplicate(tmp_path, monkeypatch, caplog):
@@ -553,6 +660,32 @@ async def test_scenario_22b_an_infra_crash_naming_no_test_is_unconfirmable(tmp_p
 
     assert record.outcome == {'arm': 'unconfirmable', 'reason': 'detect_red_named_no_test', 'detail': '2'}
     assert len(lane.stub.invocations()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2))
+async def test_scenario_22c_a_detection_that_could_not_import_a_module_files_an_import_error(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch)
+    detect = Run(
+        exit=4,
+        printed=CONFTEST_IMPORT_ERROR,
+        complete=False,
+        junit=False,
+    )
+
+    first = await lane.advance(detect)
+    second = await lane.advance(detect)
+
+    for record in (first, second):
+        assert record.outcome == {
+            'arm': 'unconfirmable',
+            'reason': 'detect_import_error',
+            'detail': "exit 4: ModuleNotFoundError: No module named 'openai'",
+        }
+    assert len(lane.stub.invocations()) == 2
+    tasks = lane.store.lane_tasks()
+    assert len(tasks) == 1
+    assert 'Why no test could be confirmed: detect_import_error' in tasks[0]['description']
 
 
 async def note_hook(command, head, outcome, run_records) -> tuple[EvidenceNote, ...]:

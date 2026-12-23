@@ -31,6 +31,8 @@ from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import run_eval_matrix
 
+pytestmark = pytest.mark.medium
+
 _CFG = EvalConfig(name='test-cfg', backend='claude', model='sonnet', effort='high')
 
 
@@ -53,7 +55,7 @@ def patch_load_task(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture()
 def single_task_matrix_case(
-    patch_load_task,  # noqa: ARG001 — applied for side-effect (load_task stub)
+    patch_load_task,  # applied for side-effect (load_task stub)
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):

@@ -93,7 +93,8 @@ class TestVocabulary:
         assert Addressed.resolution_class == 'addressed'
         assert ObservationConsumed.resolution_class == 'observation-consumed'
         assert StatusInfo.resolution_class == 'status-info'
-        for variant in (Addressed, ObservationConsumed, StatusInfo):
+        assert ConvertViaCurator.resolution_class == 'converted'
+        for variant in (Addressed, ObservationConsumed, StatusInfo, ConvertViaCurator):
             assert variant.resolution_class in RESOLUTION_CLASSES
 
 
@@ -286,9 +287,6 @@ class TestPrecondition:
         record = info_l0_note(severity=severity, level=level)
         with pytest.raises(ValueError, match=record.id):
             _route(record)
-
-    def test_severity_is_normalised_like_the_pin_chain(self):
-        assert isinstance(_route(info_l0_note(severity=' Info ')), ConvertViaCurator)
 
 
 class TestPurity:

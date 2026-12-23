@@ -1,16 +1,22 @@
-"""The MCP client the orchestrator and scripts use, async and sync.
-
-The dashboard still carries its own twin; ``shared/mcp_post.py`` tracks it.
+"""The MCP client the orchestrator, the dashboard and scripts use, async and sync.
 
 :class:`McpSession` serves long-lived async processes: a Streamable-HTTP
 session with the ``initialize`` handshake, transport retries on a schedule the
 caller injects, and one ``client_op_id`` per logical call to a mutating task
-tool. :class:`SyncMcpSession` serves scripts: one handshake per ``with``
-block, no retries. Both send the one handshake :func:`_initialize_params`
-spells, with an injected ``clientInfo.name`` — the identity fused-memory
-records for the caller — and both fail with one type, :class:`McpCallError`,
-whose :class:`McpFailureKind` says what failed. Endpoint, headers and body
-decoding come from :mod:`shared.mcp_post`.
+tool. Each post goes through an injectable :data:`McpPost`, so a process that
+owns its egress brings it: the dashboard passes its pooled, cancel-shielded
+client (``dashboard/src/dashboard/data/memory.py::mcp_tool_call``), and the
+default opens a fresh client per post. :class:`SyncMcpSession` serves
+scripts: one handshake per ``with`` block, no retries; its ``call_tool``
+answers the tool's reply dict and its ``call_tool_payload`` any JSON value. :class:`McpToolSession`
+is its async counterpart, an ``async with`` over :class:`McpSession` whose
+``call_tool`` answers the tool's reply dict. All three send the one
+handshake :func:`_initialize_params` spells, with an injected
+``clientInfo.name`` — the identity fused-memory records for the caller — and
+all fail with one type, :class:`McpCallError`, whose :class:`McpFailureKind`
+says what failed. :func:`read_tool_payload` reads a ``tools/call`` body's
+value, or refuses it with that type. Endpoint, headers and body decoding come
+from :mod:`shared.mcp_post`.
 
 Not re-exported from ``shared/__init__.py``; import ``shared.mcp_session``.
 """
@@ -23,11 +29,11 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType, TracebackType
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import httpx
 
-from shared.mcp_envelope import EnvelopeShape, parse_tool_result
+from shared.mcp_envelope import EnvelopeShape, tool_payload
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.mcp_post import MCP_POST_HEADERS, decode_mcp_response_body, mcp_endpoint_url
 
@@ -35,9 +41,14 @@ __all__ = [
     'MCP_PROTOCOL_VERSION',
     'McpCallError',
     'McpFailureKind',
+    'McpPost',
     'McpSession',
+    'McpToolCaller',
+    'McpToolSession',
     'SyncMcpSession',
     'is_timeout_failure',
+    'read_tool_payload',
+    'tool_records',
 ]
 
 logger = logging.getLogger(__name__)
@@ -45,6 +56,18 @@ logger = logging.getLogger(__name__)
 _T = TypeVar('_T')
 
 MCP_PROTOCOL_VERSION = '2025-03-26'
+
+McpPost = Callable[[str, dict[str, Any], dict[str, str], float], Awaitable[httpx.Response]]
+"""``post(endpoint, message, headers, timeout)``: POST *message* as JSON once and return the response.
+
+:class:`McpSession` sends every exchange through one. It raises the transport's
+own exception, which the session classifies; it must not follow the session's
+retry schedule itself.
+"""
+
+# A handshake post's ceiling; a call with a shorter budget bounds it instead.
+_INITIALIZE_TIMEOUT_SECONDS = 30.0
+_NOTIFY_TIMEOUT_SECONDS = 10.0
 
 
 class McpFailureKind(enum.StrEnum):
@@ -85,6 +108,16 @@ def _initialize_params(client_name: str) -> dict[str, Any]:
         'capabilities': {},
         'clientInfo': {'name': client_name, 'version': '0.1.0'},
     }
+
+
+_PROTOCOL_HEADER_NAMES = frozenset(name.lower() for name in (*MCP_POST_HEADERS, 'Mcp-Session-Id'))
+
+
+def _caller_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    clashing = sorted(name for name in headers if name.lower() in _PROTOCOL_HEADER_NAMES)
+    if clashing:
+        raise ValueError(f'caller headers may not override the MCP protocol headers: {clashing}')
+    return MappingProxyType(dict(headers))
 
 
 def _request_headers(session_id: str | None) -> dict[str, str]:
@@ -181,6 +214,14 @@ def _decoded(method: str, resp: httpx.Response) -> Any:
         ) from exc
 
 
+async def _fresh_client_post(
+    endpoint: str, message: dict[str, Any], headers: dict[str, str], timeout: float,
+) -> httpx.Response:
+    """The default :data:`McpPost`: a fresh ``httpx.AsyncClient`` per post."""
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        return await client.post(endpoint, json=message, headers=headers, timeout=timeout)
+
+
 class _Transient(Exception):
     """One attempt's retryable failure; ``status`` is set when it was a gateway answer."""
 
@@ -210,9 +251,18 @@ class McpSession:
     ``orchestrator/src/orchestrator/scheduler.py::Scheduler.set_task_status``
     does.
 
+    A transient failure logs a WARNING only when another attempt follows; the
+    last one is reported by the raised :class:`McpCallError` alone, so a
+    single-attempt session polling a stopped server does not warn per poll.
+
+    *post* carries every exchange (see :data:`McpPost`); the default opens a
+    fresh ``httpx.AsyncClient`` per post. Each post is bounded by the call's
+    *timeout*, the handshake's too: ``initialize`` at ``min(timeout, 30)`` and
+    its notification at ``min(timeout, 10)``.
+
     ``call_tool`` returns the JSON-RPC body as the server sent it, a JSON-RPC
     error or ``result.isError`` reply included: reading the tool's verdict is
-    ``shared.mcp_envelope.parse_tool_result``'s job.
+    :func:`read_tool_payload`'s job, or ``shared.mcp_envelope.parse_tool_result``'s.
     """
 
     def __init__(
@@ -221,18 +271,29 @@ class McpSession:
         *,
         client_name: str,
         retry_backoffs: Sequence[float] = (),
+        post: McpPost | None = None,
     ) -> None:
         self.base_url = base_url.rstrip('/')
         self.mcp_endpoint = mcp_endpoint_url(self.base_url)
         self._client_name = client_name
         self._retry_backoffs = tuple(retry_backoffs)
+        self._post_message: McpPost = post or _fresh_client_post
         self._session_id: str | None = None
         self._initialized = False
         self._request_id = 0
 
+    @property
+    def session_id(self) -> str | None:
+        """The ``mcp-session-id`` the server minted, or ``None``: a stateless server mints none."""
+        return self._session_id
+
     async def initialize(self) -> None:
         """Run the ``initialize`` + ``notifications/initialized`` handshake, once."""
-        await self._with_retries('initialize', self._ensure_handshake)
+
+        async def attempt() -> None:
+            await self._ensure_handshake(_INITIALIZE_TIMEOUT_SECONDS)
+
+        await self._with_retries('initialize', attempt)
 
     async def call(
         self,
@@ -249,7 +310,7 @@ class McpSession:
         payload = self._message(method, detached)
 
         async def attempt() -> dict:
-            await self._ensure_handshake()
+            await self._ensure_handshake(timeout)
             return await self._exchange(payload, timeout)
 
         return await self._with_retries(method, attempt)
@@ -284,13 +345,14 @@ class McpSession:
                     raise failure.exhausted(label, attempts) from failure.cause
             await asyncio.sleep(self._retry_backoffs[made - 1])
 
-    async def _ensure_handshake(self) -> None:
+    async def _ensure_handshake(self, timeout: float) -> None:
+        """Handshake once, each post bounded by *timeout* capped at its ceiling."""
         if self._initialized:
             return
         initialize = self._message('initialize', _initialize_params(self._client_name))
-        result = await self._exchange(initialize, 30)
+        result = await self._exchange(initialize, min(timeout, _INITIALIZE_TIMEOUT_SECONDS))
         logger.debug('MCP initialize response: %s', json.dumps(result)[:200])
-        await self._notify('notifications/initialized')
+        await self._notify('notifications/initialized', min(timeout, _NOTIFY_TIMEOUT_SECONDS))
         self._initialized = True
         logger.info('MCP session initialized (session_id=%s)', self._session_id)
 
@@ -304,10 +366,10 @@ class McpSession:
             self._session_id = session_id
         return result
 
-    async def _notify(self, method: str) -> None:
+    async def _notify(self, method: str, timeout: float) -> None:
         label = f'notify {method}'
         message = {'jsonrpc': '2.0', 'method': method}
-        resp = await self._post(label, message, 10, transient_statuses=frozenset())
+        resp = await self._post(label, message, timeout, transient_statuses=frozenset())
         if resp.status_code not in (200, 202, 204):
             logger.warning(
                 'Notification %s returned %d: %s', method, resp.status_code, resp.text[:200],
@@ -323,13 +385,9 @@ class McpSession:
     ) -> httpx.Response:
         """POST *message* once; a retryable failure raises :class:`_Transient`."""
         try:
-            async with httpx.AsyncClient(follow_redirects=True) as client:
-                resp = await client.post(
-                    self.mcp_endpoint,
-                    json=message,
-                    headers=_request_headers(self._session_id),
-                    timeout=timeout,
-                )
+            resp = await self._post_message(
+                self.mcp_endpoint, message, _request_headers(self._session_id), timeout,
+            )
         except _RETRYABLE_EXCEPTIONS as exc:
             raise _Transient(exc) from exc
         except httpx.HTTPError as exc:
@@ -344,9 +402,10 @@ class McpSession:
         return resp
 
     def _drop_session(self, label: str, made: int, attempts: int, failure: _Transient) -> None:
-        logger.warning(
-            'MCP %s transient failure (attempt %d/%d): %s', label, made, attempts, failure,
-        )
+        if made < attempts:
+            logger.warning(
+                'MCP %s transient failure (attempt %d/%d): %s', label, made, attempts, failure,
+            )
         self._session_id = None
         self._initialized = False
 
@@ -360,25 +419,167 @@ def _rpc_result(method: str, resp: httpx.Response) -> Any:
     return body
 
 
-# Every other shape parse_tool_result refuses is a REPLY_SHAPE failure.
+# Every other shape tool_payload refuses is a REPLY_SHAPE failure.
 _REFUSAL_KINDS: Mapping[EnvelopeShape, McpFailureKind] = MappingProxyType({
     EnvelopeShape.JSON_RPC_ERROR: McpFailureKind.JSON_RPC_ERROR,
     EnvelopeShape.IS_ERROR: McpFailureKind.TOOL_ERROR,
 })
 
 
-def _tool_reply(name: str, body: Any) -> dict:
-    reply, err = parse_tool_result(body, None, dict)
+def read_tool_payload(name: str, body: Any) -> Any:
+    """The value the tool *name* replied in the ``tools/call`` JSON-RPC *body*, of any JSON type.
+
+    ``shared.mcp_envelope.tool_payload`` locates it. A reply that carries no
+    value raises :class:`McpCallError`, chained from the
+    ``EnvelopeParseError``: ``TOOL_ERROR`` for ``result.isError``,
+    ``JSON_RPC_ERROR`` for an ``error`` member, ``REPLY_SHAPE`` otherwise.
+    A JSON ``null`` value is returned as ``None``.
+    """
+    payload, err = tool_payload(body)
     if err is not None:
         kind = _REFUSAL_KINDS.get(err.shape, McpFailureKind.REPLY_SHAPE)
         raise McpCallError(
             kind, f'MCP tool {name} reply refused ({err.shape}): {err.payload_prefix}',
         ) from err
+    return payload
+
+
+def tool_records(name: str, payload: Any) -> list[Any]:
+    """The record list a list-annotated tool *name* answered; any other *payload* is ``REPLY_SHAPE``.
+
+    The list contract's one refusal, for a payload from :func:`read_tool_payload`
+    or :meth:`SyncMcpSession.call_tool_payload`. A mapping is refused too: an
+    error refusal, or the pre-``wrap_result`` ``{'result': [...]}`` wrapper,
+    must never read as an empty list.
+    """
+    if not isinstance(payload, list):
+        raise McpCallError(
+            McpFailureKind.REPLY_SHAPE, f'MCP tool {name} reply is not a list: {payload!r:.200}',
+        )
+    return payload
+
+
+def _tool_reply(name: str, body: Any) -> dict:
+    return _reply_dict(name, read_tool_payload(name, body))
+
+
+def _reply_dict(name: str, reply: Any) -> dict:
+    """The dict contract's one refusal: a tool payload that is not a dict is ``REPLY_SHAPE``."""
     if not isinstance(reply, dict):
         raise McpCallError(
             McpFailureKind.REPLY_SHAPE, f'MCP tool {name} reply is not a dict: {reply!r:.200}',
         )
     return reply
+
+
+_OUTSIDE_BLOCK = 'McpToolSession is used only inside its async with-block'
+
+
+class McpToolCaller(Protocol):
+    """What a script calls on :class:`McpToolSession`: annotate the client, and its test doubles, with this.
+
+    ``call_tool`` returns the tool's reply dict and raises :class:`McpCallError`
+    for every failure. *timeout* bounds the call; ``None`` keeps the session's
+    default.
+    """
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> dict: ...
+
+
+class McpToolSession:
+    """An async MCP session for a script: entering handshakes, ``call_tool`` answers the reply dict.
+
+    The async counterpart of :class:`SyncMcpSession`'s reply contract, sharing
+    its one reply rule: every failure raises :class:`McpCallError`,
+    ``result.isError`` included, so no failure answer reads as a reply. It
+    composes :class:`McpSession` for transport and handshake, built with no
+    retry schedule, so it never retries; a caller that retries above it
+    supplies its own ``client_op_id`` (see :class:`McpSession`). Each call is
+    bounded by its own *timeout*, or the session's default when that is
+    ``None``.
+
+    Its lifetime is :class:`SyncMcpSession`'s too: ``call_tool`` works only
+    inside the ``async with`` block, and each entry runs a fresh handshake.
+    Every post of the block rides one pooled ``httpx.AsyncClient``, so a
+    script making thousands of calls opens one client, not one per call. Exit
+    DELETEs a server-minted ``mcp-session-id``, best-effort, so a stateful
+    server is not left holding the session until it expires it; a failed
+    release never raises. Then the client closes.
+    """
+
+    def __init__(self, base_url: str, *, client_name: str, timeout: float = 30.0) -> None:
+        self._base_url = base_url
+        self._client_name = client_name
+        self._timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+        self._session: McpSession | None = None
+
+    async def __aenter__(self) -> McpToolSession:
+        self._client = httpx.AsyncClient(follow_redirects=True, timeout=self._timeout)
+        self._session = McpSession(self._base_url, client_name=self._client_name, post=self._pooled_post)
+        try:
+            await self._session.initialize()
+        except BaseException:
+            await self._release()
+            raise
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self._release()
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict:
+        """Call the MCP tool *name* and return its reply dict."""
+        if self._session is None:
+            raise RuntimeError(_OUTSIDE_BLOCK)
+        budget = self._timeout if timeout is None else timeout
+        return _tool_reply(name, await self._session.call_tool(name, arguments, timeout=budget))
+
+    async def _pooled_post(
+        self, endpoint: str, message: dict[str, Any], headers: dict[str, str], timeout: float,
+    ) -> httpx.Response:
+        if self._client is None:
+            raise RuntimeError(_OUTSIDE_BLOCK)
+        return await self._client.post(endpoint, json=message, headers=headers, timeout=timeout)
+
+    async def _release(self) -> None:
+        client, self._client = self._client, None
+        session, self._session = self._session, None
+        if client is None:
+            return
+        session_id = None if session is None else session.session_id
+        try:
+            if session is not None and session_id is not None:
+                await client.delete(session.mcp_endpoint, headers=_request_headers(session_id))
+        except Exception as exc:  # a release must never mask the call's outcome
+            logger.debug('MCP session %s release to %s failed: %s', session_id, self._base_url, exc)
+        finally:
+            await client.aclose()
+
+
+def _listed_names(result: Any) -> list[str]:
+    tools = result.get('tools') if isinstance(result, dict) else None
+    if not isinstance(tools, list):
+        raise McpCallError(
+            McpFailureKind.REPLY_SHAPE, f'MCP tools/list result carries no tools list: {result!r:.200}',
+        )
+    names = [tool.get('name') for tool in tools if isinstance(tool, dict)]
+    named = [name for name in names if isinstance(name, str)]
+    if len(named) != len(tools):
+        raise McpCallError(
+            McpFailureKind.REPLY_SHAPE, f'MCP tools/list names a tool without a str name: {tools!r:.200}',
+        )
+    return named
 
 
 class SyncMcpSession:
@@ -388,20 +589,39 @@ class SyncMcpSession:
     every later request; the client never mints one, so a stateless server
     sees none. Exit DELETEs a captured id, best-effort: a failed release must
     never turn a delivered call into a failure. No transport retry, and so no
-    ``client_op_id``. ``call_tool`` returns the tool's reply dict and raises
-    :class:`McpCallError` for every failure, ``result.isError`` included.
+    ``client_op_id``. ``call_tool`` returns the tool's reply dict, refusing
+    any other payload as ``REPLY_SHAPE``; ``call_tool_payload`` returns the
+    tool's payload of any JSON type, a list-valued tool's list included. Both
+    raise :class:`McpCallError` for every failure, ``result.isError`` included.
+    Caller *headers* ride every request (the escalation server reads
+    ``X-Escalation-Identity`` from them) and may not name a protocol header.
+    An injected *http_client* carries every request and stays the caller's to
+    close; without one, the session builds its own and closes it on exit.
+    ``list_tools`` names the tools the server lists, every page followed.
     """
 
-    def __init__(self, base_url: str, *, client_name: str, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        client_name: str,
+        timeout: float = 30.0,
+        headers: Mapping[str, str] | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> None:
         self._endpoint = mcp_endpoint_url(base_url)
         self._client_name = client_name
         self._timeout = timeout
+        self._caller_headers = _caller_headers(headers or {})
+        self._injected_client = http_client
         self._client: httpx.Client | None = None
         self._session_id: str | None = None
         self._request_id = 0
 
     def __enter__(self) -> SyncMcpSession:
-        self._client = httpx.Client(follow_redirects=True, timeout=self._timeout)
+        self._client = self._injected_client or httpx.Client(
+            follow_redirects=True, timeout=self._timeout
+        )
         try:
             self._handshake()
         except BaseException:
@@ -418,9 +638,32 @@ class SyncMcpSession:
         self._release()
 
     def call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict:
-        """Call the MCP tool *name* and return its reply dict."""
+        """Call the MCP tool *name* and return its reply dict; any other payload is ``REPLY_SHAPE``."""
+        return _reply_dict(name, self.call_tool_payload(name, arguments))
+
+    def call_tool_payload(self, name: str, arguments: Mapping[str, Any]) -> object:
+        """Call the MCP tool *name* and return its payload, of any JSON type.
+
+        A tool whose return annotation is not a plain object, such as the
+        escalation server's ``list[dict] | dict`` list reads, yields its value
+        unwrapped: a list comes back as the list.
+        """
         payload = self._request('tools/call', {'name': name, 'arguments': dict(arguments)})
-        return _tool_reply(name, _decoded('tools/call', self._post('tools/call', payload)))
+        return read_tool_payload(name, _decoded('tools/call', self._post('tools/call', payload)))
+
+    def list_tools(self) -> tuple[str, ...]:
+        """The name of every tool the server lists, in its order, following ``nextCursor`` to the last page."""
+        names: list[str] = []
+        cursor: object = None
+        while True:
+            params = {} if cursor is None else {'cursor': cursor}
+            resp = self._post('tools/list', self._request('tools/list', params))
+            body = _rpc_result('tools/list', resp)
+            result = body.get('result') if isinstance(body, dict) else None
+            names.extend(_listed_names(result))
+            cursor = result.get('nextCursor') if isinstance(result, dict) else None
+            if cursor is None:
+                return tuple(names)
 
     def _handshake(self) -> None:
         payload = self._request('initialize', _initialize_params(self._client_name))
@@ -446,13 +689,14 @@ class SyncMcpSession:
         if self._client is None:
             raise RuntimeError('SyncMcpSession is used only inside its with-block')
         try:
-            return self._client.post(
-                self._endpoint, json=payload, headers=_request_headers(self._session_id),
-            )
+            return self._client.post(self._endpoint, json=payload, headers=self._headers(self._session_id))
         except httpx.HTTPError as exc:
             raise McpCallError(
                 McpFailureKind.TRANSPORT, f'MCP {label} failed: {type(exc).__name__}: {exc}',
             ) from exc
+
+    def _headers(self, session_id: str | None) -> dict[str, str]:
+        return {**self._caller_headers, **_request_headers(session_id)}
 
     def _release(self) -> None:
         client, self._client = self._client, None
@@ -461,8 +705,9 @@ class SyncMcpSession:
             return
         try:
             if session_id is not None:
-                client.delete(self._endpoint, headers=_request_headers(session_id))
+                client.delete(self._endpoint, headers=self._headers(session_id))
         except Exception as exc:  # a release must never mask the call's outcome
             logger.debug('MCP session %s release to %s failed: %s', session_id, self._endpoint, exc)
         finally:
-            client.close()
+            if client is not self._injected_client:
+                client.close()

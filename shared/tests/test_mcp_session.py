@@ -5,10 +5,14 @@ scripted answers: ConnectError/ReadTimeout/OSError sequences cannot be produced
 cheaply by a socket. Wire facts (path, Accept, session id, clientInfo) are
 observed by a real-socket :class:`shared.testing_mcp_stub.StubMcpServer`.
 Everything is driven through ``initialize``/``call``/``call_tool``.
+An injected ``post`` (task 6722) is observed by a recorder that answers from a
+script, so no ``httpx.AsyncClient`` is involved at all.
 """
 from __future__ import annotations
 
 import copy
+import json
+import logging
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,15 +22,21 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+from shared.mcp_envelope import EnvelopeParseError
 from shared.mcp_post import MCP_POST_HEADERS
 from shared.mcp_session import (
     MCP_PROTOCOL_VERSION,
     McpCallError,
     McpFailureKind,
     McpSession,
+    SyncMcpSession,
     is_timeout_failure,
+    read_tool_payload,
+    tool_records,
 )
-from shared.testing_mcp_stub import StubAnswer, StubMcpServer
+from shared.testing_mcp_stub import StubAnswer, StubMcpServer, wrapped_tool_reply_body
+
+pytestmark = pytest.mark.medium
 
 BASE_URL = 'http://localhost:8002'
 OK_BODY = {'jsonrpc': '2.0', 'id': 1, 'result': {'ok': True}}
@@ -503,3 +513,272 @@ class TestAgainstStubServer:
             await McpSession(server.url, client_name='c').call_tool('update_task', {})
 
         assert excinfo.value.kind is McpFailureKind.UNDECODABLE
+
+
+# ---------------------------------------------------------------------------
+# An injected post carries every exchange (task 6722)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Posted:
+    endpoint: str
+    message: dict
+    headers: dict
+    timeout: float
+
+
+class _Recorder:
+    """An injected ``McpPost``: records each post and answers it from a script."""
+
+    def __init__(self, answers: Sequence[Any]) -> None:
+        self._answers = iter(answers)
+        self.posts: list[_Posted] = []
+
+    async def __call__(
+        self, endpoint: str, message: dict, headers: dict, timeout: float,
+    ) -> httpx.Response:
+        self.posts.append(_Posted(endpoint, copy.deepcopy(message), dict(headers), timeout))
+        answer = next(self._answers)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def methods(self) -> list[str]:
+        return [p.message['method'] for p in self.posts]
+
+    def timeouts(self) -> list[float]:
+        return [p.timeout for p in self.posts]
+
+
+@contextmanager
+def _no_async_client() -> Iterator[None]:
+    """Fail the test if anything builds an ``httpx.AsyncClient``."""
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError('an injected post must not open an httpx.AsyncClient')
+
+    with patch('httpx.AsyncClient', side_effect=refuse):
+        yield
+
+
+class TestInjectedPost:
+    async def test_every_exchange_goes_through_the_injected_post(self):
+        recorder = _Recorder([*_handshake('minted'), _response()])
+        with _no_async_client():
+            session = McpSession(f'{BASE_URL}/', client_name='x', post=recorder)
+            body = await session.call_tool('get_status', {})
+
+        assert body == OK_BODY
+        assert recorder.methods() == ['initialize', 'notifications/initialized', 'tools/call']
+        assert {p.endpoint for p in recorder.posts} == {f'{BASE_URL}/mcp'}
+        assert recorder.posts[0].headers == dict(MCP_POST_HEADERS)
+        echoed = {**MCP_POST_HEADERS, 'Mcp-Session-Id': 'minted'}
+        assert [p.headers for p in recorder.posts[1:]] == [echoed, echoed]
+
+    async def test_a_transport_failure_of_the_injected_post_is_a_transport_failure(self):
+        refused = httpx.ConnectError('refused')
+        recorder = _Recorder([refused])
+        with _no_async_client(), pytest.raises(McpCallError) as excinfo:
+            await McpSession(BASE_URL, client_name='x', post=recorder).call_tool('t', {})
+
+        assert excinfo.value.kind is McpFailureKind.TRANSPORT
+        assert excinfo.value.__cause__ is refused
+
+
+@pytest.mark.timing(reason="the per-post timeout a cold session's handshake hands its post is the behaviour under test")
+class TestHandshakeBudget:
+    """A cold session's handshake posts spend the call's budget, capped at today's ceilings.
+
+    The recorder answers at once, so no post waits: each ``timeout`` is a value
+    passed through and asserted, never a wall-clock bound on the test.
+    """
+
+    async def test_a_short_call_timeout_bounds_every_post_of_a_cold_session(self):
+        recorder = _Recorder([*_handshake(), _response()])
+        await McpSession(BASE_URL, client_name='x', post=recorder).call_tool('t', {}, timeout=2)
+
+        assert recorder.methods() == ['initialize', 'notifications/initialized', 'tools/call']
+        assert recorder.timeouts() == [2, 2, 2]
+
+    async def test_a_long_call_timeout_keeps_the_handshake_ceilings(self):
+        recorder = _Recorder([*_handshake(), _response()])
+        await McpSession(BASE_URL, client_name='x', post=recorder).call_tool('t', {}, timeout=120)
+
+        assert recorder.timeouts() == [30, 10, 120]
+
+    async def test_initialize_alone_keeps_the_handshake_ceilings(self):
+        recorder = _Recorder(_handshake())
+        await McpSession(BASE_URL, client_name='x', post=recorder).initialize()
+
+        assert recorder.timeouts() == [30, 10]
+
+
+def _session_warnings(caplog: pytest.LogCaptureFixture) -> list[Any]:
+    return [
+        r for r in caplog.records
+        if r.name == 'shared.mcp_session' and r.levelno >= logging.WARNING
+    ]
+
+
+class TestAttemptWarnings:
+    """A transient failure warns only when another attempt follows; the raised error reports the last."""
+
+    async def test_a_single_attempt_failure_logs_no_warning(self, caplog):
+        recorder = _Recorder([httpx.ConnectError('refused')])
+        with (
+            caplog.at_level(logging.WARNING, logger='shared.mcp_session'),
+            pytest.raises(McpCallError),
+        ):
+            await McpSession(BASE_URL, client_name='x', post=recorder).call_tool('t', {})
+
+        assert _session_warnings(caplog) == []
+
+    async def test_each_retried_attempt_warns_and_the_raised_one_does_not(self, caplog):
+        recorder = _Recorder([httpx.ConnectError('refused')] * 3)
+        session = McpSession(BASE_URL, client_name='x', post=recorder, retry_backoffs=(0, 0))
+        with (
+            caplog.at_level(logging.WARNING, logger='shared.mcp_session'),
+            pytest.raises(McpCallError) as excinfo,
+        ):
+            await session.call_tool('t', {})
+
+        assert '3 attempts' in str(excinfo.value)
+        assert len(recorder.posts) == 3
+        messages = [r.getMessage() for r in _session_warnings(caplog)]
+        assert len(messages) == 2, messages
+        assert 'attempt 1/3' in messages[0]
+        assert 'attempt 2/3' in messages[1]
+        assert not any('attempt 3/3' in m for m in messages)
+
+    async def test_a_recovered_retry_warned_once(self, caplog):
+        recorder = _Recorder([httpx.ConnectError('refused'), *_handshake(), _response()])
+        session = McpSession(BASE_URL, client_name='x', post=recorder, retry_backoffs=(0, 0))
+        with caplog.at_level(logging.WARNING, logger='shared.mcp_session'):
+            await session.call_tool('t', {})
+
+        assert len(_session_warnings(caplog)) == 1
+
+
+# ---------------------------------------------------------------------------
+# read_tool_payload: the tool's value, or a typed refusal (task 6722)
+# ---------------------------------------------------------------------------
+
+
+def _tool_body(reply: dict) -> dict:
+    return {'jsonrpc': '2.0', 'id': 1, 'result': reply}
+
+
+_WRAPPED_LIST_BODY = wrapped_tool_reply_body([{'a': 1}])
+
+
+class TestReadToolPayload:
+    def test_a_wrap_result_list_is_returned(self):
+        assert read_tool_payload('get_pending_escalations', _WRAPPED_LIST_BODY) == [{'a': 1}]
+
+    def test_a_dict_payload_is_returned(self):
+        body = _tool_body({'content': [{'type': 'text', 'text': '{"k": 1}'}], 'structuredContent': {'k': 1}})
+        assert read_tool_payload('get_status', body) == {'k': 1}
+
+    @pytest.mark.parametrize(
+        'body, kind',
+        [
+            (
+                _tool_body({'isError': True, 'content': [{'type': 'text', 'text': 'Error calling tool'}]}),
+                McpFailureKind.TOOL_ERROR,
+            ),
+            (
+                {'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32602, 'message': 'Invalid params'}},
+                McpFailureKind.JSON_RPC_ERROR,
+            ),
+            (_tool_body({'content': []}), McpFailureKind.REPLY_SHAPE),
+            (_tool_body({'content': [{'type': 'text', 'text': 'not json'}]}), McpFailureKind.REPLY_SHAPE),
+        ],
+        ids=['is-error', 'json-rpc-error', 'empty-content', 'non-json-text'],
+    )
+    def test_a_reply_without_a_value_is_a_typed_refusal_naming_the_tool(self, body, kind):
+        with pytest.raises(McpCallError) as excinfo:
+            read_tool_payload('get_memory_status', body)
+
+        assert excinfo.value.kind is kind
+        assert 'get_memory_status' in str(excinfo.value)
+        assert isinstance(excinfo.value.__cause__, EnvelopeParseError)
+
+
+class TestToolRecords:
+    """``tool_records`` is the list contract's one refusal, as ``call_tool``'s is the dict contract's."""
+
+    @pytest.mark.parametrize('payload', [[{'id': 'esc-1'}], []], ids=['one-row', 'empty'])
+    def test_a_list_payload_is_returned_unchanged(self, payload):
+        assert tool_records('get_pending_escalations', payload) is payload
+
+    @pytest.mark.parametrize(
+        'payload',
+        [{'result': []}, {'error': 'no such task'}, None, 'esc-1'],
+        ids=['old-wrapper', 'error-refusal', 'null', 'str'],
+    )
+    def test_any_other_payload_is_a_reply_shape_failure_naming_the_tool(self, payload):
+        with pytest.raises(McpCallError) as excinfo:
+            tool_records('get_task_escalations', payload)
+
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
+        assert 'get_task_escalations' in str(excinfo.value)
+        assert repr(payload)[:20] in str(excinfo.value)
+
+
+_EMPTY_WRAPPED_LIST_BODY = wrapped_tool_reply_body([])
+
+_DICT_BODY = _tool_body({'content': [{'type': 'text', 'text': '{"k": 1}'}], 'structuredContent': {'k': 1}})
+
+_IS_ERROR_BODY = _tool_body({'isError': True, 'content': [{'type': 'text', 'text': 'Error calling tool'}]})
+
+
+@contextmanager
+def _serving(tools_call_body: dict) -> Iterator[SyncMcpSession]:
+    """A SyncMcpSession whose every tools/call is answered *tools_call_body*, after a stub handshake.
+
+    StubMcpServer cannot serve an arbitrary body, so it arrives through an
+    injected ``httpx.Client`` over a ``MockTransport``.
+    """
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        message = json.loads(request.content)
+        if 'id' not in message:
+            return httpx.Response(202)
+        if message['method'] == 'initialize':
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': message['id'], 'result': {}})
+        return httpx.Response(200, json={**tools_call_body, 'id': message['id']})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(answer)) as client,
+        SyncMcpSession(BASE_URL, client_name='x', http_client=client) as session,
+    ):
+        yield session
+
+
+class TestSyncSessionReads:
+    """SyncMcpSession's two reads: ``call_tool_payload`` answers any JSON value, ``call_tool`` only a dict."""
+
+    def test_call_tool_refuses_a_list_reply_as_a_reply_shape_failure(self):
+        with _serving(_WRAPPED_LIST_BODY) as session, pytest.raises(McpCallError) as excinfo:
+            session.call_tool('get_pending_escalations', {})
+
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
+
+    def test_call_tool_payload_returns_a_wrap_result_list(self):
+        with _serving(_WRAPPED_LIST_BODY) as session:
+            assert session.call_tool_payload('get_pending_escalations', {}) == [{'a': 1}]
+
+    def test_call_tool_payload_returns_an_empty_wrap_result_list(self):
+        with _serving(_EMPTY_WRAPPED_LIST_BODY) as session:
+            assert session.call_tool_payload('get_pending_escalations', {}) == []
+
+    def test_call_tool_payload_returns_a_dict_payload_unchanged(self):
+        with _serving(_DICT_BODY) as session:
+            assert session.call_tool_payload('get_status', {}) == {'k': 1}
+
+    def test_call_tool_payload_raises_a_tool_error_naming_the_tool(self):
+        with _serving(_IS_ERROR_BODY) as session, pytest.raises(McpCallError) as excinfo:
+            session.call_tool_payload('get_pending_escalations', {})
+
+        assert excinfo.value.kind is McpFailureKind.TOOL_ERROR
+        assert 'get_pending_escalations' in str(excinfo.value)

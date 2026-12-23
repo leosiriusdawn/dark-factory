@@ -1,0 +1,18 @@
+{
+  "task_id": "12592",
+  "reason": "intake_buffers.py cognitive 68 -> 70 (cluster total 6486 -> 6488): the docs-return condition moves unchanged from _buffer_in_lane into the new _keeps_its_place predicate, which adds the settle's first submission (first_sighting and submitted_by_settle) as the second arrival that joins its lane at its first-enqueue age (PRD plans/start-on-queued-work-prd.md 5.7). The +2 is the added boolean sequence; net-additive behaviour, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py",
+      "baseline": 68,
+      "current": 70
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6486,
+      "current": 6488
+    }
+  ]
+}

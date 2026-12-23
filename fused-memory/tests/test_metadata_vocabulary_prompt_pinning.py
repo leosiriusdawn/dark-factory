@@ -77,14 +77,15 @@ from fused_memory.memory_metadata import (
     TOPIC_SLUG_MAX_LEN,
     render_metadata_vocabulary_guidance,
 )
+from fused_memory.recon_state.recon_pool_map import CYCLE_SUMMARY_KIND
+from fused_memory.recon_state.recon_self_model import render_cycle_summary_section
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import (
     STAGE2_SYSTEM_PROMPT,
     build_stage2_system_prompt,
 )
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-from fused_memory.reconciliation.recon_pool_map import CYCLE_SUMMARY_KIND
-from fused_memory.reconciliation.recon_self_model import render_cycle_summary_section
+from fused_memory.server.agent_tool_descriptions import ADD_MEMORY_DESCRIPTION
 
 # Roles are DERIVED from the splice, never restated as a literal tuple: adding a
 # tenth role must not fail a test about the metadata vocabulary.
@@ -223,15 +224,16 @@ class TestReservedKeysReachTheWriters:
 #: are TASK metadata (see ``docs/task-authoring.md``) and are deliberately not
 #: KIND_REGISTRY members, so matching them would fail this pin spuriously.
 #:
-#: A mapping-form ``'kind'`` whose next key is ``'id'`` is likewise skipped: that
-#: is the ENTITY-REFERENT dict ``{'kind': 'task', 'id': <digits>, ...}`` the
-#: ``entities=`` examples teach (task 3675; shape stated in
-#: ``fused_memory/utils/referent_resolution.py::_declared_referents``),
-#: which names what a record is ABOUT, not the memory kind it carries.
+#: A mapping-form ``'kind'`` whose next key is ``'id'`` or ``'path'`` is likewise
+#: skipped: that is an ``entities=`` entry, the task dict
+#: ``{'kind': 'task', 'id': <digits>, ...}`` (task 3675) or the file dict
+#: ``{'kind': 'file', 'path': ...}`` (task 12464), both shapes stated in
+#: ``fused_memory/utils/referent_resolution.py::parse_declaration``. It names
+#: what a record is ABOUT, not the memory kind it carries.
 _KIND_LITERAL_RE = re.compile(
     r"""(?:
-          'kind':\s*'(?P<sq_mapping>[^']+)'(?!\s*,\s*'id')
-        | "kind":\s*"(?P<dq_mapping>[^"]+)"(?!\s*,\s*"id")
+          'kind':\s*'(?P<sq_mapping>[^']+)'(?!\s*,\s*'(?:id|path)')
+        | "kind":\s*"(?P<dq_mapping>[^"]+)"(?!\s*,\s*"(?:id|path)")
         | (?:metadata\.|record_)kind\s*=\s*'(?P<sq_assign>[^']+)'
         | (?:metadata\.|record_)kind\s*=\s*"(?P<dq_assign>[^"]+)"
         )""",
@@ -284,6 +286,7 @@ _PROMPT_SOURCES = {
     'count_memories_by_metadata.__doc__': _tool_docstring(
         'fused_memory.server.tools', 'count_memories_by_metadata'
     ),
+    'agent_tool_descriptions.ADD_MEMORY_DESCRIPTION': ADD_MEMORY_DESCRIPTION,
 }
 
 #: The subset of ``_PROMPT_SOURCES`` whose kind literal is rendered from

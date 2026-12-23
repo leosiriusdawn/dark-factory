@@ -26,6 +26,8 @@ from pathlib import Path
 import pytest
 from git_listing import git
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT_NAME = 'restart-orchestrators-unless-task-landed.sh'
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_SCRIPT = REPO_ROOT / 'scripts' / SCRIPT_NAME

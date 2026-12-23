@@ -27,11 +27,13 @@
 # Backlog visibility is instead left to the existing reconciliation
 # Stage-1/2 re-flag net (the mechanism that filed this task).
 #
-# FLAG_MARKER_SWEEP_CMD overrides the default `uv run --frozen --project
-# $FM python` interpreter prefix (tests inject a fake recorder here to
-# assert the sweep is invoked correctly, without uv/live stores) --
-# mirrors install-trickle-timer.sh's INSTALL_TRICKLE_TIMER_PYTHON /
-# watcher-rearm.sh's WATCHER_REARM_PYTHON override convention. REPO is
+# FLAG_MARKER_SWEEP_CMD overrides the default interpreter prefix (tests
+# inject a fake recorder here to assert the sweep is invoked correctly,
+# without uv/live stores) -- mirrors install-trickle-timer.sh's
+# INSTALL_TRICKLE_TIMER_PYTHON / watcher-rearm.sh's WATCHER_REARM_PYTHON
+# override convention. The default passes --no-sync, not --frozen, so a
+# timer run never re-syncs the shared root .venv
+# (tests/scripts/test_uv_run_venv_isolation.py). REPO is
 # similarly overridable so tests can point it at a tmp dir with no `.env`
 # (a no-op source). FLAG_MARKER_SWEEP_PROJECT_IDS (whitespace-separated)
 # overrides the per-project sweep list -- see the loop at the bottom.
@@ -52,6 +54,9 @@ case "${BASH_SOURCE[0]}" in */*) _self_dir="${BASH_SOURCE[0]%/*}" ;; *) _self_di
 _uv_lib="$_self_dir/lib/resolve_uv.sh"
 # shellcheck source=lib/resolve_uv.sh
 source "$_uv_lib" || { echo "${0##*/}: ERROR: cannot load the shared uv resolver $_uv_lib -- refusing to guess which uv to run." >&2; exit 127; }
+_roots_lib="$_self_dir/lib/known_project_roots.sh"
+# shellcheck source=lib/known_project_roots.sh
+source "$_roots_lib" || { echo "${0##*/}: ERROR: cannot load the shared project-roots reader $_roots_lib -- refusing to sweep without the fleet's roots." >&2; exit 127; }
 
 REPO="${REPO:-/home/leo/src/dark-factory}"
 FM="$REPO/fused-memory"
@@ -72,8 +77,8 @@ else
   UV_RESOLVED="$(require_uv_bin)" || exit $?
   # Built literally (not via a \${X:-...} default inside an unquoted array
   # expansion) so "$FM" survives verbatim even when the repo path contains
-  # spaces -- see test_wrapper_default_prefix_invokes_uv_run_frozen_project.
-  SWEEP_CMD=("$UV_RESOLVED" run --frozen --project "$FM" python)
+  # spaces -- see test_wrapper_default_prefix_invokes_uv_run_no_sync_project.
+  SWEEP_CMD=("$UV_RESOLVED" run --no-sync --project "$FM" python)
 fi
 
 # --- Per-project sweep loop (task 2917 EDIT 1) ------------------------------
@@ -97,45 +102,20 @@ if [ -n "${FLAG_MARKER_SWEEP_PROJECT_IDS:-}" ]; then
   PROJECT_IDS=(${FLAG_MARKER_SWEEP_PROJECT_IDS})
 else
   # --- Stage 1: import the registry from the LIVE fused-memory unit ---------
-  #
-  # MEASURED: DASHBOARD_KNOWN_PROJECT_ROOTS is NOT in the repo `.env` and NOT
-  # in the systemd user manager's own environment. It exists only as an
-  # `Environment=` line inside the INSTALLED
-  # ~/.config/systemd/user/fused-memory.service unit. Reading it back off the
-  # same unit the fused-memory server itself runs under makes DRIFT
-  # STRUCTURALLY IMPOSSIBLE: there is exactly one place the fleet's project
-  # roots are declared, and this wrapper asks that place rather than carrying
-  # a second, host-specific 9-entry copy in a committed unit file that would
-  # silently rot the first time a project is added.
-  #
-  # Same technique, same source, as skills/factory-init/scripts/
-  # find_escalation_port.py:57-63 (known_project_roots()).
-  #
-  # pipefail is disabled inside the substitution so a `grep` that matches
-  # nothing (or a `head` that closes the pipe early) reports an empty value
-  # rather than tripping `set -e`; a missing/failing systemctl degrades the
-  # same way.
-  if [ -z "${DASHBOARD_KNOWN_PROJECT_ROOTS:-}" ]; then
-    imported_roots="$(
-      set +o pipefail
-      systemctl --user show fused-memory.service -p Environment 2>/dev/null \
-        | grep -o 'DASHBOARD_KNOWN_PROJECT_ROOTS=[^[:space:]]*' \
-        | head -1 | cut -d= -f2-
-    )" || imported_roots=""
-    if [ -n "$imported_roots" ]; then
-      export DASHBOARD_KNOWN_PROJECT_ROOTS="$imported_roots"
-    fi
-  fi
+  # (scripts/lib/known_project_roots.sh; the unit's value wins).
+  import_known_project_roots
 
   # --- Stage 2: ask the sweep itself which projects are registered ----------
   #
   # Resolution lives in Python (sweep_orphan_flag_markers.py
-  # --list-known-projects) rather than here because deriving ids in bash would
-  # mean reimplementing the registry's root-to-id rule, which prefers a
-  # manifest-declared project_id over the directory basename. A basename
-  # derivation would compute ids no memory is stored under, and such a sweep
-  # counts 0, deletes 0 and exits 0 -- a SILENT green. stderr is deliberately
-  # NOT redirected: the sweep's own coverage WARNING belongs in the journal.
+  # --list-known-projects) rather than here so the wrapper reuses the registry
+  # builder's one root-to-id rule
+  # (fused-memory/src/fused_memory/models/scope.py::resolve_project_id_for_root,
+  # the basename rule applied after symlink resolution) rather than
+  # reimplementing it in bash. A bash derivation that drifted from it would
+  # compute ids no memory is stored under, and such a sweep counts 0, deletes
+  # 0 and exits 0 -- a SILENT green. stderr is deliberately NOT redirected: the
+  # sweep's own coverage WARNING belongs in the journal.
   resolved_project_ids="$(
     "${SWEEP_CMD[@]}" "$FM/scripts/sweep_orphan_flag_markers.py" \
       --list-known-projects

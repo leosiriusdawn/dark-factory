@@ -13,8 +13,7 @@ Covers:
            MergeProvenance.lookup — git archaeology is not consulted on a hit.
   step-7:  derive_truth's branch_state GIT-FALLBACK on a journal miss, all
            four BranchStateKind shapes.
-  step-9:  derive_truth's live_claimant composition — in_memory/db/plan_lock/
-           None across the three folded liveness signals (TG-3).
+  step-9:  derive_truth's live_claimant, read from the task row alone (TG-3).
   step-11: derive_truth's remaining TruthReport fields — db_status,
            worktree_present, open_escalations, deploy_phase.
   step-13: recovery_for(tid) — the derive_truth -> classify_recovery seam
@@ -25,6 +24,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,15 +41,15 @@ from escalation.pins import (
 )
 from escalation.queue import EscalationQueue
 from shared.deploy_state import DeployPhase
-from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, compose_claimant_run_id
+from shared.task_claimant import CLAIMANT_LIVENESS, compose_claimant_run_id
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.task_ground_truth import (
+    BranchShaSource,
     BranchState,
     BranchStateKind,
     Claimant,
-    ClaimantSource,
     EscalationRef,
     RecoveryAction,
     TaskGroundTruth,
@@ -90,25 +90,40 @@ class TestFrozenValueObjects:
 
     def test_claimant_is_frozen(self) -> None:
         claimant = Claimant(
-            run_id='run-1', heartbeat_at='2026-07-12T00:00:00+00:00', source=ClaimantSource.DB,
+            run_id='run-1', heartbeat_at='2026-07-12T00:00:00+00:00',
         )
         with pytest.raises(dataclasses.FrozenInstanceError):
             claimant.run_id = 'other'  # type: ignore[misc]
-
-    def test_claimant_session_id_is_defaulted_and_frozen(self) -> None:
-        """``session_id`` (task 3563) is defaulted, so every existing
-        construction site keeps working, and shares the frozen contract."""
-        claimant = Claimant(
-            run_id='run-1/sess-1/pid=1', heartbeat_at=None, source=ClaimantSource.DB,
-        )
-        assert claimant.session_id is None
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            claimant.session_id = 'other'  # type: ignore[misc]
 
     def test_escalation_ref_is_frozen(self) -> None:
         ref = EscalationRef(id='esc-1-1', level=1)
         with pytest.raises(dataclasses.FrozenInstanceError):
             ref.level = 2  # type: ignore[misc]
+
+
+class TestBranchStateLandingSha:
+    """``landing_sha`` is the sha only when its source names a landing commit."""
+
+    @pytest.mark.parametrize(('kind', 'source'), [
+        (BranchStateKind.ON_MAIN, BranchShaSource.JOURNAL),
+        (BranchStateKind.ON_MAIN, BranchShaSource.CITATION),
+        (BranchStateKind.GONE_WITH_MERGE_MARKER, BranchShaSource.MERGE_MARKER),
+    ])
+    def test_independent_sources_are_landing_evidence(
+        self, kind: BranchStateKind, source: BranchShaSource,
+    ) -> None:
+        assert BranchState(kind, 'abc', source).landing_sha == 'abc'
+
+    def test_branch_tip_is_not_landing_evidence(self) -> None:
+        state = BranchState(BranchStateKind.ON_MAIN, 'tip', BranchShaSource.BRANCH_TIP)
+        assert state.landing_sha is None
+
+    def test_unstated_source_is_not_landing_evidence(self) -> None:
+        assert BranchState(BranchStateKind.ON_MAIN, 'abc').landing_sha is None
+
+    def test_a_source_without_a_sha_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match='sha_source'):
+            BranchState(BranchStateKind.ON_MAIN, None, BranchShaSource.CITATION)
 
 
 class TestEscalationRefCarriesSeverityAndFilingIdentity:
@@ -231,7 +246,7 @@ class TestTruthReportConstruction:
         assert report.deploy_phase is None
 
     def test_deploy_phase_and_open_escalations_accept_real_values(self) -> None:
-        claimant = Claimant(run_id='run-1', heartbeat_at=None, source=ClaimantSource.IN_MEMORY)
+        claimant = Claimant(run_id='run-1', heartbeat_at=None)
         report = TruthReport(
             db_status='in-progress',
             live_claimant=claimant,
@@ -296,7 +311,7 @@ class TestClassifyRecovery:
 
     def test_e_any_status_live_claimant_present_leaves(self) -> None:
         claimant = Claimant(
-            run_id='run-1', heartbeat_at='2026-07-12T00:00:00+00:00', source=ClaimantSource.IN_MEMORY,
+            run_id='run-1', heartbeat_at='2026-07-12T00:00:00+00:00',
         )
         report = self._report(
             db_status='blocked',
@@ -501,27 +516,22 @@ def _make_ground_truth(
     )
 
 
-def _plan_lock_artifacts(worktree: Path) -> TaskArtifacts:
-    """``TaskArtifacts`` addressed where the resolver actually READS plan.lock.
+@pytest.fixture
+def worktree(tmp_path: Path) -> Path:
+    """A worktree whose ``.task-meta`` siblings are private to this test.
 
-    ``<worktree_base>/.task-meta/<worktree_name>`` — a SIBLING of the worktree,
-    derived through ``TaskArtifacts.meta_root_for`` (the single owner of that
-    path shape) rather than hand-joined, exactly as the sole production writer
-    does (``TaskWorkflow``, workflow.py) and as
-    ``TaskGroundTruth._resolve_live_claimant`` does on the read side (task
-    4028).  Every fixture in this module that manufactures a lock for the
-    resolver to find must go through here; a bare ``TaskArtifacts(worktree)``
-    writes the LEGACY ``<worktree>/.task`` path, which the resolver
-    deliberately never consults.
+    The task root is keyed by task id alone, so a worktree at ``tmp_path``
+    itself would put ``task-<tid>`` in pytest's session-wide basetemp, shared
+    by every test resolving the same tid.
     """
-    return TaskArtifacts(worktree, TaskArtifacts.meta_root_for(worktree.parent, worktree.name))
+    wt = tmp_path / 'wt'
+    wt.mkdir()
+    return wt
 
 
 class TestDefaultHeartbeatTtl:
-    def test_default_is_the_shared_claimant_ttl(self):
-        """Identity, not equality: a local timedelta(minutes=10) copy compares
-        equal, so only ``is`` distinguishes it from the single definition."""
-        assert _make_ground_truth().heartbeat_ttl is DEFAULT_CLAIMANT_HEARTBEAT_TTL
+    def test_default_is_the_stranded_ttl_of_the_liveness_rule(self):
+        assert _make_ground_truth().heartbeat_ttl == CLAIMANT_LIVENESS.stranded_ttl
 
 
 @pytest.mark.asyncio
@@ -538,7 +548,9 @@ class TestDeriveTruthBranchStateJournalFirst:
 
         report = await resolver.derive_truth('42')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, 'advancedsha123')
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, 'advancedsha123', BranchShaSource.JOURNAL,
+        )
         git_ops.is_ancestor.assert_not_awaited()
         git_ops.resolve_branch_sha.assert_not_awaited()
         git_ops.find_merge_marker.assert_not_awaited()
@@ -573,7 +585,9 @@ class TestDeriveTruthBranchStateGitFallback:
 
         report = await resolver.derive_truth('7')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, citation_sha)
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, citation_sha, BranchShaSource.CITATION,
+        )
         git_ops.find_task_citation_commit.assert_awaited_once()
         # FIX-A mirror (task 2870): the citation-lineage is_ancestor calls are
         # dropped — a positive citation is accepted regardless of branch-ref
@@ -637,7 +651,9 @@ class TestDeriveTruthBranchStateGitFallback:
 
         report = await resolver.derive_truth('2729')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, citation_sha)
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, citation_sha, BranchShaSource.CITATION,
+        )
         git_ops.find_task_citation_commit.assert_awaited_once()
         # The citation-lineage is_ancestor calls are dropped — only the
         # (branch, main) ancestry check runs.
@@ -663,12 +679,27 @@ class TestDeriveTruthBranchStateGitFallback:
 
         report = await resolver.derive_truth('7')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, 'tipsha123')
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, 'tipsha123', BranchShaSource.BRANCH_TIP,
+        )
         # Citations disabled → the attribution guard is skipped entirely.
         git_ops.find_task_citation_commit.assert_not_awaited()
         # Only the (branch, main) ancestry check runs — no citation lineage check.
         git_ops.is_ancestor.assert_awaited_once_with('task/7', 'main')
         git_ops.resolve_branch_sha.assert_awaited_once_with('task/7')
+
+    async def test_citations_disabled_tip_vanishing_mid_derivation_carries_no_source(self) -> None:
+        """The branch ref deleted between the ancestry probe and the tip read
+        leaves no sha, so there is no source to record, and resolving does not raise."""
+        git_ops = _fake_git_ops(
+            is_ancestor=True, branch_sha=None, citation_sha=None,
+            commit_citation_pattern='',
+        )
+        resolver = _make_ground_truth(git_ops=git_ops)
+
+        report = await resolver.derive_truth('7')
+
+        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, None)
 
     async def test_branch_exists_not_ancestor_resolves_exists_off_main(self) -> None:
         git_ops = _fake_git_ops(is_ancestor=False, branch_sha='tipsha456')
@@ -688,7 +719,7 @@ class TestDeriveTruthBranchStateGitFallback:
         report = await resolver.derive_truth('9')
 
         assert report.branch_state == BranchState(
-            BranchStateKind.GONE_WITH_MERGE_MARKER, 'markersha789',
+            BranchStateKind.GONE_WITH_MERGE_MARKER, 'markersha789', BranchShaSource.MERGE_MARKER,
         )
         git_ops.is_ancestor.assert_awaited_once_with('task/9', 'main')
         git_ops.find_merge_marker.assert_awaited_once_with('task/9')
@@ -711,30 +742,25 @@ class TestDeriveTruthBranchStateGitFallback:
 
 @pytest.mark.asyncio
 class TestDeriveTruthLiveClaimant:
-    """live_claimant folds three liveness signals, in priority order:
-
-    1. ``scheduler.is_actively_held(tid)`` (in-memory, TG-3 public accessor).
-    2. A fresh W2 db claimant (``claimant_run_id`` present AND NOT
-       ``is_stranded_any_status``).
-    3. A live ``plan.lock`` — consulted ONLY when the db claimant is
-       genuinely absent (pre-2182 rows); a present-but-stale db claimant
-       collapses straight to ``None`` and never falls through to plan.lock.
+    """live_claimant is the row's claimant when ``claimant_run_id`` is present
+    and NOT ``is_stranded_any_status``; no in-memory hold or plan.lock counts.
     """
 
-    async def test_actively_held_returns_in_memory_claimant(self) -> None:
-        # get_task IS still awaited once here (step-12: derive_truth fetches
-        # the task row unconditionally for db_status/deploy_phase,
-        # regardless of which live_claimant signal wins) — only the
-        # is_actively_held short-circuit's OWN resolution skips consulting
-        # the fetched row's claimant columns / plan.lock.
-        scheduler = _fake_scheduler(is_actively_held=True)
-        resolver = _make_ground_truth(scheduler=scheduler)
+    async def test_an_in_memory_hold_without_a_row_claimant_is_not_live(self) -> None:
+        scheduler = _fake_scheduler(
+            is_actively_held=True,
+            task={'status': 'in-progress', 'claimant_run_id': None, 'heartbeat_at': None, 'metadata': {}},
+        )
+        resolver = _make_ground_truth(
+            git_ops=_fake_git_ops(is_ancestor=False, branch_sha='b' * 40),
+            scheduler=scheduler,
+            escalation_queue=_fake_escalation_queue(),
+        )
 
-        report = await resolver.derive_truth('11')
+        report, action = await resolver.recovery_for('11')
 
-        assert report.live_claimant is not None
-        assert report.live_claimant.source == ClaimantSource.IN_MEMORY
-        scheduler.is_actively_held.assert_called_once_with('11')
+        assert report.live_claimant is None
+        assert action == RecoveryAction.REVERT_TO_PENDING
 
     async def test_fresh_db_claimant_returns_db_claimant(self) -> None:
         fixed_now = datetime(2026, 7, 12, 12, 0, 0, tzinfo=UTC)
@@ -753,44 +779,34 @@ class TestDeriveTruthLiveClaimant:
         assert report.live_claimant == Claimant(
             run_id='run-1/session-1/pid=123',
             heartbeat_at='2026-07-12T11:55:00+00:00',
-            source=ClaimantSource.DB,
         )
         scheduler.get_task.assert_awaited_once_with('12')
 
-    async def test_no_db_claimant_live_plan_lock_returns_plan_lock_claimant(
-        self, tmp_path: Path,
+    async def test_a_fresh_plan_lock_without_a_row_claimant_is_not_live(
+        self, worktree: Path,
     ) -> None:
-        # task 3563: the lock records the process run_id, so the resolved
-        # identity is the FULL composed shape — not the bare session id it
-        # used to return.  The raw session id survives under session_id.
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        artifacts.lock_plan('sess-13-abc123', run_id='run-13')
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        locked_at = lock_data['locked_at']
-        task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(scheduler=scheduler, worktree_resolver=lambda tid: tmp_path)
-
-        report = await resolver.derive_truth('13')
-
-        assert report.live_claimant == Claimant(
-            run_id=compose_claimant_run_id('run-13', 'sess-13-abc123', os.getpid()),
-            heartbeat_at=locked_at,
-            source=ClaimantSource.PLAN_LOCK,
-            session_id='sess-13-abc123',
+        lock = TaskArtifacts.for_task(worktree, '13').artifact_path('plan.lock')
+        lock.parent.mkdir(parents=True)
+        lock.write_text(json.dumps({
+            'session_id': 'sess-13-abc123',
+            'run_id': 'run-13',
+            'owner_pid': os.getpid(),
+            'locked_at': datetime.now(UTC).isoformat(),
+        }))
+        task = {'status': 'in-progress', 'claimant_run_id': None, 'heartbeat_at': None, 'metadata': {}}
+        resolver = _make_ground_truth(
+            git_ops=_fake_git_ops(is_ancestor=False, branch_sha='b' * 40),
+            scheduler=_fake_scheduler(task=task),
+            escalation_queue=_fake_escalation_queue(),
+            worktree_resolver=lambda tid: worktree,
         )
 
-    async def test_stale_db_claimant_returns_none_even_with_live_plan_lock(
-        self, tmp_path: Path,
-    ) -> None:
-        # A present-but-stale db claimant must collapse straight to None —
-        # it must NOT fall through to the plan.lock fallback, which exists
-        # only for rows with no db claimant at all (pre-2182 rows).
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        artifacts.lock_plan('sess-14-abc123')
+        report, action = await resolver.recovery_for('13')
+
+        assert report.live_claimant is None
+        assert action == RecoveryAction.REVERT_TO_PENDING
+
+    async def test_stale_db_claimant_returns_none(self) -> None:
         fixed_now = datetime(2026, 7, 12, 12, 0, 0, tzinfo=UTC)
         task = {
             'status': 'in-progress',
@@ -799,10 +815,7 @@ class TestDeriveTruthLiveClaimant:
         }
         scheduler = _fake_scheduler(is_actively_held=False, task=task)
         resolver = _make_ground_truth(
-            scheduler=scheduler,
-            worktree_resolver=lambda tid: tmp_path,
-            now_fn=lambda: fixed_now,
-            heartbeat_ttl=timedelta(minutes=10),
+            scheduler=scheduler, now_fn=lambda: fixed_now, heartbeat_ttl=timedelta(minutes=10),
         )
 
         report = await resolver.derive_truth('14')
@@ -827,191 +840,7 @@ class TestDeriveTruthLiveClaimant:
 
         assert report.live_claimant is None
 
-    async def test_plan_lock_dead_owner_pid_returns_none(self, tmp_path: Path) -> None:
-        # _pid_alive(2**31 - 1) is deterministically False — not a valid
-        # live PID on any standard Linux (mirrors
-        # test_pid_alive_contract.py's identical convention) — so a
-        # plan.lock whose owner process has died must NOT be treated as a
-        # live claimant (review finding #3).
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        lock_path = artifacts.root / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': 'sess-dead-abc123',
-            'locked_at': '2026-07-12T00:00:00+00:00',
-            'owner_pid': 2 ** 31 - 1,
-        }))
-        task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(scheduler=scheduler, worktree_resolver=lambda tid: tmp_path)
-
-        report = await resolver.derive_truth('25')
-
-        assert report.live_claimant is None
-
-    async def test_fresh_db_claimant_precedes_stale_plan_lock(
-        self, tmp_path: Path,
-    ) -> None:
-        # Task-2588 regression pin. A plan.lock whose owner_pid has died
-        # (2**31 - 1 — same dead-PID convention as
-        # test_plan_lock_dead_owner_pid_returns_none above) sits on disk
-        # alongside a FRESH db claimant. plan.lock/owner_pid forensics
-        # alone would read this task as unclaimed — the pre-2243 sweep's
-        # actual root cause for the 2588 un-claim (a live task reverted
-        # out from under its own still-live claimant). The db-claimant
-        # branch (task_ground_truth.py:368-376) must win: it returns
-        # BEFORE the stale plan.lock at line 378+ is ever consulted.
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        lock_path = artifacts.root / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': 'sess-dead-abc123',
-            'locked_at': '2026-07-12T00:00:00+00:00',
-            'owner_pid': 2 ** 31 - 1,
-        }))
-        fixed_now = datetime(2026, 7, 12, 12, 0, 0, tzinfo=UTC)
-        task = {
-            'status': 'in-progress',
-            'claimant_run_id': 'run-x/session-x/pid=123',
-            'heartbeat_at': '2026-07-12T11:55:00+00:00',  # 5 minutes stale
-        }
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(
-            scheduler=scheduler,
-            worktree_resolver=lambda tid: tmp_path,
-            now_fn=lambda: fixed_now,
-            heartbeat_ttl=timedelta(minutes=10),
-        )
-
-        report = await resolver.derive_truth('37')
-
-        assert report.live_claimant == Claimant(
-            run_id='run-x/session-x/pid=123',
-            heartbeat_at='2026-07-12T11:55:00+00:00',
-            source=ClaimantSource.DB,
-        )
-
-    async def test_plan_lock_malformed_owner_pid_returns_none(self, tmp_path: Path) -> None:
-        # A non-numeric owner_pid must be swallowed by the int(owner_pid)
-        # TypeError/ValueError guard rather than raise out of derive_truth
-        # (review finding #3).
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        lock_path = artifacts.root / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': 'sess-malformed-abc123',
-            'locked_at': '2026-07-12T00:00:00+00:00',
-            'owner_pid': 'not-a-pid',
-        }))
-        task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(scheduler=scheduler, worktree_resolver=lambda tid: tmp_path)
-
-        report = await resolver.derive_truth('26')
-
-        assert report.live_claimant is None
-
-    async def test_plan_lock_alive_owner_pid_but_stale_locked_at_returns_none(
-        self, tmp_path: Path,
-    ) -> None:
-        # owner_pid alone isn't sufficient: PID reuse means a dead
-        # orchestrator's pid can be recycled by an unrelated, genuinely
-        # alive process. Cross-checking locked_at age against the injected
-        # heartbeat_ttl (mirroring TaskArtifacts.clear_stale_plan_lock's own
-        # staleness check) catches this — a stale lock with a
-        # coincidentally-alive owner_pid must not read as a phantom-live
-        # claimant, or it would silently block recovery of a genuinely
-        # stranded task (review finding).
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        lock_path = artifacts.root / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': 'sess-reused-pid-abc123',
-            'locked_at': '2026-07-01T00:00:00+00:00',
-            'owner_pid': os.getpid(),  # definitely alive: this is the test process
-        }))
-        fixed_now = datetime(2026, 7, 12, 12, 0, 0, tzinfo=UTC)
-        task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(
-            scheduler=scheduler,
-            worktree_resolver=lambda tid: tmp_path,
-            now_fn=lambda: fixed_now,
-            heartbeat_ttl=timedelta(minutes=10),
-        )
-
-        report = await resolver.derive_truth('36')
-
-        assert report.live_claimant is None
-
-    async def test_corrupt_plan_lock_json_returns_none_not_raise(self, tmp_path: Path) -> None:
-        # A truncated/corrupt plan.lock (a realistic outcome of the very
-        # crash this resolver recovers from) must degrade to "no plan-lock
-        # claimant", not propagate json.JSONDecodeError out of derive_truth
-        # (review finding #1).
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        lock_path = artifacts.root / 'plan.lock'
-        lock_path.write_text('{not valid json')
-        task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(scheduler=scheduler, worktree_resolver=lambda tid: tmp_path)
-
-        report = await resolver.derive_truth('27')
-
-        assert report.live_claimant is None
-
-    async def test_plan_lock_non_utf8_bytes_returns_none_not_raise(self, tmp_path: Path) -> None:
-        # A byte-corrupt (non-UTF-8) plan.lock — another realistic outcome
-        # of a torn write during the crash this resolver recovers from —
-        # raises UnicodeDecodeError from read_plan_lock's
-        # lock_path.read_text(). UnicodeDecodeError is a ValueError
-        # subclass but NOT an OSError/json.JSONDecodeError subclass, so the
-        # pre-fix (json.JSONDecodeError, OSError) guard let it escape
-        # uncaught (amendment review finding #2). Must degrade to "no
-        # plan-lock claimant", same as the corrupt-JSON case above.
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        lock_path = artifacts.root / 'plan.lock'
-        lock_path.write_bytes(b'\xff\xfe\x00\x01garbage')
-        task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(scheduler=scheduler, worktree_resolver=lambda tid: tmp_path)
-
-        report = await resolver.derive_truth('33')
-
-        assert report.live_claimant is None
-
-    async def test_non_dict_plan_lock_json_returns_none_not_raise(self, tmp_path: Path) -> None:
-        # read_plan_lock's `-> dict | None` hint is aspirational: it is a bare
-        # json.loads, so syntactically VALID but non-dict JSON (a lock
-        # truncated to a list/number/string) passes through without raising
-        # and would crash the `.get()` below on an AttributeError. The
-        # explicit `isinstance(lock_data, dict)` guard degrades it to "no
-        # plan-lock claimant" instead, same intent as the corrupt-JSON and
-        # non-UTF-8 cases above.
-        #
-        # This is the guard's ONLY live coverage. It previously cited a
-        # [non-dict-json] case in test_reconcile_stranded.py's sweep-level
-        # lock-format parametrization, but those fixtures stage their lock at
-        # the LEGACY <worktree>/.task address on purpose (they pin the
-        # applier's defensive unlink, not the resolver), so the resolver never
-        # saw the non-dict payload there and the citation was vacuous. That
-        # parametrization has since collapsed into
-        # test_vestigial_worktree_lock_is_inert_and_unlinked (task 4028).
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        lock_path = artifacts.root / 'plan.lock'
-        lock_path.write_text('["not", "an", "object"]')
-        task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(scheduler=scheduler, worktree_resolver=lambda tid: tmp_path)
-
-        report = await resolver.derive_truth('34')
-
-        assert report.live_claimant is None
-
-    async def test_no_claimant_and_no_plan_lock_returns_none(self) -> None:
+    async def test_no_claimant_returns_none(self) -> None:
         task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
         scheduler = _fake_scheduler(is_actively_held=False, task=task)
         resolver = _make_ground_truth(scheduler=scheduler)
@@ -1029,366 +858,15 @@ class TestDeriveTruthLiveClaimant:
         assert report.live_claimant is None
 
 
-# ---------------------------------------------------------------------------
-# task 4028 — the plan.lock read is addressed at the `.task-meta` root
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
-class TestPlanLockIsReadFromTheMetaRoot:
-    """The plan.lock leg reads the `.task-meta` sibling, never the legacy path.
+class TestClaimantRunIdIsTheRowsVerbatim:
+    """``Claimant.run_id`` is the row's composed ``claimant_run_id``, kept verbatim.
 
-    The lock's sole writer is ``TaskWorkflow``, which constructs its
-    ``TaskArtifacts`` with ``_meta_root_for_worktree(self.worktree)``
-    (workflow.py) — so it writes ``<base>/.task-meta/<name>/plan.lock``.  Until
-    task 4028 the reader constructed ``TaskArtifacts(worktree_path)`` with no
-    ``meta_root`` and therefore looked under ``<worktree>/.task``: a live lock
-    was invisible and the whole leg (with it ``ClaimantSource.PLAN_LOCK`` and
-    task 3563's composed identity) was inert in production.
-
-    The POSITIVE half of this pair is
-    ``TestDeriveTruthLiveClaimant::test_no_db_claimant_live_plan_lock_returns_
-    plan_lock_claimant``, which drives a real ``lock_plan`` acquisition at the
-    meta root and asserts the full resolved ``Claimant`` — it is not duplicated
-    here.  What lives here is the half no other test can express: the repoint
-    is deliberately SINGLE-PATH, with no new-then-old fallback.  Nothing has
-    written ``<worktree>/.task/plan.lock`` since the meta-root migration, so a
-    legacy fallback would be dead code on arrival — the exact confusion this
-    task removes.  Pinning "legacy is ignored" keeps a future reader from
-    mistaking the omission for an oversight.
+    ``shared.task_claimant`` ships a composer and DELIBERATELY no parser (the
+    identity is compared verbatim by ``escalation.pins``, never parsed).
     """
 
-    @staticmethod
-    def _unclaimed_task() -> dict:
-        # The ONLY task shape that reaches the plan.lock leg: no in-memory
-        # hold and no db claimant to take precedence over it.
-        return {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-
-    async def _resolve(self, worktree: Path, tid: str = '40') -> Claimant | None:
-        scheduler = _fake_scheduler(is_actively_held=False, task=self._unclaimed_task())
-        resolver = _make_ground_truth(
-            scheduler=scheduler, worktree_resolver=lambda _tid: worktree,
-        )
-        return (await resolver.derive_truth(tid)).live_claimant
-
-    async def test_lock_at_the_legacy_root_is_ignored(self, tmp_path: Path) -> None:
-        # Equally fresh, equally well-formed, equally alive — and still None,
-        # because it is at the address nothing writes any more.
-        worktree = tmp_path / 'wt-4028'
-        worktree.mkdir()
-        legacy = TaskArtifacts(worktree)  # no meta_root -> <worktree>/.task
-        legacy.root.mkdir(parents=True)
-        assert legacy.lock_plan('sess-legacy-abc123', run_id='run-legacy-abc123')
-        assert not _plan_lock_artifacts(worktree).root.exists()
-
-        assert await self._resolve(worktree) is None
-
-
-@pytest.mark.asyncio
-class TestPlanLockAttributionIsByAddress:
-    """A lock at the task's resolved meta root is ITS lock — no session check.
-
-    ``_resolve_live_claimant`` attributes any fresh, live-pid lock found at
-    ``<base>/.task-meta/<worktree_name>/plan.lock`` to the task being
-    resolved, WITHOUT requiring ``session_id`` to carry the ``'{tid}-'``
-    prefix that ``TaskArtifacts.clear_stale_plan_lock`` keys on.  That
-    asymmetry is deliberate; these tests exist so it is a pinned decision
-    rather than an unexamined one (task 4028).
-
-    Why no gate:
-
-    * A warm lane's meta root is keyed by LANE name and, unlike the legacy
-      ``<worktree>/.task``, survives worktree cleanup — so a previous
-      occupant's lock genuinely can outlive it.  Every DIFFERENT-task
-      acquisition route clears it first (``GitOps._clear_foreign_meta_root``);
-      the same-task reuse routes preserve it precisely because those
-      artifacts belong to the task being resolved.
-    * The dominant real stale lock is a crashed PRIOR incarnation of the SAME
-      task, whose session id DOES match the prefix — a gate would not catch
-      the case that actually happens.
-    * A gate fails DANGEROUS: rejecting a lock that cannot be positively
-      attributed makes a LIVE task read as unclaimed, which is the task-2588
-      un-claim incident class.  Mis-attributing the other way only delays
-      recovery, and only until ``_lock_fresh`` expires.
-
-    So the exposure is real but BOUNDED, and the bound is freshness — not pid
-    liveness, since ``owner_pid`` is the orchestrator's own pid and outlives
-    any single task.  Both halves are asserted below.
-    """
-
-    @staticmethod
-    def _unclaimed_task() -> dict:
-        return {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-
-    async def _resolve(self, worktree: Path, tid: str) -> Claimant | None:
-        scheduler = _fake_scheduler(is_actively_held=False, task=self._unclaimed_task())
-        resolver = _make_ground_truth(
-            scheduler=scheduler, worktree_resolver=lambda _tid: worktree,
-        )
-        return (await resolver.derive_truth(tid)).live_claimant
-
-    async def test_fresh_foreign_session_lock_is_attributed_to_this_task(
-        self, tmp_path: Path,
-    ) -> None:
-        """A lane's leftover lock from task 999 resolves as task 42's claimant.
-
-        Pins the CURRENT behaviour, with eyes open: the lock is driven through
-        a real ``lock_plan`` (so ``owner_pid`` is this live process, exactly as
-        production stamps it) and its session id belongs to a different task.
-        The resolver still returns it — address, not identity, decides.
-        """
-        lane = tmp_path / '_lane-0'
-        lane.mkdir()
-        artifacts = _plan_lock_artifacts(lane)
-        artifacts.root.mkdir(parents=True)
-        assert artifacts.lock_plan('999-aaaaaaaa', run_id='run-999')
-
-        claimant = await self._resolve(lane, tid='42')
-
-        assert claimant is not None
-        assert claimant.source == ClaimantSource.PLAN_LOCK
-        # Verbatim — the resolver does not reinterpret or reject it.
-        assert claimant.session_id == '999-aaaaaaaa'
-
-    async def test_the_exposure_is_bounded_by_freshness_not_pid_liveness(
-        self, tmp_path: Path,
-    ) -> None:
-        """The same foreign lock, aged past heartbeat_ttl, resolves to None.
-
-        ``owner_pid`` is deliberately THIS process (alive, as production's
-        orchestrator pid always is), so ``_pid_alive`` cannot be what rejects
-        it — only ``_lock_fresh`` can.  That is what caps how long a leftover
-        lane lock can suppress another task's recovery.
-        """
-        lane = tmp_path / '_lane-0'
-        lane.mkdir()
-        artifacts = _plan_lock_artifacts(lane)
-        artifacts.root.mkdir(parents=True)
-        (artifacts.root / 'plan.lock').write_text(json.dumps({
-            'session_id': '999-aaaaaaaa',
-            'run_id': 'run-999',
-            'owner_pid': os.getpid(),
-            'locked_at': (datetime.now(UTC) - timedelta(hours=3)).isoformat(),
-        }))
-
-        assert await self._resolve(lane, tid='42') is None
-
-
-# ---------------------------------------------------------------------------
-# task 3563 — Claimant.run_id is homogeneous across all three sources
-# ---------------------------------------------------------------------------
-
-
-def _write_plan_lock(root: Path, payload: dict) -> Path:
-    """Write a raw plan.lock literal (bypassing lock_plan) under *root*.
-
-    Used for the malformed/legacy shapes ``lock_plan`` itself can no longer
-    produce — exactly the locks already sitting on disk from before this
-    change, which the resolver must still degrade safely on.
-
-    *root* is the WORKTREE; the lock lands under its ``.task-meta`` sibling,
-    where the resolver reads (``_plan_lock_artifacts``, task 4028).  It must
-    stay a raw ``json.dumps`` write that bypasses ``lock_plan`` — that is the
-    only way to produce the malformed shapes ``lock_plan`` can no longer emit
-    — but writing it at an address the resolver never consults would make
-    every degradation assertion below vacuous.
-    """
-    artifacts = _plan_lock_artifacts(root)
-    artifacts.root.mkdir(parents=True, exist_ok=True)
-    lock_path = artifacts.root / 'plan.lock'
-    lock_path.write_text(json.dumps(payload))
-    return lock_path
-
-
-@pytest.mark.asyncio
-class TestClaimantRunIdIsComposedOrNone:
-    """``Claimant.run_id`` is a full composed identity, or None (task 3563).
-
-    The contract: ``run_id`` is either a complete
-    ``shared.task_claimant.compose_claimant_run_id`` string, or ``None``
-    meaning UNKNOWN.  NEVER a bare ``session_id``, and never partially
-    composed.  Before this task the three sources were heterogeneous — DB
-    yielded the composed identity, plan.lock a bare session id, in-memory
-    ``None`` — which is why ``escalation.pins._norm_id`` had to reject
-    non-composed values outright rather than compare them.
-
-    A partially-composed value would be WORSE than the bare session id it
-    replaces: ``'/{session_id}/pid={pid}'`` contains the ``/pid=`` marker, so
-    it PASSES ``_norm_id``'s shape guard and then string-mismatches every
-    DB-composed filing identity — which ``classify_pins`` link 4 reads as "a
-    DIFFERENT incarnation is live", converting a genuinely LIVE filer's L0 to
-    DEAD_L0.  Hence: compose only when EVERY component is known, else None.
-    """
-
-    @staticmethod
-    def _unclaimed_task() -> dict:
-        return {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-
-    async def _resolve(self, tmp_path: Path, tid: str = '13') -> Claimant | None:
-        scheduler = _fake_scheduler(is_actively_held=False, task=self._unclaimed_task())
-        resolver = _make_ground_truth(
-            scheduler=scheduler, worktree_resolver=lambda _tid: tmp_path,
-        )
-        return (await resolver.derive_truth(tid)).live_claimant
-
-    async def test_well_formed_raw_payload_resolves_to_composed_identity(
-        self, tmp_path: Path,
-    ) -> None:
-        """POSITIVE CONTROL for the whole ``_write_plan_lock`` family.
-
-        Every other test fed by that helper asserts a DEGRADED outcome
-        (``run_id is None``), which a lock the resolver simply cannot SEE
-        would satisfy just as well as a guard that actually fired.  This one
-        asserts the opposite — a well-formed, fresh, live-pid payload MUST
-        compose — so if the helper ever writes somewhere the resolver does not
-        read, that goes red HERE instead of silently hollowing out the
-        ``except (ValueError, OSError)`` arm, the non-dict guard,
-        ``_lock_fresh`` and ``_pid_alive`` coverage its siblings provide
-        (task 4028).
-        """
-        _write_plan_lock(tmp_path, {
-            'session_id': 'sess-control-abc123',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-            'run_id': 'run-control-abc',
-        })
-
-        claimant = await self._resolve(tmp_path)
-
-        assert claimant is not None
-        assert claimant.source == ClaimantSource.PLAN_LOCK
-        assert claimant.run_id == compose_claimant_run_id(
-            'run-control-abc', 'sess-control-abc123', os.getpid(),
-        )
-        assert claimant.session_id == 'sess-control-abc123'
-
-    async def test_lock_with_run_id_resolves_to_composed_identity(
-        self, tmp_path: Path,
-    ) -> None:
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        artifacts.lock_plan('sess-13-abc123', run_id='run-abc')
-
-        claimant = await self._resolve(tmp_path)
-
-        assert claimant is not None
-        assert claimant.source == ClaimantSource.PLAN_LOCK
-        # The REAL composer, not a hand-formatted string — the point is that
-        # this is byte-identical to what the DB stamp produces.
-        assert claimant.run_id == compose_claimant_run_id(
-            'run-abc', 'sess-13-abc123', os.getpid(),
-        )
-        # The raw session id is preserved rather than dropped.
-        assert claimant.session_id == 'sess-13-abc123'
-
-    async def test_legacy_lock_without_run_id_resolves_to_none_not_bare_session(
-        self, tmp_path: Path,
-    ) -> None:
-        """The pre-3563 shape still on disk must degrade to UNKNOWN."""
-        _write_plan_lock(tmp_path, {
-            'session_id': 'sess-legacy-abc123',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-        })
-
-        claimant = await self._resolve(tmp_path)
-
-        assert claimant is not None
-        assert claimant.source == ClaimantSource.PLAN_LOCK
-        assert claimant.run_id is None
-        # Explicit: the old bare-session_id shape can never silently return.
-        assert claimant.run_id != 'sess-legacy-abc123'
-        assert claimant.session_id == 'sess-legacy-abc123'
-
-    @pytest.mark.parametrize(
-        'run_id',
-        ['', '   ', 42, None, ['run-abc']],
-        ids=['empty', 'blank', 'int', 'null', 'list'],
-    )
-    async def test_blank_or_non_str_run_id_resolves_to_none(
-        self, tmp_path: Path, run_id,
-    ) -> None:
-        _write_plan_lock(tmp_path, {
-            'session_id': 'sess-13-abc123',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-            'run_id': run_id,
-        })
-
-        claimant = await self._resolve(tmp_path)
-
-        assert claimant is not None
-        assert claimant.run_id is None
-        assert claimant.session_id == 'sess-13-abc123'
-
-    async def test_string_owner_pid_composes_from_the_PARSED_int(
-        self, tmp_path: Path,
-    ) -> None:
-        """The composed identity embeds the PARSED int, not the raw JSON value.
-
-        Pins the ``parsed_pid`` hoist in ``_resolve_live_claimant`` against a
-        refactor back to composing from ``lock_data.get('owner_pid')`` (or to
-        re-parsing it separately from the liveness check).
-
-        The fixture uses a ZERO-PADDED pid string deliberately: it is the
-        cheapest spelling that survives ``int()`` as the live pid yet differs
-        under ``f'{...}'``.  A plain ``str(os.getpid())`` would NOT discriminate
-        — ``compose_claimant_run_id`` is an f-string, so ``'12345'`` and
-        ``12345`` format identically and the assertion would hold either way.
-        Here the raw value would compose ``.../pid=012345`` while the DB stamp,
-        built from ``os.getpid()``, composes ``.../pid=12345``: a byte mismatch
-        that ``classify_pins`` would read as a DIFFERENT live incarnation.
-        """
-        padded_pid = f'0{os.getpid()}'
-        assert int(padded_pid) == os.getpid()  # same process...
-        assert padded_pid != str(os.getpid())  # ...different byte sequence
-
-        _write_plan_lock(tmp_path, {
-            'session_id': 'sess-13-abc123',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': padded_pid,
-            'run_id': 'run-abc',
-        })
-
-        claimant = await self._resolve(tmp_path)
-
-        assert claimant is not None
-        assert claimant.source == ClaimantSource.PLAN_LOCK
-        assert claimant.run_id is not None
-        assert claimant.run_id == compose_claimant_run_id(
-            'run-abc', 'sess-13-abc123', os.getpid(),
-        )
-        assert f'/pid={padded_pid}' not in claimant.run_id
-
-    @pytest.mark.parametrize(
-        'session_id',
-        ['', '   ', 42, None, ['sess']],
-        ids=['empty', 'blank', 'int', 'null', 'list'],
-    )
-    async def test_valid_run_id_with_bad_session_id_resolves_to_none(
-        self, tmp_path: Path, session_id,
-    ) -> None:
-        """No PARTIALLY-composed identity — every component or nothing."""
-        _write_plan_lock(tmp_path, {
-            'session_id': session_id,
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-            'run_id': 'run-abc',
-        })
-
-        claimant = await self._resolve(tmp_path)
-
-        assert claimant is not None
-        assert claimant.run_id is None
-        assert claimant.session_id is None
-
-    async def test_db_branch_is_unchanged_and_carries_no_session_id(self) -> None:
-        """DB already yields the composed identity; it is NOT decomposed.
-
-        ``shared.task_claimant`` ships a composer and DELIBERATELY no parser
-        (the identity is compared verbatim, never parsed), so the resolver
-        must not split a composed identity to back-fill ``session_id``.
-        """
+    async def test_the_row_identity_is_not_decomposed(self) -> None:
         fixed_now = datetime(2026, 7, 12, 12, 0, 0, tzinfo=UTC)
         composed = compose_claimant_run_id('run-1', 'session-1', 123)
         task = {
@@ -1404,42 +882,8 @@ class TestClaimantRunIdIsComposedOrNone:
         report = await resolver.derive_truth('12')
 
         assert report.live_claimant is not None
-        assert report.live_claimant.source == ClaimantSource.DB
-        assert report.live_claimant.run_id == composed  # verbatim
-        assert report.live_claimant.session_id is None
-
-    async def test_in_memory_branch_yields_unknown_identity(self) -> None:
-        scheduler = _fake_scheduler(is_actively_held=True)
-        resolver = _make_ground_truth(scheduler=scheduler)
-
-        report = await resolver.derive_truth('11')
-
-        assert report.live_claimant is not None
-        assert report.live_claimant.source == ClaimantSource.IN_MEMORY
-        assert report.live_claimant.run_id is None
-        assert report.live_claimant.session_id is None
-
-    async def test_composed_identity_survives_escalation_pins_shape_guard(
-        self, tmp_path: Path,
-    ) -> None:
-        """Cross-module shape agreement — the whole point of the change.
-
-        Whatever the resolver emits must be comparable by
-        ``escalation.pins``, i.e. survive ``_norm_id`` rather than collapse
-        to unknown.  ``None`` is the honest unknown and is allowed; any
-        NON-None value must carry the ``/pid=`` marker.
-        """
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        artifacts.lock_plan('sess-13-abc123', run_id='run-abc')
-
-        claimant = await self._resolve(tmp_path)
-
-        assert claimant is not None
-        assert claimant.run_id is not None
-        assert '/pid=' in claimant.run_id
-        assert _norm_id(claimant.run_id) == claimant.run_id
-
+        assert report.live_claimant.run_id == composed
+        assert _norm_id(report.live_claimant.run_id) == composed
 
 # ---------------------------------------------------------------------------
 # step-11 — derive_truth's remaining TruthReport fields
@@ -1618,26 +1062,38 @@ class TestDeriveTruthRemainingFields:
             ),
         ]
 
-    async def test_null_severity_on_disk_normalises_to_empty_string(
-        self, tmp_path: Path,
+    async def test_null_severity_on_disk_is_an_unparseable_record_not_read(
+        self, tmp_path: Path, caplog,
     ) -> None:
-        """A null severity resolves to '' — the classifier's fail-safe branch,
-        not an exception, governs."""
+        """A null severity is outside the vocabulary, so the record is
+        unparseable (task 9687): the queue's scan skips it with a WARNING, and
+        derive_truth neither raises nor reports it as open.
+
+        Before task 9687 such a record failed safe to pinning (severity '');
+        now the WARNING is its only trace, so the test pins the WARNING and a
+        valid sibling that proves the queue was actually read."""
         queue = self._real_queue(tmp_path)
         (queue.queue_dir / 'esc-32-1.json').write_text(json.dumps({
             'id': 'esc-32-1', 'task_id': '32', 'agent_role': 'implementer',
             'severity': None, 'category': 'infra_issue', 'summary': 'null severity',
             'status': 'pending', 'level': 0,
         }))
+        queue.submit(Escalation(
+            id='esc-32-2', task_id='32', agent_role='implementer',
+            severity='blocking', category='infra_issue', summary='valid sibling', level=0,
+        ))
         resolver = _make_ground_truth(escalation_queue=queue)
 
-        report = await resolver.derive_truth('32')
+        with caplog.at_level(logging.WARNING):
+            report = await resolver.derive_truth('32')
 
-        assert [
-            dataclasses.replace(ref, created_at=None) for ref in report.open_escalations
-        ] == [
-            EscalationRef(id='esc-32-1', level=0, category='infra_issue', severity=''),
-        ]
+        assert [ref.id for ref in report.open_escalations] == ['esc-32-2']
+        assert any(
+            r.levelno >= logging.WARNING
+            and 'esc-32-1.json' in r.getMessage()
+            and 'severity' in r.getMessage()
+            for r in caplog.records
+        ), [(r.levelname, r.getMessage()) for r in caplog.records]
 
     async def test_end_to_end_real_queue_refs_classify_through_classify_pins(
         self, tmp_path: Path,
@@ -1741,19 +1197,10 @@ class TestDeriveTruthRemainingFields:
 
         scheduler.get_task.assert_awaited_once_with('24')
 
-    async def test_resolves_worktree_path_exactly_once(self, tmp_path: Path) -> None:
-        # worktree_resolver(tid) backs both `worktree_present` and
-        # `_resolve_live_claimant`'s plan.lock read; derive_truth must call
-        # it exactly ONCE and share the resulting Path between the two,
-        # mirroring the task-row single-fetch discipline above (review
-        # finding #2). A bound plan.lock (and no db claimant) is required
-        # to exercise the plan.lock leg that previously re-resolved.
-        artifacts = _plan_lock_artifacts(tmp_path)
-        artifacts.root.mkdir(parents=True)
-        artifacts.lock_plan('sess-29-abc123')
+    async def test_resolves_worktree_path_exactly_once(self, worktree: Path) -> None:
         task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
         scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        worktree_resolver = MagicMock(side_effect=lambda tid: tmp_path)
+        worktree_resolver = MagicMock(side_effect=lambda tid: worktree)
         resolver = _make_ground_truth(scheduler=scheduler, worktree_resolver=worktree_resolver)
 
         await resolver.derive_truth('29')
@@ -1814,7 +1261,9 @@ class TestRecoveryFor:
 
         report, action = await resolver.recovery_for('30')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, 'g1advancedsha')
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, 'g1advancedsha', BranchShaSource.JOURNAL,
+        )
         assert report.live_claimant is None
         assert action == RecoveryAction.MARK_DONE_WITH_PROVENANCE
         git_ops.find_merge_marker.assert_not_awaited()
@@ -1836,7 +1285,7 @@ class TestRecoveryFor:
         report, action = await resolver.recovery_for('31')
 
         assert report.branch_state == BranchState(
-            BranchStateKind.GONE_WITH_MERGE_MARKER, 'g2markersha',
+            BranchStateKind.GONE_WITH_MERGE_MARKER, 'g2markersha', BranchShaSource.MERGE_MARKER,
         )
         assert action == RecoveryAction.MARK_DONE_WITH_PROVENANCE
         git_ops.find_merge_marker.assert_awaited_once_with('task/31')
@@ -1878,7 +1327,6 @@ class TestRecoveryFor:
         assert report.live_claimant == Claimant(
             run_id=_CLAIMED_RUN_ID,
             heartbeat_at='2026-07-12T11:55:00+00:00',
-            source=ClaimantSource.DB,
         )
         assert action == RecoveryAction.LEAVE
 
@@ -1890,7 +1338,6 @@ class TestRecoveryFor:
         )
 
         assert report.live_claimant is not None
-        assert report.live_claimant.source == ClaimantSource.DB
         assert action == RecoveryAction.LEAVE
 
 
@@ -1972,11 +1419,8 @@ class TestResolveOpenEscalationsThirdState:
     async def test_a_raising_read_degrades_loudly_without_propagating(self, exc, caplog):
         """A store fault must never abort the whole ground-truth sweep.
 
-        Same degradation shape as the plan.lock and deploy-state resolvers in
-        this class, and logged at WARNING so the outage is visible.
+        Same degradation shape as the deploy-state resolver in this class, and logged at WARNING so the outage is visible.
         """
-        import logging
-
         queue = MagicMock()
         queue.get_by_task = MagicMock(side_effect=exc)
         resolver = _make_ground_truth(escalation_queue=queue)
@@ -2098,7 +1542,7 @@ class TestLeaveReason:
         from orchestrator.task_ground_truth import LeaveReason, leave_reason
 
         report = _leave_report(
-            live_claimant=Claimant(run_id='r', heartbeat_at=None, source=ClaimantSource.DB),
+            live_claimant=Claimant(run_id='r', heartbeat_at=None),
         )
         assert leave_reason(report) == LeaveReason.live_claimant
 
@@ -2178,7 +1622,7 @@ class TestLeaveReason:
 
         report = _leave_report(
             live_claimant=Claimant(
-                run_id='r', heartbeat_at=None, source=ClaimantSource.IN_MEMORY,
+                run_id='r', heartbeat_at=None,
             ),
         )
         assert leave_reason(report) == LeaveReason.live_claimant
@@ -2224,7 +1668,7 @@ class TestRecoveryShapeStr:
             _leave_report(open_escalations=[]),
             _leave_report(
                 live_claimant=Claimant(
-                    run_id='r', heartbeat_at=None, source=ClaimantSource.DB,
+                    run_id='r', heartbeat_at=None,
                 ),
             ),
             _leave_report(db_status='blocked', deploy_phase=DeployPhase.RAN),

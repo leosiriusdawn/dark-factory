@@ -37,31 +37,26 @@ from unittest.mock import patch
 import pytest
 from _escalation_http import escalation_http_call
 from _escalation_seed import seed_escalation
+from _resolve_issue_call import call_resolve_issue
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import ActorClass, is_legal_transition
 
-from escalation.action_effects import ACTION_EFFECTS, ANY, TaskEffect, effect_for
+from escalation.action_effects import ACTION_EFFECTS, ANY, RESOLVE_ACTIONS, TaskEffect, effect_for
 
 # PROMOTE_ALLOWED/ROLE_LEVEL_ALLOWLIST are the C2-C4 authority tables under
 # test; C2-C4 mostly drive them indirectly over HTTP (by identity string),
 # and TestAuthorityTablesMatchDrivenIdentities below asserts the tables
 # directly so this import is genuine coupling, not documentation-only.
 from escalation.authority import PROMOTE_ALLOWED, ROLE_LEVEL_ALLOWLIST
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolveAction
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # In-process (header-less) drive harness — B5, B3-server, D1.
 # ---------------------------------------------------------------------------
-
-
-async def _resolve_issue(server, **kwargs: Any) -> dict[str, Any]:
-    """Invoke the resolve_issue MCP tool directly (sync tool; mirrors
-    test_server.py:1364-1368). ``get_http_headers()`` resolves ``{}`` here —
-    this is the header-less / full-authority path (esc-2087-2)."""
-    tool = await server.get_tool('resolve_issue')
-    return tool.fn(**kwargs)
 
 
 def _seed(
@@ -159,7 +154,7 @@ class TestB5BogusActionRejected:
         server = create_server(queue)
         esc = _seed(queue, level=1, task_id='t-b5')
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=esc.id, resolution='n/a', action='bogus',
         )
 
@@ -194,7 +189,7 @@ class TestB3ServerParkKeepsL2Open:
         server = create_server(queue)
         esc = _seed(queue, level=1, task_id='t-b3-server')
 
-        result = await _resolve_issue(
+        result = await call_resolve_issue(
             server, escalation_id=esc.id, resolution='parked pending human', action='park',
         )
 
@@ -345,6 +340,7 @@ class TestC1HeaderlessFullL2Authority:
 
         result_resume = await _resolve_over_http(
             base_url, escalation_id=esc_resume.id, resolution='fixed', action='resume',
+            resolution_class='actionable',
         )
         assert 'error' not in result_resume, f'Unexpected error: {result_resume}'
         reread_resume = queue.get(esc_resume.id)
@@ -367,6 +363,7 @@ class TestC1HeaderlessFullL2Authority:
 
         result_close = await _resolve_over_http(
             base_url, escalation_id=esc_close.id, resolution='n/a', action='close_only',
+            resolution_class='benign',
         )
         assert 'error' not in result_close, f'Unexpected error: {result_close}'
         reread_close = queue.get(esc_close.id)
@@ -548,10 +545,25 @@ class TestAuthorityTablesMatchDrivenIdentities:
             'C2/C3 drive this exact identity expecting an {0,1} ceiling'
         )
 
-    def test_promote_allowed_contains_only_the_watcher_auto_identity(self) -> None:
-        assert frozenset({'orchestrator-escalation-watcher-auto'}) == PROMOTE_ALLOWED, (
-            "C4's disallowed-identity case ('some-other-agent') relies on "
-            'PROMOTE_ALLOWED containing exactly this identity and no other'
+    def test_promote_allowed_is_exactly_the_promoting_identities(self) -> None:
+        assert frozenset({
+            'orchestrator-escalation-watcher-auto',
+            'orchestrator-escalation-executor',
+            'interactive:coordinator',
+            'interactive',
+            'escalation-watcher',
+        }) == PROMOTE_ALLOWED, (
+            'PROMOTE_ALLOWED is exactly the auto-watcher, the executor '
+            '(plans/decision-stream-prd.md §3 decision 3: "promote allowed") '
+            'and every human identity (plans/review-all-s2-typed-escalation-'
+            'record-facts-prd.md D11: the header names the channel, so the '
+            'interactive and escalation-watcher channels and the coordinator, '
+            'whose decision 3 "full levels" an identified caller refused '
+            'promote_to_l2 would contradict, all promote); any other change '
+            'to who may mint an L2 needs re-examination here'
+        )
+        assert 'some-other-agent' not in PROMOTE_ALLOWED, (
+            "C4's disallowed-identity case drives 'some-other-agent' expecting denial"
         )
 
 
@@ -624,7 +636,7 @@ class TestCompositionTableBSubsetOfTableA:
     def test_close_only_has_no_target_status_but_is_still_a_recognised_action(
         self,
     ) -> None:
-        effect = ACTION_EFFECTS[('close_only', ANY, ANY)]
+        effect = ACTION_EFFECTS[(ResolveAction.CLOSE_ONLY, ANY, ANY)]
         assert effect.target_status is None, (
             f'close_only must have no task-status effect; got {effect.target_status!r}'
         )
@@ -647,14 +659,13 @@ class TestCompositionSharedEffectForTable:
     escalation server's resolve_issue (B5) and the orchestrator harness's
     _on_escalation_resolved (comp-2 harness face, step-11)."""
 
-    _RESOLVE_ACTIONS = ('resume', 'restart', 'park', 'abandon', 'close_only')
     _LEVELS = (0, 1, 2)
     # Includes 'milestone_gate', a category outside the original agent set
     # (G6 archive verification) — proves category never narrows legality.
     _CATEGORIES = ('scope_violation', 'milestone_gate')
 
     def test_all_five_actions_resolve_across_level_and_category(self) -> None:
-        for action in self._RESOLVE_ACTIONS:
+        for action in RESOLVE_ACTIONS:
             for level in self._LEVELS:
                 for category in self._CATEGORIES:
                     effect = effect_for(action, level, category)

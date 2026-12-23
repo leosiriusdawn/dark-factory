@@ -43,7 +43,7 @@ from shared.cap_markers import (
     REAL_CLI_NEAR_CAP_MESSAGES,
     looks_like_capacity_banner,
 )
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 __all__ = [
     'CAPACITY_FAILURE_MARKERS',

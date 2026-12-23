@@ -36,18 +36,17 @@ assertion fails.
 from __future__ import annotations
 
 import shutil
-import subprocess
-import sys
 import tempfile
 import textwrap
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from _fm_collect_only import collect_only
+
+pytestmark = pytest.mark.large
 
 TESTS_DIR = Path(__file__).resolve().parent
-FUSED_MEMORY_DIR = TESTS_DIR.parent
-FUSED_MEMORY_PYPROJECT = FUSED_MEMORY_DIR / 'pyproject.toml'
 
 REAL_TEST_MODULE = TESTS_DIR / 'test_recon_dedup_premise.py'
 # Must stay in sync with the function names in test_recon_dedup_premise.py --
@@ -90,44 +89,18 @@ def probe_dir() -> Iterator[Path]:
 
 
 def _collect(probe_dir: Path, *extra_args: str) -> str:
-    """Run `pytest --collect-only` bound to fused-memory's real pyproject.toml.
-
-    Returns combined stdout+stderr. `-n0` overrides fused-memory's `-n auto`
-    addopts to keep collection serial without disabling the xdist plugin
-    outright (`-p no:xdist` would conflict with the surviving `-n auto` and
-    make pytest exit with "unrecognized arguments: -n").
+    """Write the probe tests into *probe_dir* and collect them under fused-memory's real config.
 
     The probe file lives under fused-memory/tests/, so pytest also loads
     fused-memory/tests/conftest.py to collect it -- the same GraphitiBackend
-    / config-schema imports that earned the real-module test below a 90s
-    subprocess timeout over the file's default 60s test budget.
+    / config-schema imports the real-module test below pays for, within
+    collect_only's own-time budget.
     """
     test_file = probe_dir / 'test_probe.py'
     test_file.write_text(_PROBE_SRC)
-    result = subprocess.run(
-        [
-            sys.executable,
-            '-m',
-            'pytest',
-            '--collect-only',
-            '-q',
-            '-p',
-            'no:cacheprovider',
-            '-n0',
-            '-c',
-            str(FUSED_MEMORY_PYPROJECT),
-            *extra_args,
-            str(test_file),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=90,
-        cwd=str(FUSED_MEMORY_DIR),
-    )
-    return result.stdout + result.stderr
+    return collect_only(test_file, *extra_args)
 
 
-@pytest.mark.timeout(120)
 class TestIntegrationMarkerDeselection:
     def test_integration_marked_tests_deselected_by_default(self, probe_dir: Path) -> None:
         """Without a -m override: not collected by default, and marker is registered."""
@@ -158,7 +131,6 @@ class TestIntegrationMarkerDeselection:
         )
 
 
-@pytest.mark.timeout(120)
 def test_real_embedder_test_gated_by_default_and_selectable_via_marker() -> None:
     """Both real-Qdrant tests in the module must be gated by default and re-selectable.
 
@@ -171,36 +143,10 @@ def test_real_embedder_test_gated_by_default_and_selectable_via_marker() -> None
     Qdrant collection (module-level qdrant_skipif()), and the embeddings test
     additionally makes a real OpenAI network call. Both are therefore
     @pytest.mark.integration and must be deselected by default.
-
-    Collecting the real module imports mem0/qdrant_client, so this gets
-    generous timeout headroom over the file's own default 60s cap.
     """
 
-    def _collect_real(*extra_args: str) -> str:
-        result = subprocess.run(
-            [
-                sys.executable,
-                '-m',
-                'pytest',
-                '--collect-only',
-                '-q',
-                '-p',
-                'no:cacheprovider',
-                '-n0',
-                '-c',
-                str(FUSED_MEMORY_PYPROJECT),
-                *extra_args,
-                str(REAL_TEST_MODULE),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=90,
-            cwd=str(FUSED_MEMORY_DIR),
-        )
-        return result.stdout + result.stderr
-
     # (a) DEFAULT run: both real-Qdrant tests deselected.
-    default_output = _collect_real()
+    default_output = collect_only(REAL_TEST_MODULE)
     assert REAL_EMBEDDER_TEST_NAME not in default_output, (
         f'{REAL_EMBEDDER_TEST_NAME} was collected by default -- it must be marked '
         f"@pytest.mark.integration (task 2736 step-4) so the repo's "
@@ -214,7 +160,7 @@ def test_real_embedder_test_gated_by_default_and_selectable_via_marker() -> None
     )
 
     # (b) `-m integration` override: both real-Qdrant tests become selectable (opt-in, not deleted).
-    override_output = _collect_real('-m', 'integration')
+    override_output = collect_only(REAL_TEST_MODULE, '-m', 'integration')
     assert REAL_EMBEDDER_TEST_NAME in override_output, (
         f'expected {REAL_EMBEDDER_TEST_NAME} to be collected under -m integration '
         f'(it must remain selectable as an explicit opt-in). Output:\n{override_output}'

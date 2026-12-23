@@ -6,7 +6,6 @@ Built incrementally — one step at a time in TDD order.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -16,12 +15,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiosqlite
 import httpx
 import pytest
-from _dashboard_helpers import (
-    drive_metrics_loop,
-    mcp_init_response,
-    mcp_notify_response,
-    mcp_tool_response,
+from _curator_sampler_fixture import (
+    ACCOUNT_EVENTS_SCHEMA,
+    TICKETS_SCHEMA,
+    ListTicketsHandler,
 )
+from _dashboard_helpers import drive_metrics_loop, record_invalidations
+from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
@@ -30,60 +30,9 @@ from dashboard.data.metrics import (
     collect_metrics_snapshot,
     downsample_metrics,
 )
-from dashboard.loops import _MetricsStore
+from dashboard.loops import MetricsStore
 
-# ---------------------------------------------------------------------------
-# Shared schemas (minimal for tests)
-# ---------------------------------------------------------------------------
-
-TICKETS_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS tickets (
-    id          TEXT PRIMARY KEY,
-    project_id  TEXT,
-    status      TEXT NOT NULL,
-    created_at  TEXT NOT NULL,
-    resolved_at TEXT
-);
-"""
-
-ACCOUNT_EVENTS_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS account_events (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    account_name TEXT NOT NULL,
-    event_type   TEXT NOT NULL,
-    project_id   TEXT,
-    run_id       TEXT,
-    details      TEXT,
-    created_at   TEXT NOT NULL
-);
-"""
-
-
-class _ListTicketsHandler:
-    """Mock MCP handler that returns a fixed count for list_tickets calls."""
-
-    def __init__(self, count: int = 2, project_id: str = 'test-project'):
-        self.count = count
-        self.project_id = project_id
-        self.calls: list[dict] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        method = body.get('method', '')
-        request_id = body.get('id', 1)
-
-        if method == 'initialize':
-            return mcp_init_response(request_id)
-        if method.startswith('notifications/'):
-            return mcp_notify_response()
-
-        # tools/call
-        self.calls.append(body)
-        return mcp_tool_response(
-            {'count': self.count, 'tickets': [], 'project_id': self.project_id},
-            request_id,
-        )
-
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -333,7 +282,7 @@ def test_dashboard_config_tickets_db_property(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_sample_curator_happy_path(tmp_path: Path, config):
     """_sample_curator returns correct pending_total, capped_now=0, and centiles."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
     from dashboard.data.stats_utils import percentile
 
@@ -397,7 +346,7 @@ async def test_sample_curator_happy_path(tmp_path: Path, config):
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=2)
+    handler = ListTicketsHandler(count=2)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -435,7 +384,7 @@ async def test_sample_curator_happy_path(tmp_path: Path, config):
 @pytest.mark.asyncio
 async def test_sample_curator_cap_overlap_subtraction(tmp_path: Path, config):
     """active_ms is reduced by capped overlap time."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     # Use real current time so read_cap_intervals' 1-day internal cutoff is satisfied
@@ -472,7 +421,7 @@ async def test_sample_curator_cap_overlap_subtraction(tmp_path: Path, config):
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=0)
+    handler = ListTicketsHandler(count=0)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -508,7 +457,7 @@ async def test_sample_curator_cap_overlap_subtraction(tmp_path: Path, config):
 @pytest.mark.asyncio
 async def test_sample_curator_capped_now_true(tmp_path: Path, config):
     """capped_now=1 when merge_all_accounts_capped yields an open-ended window."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     # Use real current time so read_cap_intervals' 1-day internal cutoff is satisfied
@@ -532,7 +481,7 @@ async def test_sample_curator_capped_now_true(tmp_path: Path, config):
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=0)
+    handler = ListTicketsHandler(count=0)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -560,7 +509,7 @@ async def test_sample_curator_capped_now_true(tmp_path: Path, config):
 @pytest.mark.asyncio
 async def test_sample_curator_capped_now_false_when_closed(tmp_path: Path, config):
     """capped_now=0 when cap_hit + resumed pair (closed interval)."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     # Use real current time so read_cap_intervals' 1-day internal cutoff is satisfied
@@ -588,7 +537,7 @@ async def test_sample_curator_capped_now_false_when_closed(tmp_path: Path, confi
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=0)
+    handler = ListTicketsHandler(count=0)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -621,7 +570,7 @@ async def test_sample_curator_capped_now_false_when_closed(tmp_path: Path, confi
 @pytest.mark.asyncio
 async def test_collect_metrics_snapshot_writes_curator_row(tmp_path: Path, config):
     """collect_metrics_snapshot writes one curator_snapshots row."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.stats_utils import percentile
 
     # collect_metrics_snapshot uses datetime.now(UTC) internally, so tickets
@@ -658,7 +607,7 @@ async def test_collect_metrics_snapshot_writes_curator_row(tmp_path: Path, confi
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=2)
+    handler = ListTicketsHandler(count=2)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -704,11 +653,11 @@ async def test_collect_metrics_snapshot_writes_curator_row(tmp_path: Path, confi
 
 @pytest.mark.asyncio
 async def test_metrics_loop_passes_tickets_db_kwarg(tmp_path: Path):
-    """_metrics_loop._run_once passes tickets_db kwarg to collect_metrics_snapshot.
+    """metrics_loop._run_once passes tickets_db kwarg to collect_metrics_snapshot.
 
-    Calls _metrics_loop directly against a hand-built app-state stub so the
-    real lifespan — and its _burndown_loop side task — are never started.
-    Only _metrics_loop is exercised, via
+    Calls metrics_loop directly against a hand-built app-state stub so the
+    real lifespan — and its burndown_loop side task — are never started.
+    Only metrics_loop is exercised, via
     dashboard/tests/_dashboard_helpers.py::drive_metrics_loop, which records
     each collect_metrics_snapshot call and stops after the first.
 
@@ -738,7 +687,7 @@ async def test_metrics_loop_passes_tickets_db_kwarg(tmp_path: Path):
     )  # collect_metrics_snapshot is patched; client never used
 
     try:
-        async with _MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as metrics_store:
+        async with MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as metrics_store:
             calls = await drive_metrics_loop(
                 metrics_store,
                 mock_app,
@@ -746,7 +695,7 @@ async def test_metrics_loop_passes_tickets_db_kwarg(tmp_path: Path):
                 http_client=mock_app.state.http_client,
             )
         # Verify the loop opened the connection BEFORE calling pool.get() ourselves.
-        # pool.open_count > 0 means _metrics_loop._run_once() actually called pool.get();
+        # pool.open_count > 0 means metrics_loop._run_once() actually called pool.get();
         # without this check, pool.get() below would lazily open the connection and mask
         # a regression where the loop stops using the pool.
         loop_opened = pool.open_count > 0
@@ -762,12 +711,12 @@ async def test_metrics_loop_passes_tickets_db_kwarg(tmp_path: Path):
         f'tickets_db not in kwargs: {call_kwargs}. All calls: {calls}'
     )
     assert loop_opened, (
-        f'_metrics_loop._run_once() never called pool.get(); '
+        f'metrics_loop._run_once() never called pool.get(); '
         f'pool.open_count was 0 after the task ran — '
         f'check that _run_once() uses the pool for {fixed_config.tickets_db}'
     )
     # tickets.db exists on disk so DbPool.get() returns the real connection it
-    # cached during _metrics_loop._run_once().  We assert object identity to pin
+    # cached during metrics_loop._run_once().  We assert object identity to pin
     # path-to-connection wiring: a wrong-but-existing path yields a different
     # connection object; a wrong-but-missing path leaves expected_conn as None.
     assert expected_conn is not None, (
@@ -872,10 +821,10 @@ async def test_sample_curator_http_timeout_partial_pending_total(
 
 @pytest.mark.asyncio
 async def test_fan_out_list_tickets_failover_first_url_http_error(tmp_path: Path):
-    """fan_out_list_tickets falls back to the second URL when the first raises HTTPError.
+    """fan_out_list_tickets falls back to the second URL when the first raises ConnectError.
 
     Setup: single root (tmp_path), two fused_memory_urls ['http://bad', 'http://good'].
-    The mock raises httpx.HTTPError for 'http://bad' and returns count=3 for 'http://good'.
+    The mock raises httpx.ConnectError for 'http://bad' and returns count=3 for 'http://good'.
 
     Assertions:
     - pending_total == 3 (counted ONCE via failover, not 6 — proves the per-url
@@ -893,7 +842,7 @@ async def test_fan_out_list_tickets_failover_first_url_http_error(tmp_path: Path
 
     async def _side_effect(http_client, url, *args, **kwargs):
         if url == 'http://bad':
-            raise httpx.HTTPError('boom')
+            raise httpx.ConnectError('boom')
         return {'count': 3, 'tickets': [], 'project_id': 'p'}
 
     mock_mcp = AsyncMock(side_effect=_side_effect)
@@ -992,7 +941,7 @@ async def test_fan_out_list_tickets_uses_LIST_TICKETS_LIMIT_constant(
     is 2000, not 50.
     """
     import dashboard.data.metrics as _metrics_mod
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import fan_out_list_tickets
 
     monkeypatch.setattr(_metrics_mod, '_LIST_TICKETS_LIMIT', 50)
@@ -1002,7 +951,7 @@ async def test_fan_out_list_tickets_uses_LIST_TICKETS_LIMIT_constant(
         fused_memory_urls=['http://localhost:18765'],
         known_project_roots=[],
     )
-    handler = _ListTicketsHandler(count=50)
+    handler = ListTicketsHandler(count=50)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -1051,7 +1000,8 @@ async def test_fan_out_list_tickets_timeout_logs_warning_with_root_and_url(tmp_p
     the broad except (httpx.HTTPError, TimeoutError, ValueError) block at DEBUG
     level — no WARNING record is emitted.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
+    from dashboard.data.mcp_fanout import reset_failure_streaks
     from dashboard.data.metrics import fan_out_list_tickets
 
     cfg = DashboardConfig(
@@ -1063,7 +1013,11 @@ async def test_fan_out_list_tickets_timeout_logs_warning_with_root_and_url(tmp_p
     mock_mcp = AsyncMock(side_effect=TimeoutError())
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
 
+    # The WARNING asserted below is first_success's streak-opening one, so a
+    # streak left open on this (label, url) by an earlier test would demote it
+    # to DEBUG; reset_sessions() no longer clears the streaks (D13).
     reset_sessions()
+    reset_failure_streaks()
     with (
         caplog.at_level(logging.WARNING, logger='dashboard.data.metrics'),
         patch('dashboard.data.metrics.mcp_tool_call', mock_mcp),
@@ -1111,7 +1065,7 @@ async def test_sample_curator_delegates_to_compute_capped_now_and_windows(tmp_pa
     1 (real open-ended interval), not 7.
     """
     from dashboard.data.cap_history import CapInterval
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1134,7 +1088,7 @@ async def test_sample_curator_delegates_to_compute_capped_now_and_windows(tmp_pa
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=0)
+    handler = ListTicketsHandler(count=0)
     transport = httpx.MockTransport(handler)
     mock_helper = MagicMock(return_value=(7, []))
 
@@ -1196,7 +1150,7 @@ async def test_sample_curator_long_running_open_ended_cap_overlap_subtracted(
     Failing baseline: _sample_curator calls read_cap_intervals(days=1),
     so the 2-day-old cap_hit is excluded → p50_active_ms == 60_000.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1226,7 +1180,7 @@ async def test_sample_curator_long_running_open_ended_cap_overlap_subtracted(
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=0)
+    handler = ListTicketsHandler(count=0)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -1407,7 +1361,7 @@ async def test_sample_curator_mixed_availability_returns_capped_now_zero(
 
     RED baseline: old any-account semantics; GREEN after all-accounts-capped fix.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1442,7 +1396,7 @@ async def test_sample_curator_mixed_availability_returns_capped_now_zero(
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=0)
+    handler = ListTicketsHandler(count=0)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -1540,7 +1494,7 @@ async def test_sample_curator_account_count_denominator_not_capped(tmp_path: Pat
     capped_now=1 means _sample_curator ignored the gate denominator —
     the exact wedged-interval bug the api_curator fix closes (reviewer correctness_partial_fix).
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1569,7 +1523,7 @@ async def test_sample_curator_account_count_denominator_not_capped(tmp_path: Pat
         'account_count': 4,
     }
 
-    handler = _ListTicketsHandler(count=0)
+    handler = ListTicketsHandler(count=0)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -1617,7 +1571,7 @@ async def test_sample_curator_fallback_degrades_to_zero_when_helper_raises(
     the 1-open-of-N scenario the new helper would have returned 0 for —
     reviewer stale_fallback_logic.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1639,7 +1593,7 @@ async def test_sample_curator_fallback_degrades_to_zero_when_helper_raises(
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=0)
+    handler = ListTicketsHandler(count=0)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -1681,27 +1635,25 @@ async def test_sample_curator_fallback_degrades_to_zero_when_helper_raises(
 
 
 @pytest.mark.asyncio
-async def test_fan_out_list_tickets_invalidates_session_on_failover(tmp_path: Path):
+async def test_fan_out_list_tickets_invalidates_session_on_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     """A failing URL's cached MCP session must be invalidated on failover.
 
     Setup: single root (tmp_path), two fused_memory_urls ['http://bad', 'http://good'].
-    'http://bad' has a pre-populated session (memory._get_session) before the call
-    so invalidation is observable. mcp_tool_call raises httpx.HTTPError for
-    'http://bad' and returns count=3 for 'http://good'.
+    A spy on mcp_client.invalidate_session records every url the fan-out
+    evicts. mcp_tool_call raises httpx.ConnectError for 'http://bad' and returns
+    count=3 for 'http://good'.
 
     Assertions:
-    - 'http://bad' is no longer a key in memory._sessions afterwards (invalidated
-      on failover — this is the behavior mcp_fanout.first_success adds that the
-      hand-rolled loop in _fan_out_one_root never had).
+    - 'http://bad', and only it, is invalidated (on failover — this is the
+      behavior mcp_fanout.first_success adds that the hand-rolled loop in
+      _fan_out_one_root never had).
     - pending_total == 3 (counted once via failover, not double-counted)
     - mock_mcp.call_count == 2 (both URLs attempted)
-
-    RED today: _fan_out_one_root's `except (httpx.HTTPError, ValueError):` branch
-    only logs at DEBUG — it never calls invalidate_session, so 'http://bad' would
-    still be present in memory._sessions after the call.
     """
-    from dashboard.data import memory
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data import mcp_client
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import fan_out_list_tickets
 
     cfg = DashboardConfig(
@@ -1709,15 +1661,13 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(tmp_path: Pa
         fused_memory_urls=['http://bad', 'http://good'],
         known_project_roots=[],
     )
+    invalidated = record_invalidations(monkeypatch, mcp_client)
 
     reset_sessions()
     try:
-        memory._get_session('http://bad')  # pre-populate so invalidation is observable
-        assert 'http://bad' in memory._sessions
-
         async def _side_effect(http_client, url, *args, **kwargs):
             if url == 'http://bad':
-                raise httpx.HTTPError('boom')
+                raise httpx.ConnectError('boom')
             return {'count': 3, 'tickets': [], 'project_id': 'p'}
 
         mock_mcp = AsyncMock(side_effect=_side_effect)
@@ -1727,7 +1677,7 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(tmp_path: Pa
             async with httpx.AsyncClient(transport=transport) as http_client:
                 tickets, pending_total = await fan_out_list_tickets(http_client, cfg)
 
-        assert 'http://bad' not in memory._sessions, (
+        assert invalidated == ['http://bad'], (
             "'http://bad' session must be invalidated on failover"
         )
         assert pending_total == 3, f'Expected pending_total=3, got {pending_total}'
@@ -1737,6 +1687,62 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(tmp_path: Pa
         assert tickets == []
     finally:
         reset_sessions()
+
+
+# ---------------------------------------------------------------------------
+# task-9791: a hung path is a deadline, not a bad reply.
+# ---------------------------------------------------------------------------
+
+
+@virtual_clock_test
+async def test_fan_out_list_tickets_reports_a_hung_path_as_a_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog,
+):
+    """A path that never answers fails over and is reported as a TimeoutError.
+
+    The per-URL bound is first_success's whole-operation deadline, so the
+    WARNING names the deadline rather than a ValueError standing in for it.
+    """
+    from dashboard.data import mcp_client
+    from dashboard.data.mcp_client import reset_sessions
+    from dashboard.data.mcp_fanout import reset_failure_streaks
+    from dashboard.data.metrics import fan_out_list_tickets
+
+    cfg = DashboardConfig(
+        project_root=tmp_path,
+        fused_memory_urls=['http://bad', 'http://good'],
+        known_project_roots=[],
+    )
+    invalidated = record_invalidations(monkeypatch, mcp_client)
+    never = asyncio.Event()
+
+    async def _side_effect(http_client, url, *args, **kwargs):
+        if url == 'http://bad':
+            await never.wait()
+        return {'count': 3, 'tickets': [], 'project_id': 'p'}
+
+    reset_sessions()
+    reset_failure_streaks()
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+    with (
+        caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'),
+        patch('dashboard.data.metrics.mcp_tool_call', AsyncMock(side_effect=_side_effect)),
+    ):
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            _, pending_total = await asyncio.wait_for(
+                fan_out_list_tickets(http_client, cfg, timeout=0.05), timeout=5,
+            )
+
+    assert pending_total == 3
+    assert invalidated == ['http://bad']
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and r.name == 'dashboard.data.mcp_fanout'
+        and 'http://bad' in r.getMessage()
+    ]
+    assert len(warnings) == 1, f'expected one WARNING for http://bad, got {warnings}'
+    assert 'TimeoutError' in warnings[0], warnings[0]
+    assert 'ValueError' not in warnings[0], warnings[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1758,10 +1764,9 @@ async def test_fan_out_list_tickets_failover_on_malformed_result(tmp_path: Path)
     - mock_mcp.call_count == 2 (both URLs attempted — failover happened)
     - tickets == [] (url[1]'s empty tickets list)
 
-    Regression guard: _call's result-processing (`result.get(...)`) must live
-    INSIDE the try/except so an AttributeError from a non-dict result is
-    normalized to ValueError and caught by first_success's narrow catch tuple,
-    instead of escaping uncaught and aborting the entire root to (0, []).
+    Regression guard: a non-object reply is a bad reply. ``_call`` raises it
+    as a ``ValueError``, a fan-out failure, so the root fails over to the next
+    URL instead of escaping first_success and losing the whole root to (0, []).
     """
     from dashboard.data.metrics import fan_out_list_tickets
 
@@ -1792,6 +1797,51 @@ async def test_fan_out_list_tickets_failover_on_malformed_result(tmp_path: Path)
     assert tickets == [], f'Expected empty tickets list, got {tickets}'
 
 
+@pytest.mark.asyncio
+async def test_fan_out_list_tickets_decoding_error_loses_the_root_without_failover(
+    tmp_path: Path, caplog,
+):
+    """An httpx error outside FANOUT_FAILURE_EXCEPTIONS is not a fan-out failure.
+
+    ``httpx.DecodingError`` is a ``RequestError`` but not a ``TransportError``,
+    so it is outside C2a's tuple: url[1] is never tried, the root falls to
+    ``safe_gather_result``'s ``(0, [])``, and that is reported once, as a
+    ``curator/fan_out_root`` WARNING. Pinned so a later widening (or
+    narrowing) of the tuple is a visible decision, not a silent one.
+    """
+    from dashboard.data.metrics import fan_out_list_tickets
+
+    cfg = DashboardConfig(
+        project_root=tmp_path,
+        fused_memory_urls=['http://bad', 'http://good'],
+        known_project_roots=[],
+    )
+
+    async def _side_effect(http_client, url, *args, **kwargs):
+        if url == 'http://bad':
+            raise httpx.DecodingError('garbled body')
+        return {'count': 3, 'tickets': [], 'project_id': 'p'}
+
+    mock_mcp = AsyncMock(side_effect=_side_effect)
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+
+    with (
+        patch('dashboard.data.metrics.mcp_tool_call', mock_mcp),
+        caplog.at_level(logging.WARNING),
+    ):
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            tickets, pending_total = await fan_out_list_tickets(http_client, cfg)
+
+    assert (tickets, pending_total) == ([], 0)
+    assert mock_mcp.call_count == 1
+    root_lost = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and 'curator/fan_out_root' in r.getMessage()
+    ]
+    assert len(root_lost) == 1, [(r.name, r.getMessage()) for r in caplog.records]
+    assert 'DecodingError' in root_lost[0].getMessage()
+
+
 # ---------------------------------------------------------------------------
 # task 3126: refused is a terminal ticket status and must count toward centiles
 # ---------------------------------------------------------------------------
@@ -1807,7 +1857,7 @@ async def test_sample_curator_counts_refused_tickets_in_centiles(tmp_path: Path,
     refusals — so every deterministic refusal vanished from the curator latency
     metrics, exactly the decision an operator most wants to see the cost of.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
     from dashboard.data.stats_utils import percentile
 
@@ -1843,7 +1893,7 @@ async def test_sample_curator_counts_refused_tickets_in_centiles(tmp_path: Path,
     conn_sync.commit()
     conn_sync.close()
 
-    handler = _ListTicketsHandler(count=2)
+    handler = ListTicketsHandler(count=2)
     transport = httpx.MockTransport(handler)
 
     reset_sessions()
@@ -1897,7 +1947,7 @@ def _write_tickets(path: Path, rows: list[tuple[str, str, datetime, datetime]]) 
 async def test_sample_curator_counts_refusals_in_the_last_hour(tmp_path: Path, config):
     """_sample_curator returns refused_last_hour — the count an operator needs
     to notice a guard entry whose refusal rate has spiked."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1922,7 +1972,7 @@ async def test_sample_curator_counts_refusals_in_the_last_hour(tmp_path: Path, c
     conn_sync.commit()
     conn_sync.close()
 
-    transport = httpx.MockTransport(_ListTicketsHandler(count=2))
+    transport = httpx.MockTransport(ListTicketsHandler(count=2))
     reset_sessions()
     async with httpx.AsyncClient(transport=transport) as http_client:
         tickets_conn = await aiosqlite.connect(str(tickets_path))
@@ -1949,7 +1999,7 @@ async def test_sample_curator_refusal_count_is_zero_not_none_when_sampled(
 ):
     """0 (sampled, nothing refused) must be distinguishable from None (window
     never read) — otherwise a broken sampler reads as a quiet blocklist."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1965,7 +2015,7 @@ async def test_sample_curator_refusal_count_is_zero_not_none_when_sampled(
     conn_sync.commit()
     conn_sync.close()
 
-    transport = httpx.MockTransport(_ListTicketsHandler(count=2))
+    transport = httpx.MockTransport(ListTicketsHandler(count=2))
     reset_sessions()
     async with httpx.AsyncClient(transport=transport) as http_client:
         tickets_conn = await aiosqlite.connect(str(tickets_path))
@@ -2016,7 +2066,7 @@ def test_curator_refusal_snapshots_table_exists_after_schema_migration(tmp_path:
 @pytest.mark.asyncio
 async def test_collect_metrics_snapshot_persists_the_refusal_count(tmp_path: Path, config):
     """The count is durable, not just logged — an operator can chart a spike."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
 
     t_base = datetime.now(UTC) - timedelta(minutes=30)
 
@@ -2041,7 +2091,7 @@ async def test_collect_metrics_snapshot_persists_the_refusal_count(tmp_path: Pat
     conn_sync.commit()
     conn_sync.close()
 
-    transport = httpx.MockTransport(_ListTicketsHandler(count=2))
+    transport = httpx.MockTransport(ListTicketsHandler(count=2))
     reset_sessions()
     async with httpx.AsyncClient(transport=transport) as http_client:
         tickets_conn = await aiosqlite.connect(str(tickets_path))
@@ -2234,11 +2284,14 @@ class TestFanOutListTicketsStreakIsolation:
         fresh opening WARNING for a 'proj-a' root would then be silently demoted
         to DEBUG — the exact failure mode ``reset_failure_streaks`` exists for.
         """
-        from dashboard.data.memory import reset_sessions
+        from dashboard.data.mcp_client import reset_sessions
+        from dashboard.data.mcp_fanout import reset_failure_streaks
 
         reset_sessions()
+        reset_failure_streaks()
         yield
         reset_sessions()
+        reset_failure_streaks()
 
     @pytest.mark.asyncio
     async def test_fan_out_list_tickets_broken_root_warns_once_across_cycles(

@@ -7,9 +7,9 @@ Now:
 - D1  the head is the lowest-pin_order pin that is pinned, present, eligible,
       not landed-outbox gated and not deterministic, and fails try_acquire;
 - D2  at most ``pin_reservation_max_active`` heads hold one at a time;
-- D3  a pin reservation shadows any fairness park, critical included, and
+- D3  a pin reservation shadows any tier park, critical included, and
       restores it when used or released, but never preempts a held lock; the
-      owner's own fairness park stays beneath it and survives its release;
+      owner's own tier park stays beneath it and survives its release;
 - D4  the head covers its CURRENT module set every tick, installed inline so
       a later pin or scored candidate cannot take a module it just freed;
 - D5  dispatch uses it, owner state or the pin phase releases it, and the
@@ -38,10 +38,12 @@ from _park_test_helpers import (
     park_world,
 )
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample
+from shared.scheduler_overrides import ParkEvictionRequestStore
 
 from orchestrator.config import PRIORITY_RANK, PsiAdmissionConfig, apply_reload
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.pin_reservation import PinOrder, pin_release_reason
 from orchestrator.scheduler import Scheduler
 
@@ -82,14 +84,14 @@ def _3659_tasks() -> list[dict]:
     ]
 
 
-def _3659_world(tmp_path, **config_overrides) -> ParkWorld:
+def _3659_world(schedulers: Schedulers, tmp_path, **config_overrides) -> ParkWorld:
     """Task 3659's shape: a pinned P blocked by a holder, under a critical park.
 
     P (pinned, high) needs w and x.  H holds w.  C (critical, unpinned) holds
     a fairness park on w.  M (medium) needs only x — the module that frees
     first and that a pin with no reservation loses.
     """
-    w = park_world(tmp_path, pinned=('P',), **config_overrides)
+    w = park_world(schedulers, tmp_path, pinned=('P',), **config_overrides)
     assert w.scheduler.lock_table.try_acquire('H', ['w.py'])
     w.scheduler.lock_table.install_parks('C', ['w.py'], 'critical')
     w.scheduler.get_tasks = AsyncMock(return_value=_3659_tasks())
@@ -112,8 +114,8 @@ def _drop(w: ParkWorld, *task_ids: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_3659_replay(tmp_path):
-    w = _3659_world(tmp_path)
+async def test_3659_replay(schedulers: Schedulers, tmp_path):
+    w = _3659_world(schedulers, tmp_path)
     lock_table = w.scheduler.lock_table
 
     assert await w.scheduler.acquire_next() is None, 'tick 1: nothing dispatches'
@@ -151,8 +153,8 @@ async def test_3659_replay(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_held_lock_is_never_preempted(tmp_path):
-    w = _3659_world(tmp_path)
+async def test_a_held_lock_is_never_preempted(schedulers: Schedulers, tmp_path):
+    w = _3659_world(schedulers, tmp_path)
 
     for tick in range(3):
         result = await w.scheduler.acquire_next()
@@ -173,8 +175,8 @@ async def test_a_held_lock_is_never_preempted(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_only_the_head_pin_reserves(tmp_path):
-    w = park_world(tmp_path, pinned=('P1', 'P2'))
+async def test_only_the_head_pin_reserves(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path, pinned=('P1', 'P2'))
     assert w.scheduler.lock_table.try_acquire('H1', ['a.py'])
     assert w.scheduler.lock_table.try_acquire('H2', ['b.py'])
     w.scheduler.get_tasks = AsyncMock(return_value=[
@@ -199,12 +201,12 @@ async def test_only_the_head_pin_reserves(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_head_reservation_refuses_a_later_pin(tmp_path):
+async def test_the_head_reservation_refuses_a_later_pin(schedulers: Schedulers, tmp_path):
     """P1 reserves a (unheld) and c (held by H1); P2 then cannot take a.
 
     a has no holder at all, so P2's refusal is the reservation's doing.
     """
-    w = park_world(tmp_path, pinned=('P1', 'P2'))
+    w = park_world(schedulers, tmp_path, pinned=('P1', 'P2'))
     assert w.scheduler.lock_table.try_acquire('H1', ['c.py'])
     assert w.scheduler.lock_table.try_acquire('H2', ['b.py'])
     w.scheduler.get_tasks = AsyncMock(return_value=[
@@ -232,12 +234,12 @@ async def test_the_head_reservation_refuses_a_later_pin(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_deterministic_pin_never_reserves(tmp_path):
+async def test_deterministic_pin_never_reserves(schedulers: Schedulers, tmp_path):
     """A deterministic task locks nothing, so it is never lock-blocked.
 
     It dispatches through a held module and earns no reservation.
     """
-    w = park_world(tmp_path, pinned=('D',))
+    w = park_world(schedulers, tmp_path, pinned=('D',))
     assert w.scheduler.lock_table.try_acquire('H', ['w.py'])
     gate = make_task('D', 'medium', ['w.py'])
     gate['metadata']['task_kind'] = 'deterministic'
@@ -259,17 +261,17 @@ async def test_deterministic_pin_never_reserves(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_restart_rebuilds_the_reservation(tmp_path):
-    w = _3659_world(tmp_path)
+async def test_restart_rebuilds_the_reservation(schedulers: Schedulers, tmp_path):
+    w = _3659_world(schedulers, tmp_path)
     assert await w.scheduler.acquire_next() is None
     before = w.scheduler.lock_table.snapshot_pin_reservations()['P']['modules']
 
     store = _RecordingEventStore()
-    restarted = Scheduler(
+    restarted = schedulers.own(Scheduler(
         w.scheduler.config,
         event_store=store,  # type: ignore[arg-type]
         override_store=w.overrides,
-    )
+    ))
     restarted.finish_startup()
     assert restarted.lock_table.try_acquire('H', ['w.py'])
     restarted.get_tasks = AsyncMock(return_value=_3659_tasks())
@@ -288,8 +290,8 @@ async def test_restart_rebuilds_the_reservation(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_terminal_pin_is_released_by_park_gc(tmp_path):
-    w = _3659_world(tmp_path)
+async def test_a_terminal_pin_is_released_by_park_gc(schedulers: Schedulers, tmp_path):
+    w = _3659_world(schedulers, tmp_path)
     assert await w.scheduler.acquire_next() is None
     assert 'P' in w.scheduler.lock_table.snapshot_pin_reservations(), 'premise: P reserved'
 
@@ -309,8 +311,8 @@ async def test_a_terminal_pin_is_released_by_park_gc(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_deps_unsatisfied_pin_is_released_by_park_gc(tmp_path):
-    w = _3659_world(tmp_path)
+async def test_a_deps_unsatisfied_pin_is_released_by_park_gc(schedulers: Schedulers, tmp_path):
+    w = _3659_world(schedulers, tmp_path)
     assert await w.scheduler.acquire_next() is None
     assert 'P' in w.scheduler.lock_table.snapshot_pin_reservations(), 'premise: P reserved'
 
@@ -334,8 +336,8 @@ async def test_a_deps_unsatisfied_pin_is_released_by_park_gc(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_disabled_switch_is_the_old_pin_loop(tmp_path):
-    w = park_world(tmp_path, pinned=('P1', 'P2'), pin_reservations_enabled=False)
+async def test_disabled_switch_is_the_old_pin_loop(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path, pinned=('P1', 'P2'), pin_reservations_enabled=False)
     assert w.scheduler.lock_table.try_acquire('H', ['w.py'])
     w.scheduler.get_tasks = AsyncMock(return_value=[
         make_task('P1', 'high', ['w.py']),
@@ -367,9 +369,9 @@ def _reload(scheduler: Scheduler, **changes: object) -> None:
     assert set(changes) <= set(result['applied']), result
 
 
-async def _reserved_3659_world(tmp_path, **config_overrides) -> ParkWorld:
+async def _reserved_3659_world(schedulers: Schedulers, tmp_path, **config_overrides) -> ParkWorld:
     """The 3659 world after tick 1: P holds a pin reservation over C on w."""
-    w = _3659_world(tmp_path, **config_overrides)
+    w = _3659_world(schedulers, tmp_path, **config_overrides)
     assert await w.scheduler.acquire_next() is None
     assert _owners(w.scheduler, 'w.py') == ['C', 'P'], 'premise: P reserved over C'
     w.store.events.clear()
@@ -377,8 +379,8 @@ async def _reserved_3659_world(tmp_path, **config_overrides) -> ParkWorld:
 
 
 @pytest.mark.asyncio
-async def test_unpinning_releases_within_one_tick(tmp_path):
-    w = await _reserved_3659_world(tmp_path)
+async def test_unpinning_releases_within_one_tick(schedulers: Schedulers, tmp_path):
+    w = await _reserved_3659_world(schedulers, tmp_path)
 
     assert w.overrides.clear_override(w.root, 'P', field='pinned')
     await w.scheduler.acquire_next()
@@ -393,8 +395,8 @@ async def test_unpinning_releases_within_one_tick(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_gated_pin_is_released(tmp_path):
-    w = await _reserved_3659_world(tmp_path)
+async def test_a_gated_pin_is_released(schedulers: Schedulers, tmp_path):
+    w = await _reserved_3659_world(schedulers, tmp_path)
 
     w.scheduler._landed_outbox_gate = AsyncMock(side_effect=lambda tid: tid == 'P')
     await w.scheduler.acquire_next()
@@ -406,9 +408,9 @@ async def test_a_gated_pin_is_released(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_lower_order_pin_displaces_the_head(tmp_path):
+async def test_a_lower_order_pin_displaces_the_head(schedulers: Schedulers, tmp_path):
     """D5c: P1 outranks the reserved P2 the tick its dependency lands."""
-    w = park_world(tmp_path, pinned=('P1', 'P2'))
+    w = park_world(schedulers, tmp_path, pinned=('P1', 'P2'))
     assert w.scheduler.lock_table.try_acquire('H', ['a.py'])
     p1 = make_task('P1', 'medium', ['a.py'])
     p1['dependencies'] = ['D']
@@ -437,8 +439,8 @@ async def test_a_lower_order_pin_displaces_the_head(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reloading_max_active_down_releases_the_excess(tmp_path):
-    w = park_world(tmp_path, pinned=('P1', 'P2'), pin_reservation_max_active=2)
+async def test_reloading_max_active_down_releases_the_excess(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path, pinned=('P1', 'P2'), pin_reservation_max_active=2)
     assert w.scheduler.lock_table.try_acquire('H1', ['a.py'])
     assert w.scheduler.lock_table.try_acquire('H2', ['b.py'])
     w.scheduler.get_tasks = AsyncMock(return_value=[
@@ -461,8 +463,8 @@ async def test_reloading_max_active_down_releases_the_excess(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_hot_reload_toggles_the_kill_switch(tmp_path):
-    w = await _reserved_3659_world(tmp_path)
+async def test_hot_reload_toggles_the_kill_switch(schedulers: Schedulers, tmp_path):
+    w = await _reserved_3659_world(schedulers, tmp_path)
 
     _reload(w.scheduler, pin_reservations_enabled=False)
     await w.scheduler.acquire_next()
@@ -482,16 +484,17 @@ async def test_hot_reload_toggles_the_kill_switch(tmp_path):
     assert 'P' in w.scheduler.lock_table.snapshot_pin_reservations()
 
 
-async def _fairness_park_under_pin_reservation_world(tmp_path) -> ParkWorld:
-    """P's pin reservation on w stacks above the high fairness park P earned there.
+async def _tier_park_under_pin_reservation_world(schedulers: Schedulers, tmp_path) -> ParkWorld:
+    """P's pin reservation on w stacks above P's own high tier park there.
 
-    Tick 1 runs with pin reservations off, so P's top-skip parks w at its
-    tier; tick 2 turns them on and P, the head, reserves w at its pin rank.
-    P0 (needs z, held by H0) is in the task list but not pinned.
+    P's tier park is installed directly, as reserve_now would install it; on
+    tick 1 P, the head, reserves w at its pin rank above it.  P0 (needs z,
+    held by H0) is in the task list but not pinned.
     """
-    w = park_world(tmp_path, pinned=('P',), pin_reservations_enabled=False)
+    w = park_world(schedulers, tmp_path, pinned=('P',))
     assert w.scheduler.lock_table.try_acquire('H', ['w.py'])
     assert w.scheduler.lock_table.try_acquire('H0', ['z.py'])
+    w.scheduler.lock_table.install_parks('P', ['w.py'], 'high')
     w.scheduler.get_tasks = AsyncMock(return_value=[
         make_task('P', 'high', ['w.py']),
         make_task('P0', 'low', ['z.py']),
@@ -499,29 +502,23 @@ async def _fairness_park_under_pin_reservation_world(tmp_path) -> ParkWorld:
         make_task('H0', 'low', ['z.py'], status='in-progress'),
     ])
     assert await w.scheduler.acquire_next() is None
-    assert _ranks(w.scheduler, 'w.py') == [('P', PRIORITY_RANK['high'])], (
-        'premise: P earned a fairness park on w'
-    )
-
-    _reload(w.scheduler, pin_reservations_enabled=True)
-    assert await w.scheduler.acquire_next() is None
     assert _ranks(w.scheduler, 'w.py') == [
         ('P', PRIORITY_RANK['high']),
         ('P', PinOrder(1).rank),
-    ], "premise: P's pin reservation stacks above its own fairness park"
+    ], "premise: P's pin reservation stacks above its own tier park"
     w.store.events.clear()
     return w
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reason', ['unpinned', 'pin_displaced'])
-async def test_a_released_pin_keeps_the_fairness_park_it_earned(tmp_path, reason):
+async def test_a_released_pin_keeps_its_tier_park(schedulers: Schedulers, tmp_path, reason):
     """Releasing a pin reservation removes only the pin entries (task 6040).
 
-    Park GC would keep P's fairness park in either state, so the pin phase
-    must not take it with the pin reservation.
+    Park GC would keep P's tier park in either state, so the pin phase must
+    not take it with the pin reservation.
     """
-    w = await _fairness_park_under_pin_reservation_world(tmp_path)
+    w = await _tier_park_under_pin_reservation_world(schedulers, tmp_path)
     if reason == 'unpinned':
         assert w.overrides.clear_override(w.root, 'P', field='pinned')
     else:
@@ -534,9 +531,9 @@ async def test_a_released_pin_keeps_the_fairness_park_it_earned(tmp_path, reason
     ]
     assert event_data_for(w.store, 'reservation_restored', 'P') == [
         {'restored_owner': 'P', 'modules': ['w.py'], 'source': 'fairness'},
-    ], "the release must report P's fairness park as the active top again"
+    ], "the release must report P's tier park as the active top again"
     assert _ranks(w.scheduler, 'w.py') == [('P', PRIORITY_RANK['high'])], (
-        "P's fairness park on w must survive the release"
+        "P's tier park on w must survive the release"
     )
     assert 'P' not in w.scheduler.lock_table.snapshot_pin_reservations()
 
@@ -544,16 +541,17 @@ async def test_a_released_pin_keeps_the_fairness_park_it_earned(tmp_path, reason
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status', ['blocked', 'deferred'])
 async def test_a_head_that_turns_blocked_or_deferred_loses_its_reservation_and_earns_no_park(
+    schedulers: Schedulers,
     tmp_path, status
 ):
     """A pin head that leaves pending drops its whole footprint (esc-6040-7 D1).
 
     Park GC expires P1's pin reservation with an owner-state reason, so the pin
-    phase has nothing to release and completes no fairness park for it.  G is
+    phase has nothing to release and P1 is left with no park at all.  G is
     a free candidate on the second tick, because a tick with no candidates ends
     before the pin phase.
     """
-    w = _one_blocked_pin_world(tmp_path, _Clock())
+    w = _one_blocked_pin_world(schedulers, tmp_path, _Clock())
     assert await w.scheduler.acquire_next() is None
     assert _ranks(w.scheduler, 'a.py') == [('P1', PinOrder(1).rank)], (
         "premise: only P1's pin reservation parks a"
@@ -576,47 +574,44 @@ async def test_a_head_that_turns_blocked_or_deferred_loses_its_reservation_and_e
 
 
 @pytest.mark.asyncio
-async def test_a_released_pin_that_is_no_dispatch_candidate_completes_no_fairness_park(tmp_path):
-    """Only a dispatch candidate completes the fairness parks its skips earned (esc-6040-7 D5).
+async def test_a_released_pin_head_earns_no_tier_park(schedulers: Schedulers, tmp_path):
+    """Releasing a pin reservation leaves its owner no tier park (task 12326).
 
-    P1 stays pending, but its cross-project dependency is unknown this tick:
-    park GC keeps its entries, while dispatch treats it as not satisfied.  It
-    is unpinned the same tick, so the first-match release reason reads
-    ``unpinned`` and masks the ineligibility, which is why the completion
-    cannot key on that reason.  G is a free candidate, because a tick with no
-    candidates ends before the pin phase.
+    P stays a pending, lock-blocked candidate after it is unpinned, and
+    nothing installs a tier park for it in its pin reservation's place: no
+    skip-earned reservation exists any more.  G is a free candidate, because
+    a tick with no candidates ends before the pin phase.
     """
-    w = _one_blocked_pin_world(tmp_path, _Clock())
-    assert await w.scheduler.acquire_next() is None
-    assert _ranks(w.scheduler, 'a.py') == [('P1', PinOrder(1).rank)], (
-        "premise: only P1's pin reservation parks a"
-    )
-    w.store.events.clear()
-
-    waiting = make_task('P1', 'medium', ['a.py'])
-    waiting['metadata']['external_deps'] = ['other_project:9']
+    w = park_world(schedulers, tmp_path, pinned=('P',))
+    assert w.scheduler.lock_table.try_acquire('H', ['a.py'])
     w.scheduler.get_tasks = AsyncMock(return_value=[
-        waiting,
+        make_task('P', 'critical', ['a.py']),
         make_task('H', 'low', ['a.py'], status='in-progress'),
         make_task('G', 'low', ['g.py']),
     ])
-    w.scheduler.get_external_statuses = AsyncMock(
-        return_value=({}, RuntimeError('resolver down'))
+    await w.scheduler.acquire_next()
+    assert _ranks(w.scheduler, 'a.py') == [('P', PinOrder(1).rank)], (
+        "premise: only P's pin reservation parks a"
     )
-    assert w.overrides.clear_override(w.root, 'P1', field='pinned')
+    w.store.events.clear()
+
+    assert w.overrides.clear_override(w.root, 'P', field='pinned')
     await w.scheduler.acquire_next()
 
-    assert event_data_for(w.store, 'reservation_expired', 'P1') == [
+    assert event_data_for(w.store, 'reservation_expired', 'P') == [
         {'reason': 'unpinned', 'source': 'pin'},
     ]
-    assert event_data_for(w.store, 'reservation_installed', 'P1') == []
-    assert 'P1' not in _owners(w.scheduler, 'a.py')
+    assert [
+        d for d in event_data_for(w.store, 'reservation_installed', 'P')
+        if d.get('source') == 'fairness'
+    ] == [], 'a released pin head earns no tier park'
+    assert 'P' not in w.scheduler.lock_table.snapshot_parks()
 
 
 @pytest.mark.asyncio
-async def test_a_restored_pin_reservation_reads_source_pin(tmp_path):
+async def test_a_restored_pin_reservation_reads_source_pin(schedulers: Schedulers, tmp_path):
     """P1 shadows P2's pin reservation on a; P1's dispatch restores it as a pin."""
-    w = park_world(tmp_path, pinned=('P1', 'P2'), pin_reservation_max_active=2)
+    w = park_world(schedulers, tmp_path, pinned=('P1', 'P2'), pin_reservation_max_active=2)
     assert w.scheduler.lock_table.try_acquire('H', ['a.py'])
     p1 = make_task('P1', 'medium', ['a.py'])
     p1['dependencies'] = ['D']
@@ -646,13 +641,13 @@ async def test_a_restored_pin_reservation_reads_source_pin(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_tied_pin_rank_reports_install_blocked_with_source_pin(tmp_path):
+async def test_a_tied_pin_rank_reports_install_blocked_with_source_pin(schedulers: Schedulers, tmp_path):
     """Pin orders at or past the band's width share one rank, so they tie.
 
     The earlier pin parks a; the later one's install is blocked (INV-3), and
     the event names its pin_order rather than a tier.
     """
-    w = park_world(tmp_path, pin_reservation_max_active=2)
+    w = park_world(schedulers, tmp_path, pin_reservation_max_active=2)
     w.overrides.set_override(w.root, 'P1', pinned=True, pin_order=999_999)
     w.overrides.set_override(w.root, 'P2', pinned=True, pin_order=1_000_000)
     assert PinOrder(999_999).rank == PinOrder(1_000_000).rank, 'premise: the ranks tie'
@@ -677,9 +672,9 @@ async def test_a_tied_pin_rank_reports_install_blocked_with_source_pin(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_force_evicting_a_pin_reservation_reads_source_pin(tmp_path):
+async def test_force_evicting_a_pin_reservation_reads_source_pin(schedulers: Schedulers, tmp_path):
     evictions = ParkEvictionRequestStore(tmp_path / 'evictions.db')
-    w = await _reserved_3659_world(tmp_path, park_eviction_store=evictions)
+    w = await _reserved_3659_world(schedulers, tmp_path, park_eviction_store=evictions)
 
     evictions.enqueue('P', w.root)
     await w.scheduler.acquire_next()
@@ -707,13 +702,13 @@ async def test_force_evicting_a_pin_reservation_reads_source_pin(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_psi_held_tick_neither_grants_nor_revokes(tmp_path):
+async def test_psi_held_tick_neither_grants_nor_revokes(schedulers: Schedulers, tmp_path):
     """A held tick tries no acquire, so it has no evidence to revoke a head on.
 
     F is a free task that dispatches on tick 1, putting one task in flight so
     the hold's anti-deadlock floor does not suppress it.
     """
-    w = _3659_world(tmp_path, psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0))
+    w = _3659_world(schedulers, tmp_path, psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0))
     w.scheduler.get_tasks = AsyncMock(
         return_value=[*_3659_tasks(), make_task('F', 'low', ['f.py'])]
     )
@@ -767,9 +762,9 @@ class _Clock:
         return self.now
 
 
-def _two_blocked_pins_world(tmp_path, clock: _Clock) -> ParkWorld:
+def _two_blocked_pins_world(schedulers: Schedulers, tmp_path, clock: _Clock) -> ParkWorld:
     """P1 waits on H's a; P2 waits on a too and on H2's b."""
-    w = park_world(tmp_path, pinned=('P1', 'P2'), time_source=clock)
+    w = park_world(schedulers, tmp_path, pinned=('P1', 'P2'), time_source=clock)
     assert w.scheduler.lock_table.try_acquire('H', ['a.py'])
     assert w.scheduler.lock_table.try_acquire('H2', ['b.py'])
     w.scheduler.get_tasks = AsyncMock(return_value=[
@@ -782,10 +777,11 @@ def _two_blocked_pins_world(tmp_path, clock: _Clock) -> ParkWorld:
 
 
 def _one_blocked_pin_world(
+    schedulers: Schedulers,
     tmp_path, clock: _Clock, *extra: dict, **config_overrides
 ) -> ParkWorld:
     """P1 waits on H's a; *extra* tasks join the task list."""
-    w = park_world(tmp_path, pinned=('P1',), time_source=clock, **config_overrides)
+    w = park_world(schedulers, tmp_path, pinned=('P1',), time_source=clock, **config_overrides)
     assert w.scheduler.lock_table.try_acquire('H', ['a.py'])
     w.scheduler.get_tasks = AsyncMock(return_value=[
         make_task('P1', 'medium', ['a.py']),
@@ -796,9 +792,9 @@ def _one_blocked_pin_world(
 
 
 @pytest.mark.asyncio
-async def test_pin_blocked_names_each_pins_blockers_on_transition(tmp_path):
+async def test_pin_blocked_names_each_pins_blockers_on_transition(schedulers: Schedulers, tmp_path):
     """The head's blockers are read BEFORE it reserves, so it never names itself."""
-    w = _two_blocked_pins_world(tmp_path, _Clock())
+    w = _two_blocked_pins_world(schedulers, tmp_path, _Clock())
 
     assert await w.scheduler.acquire_next() is None
 
@@ -821,9 +817,9 @@ async def test_pin_blocked_names_each_pins_blockers_on_transition(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pin_blocked_is_rate_limited_per_pin(tmp_path):
+async def test_pin_blocked_is_rate_limited_per_pin(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w = _two_blocked_pins_world(tmp_path, clock)
+    w = _two_blocked_pins_world(schedulers, tmp_path, clock)
     interval = w.scheduler.config.pin_blocked_emit_interval_secs
     assert await w.scheduler.acquire_next() is None
 
@@ -840,9 +836,9 @@ async def test_pin_blocked_is_rate_limited_per_pin(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pin_blocked_fires_again_after_a_dispatch(tmp_path):
+async def test_pin_blocked_fires_again_after_a_dispatch(schedulers: Schedulers, tmp_path):
     """A dispatch ends the blocked episode; the next block is a new transition."""
-    w = _one_blocked_pin_world(tmp_path, _Clock())
+    w = _one_blocked_pin_world(schedulers, tmp_path, _Clock())
     assert await w.scheduler.acquire_next() is None
     _drop(w, 'H')
     result = await w.scheduler.acquire_next()
@@ -863,9 +859,10 @@ async def test_pin_blocked_fires_again_after_a_dispatch(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_psi_held_tick_neither_emits_nor_resets_pin_blocked(tmp_path):
+async def test_a_psi_held_tick_neither_emits_nor_resets_pin_blocked(schedulers: Schedulers, tmp_path):
     """F dispatches on tick 1 so one task is in flight and the hold can engage."""
     w = _one_blocked_pin_world(
+        schedulers,
         tmp_path, _Clock(), make_task('F', 'low', ['f.py']),
         psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0),
     )
@@ -888,9 +885,9 @@ async def test_a_psi_held_tick_neither_emits_nor_resets_pin_blocked(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_shorter_reloaded_interval_applies_next_tick(tmp_path):
+async def test_a_shorter_reloaded_interval_applies_next_tick(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w = _one_blocked_pin_world(tmp_path, clock)
+    w = _one_blocked_pin_world(schedulers, tmp_path, clock)
     assert await w.scheduler.acquire_next() is None
 
     clock.now += 100
@@ -906,9 +903,9 @@ async def test_a_shorter_reloaded_interval_applies_next_tick(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_snapshot_lists_pin_reservations_apart_from_fairness_parks(tmp_path):
+async def test_snapshot_lists_pin_reservations_apart_from_fairness_parks(schedulers: Schedulers, tmp_path):
     state_path = tmp_path / 'scheduler_state.json'
-    w = _3659_world(tmp_path, state_snapshot_path=state_path)
+    w = _3659_world(schedulers, tmp_path, state_snapshot_path=state_path)
     assert await w.scheduler.acquire_next() is None
 
     snapshot = w.scheduler.get_state_snapshot()
@@ -923,3 +920,129 @@ async def test_snapshot_lists_pin_reservations_apart_from_fairness_parks(tmp_pat
     assert on_disk['pin_reservations'] == snapshot.to_json()['pin_reservations'], (
         'the tick-end snapshot write carries the same pin reservations'
     )
+
+
+# ---------------------------------------------------------------------------
+# Row 17 (task 9939) — inherited prerequisites compete for the one reservation
+# ---------------------------------------------------------------------------
+
+
+def _blocked_prerequisites_world(schedulers: Schedulers, tmp_path) -> ParkWorld:
+    """B (polish) pinned, with three unfinished prerequisites, each lock-blocked by a holder.
+
+    A1 (high) needs h1, A2 (medium) h2, A3 (low) h3; H1..H3 hold them.  In rank
+    order (score, then id) A1 is first.
+    """
+    w = park_world(schedulers, tmp_path, pinned=('B',))
+    for n in (1, 2, 3):
+        assert w.scheduler.lock_table.try_acquire(f'H{n}', [f'h{n}.py'])
+    b = make_task('B', 'polish', ['b.py'])
+    b['dependencies'] = ['A1', 'A2', 'A3']
+    w.scheduler.get_tasks = AsyncMock(return_value=[
+        *[make_task(f'H{n}', 'low', [f'h{n}.py'], status='in-progress') for n in (1, 2, 3)],
+        make_task('A1', 'high', ['h1.py']),
+        make_task('A2', 'medium', ['h2.py']),
+        make_task('A3', 'low', ['h3.py']),
+        b,
+    ])
+    return w
+
+
+@pytest.mark.asyncio
+async def test_row_17_inherited_prerequisites_share_one_bounded_reservation(schedulers: Schedulers, tmp_path):
+    w = _blocked_prerequisites_world(schedulers, tmp_path)
+    order = w.overrides.get_overrides(w.root)['B'].pin_order
+
+    assert await w.scheduler.acquire_next() is None
+
+    assert list(w.scheduler.get_state_snapshot().pin_reservations) == ['A1'], (
+        'one head, the first in rank order; the cap is unchanged'
+    )
+    assert [d['pin_order'] for d in event_data_for(w.store, 'reservation_installed', 'A1')] == [order]
+    heads = {
+        tid: [d['head'] for d in event_data_for(w.store, 'pin_blocked', tid)]
+        for tid in ('A1', 'A2', 'A3')
+    }
+    assert heads == {'A1': [True], 'A2': [False], 'A3': [False]}
+    assert all(
+        d['pin_order'] == order for tid in ('A1', 'A2', 'A3')
+        for d in event_data_for(w.store, 'pin_blocked', tid)
+    )
+
+    w.overrides.clear_override(w.root, 'B', 'pinned')
+    await w.scheduler.acquire_next()
+
+    assert event_data_for(w.store, 'reservation_expired', 'A1') == [
+        {'reason': 'unpinned', 'source': 'pin'},
+    ]
+    assert w.scheduler.lock_table.snapshot_pin_reservations() == {}
+
+
+def _two_blocked_prerequisites_world(schedulers: Schedulers, tmp_path) -> ParkWorld:
+    """B pinned, with two unfinished prerequisites A1 and A2 that share B's pin order, each lock-blocked by a holder."""
+    w = park_world(schedulers, tmp_path, pinned=('B',))
+    for n in (1, 2):
+        assert w.scheduler.lock_table.try_acquire(f'H{n}', [f'h{n}.py'])
+    _offer_prerequisites(w, a1='high', a2='medium')
+    return w
+
+
+def _offer_prerequisites(w: ParkWorld, *, a1: str, a2: str) -> None:
+    """Offer B's holders, B and its prerequisites A1 (tier *a1*) and A2 (tier *a2*)."""
+    b = make_task('B', 'polish', ['b.py'])
+    b['dependencies'] = ['A1', 'A2']
+    w.scheduler.get_tasks = AsyncMock(return_value=[
+        *[make_task(f'H{n}', 'low', [f'h{n}.py'], status='in-progress') for n in (1, 2)],
+        make_task('A1', a1, ['h1.py']),
+        make_task('A2', a2, ['h2.py']),
+        b,
+    ])
+
+
+@pytest.mark.asyncio
+async def test_the_head_stays_put_when_same_order_prerequisites_swap_score(schedulers: Schedulers, tmp_path):
+    """Inside one pin order the holder keeps the reservation: a score swap between ticks does not move the head.
+
+    A1 and A2 inherit B's pin order, so only score orders them.  Score is not
+    stable between ticks; were the head to follow it, A2 would displace A1
+    and every key A1's reservation had gathered would be lost.
+    """
+    w = _two_blocked_prerequisites_world(schedulers, tmp_path)
+    assert await w.scheduler.acquire_next() is None
+    assert list(w.scheduler.lock_table.snapshot_pin_reservations()) == ['A1'], (
+        'premise: A1 outscores A2, so A1 is the first head'
+    )
+
+    _offer_prerequisites(w, a1='medium', a2='high')
+    assert await w.scheduler.acquire_next() is None
+
+    assert list(w.scheduler.lock_table.snapshot_pin_reservations()) == ['A1'], (
+        'A2 now outscores A1, but A1 holds the reservation and shares its pin order'
+    )
+    assert event_data_for(w.store, 'reservation_expired', 'A1') == []
+    assert event_data_for(w.store, 'reservation_installed', 'A2') == []
+
+
+@pytest.mark.asyncio
+async def test_a_lower_order_prerequisite_still_displaces_a_sticky_head(schedulers: Schedulers, tmp_path):
+    """Stickiness holds only inside one pin order: a better pin order still takes the reservation."""
+    w = _two_blocked_prerequisites_world(schedulers, tmp_path)
+    assert await w.scheduler.acquire_next() is None
+    assert list(w.scheduler.lock_table.snapshot_pin_reservations()) == ['A1'], 'premise: A1 is the head'
+
+    assert w.scheduler.lock_table.try_acquire('H3', ['h3.py'])
+    p = make_task('P', 'low', ['h3.py'])
+    w.overrides.set_override(w.root, 'P', pinned=True, pin_order=0)
+    offered = w.scheduler.get_tasks
+    assert isinstance(offered, AsyncMock), 'premise: _offer_prerequisites installed the task list'
+    w.scheduler.get_tasks = AsyncMock(return_value=[
+        *offered.return_value,
+        make_task('H3', 'low', ['h3.py'], status='in-progress'),
+        p,
+    ])
+    assert await w.scheduler.acquire_next() is None
+
+    assert list(w.scheduler.lock_table.snapshot_pin_reservations()) == ['P']
+    assert event_data_for(w.store, 'reservation_expired', 'A1') == [
+        {'reason': 'pin_displaced', 'source': 'pin'},
+    ]

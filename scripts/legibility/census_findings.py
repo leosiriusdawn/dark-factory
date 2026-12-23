@@ -7,19 +7,15 @@ from __future__ import annotations
 
 import copy
 import enum
-import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-# Bound as codebook.py binds it: no module-level assignment precedes the
-# imports below, so they need no E402 suppression.
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-
-from legibility import check_census_report, codebook, finding_area, verdict
+import _checkout as _checkout
+from legibility import check_census_report, codebook, verdict
 from shared.finding_key import finding_key
+
+from shared import finding_area
 
 
 def has_identity(record: Mapping[str, Any]) -> bool:
@@ -327,7 +323,7 @@ def _unverified_lines(findings: Sequence[Mapping[str, Any]]) -> list[str]:
 def report_lines(record: Mapping[str, Any]) -> list[str]:
     """The report's ``## Findings`` section, rendered from the run record's
     ``findings`` rows (:meth:`FindingRow.to_record`) and ``area_map``
-    (``finding_area.AreaMap.to_record``)."""
+    (``shared.finding_area.AreaMap.to_record``)."""
     findings = record["findings"]
     notes = [*_area_map_lines(record["area_map"]), *_unverified_lines(findings)]
     lines = ["", "## Findings", "", *notes, *([""] if notes else [])]

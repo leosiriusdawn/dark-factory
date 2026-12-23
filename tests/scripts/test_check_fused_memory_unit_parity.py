@@ -11,6 +11,7 @@ mirroring the pattern in tests/scripts/test_orchestrator_watchdog.py::_load_watc
 
 import ast
 import importlib.util
+import os
 import pathlib
 import subprocess
 import sys
@@ -18,18 +19,30 @@ import types
 
 import pytest
 import systemd_unit_parity
+import yaml
 from setup_host_sections import (
     enabled_units,
+    install_recording_systemctl,
     run_section,
     slice_section,
+    stub_bin_dir,
     systemctl_calls,
     usage_error_checker,
     write_checker,
+    write_stub,
 )
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 CHECKER_PATH = REPO_ROOT / "scripts" / "check_fused_memory_unit_parity.py"
 TEMPLATE_PATH = REPO_ROOT / "scripts" / "fused-memory.service.template"
+
+# The checkout and uv every render-comparing run substitutes, passed explicitly
+# so that no result depends on where this suite runs or on the host's PATH.
+_FM_REPO_ROOT = "/home/leo/src/dark-factory"
+_FM_UV_PATH = "/home/leo/.local/bin/uv"
+_RENDER_FLAGS = ("--template", str(TEMPLATE_PATH), "--repo-root", _FM_REPO_ROOT, "--uv-path", _FM_UV_PATH)
 
 # The checker's own log tag, duplicated here only as a literal to strip from
 # captured output (see _untagged). That the CHECKER still spells it this way is
@@ -47,6 +60,22 @@ def _load_checker() -> types.ModuleType:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
     return mod
+
+
+@pytest.fixture(autouse=True)
+def _systemctl_is_a_recording_stub(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolve every `systemctl` in this module to the recording stub.
+
+    main(--fix) shells out to `systemctl --user daemon-reload` through PATH;
+    this keeps every test in the module off the host's real user manager and
+    records each call for systemctl_calls(tmp_path).
+    """
+    monkeypatch.setenv(
+        "PATH",
+        f"{install_recording_systemctl(tmp_path)}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +152,7 @@ Restart=on-failure
 RestartSec=5
 RestartSteps=4
 TimeoutStartSec=300
+KillMode=mixed
 TimeoutStopSec=90
 
 [Install]
@@ -296,6 +326,20 @@ def test_find_drift_detects_injected_timeout_stop_sec_divergence():
     assert "TimeoutStopSec=90" in drift
 
 
+def test_find_drift_detects_missing_kill_mode():
+    """An installed unit still on the default KillMode=control-group is drift (task 9493)."""
+    mod = _load_checker()
+    unit = _CLEAN_UNIT.replace("KillMode=mixed\n", "")
+    assert mod.find_drift(unit) == ["KillMode=mixed"]
+
+
+def test_find_drift_flags_a_control_group_kill_mode():
+    """An explicit KillMode=control-group is drift too: membership is exact."""
+    mod = _load_checker()
+    unit = _CLEAN_UNIT.replace("KillMode=mixed", "KillMode=control-group")
+    assert "KillMode=mixed" in mod.find_drift(unit)
+
+
 def test_parity_checker_subprocess_exit_1_on_divergent_timeout_stop_sec(
     tmp_path: pathlib.Path,
 ):
@@ -306,7 +350,7 @@ def test_parity_checker_subprocess_exit_1_on_divergent_timeout_stop_sec(
     """
     divergent = _write_unit(tmp_path, _DIVERGENT_TIMEOUT_STOP_SEC_UNIT, name="divergent.service")
     result = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--installed", str(divergent)],
+        [sys.executable, str(CHECKER_PATH), "--installed", str(divergent), *_RENDER_FLAGS],
         capture_output=True,
         text=True,
     )
@@ -336,6 +380,24 @@ def test_template_satisfies_required_directives():
     )
 
 
+def test_rendered_template_sets_no_predone_hook_variable():
+    mod = _load_checker()
+    directives = systemd_unit_parity.parse_unit_directives(_render_fused_unit())
+    assigned = [
+        name
+        for name, _ in systemd_unit_parity.environment_assignments(
+            directives, systemd_unit_parity.SERVICE_SECTION
+        )
+    ]
+
+    assert "MEM0_TELEMETRY" in assigned, "the rendered template's environment was not read"
+    hook_variables = [name for name in assigned if name.startswith(mod.PREDONE_HOOK_VARIABLE_PREFIX)]
+    assert hook_variables == [], (
+        "A project's pre-done hook belongs in its own "
+        "fused-memory.service.d/predone-hook-<project_id>.conf drop-in, not the template."
+    )
+
+
 # ---------------------------------------------------------------------------
 # fix_unit_text tests  (step-7 / step-8)
 # ---------------------------------------------------------------------------
@@ -356,12 +418,14 @@ WantedBy=default.target
 """
 
 
-def test_fix_unit_text_adds_missing_directive():
-    """fix_unit_text inserts Environment=MEM0_TELEMETRY=false into [Service]."""
+def test_fix_unit_text_adds_every_missing_required_directive():
+    """fix_unit_text appends each REQUIRED_SERVICE_DIRECTIVES entry [Service] lacks,
+    so a newly required directive is covered without a test of its own."""
     mod = _load_checker()
     fixed = mod.fix_unit_text(_DRIFTED_WITH_HOST_SPECIFIC)
-    sections = mod.parse_unit_sections(fixed)
-    assert "Environment=MEM0_TELEMETRY=false" in sections["Service"]
+    service = mod.parse_unit_sections(fixed)["Service"]
+    still_missing = [d for d in mod.REQUIRED_SERVICE_DIRECTIVES if d not in service]
+    assert still_missing == []
 
 
 def test_fix_unit_text_preserves_host_specific_line():
@@ -398,6 +462,7 @@ Restart=on-failure
 RestartSec=5
 RestartSteps=4
 TimeoutStartSec=300
+KillMode=mixed
 TimeoutStopSec=90
 
 [Install]
@@ -460,6 +525,14 @@ _GATE_LINE = (
 )
 _BARE_COMPOSE_UP_UNIT = _CLEAN_UNIT.replace(_GATE_LINE, _BARE_COMPOSE_UP_LINE)
 _GATE_PLUS_BARE_COMPOSE_UP_UNIT = _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{_BARE_COMPOSE_UP_LINE}")
+_EMBEDDER_UP_ARGS = "up -d --pull=never --no-deps embedder"
+_EMBEDDER_UP_LINE = (
+    "ExecStartPre=-/usr/bin/timeout 10 /usr/bin/docker compose "
+    f"-f /repo/fused-memory/docker/docker-compose.yml {_EMBEDDER_UP_ARGS}"
+)
+_COMPOSE_FILE = REPO_ROOT / "fused-memory" / "docker" / "docker-compose.yml"
+# The compose keys that make `up <service>` start another service too.
+_COMPOSE_DEPENDENCY_KEYS = ("depends_on", "links", "volumes_from")
 
 
 def test_find_drift_flags_a_unit_that_brings_the_stores_up_without_the_aof_gate():
@@ -477,16 +550,69 @@ def test_find_drift_flags_a_bare_compose_up_beside_the_gate():
     assert mod.find_drift(_GATE_PLUS_BARE_COMPOSE_UP_UNIT) == [mod.BARE_COMPOSE_UP_DRIFT]
 
 
+def test_find_drift_accepts_an_embedder_only_compose_up_beside_the_gate():
+    mod = _load_checker()
+
+    unit = _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{_EMBEDDER_UP_LINE}")
+
+    assert mod.find_drift(unit) == []
+
+
+@pytest.mark.parametrize(
+    "compose_up_args",
+    ["up -d", "up -d embedder falkordb", "up -d qdrant", "up -d --pull never embedder"],
+)
+def test_find_drift_flags_any_compose_up_beyond_the_ungated_services(compose_up_args: str):
+    mod = _load_checker()
+    compose_up_line = _EMBEDDER_UP_LINE.replace(_EMBEDDER_UP_ARGS, compose_up_args)
+    assert compose_up_line != _EMBEDDER_UP_LINE
+
+    unit = _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{compose_up_line}")
+
+    assert mod.find_drift(unit) == [mod.BARE_COMPOSE_UP_DRIFT]
+
+
+def test_compose_up_bypasses_aof_gate_reads_only_ungated_services():
+    mod = _load_checker()
+
+    assert mod.compose_up_bypasses_aof_gate(_EMBEDDER_UP_LINE) is False
+    assert mod.compose_up_bypasses_aof_gate(_BARE_COMPOSE_UP_LINE) is True
+    assert mod.compose_up_bypasses_aof_gate(_GATE_LINE) is False
+
+
+def test_every_ungated_compose_service_starts_alone():
+    mod = _load_checker()
+    services = yaml.safe_load(_COMPOSE_FILE.read_text(encoding="utf-8"))["services"]
+
+    for name in mod.UNGATED_COMPOSE_SERVICES:
+        service = services[name]
+        assert not set(_COMPOSE_DEPENDENCY_KEYS) & service.keys(), (name, service)
+        assert not str(service.get("network_mode", "")).startswith("service:"), (name, service)
+
+
+def test_main_names_the_flagged_compose_up_line_and_the_services_read_from_it(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    compose_up_line = _EMBEDDER_UP_LINE.replace(_EMBEDDER_UP_ARGS, "up -d --wait-timeout 30 embedder")
+    installed = _write_unit(tmp_path, _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{compose_up_line}"))
+
+    rc = mod.main(_render_argv(installed))
+
+    assert rc == 1
+    out = _untagged(capsys.readouterr().out)
+    assert f"  - {mod.BARE_COMPOSE_UP_DRIFT}\n      {compose_up_line}\n" in out
+    assert "      read as services: ['30', 'embedder']" in out
+
+
 def test_fix_never_synthesizes_the_aof_gate_and_reports_it_as_residual_drift(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     mod = _load_checker()
-    monkeypatch.setattr(mod, "daemon_reload", lambda: None)
     installed = _write_unit(tmp_path, _BARE_COMPOSE_UP_UNIT)
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     assert rc == 1
     assert installed.read_text(encoding="utf-8") == _BARE_COMPOSE_UP_UNIT
@@ -505,11 +631,21 @@ def _write_unit(tmp_path: pathlib.Path, content: str, name: str = "fused-memory.
     return p
 
 
+def _render_argv(installed: pathlib.Path, *extra: str, template: pathlib.Path = TEMPLATE_PATH) -> list[str]:
+    return [
+        "--installed", str(installed),
+        "--template", str(template),
+        "--repo-root", _FM_REPO_ROOT,
+        "--uv-path", _FM_UV_PATH,
+        *extra,
+    ]
+
+
 def test_main_returns_0_on_parity(tmp_path: pathlib.Path):
     """main() returns 0 when the installed unit has all required directives."""
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
-    rc = mod.main(["--installed", str(installed)])
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    rc = mod.main(_render_argv(installed))
     assert rc == 0
 
 
@@ -517,7 +653,7 @@ def test_main_returns_1_on_drift(tmp_path: pathlib.Path, capsys: pytest.CaptureF
     """main() returns 1 and prints missing directives when the unit has drift."""
     mod = _load_checker()
     installed = _write_unit(tmp_path, _MISSING_MEM0_UNIT)
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
     assert rc == 1
     captured = capsys.readouterr()
     assert "MEM0_TELEMETRY" in captured.out or "MEM0_TELEMETRY" in captured.err
@@ -527,15 +663,15 @@ def test_main_returns_2_when_installed_absent(tmp_path: pathlib.Path):
     """main() returns 2 when the installed unit file does not exist."""
     mod = _load_checker()
     missing = tmp_path / "nonexistent.service"
-    rc = mod.main(["--installed", str(missing)])
+    rc = mod.main(_render_argv(missing))
     assert rc == 2
 
 
 def test_main_fix_rewrites_file(tmp_path: pathlib.Path):
     """main(--fix) rewrites the installed unit to add missing directives."""
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
+    rc = mod.main(_render_argv(installed, "--fix"))
     # After --fix the unit must have parity
     fixed_text = installed.read_text(encoding="utf-8")
     sections = mod.parse_unit_sections(fixed_text)
@@ -543,18 +679,64 @@ def test_main_fix_rewrites_file(tmp_path: pathlib.Path):
     assert rc == 0
 
 
-def test_main_fix_calls_daemon_reload(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """main(--fix) on a drifted unit invokes daemon_reload()."""
+def test_main_fix_calls_daemon_reload(tmp_path: pathlib.Path):
+    """main(--fix) on a drifted unit issues exactly one `systemctl --user daemon-reload`.
+
+    Observed at the process boundary through this module's recording
+    `systemctl` stub, not by patching the checker.
+    """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
-    reload_calls: list[None] = []
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
+    mod.main(_render_argv(installed, "--fix"))
+    assert systemctl_calls(tmp_path) == [["--user", "daemon-reload"]]
 
-    def _fake_reload() -> None:
-        reload_calls.append(None)
 
-    monkeypatch.setattr(mod, "daemon_reload", _fake_reload)
-    mod.main(["--installed", str(installed), "--fix"])
-    assert len(reload_calls) == 1
+def test_main_fix_survives_a_failing_daemon_reload_with_tagged_warning(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    """A failing reload is reported, tagged line by line, and does not change the verdict.
+
+    The stub's multi-line stderr is foreign text the checker interpolates into
+    its warning, so every physical line of it must still carry the log tag.
+    """
+    mod = _load_checker()
+    write_stub(
+        stub_bin_dir(tmp_path),
+        "systemctl",
+        "printf 'first failure line\\nsecond failure line\\n' >&2\nexit 5\n",
+    )
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
+
+    rc = mod.main(_render_argv(installed, "--fix"))
+
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    err_lines = [line for line in err.splitlines() if line.strip()]
+    assert all(line.startswith(f"[{mod.LOG_TAG}]") for line in err_lines), err
+    assert any(
+        "[warn] systemctl --user daemon-reload failed (exit 5)" in line
+        for line in err_lines
+    ), err
+    assert any(line.endswith("second failure line") for line in err_lines), err
+
+
+def test_main_fix_is_silent_when_systemctl_is_absent(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With no `systemctl` on PATH, --fix still succeeds and says nothing about the reload."""
+    mod = _load_checker()
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
+
+    rc = mod.main(_render_argv(installed, "--fix"))
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "systemctl" not in captured.out + captured.err
 
 
 # ---------------------------------------------------------------------------
@@ -628,19 +810,20 @@ def test_a_dropin_over_a_clean_unit_is_not_parity(
     exactly the configuration that is not running.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     dropin = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
 
     # Precondition: the file layer genuinely has nothing to report, so the
     # exit 1 below can only be coming from the drop-in.
-    assert mod.find_drift(_CLEAN_UNIT) == []
+    assert mod.find_drift(installed.read_text(encoding="utf-8")) == []
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
     assert rc == 1, out
     assert "[override]" in out
+    assert "[render-" not in out
     assert str(dropin) in out
     # Checked against the UNTAGGED text: LOG_TAG is literally
     # "fused_memory_unit_parity", so a bare `"parity" not in out` can never
@@ -658,13 +841,13 @@ def test_every_applying_fm_dropin_is_named_by_path(
     fixing half the problem and re-running into the same red.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     first = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     second = _plant_fm_dropin(
         installed, "20-limits.conf", "[Service]\nTimeoutStartSec=60\n"
     )
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -686,10 +869,10 @@ def test_fm_dropin_report_is_worded_apart_from_drift(
     how to inspect the merged result.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
 
-    mod.main(["--installed", str(installed)])
+    mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -716,11 +899,11 @@ def test_fm_override_report_carries_the_log_tag_on_every_physical_line(
     than assumed to carry over from the drift path.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     _plant_fm_dropin(installed, "20-limits.conf", "[Service]\nTimeoutStartSec=60\n")
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     assert rc == 1, f"{captured.out}\n{captured.err}"
@@ -743,10 +926,10 @@ def test_a_non_conf_file_in_the_dropin_dir_is_not_an_override(
     rather than a bare "the directory exists" test.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     _plant_fm_dropin(installed, "override.conf.bak", _FM_DROPIN)
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -781,16 +964,16 @@ def test_fix_does_not_report_success_while_an_override_applies(
     report success, because what it wrote is not what would run.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
     _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
 
     # Precondition: WITHOUT the drop-in this exact input returns 0 — pinned by
     # ::test_main_fix_rewrites_file. So a 1 below is the drop-in's doing.
     assert "Environment=MEM0_TELEMETRY=false" in mod.find_drift(
-        _DRIFTED_WITH_HOST_SPECIFIC
+        installed.read_text(encoding="utf-8")
     )
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -814,11 +997,11 @@ def test_fix_on_a_clean_unit_with_an_override_still_returns_1(
     it — while the verdict is still not parity.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     before = installed.read_bytes()
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -844,17 +1027,250 @@ def test_fix_never_removes_a_dropin(
     the tempting wrong way to green the two tests above.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
     dropin = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     before = dropin.read_bytes()
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
     capsys.readouterr()
 
     assert rc == 1
     assert dropin.is_file()
     assert dropin.read_bytes() == before
     assert dropin.parent.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# Known drop-ins  (task 13021)
+# ---------------------------------------------------------------------------
+#
+# A project's pre-done hook is a host-local setting the PROJECT owns, so its
+# installer writes it into fused-memory.service.d/predone-hook-<project_id>.conf
+# rather than the committed template. The contract is spelled here as the
+# literals an installer writes, not through the checker's constants.
+
+_HOOK_DROPIN = "predone-hook-reify.conf"
+_HOOK_LINE = 'Environment="FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/reify/hook --task {id} --pre-done"'
+_HOOK_TEXT = f"[Service]\n{_HOOK_LINE}\n"
+
+
+def _classify(tmp_path: pathlib.Path, *dropins: tuple[str, str]):
+    """Plant *dropins* beside a clean unit and classify what find_dropins lists."""
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    for name, text in dropins:
+        _plant_fm_dropin(installed, name, text)
+    listed = systemd_unit_parity.find_dropins(installed.parent, installed.name)
+    return listed, mod.classify_dropins(listed)
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "variable"),
+    [
+        (_HOOK_DROPIN, _HOOK_TEXT, "FUSED_MEMORY_PREDONE_HOOK_REIFY"),
+        (
+            _HOOK_DROPIN,
+            "[Service]\nEnvironment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/reify/hook\n",
+            "FUSED_MEMORY_PREDONE_HOOK_REIFY",
+        ),
+        (
+            _HOOK_DROPIN,
+            f"# Installed by reify's deploy script.\n\n[Service]\n; the hook\n{_HOOK_LINE}\n\n",
+            "FUSED_MEMORY_PREDONE_HOOK_REIFY",
+        ),
+        (
+            "predone-hook-dark_factory.conf",
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_DARK_FACTORY=/opt/df/hook --task {id}"\n',
+            "FUSED_MEMORY_PREDONE_HOOK_DARK_FACTORY",
+        ),
+    ],
+    ids=["quoted", "unquoted", "comments-and-blanks", "multi-word-project-id"],
+)
+def test_a_project_hook_dropin_is_known(tmp_path: pathlib.Path, name, text, variable):
+    listed, classification = _classify(tmp_path, (name, text))
+
+    assert classification.unrecognised == ()
+    [known] = classification.known
+    assert known.path == listed[0]
+    assert variable in known.description
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        (_HOOK_DROPIN, f"[Service]\n{_HOOK_LINE}\nWatchdogSec=600\n"),
+        (_HOOK_DROPIN, '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_REIFY=a" "OTHER=b"\n'),
+        (
+            _HOOK_DROPIN,
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_REIFY=a" "FUSED_MEMORY_PREDONE_HOOK_REIFY=b"\n',
+        ),
+        (_HOOK_DROPIN, f"[Service]\n{_HOOK_LINE}\nEnvironment=OTHER=b\n"),
+        (_HOOK_DROPIN, f"[Service]\nEnvironment=\n{_HOOK_LINE}\n"),
+        (_HOOK_DROPIN, '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_OTHER=/opt/hook"\n'),
+        (_HOOK_DROPIN, "[Service]\nEnvironment=MEM0_TELEMETRY=true\n"),
+        (_HOOK_DROPIN, f"[Unit]\nDescription=x\n\n[Service]\n{_HOOK_LINE}\n"),
+        (_HOOK_DROPIN, ""),
+        ("override.conf", _HOOK_TEXT),
+        ("predone-hook-.conf", _HOOK_TEXT),
+        (
+            "predone-hook-my-project.conf",
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_MY-PROJECT=/opt/hook --task {id}"\n',
+        ),
+        (
+            "predone-hook-Reify.conf",
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/hook --task {id}"\n',
+        ),
+        (
+            _HOOK_DROPIN,
+            "[Service]\nEnvironment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/reify/hook --task {id}\n",
+        ),
+    ],
+    ids=[
+        "extra-service-directive",
+        "second-assignment-on-the-line",
+        "same-variable-twice-on-the-line",
+        "second-environment-line",
+        "empty-environment-reset-line",
+        "variable-not-matching-the-file-name",
+        "non-hook-variable",
+        "extra-unit-section",
+        "empty-file",
+        "hook-line-in-override-conf",
+        "empty-project-id",
+        "hyphenated-project-id",
+        "upper-case-project-id",
+        "unquoted-multi-word-hook",
+    ],
+)
+def test_anything_beyond_one_matching_hook_assignment_is_unrecognised(
+    tmp_path: pathlib.Path, name, text
+):
+    listed, classification = _classify(tmp_path, (name, text))
+
+    assert classification.known == ()
+    assert classification.unrecognised == tuple(listed)
+
+
+def test_a_hook_named_dropin_that_is_not_utf8_is_unrecognised(tmp_path: pathlib.Path):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    dropin = _plant_fm_dropin(installed, _HOOK_DROPIN, "")
+    dropin.write_bytes(b"[Service]\nEnvironment=FUSED_MEMORY_PREDONE_HOOK_REIFY=\xff\xfe\n")
+
+    classification = mod.classify_dropins([dropin])
+
+    assert classification.known == ()
+    assert classification.unrecognised == (dropin,)
+
+
+def test_a_mixed_list_splits_in_find_dropins_order(tmp_path: pathlib.Path):
+    listed, classification = _classify(
+        tmp_path,
+        (_HOOK_DROPIN, _HOOK_TEXT),
+        ("10-override.conf", _FM_DROPIN),
+    )
+    override, hook = listed
+
+    assert [known.path for known in classification.known] == [hook]
+    assert classification.unrecognised == (override,)
+
+
+def _main_output(capsys: pytest.CaptureFixture) -> str:
+    captured = capsys.readouterr()
+    return _untagged(captured.out + captured.err)
+
+
+def test_a_project_hook_dropin_alone_is_parity(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    [known_line] = [line for line in out.splitlines() if line.startswith("[known-dropin]")]
+    assert str(hook) in known_line
+    assert "FUSED_MEMORY_PREDONE_HOOK_REIFY" in known_line
+    assert "[ok]" in out
+    assert "[override]" not in out
+
+
+def test_a_hook_named_dropin_setting_more_is_an_override(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, f"{_HOOK_TEXT}WatchdogSec=600\n")
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert f"  {hook}" in out.splitlines()
+    assert "[override]" in out
+    assert "[known-dropin]" not in out
+
+
+_HOOK_CONTRACT_HEADING = "A project's pre-done hook (fused-memory drop-in)"
+
+
+def test_a_hook_named_override_points_at_the_hook_contract(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    override = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, f"{_HOOK_TEXT}WatchdogSec=600\n")
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    lines = out.splitlines()
+    assert lines[lines.index(f"  {override}") + 1] == f"  {hook}"
+    hint = lines[lines.index(f"  {hook}") + 1]
+    assert _HOOK_CONTRACT_HEADING in hint
+    assert "template" in hint
+    operations = (REPO_ROOT / "OPERATIONS.md").read_text(encoding="utf-8").splitlines()
+    assert f"### {_HOOK_CONTRACT_HEADING}" in operations
+
+
+def test_a_project_hook_beside_an_override_lists_only_the_override_as_a_finding(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+    override = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    lines = out.splitlines()
+    [known_line] = [line for line in lines if line.startswith("[known-dropin]")]
+    assert [line for line in lines if str(hook) in line] == [known_line]
+    assert any(line.startswith("[override] 1 drop-in(s) apply to") for line in lines), out
+    assert f"  {override}" in lines
+
+
+def test_fix_succeeds_when_the_only_dropin_is_a_project_hook(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
+    _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+
+    rc = mod.main(_render_argv(installed, "--fix"))
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    assert "[known-dropin]" in out
+    service = mod.parse_unit_sections(installed.read_text(encoding="utf-8"))["Service"]
+    assert [d for d in mod.REQUIRED_SERVICE_DIRECTIVES if d not in service] == []
 
 
 # ---------------------------------------------------------------------------
@@ -894,7 +1310,7 @@ def test_main_every_emitted_line_carries_the_log_tag(
     # Missing FIVE required directives — comfortably past one, so the report is
     # unambiguously multi-line and the continuation lines are exercised.
     installed = _write_unit(tmp_path, _MISSING_RESTART_DIRECTIVES_UNIT)
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
     captured = capsys.readouterr()
 
     assert rc == 1, f"{captured.out}\n{captured.err}"
@@ -935,7 +1351,6 @@ def test_log_tags_every_physical_line_of_a_multi_line_message(
 def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """main(--fix) returns 1 (not a false 0) when a host-specific prefix directive remains.
 
@@ -946,11 +1361,11 @@ def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
     return — instead of falsely signalling parity with exit 0.
     """
     mod = _load_checker()
-    monkeypatch.setattr(mod, "daemon_reload", lambda: None)
     installed = _write_unit(tmp_path, _MISSING_MEM0_UNIT)
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
     assert rc == 1
     combined = "".join(capsys.readouterr())
+    assert "--fix cannot synthesize" in combined, combined
     assert "ExecStartPre=" in combined, (
         "The residual, un-synthesizable directive must be named in the output."
     )
@@ -959,7 +1374,6 @@ def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
 def test_main_fix_appended_count_excludes_unsynthesizable_prefix(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """The '[fixed] Appended N' count reflects only the EXACT directives appended.
 
@@ -969,12 +1383,11 @@ def test_main_fix_appended_count_excludes_unsynthesizable_prefix(
     therefore be the exact-directive count, never the inflated len(drift).
     """
     mod = _load_checker()
-    monkeypatch.setattr(mod, "daemon_reload", lambda: None)
     full_drift = mod.find_drift(_MISSING_MEM0_UNIT)
     exact_only = mod.find_drift(_MISSING_MEM0_UNIT, required_prefixes=())
     assert len(full_drift) == len(exact_only) + len(mod.REQUIRED_SERVICE_DIRECTIVE_PREFIXES)
     installed = _write_unit(tmp_path, _MISSING_MEM0_UNIT)
-    mod.main(["--installed", str(installed), "--fix"])
+    mod.main(_render_argv(installed, "--fix"))
     out = capsys.readouterr().out
     assert f"Appended {len(exact_only)} directive" in out
     assert f"Appended {len(full_drift)} directive" not in out
@@ -995,9 +1408,9 @@ def test_parity_checker_callable_as_subprocess(tmp_path: pathlib.Path):
     - Clean unit  → exit 0
     - Drifted unit → exit 1 and prints the missing directive to stdout
     """
-    clean = _write_unit(tmp_path, _CLEAN_UNIT, name="clean.service")
+    clean = _write_unit(tmp_path, _render_fused_unit(), name="clean.service")
     result_clean = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--installed", str(clean)],
+        [sys.executable, str(CHECKER_PATH), "--installed", str(clean), *_RENDER_FLAGS],
         capture_output=True,
         text=True,
     )
@@ -1008,7 +1421,7 @@ def test_parity_checker_callable_as_subprocess(tmp_path: pathlib.Path):
 
     drifted = _write_unit(tmp_path, _MISSING_MEM0_UNIT, name="drifted.service")
     result_drifted = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--installed", str(drifted)],
+        [sys.executable, str(CHECKER_PATH), "--installed", str(drifted), *_RENDER_FLAGS],
         capture_output=True,
         text=True,
     )
@@ -1070,12 +1483,12 @@ def _gate_repo(
     """A tmp repo root holding the template and (optionally) the checker.
 
     The checker is copied from the real repo so the gate drives the real one;
-    only the TREE is fake. ``systemd_unit_parity.py`` is copied BESIDE it: the
-    checker imports ``find_dropins`` from that sibling by bare module name,
-    which resolves off ``sys.path[0]`` — the executed script's own directory —
-    so the sibling must be in the SAME fake ``scripts/`` dir or every gate test
-    dies at import with a ModuleNotFoundError that looks nothing like the
-    wiring under test. Same reason, same spelling, as
+    only the TREE is fake. ``systemd_unit_parity.py`` and
+    ``render_systemd_unit.py`` are copied BESIDE it: the checker imports both
+    by bare module name, which resolves off ``sys.path[0]`` — the executed
+    script's own directory — so each sibling must be in the SAME fake
+    ``scripts/`` dir or every gate test dies at import with a
+    ModuleNotFoundError that looks nothing like the wiring under test. Same reason, same spelling, as
     tests/scripts/test_check_orchestrator_unit_parity.py's installer harness.
     """
     repo = tmp_path / "repo"
@@ -1088,7 +1501,7 @@ def _gate_repo(
             repo,
             CHECKER_PATH.name,
             body=checker_body,
-            siblings=("systemd_unit_parity.py",),
+            siblings=("systemd_unit_parity.py", "render_systemd_unit.py"),
         )
     return repo
 
@@ -1107,11 +1520,13 @@ def _gate_unit_dir(
 def _run_gate(
     tmp_path: pathlib.Path, repo: pathlib.Path, unit_dir: pathlib.Path
 ) -> subprocess.CompletedProcess:
+    """Run the section-11 gate slice. UV_PATH is assigned in section 4 of the real script."""
     return run_section(
         tmp_path,
         slice_section(_GATE_START, _GATE_END),
         repo_root=repo,
         unit_dir=unit_dir,
+        env_extra={"UV_PATH": _GATE_UV_PATH},
     )
 
 
@@ -1123,7 +1538,7 @@ def _run_gate(
 # never emits.
 _USAGE_ERROR_CHECKER = usage_error_checker(
     CHECKER_PATH.name,
-    "[-h] [--installed INSTALLED] [--template TEMPLATE] [--fix]",
+    "[-h] [--installed INSTALLED] [--template TEMPLATE] [--repo-root REPO_ROOT] [--uv-path UV_PATH] [--fix]",
     "--installed",
 )
 
@@ -1147,8 +1562,6 @@ def test_gate_tag_appears_on_every_real_exit_path_and_neither_collision(
     stdout and stderr are MERGED throughout, because the [skip] line and the
     drift trailer go to stderr — which is also why the gate captures 2>&1.
     """
-    template = TEMPLATE_PATH.read_text(encoding="utf-8")
-
     def _merged(argv: list[str]) -> tuple[int, str]:
         result = subprocess.run(
             [sys.executable, *argv],
@@ -1158,20 +1571,20 @@ def test_gate_tag_appears_on_every_real_exit_path_and_neither_collision(
         return result.returncode, result.stdout + result.stderr
 
     # exit 0 — a unit that carries every required directive.
-    parity = _write_unit(tmp_path, template, name="parity.service")
-    rc, out = _merged([str(CHECKER_PATH), "--installed", str(parity)])
+    parity = _write_unit(tmp_path, _render_fused_unit(), name="parity.service")
+    rc, out = _merged([str(CHECKER_PATH), "--installed", str(parity), *_RENDER_FLAGS])
     assert rc == 0, out
     assert _REPORT_TAG in out, f"exit 0 emitted no tagged report:\n{out}"
 
     # exit 1 — a required directive removed.
     drifted = _write_unit(tmp_path, _MISSING_MEM0_UNIT, name="drifted.service")
-    rc, out = _merged([str(CHECKER_PATH), "--installed", str(drifted)])
+    rc, out = _merged([str(CHECKER_PATH), "--installed", str(drifted), *_RENDER_FLAGS])
     assert rc == 1, out
     assert _REPORT_TAG in out, f"exit 1 emitted no tagged report:\n{out}"
 
     # exit 2 — the installed unit is absent.
     rc, out = _merged(
-        [str(CHECKER_PATH), "--installed", str(tmp_path / "nonexistent.service")]
+        [str(CHECKER_PATH), "--installed", str(tmp_path / "nonexistent.service"), *_RENDER_FLAGS]
     )
     assert rc == 2, out
     assert _REPORT_TAG in out, f"exit 2 emitted no tagged report:\n{out}"
@@ -1207,9 +1620,7 @@ def test_gate_missing_checker_does_not_read_as_not_installed(
     at all.
     """
     repo = _gate_repo(tmp_path, with_checker=False)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
 
     result = _run_gate(tmp_path, repo, unit_dir)
 
@@ -1234,9 +1645,7 @@ def test_gate_usage_error_does_not_read_as_not_installed(tmp_path: pathlib.Path)
     The marker, not the exit code, is what makes a status believable.
     """
     repo = _gate_repo(tmp_path, checker_body=_USAGE_ERROR_CHECKER)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
 
     result = _run_gate(tmp_path, repo, unit_dir)
 
@@ -1267,9 +1676,7 @@ def test_gate_untagged_report_is_not_believed(tmp_path: pathlib.Path):
     produced it. The old marker alternation believed exactly this stub.
     """
     repo = _gate_repo(tmp_path, checker_body=_UNTAGGED_OK_CHECKER)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
 
     result = _run_gate(tmp_path, repo, unit_dir)
 
@@ -1288,9 +1695,7 @@ def test_gate_reports_parity_when_the_installed_unit_matches(
 ):
     """Happy path — the fix must not degenerate into 'always report failure'."""
     repo = _gate_repo(tmp_path)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
 
     result = _run_gate(tmp_path, repo, unit_dir)
 
@@ -1351,9 +1756,7 @@ def test_gate_reports_an_override_as_needing_manual_removal(
     `OK ... parity with template`.
     """
     repo = _gate_repo(tmp_path)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
     dropin_dir = unit_dir / "fused-memory.service.d"
     dropin_dir.mkdir(parents=True, exist_ok=True)
     (dropin_dir / "10-override.conf").write_text(_FM_DROPIN, encoding="utf-8")
@@ -1419,6 +1822,69 @@ def test_gate_still_names_fix_for_plain_directive_drift(tmp_path: pathlib.Path):
     assert "--fix" in result.stdout, result.stdout
 
 
+# The uv the gate tests render with: deliberately not on any PATH, so only a
+# checker handed $UV_PATH can render the same ExecStart= the installer wrote.
+_GATE_UV_PATH = "/srv/fake/uv"
+
+
+def test_gate_hands_the_checker_the_repo_root_and_uv_section_4_rendered_with(
+    tmp_path: pathlib.Path,
+):
+    """END-TO-END: what section 4 installs, section 11 reports at parity.
+
+    Both halves can fail. The uv is on no PATH. The repo is reached through a
+    symlink, which setup-host.sh's `cd ... && pwd` keeps: section 4 renders the
+    link path, while the checker's own --repo-root default resolves its
+    __file__ to the real one, so only a checker handed $REPO_ROOT matches.
+    """
+    repo = tmp_path / "repo-link"
+    repo.symlink_to(_section_4_repo(tmp_path), target_is_directory=True)
+    unit_dir = _gate_unit_dir(tmp_path)
+    rendered = run_section(
+        tmp_path,
+        slice_section(_RENDER_START, _RENDER_END, end_after=_RENDER_END_AFTER),
+        repo_root=repo,
+        unit_dir=unit_dir,
+        env_extra={"UV_PATH": _GATE_UV_PATH},
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    write_checker(repo, CHECKER_PATH.name, siblings=("systemd_unit_parity.py", "render_systemd_unit.py"))
+
+    result = run_section(
+        tmp_path,
+        slice_section(_GATE_START, _GATE_END),
+        repo_root=repo,
+        unit_dir=unit_dir,
+        env_extra={"UV_PATH": _GATE_UV_PATH},
+    )
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "OK " in result.stdout, result.stdout
+    assert "parity with template" in result.stdout, result.stdout
+
+
+def test_gate_reports_a_render_difference_as_beyond_fix(tmp_path: pathlib.Path):
+    repo = _gate_repo(tmp_path)
+    rendered = _render_fused_unit(str(repo), _GATE_UV_PATH)
+    embedder_line = _RENDERED_EMBEDDER_UP_LINE.replace(_FM_REPO_ROOT, str(repo))
+    unit_dir = _gate_unit_dir(tmp_path, content=_without_line(rendered, embedder_line))
+
+    result = run_section(
+        tmp_path,
+        slice_section(_GATE_START, _GATE_END),
+        repo_root=repo,
+        unit_dir=unit_dir,
+        env_extra={"UV_PATH": _GATE_UV_PATH},
+    )
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "[render-missing]" in result.stdout, result.stdout
+    assert embedder_line.partition("=")[2] in result.stdout, result.stdout
+    warn_lines = [line for line in result.stdout.splitlines() if line.startswith("WARN ")]
+    assert any("render difference" in line and "--fix CANNOT" in line for line in warn_lines), warn_lines
+    assert "OK " not in result.stdout, result.stdout
+
+
 # ---------------------------------------------------------------------------
 # ACCEPTANCE 3 — the checker, INCLUDING --fix, cannot undo the preservation
 # (step-7)
@@ -1467,19 +1933,25 @@ _MULTI_ROOTS = ",".join(
     )
 )
 
-_FM_REPO_ROOT = "/home/leo/src/dark-factory"
-_FM_UV_PATH = "/home/leo/.local/bin/uv"
 
 
-def _render_fused_unit(repo_root: str = _FM_REPO_ROOT) -> str:
+def _render_fused_unit(repo_root: str = _FM_REPO_ROOT, uv_path: str = _FM_UV_PATH) -> str:
     """The committed template rendered — through the REAL renderer's substitution."""
     import render_systemd_unit
 
     return render_systemd_unit.render_template(
         TEMPLATE_PATH.read_text(encoding="utf-8"),
         repo_root=repo_root,
-        uv_path=_FM_UV_PATH,
+        uv_path=uv_path,
     )
+
+
+def _drifted_rendered_unit() -> str:
+    """A correctly-configured host's unit missing required directives --fix can append."""
+    text = _multi_root_unit()
+    for line in ("Environment=MEM0_TELEMETRY=false", "KillMode=mixed", "TimeoutStopSec=90"):
+        text = _without_line(text, line)
+    return text
 
 
 def _multi_root_unit(repo_root: str = _FM_REPO_ROOT) -> str:
@@ -1514,14 +1986,12 @@ def test_checker_and_fix_leave_a_multi_root_unit_untouched(
     installed = _write_unit(tmp_path, _multi_root_unit())
     before = installed.read_bytes()
 
-    assert mod.main(["--installed", str(installed), "--template", str(TEMPLATE_PATH)]) == 0
+    assert mod.main(_render_argv(installed)) == 0
     out = capsys.readouterr().out
     assert "[ok]" in out and "parity" in out, out
 
     assert (
-        mod.main(
-            ["--installed", str(installed), "--template", str(TEMPLATE_PATH), "--fix"]
-        )
+        mod.main(_render_argv(installed, "--fix"))
         == 0
     )
     capsys.readouterr()
@@ -1533,6 +2003,352 @@ def test_checker_and_fix_leave_a_multi_root_unit_untouched(
     assert _MULTI_ROOTS in after, "--fix dropped this host's extra project roots"
     assert installed.read_bytes() == before, "--fix rewrote a unit that was at parity"
     assert mod.find_drift(after) == [], mod.find_drift(after)
+
+
+# ---------------------------------------------------------------------------
+# find_render_drift: the installed unit against a fresh preserving render
+# ---------------------------------------------------------------------------
+
+_RENDERED_EMBEDDER_UP_LINE = (
+    "ExecStartPre=-/usr/bin/timeout 10 /usr/bin/docker compose "
+    f"-f {_FM_REPO_ROOT}/fused-memory/docker/docker-compose.yml {_EMBEDDER_UP_ARGS}"
+)
+_REIFY_HOOK_LINE = 'Environment="FUSED_MEMORY_PREDONE_HOOK_REIFY=/x --task {id}"'
+
+
+def _render_drift(installed_text: str, *, template_text: str | None = None, repo_root: str = _FM_REPO_ROOT):
+    return _load_checker().find_render_drift(
+        installed_text,
+        TEMPLATE_PATH.read_text(encoding="utf-8") if template_text is None else template_text,
+        repo_root=repo_root,
+        uv_path=_FM_UV_PATH,
+    )
+
+
+def _without_line(text: str, line: str) -> str:
+    lines = text.splitlines(keepends=True)
+    assert f"{line}\n" in lines, f"fixture anchor {line!r} not found"
+    lines.remove(f"{line}\n")
+    return "".join(lines)
+
+
+def _with_service_line(text: str, line: str) -> str:
+    anchor = "[Service]\n"
+    assert anchor in text
+    return text.replace(anchor, f"{anchor}{line}\n", 1)
+
+
+def test_a_freshly_rendered_unit_has_no_render_drift():
+    difference = _render_drift(_render_fused_unit())
+
+    assert (difference.missing, difference.extra) == ((), ())
+
+
+def test_host_local_project_roots_are_preserved_by_the_render_not_reported():
+    difference = _render_drift(_multi_root_unit())
+
+    assert (difference.missing, difference.extra) == ((), ())
+
+
+def test_a_quoted_spelling_of_the_preserved_roots_is_no_render_drift():
+    """systemd reads the quoted line as the same assignment, so the render must too."""
+    unquoted = f"Environment={_PRESERVED_NAME}={_MULTI_ROOTS}"
+    installed = _multi_root_unit().replace(unquoted, f'Environment="{_PRESERVED_NAME}={_MULTI_ROOTS}"')
+    assert installed != _multi_root_unit()
+
+    difference = _render_drift(installed)
+
+    assert (difference.missing, difference.extra) == ((), ())
+
+
+def test_a_unit_without_the_embedder_start_line_reports_exactly_that_line_missing():
+    """The 2026-12-06 shape: required keys all present, task 6797's embedder line absent."""
+    installed = _without_line(_render_fused_unit(), _RENDERED_EMBEDDER_UP_LINE)
+
+    difference = _render_drift(installed)
+
+    assert difference.missing == (
+        systemd_unit_parity.UnitDirective("Service", "ExecStartPre", _RENDERED_EMBEDDER_UP_LINE.partition("=")[2]),
+    )
+    assert difference.extra == ()
+
+
+def test_a_host_only_environment_line_in_the_unit_file_is_extra():
+    installed = _with_service_line(_render_fused_unit(), _REIFY_HOOK_LINE)
+
+    difference = _render_drift(installed)
+
+    assert difference.missing == ()
+    assert difference.extra == (
+        systemd_unit_parity.UnitDirective("Service", "Environment", _REIFY_HOOK_LINE.partition("=")[2]),
+    )
+
+
+def test_the_render_substitutes_the_repo_root_it_is_given():
+    installed = _render_fused_unit("/elsewhere")
+
+    difference = _render_drift(installed, repo_root=_FM_REPO_ROOT)
+
+    working_directory = [
+        (directive.value, side)
+        for side, directives in (("missing", difference.missing), ("extra", difference.extra))
+        for directive in directives
+        if directive.key == "WorkingDirectory"
+    ]
+    assert working_directory == [(_FM_REPO_ROOT, "missing"), ("/elsewhere", "extra")]
+
+
+def test_a_render_the_renderer_refuses_raises_naming_the_preserved_variable():
+    template = TEMPLATE_PATH.read_text(encoding="utf-8")
+    template_without_roots = _without_line(template, f"Environment={_PRESERVED_NAME}=__REPO_ROOT__")
+
+    with pytest.raises(ValueError, match=_PRESERVED_NAME):
+        _render_drift(_multi_root_unit(), template_text=template_without_roots)
+
+
+# ---------------------------------------------------------------------------
+# main(): the render comparison's report, verdict and --fix boundary
+# ---------------------------------------------------------------------------
+
+_RENDER_BLOCKS = ("[render-missing]", "[render-extra]", "[render-unverified]")
+
+
+def _block_entries(out: str, tag: str) -> list[str]:
+    """The `  [Section] Key=Value` entries under *tag*'s header in untagged *out*."""
+    lines = out.splitlines()
+    headers = [index for index, line in enumerate(lines) if line.startswith(f"{tag} ")]
+    if not headers:
+        return []
+    entries: list[str] = []
+    for line in lines[headers[0] + 1:]:
+        if not line.startswith("  ["):
+            break
+        entries.append(line.strip())
+    return entries
+
+
+def _entry(directive: "systemd_unit_parity.UnitDirective") -> str:
+    return f"[{directive.section}] {directive.key}={directive.value}"
+
+
+def _logical_directive_lines(text: str) -> list[tuple["systemd_unit_parity.UnitDirective", range]]:
+    """Each directive of *text* with the physical line indices it spans, continuations included."""
+    lines = text.splitlines(keepends=True)
+    found = []
+    section = None
+    start = 0
+    while start < len(lines):
+        end = start
+        while lines[end].rstrip().endswith("\\") and end + 1 < len(lines):
+            end += 1
+        head = lines[start].strip()
+        if head.startswith("[") and head.endswith("]"):
+            section = head[1:-1]
+        elif section is not None:
+            group = "".join(lines[start:end + 1])
+            parsed = systemd_unit_parity.parse_unit_directives(f"[{section}]\n{group}")
+            for key, values in parsed.get(section, {}).items():
+                for value in values:
+                    found.append((systemd_unit_parity.UnitDirective(section, key, value), range(start, end + 1)))
+        start = end + 1
+    return found
+
+
+def _without_directive(text: str, directive: "systemd_unit_parity.UnitDirective") -> str:
+    spans = [span for found, span in _logical_directive_lines(text) if found == directive]
+    assert len(spans) == 1, f"{directive} spans {spans}"
+    lines = text.splitlines(keepends=True)
+    return "".join(line for index, line in enumerate(lines) if index not in spans[0])
+
+
+_RENDERED_DIRECTIVES = [
+    systemd_unit_parity.UnitDirective(section, key, value)
+    for section, keys in systemd_unit_parity.parse_unit_directives(_render_fused_unit()).items()
+    for key, values in keys.items()
+    for value in values
+]
+
+
+def test_every_rendered_directive_is_found_on_its_own_lines():
+    assert [found for found, _ in _logical_directive_lines(_render_fused_unit())] == _RENDERED_DIRECTIVES
+
+
+@pytest.mark.parametrize(
+    "directive", _RENDERED_DIRECTIVES, ids=lambda d: f"{d.section}-{d.key}-{d.value[:40]}"
+)
+def test_a_unit_missing_any_rendered_directive_is_reported_render_missing(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture, directive
+):
+    """The user-observable signal: no directive of the template can go missing unseen."""
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _without_directive(_render_fused_unit(), directive))
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert _entry(directive) in _block_entries(out, "[render-missing]"), out
+
+
+def test_a_freshly_rendered_unit_is_parity_with_no_render_block(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    assert "[ok]" in out
+    assert "[render-" not in out
+
+
+def test_a_host_only_line_in_the_unit_file_is_render_extra_not_drift(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _with_service_line(_render_fused_unit(), "Environment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/x"))
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert "[Service] Environment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/x" in _block_entries(out, "[render-extra]"), out
+    assert "[drift]" not in out
+
+
+def test_fix_never_applies_a_render_difference(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _without_line(_render_fused_unit(), _RENDERED_EMBEDDER_UP_LINE))
+    before = installed.read_bytes()
+
+    rc = mod.main(_render_argv(installed, "--fix"))
+
+    out = _main_output(capsys)
+    assert installed.read_bytes() == before, "--fix wrote a render difference into the unit"
+    assert systemctl_calls(tmp_path) == []
+    assert rc == 1, out
+    assert f"[Service] {_RENDERED_EMBEDDER_UP_LINE}" in _block_entries(out, "[render-missing]"), out
+
+
+def test_the_comparison_runs_on_the_text_fix_wrote(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _without_line(_render_fused_unit(), "Environment=MEM0_TELEMETRY=false"))
+
+    rc = mod.main(_render_argv(installed, "--fix"))
+
+    out = _main_output(capsys)
+    assert "Environment=MEM0_TELEMETRY=false" in installed.read_text(encoding="utf-8")
+    assert rc == 0, out
+    assert "[render-" not in out
+
+
+def test_a_missing_template_is_render_unverified_naming_its_path(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    template = tmp_path / "no-such.template"
+
+    rc = mod.main(_render_argv(installed, template=template))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    [unverified] = [line for line in out.splitlines() if line.startswith("[render-unverified]")]
+    assert str(template) in unverified
+    assert "[ok]" not in out
+
+
+def test_no_uv_on_path_and_no_uv_path_is_render_unverified_naming_the_flag(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    monkeypatch.setenv("PATH", str(install_recording_systemctl(tmp_path)))
+
+    rc = mod.main(
+        ["--installed", str(installed), "--template", str(TEMPLATE_PATH), "--repo-root", _FM_REPO_ROOT]
+    )
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    [unverified] = [line for line in out.splitlines() if line.startswith("[render-unverified]")]
+    assert "--uv-path" in unverified
+
+
+def test_a_render_the_renderer_refuses_is_render_unverified_with_its_reason(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _multi_root_unit())
+    template = tmp_path / "fused-memory.service.template"
+    template.write_text(
+        _without_line(TEMPLATE_PATH.read_text(encoding="utf-8"), f"Environment={_PRESERVED_NAME}=__REPO_ROOT__"),
+        encoding="utf-8",
+    )
+
+    rc = mod.main(_render_argv(installed, template=template))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    unverified = "\n".join(line for line in out.splitlines() if line.startswith("[render-unverified]"))
+    assert _PRESERVED_NAME in unverified, out
+
+
+def test_the_cutover_hold_dropin_is_still_an_override_and_no_render_difference(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    hold = _plant_fm_dropin(
+        installed,
+        "fused-memory-cutover-hold.conf",
+        (REPO_ROOT / "scripts" / "fused-memory-cutover-hold.conf").read_text(encoding="utf-8"),
+    )
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert "[override]" in out
+    assert f"  {hold}" in out.splitlines()
+    assert "[render-" not in out
+
+
+def test_a_project_hook_dropin_over_a_rendered_unit_is_parity(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    assert "[known-dropin]" in out
+    assert "[render-" not in out
+
+
+def test_every_line_of_a_report_with_both_render_blocks_is_tagged(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    unit = _without_line(_render_fused_unit(), _RENDERED_EMBEDDER_UP_LINE)
+    installed = _write_unit(tmp_path, _with_service_line(unit, _REIFY_HOOK_LINE))
+
+    rc = mod.main(_render_argv(installed))
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "[render-missing]" in captured.out and "[render-extra]" in captured.out, captured.out
+    for line in (captured.out + captured.err).splitlines():
+        assert line.startswith(f"[{LOG_TAG}]"), line
 
 
 def test_required_environment_directives_are_the_policy_projection():

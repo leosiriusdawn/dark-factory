@@ -1,36 +1,48 @@
 """Tests for configuration loading."""
 
+import json
 import logging
 import os
+import subprocess
+import sys
 import warnings
-from importlib import resources as pkg_resources
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import shared.task_priorities as task_priorities
 import yaml
+from _packaged_defaults import load_packaged_defaults
+from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 from shared.project_id import project_id_for_root
+from shared.task_priorities import PINNED, PRIORITY_TIERS
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import (
     DEFAULT_TIER,
-    PRIORITY_TIERS,
+    PRIORITY_RANK,
     RELOADABLE_FIELDS,
+    TIER_BASE,
     BackendsConfig,
     BudgetsConfig,
     ConfigRequiredError,
+    ConfigYamlLoadError,
     CpuPriorityConfig,
     EffortConfig,
     JobserverConfig,
+    LandedOutboxConfig,
     LaneCommand,
     ModelsConfig,
     ModuleConfig,
     OrchestratorConfig,
     PriceEntry,
     SccacheConfig,
+    TaskMetaGcConfig,
     TimeoutsConfig,
     TurnsConfig,
+    VerifyRunnerConfig,
     _deep_merge,
     _discover_module_configs,
     apply_reload,
@@ -40,13 +52,9 @@ from orchestrator.config import (
     load_config,
     project_review_config,
 )
+from orchestrator.offline_lane_names import LEGACY_COMMANDS
 
-
-def _load_package_defaults() -> dict:
-    """Read the shipped defaults.yaml so tests stay in sync automatically."""
-    defaults_file = pkg_resources.files('orchestrator') / 'defaults.yaml'
-    return yaml.safe_load(defaults_file.read_text())
-
+pytestmark = pytest.mark.medium
 
 # Shared diagnostic phrase used by both lock_depth boundary tests.
 # Hoisted to module scope so both the positive and negative tests reference one
@@ -102,7 +110,7 @@ class TestDefaults:
     def test_default_values(self):
         """Package defaults.yaml is loaded via settings_customise_sources."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         # Values from package defaults.yaml (not Pydantic field defaults)
         assert config.max_concurrent_tasks == defaults['max_concurrent_tasks']
         assert config.max_per_module == defaults['max_per_module']
@@ -305,6 +313,24 @@ class TestDefaults:
         assert config.dashboard_restart_script == 'scripts/restart-dashboard.sh'
 
     @pytest.mark.usefixtures("code_default_config")
+    def test_the_remote_green_cross_check_is_opt_in(self):
+        """verify_cross_check_remote_green defaults to False (task 5291)."""
+        assert OrchestratorConfig().verify_cross_check_remote_green is False
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_enabling_a_runner_does_not_turn_the_cross_check_on(self):
+        """A config with a live remote runner that does not name the knob runs no cross-check."""
+        config = OrchestratorConfig(verify_runners=[VerifyRunnerConfig(
+            name='laptop', ssh_host='laptop.local', git_remote='laptop-remote',
+            df_checkout_path='/home/laptop/dark-factory', enabled=True,
+        )])
+        assert config.enabled_verify_runners
+        assert config.verify_cross_check_remote_green is False
+
+    def test_the_remote_green_cross_check_stays_hot_reloadable(self):
+        assert 'verify_cross_check_remote_green' in RELOADABLE_FIELDS
+
+    @pytest.mark.usefixtures("code_default_config")
     def test_orchestrator_restart_defaults(self):
         """Bare OrchestratorConfig() exposes orchestrator_restart_* defaults.
 
@@ -415,10 +441,16 @@ class TestDefaults:
         assert config.timeouts.startup_grace_secs == 120.0
 
     @pytest.mark.usefixtures("code_default_config")
+    def test_server_error_startup_grace_secs_default_is_900(self):
+        """The C5 pre-turn-1 bound for a run whose transcript proves startup completed."""
+        config = OrchestratorConfig()
+        assert config.timeouts.server_error_startup_grace_secs == 900.0
+
+    @pytest.mark.usefixtures("code_default_config")
     def test_verify_cold_command_timeout_secs_from_defaults_yaml(self):
         """verify_cold_command_timeout_secs is loaded from defaults.yaml (expected 5400)."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.verify_cold_command_timeout_secs == defaults['verify_cold_command_timeout_secs']
         assert config.verify_cold_command_timeout_secs == 5400
 
@@ -445,7 +477,7 @@ class TestDefaults:
         gate makes a timeout a queue-stalling block.
         """
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.merge_verify_cold_command_timeout_secs == defaults['merge_verify_cold_command_timeout_secs']
         assert config.merge_verify_cold_command_timeout_secs == 7200
 
@@ -530,16 +562,37 @@ class TestDefaults:
         max_consecutive_merge_thrash follow the same pattern.
         """
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.max_failure_signature_repeat == defaults['max_failure_signature_repeat']
 
 
 class TestYamlLoading:
-    def test_load_config_raises_when_explicit_path_nonexistent(self, tmp_path: Path):
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_raises_when_explicit_path_nonexistent(
+        self, tmp_path: Path, path_type: type,
+    ):
         """Explicit --config pointing at a missing file raises ConfigRequiredError."""
-        nonexistent = tmp_path / 'nonexistent.yaml'
         with pytest.raises(ConfigRequiredError, match='Config file not found'):
-            load_config(nonexistent)
+            load_config(path_type(tmp_path / 'nonexistent.yaml'))
+
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_loads_explicit_path(self, tmp_path: Path, path_type: type):
+        cfg = tmp_path / 'config.yaml'
+        cfg.write_text(yaml.dump({'max_concurrent_tasks': 7}))
+        config = load_config(path_type(cfg))
+        assert config.max_concurrent_tasks == 7
+
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_raises_when_explicit_path_is_directory(
+        self, tmp_path: Path, path_type: type,
+    ):
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config(path_type(tmp_path))
+
+    def test_load_config_raises_when_explicit_path_is_empty_str(self):
+        """'' would otherwise resolve to cwd, which load_config never discovers from."""
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config('')
 
     def test_load_config_uses_orch_config_path_env_var(self, tmp_path: Path, monkeypatch):
         """ORCH_CONFIG_PATH alone (no --config flag) loads the right config."""
@@ -668,6 +721,96 @@ class TestModuleConfigDiscovery:
         assert 'backend' in config._module_configs
         assert config._module_configs['backend'].test_command == 'cargo test'
         assert config._module_configs['backend'].max_per_module == 2
+
+    @staticmethod
+    def _beside_a_valid_module(tmp_path: Path) -> Path:
+        ok = tmp_path / 'ok'
+        ok.mkdir()
+        (ok / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest'}))
+        bad = tmp_path / 'bad'
+        bad.mkdir()
+        return bad / 'orchestrator.yaml'
+
+    @pytest.mark.parametrize(
+        'content',
+        [b'test_command: [unclosed\n', b'test_command: \xff\n'],
+        ids=['syntax-error', 'non-utf8'],
+    )
+    def test_discover_raises_naming_path_and_parse_error_for_malformed_yaml(
+        self, tmp_path: Path, content: bytes,
+    ):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        bad_yaml.write_bytes(content)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert str(bad_yaml) in str(excinfo.value)
+        assert isinstance(excinfo.value.__cause__, yaml.YAMLError)
+        assert str(excinfo.value.__cause__) in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ('content', 'type_name'),
+        [('- test_command\n', 'list'), ('just a string\n', 'str')],
+        ids=['list', 'str'],
+    )
+    def test_discover_raises_for_non_mapping_top_level(
+        self, tmp_path: Path, content: str, type_name: str,
+    ):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        bad_yaml.write_text(content)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert str(bad_yaml) in str(excinfo.value)
+        assert type_name in excinfo.value.reason
+
+    def test_discover_raises_for_unreadable_yaml(self, tmp_path: Path):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        os.symlink(tmp_path / 'missing-target.yaml', bad_yaml)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert isinstance(excinfo.value.__cause__, OSError)
+
+    def test_load_config_refuses_a_malformed_module_yaml(self, tmp_path: Path):
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump({'project_root': str(tmp_path)}))
+        backend = tmp_path / 'backend'
+        backend.mkdir()
+        (backend / 'orchestrator.yaml').write_text('test_command: [unclosed\n')
+        with pytest.raises(ConfigYamlLoadError):
+            load_config(config_path)
+
+    @pytest.mark.parametrize(
+        ('content', 'unrecognised_keys'),
+        [
+            ('', ()),
+            (yaml.dump({'models': {'architect': 'sonnet'}, 'tset_command': 'pytest'}), ('models', 'tset_command')),
+            ('on: push\nfoo: bar\n', ('foo',)),
+        ],
+        ids=['empty', 'only-unrecognised-keys', 'mixed-type-keys'],
+    )
+    def test_discover_warns_when_module_yaml_sets_no_overridable_field(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        content: str,
+        unrecognised_keys: tuple[str, ...],
+    ):
+        mod = tmp_path / 'mod'
+        mod.mkdir()
+        (mod / 'orchestrator.yaml').write_text(content)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+            configs = _discover_module_configs(tmp_path)
+        assert 'mod' not in configs
+        yaml_path = str(mod / 'orchestrator.yaml')
+        warnings_for_file = [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING and yaml_path in r.getMessage()
+        ]
+        assert warnings_for_file, f'no WARNING names {yaml_path}; got {[r.getMessage() for r in caplog.records]}'
+        for key in unrecognised_keys:
+            assert any(key in msg for msg in warnings_for_file), f'{key!r} not named in {warnings_for_file}'
 
     def test_discover_finds_nested_orchestrator_yaml_at_depth_2(self, tmp_path: Path):
         """_discover_module_configs finds orchestrator.yaml at depth >= 2."""
@@ -1033,7 +1176,19 @@ class TestLayeredConfig:
         assert config.max_concurrent_tasks == 8
         # Preserved from package defaults
         assert config.models.architect == 'opus'
-        assert config.effort.architect == 'max'
+        assert config.effort.architect == 'xhigh'
+        assert config.max_turns.architect == 180
+
+    @pytest.mark.parametrize('role', ['implementer', 'debugger', 'merger', 'deep_reviewer'])
+    def test_packaged_effort_default_is_xhigh(self, tmp_path, role):
+        """A project config with no effort block resolves these roles to xhigh."""
+        project_cfg = tmp_path / 'config.yaml'
+        project_cfg.write_text(yaml.dump({'max_concurrent_tasks': 8}))
+        config = load_config(project_cfg)
+        assert getattr(config.effort, role) == 'xhigh'
+
+    def test_effort_config_deep_reviewer_field_default_is_xhigh(self):
+        assert EffortConfig().deep_reviewer == 'xhigh'
 
     def test_deep_merge_preserves_sibling_keys(self, tmp_path):
         """Overriding one key in a nested dict should not clobber siblings."""
@@ -1235,7 +1390,7 @@ class TestParkStopConfig:
         field defaults — any OrchestratorConfig() instantiation will pull the
         YAML values first (via settings_customise_sources).
         """
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert 'park_stop_enabled' in defaults, (
             "defaults.yaml is missing 'park_stop_enabled'"
         )
@@ -1279,19 +1434,18 @@ class TestMergeVerifyStormGuardFields:
 
 @pytest.mark.usefixtures("code_default_config")
 class TestMergeVerifyBreadthConfig:
-    """merge_verify_breadth (λ): restart-only knob gating the broad merge gate.
+    """merge_verify_breadth: restart-only knob setting the merge gate's breadth.
 
-    Default 'scoped' preserves legacy per-touched-module verify behaviour
-    (byte-identical rollback path). 'full' — flipped later by the σ
-    capstone — runs every REGISTERED module's full suite at merge-role
-    verify. See config.py's merge_verify_breadth field for the restart-only
-    rationale (task point 3 / design decision: mid-process flips could split
-    behaviour across an in-flight merge on the most load-bearing lane).
+    The shipped default is 'full' (task 7008): merge-role verify runs every
+    REGISTERED module's full suite. 'scoped' is the explicit per-project
+    opt-down to the legacy per-touched-module plan. The knob is restart-only
+    because a mid-process flip could split behaviour across an in-flight
+    merge on the most load-bearing lane. The paired task/merge verify policy
+    is stated once, in defaults.yaml's merge_verify_breadth comment.
     """
 
-    def test_defaults_to_scoped(self):
-        config = OrchestratorConfig()
-        assert config.merge_verify_breadth == 'scoped'
+    def test_pydantic_field_defaults_to_full(self):
+        assert OrchestratorConfig.model_fields['merge_verify_breadth'].default == 'full'
 
     def test_full_override_accepted(self):
         config = OrchestratorConfig(merge_verify_breadth='full')
@@ -1310,27 +1464,40 @@ class TestMergeVerifyBreadthConfig:
         """
         assert 'merge_verify_breadth' not in RELOADABLE_FIELDS, (
             'merge_verify_breadth requires a process restart to take effect '
-            '(flipped by the σ capstone, activated by the τ fleet restart) '
+            '(a mid-process flip could split an in-flight merge\'s breadth) '
             'and must NOT be in RELOADABLE_FIELDS'
         )
 
-    def test_defaults_yaml_carries_scoped(self, tmp_path):
+    def test_defaults_yaml_carries_full(self, tmp_path):
         """The shipped defaults.yaml explicitly carries merge_verify_breadth:
-        scoped (same guard pattern as test_defaults_yaml_has_park_stop_block
+        full (same guard pattern as test_defaults_yaml_has_park_stop_block
         above), and that value flows through both a bare OrchestratorConfig()
         and load_config() over an otherwise-empty explicit config file.
         """
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert 'merge_verify_breadth' in defaults, (
             "defaults.yaml is missing 'merge_verify_breadth'"
         )
-        assert defaults['merge_verify_breadth'] == 'scoped'
+        assert defaults['merge_verify_breadth'] == 'full'
 
         config = OrchestratorConfig()
-        assert config.merge_verify_breadth == 'scoped'
+        assert config.merge_verify_breadth == 'full'
 
         config_path = tmp_path / 'config.yaml'
         config_path.write_text(yaml.dump({'project_root': str(tmp_path)}))
+        loaded = load_config(config_path)
+        assert loaded.merge_verify_breadth == 'full'
+
+    def test_project_yaml_scoped_opts_down(self, tmp_path):
+        """A project yaml declaring merge_verify_breadth: scoped beats the
+        shipped 'full' default through the real layered load path
+        (defaults.yaml under the project file).
+        """
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump({
+            'project_root': str(tmp_path),
+            'merge_verify_breadth': 'scoped',
+        }))
         loaded = load_config(config_path)
         assert loaded.merge_verify_breadth == 'scoped'
 
@@ -1748,7 +1915,7 @@ class TestCommittedEnvProbesDeployed:
     ):
         """Landing the block is safe NOW: no runners means no drift check runs.
 
-        _maybe_run_drift_check returns early on empty enabled_verify_runners,
+        DriftCheck.note_landing returns early on empty enabled_verify_runners,
         so these probes cost nothing until Lever C is turned on.  If this ever
         goes red, the probe block became live and needs a deliberate look.
         """
@@ -2166,7 +2333,7 @@ class TestCpuGovernConfig:
 class TestStarvationWatchdogConfig:
     """Tests for StarvationWatchdogConfig nested config + OrchestratorConfig attachment.
 
-    Mirrors the FairnessConfig / nested-config test pattern:
+    Follows the nested-config test pattern:
       (a) defaults — bare OrchestratorConfig() exposes starvation_watchdog sub-object
           with the expected default values.
       (b) full yaml override — a project config with a top-level starvation_watchdog
@@ -2387,13 +2554,48 @@ class TestStarvationWatchdogConfig:
 
     def test_packaged_defaults_keep_thresholds_and_add_knobs(self):
         """The retune is the predicate, not the numbers: both age floors stay 72h."""
-        block = _load_package_defaults()['starvation_watchdog']
+        block = load_packaged_defaults()['starvation_watchdog']
         assert block['idle_secs'] == 259200.0
         assert block['idle_only_secs'] == 259200.0
         assert block['skip_threshold'] == 50
         assert block['park_blocked_age_secs'] == 14400.0
         assert block['auto_pin_max_concurrent'] == 3
         assert block['auto_pin_ttl_secs'] == 86400.0
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_heal_blocked_by_merge_waiter_default_fires_at_once(self):
+        """Task 12013: the heal gate's park-age floor defaults to 0 (at once)."""
+        cfg = OrchestratorConfig().starvation_watchdog
+        assert cfg.heal_blocked_by_merge_waiter_age_secs == 0.0
+
+    def test_heal_blocked_by_merge_waiter_rejects_negative(self):
+        from orchestrator.config import StarvationWatchdogConfig
+        with pytest.raises(
+            ValidationError, match='heal_blocked_by_merge_waiter_age_secs',
+        ):
+            StarvationWatchdogConfig.model_validate(
+                {'heal_blocked_by_merge_waiter_age_secs': -1.0},
+            )
+
+    @pytest.mark.parametrize('value', [0.0, 600.0])
+    def test_heal_blocked_by_merge_waiter_accepts_zero_and_positive(
+        self, value: float,
+    ):
+        from orchestrator.config import StarvationWatchdogConfig
+        cfg = StarvationWatchdogConfig.model_validate(
+            {'heal_blocked_by_merge_waiter_age_secs': value},
+        )
+        assert cfg.heal_blocked_by_merge_waiter_age_secs == value
+
+    def test_heal_blocked_by_merge_waiter_is_green_tier(self):
+        assert (
+            'starvation_watchdog.heal_blocked_by_merge_waiter_age_secs'
+            in RELOADABLE_FIELDS
+        )
+
+    def test_packaged_defaults_carry_heal_blocked_by_merge_waiter(self):
+        block = load_packaged_defaults()['starvation_watchdog']
+        assert block['heal_blocked_by_merge_waiter_age_secs'] == 0.0
 
 
 class TestParkBackfillConfig:
@@ -2521,7 +2723,7 @@ class TestParkBackfillConfig:
         """
         assert leaf in RELOADABLE_FIELDS, (
             f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
-            'alongside fairness.skip_threshold in the scheduler-tuning slice)'
+            'in the scheduler-tuning slice)'
         )
 
 
@@ -2568,6 +2770,67 @@ class TestPinReservationConfig:
 
         assert 'pin_reservations_enabled' in report['applied']
         assert live.pin_reservations_enabled is False
+
+
+class TestParkRefusedConfig:
+    """The ``park_refused`` cadence knob (task 6328), a flat leaf beside the pin_* block."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_default_is_half_an_hour(self):
+        assert OrchestratorConfig().park_refused_emit_interval_secs == 1800.0
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_emit_interval_rejects_non_positive(self, bad):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(park_refused_emit_interval_secs=bad)
+
+    def test_emit_interval_is_green_tier_reloadable(self):
+        assert 'park_refused_emit_interval_secs' in RELOADABLE_FIELDS
+
+
+class TestPassedOverEventStrideConfig:
+    """The ``task_passed_over`` event stride (task 3825, PRD C8), a flat leaf beside park_refused."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_default_is_one_hundred(self):
+        assert OrchestratorConfig().passed_over_event_stride == 100
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_stride_rejects_non_positive(self, bad):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(passed_over_event_stride=bad)
+
+    def test_stride_is_green_tier_reloadable(self):
+        assert 'passed_over_event_stride' in RELOADABLE_FIELDS
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_reloading_the_stride_retunes_the_live_config(self):
+        live = OrchestratorConfig()
+        assert live.passed_over_event_stride == 100, 'premise: the default before the reload'
+
+        report = apply_reload(live, OrchestratorConfig(passed_over_event_stride=7))
+
+        assert 'passed_over_event_stride' in report['applied']
+        assert live.passed_over_event_stride == 7
+
+
+class TestMainHealthFixReservedSlotsConfig:
+    """Run slots outside max_concurrent_tasks that only a main-health fix may take (task 8480)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_one_slot_is_reserved_by_default(self):
+        assert OrchestratorConfig().main_health_fix_reserved_slots == 1
+
+    def test_zero_disables_the_reserve(self):
+        assert OrchestratorConfig(main_health_fix_reserved_slots=0).main_health_fix_reserved_slots == 0
+
+    def test_a_negative_reserve_is_rejected(self):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(main_health_fix_reserved_slots=-1)
+
+    def test_the_reserve_is_restart_only(self):
+        """The run loop builds its RunSlots once, like the max_concurrent_tasks pool beside it."""
+        assert 'main_health_fix_reserved_slots' not in RELOADABLE_FIELDS
 
 
 class TestTransientRequeueBackoffConfig:
@@ -2618,7 +2881,7 @@ class TestTransientRequeueBackoffConfig:
         Field default) is not re-implemented here.
         """
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert 'transient_requeue_backoff_base_secs' in defaults
         assert 'transient_requeue_backoff_cap_secs' in defaults
         assert (
@@ -2654,7 +2917,7 @@ class TestTransientRequeueBackoffConfig:
         """
         assert leaf in RELOADABLE_FIELDS, (
             f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
-            'in the # Scheduler tuning slice alongside fairness.skip_threshold)'
+            'in the # Scheduler tuning slice)'
         )
 
     @pytest.mark.usefixtures("code_default_config")
@@ -2696,6 +2959,35 @@ class TestTransientRequeueBackoffConfig:
         assert getattr(OrchestratorConfig(), leaf) > 0.0
 
 
+class TestRequeueAndDispatchCooldownTier:
+    """The flat requeue/dispatch scheduler scalars beside the transient backoff pair (task 5309)."""
+
+    _NEW_VALUES = {
+        'requeue_cooldown_secs': 5.0,
+        'dispatch_cooldown_secs': 600.0,
+        'requeue_cap': 3,
+        'transient_requeue_cap': 4,
+    }
+
+    @pytest.mark.parametrize('leaf', sorted(_NEW_VALUES))
+    def test_leaves_are_green_tier_reloadable(self, leaf):
+        assert leaf in RELOADABLE_FIELDS, (
+            f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
+            'in the # Scheduler tuning slice alongside the transient backoff pair)'
+        )
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_apply_reload_applies_all_four_in_place(self):
+        live = OrchestratorConfig()
+        fresh = OrchestratorConfig(**self._NEW_VALUES)
+        report = apply_reload(live, fresh)
+        assert report['reloaded'] is True
+        assert report['restart_required'] == {}
+        assert set(report['applied']) == set(self._NEW_VALUES)
+        for leaf, value in self._NEW_VALUES.items():
+            assert getattr(live, leaf) == value
+
+
 class TestVerifyInfraRetryConfig:
     """Tests for verify_infra_retry_* config fields (step-5)."""
 
@@ -2716,6 +3008,31 @@ class TestVerifyInfraRetryConfig:
         """verify_infra_retry_max_backoff_secs defaults to 60.0."""
         config = OrchestratorConfig()
         assert config.verify_infra_retry_max_backoff_secs == 60.0
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_default(self):
+        """verify_infra_retry_max_signature_repeat defaults to 2."""
+        config = OrchestratorConfig()
+        assert config.verify_infra_retry_max_signature_repeat == 2
+
+    def test_verify_infra_retry_max_signature_repeat_ge_2_rejects_one(self):
+        """A repeat of 1 must raise ValidationError (ge=2).
+
+        "N consecutive identical signatures" needs at least two observations.
+        """
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(verify_infra_retry_max_signature_repeat=1)
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_from_defaults_yaml(self):
+        """The defaults.yaml stanza and the Field default agree (expected 2)."""
+        config = OrchestratorConfig()
+        defaults = load_packaged_defaults()
+        assert (
+            config.verify_infra_retry_max_signature_repeat
+            == defaults['verify_infra_retry_max_signature_repeat']
+            == 2
+        )
 
     def test_verify_infra_retry_max_attempts_ge_1_rejects_zero(self):
         """verify_infra_retry_max_attempts=0 must raise ValidationError (ge=1)."""
@@ -2854,6 +3171,92 @@ class TestWarmLaneGcConfig:
         )
 
 
+class TestStaleL0SurfaceConfig:
+    """Task 5543: while the sweep runs, its surface threshold must exceed the strand threshold."""
+
+    def test_surface_threshold_at_the_strand_threshold_is_refused(self):
+        with pytest.raises(ValidationError) as excinfo:
+            OrchestratorConfig(
+                stale_l0_surface_enabled=True,
+                stale_l0_surface_threshold_secs=600.0, orphan_l0_timeout_secs=600.0,
+            )
+        message = str(excinfo.value)
+        assert 'stale_l0_surface_threshold_secs (600.0' in message
+        assert 'orphan_l0_timeout_secs (600.0' in message
+
+    def test_a_disabled_sweep_accepts_a_strand_threshold_at_or_past_the_surface_threshold(self):
+        config = OrchestratorConfig(
+            stale_l0_surface_enabled=False,
+            stale_l0_surface_threshold_secs=3600.0, orphan_l0_timeout_secs=7200.0,
+        )
+        assert config.orphan_l0_timeout_secs >= config.stale_l0_surface_threshold_secs
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_default_surface_threshold_exceeds_the_strand_threshold(self):
+        config = OrchestratorConfig()
+        assert config.stale_l0_surface_threshold_secs > config.orphan_l0_timeout_secs
+
+
+class TestTaskMetaGcConfig:
+    """The task-meta GC sweep's knobs (task 3159): one submodel on OrchestratorConfig."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_ships_enabled_with_six_hour_cadence_and_fourteen_day_grace(self):
+        config = OrchestratorConfig()
+
+        gc = config.task_meta_gc
+        assert gc.enabled is True
+        assert gc.interval_secs == 21600.0
+        assert gc.grace_days == 14.0
+        assert gc.failure_streak_threshold == 3
+
+    @pytest.mark.parametrize(
+        'field', ['grace_days', 'interval_secs', 'failure_streak_threshold'],
+    )
+    def test_zero_is_rejected(self, field: str):
+        with pytest.raises(ValidationError):
+            TaskMetaGcConfig.model_validate({field: 0})
+
+    def test_grace_secs_is_grace_days_in_seconds(self):
+        assert TaskMetaGcConfig.model_validate({'grace_days': 1.5}).grace_secs == 129600.0
+
+    def test_yaml_stanza_overrides_the_defaults(self, monkeypatch, tmp_path: Path):
+        config_path = tmp_path / 'orchestrator.yaml'
+        config_path.write_text(yaml.dump({'task_meta_gc': {'grace_days': 21, 'enabled': False}}))
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+
+        gc = OrchestratorConfig().task_meta_gc
+
+        assert gc.grace_days == 21.0
+        assert gc.enabled is False
+
+
+# ---------------------------------------------------------------------------
+# task/5796: the PTODO liveness sweep — opt-in, every six hours
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("code_default_config")
+class TestPtodoLivenessSweepConfig:
+    def test_defaults_to_off_every_six_hours(self, tmp_path: Path):
+        config = OrchestratorConfig(project_root=tmp_path)
+
+        assert config.ptodo_liveness_sweep_enabled is False
+        assert config.ptodo_liveness_sweep_interval_secs == 21600.0
+
+    def test_a_project_yaml_enables_it_and_sets_its_interval(self, tmp_path: Path):
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump({
+            'ptodo_liveness_sweep_enabled': True,
+            'ptodo_liveness_sweep_interval_secs': 3600,
+        }))
+
+        config = load_config(config_path)
+
+        assert config.ptodo_liveness_sweep_enabled is True
+        assert config.ptodo_liveness_sweep_interval_secs == 3600.0
+
+
 # ---------------------------------------------------------------------------
 # task/2005 (config-hot-reload PRD, task alpha): RELOADABLE_FIELDS + diff_config
 # + apply_reload
@@ -2899,17 +3302,19 @@ class TestConfigReload:
         'effort.reviewer',
         'timeouts.steward',
         'timeouts.startup_grace_secs',
+        'timeouts.server_error_startup_grace_secs',
         'backends.merger',
         'unblock_auto.enabled',
         'steward_completion_timeout',
         'steward_lifetime_budget',
-        'fairness.skip_threshold',
         'starvation_watchdog.idle_secs',
         'idle_poll_secs',
         'orphan_l0_timeout_secs',
+        'stale_l0_surface_threshold_secs',
         'watcher_rotation_escalations',
         'watcher_crashloop_window_secs',
         'watcher_empty_queue_poll_secs',
+        'watcher_daily_cost_ceiling_usd',
         'review.full_review_min_tasks',
         'verify_env',
         'git.offline_lane_test_threads',
@@ -2934,6 +3339,8 @@ class TestConfigReload:
         'escalation.port',
         'project_root',
         'git.main_branch',
+        'stale_l0_surface_enabled',
+        'stale_l0_surface_interval_secs',
     ])
     def test_restart_only_members_absent(self, path):
         assert path not in RELOADABLE_FIELDS, (
@@ -2947,25 +3354,47 @@ class TestConfigReload:
         'digest_dir',
         'digest_ewa_alpha',
         'digest_ewa_threshold',
+        'digest_ewa_streak_threshold',
+        'digest_ewa_streak_window_secs',
     ])
     def test_digest_knobs_are_reloadable(self, path):
         """Task 4559: the EWA breaker's own knobs are green-tier.
 
         Closes an asymmetry that is worse than inert: `recovery_emission.*` is
         already green-tier, so an operator can silence a noisy alarm live — but
-        the breaker that alarm competes with HALTS FLEET-WIDE DISPATCH and,
-        until this entry existed, could only be retuned by restarting every
-        orchestrator.
+        the breaker that alarm competes with HALTED FLEET-WIDE DISPATCH until
+        task 4687 retired the halt and, until this entry existed, could only
+        be retuned by restarting every orchestrator.
 
-        Safe by construction: all five are read FRESH inside
-        `_maybe_write_digest` (harness.py:15036, 15046, 15106, 15110, 15125),
-        so no in-flight state can be split by a mid-process change.
+        Safe by construction: all seven are read FRESH on each digest check,
+        inside `harness.py::Harness._maybe_write_digest` and the trip filer it
+        calls, `harness.py::Harness._escalate_ewa_rate_trip`, so no in-flight
+        state can be split by a mid-process change.
 
         Reload TIER only — `digest_ewa_threshold`'s VALUE is untouched.
         """
         assert path in RELOADABLE_FIELDS, (
             f'{path!r} is read fresh on every digest check and is expected to be '
             f'hot-reloadable, but is missing from RELOADABLE_FIELDS'
+        )
+
+    @pytest.mark.parametrize('path', [
+        'park_stop_enabled',
+        'park_stop_parked_threshold',
+        'park_stop_parked_window_hours',
+        'park_stop_streak_threshold',
+        'park_stop_streak_window_secs',
+    ])
+    def test_park_stop_knobs_are_reloadable(self, path):
+        """Task 12749: the park-stop trip knobs share the tier of their digest_ewa_* siblings.
+
+        `scheduler.py::Scheduler._maybe_fire_park_stop_trip`, `_record_blocked_transition`
+        and `harness.py::Harness._escalate_park_stop_trip` read them fresh off the shared
+        config object.
+        """
+        assert path in RELOADABLE_FIELDS, (
+            f'{path!r} is read fresh at each blocked write or park-stop trip and is '
+            f'expected to be hot-reloadable, but is missing from RELOADABLE_FIELDS'
         )
 
 
@@ -3000,7 +3429,7 @@ class TestSimpleTaskRoleConfigAddressability:
         bare submodel Field defaults -- keeps config.py and defaults.yaml in
         lockstep."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert config.models.simple_task == defaults['models']['simple_task'] == 'sonnet'
         assert config.budgets.simple_task == defaults['budgets']['simple_task'] == 2.50
         assert config.max_turns.simple_task == defaults['max_turns']['simple_task'] == 50
@@ -3293,6 +3722,122 @@ class TestLaneCommandOutageProbe:
         assert command.outage_probe_timeout_secs == 60
 
 
+class TestLaneCommandConfirmAppendsIds:
+    """``LaneCommand.confirm_appends_ids`` declares a command its confirm narrows by appending ids."""
+
+    def test_a_command_declares_no_appended_ids_narrowing_by_default(self):
+        assert LaneCommand(name='x', command='true').confirm_appends_ids is False
+
+    def test_the_declaration_survives_a_yaml_shaped_load(self):
+        config = OrchestratorConfig.model_validate({
+            'git': {'offline_lane_commands': [{
+                'name': 'verify-cache-audit',
+                'command': 'FOO=1 run-audit --config c.yaml',
+                'confirm_appends_ids': True,
+            }]},
+        })
+
+        (command,) = config.git.offline_lane_commands
+        assert command.confirm_appends_ids is True
+
+
+class TestLaneCommandValidation:
+    """``LaneCommand`` names key run records and escalations; its cwd stays in the worktree."""
+
+    @pytest.mark.parametrize(
+        ('name', 'suggested'),
+        [
+            ('Nightly Deep', 'nightly-deep'),
+            ('qdrant_integration', 'qdrant-integration'),
+            ('Qdrant', 'qdrant'),
+            ('a/b', 'a-b'),
+            ('-lead', 'lead'),
+            ('double--hyphen', 'double-hyphen'),
+        ],
+    )
+    def test_a_name_that_is_not_its_own_record_key_is_rejected_with_its_key_suggested(self, name, suggested):
+        with pytest.raises(ValidationError, match='must be its own run-record key') as excinfo:
+            LaneCommand(name=name, command='pytest')
+
+        assert f'e.g. {suggested!r}' in str(excinfo.value)
+
+    @pytest.mark.parametrize('name', ['..', '', '--'])
+    def test_a_name_with_nothing_to_slug_is_rejected_with_no_suggestion(self, name):
+        with pytest.raises(ValidationError, match='must be its own run-record key') as excinfo:
+            LaneCommand(name=name, command='pytest')
+
+        assert 'e.g.' not in str(excinfo.value)
+
+    @pytest.mark.parametrize('name', sorted(LEGACY_COMMANDS))
+    def test_a_legacy_leg_name_is_rejected(self, name):
+        with pytest.raises(ValidationError, match='is reserved for the legacy numeric/infra legs'):
+            LaneCommand(name=name, command='pytest')
+
+    @pytest.mark.parametrize('name', ['q', 'e2e', 'qdrant-integration', 'warm-lane-bash', 'verify-cache-audit'])
+    def test_slug_names_are_accepted(self, name):
+        assert LaneCommand(name=name, command='pytest').name == name
+
+    @staticmethod
+    def _load_lane_commands(*entries: dict[str, Any]) -> OrchestratorConfig:
+        return OrchestratorConfig.model_validate({'git': {'offline_lane_commands': list(entries)}})
+
+    def test_two_entries_sharing_a_name_are_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            self._load_lane_commands(
+                {'name': 'qdrant-integration', 'command': 'pytest -m integration', 'cwd': 'fused-memory'},
+                {'name': 'qdrant-integration', 'command': 'pytest -m slow', 'cwd': 'orchestrator'},
+            )
+
+        assert "names must be unique" in str(excinfo.value)
+        assert "duplicated: ['qdrant-integration']" in str(excinfo.value)
+
+    def test_a_disabled_entry_still_counts_toward_uniqueness(self):
+        with pytest.raises(ValidationError) as excinfo:
+            self._load_lane_commands(
+                {'name': 'qdrant-integration', 'command': 'pytest -m integration'},
+                {'name': 'qdrant-integration', 'command': 'pytest -m slow', 'enabled': False},
+            )
+
+        assert "duplicated: ['qdrant-integration']" in str(excinfo.value)
+
+    def test_distinct_names_load(self):
+        config = self._load_lane_commands(
+            {'name': 'qdrant-integration', 'command': 'pytest -m integration'},
+            {'name': 'warm-lane-bash', 'command': 'pytest -m warm_lane_bash'},
+        )
+
+        assert [c.name for c in config.git.offline_lane_commands] == ['qdrant-integration', 'warm-lane-bash']
+
+    @pytest.mark.parametrize(
+        'cwd', ['/', '/home/leo/src/dark-factory', '..', '../sibling', 'fused-memory/../..', 'a/../b'],
+    )
+    def test_a_cwd_that_can_leave_the_worktree_is_rejected(self, cwd):
+        with pytest.raises(ValidationError, match="must be relative to the offline-deep worktree root with no '..'"):
+            LaneCommand(name='q', command='pytest', cwd=cwd)
+
+    @pytest.mark.parametrize('cwd', ['.', 'fused-memory', 'orchestrator/tests'])
+    def test_relative_cwds_inside_the_worktree_are_accepted(self, cwd):
+        assert LaneCommand(name='q', command='pytest', cwd=cwd).cwd == cwd
+
+    def test_the_committed_config_lane_commands_load(self, monkeypatch):
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(_DF_CONFIG_PATH))
+
+        assert OrchestratorConfig().git.offline_lane_commands
+
+    def test_the_config_schema_loads_no_offline_lane_runtime_module(self):
+        probe = (
+            'import json, sys, orchestrator.config; '
+            'print(json.dumps(sorted(m for m in sys.modules if m.startswith("orchestrator.offline_lane"))))'
+        )
+
+        ran = subprocess.run(
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, check=True, env=workspace_child_env(),
+        )
+
+        assert json.loads(ran.stdout) == ['orchestrator.offline_lane_names']
+
+
 @pytest.mark.usefixtures("code_default_config")
 class TestApplyReload:
     """apply_reload(live, fresh, allowlist) mutates *live* in place for every
@@ -3507,7 +4052,7 @@ class TestProgressExtensionConfig:
         bare OrchestratorConfig() (which loads package defaults.yaml via
         settings_customise_sources) picks them up byte-for-byte."""
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
 
         assert defaults['timeouts']['working_idle_secs'] == 1800
         assert config.timeouts.working_idle_secs == defaults['timeouts']['working_idle_secs']
@@ -3520,6 +4065,17 @@ class TestProgressExtensionConfig:
 
         assert defaults['max_progress_resume_iterations'] == 20
         assert config.max_progress_resume_iterations == defaults['max_progress_resume_iterations']
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_defaults_yaml_round_trips_server_error_startup_grace_secs(self):
+        config = OrchestratorConfig()
+        defaults = load_packaged_defaults()
+
+        assert defaults['timeouts']['server_error_startup_grace_secs'] == 900
+        assert (
+            config.timeouts.server_error_startup_grace_secs
+            == defaults['timeouts']['server_error_startup_grace_secs']
+        )
 
 
 class TestPriceEntry:
@@ -3545,6 +4101,17 @@ class TestPriceEntry:
         with pytest.raises(ValidationError):
             PriceEntry(input_per_1m=1, output_per_1m=1, cached_input_per_1m=-0.5)
 
+    def test_cache_write_rate_validates(self):
+        entry = PriceEntry(input_per_1m=1.4, output_per_1m=4.4, cache_write_per_1m=1.4)
+        assert entry.cache_write_per_1m == 1.4
+
+    def test_cache_write_rate_is_optional(self):
+        assert PriceEntry(input_per_1m=1.10, output_per_1m=4.40).cache_write_per_1m is None
+
+    def test_negative_cache_write_rate_rejected(self):
+        with pytest.raises(ValidationError):
+            PriceEntry(input_per_1m=1, output_per_1m=1, cache_write_per_1m=-0.5)
+
 
 class TestOrchestratorConfigPrices:
     """OrchestratorConfig.prices is seeded from the packaged defaults.yaml
@@ -3553,8 +4120,7 @@ class TestOrchestratorConfigPrices:
     """
 
     _SEED_KEYS = {
-        'gpt-5.4', 'gpt-6-astra', 'gpt-5.6-sol', 'gpt-5.6-terra', 'o4-mini',
-        'gemini-3.1-pro-preview', 'gemini-3-flash',
+        'gpt-5.4', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.3-astra', 'o4-mini',
     }
 
     @pytest.mark.usefixtures("code_default_config")
@@ -3565,16 +4131,12 @@ class TestOrchestratorConfigPrices:
         assert config.prices['gpt-5.4'].output_per_1m == 10.00
         assert config.prices['gpt-6-astra'].input_per_1m == 10.00
         assert config.prices['gpt-6-astra'].output_per_1m == 50.00
-        assert config.prices['gpt-5.6-sol'].input_per_1m == 4.00
-        assert config.prices['gpt-5.6-sol'].output_per_1m == 20.00
-        assert config.prices['gpt-5.6-terra'].input_per_1m == 2.00
-        assert config.prices['gpt-5.6-terra'].output_per_1m == 12.00
+        assert config.prices['gpt-6.2-sol'].input_per_1m == 2.00
+        assert config.prices['gpt-6.2-sol'].output_per_1m == 10.00
+        assert config.prices['gpt-6.3-astra'].input_per_1m == 8.00
+        assert config.prices['gpt-6.3-astra'].output_per_1m == 40.00
         assert config.prices['o4-mini'].input_per_1m == 1.10
         assert config.prices['o4-mini'].output_per_1m == 4.40
-        assert config.prices['gemini-3.1-pro-preview'].input_per_1m == 1.25
-        assert config.prices['gemini-3.1-pro-preview'].output_per_1m == 5.00
-        assert config.prices['gemini-3-flash'].input_per_1m == 0.075
-        assert config.prices['gemini-3-flash'].output_per_1m == 0.30
 
     def test_default_price_table_returns_plain_dict_seeds(self):
         table = default_price_table()
@@ -3587,10 +4149,11 @@ class TestOrchestratorConfigPrices:
         assert OrchestratorConfig().prices['gpt-6-astra'].cached_input_per_1m == 1.00
 
     @pytest.mark.usefixtures("code_default_config")
-    def test_sol_and_terra_have_no_cached_input_rate(self):
+    def test_sol_and_astra_seed_their_published_cache_rates(self):
         prices = OrchestratorConfig().prices
-        assert prices['gpt-5.6-sol'].cached_input_per_1m is None
-        assert prices['gpt-5.6-terra'].cached_input_per_1m is None
+        assert prices['gpt-6.2-sol'].cached_input_per_1m == 0.10
+        assert prices['gpt-6.3-astra'].cached_input_per_1m == 0.40
+        assert prices['gpt-6.3-astra'].cache_write_per_1m == 10.00
 
     def test_default_price_table_matches_defaults_yaml(self):
         """config.py's `_DEFAULT_PRICES` constant and defaults.yaml's
@@ -3598,7 +4161,7 @@ class TestOrchestratorConfigPrices:
         table (task 2459 amendment) — nothing else enforces they agree, so
         assert equality directly to catch future drift.
         """
-        assert default_price_table() == _load_package_defaults()['prices']
+        assert default_price_table() == load_packaged_defaults()['prices']
 
 
 class TestPricesReloadDisposition:
@@ -3655,6 +4218,7 @@ class TestRoleEnvOverridesConfig:
         config = OrchestratorConfig()
         assert config.role_env_overrides == {}
 
+    @pytest.mark.usefixtures("code_default_config")
     def test_nested_per_role_map_round_trips(self):
         role_map = {
             'judge': {
@@ -3665,6 +4229,7 @@ class TestRoleEnvOverridesConfig:
         config = OrchestratorConfig(role_env_overrides=role_map)
         assert config.role_env_overrides == role_map
 
+    @pytest.mark.usefixtures("code_default_config")
     def test_unknown_role_key_warns_but_does_not_raise(
         self, caplog: pytest.LogCaptureFixture,
     ):
@@ -4071,6 +4636,25 @@ class TestMainTipSweepColdIntervalSecs:
 
 
 # ---------------------------------------------------------------------------
+# task 6642: the priority tier vocabulary has one home, shared.task_priorities
+# ---------------------------------------------------------------------------
+
+
+class TestPriorityVocabularyIsShared:
+    """config's tier rank is shared.task_priorities' own object, and its
+    per-tier scoring table is keyed by exactly that vocabulary, in tier order."""
+
+    def test_config_priority_rank_is_the_shared_mapping(self):
+        assert PRIORITY_RANK is task_priorities.PRIORITY_RANK
+
+    def test_tier_base_covers_the_shared_tiers_in_tier_order(self):
+        assert list(TIER_BASE) == list(task_priorities.PRIORITY_TIERS)
+
+    def test_tier_base_is_read_only(self):
+        assert not isinstance(TIER_BASE, MutableMapping)
+
+
+# ---------------------------------------------------------------------------
 # task 3227: coerce_tier() observability — warn on real anomalies only
 # ---------------------------------------------------------------------------
 
@@ -4140,6 +4724,24 @@ class TestCoerceTierObservability:
         ]
         assert warning_records == [], (
             f"coerce_tier() on a known tier must not warn; got: "
+            f"{[r.getMessage() for r in warning_records]}"
+        )
+
+    def test_pinned_effective_tier_passes_through_silently(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """PINNED, the effective-only tier, is returned unchanged with zero
+        WARNING records: an effective 'pinned' must not read as medium."""
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+            result = coerce_tier(PINNED)
+
+        assert result == PINNED
+        warning_records = [
+            r for r in caplog.records
+            if r.levelno >= logging.WARNING and r.name == 'orchestrator.config'
+        ]
+        assert warning_records == [], (
+            f"coerce_tier(PINNED) must not warn; got: "
             f"{[r.getMessage() for r in warning_records]}"
         )
 
@@ -4452,7 +5054,7 @@ class TestRecoveryEmissionConfig:
         STANZA — not the ``Field(default=...)`` — is what actually applies.  A
         drifted stanza would silently win.
         """
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert 'recovery_emission' in defaults, (
             'the shipped defaults.yaml must declare the recovery_emission: '
             'block so the knobs are discoverable without reading pydantic source'
@@ -4648,10 +5250,113 @@ class TestProjectReviewConfig:
         review = project_review_config(tmp_path)
 
         assert review.briefing_path == 'docs/review-conventions.yaml'
-        assert review.reports_dir == _load_package_defaults()['review']['reports_dir']
+        assert review.reports_dir == load_packaged_defaults()['review']['reports_dir']
         assert os.environ['ORCH_CONFIG_PATH'] == str(tmp_path / 'some-other-project.yaml')
 
     def test_a_project_without_a_config_file_gets_the_shipped_defaults(self, tmp_path: Path):
         review = project_review_config(tmp_path)
 
-        assert review.briefing_path == _load_package_defaults()['review']['briefing_path']
+        assert review.briefing_path == load_packaged_defaults()['review']['briefing_path']
+
+
+WARM_LANE_WRAPPER_SCRIPTS = (
+    'warm-lane-disk-guard.sh',
+    'warm-lane-audit.sh',
+    'warm-lane-gc.sh',
+    'warm-lane-degenerate-ref-check.sh',
+    'thin-warm-lane.sh',
+)
+
+
+class TestWarmLaneDfPreferredScripts:
+    """``git.warm_lane_df_preferred_scripts`` lists wrapper scripts that resolve
+    dark-factory's copy first (task 7864, PRD D3 as amended)."""
+
+    def test_default_is_empty_and_not_shared(self):
+        from orchestrator.config import GitConfig
+
+        first, second = GitConfig(), GitConfig()
+        assert first.warm_lane_df_preferred_scripts == []
+        assert first.warm_lane_df_preferred_scripts is not second.warm_lane_df_preferred_scripts
+
+    @pytest.mark.parametrize('name', WARM_LANE_WRAPPER_SCRIPTS)
+    def test_every_wrapper_script_name_round_trips(self, name):
+        from orchestrator.config import GitConfig
+
+        cfg = GitConfig.model_validate({'warm_lane_df_preferred_scripts': [name]})
+        assert cfg.warm_lane_df_preferred_scripts == [name]
+
+    @pytest.mark.parametrize('name', [
+        'seed-warm-lane.sh',
+        'refresh-warm-base.sh',
+        'warm-lane-gc-sweep.sh',
+        'provision-warm-lane-fs.sh',
+        'lib_lane_state.sh',
+        'scripts/warm-lane-gc.sh',
+        'warm-lane-gc',
+    ])
+    def test_a_name_no_wrapper_resolves_is_rejected_by_name(self, name):
+        from orchestrator.config import GitConfig
+
+        with pytest.raises(ValidationError) as exc:
+            GitConfig.model_validate({'warm_lane_df_preferred_scripts': [name]})
+        [err] = exc.value.errors()
+        assert err['type'] == 'literal_error'
+        assert err['loc'] == ('warm_lane_df_preferred_scripts', 0)
+        assert err['input'] == name
+
+    def test_the_leaf_is_green_tier_reloadable(self):
+        assert 'git.warm_lane_df_preferred_scripts' in RELOADABLE_FIELDS
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_apply_reload_reaches_the_held_git_config(self):
+        from orchestrator.config import GitConfig
+
+        live = OrchestratorConfig()
+        held = live.git
+        fresh = OrchestratorConfig(
+            git=GitConfig(warm_lane_df_preferred_scripts=['warm-lane-gc.sh']),
+        )
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True
+        assert report['error'] is None
+        assert report['applied']['git.warm_lane_df_preferred_scripts'] == {
+            'old': [], 'new': ['warm-lane-gc.sh'],
+        }
+        assert report['restart_required'] == {}
+        assert held.warm_lane_df_preferred_scripts == ['warm-lane-gc.sh']
+
+
+class TestMergeRejoinConfig:
+    """``merge_rejoin.max_wait_secs`` bounds how long a rejoin stamp's hold waits for dispatch (plans/one-merge-request-per-task-prd.md D19)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_the_default_wait_is_six_hours(self) -> None:
+        assert OrchestratorConfig().merge_rejoin.max_wait_secs == 21600
+
+    @pytest.mark.parametrize('bad', [0, -1, -21600])
+    def test_a_wait_that_is_not_positive_is_refused(self, bad: float) -> None:
+        with pytest.raises(ValidationError):
+            OrchestratorConfig.model_validate({'merge_rejoin': {'max_wait_secs': bad}})
+
+    def test_the_wait_is_green_tier_reloadable(self) -> None:
+        assert 'merge_rejoin.max_wait_secs' in RELOADABLE_FIELDS
+
+
+class TestLandedOutboxConfig:
+    """``landed_outbox.parked_row_max_age_secs`` bounds how long RC-3 keeps a parked task's landed row before one blocking L1 lists it (task 4646)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_the_default_age_bound_is_one_day(self) -> None:
+        assert OrchestratorConfig().landed_outbox.parked_row_max_age_secs == 86400
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_an_age_bound_that_is_not_positive_is_refused(self, bad: float) -> None:
+        with pytest.raises(ValidationError):
+            OrchestratorConfig.model_validate({'landed_outbox': {'parked_row_max_age_secs': bad}})
+
+    def test_every_leaf_is_green_tier_reloadable(self) -> None:
+        for leaf in LandedOutboxConfig.model_fields:
+            assert f'landed_outbox.{leaf}' in RELOADABLE_FIELDS

@@ -204,3 +204,18 @@ skipped_lines=0
 
 `skipped_lines=0`: reify's reader parses the header as a v1 record and ignores
 its event, as ruling R1 expects.
+
+## `build_cache.events.jsonl` (task 10786)
+
+| | |
+|---|---|
+| **Source** | reify `tests/infra/build_cache_event_sample.jsonl` at commit `a4734349c2f552b638f4f4eab0b316e41023d008` (reify task 10232), copied byte for byte with `git -C /home/leo/src/reify show <commit>:tests/infra/build_cache_event_sample.jsonl` |
+| **Grounding** | reify's committed conformance sample of `plans/canonical-build-path-shared-cache-prd.md` boundary row 8, written by reify `scripts/canon_cache.py::write_record` through `scripts/lib_event_log.sh::event_log_emit_build_cache` for fixed values |
+| **Lines / bytes** | 1 / 301 |
+| **sha256** | `3cace21dbce6f5c1a5284a68ca854ace5f5f9982fdee666ca51912a8ad9e283a` |
+
+One `build_cache` record (PRD C6). Like every other `.events.jsonl` here these
+are PRODUCER-only bytes, so a test composes `encode_channel_open(...) + <these
+bytes>`. The same rule holds: a failing reader
+(`orchestrator/src/orchestrator/build_cache_facts.py`,
+`verify_event_channel.py`) is fixed in the consumer, never in the fixture.

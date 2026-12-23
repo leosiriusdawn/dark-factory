@@ -54,6 +54,12 @@ section, and with the docs half untested nothing would catch the drift.
 
 from __future__ import annotations
 
+import json
+
+import pytest
+from _roles_helpers import tool_is_granted
+from shared.curation_gate_filing import CURATION_GATE_METADATA
+
 from orchestrator.agents.roles import (
     _MEMORY_INSTRUCTIONS,
     ARCHITECT,
@@ -75,21 +81,12 @@ _IN_PLACE_UPDATE_TOOL = 'mcp__fused-memory__update_memory'
 # that a future PLAN-AUTHORING role cannot escape.
 _MEMORY_INSTRUCTION_ROLES = (ARCHITECT, IMPLEMENTER, DEBUGGER, DEEP_REVIEWER, SIMPLE_TASK)
 
-
-def _tool_is_granted(tool: str, granted: set[str]) -> bool:
-    """True if `tool` is granted directly, or covered by a `mcp__<family>__*` wildcard.
-
-    Mirrors `test_roles_ancestry_check.py::_tool_is_granted` rather than
-    importing it, so neither module's private helper becomes a cross-suite
-    dependency. Wildcard awareness is load-bearing in both directions here:
-    it keeps the plan-authoring selection correct if a role ever switches to
-    a family wildcard, and it keeps the "nobody holds update_memory" guard
-    honest if someone grants `mcp__fused-memory__*`.
-    """
-    if tool in granted:
-        return True
-    family_prefix, sep, _name = tool.rpartition('__')
-    return sep == '__' and f'{family_prefix}__*' in granted
+# The curator-sitting filing shape (task 7942): each metadata pair the submit
+# boundary converts into a human-curation gate, spelled as in a JSON metadata
+# object. fused-memory/tests/test_followup_parent_edge.py files the same pairs.
+_CURATION_GATE_FILING_PAIRS = tuple(
+    f'{json.dumps(key)}: {json.dumps(value)}' for key, value in CURATION_GATE_METADATA.items()
+)
 
 
 def test_memory_instructions_splice_the_amend_routing_rule() -> None:
@@ -133,7 +130,7 @@ def test_plan_authoring_roles_carry_the_rule() -> None:
     """
     authors = [
         role for role in ROLES.values()
-        if _tool_is_granted(_PLAN_STEP_AUTHORING_TOOL, set(role.allowed_tools))
+        if tool_is_granted(_PLAN_STEP_AUTHORING_TOOL, set(role.allowed_tools))
     ]
     # Anti-vacuity: if `add_plan_step` is ever renamed, the selection above
     # goes empty and the offender check below passes while guarding nothing.
@@ -157,6 +154,19 @@ def test_plan_authoring_roles_carry_the_rule() -> None:
     )
 
 
+@pytest.mark.parametrize('pair', _CURATION_GATE_FILING_PAIRS)
+def test_rule_names_the_curation_gate_filing_shape(pair: str) -> None:
+    """The rule names the shape a curator-sitting follow-up is filed in."""
+    assert pair in MEMORY_AMEND_ROUTING_RULE, (
+        f'MEMORY_AMEND_ROUTING_RULE does not name {pair!r}. The rule tells '
+        'agents to file a follow-up task for a curator sitting, so it must '
+        'name the shape the submit boundary turns into a gate the L2 watcher '
+        'curates. Without it the follow-up lands task_kind=\'normal\' and '
+        'reaches an architect, which cannot perform the amendment (reify '
+        'task 11258).'
+    )
+
+
 def test_no_role_is_granted_the_in_place_update_tool() -> None:
     """No role holds `update_memory`, directly or via a family wildcard.
 
@@ -175,7 +185,7 @@ def test_no_role_is_granted_the_in_place_update_tool() -> None:
     """
     offenders = [
         role.name for role in ROLES.values()
-        if _tool_is_granted(_IN_PLACE_UPDATE_TOOL, set(role.allowed_tools))
+        if tool_is_granted(_IN_PLACE_UPDATE_TOOL, set(role.allowed_tools))
     ]
     assert offenders == [], (
         f'Role(s) granted {_IN_PLACE_UPDATE_TOOL}: {offenders}. No dispatched '

@@ -38,7 +38,7 @@ from mcp.types import ServerCapabilities
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 
 AGENT_ID = 'recon-stage-task_knowledge_sync'
@@ -452,6 +452,7 @@ class TestModelOverridesGuardWiring:
             id='1',
             project_root='/project',
             metadata={'model_overrides': {'implementer': 123}},
+            metadata_mode='merge',
             agent_id='claude-test',
         )
 
@@ -468,6 +469,7 @@ class TestModelOverridesGuardWiring:
             id='1',
             project_root='/project',
             metadata={'model_overrides': {'implementer': 'haiku'}},
+            metadata_mode='merge',
             agent_id='claude-test',
         )
 

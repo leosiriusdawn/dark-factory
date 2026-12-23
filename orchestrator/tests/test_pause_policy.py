@@ -4,7 +4,6 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.pause_policy import (
-    STORED_EWA_PREDICATE_CLASSES,
     Bound,
     HaltNotPermittedError,
     LiveRecovery,
@@ -12,6 +11,7 @@ from orchestrator.pause_policy import (
     PausePolicy,
     Rehydration,
     Retestability,
+    classes_released_by_pause_escalation,
     policy_for,
     stored_pause_class,
 )
@@ -56,15 +56,19 @@ def _policy(
     rehydration: Rehydration = Rehydration.REASSERT,
     live_recovery: LiveRecovery = LiveRecovery.NEVER,
     may_halt: bool = True,
+    persisted: bool = True,
+    bound: Bound = Bound.UNBOUNDED,
+    released_by_pause_escalation: bool = False,
 ) -> PausePolicy:
     return PausePolicy(
         pause_class=pause_class,
         may_halt=may_halt,
         predicate_retestable=predicate_retestable,
-        persisted=True,
+        persisted=persisted,
         rehydration=rehydration,
         live_recovery=live_recovery,
-        bound=Bound.UNBOUNDED,
+        bound=bound,
+        released_by_pause_escalation=released_by_pause_escalation,
     )
 
 
@@ -75,16 +79,39 @@ class TestPolicyTable:
             _policy(
                 PauseClass.EWA_RATE,
                 Retestability.NO,
-                rehydration=Rehydration.RETEST_STORED_EWA,
+                may_halt=False,
+                persisted=False,
+                rehydration=Rehydration.NOT_APPLICABLE,
+                live_recovery=LiveRecovery.NOT_APPLICABLE,
+                bound=Bound.NOT_APPLICABLE,
             ),
-            _policy(PauseClass.PARK_STOP, Retestability.NO),
-            _policy(PauseClass.COST_CEILING, Retestability.YES),
+            _policy(
+                PauseClass.PARK_STOP,
+                Retestability.NO,
+                may_halt=False,
+                persisted=False,
+                rehydration=Rehydration.NOT_APPLICABLE,
+                live_recovery=LiveRecovery.NOT_APPLICABLE,
+                bound=Bound.NOT_APPLICABLE,
+            ),
+            _policy(
+                PauseClass.COST_CEILING, Retestability.YES, released_by_pause_escalation=True,
+            ),
             _policy(
                 PauseClass.NO_LANDINGS,
                 Retestability.PARTIAL,
                 live_recovery=LiveRecovery.OWN_EVIDENCE,
+                released_by_pause_escalation=True,
             ),
-            _policy(PauseClass.WATCHER_GUARD, Retestability.NO),
+            _policy(
+                PauseClass.WATCHER_GUARD,
+                Retestability.NO,
+                may_halt=False,
+                persisted=False,
+                rehydration=Rehydration.NOT_APPLICABLE,
+                live_recovery=LiveRecovery.NOT_APPLICABLE,
+                bound=Bound.NOT_APPLICABLE,
+            ),
             _policy(PauseClass.OPERATOR, Retestability.NOT_APPLICABLE),
         ],
         ids=lambda policy: policy.pause_class.value,
@@ -100,31 +127,17 @@ class TestPolicyTable:
             if policy_for(c).may_halt
             and policy_for(c).predicate_retestable is Retestability.NO
         }
-        assert blind_halters == {
-            PauseClass.EWA_RATE,
-            PauseClass.PARK_STOP,
-            PauseClass.WATCHER_GUARD,
-        }
+        assert blind_halters == set()
 
 
-class TestStoredEwaIsPredicate:
-    def test_follows_the_rehydration_column(self):
-        assert _policy(
-            PauseClass.PARK_STOP,
-            Retestability.NO,
-            rehydration=Rehydration.RETEST_STORED_EWA,
-        ).stored_ewa_is_predicate
-        assert not _policy(
-            PauseClass.EWA_RATE, Retestability.NO,
-        ).stored_ewa_is_predicate
+class TestClassesReleasedByPauseEscalation:
+    def test_is_exactly_the_rows_whose_column_is_true(self):
+        assert classes_released_by_pause_escalation() == (
+            PauseClass.COST_CEILING, PauseClass.NO_LANDINGS,
+        )
 
-    def test_class_set_is_the_tables_predicate_rows(self):
-        assert {
-            c for c in PauseClass if policy_for(c).stored_ewa_is_predicate
-        } == STORED_EWA_PREDICATE_CLASSES
-
-    def test_only_ewa_rate_holds_a_live_stored_ewa_today(self):
-        assert {PauseClass.EWA_RATE} == STORED_EWA_PREDICATE_CLASSES
+    def test_never_includes_operator(self):
+        assert PauseClass.OPERATOR not in classes_released_by_pause_escalation()
 
 
 class TestRequireMayHalt:
@@ -140,6 +153,26 @@ class TestRequireMayHalt:
         policy = _policy(PauseClass.COST_CEILING, Retestability.YES)
         assert policy.require_may_halt() is None
 
+    def test_ewa_rate_may_not_halt(self):
+        """PRD §6 invariant 1 at the table: the EWA escalates and never halts (task 4687)."""
+        with pytest.raises(HaltNotPermittedError, match='ewa_rate'):
+            policy_for(PauseClass.EWA_RATE).require_may_halt()
+
+    def test_park_stop_may_not_halt(self):
+        """PRD §6 invariant 1 at the table: the park-stop escalates and never halts (task 4688)."""
+        with pytest.raises(HaltNotPermittedError, match='park_stop'):
+            policy_for(PauseClass.PARK_STOP).require_may_halt()
+
+    def test_watcher_guard_may_not_halt(self):
+        """PRD §6 invariant 1 at the table: a watcher-guard trip stops only the supervisor.
+
+        Leo's ruling of 2026-10-07 on task 4721, implemented by task 6473: the
+        crashloop or misconfigured guard files the born-at-L2 watcher-outage
+        escalation and never halts dispatch.
+        """
+        with pytest.raises(HaltNotPermittedError, match='watcher_guard'):
+            policy_for(PauseClass.WATCHER_GUARD).require_may_halt()
+
 
 class TestStoredPauseClass:
     def test_null_reads_as_operator(self):
@@ -150,3 +183,7 @@ class TestStoredPauseClass:
 
     def test_unrecognised_value_reads_as_operator(self):
         assert stored_pause_class('not-a-class') is PauseClass.OPERATOR
+
+    def test_a_legacy_watcher_guard_row_reads_as_its_own_class(self):
+        """Keeping the member keeps a legacy row declinable, not a permanent operator hold."""
+        assert stored_pause_class('watcher_guard') is PauseClass.WATCHER_GUARD

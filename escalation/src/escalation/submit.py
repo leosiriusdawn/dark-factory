@@ -9,11 +9,13 @@ Invocation forms:
 
 Both forms pass 'submit' as the leading token, consumed by the 'submit' subparser.
 
-KEY SEMANTIC: EscalationQueue.submit() writes the Escalation record as-is and
-does NOT compute `level`.  The born-at-L2 stamping that normally lives in
-server.py's _chokepoint_or_submit closure is BYPASSED by the file-backed CLI,
-so this module must replicate the sentinel-born-at-L2 contract (PRD I3) by
-constructing Escalation(level=2, ...) directly.
+KEY SEMANTIC: the CLI files through the one filing entry point
+(``escalation/filing.py::EscalationFiler``), like every other writer, with
+``FilingPolicy.none()`` so each call files exactly one record.  Level 2 is
+not stamped here: it comes from the filer's born-at-L2 rule, which keeps a
+critical/urgent severity and stamps level 2 for a harness sentinel role (PRD
+I3).  A non-sentinel role would be downgraded to a blocking L1, so the CLI
+refuses one at the argument boundary instead.
 
 Severity is restricted to BORN_AT_L2_SEVERITIES (critical, urgent) via argparse
 choices so that a non-L2 severity is rejected at the argument boundary BEFORE
@@ -27,8 +29,19 @@ import logging
 import sys
 from pathlib import Path
 
-from escalation.models import BORN_AT_L2_SEVERITIES, Escalation
-from escalation.queue import EscalationQueue
+from escalation.filing import (
+    Contained,
+    EscalationDraft,
+    EscalationFiler,
+    FilingPolicy,
+    expect_written,
+    subject_for,
+)
+from escalation.models import (
+    BORN_AT_L2_SEVERITIES,
+    HARNESS_SENTINEL_ROLE_PREFIXES,
+    is_harness_sentinel_role,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,13 +49,6 @@ logger = logging.getLogger(__name__)
 # and the server's sentinel namespace (orchestrator-*), keeping on-disk records
 # consistent with server-filed L2s for dashboard/audit.
 DEFAULT_AGENT_ROLE = 'orchestrator-deterministic'
-
-# Harness sentinel role prefixes — mirrors server.py:_HARNESS_SENTINEL_ROLE_PREFIXES.
-# Defined here (rather than imported from server.py) because importing server.py
-# pulls in fastmcp, sweep, dedupe, and other heavy dependencies inappropriate for
-# a lightweight CLI entry point.  Update this tuple whenever server.py's
-# _HARNESS_SENTINEL_ROLE_PREFIXES changes.
-_HARNESS_SENTINEL_ROLE_PREFIXES: tuple[str, ...] = ('harness-', 'orchestrator-')
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -84,9 +90,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_argument(
         '--severity',
         required=True,
-        choices=sorted(BORN_AT_L2_SEVERITIES),
+        choices=sorted(severity.value for severity in BORN_AT_L2_SEVERITIES),
         help=(
-            f'Severity — must be one of {sorted(BORN_AT_L2_SEVERITIES)}. '
+            f'Severity — must be one of {sorted(s.value for s in BORN_AT_L2_SEVERITIES)}. '
             'Only BORN_AT_L2_SEVERITIES values are accepted; the CLI exists '
             'to produce L2 records, and a non-L2 severity would silently '
             'write an L0 record defeating the purpose.'
@@ -113,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         dest='agent_role',
         help=(
             f'Sentinel agent role (default: {DEFAULT_AGENT_ROLE!r}). '
-            f'Must start with one of {_HARNESS_SENTINEL_ROLE_PREFIXES} '
+            f'Must start with one of {HARNESS_SENTINEL_ROLE_PREFIXES} '
             'to satisfy the sentinel namespace contract (enforced).'
         ),
     )
@@ -124,37 +130,45 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 2
 
-    # Validate --agent-role against the sentinel namespace contract.
-    # The CLI stamps level=2 directly, bypassing server.py's _chokepoint_or_submit
-    # downgrade gate.  A non-sentinel role would produce a born-at-L2 record with
-    # a non-sentinel role — exactly the combination the server prevents.  Reject
-    # before any disk write, consistent with the --severity restriction.
-    if not any(args.agent_role.startswith(p) for p in _HARNESS_SENTINEL_ROLE_PREFIXES):
+    # Validate --agent-role against the sentinel namespace contract.  The
+    # filer keeps a critical/urgent severity at level 2 only for a sentinel
+    # role and downgrades any other to a blocking L1, which defeats the CLI's
+    # one purpose, so a non-sentinel role is refused before any disk write,
+    # consistent with the --severity restriction.
+    if not is_harness_sentinel_role(args.agent_role):
         parser.error(
             f'--agent-role {args.agent_role!r} does not start with a sentinel prefix '
-            f'{_HARNESS_SENTINEL_ROLE_PREFIXES}; '
+            f'{HARNESS_SENTINEL_ROLE_PREFIXES}; '
             'only sentinel roles (harness-*, orchestrator-*) may file L2 escalations'
         )
 
-    # EscalationQueue.__init__ creates queue_dir (parents=True, exist_ok=True),
-    # matching the detached OnFailure context where the dir may not yet exist.
-    q = EscalationQueue(args.queue_dir)
-    esc_id = q.make_id(args.task)
+    # The draft is the single validation home (an unregistered category or
+    # dunder --task, an empty summary): its refusal exits 2 before any write.
+    try:
+        draft = EscalationDraft(
+            subject=subject_for(args.task),
+            agent_role=args.agent_role,
+            severity=args.severity,
+            category=args.category,
+            summary=args.summary,
+            detail=args.detail,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    # Stamp level=2 directly — the server's _chokepoint_or_submit path that
-    # normally computes this is bypassed by the file-backed CLI (PRD I3).
-    esc = Escalation(
-        id=esc_id,
-        task_id=args.task,
-        agent_role=args.agent_role,
-        severity=args.severity,
-        category=args.category,
-        summary=args.summary,
-        detail=args.detail,
-        level=2,
-    )
-    q.submit(esc)
-    logger.info('Submitted born-at-L2 escalation: %s [%s]', esc.id, esc.severity)
+    # for_queue_dir's EscalationQueue creates queue_dir (parents=True,
+    # exist_ok=True), matching the detached OnFailure context where the dir
+    # may not yet exist.
+    outcome = EscalationFiler.for_queue_dir(args.queue_dir).file_blocking(draft, FilingPolicy.none())
+    filed = expect_written(outcome, 'escalation submit under FilingPolicy.none()')
+    if isinstance(outcome, Contained):
+        logger.info(
+            'Contained born-at-L2 escalation as an eval-lane artifact (%s): %s [%s] was '
+            'written resolved close_only',
+            outcome.reason, filed, draft.severity,
+        )
+    else:
+        logger.info('Submitted born-at-L2 escalation: %s [%s]', filed, draft.severity)
     return 0
 
 

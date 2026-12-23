@@ -31,6 +31,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -59,6 +60,8 @@ _OCCURRENCE_COLUMNS = [
     'task_id',
     'psi_cpu_some10',
     'detail',
+    'failing_host',
+    'rerun_host',
 ]
 
 _DEBT_COLUMNS = [
@@ -71,6 +74,7 @@ _DEBT_COLUMNS = [
     'prior_resolved_at',
     'prior_resolving_commit',
     'last_occurrence_at',
+    'owner_assigned_at',
 ]
 
 
@@ -426,6 +430,50 @@ class TestFlakeCallSite:
         assert FlakeCallSite.offline_lane == 'offline_lane'
 
 
+_REPORT_FIRST_LINE = '____________________ test_one ____________________'
+_REPORT_LAST_LINE = 'E   AssertionError: the innermost error'
+
+
+def _oversized_report() -> str:
+    """A pytest section longer than ``FAILURE_REPORT_MAX_CHARS``, with a distinct first
+    and last line."""
+    from orchestrator.flake_ledger import FAILURE_REPORT_MAX_CHARS
+
+    filler = 'tests/test_a.py:12: in helper\n'
+    return (
+        f'{_REPORT_FIRST_LINE}\n'
+        + filler * (FAILURE_REPORT_MAX_CHARS // len(filler) + 10)
+        + _REPORT_LAST_LINE
+    )
+
+
+_INNERMOST_ERROR_LINES = 'E       AssertionError: expected 3 rows\nE       assert 4 == 3\n'
+
+
+def _traceback(frames: int) -> str:
+    """A pytest section's traceback through *frames* helper frames, its ``E`` lines last."""
+    return (
+        '____________________ test_one ____________________\n'
+        '\n'
+        '    def test_one(seeded_db):\n'
+        + 'tests/test_a.py:12: in helper\n' * frames
+        + '>       assert count_rows(seeded_db) == 3\n'
+        + _INNERMOST_ERROR_LINES
+        + '\n'
+        'tests/test_a.py:12: AssertionError\n'
+    )
+_LAST_CAPTURED_LINE = 'WARNING  db:db.py:40 the last captured line'
+
+
+def _captured_log(lines: int) -> str:
+    """A pytest captured-log block of *lines* log lines, ending with a distinct line."""
+    return (
+        '------------------------------ Captured log call ------------------------------\n'
+        + 'INFO     db:db.py:31 polling the seed table\n' * lines
+        + _LAST_CAPTURED_LINE
+    )
+
+
 class TestFailureEvidence:
     """Per-test failure evidence a suppression may carry (offline-lane PRD D6)."""
 
@@ -440,13 +488,87 @@ class TestFailureEvidence:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
 
         e = FailureEvidence(kind=EvidenceKind.failed, first_line='AssertionError: x')
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, e).first_line = 'other'
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, e, 'first_line', 'other')
 
     def test_record_dir_defaults_to_none(self) -> None:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
 
         assert FailureEvidence(kind=EvidenceKind.error, first_line='x').record_dir is None
+
+    def test_report_defaults_to_none(self) -> None:
+        from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
+
+        assert FailureEvidence(kind=EvidenceKind.error, first_line='x').report is None
+
+    def test_a_report_within_the_bound_is_held_verbatim(self) -> None:
+        from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
+
+        report = '____ test_one ____\n>   assert 1 == 2\nE   AssertionError\n'
+        assert FailureEvidence(kind=EvidenceKind.failed, first_line='x', report=report).report == report
+
+    def test_an_oversized_report_is_held_middle_elided_within_the_bound(self) -> None:
+        from shared.elision import elide_middle_at_word
+
+        from orchestrator.flake_ledger import (
+            FAILURE_REPORT_MAX_CHARS,
+            EvidenceKind,
+            FailureEvidence,
+        )
+
+        report = _oversized_report()
+        held = FailureEvidence(kind=EvidenceKind.failed, first_line='x', report=report).report
+
+        assert held is not None
+        assert held == elide_middle_at_word(report, FAILURE_REPORT_MAX_CHARS)
+        assert held.startswith(_REPORT_FIRST_LINE)
+        assert held.endswith(_REPORT_LAST_LINE)
+        assert len(held) <= FAILURE_REPORT_MAX_CHARS
+
+    def test_a_long_captured_log_is_elided_before_the_traceback(self) -> None:
+        from shared.elision import elide_middle_at_word
+
+        from orchestrator.flake_ledger import (
+            FAILURE_REPORT_MAX_CHARS,
+            EvidenceKind,
+            FailureEvidence,
+        )
+
+        traceback = _traceback(FAILURE_REPORT_MAX_CHARS // 60)
+        assert FAILURE_REPORT_MAX_CHARS // 2 < len(traceback) < FAILURE_REPORT_MAX_CHARS
+        captured = _captured_log(FAILURE_REPORT_MAX_CHARS // 40)
+        held = FailureEvidence(
+            kind=EvidenceKind.failed, first_line='x', report=traceback + captured,
+        ).report
+
+        assert held is not None
+        assert _INNERMOST_ERROR_LINES in held, 'the E lines survive a long captured log'
+        assert held == traceback + elide_middle_at_word(
+            captured, FAILURE_REPORT_MAX_CHARS - len(traceback),
+        )
+        assert held.endswith(_LAST_CAPTURED_LINE)
+        assert len(held) <= FAILURE_REPORT_MAX_CHARS
+
+    def test_a_traceback_over_the_bound_alone_is_middle_elided_and_its_log_counted_away(
+        self,
+    ) -> None:
+        from shared.elision import elision_marker
+
+        from orchestrator.flake_ledger import (
+            FAILURE_REPORT_MAX_CHARS,
+            EvidenceKind,
+            FailureEvidence,
+        )
+
+        traceback = _oversized_report() + '\n'
+        captured = _captured_log(10)
+        held = FailureEvidence(
+            kind=EvidenceKind.failed, first_line='x', report=traceback + captured,
+        ).report
+
+        assert held is not None
+        assert held.startswith(_REPORT_FIRST_LINE)
+        assert held.endswith(f'{_REPORT_LAST_LINE}\n{elision_marker(len(captured))}')
+        assert len(held) <= FAILURE_REPORT_MAX_CHARS
 
 
 class TestFlakeSuppression:
@@ -808,6 +930,64 @@ class TestFlakeSuppressionFromWire:
         assert rt.test_ids == ('a::t1', 'b::t2')
         assert self._warnings(caplog)
 
+    def test_a_report_round_trips_to_an_equal_suppression(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        s = self._evidenced()
+        assert s.evidence is not None
+        reported = dataclasses.replace(
+            s,
+            evidence={
+                test_id: dataclasses.replace(e, report=f'____ {test_id} ____\nE   boom\n')
+                for test_id, e in s.evidence.items()
+            },
+        )
+
+        assert flake_suppression_from_wire(self._wire(reported)) == reported
+
+    def test_a_wire_entry_with_no_report_key_rebuilds_with_none(self) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        d = self._wire(self._evidenced())
+        for entry in d['evidence'].values():
+            entry.pop('report', None)
+
+        rt = flake_suppression_from_wire(d)
+        assert rt is not None and rt.evidence is not None
+        assert [e.report for e in rt.evidence.values()] == [None, None]
+
+    @pytest.mark.parametrize('bad_report', [12345, ['E   boom'], {'text': 'E   boom'}])
+    def test_a_non_text_wire_report_costs_only_that_report(self, caplog, bad_report) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        s = self._evidenced()
+        assert s.evidence is not None
+        d = self._wire(s)
+        d['evidence']['a::t1']['report'] = bad_report
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.flake_ledger'):
+            rt = flake_suppression_from_wire(d)
+
+        assert rt is not None and rt.evidence is not None
+        assert rt.evidence == s.evidence, 'every entry survives, the bad one without its report'
+        assert self._warnings(caplog)
+
+    def test_an_oversized_wire_report_comes_back_bounded(self) -> None:
+        from shared.elision import elide_middle_at_word
+
+        from orchestrator.flake_ledger import FAILURE_REPORT_MAX_CHARS, flake_suppression_from_wire
+
+        d = self._wire(self._evidenced())
+        d['evidence']['a::t1']['report'] = _oversized_report()
+
+        rt = flake_suppression_from_wire(d)
+        assert rt is not None and rt.evidence is not None
+        assert rt.evidence['a::t1'].report == elide_middle_at_word(
+            _oversized_report(), FAILURE_REPORT_MAX_CHARS,
+        )
+
     def test_the_reconstruction_is_frozen_like_the_original(self) -> None:
         """A wire-built suppression is a value too — the recorder must not be able to
         amend an observation it merely transports."""
@@ -994,6 +1174,26 @@ class TestOccurrenceEvidenceInDetail:
             },
         }
         assert details[self.B] == '{}'
+
+    def test_an_entry_with_a_report_writes_it_beside_the_rest(self, tmp_path: Path) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        report = '____ test_one ____\n>   assert 1 == 2\nE   AssertionError: 1 != 2\n'
+        evidence = dataclasses.replace(self._evidence(), report=report)
+        s = _suppression(test_ids=(self.A,), evidence={self.A: evidence})
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        assert json.loads(self._details(db_path)[self.A]) == {
+            'evidence': {
+                'kind': 'failed',
+                'first_line': 'AssertionError: 1 != 2',
+                'record_dir': '/records/p1',
+                'report': report,
+            },
+        }
 
     def test_an_unconfirmable_row_carries_its_reason_and_its_evidence(
         self, tmp_path: Path,
@@ -1665,6 +1865,133 @@ class TestReadOccurrences:
         assert read_occurrences(tmp_path / 'absent' / 'runs.db') == []
 
 
+
+class TestOccurrenceHosts:
+    """Task 10240: every observation records WHERE the red ran and WHERE the
+    discriminator observed it (and ran any re-run), so a cross-host flake verdict is
+    visible in the ledger rather than inferred."""
+
+    # The flake_occurrence DDL as it stood BEFORE task 10240, copied literally so the
+    # migration test proves an older ledger, not today's schema minus two columns.
+    _PRE_HOST_DDL = """\
+CREATE TABLE IF NOT EXISTS flake_occurrence (   -- append-only; many rows per test; the evidence trail
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    observed_at     TEXT    NOT NULL,   -- ISO-8601 UTC, LEDGER-OWNED (§5.4)
+    test_id         TEXT    NOT NULL,   -- pytest node-id, or script-suite test name
+    project_id      TEXT    NOT NULL,   -- denormalised: the dashboard aggregates across runs.db files
+    verdict         TEXT    NOT NULL,   -- passes_in_isolation | fails_in_isolation | unconfirmable
+    call_site       TEXT    NOT NULL,   -- merge_gate | main_probe | chronic_marker | offline_lane
+    runner          TEXT,               -- 'local' | remote host name — WHERE the discriminator ran
+    merge_sha       TEXT,
+    task_id         TEXT,
+    psi_cpu_some10  REAL,               -- host pressure AT observation (shared.psi), NULL if read_ok=False
+    detail          TEXT    DEFAULT '{}'
+);
+"""
+
+    def test_both_hosts_land_on_every_per_test_row(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression(
+            test_ids=('tests/test_a.py::test_one', 'tests/test_b.py::test_two'),
+            failing_host='host-a',
+            rerun_host='host-b',
+        )
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha='abc', task_id='1')
+
+        rows = read_occurrences(db_path)
+        assert len(rows) == 2
+        assert [(r.failing_host, r.rerun_host) for r in rows] == [('host-a', 'host-b')] * 2
+        raw = _rows(db_path, 'SELECT failing_host, rerun_host FROM flake_occurrence')
+        assert raw == [{'failing_host': 'host-a', 'rerun_host': 'host-b'}] * 2
+
+    def test_an_observation_without_hosts_records_null(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression()
+        assert s.failing_host is None and s.rerun_host is None
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        (row,) = read_occurrences(db_path)
+        assert (row.failing_host, row.rerun_host) == (None, None)
+        raw = _rows(db_path, 'SELECT failing_host, rerun_host FROM flake_occurrence')
+        assert raw == [{'failing_host': None, 'rerun_host': None}]
+
+    def test_both_hosts_cross_the_wire(self) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+        from orchestrator.verify import VerifyResult
+        from orchestrator.verify_runner import result_to_dict
+
+        s = _suppression(failing_host='host-a', rerun_host='host-b')
+        vr = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='', summary='',
+            flake_suppression=s,
+        )
+        wire = json.loads(json.dumps(result_to_dict(vr)))['flake_suppression']
+        assert (wire['failing_host'], wire['rerun_host']) == ('host-a', 'host-b')
+
+        rt = flake_suppression_from_wire(wire)
+        assert rt is not None
+        assert rt == s
+        assert (rt.failing_host, rt.rerun_host) == ('host-a', 'host-b')
+
+    def test_an_older_remotes_payload_without_hosts_rebuilds_with_none(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        wire = json.loads(json.dumps(dataclasses.asdict(_suppression())))
+        del wire['failing_host']
+        del wire['rerun_host']
+
+        rt = flake_suppression_from_wire(wire)
+        assert rt is not None
+        assert (rt.failing_host, rt.rerun_host) == (None, None)
+        assert rt.test_ids == ('tests/test_a.py::test_one',)
+
+    def _seed_pre_host_ledger(self, db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(self._PRE_HOST_DDL)
+            conn.execute(
+                'INSERT INTO flake_occurrence (observed_at, test_id, project_id, verdict, '
+                ' call_site, runner) '
+                "VALUES ('2026-08-01T00:00:00+00:00', 'tests/test_old.py::test_old', "
+                " 'dark_factory', 'passes_in_isolation', 'merge_gate', 'laptop')",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_an_older_ledger_gains_both_columns_and_keeps_its_row(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        self._seed_pre_host_ledger(db_path)
+
+        (old,) = read_occurrences(db_path)
+        assert old.test_id == 'tests/test_old.py::test_old'
+        assert (old.failing_host, old.rerun_host) == (None, None)
+        assert _column_names(db_path, 'flake_occurrence') == _OCCURRENCE_COLUMNS
+
+        record_flake_occurrence(
+            db_path,
+            'dark_factory',
+            _suppression(failing_host='host-a', rerun_host='host-a'),
+            merge_sha=None,
+            task_id=None,
+        )
+        rows = read_occurrences(db_path)
+        assert [(r.test_id, r.failing_host, r.rerun_host) for r in rows] == [
+            ('tests/test_old.py::test_old', None, None),
+            ('tests/test_a.py::test_one', 'host-a', 'host-a'),
+        ]
+
+
 def _debt_row(**overrides):
     """A :class:`DebtRow` for the pure-builder tests — no DB round-trip needed."""
     from orchestrator.flake_ledger import DebtRow
@@ -1736,23 +2063,76 @@ class TestDebtContext:
     def test_is_frozen(self) -> None:
         import dataclasses
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, _lane_context()).command = 'other'
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, _lane_context(), 'command', 'other')
 
-    def test_debt_trigger_has_exactly_two_members(self) -> None:
+    def test_debt_trigger_has_exactly_four_members(self) -> None:
         from orchestrator.flake_ledger import DebtTrigger
 
-        assert {t.value for t in DebtTrigger} == {'cleared', 'recovered'}
+        assert {t.value for t in DebtTrigger} == {
+            'cleared', 'recovered', 'reported_chronic', 'suppressed',
+        }
 
     def test_only_the_call_site_and_the_trigger_are_required(self) -> None:
         from orchestrator.flake_ledger import DebtContext, DebtTrigger, FlakeCallSite
 
         ctx = DebtContext(
             call_site=FlakeCallSite.merge_gate,
-            trigger=DebtTrigger.cleared,
+            trigger=DebtTrigger.suppressed,
             evidence=(_occurrence(1),),
         )
         assert (ctx.command, ctx.heads, ctx.evidence) == (None, (), (_occurrence(1),))
+
+    def test_a_single_occurrence_context_names_its_head_in_both_places(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            single_occurrence_context,
+        )
+
+        ctx = single_occurrence_context(
+            FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+            head=_LANE_HEAD, kind=EvidenceKind.error, first_line='RuntimeError: x',
+        )
+
+        assert ctx == DebtContext(
+            call_site=FlakeCallSite.merge_gate,
+            trigger=DebtTrigger.suppressed,
+            heads=(_LANE_HEAD,),
+            evidence=(RecentOccurrence(None, _LANE_HEAD, EvidenceKind.error, 'RuntimeError: x'),),
+        )
+
+    def test_a_single_occurrence_context_without_a_head_states_none(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            single_occurrence_context,
+        )
+
+        ctx = single_occurrence_context(
+            FlakeCallSite.chronic_marker, DebtTrigger.reported_chronic,
+            head='', kind=EvidenceKind.failed, first_line='line',
+        )
+
+        assert ctx.heads == ()
+        assert ctx.evidence == (RecentOccurrence(None, None, EvidenceKind.failed, 'line'),)
+
+    def test_a_single_occurrence_context_refuses_an_unknown_kind(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            FlakeCallSite,
+            single_occurrence_context,
+        )
+
+        with pytest.raises(ValueError, match='bogus'):
+            single_occurrence_context(
+                FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+                head=_LANE_HEAD, kind=cast(Any, 'bogus'), first_line='x',
+            )
 
     def test_more_evidence_than_the_limit_is_refused_by_name(self) -> None:
         from orchestrator.flake_ledger import DEBT_CONTEXT_EVIDENCE_LIMIT
@@ -1812,6 +2192,93 @@ class TestDebtContext:
             assert debt_context_from_json(text) is None
 
         assert caplog.records
+
+
+class TestRecentOccurrenceReport:
+    """A de-flake context's occurrence carries its failing run's bounded pytest report,
+    through ``single_occurrence_context`` and the due list's codec.  SYNC-ONLY CLASS."""
+
+    REPORT = '____ test_one ____\n>   assert flaky()\nE   AssertionError\n'
+
+    def _reported_context(self):
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            single_occurrence_context,
+        )
+
+        return single_occurrence_context(
+            FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+            head=_LANE_HEAD, kind=EvidenceKind.failed, first_line='AssertionError',
+            report=self.REPORT,
+        )
+
+    def test_report_defaults_to_none(self) -> None:
+        from orchestrator.flake_ledger import EvidenceKind, RecentOccurrence
+
+        assert RecentOccurrence(None, None, EvidenceKind.failed, 'x').report is None
+
+    def test_a_report_within_the_bound_is_held_verbatim(self) -> None:
+        from orchestrator.flake_ledger import EvidenceKind, RecentOccurrence
+
+        assert RecentOccurrence(None, None, EvidenceKind.failed, 'x', self.REPORT).report == (
+            self.REPORT
+        )
+
+    def test_an_oversized_report_is_held_middle_elided_within_the_bound(self) -> None:
+        from shared.elision import elide_middle_at_word
+
+        from orchestrator.flake_ledger import (
+            FAILURE_REPORT_MAX_CHARS,
+            EvidenceKind,
+            RecentOccurrence,
+        )
+
+        held = RecentOccurrence(
+            None, None, EvidenceKind.failed, 'x', report=_oversized_report(),
+        ).report
+
+        assert held is not None
+        assert held == elide_middle_at_word(_oversized_report(), FAILURE_REPORT_MAX_CHARS)
+        assert len(held) <= FAILURE_REPORT_MAX_CHARS
+
+    def test_a_single_occurrence_context_carries_its_report(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            single_occurrence_context,
+        )
+
+        assert [e.report for e in self._reported_context().evidence] == [self.REPORT]
+        unreported = single_occurrence_context(
+            FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+            head=_LANE_HEAD, kind=EvidenceKind.failed, first_line='AssertionError',
+        )
+        assert [e.report for e in unreported.evidence] == [None]
+
+    def test_the_json_codec_round_trips_a_report(self) -> None:
+        from orchestrator.flake_ledger import debt_context_from_json, debt_context_to_json
+
+        ctx = self._reported_context()
+        assert debt_context_from_json(debt_context_to_json(ctx)) == ctx
+
+    def test_a_context_written_before_the_report_field_decodes_with_none(self) -> None:
+        from orchestrator.flake_ledger import debt_context_from_json
+
+        text = json.dumps({
+            'call_site': 'merge_gate',
+            'trigger': 'suppressed',
+            'heads': [_LANE_HEAD],
+            'evidence': [
+                {'pass_id': None, 'head': _LANE_HEAD, 'kind': 'failed', 'first_line': 'x'},
+            ],
+        })
+
+        rt = debt_context_from_json(text)
+        assert rt is not None
+        assert [e.report for e in rt.evidence] == [None]
 
 
 class TestBuildDeflakeTaskArguments:
@@ -1936,14 +2403,14 @@ class TestBuildDeflakeTaskArguments:
         which is exactly what θ's class-2 age backstop would then escalate on."""
         from orchestrator.flake_ledger import (
             RESPONSIBILITY_FIX_ROOT_DEFECT,
-            RESPONSIBILITY_REMOVE_FROM_LEDGER,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
             build_deflake_task_arguments,
         )
 
         description = build_deflake_task_arguments(_debt_row())['description']
 
         assert RESPONSIBILITY_FIX_ROOT_DEFECT in description
-        assert RESPONSIBILITY_REMOVE_FROM_LEDGER in description
+        assert RESPONSIBILITY_KEEP_NODE_ID_STABLE in description
 
     @staticmethod
     def _metadata(row) -> dict:
@@ -1972,7 +2439,7 @@ class TestBuildDeflakeTaskArguments:
             LIVE_DEPENDENCY_ROOT_DEFECT,
             NEVER_WIDEN_A_TIMEOUT,
             RESPONSIBILITY_FIX_ROOT_DEFECT,
-            RESPONSIBILITY_REMOVE_FROM_LEDGER,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
             DebtTrigger,
             build_deflake_task_arguments,
         )
@@ -1995,7 +2462,7 @@ class TestBuildDeflakeTaskArguments:
             *ctx.heads,
             *ctx.pass_ids,
             RESPONSIBILITY_FIX_ROOT_DEFECT,
-            RESPONSIBILITY_REMOVE_FROM_LEDGER,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
             NEVER_WIDEN_A_TIMEOUT,
             LIVE_DEPENDENCY_ROOT_DEFECT,
             LANE_TEST_NOT_ON_MERGE_GATE,
@@ -2060,7 +2527,7 @@ class TestBuildDeflakeTaskArguments:
         row = _debt_row()
         evidence = (_occurrence(1), _occurrence(2))
         ctx = DebtContext(
-            call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.cleared, evidence=evidence,
+            call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed, evidence=evidence,
         )
         description = build_deflake_task_arguments(row, ctx)['description']
 
@@ -2072,6 +2539,100 @@ class TestBuildDeflakeTaskArguments:
             for text in (entry.pass_id, entry.kind.value, entry.first_line):
                 assert text in description[fields_end:-len(golden[fields_end:])], text
 
+    _REPORT = (
+        '____________________ test_one ____________________\n'
+        '\n'
+        '    def test_one():\n'
+        '>       assert flaky()\n'
+        'E       AssertionError: assert False\n'
+        '\n'
+        'tests/test_a.py:7: AssertionError\n'
+        '------------------------------ Captured log call ------------------------------\n'
+        'WARNING  orchestrator.x:x.py:12 slow call'
+    )
+
+    @staticmethod
+    def _assert_report_beneath(text: str, occurrence_line: str, report: str) -> int:
+        """Every non-blank line of *report* appears in *text*, in order, after
+        *occurrence_line*, each on its own line indented deeper than an occurrence
+        line's two spaces.  Returns where the report's last line ends."""
+        cursor = text.index(occurrence_line) + len(occurrence_line)
+        for report_line in filter(str.strip, report.splitlines()):
+            found = re.compile(r'\n {3,}' + re.escape(report_line) + r'\n').search(text, cursor)
+            assert found, report_line
+            cursor = found.end() - 1
+        return cursor
+
+    def test_a_merge_gate_occurrence_with_a_report_renders_it_beneath_its_line(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            FlakeCallSite,
+            build_deflake_task_arguments,
+        )
+
+        row = _debt_row()
+        occurrence = dataclasses.replace(_occurrence(1), report=self._REPORT)
+        ctx = DebtContext(
+            call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed,
+            evidence=(occurrence,),
+        )
+        description = build_deflake_task_arguments(row, ctx)['description']
+
+        golden = merge_gate_deflake_description(row)
+        fields_end = golden.index('\n\nWhat that verdict means')
+        assert description.startswith(golden[:fields_end])
+        assert description.endswith(golden[fields_end:])
+        report_end = self._assert_report_beneath(description, 'failed: line 1\n', self._REPORT)
+        assert report_end <= len(description) - len(golden[fields_end:])
+
+    def test_a_report_on_the_second_occurrence_renders_after_it_alone(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            FlakeCallSite,
+            build_deflake_task_arguments,
+        )
+
+        def described(*evidence) -> str:
+            ctx = DebtContext(
+                call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed,
+                evidence=evidence,
+            )
+            return build_deflake_task_arguments(_debt_row(), ctx)['description']
+
+        plain = described(_occurrence(1), _occurrence(2)).splitlines(keepends=True)
+        first_line = next(line for line in plain if 'failed: line 1' in line)
+        second_line = next(line for line in plain if 'failed: line 2' in line)
+
+        description = described(
+            _occurrence(1), dataclasses.replace(_occurrence(2), report=self._REPORT),
+        )
+
+        assert first_line + second_line in description
+        self._assert_report_beneath(description, first_line + second_line, self._REPORT)
+
+    def test_a_lane_occurrence_with_a_report_renders_it_too(self) -> None:
+        from orchestrator.flake_ledger import (
+            EvidenceKind,
+            RecentOccurrence,
+            build_deflake_task_arguments,
+        )
+
+        ctx = _lane_context(evidence=(
+            RecentOccurrence(
+                pass_id=_LANE_PASS, head=_LANE_HEAD, kind=EvidenceKind.failed,
+                first_line='AssertionError: 3 != 4', report=self._REPORT,
+            ),
+        ))
+        description = build_deflake_task_arguments(_debt_row(), ctx)['description']
+
+        self._assert_report_beneath(description, 'failed: AssertionError: 3 != 4\n', self._REPORT)
+
     def test_a_merge_gate_context_without_evidence_is_the_golden(self) -> None:
         from orchestrator.flake_ledger import (
             DebtContext,
@@ -2081,11 +2642,40 @@ class TestBuildDeflakeTaskArguments:
         )
 
         row = _debt_row()
-        ctx = DebtContext(call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.cleared)
+        ctx = DebtContext(call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed)
 
         assert build_deflake_task_arguments(row, ctx)['description'] == (
             merge_gate_deflake_description(row)
         )
+
+    def test_a_merge_gate_context_stamps_the_suppressed_trigger(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            build_deflake_task_arguments,
+        )
+
+        row = _debt_row()
+        sha = _LANE_HEAD
+        ctx = DebtContext(
+            call_site=FlakeCallSite.merge_gate,
+            trigger=DebtTrigger.suppressed,
+            heads=(sha,),
+            evidence=(RecentOccurrence(None, sha, EvidenceKind.failed, 'AssertionError: x'),),
+        )
+        args = build_deflake_task_arguments(row, ctx)
+
+        assert args['title'] == build_deflake_task_arguments(row)['title']
+        assert args['metadata'] == {
+            **self._metadata(row),
+            'flake_debt_call_site': 'merge_gate',
+            'flake_debt_trigger': 'suppressed',
+        }
+        assert 'failed: AssertionError: x' in args['description']
+        assert sha[:12] in args['description']
 
     def test_building_with_a_context_opens_no_connection(self, monkeypatch) -> None:
         from orchestrator.flake_ledger import build_deflake_task_arguments
@@ -2094,6 +2684,131 @@ class TestBuildDeflakeTaskArguments:
         build_deflake_task_arguments(_debt_row(), _lane_context())
 
         assert opened == []
+
+    @pytest.mark.parametrize('offline_lane', [False, True], ids=['merge-gate', 'offline-lane'])
+    def test_the_reader_names_the_test_the_writer_filed(self, offline_lane) -> None:
+        """``debt_test_of`` reads back exactly the debt ``build_deflake_task_arguments``
+        filed, so the ledger's writer and reader agree on which task the ledger owns."""
+        from orchestrator.flake_ledger import build_deflake_task_arguments, debt_test_of
+
+        row = _debt_row()
+        context = _lane_context() if offline_lane else None
+        metadata = build_deflake_task_arguments(row, context)['metadata']
+
+        assert debt_test_of(metadata) == row.test_id
+
+    @pytest.mark.parametrize(
+        'metadata',
+        [{}, {'flake_debt_test': ''}, {'flake_debt_test': 7}, {'flake_debt_test': ['x']}],
+        ids=['absent', 'empty', 'int', 'list'],
+    )
+    def test_a_task_the_ledger_did_not_file_owns_no_debt(self, metadata) -> None:
+        from orchestrator.flake_ledger import debt_test_of
+
+        assert debt_test_of(metadata) is None
+
+
+_CHRONIC_HEAD = '7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b'
+_CHRONIC_LINE = (
+    'reify run_all.sh: chronic flaky member test_reify_member.sh '
+    '(flaky in 4 of last 20 recorded runs)'
+)
+
+
+def _chronic_context():
+    """The context a reify chronic-flaky WARNING line hands ``open_debt``."""
+    from orchestrator.flake_ledger import (
+        DebtContext,
+        DebtTrigger,
+        EvidenceKind,
+        FlakeCallSite,
+        RecentOccurrence,
+    )
+
+    return DebtContext(
+        call_site=FlakeCallSite.chronic_marker,
+        trigger=DebtTrigger.reported_chronic,
+        heads=(_CHRONIC_HEAD,),
+        evidence=(
+            RecentOccurrence(
+                pass_id=None, head=_CHRONIC_HEAD, kind=EvidenceKind.failed,
+                first_line=_CHRONIC_LINE,
+            ),
+        ),
+    )
+
+
+class TestChronicMarkerDeflakeText:
+    """A chronic-marker debt's de-flake task is worded for reify's retry, not for a
+    merge-gate suppression the gate never performed (plans/flake-ledger-prd.md §5.10).
+    SYNC-ONLY CLASS."""
+
+    def test_the_title_names_reify_as_the_reporter(self) -> None:
+        from orchestrator.flake_ledger import build_deflake_task_arguments
+
+        row = _debt_row(test_id='test_reify_member.sh', open_count=2)
+        title = build_deflake_task_arguments(row, _chronic_context())['title']
+
+        assert title == (
+            f'Flake debt: {row.test_id} — reported chronic by reify run_all.sh, '
+            f'cycle {row.open_count}'
+        )
+        scanned = title.replace(row.test_id, '').lower()
+        for word in TestBuildDeflakeTaskArguments.REMEDY_WORDS:
+            assert word not in scanned, word
+
+    def test_the_description_carries_the_evidence_and_the_constraints(self) -> None:
+        from orchestrator.flake_ledger import (
+            NEVER_WIDEN_A_TIMEOUT,
+            RESPONSIBILITY_FIX_ROOT_DEFECT,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
+            build_deflake_task_arguments,
+        )
+
+        row = _debt_row(test_id='test_reify_member.sh')
+        description = build_deflake_task_arguments(row, _chronic_context())['description']
+
+        for text in (
+            _CHRONIC_LINE,
+            row.test_id,
+            NEVER_WIDEN_A_TIMEOUT,
+            RESPONSIBILITY_FIX_ROOT_DEFECT,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
+        ):
+            assert text in description, text
+
+    def test_the_description_makes_no_merge_gate_suppression_claim(self) -> None:
+        from orchestrator.flake_ledger import build_deflake_task_arguments
+
+        description = build_deflake_task_arguments(
+            _debt_row(test_id='test_reify_member.sh'), _chronic_context(),
+        )['description']
+
+        assert 'SUPPRESSED the red' not in description
+        assert 'merge landed' not in description
+
+    def test_the_metadata_names_the_call_site_and_the_trigger(self) -> None:
+        from orchestrator.flake_ledger import (
+            DEBT_CALL_SITE_KEY,
+            DEBT_TRIGGER_KEY,
+            build_deflake_task_arguments,
+        )
+
+        args = build_deflake_task_arguments(
+            _debt_row(test_id='test_reify_member.sh'), _chronic_context(),
+        )
+
+        assert args['metadata'][DEBT_CALL_SITE_KEY] == 'chronic_marker'
+        assert args['metadata'][DEBT_TRIGGER_KEY] == 'reported_chronic'
+        assert (args['priority'], args['planning_mode']) == ('medium', True)
+
+    def test_the_context_round_trips_through_the_due_list_codec(self) -> None:
+        from orchestrator.flake_ledger import debt_context_from_json, debt_context_to_json
+
+        ctx = _chronic_context()
+
+        assert debt_context_from_json(debt_context_to_json(ctx)) == ctx
+
 
 def _task(task_id: str, status: str | None = 'deferred', combined: bool = False) -> SubmittedTask:
     """A planning-mode ``submit_task`` outcome: the task, created ``deferred``."""
@@ -4105,6 +4820,198 @@ class TestReEntryDischargesTheOwner:
         assert stored.open_count == 2
 
 
+@pytest.mark.asyncio
+class TestOwnerAssignedAt:
+    """The ledger records WHEN it claimed the current owner (task 13188).  ASYNC-ONLY CLASS.
+
+    The age backstop measures a replacement owner's own tenure from this stamp, so it is
+    written by the same conditional claim that writes the owner, and discharged with it.
+    """
+
+    T0 = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
+    T1 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    T2 = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    TEST_ID = 'tests/test_a.py::test_one'
+
+    async def test_a_first_claim_stamps_the_call_instant(self, tmp_path: Path) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_ledger import open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=FakeLedgerTaskClient(), now=self.T0,
+        )
+
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at) == ('deflake-1', self.T0.isoformat())
+        assert returned is not None
+        assert (returned.owner_task_id, returned.owner_assigned_at) == (
+            'deflake-1', self.T0.isoformat(),
+        )
+
+    async def test_a_replacement_stamps_its_own_instant_and_keeps_the_cycle_age(
+        self, tmp_path: Path,
+    ) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+        from _flake_ledger_seed import seed_debt
+
+        from orchestrator.flake_ledger import ensure_schema, open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(
+            db_path, test_id=self.TEST_ID, opened_at=self.T0.isoformat(),
+            owner_task_id='9001', owner_assigned_at=self.T0.isoformat(),
+        )
+        fake = FakeLedgerTaskClient(statuses={'9001': 'cancelled'})
+
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T1,
+        )
+
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at, stored.opened_at) == (
+            'deflake-1', self.T1.isoformat(), self.T0.isoformat(),
+        )
+        assert returned is not None and returned.owner_assigned_at == self.T1.isoformat()
+
+    async def test_a_repeat_with_a_live_owner_keeps_the_stamp(self, tmp_path: Path) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_ledger import open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        fake = FakeLedgerTaskClient(status_after_submit='pending')
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T0)
+
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T1,
+        )
+
+        assert fake.filed == ['deflake-1']
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at) == ('deflake-1', self.T0.isoformat())
+        assert returned is not None and returned.owner_assigned_at == self.T0.isoformat()
+
+    async def test_a_re_entry_discharges_the_stamp_with_the_owner(self, tmp_path: Path) -> None:
+        from _flake_ledger_seed import seed_debt
+
+        from orchestrator.flake_ledger import ensure_schema, open_debt
+
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(
+            db_path, test_id=self.TEST_ID, opened_at=self.T0.isoformat(),
+            resolved_at=self.T1.isoformat(), owner_task_id='9001',
+            owner_assigned_at=self.T0.isoformat(),
+        )
+
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, now=self.T2)
+
+        (raw,) = _rows(db_path, 'SELECT * FROM flake_debt')
+        assert (raw['owner_task_id'], raw['owner_assigned_at'], raw['open_count']) == (
+            None, None, 2,
+        )
+
+
+class TestOwnerAssignedAtMigration:
+    """A ledger written before task 13188 gains ``owner_assigned_at`` on its next open."""
+
+    TEST_ID = 'tests/test_a.py::test_one'
+    OPENED_AT = '2026-11-28T09:00:00+00:00'
+
+    def _seed_pre_column_ledger(self, db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                'CREATE TABLE flake_debt ('
+                '    test_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, '
+                '    opened_at TEXT NOT NULL, resolved_at TEXT, owner_task_id TEXT, '
+                '    open_count INTEGER NOT NULL DEFAULT 1, prior_resolved_at TEXT, '
+                '    prior_resolving_commit TEXT, last_occurrence_at TEXT NOT NULL)'
+            )
+            conn.execute(
+                'INSERT INTO flake_debt (test_id, project_id, opened_at, owner_task_id, '
+                ' last_occurrence_at) '
+                "VALUES (?, 'dark_factory', ?, '9001', ?)",
+                (self.TEST_ID, self.OPENED_AT, self.OPENED_AT),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_an_older_ledger_gains_the_column_and_reads_it_unrecorded(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator.flake_ledger import ensure_schema, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        self._seed_pre_column_ledger(db_path)
+
+        row = read_debt(db_path, self.TEST_ID)
+
+        assert row is not None
+        assert (row.owner_task_id, row.owner_assigned_at) == ('9001', None)
+        assert _column_names(db_path, 'flake_debt') == _DEBT_COLUMNS
+
+        ensure_schema(db_path)
+        again = read_debt(db_path, self.TEST_ID)
+        assert again == row
+        assert _column_names(db_path, 'flake_debt') == _DEBT_COLUMNS
+
+
+@pytest.mark.asyncio
+class TestRecurrenceOfAnAcceptedRow:
+    """A recurrence of a test whose cancelled owner was accepted as won't-fix (task 13113).
+    ASYNC-ONLY CLASS.
+
+    ``open_debt`` replaces the cancelled owner exactly as it replaces any cancelled owner,
+    and that re-point is what stops the acceptance covering the row: the acceptance is
+    keyed on the cycle AND the owner it was recorded against.
+    """
+
+    T0 = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
+    T1 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    T2 = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    TEST_ID = 'tests/test_a.py::test_one'
+
+    async def test_the_replacement_owner_is_filed_and_the_acceptance_stops_covering(
+        self, tmp_path: Path,
+    ) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_debt_acceptance import (
+            DebtAcceptance,
+            accept_debt,
+            acceptances_covering,
+        )
+        from orchestrator.flake_ledger import open_debt, read_debt
+        from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
+
+        db_path = tmp_path / 'runs.db'
+        fake = FakeLedgerTaskClient()
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T0)
+        fake.cancel('deflake-1')
+        accepted = await accept_debt(
+            db_path, self.TEST_ID, ruling='Leo 2026-11-28, item 731', task_client=fake,
+            now=self.T1, owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
+        )
+        assert isinstance(accepted, DebtAcceptance)
+
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T2)
+
+        assert fake.filed == ['deflake-1', 'deflake-2']
+        assert fake.commit_calls[-1] == ['deflake-2']
+        row = read_debt(db_path, self.TEST_ID)
+        assert row is not None
+        assert (row.owner_task_id, row.open_count) == ('deflake-2', accepted.open_count)
+        assert acceptances_covering(db_path, [row]) == {}
+
+
 def _seed_debt_raw(
     db_path: Path,
     *,
@@ -4447,12 +5354,9 @@ class TestOpenDebtInvariantDegrades:
     the merge queue: a ledger failure must never fail a verify or a merge.  Every case
     below degrades to an honest value and logs LOUDLY with ``exc_info``.
 
-    The DIRECTION of the failure matters as much as the fact of it.  Unlike
-    ``chronic_flake._has_open_dedup_match``, which fails OPEN towards filing, an
-    unreadable status here must NOT file: there, a duplicate is bounded by
-    ``FilingLedger``'s multi-day per-test rate limit; here there is no rate limit, so a
-    transient MCP outage during a suppression burst would file one duplicate per
-    suppression.  And INV-3 says corroborate BEFORE acting — an unreadable status is not
+    The DIRECTION of the failure matters as much as the fact of it.  An unreadable
+    status must NOT file: there is no rate limit here, so a transient MCP outage during
+    a suppression burst would file one duplicate per suppression.  And INV-3 says corroborate BEFORE acting — an unreadable status is not
     evidence the owner went terminal, so filing on it is acting on a FAILED
     corroboration.  A missed filing is cheaply recoverable (the next suppression of the
     same test retries); a duplicate task tree is not.
@@ -5097,9 +6001,11 @@ class TestOpenDebtOwnerClaimIsConditional:
         seen: list[tuple[str, str | None]] = []
         real = fl._write_owner_task_id
 
-        def _recording(db, test_id, owner_task_id, *, expected_owner):
+        def _recording(db, test_id, owner_task_id, *, expected_owner, assigned_at):
             seen.append((owner_task_id, expected_owner))
-            return real(db, test_id, owner_task_id, expected_owner=expected_owner)
+            return real(
+                db, test_id, owner_task_id, expected_owner=expected_owner, assigned_at=assigned_at,
+            )
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(fl, '_write_owner_task_id', _recording)

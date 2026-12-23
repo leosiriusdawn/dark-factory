@@ -15,9 +15,9 @@ from pathlib import Path
 import pytest
 from _fm_helpers import load_script_module
 
+from fused_memory.memory_metadata import PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.grouped_read import PARENT_ID_KEY, SIGHTING_KIND
 
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 

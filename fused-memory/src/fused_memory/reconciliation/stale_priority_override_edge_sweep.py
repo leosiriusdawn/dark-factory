@@ -13,9 +13,8 @@ order). Distinct from the task 2319/2351 WRITE-TIME under-invalidation guard
 (``_invalidate_stale_superseded_ttl_edges`` in memory_service.py), which only
 fires when a NEW conflicting episode is written — a consumed/expired override
 with no new write never trips it. This module is the recurring deterministic
-sweep that closes that gap, mirroring task 2613's
-``stale_status_snapshot_edge_sweep`` precedent exactly (pure lexical
-extractor(s) + pure decision core + best-effort async orchestrator).
+sweep that closes that gap: pure lexical extractor(s) + pure decision core +
+best-effort async orchestrator.
 
 Design decisions (captured in plan.json):
 
@@ -39,21 +38,18 @@ Design decisions (captured in plan.json):
   OR (TTL edge whose live ``ttl_until`` has elapsed). A task still present with
   any live override never selects — conservative under-invalidation
   (self-heals next cycle) is the correct bias for an irreversible
-  invalidation, mirroring 2613's invalidate-only-on-positively-terminal
-  fail-safe.
+  invalidation: an edge is retired only on a positive staleness answer.
+  A fact reporting that an override was cleared or is absent
+  (``asserts_override_absence``) is never a candidate at all.
 - Subject task_id is extracted lexically from LLM-generated edge fact text:
   gate on the "priority override" phrase, then a SINGLE ``TASK_REF_RE``
-  subject id; multi-subject and no-subject facts are never candidates
-  (mirrors 2613's count-only exclusion).
-- The live overrides-DB read is replicated in-module via
-  ``shared.async_sqlite_base`` plumbing (no orchestrator import, no
-  ``server.tools`` import — that would create an import cycle), injectable
-  into the orchestrator for hermetic tests (mirroring how 2613 injects
-  ``taskmaster``).
+  subject id; multi-subject and no-subject facts are never candidates,
+  because a fact naming several tasks cannot be judged stale by one of them.
+- The live overrides-DB read goes through ``shared.scheduler_overrides``
+  (the store every override writer uses), injectable into the orchestrator
+  so tests run hermetically without a live database.
 
-Best-effort throughout (modelled on
-``stale_status_snapshot_edge_sweep.sweep_stale_status_snapshot_edges``): a
-transient read failure aborts the cycle no-op (self-heals next cycle); a
+Best-effort throughout: a transient read failure aborts the cycle no-op (self-heals next cycle); a
 per-edge ``update_edge`` failure does NOT abort the loop;
 ``asyncio.CancelledError`` / ``KeyboardInterrupt`` / ``SystemExit`` are
 re-raised unchanged.
@@ -68,17 +64,43 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from shared.async_sqlite_base import apply_full_durability_pragmas, connect_daemon
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 
 from fused_memory.backends.graphiti_client import apply_incompleteness_policy
 from fused_memory.models.scope import resolve_main_checkout
-from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
-    _SWEEP_AGENT_ID,
-    flatten_dedup_edges,
-)
-from fused_memory.reconciliation.task_filter import TASK_REF_RE
+from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
 
 logger = logging.getLogger(__name__)
+
+# Written to update_edge's agent_id — identifies this sweep's writes in the
+# write journal / audit trail, mirroring degenerate_task_node_sweep's
+# convention of stamping a stable, identifiable actor.
+_SWEEP_AGENT_ID = 'recon-stage-memory_consolidator'
+
+
+def flatten_dedup_edges(grouped: dict[str, list[dict]]) -> list[dict]:
+    """Flatten get_all_valid_edges' dict[entity_uuid, list[EdgeDict]] shape.
+
+    ``GraphitiBackend.get_all_valid_edges``'s undirected MATCH pattern
+    double-attributes each directed edge under both its source and target
+    entity UUID. This flattens the grouping and dedups by ``edge['uuid']``,
+    keeping the first-seen occurrence, so each edge is considered exactly
+    once by the rest of the sweep.
+
+    Pure: no I/O, no side effects.
+    """
+    seen: set[str] = set()
+    result: list[dict] = []
+    for edges in grouped.values():
+        for edge in edges:
+            uuid = edge['uuid']
+            if uuid in seen:
+                continue
+            seen.add(uuid)
+            result.append(edge)
+    return result
+
 
 # --------------------------------------------------------------------------- #
 # extract_priority_override_task_id — pure lexical extraction
@@ -89,7 +111,7 @@ logger = logging.getLogger(__name__)
 # words, so LLM-generated free text with double spaces/newlines still
 # matches). A fact without this phrase is not a priority-override edge this
 # sweep concerns itself with at all. Source of truth for the phrase grammar:
-# services/memory_service.py::_PRIORITY_OVERRIDE_TTL_FACT_RE (the write-time
+# services/episode_identity.py::_PRIORITY_OVERRIDE_TTL_FACT_RE (the write-time
 # guard anchors on the identical "priority[-\s]+override" phrase).
 _PRIORITY_OVERRIDE_GATE_RE: re.Pattern[str] = re.compile(
     r'\bpriority[-\s]+override\b',
@@ -106,14 +128,18 @@ def extract_priority_override_task_id(fact: str) -> int | None:
     - *fact* has no single distinct extractable subject: either zero
       ``TASK_REF_RE`` ids, or two-or-more distinct ids (a multi-subject event
       record). Requiring exactly one distinct subject excludes multi-id
-      records from candidacy, mirroring 2613's count-only exclusion.
+      records from candidacy: one subject's state cannot decide a fact
+      that names several; or
+    - *fact* reports that the override ended or is absent
+      (``asserts_override_absence``): it asserts no override for any task.
 
     Algorithm:
       1. Gate on ``_PRIORITY_OVERRIDE_GATE_RE`` against the raw fact text;
          short-circuit to None when absent.
-      2. Collect ``TASK_REF_RE`` subject ids ('task N' / 'df N' / '#N' /
-         'task/N' — the shared task-reference grammar 2613 and task_filter
-         already use, so this stays in sync if that grammar changes; the
+      2. Short-circuit to None when ``asserts_override_absence(fact)``.
+      3. Collect ``TASK_REF_RE`` subject ids ('task N' / 'df N' / '#N' /
+         'task/N' — the shared task-reference grammar recon_prose_grammar
+         owns, so this stays in sync if that grammar changes; the
          slash form was admitted by task 3403). Return the id iff
          exactly one distinct id is present, else None. Bare digits without a
          task/df/# prefix (dates, TTL seconds, pin orders) are never
@@ -123,6 +149,8 @@ def extract_priority_override_task_id(fact: str) -> int | None:
     """
     fact = fact or ''
     if not _PRIORITY_OVERRIDE_GATE_RE.search(fact):
+        return None
+    if asserts_override_absence(fact):
         return None
 
     ids = {int(m.group(1)) for m in TASK_REF_RE.finditer(fact)}
@@ -138,7 +166,7 @@ def extract_priority_override_task_id(fact: str) -> int | None:
 # Requires BOTH a "priority[-\s]+override" phrase AND a "TTL" token, in either
 # order (re.I | re.S so the two tokens may be separated by newlines and the
 # phrase's own separator tolerates double spaces / newlines). Parallel matcher
-# to — source of truth — services/memory_service.py::_PRIORITY_OVERRIDE_TTL_FACT_RE
+# to — source of truth — services/episode_identity.py::_PRIORITY_OVERRIDE_TTL_FACT_RE
 # (the write-time under-invalidation guard). Kept as a module-local mirror
 # rather than cross-importing the private service helper into reconciliation,
 # so the TTL-fact grammar stays consistent with the write-time guard without a
@@ -163,6 +191,30 @@ def is_ttl_override_fact(fact: str) -> bool:
     Pure: no I/O, no side effects.
     """
     return bool(fact) and _TTL_OVERRIDE_FACT_RE.search(fact) is not None
+
+
+# --------------------------------------------------------------------------- #
+# asserts_override_absence — pure classifier
+# --------------------------------------------------------------------------- #
+
+_OVERRIDE_ABSENCE_RE: re.Pattern[str] = re.compile(
+    r'\b(?:cleared|clearing|removed|deleted|expired|consumed|revoked|unpinned|'
+    r'absence|absent|no longer|not (?:in|present|pinned))\b',
+    re.IGNORECASE,
+)
+
+
+def asserts_override_absence(fact: str) -> bool:
+    """Return True iff *fact* reports that an override ended or is absent.
+
+    Such a fact stays true once its task leaves ``scheduler_overrides.db``,
+    so the "task absent => stale" arm would invert on it and retire a correct
+    record. Matching an extra word only ever under-invalidates, which is this
+    module's chosen bias.
+
+    Pure: no I/O, no side effects.
+    """
+    return bool(fact) and _OVERRIDE_ABSENCE_RE.search(fact) is not None
 
 
 # --------------------------------------------------------------------------- #
@@ -192,7 +244,7 @@ def select_stale_priority_override_edges(
     ``ttl_until``) is never selected. A transient read gap or still-live
     override can only UNDER-select (self-heals next cycle), never wrongly
     retire a valid edge — the correct fail-safe bias for an irreversible
-    invalidation, mirroring 2613's invalidate-only-on-positively-terminal.
+    invalidation: only a positive staleness answer retires an edge.
 
     Args:
         edges: Candidate edges (as returned by ``flatten_dedup_edges``).
@@ -221,17 +273,6 @@ def select_stale_priority_override_edges(
 # --------------------------------------------------------------------------- #
 # read_live_override_state — live scheduler-override reader
 # --------------------------------------------------------------------------- #
-
-
-def _overrides_db_path(project_root: str) -> Path:
-    """Return the canonical scheduler_overrides.db path for *project_root*.
-
-    Source of truth: ``server/tools.py::_overrides_db_path`` — hand-mirrored
-    here (not imported) because importing ``server.tools`` into
-    ``reconciliation`` would create an import cycle (``server.tools`` imports
-    ``reconciliation``), and fused-memory has no orchestrator dependency.
-    """
-    return Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
 
 
 def _canonical_project_root(project_root: str) -> str:
@@ -266,6 +307,24 @@ def _canonical_project_root(project_root: str) -> str:
         return str(Path(project_root).resolve())
 
 
+def _read_live_override_state_sync(project_root: str) -> dict[str, dict]:
+    """The synchronous body of :func:`read_live_override_state`."""
+    canonical_root = _canonical_project_root(project_root)
+    store = OverrideStore.if_exists(scheduler_overrides_db(canonical_root))
+    if store is None:
+        return {}
+    return {
+        str(task_id): {
+            'boost_tier': row.boost_tier,
+            'pinned': row.pinned,
+            'pin_order': row.pin_order,
+            'reserve_now': row.reserve_now,
+            'ttl_until': row.ttl_until,
+        }
+        for task_id, row in store.get_overrides(canonical_root).items()
+    }
+
+
 async def read_live_override_state(project_root: str) -> dict[str, dict]:
     """Read live scheduler-override state from ``scheduler_overrides.db``.
 
@@ -287,39 +346,12 @@ async def read_live_override_state(project_root: str) -> dict[str, dict]:
     'pin_order', 'reserve_now', 'ttl_until'}}`` where ``ttl_until`` is parsed
     to a tz-aware ``datetime`` (or ``None`` when the column is NULL).
 
-    Opens the DB via ``connect_daemon`` + ``apply_full_durability_pragmas``
-    (the same ``shared.async_sqlite_base`` plumbing ``server/tools.py`` uses),
-    closing the connection in ``finally``. May raise on a transient DB error;
-    the caller (``sweep_stale_priority_override_edges``) treats that
-    best-effort — aborting the cycle no-op, self-healing next cycle.
+    Reads through ``OverrideStore.if_exists(...).get_overrides`` in
+    ``asyncio.to_thread``. May raise on a transient DB error; the caller
+    (``sweep_stale_priority_override_edges``) treats that best-effort —
+    aborting the cycle no-op, self-healing next cycle.
     """
-    project_root = _canonical_project_root(project_root)
-    db_path = _overrides_db_path(project_root)
-    if not db_path.exists():
-        return {}
-
-    db = await connect_daemon(str(db_path))
-    try:
-        await apply_full_durability_pragmas(db, busy_timeout_ms=5000)
-        cursor = await db.execute(
-            'SELECT task_id, boost_tier, pinned, pin_order, reserve_now, ttl_until '
-            'FROM overrides WHERE project_root=?',
-            (project_root,),
-        )
-        rows = await cursor.fetchall()
-    finally:
-        await db.close()
-
-    live: dict[str, dict] = {}
-    for task_id, boost_tier, pinned, pin_order, reserve_now, ttl_until in rows:
-        live[str(task_id)] = {
-            'boost_tier': boost_tier,
-            'pinned': bool(pinned),
-            'pin_order': pin_order,
-            'reserve_now': bool(reserve_now),
-            'ttl_until': datetime.fromisoformat(ttl_until) if ttl_until else None,
-        }
-    return live
+    return await asyncio.to_thread(_read_live_override_state_sync, project_root)
 
 
 # --------------------------------------------------------------------------- #
@@ -327,12 +359,10 @@ async def read_live_override_state(project_root: str) -> dict[str, dict]:
 # --------------------------------------------------------------------------- #
 
 # This sweep's completeness pair as MemoryConsolidator spells it onto
-# ``report.stats``.  Same rationale, same shape and same two-layer note as the
-# pair beside the task 2613 sweep (see
-# ``stale_status_snapshot_edge_sweep.STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY``);
-# the KEY SETS are INDEPENDENT, so a truncated corpus for one sweep never
-# marks the other.  (amendment, reviewer_comprehensive pattern-consistency
-# finding, task 4386)
+# ``report.stats``, once it has prefixed the short keys ``enumeration_complete``
+# / ``enumeration_incomplete_kind`` that the sweep itself returns. Whole
+# literals, not prefix concatenations, so a key stays greppable from a log
+# line back to here. (task 4386)
 
 PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY: str = (
     'stale_priority_override_edges_enumeration_complete'
@@ -372,7 +402,7 @@ async def sweep_stale_priority_override_edges(
     """Enumerate valid priority-override edges and invalidate the stale ones.
 
     Enumerates ALL currently-valid Graphiti edges for *project_id* via
-    ``memory_service.graphiti.enumerate_all_valid_edges`` (a deterministic bulk
+    ``memory_service.enumerate_valid_edges`` (a deterministic bulk
     query — never the LLM's semantic search), lexically extracts each edge's
     single subject task_id, reads LIVE override state via *read_live*, and
     invalidates (``memory_service.update_edge(..., invalid_at=...)``) every
@@ -380,16 +410,16 @@ async def sweep_stale_priority_override_edges(
     edge's live ``ttl_until`` has elapsed.
 
     Args:
-        memory_service: Object exposing ``.graphiti.enumerate_all_valid_edges``
-            and ``.update_edge``.
+        memory_service: Object exposing ``.enumerate_valid_edges`` and
+            ``.update_edge``.
         project_id: Graphiti group_id to enumerate and invalidate within.
         project_root: Project root whose ``scheduler_overrides.db`` supplies
             live override state.
         run_id: Reconciliation run id, threaded through as update_edge's
             causation_id.
         read_live: Async live-override reader; defaults to
-            ``read_live_override_state``. Injected in tests (mirroring how
-            2613 injects ``taskmaster``). Resolved at call time (not as a
+            ``read_live_override_state``. Injected in tests so they need
+            no live overrides database. Resolved at call time (not as a
             bound default) so a monkeypatch of the module-level
             ``read_live_override_state`` is honored by the default path.
         now: Invalidation + TTL-comparison timestamp; defaults to
@@ -398,8 +428,9 @@ async def sweep_stale_priority_override_edges(
 
     Returns:
         dict with int counts: ``scanned`` (edges enumerated after dedup),
-        ``candidate_edges`` (edges that passed the priority-override lexical
-        gate — the pre-selection candidate pool), ``stale_selected`` (that
+        ``candidate_edges`` (edges for which
+        ``extract_priority_override_task_id`` yields a subject — the
+        pre-selection candidate pool), ``stale_selected`` (that
         subset ``select_stale_priority_override_edges`` judged stale),
         ``invalidated`` (successful update_edge calls), ``errors`` (caught
         failures). The scanned -> candidate_edges -> stale_selected ->
@@ -426,10 +457,6 @@ async def sweep_stale_priority_override_edges(
         specific kind. ``PagedRead.reason`` is deliberately NOT surfaced —
         the backend documents its wording as an unstable diagnostic
         interface.
-
-        Both keys carry the SAME contract as
-        ``stale_status_snapshot_edge_sweep``'s pair of the same names, so a
-        consumer reading both sweeps applies one rule rather than two.
     """
     stats = {
         'scanned': 0,
@@ -457,8 +484,8 @@ async def sweep_stale_priority_override_edges(
     # are never swallowed. A STRUCTURAL incompleteness lands in that same
     # handler by design — see the policy call below. (task 4386)
     try:
-        grouped, paged = await memory_service.graphiti.enumerate_all_valid_edges(
-            group_id=project_id,
+        grouped, paged = await memory_service.enumerate_valid_edges(
+            project_id=project_id,
         )
         # Recorded BEFORE the policy is applied, and the ordering is
         # load-bearing: apply_incompleteness_policy RAISES on a structural
@@ -476,7 +503,7 @@ async def sweep_stale_priority_override_edges(
         # through this sweep's injected ``log`` — and the sweep proceeds.
         apply_incompleteness_policy(
             paged,
-            method='enumerate_all_valid_edges',
+            method='enumerate_valid_edges',
             group_id=project_id,
             returned_count=len(grouped),
             noun='entities',
@@ -487,7 +514,7 @@ async def sweep_stale_priority_override_edges(
         raise
     except Exception:
         log.exception(
-            'stale_priority_override_edge_sweep: enumerate_all_valid_edges failed '
+            'stale_priority_override_edge_sweep: enumerate_valid_edges failed '
             'for group_id=%s',
             project_id,
         )
@@ -504,7 +531,7 @@ async def sweep_stale_priority_override_edges(
     ]
     # True pre-selection candidate-pool size — set on EVERY exit path (incl.
     # the no-candidates short-circuit and a subsequent read_live failure), so
-    # the stat always describes "priority-override edges seen", never the
+    # the stat always describes "edges with an extractable subject", never the
     # narrower selected-as-stale count (that is `stale_selected`, below).
     stats['candidate_edges'] = len(candidate_edges)
 

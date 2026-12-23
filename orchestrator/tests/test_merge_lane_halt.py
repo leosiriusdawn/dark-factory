@@ -12,6 +12,7 @@ requeues its merge, and un-halting lands it.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from pathlib import Path
 
@@ -20,7 +21,6 @@ from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
     hangs_until,
-    healthy_verify_clock,
     lane_scene_config,
     lane_state,
     make_lane,
@@ -28,11 +28,14 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import wait_responsive
+from shared.testing_fake_clock import FakeClock
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest, QueuedBranch
-from orchestrator.merge_lane.halt import HaltState
+from orchestrator.merge_lane.halt import HaltKind, HaltState, OperatorHalt
+
+pytestmark = pytest.mark.medium
 
 LANES = ('high', 'normal')
 
@@ -207,6 +210,89 @@ def test_halt_log_lines_are_unchanged(
 
 
 # ---------------------------------------------------------------------------
+# The lane-halt KIND (task 4838): a sanctioned operator halt is told apart
+# from an orphaned, ownerless halt, mirroring task 6451's AdmissionHalt shape.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock(start=1000.0)
+
+
+@pytest.fixture
+def timed_halt(resumes: ResumeRecorder, clock: FakeClock) -> HaltState:
+    return HaltState(LANES, on_resume=resumes, now=clock)
+
+
+def test_a_fresh_state_has_no_lane_halt_kind(timed_halt: HaltState) -> None:
+    assert timed_halt.lane_halt_kind is None
+    assert timed_halt.operator_halt_record is None
+
+
+def test_an_operator_halt_reports_its_kind_reason_holder_and_start(
+    timed_halt: HaltState, clock: FakeClock,
+) -> None:
+    timed_halt.operator_halt('stop: csv outage; UNHALT when X', holder='halt_merge_queue')
+
+    assert timed_halt.lane_halt_kind is HaltKind.OPERATOR
+    assert timed_halt.halt_owner_esc_id is None
+    assert timed_halt.operator_halt_record == OperatorHalt(
+        'stop: csv outage; UNHALT when X', 'halt_merge_queue', since_ts=clock.now,
+    )
+
+
+def test_a_re_raised_operator_halt_keeps_its_start(
+    timed_halt: HaltState, clock: FakeClock,
+) -> None:
+    timed_halt.operator_halt('first', holder='halt_merge_queue')
+    started = clock.now
+    clock.advance(60.0)
+
+    timed_halt.operator_halt('second')
+
+    assert timed_halt.operator_halt_record == OperatorHalt('second', None, since_ts=started)
+
+
+def test_an_ownerless_wip_halt_is_the_unowned_kind(timed_halt: HaltState) -> None:
+    timed_halt.halt_for_wip('w')
+
+    assert timed_halt.lane_halt_kind is HaltKind.UNOWNED
+    assert timed_halt.operator_halt_record is None
+
+
+def test_an_owned_wip_halt_is_the_escalation_kind(timed_halt: HaltState) -> None:
+    timed_halt.halt_for_wip('w')
+    timed_halt.set_halt_owner('e1')
+
+    assert timed_halt.lane_halt_kind is HaltKind.ESCALATION
+
+
+def test_the_operator_record_outlives_a_later_wip_halt(timed_halt: HaltState) -> None:
+    timed_halt.operator_halt('operator says stop', holder='halt_merge_queue')
+    timed_halt.halt_for_wip('w')
+
+    assert timed_halt.lane_halt_kind is HaltKind.OPERATOR
+    assert timed_halt.operator_halt_record is not None
+
+
+def test_resume_all_clears_the_kind_and_the_operator_record(timed_halt: HaltState) -> None:
+    timed_halt.operator_halt('operator says stop', holder='halt_merge_queue')
+
+    timed_halt.unhalt_all_lanes('done')
+
+    assert timed_halt.lane_halt_kind is None
+    assert timed_halt.operator_halt_record is None
+
+
+def test_the_operator_halt_record_is_frozen_and_wires_its_three_fields() -> None:
+    record = OperatorHalt('why', 'halt_merge_queue', since_ts=12.5)
+
+    pytest.raises(dataclasses.FrozenInstanceError, setattr, record, 'reason', 'other')
+    assert record.to_wire() == {'reason': 'why', 'holder': 'halt_merge_queue', 'since_ts': 12.5}
+
+
+# ---------------------------------------------------------------------------
 # Boundary row 7: the operator halt through a running lane
 # ---------------------------------------------------------------------------
 
@@ -270,7 +356,7 @@ async def test_an_operator_halt_requeues_the_verify_and_unhalting_lands_it(
     first_verify = asyncio.Event()
     verifier = FakeVerifier(sequence=[hangs_until(first_verify), passes()])
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-    lane = make_lane(git_ops, queue, verifier=verifier, clock=healthy_verify_clock())
+    lane = make_lane(git_ops, queue, verifier=verifier)
     before = await main_tip(git_ops)
 
     async with running_lane(lane) as run:

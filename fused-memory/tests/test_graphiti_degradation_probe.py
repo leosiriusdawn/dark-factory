@@ -14,8 +14,9 @@ import subprocess
 import sys
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
-from fused_memory.reconciliation.graphiti_degradation_probe import (
+from fused_memory.recon_state.graphiti_degradation_probe import (
     GRAPHITI_DEGRADATION_REPRODUCED_STAT_KEY,
     GRAPHITI_MIXED_STORE_PROBES_RUN_STAT_KEY,
     HIGH_FANOUT_LIMIT_FLOOR,
@@ -31,6 +32,8 @@ from fused_memory.reconciliation.prompts.stage2 import (
     build_stage2_system_prompt,
 )
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
+
+pytestmark = pytest.mark.medium
 
 _PROBE_SECTION = render_graphiti_degradation_probe_section(runs_probes=True)
 _READ_ONLY_SECTION = render_graphiti_degradation_probe_section(runs_probes=False)
@@ -126,14 +129,15 @@ def test_module_is_import_light():
     """
     probe = (
         'import sys; '
-        'import fused_memory.reconciliation.graphiti_degradation_probe as p; '
+        'import fused_memory.recon_state.graphiti_degradation_probe as p; '
         "assert 'mem0' not in sys.modules, sorted(k for k in sys.modules if 'mem0' in k); "
         "assert 'fused_memory.config.schema' not in sys.modules; "
         "assert 'fused_memory.reconciliation.harness' not in sys.modules; "
         'assert p.PROBE_LIMIT_LADDER'
     )
     result = subprocess.run(
-        [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
     )
     assert result.returncode == 0, result.stderr
 

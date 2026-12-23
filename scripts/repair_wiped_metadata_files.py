@@ -38,9 +38,10 @@ dials the server. Four gates stand between a candidate and a write:
    Replace is the wiper's own primitive and a repair must not use it.
 
 Gate 3's live re-read now fails LOUDLY. A re-read the server never usefully
-answered — a dead transport, or an empty/unreadable reply, both classified by
-``classify_reply`` — is reported as :data:`FAILED_LIVE_READ` and drives a
-non-zero exit (:data:`EXIT_LIVE_READ_FAILED`), instead of being filed as a
+answered — a call that raised (a dead transport, an isError or unreadable
+reply), or an empty reply ``classify_reply`` cannot read as an answer — is
+reported as :data:`FAILED_LIVE_READ` and drives a
+non-zero exit (``RepairExit.LIVE_READ_FAILED``), instead of being filed as a
 benign :data:`SKIP_MISSING` indistinguishable from a task the server
 genuinely said is gone. This closes the "report a repair that never
 happened" gap for the READ path — the same gap ``classify_reply`` already
@@ -60,33 +61,35 @@ import contextlib
 import json
 import sqlite3
 import sys
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from enum import IntEnum, unique
+from types import MappingProxyType
+from typing import Any, NamedTuple
 
-from _task_db_scan import UNREADABLE_STORE_ERRORS
-from audit_wiped_metadata_files import (
-    CONTRADICTED_REAL_MERGE_SHA,
-    FIDELITY_FILE_LEVEL,
-    AuditCoverage,
-    WipeCandidate,
-    _coerce_file_list,
-    _format_coverage,
-    audit_project,
+import _checkout as _checkout
+from _exit_table import never_clean, render_exit_table
+from _plan_scope import FIDELITY_FILE_LEVEL, coerce_file_list
+from _task_db_scan import (
+    UNREADABLE_STORE_ERRORS,
+    discover_or_report_no_default_root,
     discover_project_roots,
 )
-
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute. An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy of this script running from a worktree would silently evaluate the lock
-# charter using the main checkout's predicate. Same reasoning and same form as
-# scripts/reviewer_redundancy_diagnostic.py:35-38 (tasks 2881/2882).
-_SHARED_SRC = Path(__file__).resolve().parent.parent / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from shared.locking import directory_locks  # noqa: E402
+from audit_wiped_metadata_files import (
+    CONTRADICTED_REAL_MERGE_SHA,
+    AuditCoverage,
+    WipeCandidate,
+    audit_project,
+    format_coverage,
+)
+from shared.locking import directory_locks
+from shared.mcp_envelope import McpErrorType, write_failure_reason
+from shared.mcp_session import (
+    McpCallError,
+    McpToolCaller,
+    McpToolSession,
+)
+from shared.task_statuses import TERMINAL
 
 
 def select_repairable_candidates(
@@ -137,8 +140,8 @@ def writable_plan_files(candidate: WipeCandidate) -> tuple[str, ...]:
     it a candidate whose plan_files is ``("a.py", "   ")`` passes the charter
     check on the filtered ``["a.py"]`` and then writes ``["a.py", "   "]``.
 
-    The audit's ``_coerce_file_list`` deliberately KEEPS a whitespace-only
-    entry (``"  "`` is a truthy ``str``) and it is right to: for the audit's
+    The shared ``_plan_scope.coerce_file_list`` deliberately KEEPS a
+    whitespace-only entry (``"  "`` is a truthy ``str``) and it is right to: for the audit's
     purpose that entry is evidence the task HAD a scope. For a WRITE it is
     junk, and nothing downstream would catch it —
     ``shared.locking.directory_locks`` skips blanks, so the interceptor accepts
@@ -316,13 +319,6 @@ _ITEMISED_DISPOSITIONS: tuple[str, ...] = (
     SKIP_MISSING,
 )
 
-# Statuses this repair may write to. An ALLOWLIST, deliberately, not a
-# "not in {pending, in-progress, ...}" denylist: a status the system grows
-# later must fail CLOSED (skipped and reported) rather than silently becoming
-# writable underneath a workflow nobody has considered yet.
-TERMINAL_STATUSES = frozenset({"done", "cancelled"})
-
-
 def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
     """Decide what to do with *candidate* given its LIVE ``get_task`` re-read.
 
@@ -333,25 +329,27 @@ def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
     ``metadata`` snapshot back as a whole blob, which is the DF 3260 clobber
     class. Repairing underneath a live workflow is therefore not merely racy,
     it is guaranteed to be undone — hence :data:`SKIP_NOT_TERMINAL`.
+    Membership in ``shared.task_statuses.TERMINAL`` is an allowlist, so a
+    status the system grows later fails closed as :data:`SKIP_NOT_TERMINAL`.
 
     :data:`SKIP_FILES_PRESENT` is what makes this script idempotent: a second
     pass (task 3427's, run after 3113 landed) re-runs cheaply and touches only
     what is still empty.
 
-    The emptiness test reuses the audit's ``_coerce_file_list`` rather than
-    bare truthiness, so the predicate deciding "this task still has no scope"
-    is byte-identical to the one that nominated the candidate. A divergent one
+    The emptiness test reuses ``_plan_scope.coerce_file_list``, the audit's
+    own reader, rather than bare truthiness, so the predicate deciding "this
+    task still has no scope" is byte-identical to the one that nominated the candidate. A divergent one
     would let the audit and the repair disagree about the same record — the
     audit reporting damage the repair silently declines to fix.
     """
     if not isinstance(live_task, dict) or not live_task.get("status"):
         return SKIP_MISSING
-    if str(live_task.get("status")) not in TERMINAL_STATUSES:
+    if str(live_task.get("status")) not in TERMINAL:
         return SKIP_NOT_TERMINAL
 
     metadata = live_task.get("metadata")
     current_files = (
-        _coerce_file_list(metadata.get("files")) if isinstance(metadata, dict) else ()
+        coerce_file_list(metadata.get("files")) if isinstance(metadata, dict) else ()
     )
     if current_files:
         return SKIP_FILES_PRESENT
@@ -361,12 +359,6 @@ def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
 # ---------------------------------------------------------------------------
 # The write path.
 # ---------------------------------------------------------------------------
-
-
-class _ToolClient(Protocol):
-    """The one method this script needs from an MCP client (fake or real)."""
-
-    async def call_tool(self, name: str, arguments: dict) -> dict: ...
 
 
 class RepairOutcome(NamedTuple):
@@ -387,13 +379,9 @@ class RepairOutcome(NamedTuple):
 class ReplyVerdict(NamedTuple):
     """The result of classifying one MCP server reply.
 
-    ``ok`` is decided by
-    ``scripts/migrate_metadata_modules_to_files.py::write_failure_reason``,
-    which :func:`classify_reply` DELEGATES to and this tuple wraps — see that
-    function for why delegation runs in that direction, and for the full rule.
-    Both descend from ``fused_memory.middleware.task_interceptor::
-    interceptor_write_succeeded``, the canonical write-success contract, which
-    neither can import from a ``scripts/`` runtime context.
+    ``ok`` is decided by ``shared.mcp_envelope.write_failure_reason``, the
+    write-success predicate every script shares, which :func:`classify_reply`
+    calls and this tuple wraps.
 
     ``answered`` is the axis ``interceptor_write_succeeded`` has no need of:
     whether the server explained ITSELF (an explicit ``error`` /
@@ -417,88 +405,41 @@ class ReplyVerdict(NamedTuple):
 def classify_reply(result: object) -> ReplyVerdict:
     """Classify one MCP server reply: did it succeed, did the server answer, why not.
 
-    The server ALWAYS reports a rejection by ANSWERING rather than raising:
+    The server reports a rejection by ANSWERING rather than raising:
     ``@mcp_tool_errors``
     (fused-memory/src/fused_memory/server/tool_errors.py::mcp_tool_errors)
-    converts every exception into an ordinary reply dict, so nothing
-    server-side ever crosses the wire as an exception. But the converse — a
-    reply this script cannot read as a positive success signal — is not
-    innocent either: a wedged server that ACKs with a 202 or an empty body
-    reaches this script as literally ``{}``. See
-    ``scripts/migrate_metadata_modules_to_files.py::FusedMemoryClient._post``,
-    which returns ``{}`` for a 202 or an empty body, and that class's
-    ``call_tool``, which falls through to ``result.get('result', {})`` when the
-    reply carries neither ``structuredContent`` nor text content — so ``{}`` is
-    a genuinely reachable shape through this script's own transport, not a
-    hypothetical, and reading it as success reports a REPAIR THAT NEVER
-    HAPPENED against live task metadata.
+    converts every exception into an ordinary reply dict. A reply that carries
+    no value at all — ``result.isError``, an unreadable body — never reaches
+    here: :class:`shared.mcp_session.McpToolSession` raises
+    :class:`~shared.mcp_session.McpCallError` for it. But a reply this script
+    cannot read as a positive success signal is not innocent either: a wedged
+    server can answer with an empty object, and reading ``{}`` as success
+    reports a REPAIR THAT NEVER HAPPENED against live task metadata.
 
-    THE ``ok`` DECISION IS NOT MADE HERE. The WHOLE CASCADE — every
-    load-bearing check, in the order it runs — lives once, in
-    ``scripts/migrate_metadata_modules_to_files.py::write_failure_reason``;
-    this function calls it and wraps the returned ``str | None``. No COUNT of
-    those checks is given here on purpose: it was four while this was a
-    transcribed twin and is six today, and a number restated on this side goes
-    stale the moment a probe is added over there — which is the same
-    keep-two-copies-in-step failure the delegation exists to end. Until task
-    4608 this was a TRANSCRIBED TWIN of that cascade, and the copy had already
-    drifted: task 4528 closed two transport-stamped holes over there that never
-    reached the copy, so ``{RAW_REPLY_KEY: ...}`` (a reply the transport could
-    not read as structured JSON) and ``{MCP_IS_ERROR_KEY: True, ...}`` (the MCP
-    envelope's own ``isError`` flag) — both NON-EMPTY dicts with no ``error``
-    and no ``success`` key — fell straight through to the ok branch here.
-    Delegating is what closes them, and what stops the pair re-diverging.
+    THE ``ok`` DECISION IS NOT MADE HERE. It is
+    ``shared.mcp_envelope.write_failure_reason``'s verdict, the one
+    write-success rule every script reads; this function calls it and wraps the
+    returned ``str | None``.
 
-    DELEGATION RUNS IN THIS DIRECTION, not the reverse, because this module
-    already depends on that one — :func:`_make_client` imports
-    :class:`FusedMemoryClient` from it — so importing ``classify_reply`` back
-    over there would make the base module depend on its subclass's module. The
-    canonical implementation both descend from is
-    ``fused_memory.middleware.task_interceptor::interceptor_write_succeeded``,
-    which neither can import: ``fused_memory`` fails to import from a
-    ``scripts/`` runtime context (measured: ``ModuleNotFoundError:
-    graphiti_core``).
-
-    ``answered`` is the one axis the delegate has no need of and does not
+    ``answered`` is the one axis that predicate has no need of and does not
     compute, so it is recomputed here from the explicit markers rather than
-    sniffed out of the returned prose — which would couple this script to that
-    one's exact message wording, a strictly worse coupling than the one this
-    delegation removes. It exists for :func:`repair_project`'s live re-read,
-    which must tell a benign "the server explained ITSELF" skip apart from "the
-    server never answered usefully at all" — see that function's docstring. The
-    two transport-stamped shapes above are ``answered=False``: a transport
-    stamp is the envelope talking, not the server explaining itself.
+    sniffed out of the returned prose — which would couple this script to the
+    predicate's exact message wording. It exists for :func:`repair_project`'s
+    live re-read, which must tell a benign "the server explained ITSELF" skip
+    apart from "the server never answered usefully at all" — see that
+    function's docstring.
 
     ``error_type`` is included in the detail when present — it is the
     machine-readable half of the reply (``TaskNotFoundError``,
     ``DuplicateCandidateKeyError``) and is what an operator greps for.
-    :func:`repair_project` depends on that wording, and the delegate produces
+    :func:`repair_project` depends on that wording, and the predicate produces
     it verbatim.
     """
-    # IMPORTED INSIDE THE FUNCTION, AND IT MUST STAY THAT WAY, for two
-    # independent reasons.
-    #  * `migrate_metadata_modules_to_files` imports httpx at module scope, and
-    #    this module documents twice — :func:`_transport_error_types` and
-    #    :func:`_make_client` — that a dry run must not depend on a transport
-    #    library it never uses. Hoisting this to module scope would silently
-    #    break that. It is safe here because classify_reply is apply-path only:
-    #    :func:`repair_one` runs it after a `client.call_tool`, and
-    #    :func:`repair_project`'s live re-read sits below its `if client is
-    #    None: ... continue` dry-run arm, while :func:`main_async` builds the
-    #    client only under `--apply`.
-    #  * `from X import Y` inside a body re-reads the attribute off the module
-    #    object on EVERY call, which is what lets the structural delegation
-    #    guard in tests/scripts/test_repair_wiped_metadata_files.py observe a
-    #    `monkeypatch.setattr` on the migrate module. A module-level `from ...
-    #    import` binds the name once and would make that guard unsatisfiable —
-    #    silently converting a structural test into a vacuous one.
-    from migrate_metadata_modules_to_files import write_failure_reason
-
     reason = write_failure_reason(result)
     if reason is None:
         return ReplyVerdict(True, True, None)
     # `bool(...)` and `not ... get("success", True)` — not `is False` — mirror
-    # the delegate's own falsy rules, which are interceptor_write_succeeded's
+    # the predicate's own falsy rules, which are interceptor_write_succeeded's
     # (`bool(resp.get('success', True))`): `{'success': None}`, `{'success': 0}`
     # and `{'success': ''}` are answered failures here too, not just a literal
     # `False`. Non-dict and `{}` are `answered=False` by the isinstance guard
@@ -510,7 +451,7 @@ def classify_reply(result: object) -> ReplyVerdict:
 
 
 async def repair_one(
-    client: _ToolClient,
+    client: McpToolCaller,
     project_root: str,
     candidate: WipeCandidate,
     *,
@@ -567,7 +508,7 @@ async def repair_one(
                 "metadata_mode": "merge",
             },
         )
-    except Exception as exc:  # noqa: BLE001 — a per-task failure, never fatal
+    except Exception as exc:  # a per-task failure, never fatal
         return RepairOutcome(
             task_id=candidate.task_id,
             tag=candidate.tag,
@@ -616,31 +557,17 @@ class RepairResult(NamedTuple):
     coverage: AuditCoverage
 
 
-# Error types the live re-read may answer with that assert a task's absence
-# with CONFIDENCE, as opposed to a backend or transport condition (a locked
-# database, a timeout, a ReconciliationBacklogExceeded — all wrapped into the
-# same answered shape by @mcp_tool_errors) that merely answers but says
-# nothing about whether the task exists. An ALLOWLIST, deliberately,
-# mirroring TERMINAL_STATUSES's reasoning above: an error_type this repair
-# does not recognise fails CLOSED (the candidate is reported as unjudged)
-# rather than being read as "task missing" on the strength of a bare
-# `answered=True`. TaskNotFoundError is the ONLY error get_task raises for a
-# definitive zero-row absence (sqlite_task_backend.py's get_task: "the query
-# executed successfully and found nothing" — a connect/execute outage is a
-# different exception, raised earlier, by ensure_connected()).
-_TASK_ABSENT_ERROR_TYPES: frozenset[str] = frozenset({"TaskNotFoundError"})
-
 # Tolerate a one-off blip (a single candidate timing out) but not an
-# unbounded retry against a transport that has already proven dead: the
-# client's timeout is 30s (migrate_metadata_modules_to_files.py), so
-# re-dialling for every remaining candidate in a 40+ candidate sweep can cost
-# 20+ minutes before the summary or exit code ever print. See the comment
-# above the loop in repair_project that trips on this.
+# unbounded retry against a server that has already stopped answering usably:
+# McpToolSession's default timeout is 30s, so re-dialling for every remaining
+# candidate in a 40+ candidate sweep can cost 20+ minutes before the summary
+# or exit code ever print. See the comment above the loop in repair_project
+# that trips on this.
 _MAX_CONSECUTIVE_LIVE_READ_FAILURES = 3
 
 
 async def repair_project(
-    client: _ToolClient | None,
+    client: McpToolCaller | None,
     project_root: str,
     *,
     apply: bool,
@@ -662,9 +589,9 @@ async def repair_project(
     4. A live ``get_task`` re-read per surviving candidate, classified by
        ``classify_reply`` and then, on an ``ok`` reply, ``classify_live_task``.
        A candidate the server CONFIRMED is gone — an answered reply whose
-       ``error_type`` is in :data:`_TASK_ABSENT_ERROR_TYPES` — is a
-       :data:`SKIP_MISSING`. Every other case (an unanswered reply, a dead
-       transport, or an answered reply that says something OTHER than "this
+       ``error_type`` is ``McpErrorType.TASK_NOT_FOUND`` — is a
+       :data:`SKIP_MISSING`. Every other case (an unanswered reply, a call
+       that raised, or an answered reply that says something OTHER than "this
        task does not exist", e.g. a locked database) is a
        :data:`FAILED_LIVE_READ`, because the run cannot claim to have
        examined the candidate.
@@ -716,11 +643,11 @@ async def repair_project(
             )
         )
 
-    # Once the transport has proven dead _MAX_CONSECUTIVE_LIVE_READ_FAILURES
-    # times in a row, the loop below stops dialling and bulk-records every
+    # Once _MAX_CONSECUTIVE_LIVE_READ_FAILURES calls in a row have produced no
+    # usable reply, the loop below stops dialling and bulk-records every
     # remaining candidate instead of re-attempting a get_task per candidate
-    # against a socket that has already announced itself as dead.
-    consecutive_transport_failures = 0
+    # against a server that has already stopped answering usably.
+    consecutive_unusable_replies = 0
 
     for index, candidate in enumerate(repairable):
         # (3) Lock-charter pre-check, before any network call.
@@ -773,20 +700,20 @@ async def repair_project(
                     "project_root": project_root,
                 },
             )
-        except Exception as exc:  # noqa: BLE001 — transport-only, by construction; see below
-            # This arm can ONLY be client-side/transport. The fused-memory
-            # tool layer never raises across the wire — @mcp_tool_errors
-            # (fused-memory/src/fused_memory/server/tool_errors.py:44-59)
-            # converts every server-side exception into an ordinary reply
-            # dict — so every server-side reason (TaskNotFoundError and
-            # friends) arrives as a REPLY and is classified below, leaving
-            # nothing but a dead socket / refused connection / timeout to
-            # reach this `except`. The batch is still NOT aborted (`continue`
-            # stays); what changes is only that the candidate is now counted
-            # as UNJUDGED (FAILED_LIVE_READ) rather than as a benign skip —
-            # SKIP_MISSING would put it in the same bucket as a task the
-            # server told us is genuinely gone, and silently exit 0.
-            consecutive_transport_failures += 1
+        except Exception as exc:  # a call that produced no usable reply; see below
+            # A raised call is one the server never usefully answered: a dead
+            # socket, a refused connection, a timeout, or a reply McpToolSession
+            # could not read as a tool result (result.isError included). The
+            # fused-memory tool layer itself never raises across the wire —
+            # @mcp_tool_errors (fused-memory/src/fused_memory/server/tool_errors.py)
+            # converts every server-side exception into an ordinary reply dict —
+            # so every server-side reason (TaskNotFoundError and friends)
+            # arrives as a REPLY and is classified below. The batch is still NOT
+            # aborted (`continue` stays); the candidate is counted as UNJUDGED
+            # (FAILED_LIVE_READ) rather than as a benign skip — SKIP_MISSING
+            # would put it in the same bucket as a task the server told us is
+            # genuinely gone, and silently exit 0.
+            consecutive_unusable_replies += 1
             outcomes.append(
                 RepairOutcome(
                     task_id=candidate.task_id,
@@ -796,8 +723,8 @@ async def repair_project(
                     detail=f"live re-read failed: {type(exc).__name__}: {exc}",
                 )
             )
-            if consecutive_transport_failures >= _MAX_CONSECUTIVE_LIVE_READ_FAILURES:
-                # THE TRIP. The transport has failed enough times in a row
+            if consecutive_unusable_replies >= _MAX_CONSECUTIVE_LIVE_READ_FAILURES:
+                # THE TRIP. Enough calls in a row have produced no usable reply
                 # that re-dialling for the rest of this project's candidates
                 # would only spend another timeout per candidate for no new
                 # information — record them all as unjudged, without another
@@ -811,16 +738,16 @@ async def repair_project(
                             disposition=FAILED_LIVE_READ,
                             files=skipped.plan_files,
                             detail=(
-                                "live re-read: transport dead after "
-                                f"{consecutive_transport_failures} consecutive "
-                                "failures; not re-dialled"
+                                "live re-read: no usable reply after "
+                                f"{consecutive_unusable_replies} consecutive "
+                                "calls; not re-dialled"
                             ),
                         )
                     )
                 break
             continue
 
-        consecutive_transport_failures = 0
+        consecutive_unusable_replies = 0
 
         # The server NEVER raises across the wire — @mcp_tool_errors
         # (fused-memory/src/fused_memory/server/tool_errors.py:44-59) turns every
@@ -840,17 +767,15 @@ async def repair_project(
             # exception into exactly that shape. A locked database, a
             # timeout, a ReconciliationBacklogExceeded all "answer" with an
             # error_type that says nothing about whether the task exists.
-            # TaskNotFoundError is the one exception get_task raises for a
-            # DEFINITIVE zero-row absence (sqlite_task_backend.py's
-            # get_task: "the query executed successfully and found nothing"
-            # — a connect/execute outage is a different exception, raised
-            # earlier, by ensure_connected()) — so only that error_type earns
-            # the benign, named SKIP_MISSING. Every other answered error, and
-            # every unanswered reply, is a candidate the run cannot claim to
-            # have examined.
+            # McpErrorType.TASK_NOT_FOUND is the one error get_task answers
+            # for a DEFINITIVE zero-row absence, so only an EQUAL error_type
+            # earns the benign, named SKIP_MISSING. Anything else, an
+            # error_type this repair does not recognise included, and every
+            # unanswered reply, fails CLOSED as FAILED_LIVE_READ: a candidate
+            # the run cannot claim to have examined.
             disposition = (
                 SKIP_MISSING
-                if verdict.answered and live.get("error_type") in _TASK_ABSENT_ERROR_TYPES
+                if verdict.answered and live.get("error_type") == McpErrorType.TASK_NOT_FOUND
                 else FAILED_LIVE_READ
             )
             outcomes.append(
@@ -1016,7 +941,7 @@ def format_summary(result: RepairResult) -> str:
     # Reuse the audit's own coverage phrasing rather than paraphrasing it —
     # one wording for one claim, so the two reports can never drift into
     # describing the same counts differently.
-    lines.extend(_format_coverage(result.coverage))
+    lines.extend(format_coverage(result.coverage))
     lines.extend(_OBSERVABLE_SUBSET_CAVEAT)
     return "\n".join(lines)
 
@@ -1059,10 +984,11 @@ DEFAULT_SERVER = "http://127.0.0.1:8002"
 
 # WHY THIS NAME IS LOAD-BEARING, not cosmetic. fused_memory/server/tools.py:524
 # derives a write's `agent_id` from ctx.session.client_params.clientInfo.name.
-# Inheriting the migrate script's 'migrate-metadata' would file every one of
-# these repair writes in the journal and the event stream under an unrelated,
-# long-finished migration — making the backfill unattributable exactly when
-# someone is trying to work out who touched a historical record.
+# Borrowing another script's name — this repair once inherited the migrate
+# script's 'migrate-metadata' — would file every one of these repair writes in
+# the journal and the event stream under an unrelated, long-finished
+# migration, making the backfill unattributable exactly when someone is trying
+# to work out who touched a historical record.
 CLIENT_NAME_PREFIX = "repair-wiped-metadata-files"
 
 
@@ -1072,76 +998,46 @@ def client_name_for(repair_task_id: str) -> str:
 
 CLIENT_NAME = client_name_for(REPAIR_TASK_ID)
 
-# Exit codes, named rather than spelled inline so the epilog, main()'s
-# docstring and the returns can never drift into disagreeing about what a
-# number means. Each one denotes EXACTLY ONE outcome — that is the whole
-# reason 3 and 4 exist rather than being folded into 1.
-#
-# A DELIBERATE THIRD COPY of _task_db_scan.py's Tier-3 AUDIT_EXIT_* ladder, not
+# A DELIBERATE THIRD COPY of _task_db_scan.py's Tier-3 AuditExit ladder, not
 # an un-deduplicated leftover: task 3817 decided this script does NOT adopt that
-# tier's run_audit_cli. Rationale: _task_db_scan.py's module docstring. Guard:
+# tier's run_audit_cli. Rationale: task 3817's record in
+# plans/review-all-s25-scripts-instruments-prd.md D12. Guard:
 # tests/scripts/test_repair_wiped_metadata_files.py.
 #
-# The one part a reader of THIS file needs before touching these constants:
+# The one part a reader of THIS file needs before touching these values:
 # 0-3 are numerically identical to Tier 3's codes, but 1 means "a write was
 # attempted and REJECTED" here versus "the read-only sweep found findings"
-# there, and 4 is this script's own extension with no Tier-3 counterpart.
-EXIT_OK = 0                    # ran; nothing failed to write
-EXIT_WRITE_FAILED = 1          # at least one candidate FAILED to write
-EXIT_NO_ROOT = 2               # no project root resolved to a readable tasks.db
-EXIT_NOTHING_SCANNED = 3       # roots resolved but EVERY one was unreadable
-EXIT_SERVER_UNREACHABLE = 4    # --apply, but the MCP server never handshook
-EXIT_LIVE_READ_FAILED = 5      # the live re-read died mid-batch; candidates were left UNEXAMINED
+# there, and 4 and 5 are this script's own extensions with no Tier-3
+# counterpart.
+@unique
+class RepairExit(IntEnum):
+    """What :func:`main` returns; each member denotes EXACTLY ONE outcome."""
+
+    OK = 0
+    WRITE_FAILED = 1
+    NO_ROOT = 2
+    NOTHING_SCANNED = 3
+    SERVER_UNREACHABLE = 4
+    LIVE_READ_FAILED = 5
 
 
-def _transport_error_types() -> tuple[type[BaseException], ...]:
-    """Exception types meaning "the server was not reachable / would not talk".
-
-    httpx is imported LAZILY, for the same reason :func:`_make_client` imports
-    the client lazily: a dry run must not depend on a transport library it
-    never uses.
-
-    ``httpx.HTTPError`` is the common base of ``ConnectError`` (nothing
-    listening on the port), the timeouts, and ``HTTPStatusError`` (raised by the
-    handshake's ``raise_for_status``). ``OSError`` covers the socket-level
-    failures that never reach an httpx wrapper, and ``RuntimeError`` is what
-    ``FusedMemoryClient._post`` itself raises when the reply is not a shape it
-    can parse — a server that answers but will not handshake is, for this
-    script's purposes, exactly as unusable as one that refuses the socket.
-    """
-    import httpx
-
-    return (httpx.HTTPError, OSError, RuntimeError)
-
-
-def _make_client(server_url: str, *, repair_task_id: str):
-    """Construct the MCP client. Imported LAZILY, on the apply path only.
-
-    ``migrate_metadata_modules_to_files`` imports httpx at module scope, so
-    importing it at the top of this module would make a dry run depend on a
-    transport library it never uses.
-
-    Subclassed because the migrate script's update_task recipe is the proven
-    one — only the mode differs (merge, not replace) — and the subclass exists
-    ONLY to set :attr:`~FusedMemoryClient._client_name`. It overrides nothing
-    else, and must not: everything but the name is inherited.
-    """
-    from migrate_metadata_modules_to_files import FusedMemoryClient
-
-    class RepairFusedMemoryClient(FusedMemoryClient):
-        """FusedMemoryClient with an attributable clientInfo.name.
-
-        ONE ATTRIBUTE, NO OVERRIDDEN METHODS — the handshake is INHERITED, so a
-        parent ``protocolVersion`` bump or a new capability reaches this client
-        automatically and there is no copy here to go stale. The name is
-        load-bearing, not cosmetic: see :data:`CLIENT_NAME`.
-
-        Guarded in tests/scripts/test_repair_wiped_metadata_files.py.
-        """
-
-        _client_name = client_name_for(repair_task_id)
-
-    return RepairFusedMemoryClient(server_url)
+# What each RepairExit member means, rendered into --help.
+EXIT_MEANINGS: Mapping[RepairExit, str] = MappingProxyType({
+    RepairExit.OK: "ran, nothing failed",
+    RepairExit.WRITE_FAILED: "at least one candidate FAILED to write",
+    RepairExit.NO_ROOT: "no project root resolved to a readable tasks.db",
+    RepairExit.NOTHING_SCANNED: (
+        "roots resolved but EVERY one was unreadable, so nothing was examined"
+    ),
+    RepairExit.SERVER_UNREACHABLE: (
+        "--apply, but the fused-memory MCP server could not be reached "
+        "(nothing was written)"
+    ),
+    RepairExit.LIVE_READ_FAILED: (
+        "the fused-memory server stopped answering mid-batch, so one or more "
+        "candidates were never examined (some writes may already have landed)"
+    ),
+})
 
 
 def parse_task_id(value: str) -> str:
@@ -1168,15 +1064,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "invocation -- it never consumes a stale candidate list."
         ),
         epilog=(
-            "exit codes: 0 = ran, nothing failed; 1 = at least one candidate "
-            "FAILED to write; 2 = no project root resolved to a readable "
-            "tasks.db; 3 = roots resolved but EVERY one was unreadable, so "
-            "nothing was examined; 4 = --apply, but the fused-memory MCP "
-            "server could not be reached (nothing was written); 5 = the "
-            "fused-memory server stopped answering mid-batch, so one or more "
-            "candidates were never examined (some writes may already have "
-            "landed). Never read 2, 3, 4 or 5 as a clean run -- and note that "
-            "only 1 ever means a write was attempted and failed."
+            f"{render_exit_table(EXIT_MEANINGS)} In a script, "
+            + never_clean(
+                RepairExit.NO_ROOT,
+                RepairExit.NOTHING_SCANNED,
+                RepairExit.SERVER_UNREACHABLE,
+                RepairExit.LIVE_READ_FAILED,
+            )
+            + " -- and note that only 1 ever means a write was attempted and "
+            "failed."
         ),
     )
     parser.add_argument(
@@ -1215,7 +1111,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def main_async(args: argparse.Namespace) -> int:
+async def main_async(args: argparse.Namespace) -> RepairExit:
     """Repair every resolved root, and never let one bad root eat the run.
 
     ONE UNREADABLE ROOT IS NOT A FAILED RUN. Mirroring the audit's main()
@@ -1228,10 +1124,12 @@ async def main_async(args: argparse.Namespace) -> int:
     applied to roots 1..N-1 is LOST — the reporting-honesty failure this
     module's docstring claims to prevent. Every root that completed is
     summarised, and only "EVERY root was unreadable" is an error
-    (:data:`EXIT_NOTHING_SCANNED`), so :data:`EXIT_WRITE_FAILED` keeps its one
+    (``RepairExit.NOTHING_SCANNED``), so ``RepairExit.WRITE_FAILED`` keeps its one
     documented meaning.
     """
-    roots = discover_project_roots(project_roots=args.project_roots)
+    roots = discover_or_report_no_default_root(
+        lambda: discover_project_roots(project_roots=args.project_roots)
+    )
     if not roots:
         print(
             "no project root resolvable with a readable tasks.db (checked "
@@ -1239,13 +1137,13 @@ async def main_async(args: argparse.Namespace) -> int:
             "dark-factory default); NOTHING was examined",
             file=sys.stderr,
         )
-        return EXIT_NO_ROOT
+        return RepairExit.NO_ROOT
 
     now_iso = datetime.now(UTC).isoformat()
     results: list[RepairResult] = []
     unreadable: list[str] = []
 
-    async def _repair_root(root: str, client: _ToolClient | None) -> None:
+    async def _repair_root(root: str, client: McpToolCaller | None) -> None:
         try:
             results.append(
                 await repair_project(
@@ -1270,17 +1168,19 @@ async def main_async(args: argparse.Namespace) -> int:
         # The client is constructed ONLY here, so a dry run genuinely never
         # dials — that inertness is what makes an accidental bare invocation
         # safe, and it is asserted by pointing --server-url at a closed port.
-        transport_errors = _transport_error_types()
         async with contextlib.AsyncExitStack() as stack:
             try:
                 client = await stack.enter_async_context(
-                    _make_client(args.server_url, repair_task_id=args.repair_task_id)
+                    McpToolSession(
+                        args.server_url,
+                        client_name=client_name_for(args.repair_task_id),
+                    )
                 )
-            except transport_errors as exc:
+            except McpCallError as exc:
                 # A down server is a NAMED outcome, not a traceback. The catch
                 # is scoped to the handshake alone — a transport failure
                 # mid-batch is already a per-task FAILED / FAILED_LIVE_READ
-                # inside repair_project (see :data:`EXIT_LIVE_READ_FAILED`)
+                # inside repair_project (see RepairExit.LIVE_READ_FAILED)
                 # — so this code can only ever mean "never connected", i.e.
                 # nothing was written.
                 print(
@@ -1289,7 +1189,7 @@ async def main_async(args: argparse.Namespace) -> int:
                     "was written",
                     file=sys.stderr,
                 )
-                return EXIT_SERVER_UNREACHABLE
+                return RepairExit.SERVER_UNREACHABLE
             for root in roots:
                 await _repair_root(root, client)
     else:
@@ -1316,7 +1216,7 @@ async def main_async(args: argparse.Namespace) -> int:
             "examined or written (this is not a clean result)",
             file=sys.stderr,
         )
-        return EXIT_NOTHING_SCANNED
+        return RepairExit.NOTHING_SCANNED
 
     failed = sum(
         1
@@ -1337,20 +1237,17 @@ async def main_async(args: argparse.Namespace) -> int:
     # more actionable signal, and 5's own meaning -- "candidates were left
     # unexamined" -- does not describe a failed write.
     if failed:
-        return EXIT_WRITE_FAILED
+        return RepairExit.WRITE_FAILED
     if unread:
-        return EXIT_LIVE_READ_FAILED
-    return EXIT_OK
+        return RepairExit.LIVE_READ_FAILED
+    return RepairExit.OK
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> RepairExit:
     """CLI entry point.
 
-    Exit codes: 0 = ran, nothing failed; 1 = at least one candidate FAILED to
-    write; 2 = no project root resolved to a readable tasks.db; 3 = roots
-    resolved but every one was unreadable; 4 = ``--apply`` could not reach the
-    MCP server; 5 = the MCP server stopped answering mid-batch, after the
-    handshake had already succeeded.
+    Exit codes: :class:`RepairExit`, with their meanings in
+    :data:`EXIT_MEANINGS` (rendered into --help).
 
     EACH CODE DENOTES EXACTLY ONE OUTCOME. 2, 3 and 4 are distinct from 0 for
     the reason the audit distinguishes them: 0 would otherwise cover both
@@ -1377,7 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
             "examined",
             file=sys.stderr,
         )
-        return EXIT_NOTHING_SCANNED
+        return RepairExit.NOTHING_SCANNED
 
 
 if __name__ == "__main__":

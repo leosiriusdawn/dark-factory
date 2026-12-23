@@ -1,0 +1,24 @@
+{
+  "task_id": "13883",
+  "reason": "Task 13883 adds run-shared git scene templates: pristine_repo_templates must pick the controller basetemp (an xdist worker's basetemp parent) under xdist and its own basetemp otherwise, so scenes build once per run. One new branch, net-additive capability, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/tests/conftest.py",
+      "baseline": 61,
+      "current": 63
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/tests/conftest.py::pristine_repo_templates",
+      "baseline": 0,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6447,
+      "current": 6449
+    }
+  ]
+}

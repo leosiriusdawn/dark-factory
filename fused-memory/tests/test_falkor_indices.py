@@ -43,11 +43,12 @@ from __future__ import annotations
 
 import dataclasses
 from collections import OrderedDict, defaultdict
-from unittest.mock import MagicMock
 
 import pytest
 from _falkor_index_doubles import LIVE_HEADER, TRAP_PRESENT
+from _graph_access_fake import FakeGraphAccess
 from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.driver.falkordb import STOPWORDS
 from graphiti_core.graph_queries import get_fulltext_indices, get_range_indices
 
 from fused_memory.backends.falkor_indices import (
@@ -56,6 +57,7 @@ from fused_memory.backends.falkor_indices import (
     IndexRecordShapeError,
     UnparsedIndexStatementError,
     expected_index_set,
+    fulltext_create_statement,
     normalize_index_record,
     normalize_index_records,
     parse_index_statement,
@@ -63,7 +65,6 @@ from fused_memory.backends.falkor_indices import (
     range_create_statement,
     resolve_header_positions,
     unsettled_index_statuses,
-    vector_drop_statement,
     vector_index_properties,
 )
 
@@ -243,6 +244,51 @@ class TestParseFulltextStatements:
     def test_config_map_without_a_label_key_raises_rather_than_yielding_an_empty_label(self):
         """Strictness survives the new branch — no silent ('', 'NODE', 'name', 'FULLTEXT')."""
         statement = "CALL db.idx.fulltext.createNodeIndex({stopwords: []}, 'name')"
+        with pytest.raises(UnparsedIndexStatementError) as excinfo:
+            parse_index_statement(statement)
+        assert statement in str(excinfo.value)
+
+
+class TestParseFulltextOptionsTail:
+    """The planner's node form, ``CREATE FULLTEXT INDEX ... OPTIONS {stopwords: [...]}``.
+
+    Properties come only from the ``ON (...)`` clause; the map after ``OPTIONS``
+    holds a quoted, comma-separated word list that must never be read as
+    properties, and anything the parser cannot account for still raises.
+    """
+
+    NODE_WITH_OPTIONS = (
+        "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.group_id) "
+        "OPTIONS {stopwords: ['a', 'the', 'name']}"
+    )
+
+    def test_node_statement_with_options_parses_to_exactly_its_properties(self):
+        assert parse_index_statement(self.NODE_WITH_OPTIONS) == [
+            ('Entity', 'NODE', 'name', 'FULLTEXT'),
+            ('Entity', 'NODE', 'group_id', 'FULLTEXT'),
+        ]
+
+    def test_relationship_statement_with_options_parses(self):
+        statement = (
+            "CREATE FULLTEXT INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact) "
+            "OPTIONS {stopwords: ['the']}"
+        )
+        assert parse_index_statement(statement) == [
+            ('RELATES_TO', 'RELATIONSHIP', 'fact', 'FULLTEXT'),
+        ]
+
+    @pytest.mark.parametrize(
+        'statement',
+        [
+            "CREATE INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']}",
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']",
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']} x",
+            'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS',
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) {stopwords: ['the']}",
+        ],
+        ids=['range-with-options', 'unbalanced-map', 'text-after-map', 'no-map', 'no-keyword'],
+    )
+    def test_a_tail_the_parser_cannot_account_for_raises(self, statement):
         with pytest.raises(UnparsedIndexStatementError) as excinfo:
             parse_index_statement(statement)
         assert statement in str(excinfo.value)
@@ -714,8 +760,8 @@ class TestVectorIndexProperties:
     def test_merged_record_yields_only_the_vector_property(self):
         """THE named signal: one merged record, one vector property out.
 
-        This is the shape ``drop_vector_indices`` actually receives from
-        ``list_indices()`` on any real graph — and the shape a record-level
+        This is the shape ``arm_harness/scratch_indices.py`` actually receives
+        from ``list_indices()`` on any real graph — and the shape a record-level
         predicate cannot express.
         """
         record = {
@@ -869,10 +915,12 @@ class TestVectorIndexProperties:
 class TestUnsettledIndexStatuses:
     """The pure settle PREDICATE: which records are not yet OPERATIONAL.
 
-    Consumed by the barrier ``GraphitiBackend.drop_vector_indices`` puts in front
-    of its catalog READ (task 4777); the rebuild window it detects is described
-    in that method's docstring, and why readiness is an exact match on the READY
-    side beside ``falkor_indices.INDEX_STATUS_OPERATIONAL``.
+    Consumed by ``falkor_indices.await_index_catalog_settled``, the barrier the
+    scratch seed (``scripts/seed_scratch_reference_graph.py``) and
+    ``scripts/falkordb_soak_shapes.py`` put in front of a catalog READ (task
+    4777), and read directly by the soak census and the index activation probe.
+    Why readiness is an exact match on the READY side is recorded beside
+    ``falkor_indices.INDEX_STATUS_OPERATIONAL``.
     """
 
     def test_all_operational_is_settled(self):
@@ -939,7 +987,7 @@ class TestUnsettledIndexStatuses:
         ]
 
     def test_empty_catalog_is_settled(self):
-        """DELIBERATE divergence from ``_fm_helpers.await_index_operational``,
+        """DELIBERATE divergence from ``_fm_falkor_live.await_index_operational``,
         which treats an empty ``result_set`` as NOT ready.
 
         An index-free graph is a legitimate production steady state, so a drop on
@@ -1013,8 +1061,8 @@ class TestResolveHeaderPositions:
     ``summarize_index_health`` — share one implementation rather than each
     re-forking the build-names / check-missing / ``.index()`` sequence.  A
     re-forked copy is how the positional read survived in the first place.
-    (``_fm_helpers.await_index_operational`` still carries its own copy; it is
-    outside task 3706's locked scope and is filed as a follow-up.)
+    (``_fm_falkor_live.await_index_operational`` resolves its ``status`` column
+    through this helper too.)
     """
 
     def test_resolves_every_wanted_key_to_its_named_column(self):
@@ -1088,7 +1136,7 @@ class TestListIndicesColumnBinding:
     PRESENCE, never the value.
 
     By-name resolution — not a corrected index — is the fix, mirroring
-    ``_fm_helpers.await_index_operational``, which resolves ``status`` by name
+    ``_fm_falkor_live.await_index_operational``, which resolves ``status`` by name
     precisely so a FalkorDB column reorder fails loudly instead of silently
     reading the wrong column.  ``test_by_name_resolution_survives_a_column_reorder``
     is what a merely-positional fix cannot pass.
@@ -1101,9 +1149,8 @@ class TestListIndicesColumnBinding:
     async def test_entity_type_binds_to_the_entitytype_column(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1131,9 +1178,8 @@ class TestListIndicesColumnBinding:
             [],
             OrderedDict({'uuid': OrderedDict()}),
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock([reordered_row], header=reordered_header)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1152,13 +1198,12 @@ class TestListIndicesColumnBinding:
     ):
         """Never return a record with a silently-wrong or absent value (INV-2/INV-4).
 
-        Mirrors ``_fm_helpers.IndexHeaderError``: a shape change means the caller
+        Mirrors ``_fm_falkor_live.IndexHeaderError``: a shape change means the caller
         cannot be trusted at all, so it fails closed and names what it saw.
         """
         header_without_entitytype = [c for c in LIVE_HEADER if c[1] != 'entitytype']
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=header_without_entitytype)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with pytest.raises(ValueError) as excinfo:
             await backend.list_indices(group_id='test')
@@ -1171,10 +1216,9 @@ class TestListIndicesColumnBinding:
     async def test_status_is_exposed_as_a_record_key(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        """The readiness column ``drop_vector_indices``' settle barrier reads (task 4777)."""
-        backend = make_backend(mock_config)
+        """The readiness column ``await_index_catalog_settled`` reads (task 4777)."""
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1195,9 +1239,8 @@ class TestListIndicesColumnBinding:
         row_without_status = [
             v for i, v in enumerate(LIVE_ROW_RELATES_TO) if LIVE_HEADER[i][1] != 'status'
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock([row_without_status], header=header_without_status)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with pytest.raises(IndexHeaderShapeError) as excinfo:
             await backend.list_indices(group_id='test')
@@ -1217,11 +1260,10 @@ class TestListIndicesColumnBinding:
         validated only against fiction would be validated against the exact
         failure shape this PRD exists to remove.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock(
             [LIVE_ROW_RELATES_TO, LIVE_ROW_ENTITY], header=LIVE_HEADER,
         )
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         actual = normalize_index_records(await backend.list_indices(group_id='test'))
 
@@ -1238,9 +1280,8 @@ class TestListIndicesColumnBinding:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """Guards the read-only guarantee test_list_indices_integration.py pins live."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.list_indices(group_id='test')
 
@@ -1365,14 +1406,8 @@ class TestRangeCreateStatement:
             == 'CREATE INDEX FOR ()-[e:RELATES_TO]-() ON (e.uuid)'
         )
 
-    def test_fulltext_spec_raises_because_fulltext_is_issued_verbatim(self):
-        """D1: fulltext is emitted as upstream emits it, never synthesized here.
-
-        Synthesizing it would mean re-deriving the node-side
-        ``CALL db.idx.fulltext.createNodeIndex`` form — including its 33-word
-        stopwords map — which was measured to succeed VERBATIM against the same
-        trap state.  Rebuilding a form that already works is unmeasured churn.
-        """
+    def test_fulltext_spec_raises(self):
+        """A fulltext spec belongs to ``fulltext_create_statement``, never a per-property range form."""
         with pytest.raises(ValueError) as excinfo:
             range_create_statement(('Entity', 'NODE', 'name', 'FULLTEXT'))
         assert 'FULLTEXT' in str(excinfo.value)
@@ -1396,90 +1431,82 @@ class TestRangeCreateStatement:
         assert parse_index_statement(range_create_statement(spec)) == [spec]
 
 
-class TestVectorDropStatement:
-    """VECTOR needs its OWN drop verb — the old-style form does not reach it.
+ENTITY_NAME_FT = ('Entity', 'NODE', 'name', 'FULLTEXT')
+ENTITY_GROUP_FT = ('Entity', 'NODE', 'group_id', 'FULLTEXT')
+EDGE_FACT_FT = ('RELATES_TO', 'RELATIONSHIP', 'fact', 'FULLTEXT')
 
-    MEASURED 2026-08-16 on throwaway graph ``_impl3769_probe`` (seeded, probed,
-    then GRAPH.DELETE'd; no real project graph touched):
 
-    * ``DROP VECTOR INDEX FOR (n:Entity) ON (n.emb)`` returns ``Indices deleted: 1``.
-    * ``DROP VECTOR INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact_embedding)`` returns
-      ``Indices deleted: 1``, while the NODE form against that same relationship
-      index fails with ``no such index`` — which is why ``entity_type`` is
-      load-bearing rather than cosmetic, and why it is keyword-only here.
+def _upstream_fulltext_specs() -> list[list]:
+    """Each graphiti fulltext statement's specs, in graphiti's label and property order."""
+    return [parse_index_statement(s) for s in get_fulltext_indices(GraphProvider.FALKORDB)]
 
-    Why VECTOR cannot reuse ``GraphitiBackend.drop_index()`` at all is recorded
-    once, in that method's and ``drop_vector_indices``' docstrings.
-    """
 
-    def test_node_form_is_the_measured_working_statement(self):
-        """The exact bytes measured to return ``Indices deleted: 1``.
+class TestFulltextCreateStatement:
+    """One ``CREATE FULLTEXT INDEX`` built from IndexSpec values, never from upstream text."""
 
-        This pin — with its RELATIONSHIP twin below — is what enforces the two
-        REGRESSION INTENTS of this class, so neither needs its own test:
-
-        * the emitted statement is never the old-style
-          ``DROP INDEX ON :Entity(name_embedding)`` form (which measured
-          ``no such index`` against a live VECTOR index), and
-        * the NODE and RELATIONSHIP forms differ, so ``entity_type`` cannot
-          silently collapse into one label-only shape.
-        """
-        assert (
-            vector_drop_statement('Entity', 'name_embedding', entity_type='NODE')
-            == 'DROP VECTOR INDEX FOR (n:Entity) ON (n.name_embedding)'
+    def test_stopwords_are_carried_as_an_options_map(self):
+        assert fulltext_create_statement(
+            [ENTITY_NAME_FT, ENTITY_GROUP_FT], stopwords=['a', 'the'],
+        ) == (
+            'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.group_id) '
+            "OPTIONS {stopwords: ['a', 'the']}"
         )
 
-    def test_relationship_form_is_the_measured_working_edge_statement(self):
-        assert (
-            vector_drop_statement(
-                'RELATES_TO', 'fact_embedding', entity_type='RELATIONSHIP',
-            )
-            == 'DROP VECTOR INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact_embedding)'
+    def test_no_stopwords_gives_the_bare_statement(self):
+        assert fulltext_create_statement([ENTITY_NAME_FT], stopwords=()) == (
+            'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name)'
         )
+
+    def test_relationship_form(self):
+        assert fulltext_create_statement([EDGE_FACT_FT], stopwords=()) == (
+            'CREATE FULLTEXT INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact)'
+        )
+
+    @pytest.mark.parametrize('stopwords', [(), STOPWORDS], ids=['bare', 'graphiti-stopwords'])
+    def test_every_expected_label_round_trips_through_the_parser(self, stopwords):
+        for specs in _upstream_fulltext_specs():
+            statement = fulltext_create_statement(specs, stopwords=stopwords)
+            assert parse_index_statement(statement) == specs
 
     @pytest.mark.parametrize(
-        ('label', 'entity_type', 'prop'),
+        ('specs', 'stopwords'),
         [
-            ('Entity', 'NODE', 'name_embedding'),
-            ('RELATES_TO', 'RELATIONSHIP', 'fact_embedding'),
+            ([], ()),
+            ([ENTITY_NAME_FT, EDGE_FACT_FT], ()),
+            ([ENTITY_NAME_FT, ('Entity', 'NODE', 'uuid', 'RANGE')], ()),
+            ([('Entity', 'EDGE', 'name', 'FULLTEXT')], ()),
+            ([ENTITY_NAME_FT], ["don't"]),
+            ([ENTITY_NAME_FT], ['two words']),
+            ([ENTITY_NAME_FT], 'the'),
         ],
-        ids=['node', 'relationship'],
+        ids=['no-specs', 'two-labels', 'range-spec', 'unknown-entity-type',
+             'quoted-stopword', 'spaced-stopword', 'bare-string'],
     )
-    def test_is_never_the_old_style_range_only_form(self, label, entity_type, prop):
-        """REGRESSION INTENT: the fix must not become a RAISING drop path.
-
-        Repairing only the dict-vs-string predicate while still routing through
-        ``drop_index()`` would turn today's silent no-op into a drop that raises on
-        the first vector index — strictly worse, because
-        ``reindex(drop_indices=True)`` would go from quietly doing nothing to
-        failing outright.  This asserts the emitted statement is not that form.
-        """
-        statement = vector_drop_statement(label, prop, entity_type=entity_type)
-        assert statement != f'DROP INDEX ON :{label}({prop})'
-        assert statement.startswith('DROP VECTOR INDEX ')
-
-    @pytest.mark.parametrize(
-        'entity_type',
-        ['EDGE', None, '', 'node', 42],
-        ids=['falkordb-EDGE-vocabulary', 'none', 'empty-string', 'lowercase', 'int'],
-    )
-    def test_unknown_entity_type_raises_rather_than_guessing(self, entity_type):
-        """Mirrors range_create_statement's refuse-to-guess posture.
-
-        ``'EDGE'`` is specifically included because it is the vocabulary
-        ``falkordb``'s own client speaks (``falkordb/asyncio/graph.py``) where this
-        module's normal form says ``'RELATIONSHIP'`` — a vocabulary mismatch that
-        must be caught, not silently pattern-matched.
-        """
-        with pytest.raises(ValueError) as excinfo:
-            vector_drop_statement(
-                'RELATES_TO', 'fact_embedding', entity_type=entity_type,
-            )
-        assert 'RELATIONSHIP' in str(excinfo.value)
+    def test_a_statement_it_cannot_build_exactly_raises(self, specs, stopwords):
+        with pytest.raises(ValueError):
+            fulltext_create_statement(specs, stopwords=stopwords)
 
 
 def _trap_missing() -> set:
     return expected_index_set() - TRAP_PRESENT
+
+
+def _missing_sets() -> list:
+    """Virgin, trap, and every single fulltext spec missing on an otherwise full graph.
+
+    Each case's id names it (``virgin``, ``trap``, ``<label>.<field>``), so a
+    failure says which label or property broke.
+    """
+    expected = expected_index_set()
+    one_fulltext_missing = [
+        pytest.param({spec}, id=f'{spec[0]}.{spec[2]}')
+        for spec in sorted(expected) if spec[3] == 'FULLTEXT'
+    ]
+    return [
+        pytest.param(expected, id='virgin'),
+        pytest.param(_trap_missing(), id='trap'),
+        *one_fulltext_missing,
+    ]
 
 
 class TestPlanIndexStatements:
@@ -1535,37 +1562,55 @@ class TestPlanIndexStatements:
         for _statement, specs in plan_index_statements(missing):
             assert set(specs) <= missing
 
-    def test_fulltext_statements_are_upstream_byte_identical(self):
-        """Asserted against upstream's own output, never against a pasted literal.
+    @pytest.mark.parametrize('missing', _missing_sets())
+    def test_the_create_node_index_procedure_is_never_planned(self, missing):
+        """FalkorDB 6.x refuses it (FalkorDB#2540); the DDL runs on every version."""
+        for statement, _covered in plan_index_statements(missing):
+            assert 'createNodeIndex' not in statement
 
-        A graphiti upgrade that changes the fulltext syntax must not leave a
-        stale hard-coded string silently passing here (INV-5: single home, never
-        restate).
-        """
-        upstream_fulltext = list(get_fulltext_indices(GraphProvider.FALKORDB))
+    @pytest.mark.parametrize('missing', _missing_sets())
+    def test_every_planned_statement_parses_back_to_exactly_what_it_covers(self, missing):
+        for statement, covered in plan_index_statements(missing):
+            assert sorted(parse_index_statement(statement)) == sorted(covered)
+
+    def test_a_node_label_with_no_fulltext_index_gets_graphitis_stopwords(self):
+        """Without OPTIONS FalkorDB applies no stopwords at all (measured on 4.18 and 6.2.1)."""
         planned = [s for s, _ in plan_index_statements(expected_index_set())]
-        fulltext_planned = [s for s in planned if s not in _synthesized_range_forms()]
+        node_label_specs = [specs for specs in _upstream_fulltext_specs() if specs[0][1] == 'NODE']
 
-        assert fulltext_planned
-        for statement in fulltext_planned:
-            assert statement in upstream_fulltext
+        assert node_label_specs
+        for specs in node_label_specs:
+            assert fulltext_create_statement(specs, stopwords=STOPWORDS) in planned
 
-    def test_fulltext_statement_is_paired_with_only_the_missing_subset(self):
-        """One missing fulltext property → the statement once, covering that one spec.
+    def test_the_relationship_statement_on_a_virgin_graph_is_graphitis_own(self):
+        """Pins that graphiti's edge form carries no stopword config, as the planner assumes."""
+        upstream = list(get_fulltext_indices(GraphProvider.FALKORDB))
+        planned_edges = [
+            statement for statement, covered in plan_index_statements(expected_index_set())
+            if (covered[0][1], covered[0][3]) == ('RELATIONSHIP', 'FULLTEXT')
+        ]
 
-        The statement necessarily re-covers its sibling properties when FalkorDB
-        executes it; the PLAN must still claim only what was actually missing.
-        """
-        one_fulltext = next(
-            spec for spec in sorted(expected_index_set())
-            if spec[3] == 'FULLTEXT' and spec[0] == 'Entity'
-        )
-        plan = plan_index_statements({one_fulltext})
+        assert planned_edges
+        for statement in planned_edges:
+            assert statement in upstream
 
-        assert len(plan) == 1
-        statement, covered = plan[0]
-        assert covered == (one_fulltext,)
-        assert statement in list(get_fulltext_indices(GraphProvider.FALKORDB))
+    @pytest.mark.parametrize(
+        'spec',
+        sorted(s for s in expected_index_set() if s[3] == 'FULLTEXT'),
+        ids=lambda s: f'{s[0]}.{s[2]}',
+    )
+    def test_a_partly_covered_label_gets_a_bare_statement_over_the_missing_property_only(self, spec):
+        """Every whole-label form is refused on a covered label; only the bare DDL repairs it."""
+        assert plan_index_statements({spec}) == [
+            (fulltext_create_statement([spec], stopwords=()), (spec,)),
+        ]
+
+    def test_fulltext_statements_are_planned_before_range_statements(self):
+        """On 6.2.1 a label's stopwords applied only when its fulltext index came first."""
+        index_types = [covered[0][3] for _s, covered in plan_index_statements(_trap_missing())]
+
+        assert index_types == sorted(index_types, key=lambda t: t != 'FULLTEXT')
+        assert {'FULLTEXT', 'RANGE'} <= set(index_types)
 
     def test_no_planned_statement_carries_if_not_exists(self):
         """``IF NOT EXISTS`` is a FalkorDB syntax error — every statement would fail."""
@@ -1595,12 +1640,3 @@ class TestPlanIndexStatements:
         """A stable order keeps the issued-statement log diffable across runs."""
         missing = _trap_missing()
         assert plan_index_statements(missing) == plan_index_statements(missing)
-
-
-def _synthesized_range_forms() -> set:
-    """Every statement β would synthesize for the full expected RANGE set."""
-    return {
-        range_create_statement(spec)
-        for spec in expected_index_set()
-        if spec[3] == 'RANGE'
-    }

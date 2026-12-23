@@ -375,10 +375,13 @@ const byCluster = (xs) => SUBSYSTEM_KEYS.map(k => xs.filter(x => x.sub_area === 
 const chunk = (xs, n) => Array.from({ length: Math.ceil(xs.length / n) }, (_, i) => xs.slice(i * n, i * n + n))
 const reverifyBatches = byCluster(PRIOR).flatMap(g => chunk(g, 8))
 
+// Every seat spawns as its /team seat type, effort and type from one value: skills/team/SKILL.md §3 Dispatch.
+const seat = (effort, model) => ({ effort, agentType: `team-${effort}`, ...(model ? { model } : {}) })
+
 phase('Mine')  // miners and prior-finding re-verification are independent: one parallel stage
 const stage1 = await parallel([
-  ...MINER_PROMPTS.map((p, i) => () => agent(p, { label: MINER_LABELS[i], phase: 'Mine', model: 'sonnet', effort: 'medium', schema: MINING_SCHEMA })),
-  ...reverifyBatches.map((b, i) => () => agent(reverifyPrompt(b), { label: `reverify:${b[0].sub_area}:${i}`, phase: 'Mine', model: 'sonnet', effort: 'medium', schema: REVERIFY_SCHEMA })),
+  ...MINER_PROMPTS.map((p, i) => () => agent(p, { label: MINER_LABELS[i], phase: 'Mine', ...seat('medium', 'sonnet'), schema: MINING_SCHEMA })),
+  ...reverifyBatches.map((b, i) => () => agent(reverifyPrompt(b), { label: `reverify:${b[0].sub_area}:${i}`, phase: 'Mine', ...seat('medium', 'sonnet'), schema: REVERIFY_SCHEMA })),
 ])
 const reverified = stage1.slice(MINER_PROMPTS.length).flatMap(r => (r && r.outcomes) || [])
 
@@ -395,7 +398,7 @@ for (let i = 0; i < MINER_PROMPTS.length; i++) {
   if (degenerate(m)) {
     log(`miner ${i} degenerate — re-running once`)
     m = await agent(MINER_PROMPTS[i] + '\n\nNOTE: a previous attempt produced empty/placeholder output. Every theme MUST be a real, evidenced entry in the themes array.',
-                    { label: `mine:retry:${i}`, phase: 'Mine', model: 'sonnet', effort: 'medium', schema: MINING_SCHEMA })
+                    { label: `mine:retry:${i}`, phase: 'Mine', ...seat('medium', 'sonnet'), schema: MINING_SCHEMA })
   }
   if (!degenerate(m)) mined.push(m)
   else log(`miner ${i} lost — proceeding without that lane (record in method header)`)
@@ -419,16 +422,14 @@ phase('Review')
 const clusterResults = await pipeline(
   CLUSTERS.filter(c => c.review),
   (c) => {
-    const opts = { label: `review:${c.key}`, phase: 'Review', effort: 'high', schema: REVIEW_SCHEMA }
-    if (c.model) opts.model = c.model
-    return agent(reviewPrompt(c), opts)
+    return agent(reviewPrompt(c), { label: `review:${c.key}`, phase: 'Review', ...seat('high', c.model), schema: REVIEW_SCHEMA })
   },
   (review, c) => {
     if (!review) return null
     const findings = (review.findings || []).map((f, n) => Object.assign(f, { id: `${c.key}.${n + 1}` }))
     if (!findings.length) return { cluster: c.key, review, verdicts: [] }
     const blinded = findings.slice(0, 8).map(({ proposal, ...claim }) => claim)
-    return agent(skepticPrompt(c, blinded), { label: `verify:${c.key}`, phase: 'Verify', model: 'sonnet', effort: 'medium', schema: SKEPTIC_SCHEMA })
+    return agent(skepticPrompt(c, blinded), { label: `verify:${c.key}`, phase: 'Verify', ...seat('medium', 'sonnet'), schema: SKEPTIC_SCHEMA })
       .then(v => ({ cluster: c.key, review, verdicts: (v && v.verdicts) || [] }))
   }
 )
@@ -447,7 +448,7 @@ const digest = clusters.map(cr => ({ cluster: cr.cluster, ...cr.review,
   findings: (cr.review.findings || []).filter(f => f.verdict !== 'refuted') }))
 
 phase('Synthesize')
-const cross = await agent(SYNTHESIS_PROMPT, { label: 'synthesize:cross-system', phase: 'Synthesize', effort: 'high', schema: CROSS_SCHEMA })
+const cross = await agent(SYNTHESIS_PROMPT, { label: 'synthesize:cross-system', phase: 'Synthesize', ...seat('high'), schema: CROSS_SCHEMA })
 
 return { themes: allThemes, lanes_run: mined.length, reverified, clusters, cross_system: cross }
 ```
@@ -465,6 +466,8 @@ The workflow returns raw material only; keys, dispositions and the artefact shap
 | Verify, one per review | sonnet | medium | 56–91k tok, 4–13 min |
 | Synthesize ×1 | session default | high | ~141k tok, ~5 min |
 
+Every seat spawns through `seat()` as its /team seat type `team-<effort>`, whose definition (`skills/team/agents/`) carries the seat tool denies; a seat whose model is "session default" omits `model`.
+
 "Peripheral" is a Phase 0 judgment call: lower fix density, smaller blast radius, less entanglement.
 
 ## Failure modes (each observed in a real run or measurement; the mitigation is baked in)
@@ -474,6 +477,6 @@ The workflow returns raw material only; keys, dispositions and the artefact shap
 3. **Verdict-count conflation.** "N/N survived" counted `!refuted`; the true split was 72 confirmed / 3 weakened / 0 refuted. Count the classes separately; the conformance check now fails a header whose counts disagree with the findings.
 4. **Skeptic join fragility.** The proven run joined verdicts by verbatim title; joins are now by display id, and an unmatched id stays `unverified`. Keep the per-skeptic cap (8) aligned with the reviewer's "3–8 findings".
 5. **Zero refutations is a yellow flag.** 12 skeptics, 0 refutations of 75 in the DF run. The skeptic and re-verifier are now blind to `proposal`. If refutations are still zero, say so in the method header's prose rather than presenting it as confidence.
-6. **Post-survey filing races** (the hand-off turn): concurrent /prd sessions in one checkout sweep each other's staged files, so `git commit --only <path>`; verify batches with `get_task`, not search.
+6. **Post-survey filing races** (the hand-off turn): concurrent /prd sessions once shared one checkout's index and swept each other's staged files. Each session now writes in its own worktree on its own branch and lands through `/merge-queue` (dark-factory `CLAUDE.md` §"Working in the main checkout"), so there is no shared index to race; verify batches with `get_task`, not search.
 7. **The fix signal drifts with commit conventions.** The proven run's grep (`-i fix|bug|amend|regression`, full message, every commit) matched 11% of DF commits at the survey and 46% in the window after it, while the subject-prefix ratio over source paths moved from 13% to 9.5%: the earlier denominator held ~30k task-bookkeeping auto-commits that later stopped, and `amend:` (pre-merge review amendments) grew from 9.5% to 15.3% of source commits. Hence the subject-prefix definition in `SKILL.md` §Phase 0 and the raw ratio reported beside it.
 8. **File-grain anchors collide.** Minting the 2026-07-06 findings at file grain put 37 of 75 findings under 17 shared keys (keys over the plain area). Anchors must name the enclosing symbol, which is why both the skeptic and the re-verifier return one.

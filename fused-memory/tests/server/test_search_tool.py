@@ -13,12 +13,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _graphiti_fake import FakeGraphitiClient
+from _injected_backends import injected_backends
+from _qdrant_width import qdrant_reporting_width
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
+from fused_memory.server.grouped_read import GROUPED_SEARCH_HIT_CEILING, GroupedSearchReply
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService, SearchResults
+from fused_memory.services.memory_reads import SearchResults
+from server.grouped_read_doubles import child_row, childless_read_service, stub_service
 
 _PROJECT_ID = 'dark_factory'
 
@@ -29,7 +33,7 @@ class TestSearchToolDegradedSurfacing:
     @pytest.mark.asyncio
     async def test_degraded_search_includes_degraded_keys(self):
         """When service.search returns degraded=True, response has degraded=True and failed_stores."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=True, failed_stores=['mem0'])
         )
@@ -59,7 +63,7 @@ class TestSearchToolDegradedSurfacing:
 
         Fault-only loudness: happy-path MCP response shape unchanged.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=False, failed_stores=[])
         )
@@ -96,7 +100,7 @@ class TestSearchToolDegradedSurfacing:
             'project_id': 'dark_factory',
             'error': 'boom',
         }]
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults(
                 [],
@@ -124,7 +128,7 @@ class TestSearchToolDegradedSurfacing:
     async def test_clean_search_omits_failed_store_diagnostics_key(self):
         """Fault-only loudness: a clean (non-degraded) response must NOT contain
         the 'failed_store_diagnostics' key."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=False, failed_stores=[])
         )
@@ -143,7 +147,7 @@ class TestSearchToolDegradedSurfacing:
     @pytest.mark.asyncio
     async def test_plain_list_back_compat_does_not_add_degraded_keys(self):
         """When service.search returns a plain list (back-compat), response has no degraded keys."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(return_value=[])
         server = create_mcp_server(mock_service)
 
@@ -198,26 +202,16 @@ def _service_with_a_parented_canonical(**search_kwargs) -> AsyncMock:
         for sight_id in _SIGHT_IDS
     ]
     rows = [
-        {
-            'id': amend_id,
-            'created_at': f'2026-08-0{index + 1}T00:00:00+00:00',
-            'metadata': {'data': 'a correction', 'parent_id': _CANONICAL_ID, 'kind': 'amendment'},
-        }
+        child_row(
+            amend_id, _CANONICAL_ID, 'amendment', 'a correction',
+            f'2026-08-0{index + 1}T00:00:00+00:00',
+        )
         for index, amend_id in enumerate(_AMEND_IDS)
     ]
+    rows += [child_row(sight_id, _CANONICAL_ID, 'sighting', 'seen again') for sight_id in _SIGHT_IDS]
 
-    def _count(*, project_id: str, filters: dict):
-        if filters.get('parent_id') != _CANONICAL_ID:
-            return 0
-        return {'sighting': 3, 'amendment': 2}.get(filters.get('kind', ''), 5)
-
-    def _scroll(*, project_id: str, filters: dict, limit: int = 1000):
-        return rows[:limit]
-
-    service = AsyncMock()
+    service = stub_service(rows)
     service.search = AsyncMock(return_value=SearchResults(hits, **search_kwargs))
-    service.count_memories_by_metadata = AsyncMock(side_effect=_count)
-    service.get_memories_by_metadata = AsyncMock(side_effect=_scroll)
     return service
 
 
@@ -272,12 +266,11 @@ class TestSearchToolGroupedReads:
         assert [r['id'] for r in result['results']] == [_CANONICAL_ID]
 
     @pytest.mark.asyncio
-    async def test_childless_results_are_byte_identical_to_today(self):
-        """Zero-child corpus (today's fleet): no grouped key anywhere."""
-        mock_service = AsyncMock()
+    async def test_childless_results_dump_ungrouped(self):
+        """A childless canonical: no grouped key anywhere."""
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
-        mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -286,7 +279,7 @@ class TestSearchToolGroupedReads:
         )
 
         assert result['results'] == [plain.model_dump()], (
-            f'A childless result must dump exactly as today, got {result["results"]!r}'
+            f'A childless result must dump exactly as ungrouped, got {result["results"]!r}'
         )
         assert mock_service.get_memories_by_metadata.await_count == 0, (
             'The zero-child common path must issue no scroll'
@@ -301,7 +294,7 @@ class TestSearchToolGroupedReads:
         This is the fault the grouping layer handles ITSELF; the tool-level
         fallback is exercised separately below, because nothing here reaches it.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
         mock_service.count_memories_by_metadata = AsyncMock(
@@ -335,15 +328,14 @@ class TestSearchToolGroupedReads:
         calls — the belt-and-braces path is otherwise untestable, and untested
         belt-and-braces is just an untested branch.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
-        mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
 
         async def _boom(*args, **kwargs):
             raise RuntimeError('grouping exploded')
 
-        monkeypatch.setattr('fused_memory.server.tools.group_search_results', _boom)
+        monkeypatch.setattr('fused_memory.server.tools.group_search_reply', _boom)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -360,6 +352,58 @@ class TestSearchToolGroupedReads:
         )
 
 
+class TestSearchToolGroupingCeiling:
+    """A search too wide to group says so, rather than looking childless."""
+
+    @staticmethod
+    async def _search_over(hit_count: int) -> dict:
+        mock_service = childless_read_service()
+        hits = [
+            _hit(f'55555555-5555-4555-8555-{index:012d}', f'hit {index}', 0.5, {})
+            for index in range(hit_count)
+        ]
+        mock_service.search = AsyncMock(return_value=SearchResults(hits))
+        server = create_mcp_server(mock_service)
+        return await server._tool_manager.call_tool(
+            'search', {'query': 'test query', 'project_id': _PROJECT_ID, 'limit': 1000},
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_search_above_the_ceiling_is_marked_grouping_skipped(self):
+        result = await self._search_over(GROUPED_SEARCH_HIT_CEILING + 1)
+
+        assert result['grouping_skipped'] == {
+            'hit_count': GROUPED_SEARCH_HIT_CEILING + 1,
+            'ceiling': GROUPED_SEARCH_HIT_CEILING,
+        }, f'An ungrouped wide reply must say so, got keys {sorted(result)!r}'
+        assert len(result['results']) == GROUPED_SEARCH_HIT_CEILING + 1
+
+    @pytest.mark.asyncio
+    async def test_a_default_sized_search_carries_no_marker(self):
+        result = await self._search_over(10)
+
+        assert 'grouping_skipped' not in result, (
+            f'Fault-only loudness: a grouped reply carries no marker, got {sorted(result)!r}'
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_reply_stamps_the_marker_grouping_reported(self, monkeypatch):
+        """The marker is what the grouping layer REPORTED, never re-derived by the tool.
+
+        A small hit list paired with a reported skip: a tool that recomputed the
+        marker from the hit count would drop it.
+        """
+        reported = {'hit_count': 3, 'ceiling': 2}
+
+        async def _reports_a_skip(_service, _project_id, results, **_kwargs):
+            return GroupedSearchReply([hit.model_dump() for hit in results], reported)
+
+        monkeypatch.setattr('fused_memory.server.tools.group_search_reply', _reports_a_skip)
+        result = await self._search_over(3)
+
+        assert result['grouping_skipped'] == reported, f'got keys {sorted(result)!r}'
+
+
 class TestSearchToolBackendReadTimeoutSurfacing:
     """A mem0 BACKEND read timeout must reach the `search` MCP caller as a degradation.
 
@@ -367,7 +411,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
     file stubs `service.search` itself, so it asserts the MCP boundary's
     MAPPING of an already-degraded SearchResults.  The defect this class guards
     lived entirely BELOW that — `Mem0Backend.search` swallowed `TimeoutError`
-    into `{}`, `_search_mem0` read `.get('results', [])` -> `[]`, and no
+    into `{}`, `MemoryReads._search_mem0` read `.get('results', [])` -> `[]`, and no
     exception ever reached `MemoryService.search`'s per-task handler.  So the
     real `Mem0Backend` object must be in the path or the test is green before
     the fix and could never have caught it.
@@ -379,27 +423,32 @@ class TestSearchToolBackendReadTimeoutSurfacing:
     """
 
     @staticmethod
-    def _service(mock_config, instance_search):
+    def _service(mock_config, build_memory_service, instance_search):
         """Real MemoryService over a REAL Mem0Backend whose mem0 instance is mocked.
 
-        Only `_get_instance` is patched — the swallow under test lives in
-        `Mem0Backend.search` itself, between that call and the service.
+        Only `_get_instance` and `_get_async_qdrant` are patched — the swallow
+        under test lives in `Mem0Backend.search` itself, between that call and
+        the service.  The async Qdrant client is a double reporting the
+        configured width, so the embedder width probe in front of the search
+        never dials a real Qdrant.
         """
-        service = MemoryService(mock_config)
         backend = Mem0Backend(mock_config)
         backend._read_timeout = 0.05
         instance = MagicMock()
         instance.search = instance_search
-        service.mem0 = backend
         # Graphiti is never selected (stores=['mem0']), but stub it so a wiring
         # slip surfaces as a failed assertion rather than a real connection.
-        service.graphiti = MagicMock()
-        service.graphiti.search = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        return service, patch.object(backend, '_get_instance', AsyncMock(return_value=instance))
+        service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=backend)
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        return service, patch.multiple(
+            backend,
+            _get_instance=AsyncMock(return_value=instance),
+            _get_async_qdrant=AsyncMock(return_value=qdrant_reporting_width(mock_config.embedder.dimensions)),
+        )
 
     @pytest.mark.asyncio
-    async def test_backend_read_timeout_surfaces_as_degraded(self, mock_config):
+    async def test_backend_read_timeout_surfaces_as_degraded(self, mock_config, build_memory_service):
         """An inner mem0 read timeout -> degraded=True, failed_stores=['mem0'],
         and a diagnostic naming the inner variant.
 
@@ -411,7 +460,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         tells them apart.
         """
         service, patcher = self._service(
-            mock_config, AsyncMock(side_effect=TimeoutError('too slow'))
+            mock_config, build_memory_service, AsyncMock(side_effect=TimeoutError('too slow'))
         )
         server = create_mcp_server(service)
 
@@ -444,7 +493,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         )
 
     @pytest.mark.asyncio
-    async def test_genuinely_empty_store_stays_clean(self, mock_config):
+    async def test_genuinely_empty_store_stays_clean(self, mock_config, build_memory_service):
         """CONTRAST: a store that promptly returns no results stays CLEAN.
 
         The other half of the acceptance — an empty store and a timed-out store
@@ -453,7 +502,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         the fix ever makes the clean path noisy.  Green both before and after.
         """
         service, patcher = self._service(
-            mock_config, AsyncMock(return_value={'results': []})
+            mock_config, build_memory_service, AsyncMock(return_value={'results': []})
         )
         server = create_mcp_server(service)
 
@@ -490,14 +539,16 @@ class TestSearchToolGraphitiReadTimeoutSurfacing:
     """
 
     @staticmethod
-    def _service(mock_config, make_backend_over_fake_graphiti, fake):
+    def _service(mock_config, build_memory_service, make_backend_over_fake_graphiti, fake):
         mock_config.queue.backend_read_timeout_seconds = 0.05
-        service = MemoryService(mock_config)
-        service.graphiti = make_backend_over_fake_graphiti(mock_config, fake)
         # Mem0 is never selected (stores=['graphiti']), but stub it so a wiring
         # slip surfaces as a failed assertion rather than a real Qdrant call.
-        service.mem0 = MagicMock()
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        service = build_memory_service(
+            mock_config,
+            graphiti=make_backend_over_fake_graphiti(mock_config, fake),
+            mem0=MagicMock(),
+        )
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
         return service
 
     @staticmethod
@@ -509,12 +560,12 @@ class TestSearchToolGraphitiReadTimeoutSurfacing:
 
     @pytest.mark.asyncio
     async def test_backend_read_timeout_surfaces_as_degraded(
-        self, mock_config, make_backend_over_fake_graphiti,
+        self, mock_config, build_memory_service, make_backend_over_fake_graphiti,
     ):
         """An inner Graphiti read timeout -> degraded=True, failed_stores=['graphiti'],
         and one diagnostic whose `reason == 'exception'` marks the INNER budget."""
         service = self._service(
-            mock_config, make_backend_over_fake_graphiti, _HangingSearchGraphitiClient(),
+            mock_config, build_memory_service, make_backend_over_fake_graphiti, _HangingSearchGraphitiClient(),
         )
 
         result = await self._search_graphiti(service)
@@ -536,11 +587,11 @@ class TestSearchToolGraphitiReadTimeoutSurfacing:
 
     @pytest.mark.asyncio
     async def test_genuinely_empty_store_stays_clean(
-        self, mock_config, make_backend_over_fake_graphiti,
+        self, mock_config, build_memory_service, make_backend_over_fake_graphiti,
     ):
         """CONTRAST: a Graphiti store with no edges answers promptly and stays CLEAN."""
         service = self._service(
-            mock_config, make_backend_over_fake_graphiti, FakeGraphitiClient(),
+            mock_config, build_memory_service, make_backend_over_fake_graphiti, FakeGraphitiClient(),
         )
 
         result = await self._search_graphiti(service)

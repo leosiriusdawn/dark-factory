@@ -3,13 +3,13 @@
 
 READ-ONLY / REPORT-ONLY: this module and its CLI never mutate a task record,
 an event record, or a plan artifact. Every database connection it opens is
-read-only: the task store goes through ``_task_db_scan.py::connect_ro``, and the
-runs.db event log through a read-only SQLite URI
-(``sqlite3.connect(f"file:{path}?mode=ro", uri=True)``), so the sweep is
-structurally incapable of writing to the live 128MB WAL databases the running
-orchestrator holds open. Plan files on disk are only
-ever read. REMEDIATION IS A SEPARATE, REVIEWED FOLLOW-UP — backfilling
-``metadata.files`` from this report is never done by this script.
+read-only: the task store goes through
+``shared/src/shared/tasks_db_readonly.py::connect_ro``, and the runs.db event
+log through ``shared/src/shared/tasks_db_readonly.py::connect_readonly``, so the
+sweep is structurally incapable of writing to the live 128MB WAL databases the
+running orchestrator holds open. Plan files on disk are only ever read.
+REMEDIATION IS A SEPARATE, REVIEWED FOLLOW-UP — backfilling ``metadata.files``
+from this report is never done by this script.
 
 Background (task 3146): ``TaskWorkflow._reconcile_metadata_files_for_done``
 (orchestrator/src/orchestrator/workflow.py:2001-2021) contains an
@@ -28,13 +28,24 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import sys
 from pathlib import Path
 from typing import NamedTuple
 
+import _checkout as _checkout
+from _exit_table import render_exit_table
+
+# The plan-scope decoders and event lens, shared with the census and the repair.
+from _plan_scope import (
+    EVENT_PLAN_SOURCES,
+    FIDELITY_FILE_LEVEL,
+    FIDELITY_LOCK_LEVEL,
+    coerce_file_list,
+    decode_files,
+)
+
 # Tier 1 (tasks.db discovery) and Tier 3 (audit-script CLI plumbing: the roots
-# loop, the warn-and-continue skip, the exit-code ladder and the two reporting
+# loop, the warn-and-continue skip, the AuditExit ladder and the two reporting
 # layout primitives), shared with audit_combine_gate_marker_loss.py as of task
 # 3616. Tier 2 is the LEAK-SCANNER skeleton and does not apply here — it sweeps
 # db paths and accumulates matches, not one audit per project root.
@@ -42,22 +53,18 @@ from typing import NamedTuple
 # This module deliberately keeps its own format_report/format_json/_build_parser:
 # its --min-fidelity filter, its object-shaped JSON, its epilog wording and its
 # COVERAGE caveat/labels are genuinely different behaviour, not duplication.
-# Exit 3 is NOT among those differences any more — it is Tier 3's, shared.
-#
-# The noqa below sits on the ONE name that needs it rather than on the
-# statement header: a header noqa blankets every name in the block, so a name
-# that later went dead here would be invisible to lint. Only
-# discover_project_roots is unused BY THIS MODULE — it is re-exported because
-# scripts/tests/test_audit_wiped_metadata_files.py imports it from here.
+# What exit 0 and 1 mean is this script's (EXIT_MEANINGS); 2 and 3 are
+# AuditExit's, shared.
 from _task_db_scan import (
-    connect_ro,
-    discover_project_roots,  # noqa: F401  (re-exported for this script's tests)
+    AuditExit,
+    audit_exit_meanings,
     format_coverage_block,
     format_kv_line,
     run_audit_cli,
     runs_db_path,
     tasks_db_path,
 )
+from shared.tasks_db_readonly import connect_readonly, connect_ro
 
 # The canonical meta-root directory name, per config.py:1343 TASK_META_DIRNAME
 # and artifacts.py:287 meta_root_for. It is a SIBLING of the worktrees inside
@@ -79,51 +86,11 @@ class TaskRecord(NamedTuple):
     metadata_files: tuple[str, ...]
 
 
-def _coerce_file_list(value: object) -> tuple[str, ...]:
-    """Coerce a raw JSON ``files`` value into a tuple of non-empty paths.
-
-    Anything that is not a list (None, a bare string, a dict, a number)
-    degrades to an empty tuple rather than raising — a wrong-typed ``files``
-    is corrupt data to be reported as "no scope", not a reason to abort a
-    3000-row sweep. Non-string and empty entries inside an otherwise-valid
-    list are dropped so downstream string formatting can never blow up on a
-    stray ``None``.
-    """
-    if not isinstance(value, list):
-        return ()
-    return tuple(entry for entry in value if isinstance(entry, str) and entry)
-
-
-def _decode_files(raw: object, key: str = "files") -> tuple[str, ...]:
-    """Decode a JSON blob and pull *key* out of it as a file tuple.
-
-    Degrades to an empty tuple for NULL, malformed JSON, or a payload that
-    decodes to anything other than a dict.
-    """
-    if not raw or not isinstance(raw, (str, bytes)):
-        return ()
-    try:
-        payload = json.loads(raw)
-    except (ValueError, TypeError):
-        return ()
-    if not isinstance(payload, dict):
-        return ()
-    return _coerce_file_list(payload.get(key))
-
-
 # ---------------------------------------------------------------------------
-# Recovered plan scope.
-#
-# FIDELITY IS LOAD-BEARING, NOT DECORATION. A FILE_LEVEL record is a faithful
-# plan.files list and could in principle be backfilled verbatim. A LOCK_LEVEL
-# record is the lock-level MODULE set and must NEVER be presented as if it
-# were plan.files — writing a module path into metadata.files would corrupt
-# any downstream repair. The label makes that distinction machine-checkable
-# instead of relying on a reader knowing the emit-site history.
+# Recovered plan scope. The fidelity labels, the event lens and the decoders
+# live in scripts/_plan_scope.py, shared with the census and the repair; the
+# record shape, the event query and the fidelity ranking stay here.
 # ---------------------------------------------------------------------------
-
-FIDELITY_FILE_LEVEL = "file_level"
-FIDELITY_LOCK_LEVEL = "lock_level"
 
 
 class PlanFilesRecord(NamedTuple):
@@ -138,24 +105,12 @@ class PlanFilesRecord(NamedTuple):
     fidelity: str
 
 
-# Event types carrying a recoverable plan scope, mapped to
-# (payload key, source label, fidelity).
-#
-#   phase_skipped.plan_files  (workflow.py:4275, :4447) — TRUE file-level
-#       plan.files, snapshotted at the moment revalidation/SIMPLE_TASK
-#       planning skipped a phase.
-#   set_to_plan.files  (scheduler.py:6987-6994) — DELIBERATELY LOCK-LEVEL.
-#       event_store.py:77-82 and scheduler.py:6982-6984 both state that this
-#       payload carries `needed`, the lock-level module set, and NOT the
-#       file-level persist set — the emit site keeps it that way on purpose
-#       to preserve the reify zeta-gate contract. It therefore reaches more
-#       tasks than any file-level source but its paths are MODULE paths.
-#       Tagged LOCK_LEVEL so it can only ever be used as a "this task
-#       declared a non-empty scope" presence signal.
-_EVENT_PLAN_SOURCES = {
-    "phase_skipped": ("plan_files", "phase_skipped_event", FIDELITY_FILE_LEVEL),
-    "set_to_plan": ("files", "set_to_plan_event", FIDELITY_LOCK_LEVEL),
-}
+# The event types _plan_scope.EVENT_PLAN_SOURCES maps to a recoverable scope.
+PLAN_EVENT_TYPES = tuple(EVENT_PLAN_SOURCES)
+PLAN_EVENTS_SQL = (
+    "SELECT id, task_id, event_type, data FROM events "
+    f"WHERE event_type IN ({', '.join('?' for _ in PLAN_EVENT_TYPES)}) ORDER BY id"
+)
 
 # Higher rank wins. Compared before recency, so a file-level record beats a
 # lock-level one regardless of which event row is newer.
@@ -283,7 +238,7 @@ def load_merge_signatures(runs_db_path: str) -> dict[str, list[dict]]:
     malformed/NULL/non-dict payload are skipped.
     """
     signatures: dict[str, list[dict]] = {}
-    conn = sqlite3.connect(f"file:{runs_db_path}?mode=ro", uri=True)
+    conn = connect_readonly(runs_db_path)
     try:
         cursor = conn.execute(
             "SELECT id, task_id, data FROM events "
@@ -380,7 +335,7 @@ def _read_plan_file(plan_path: Path, dir_name: str) -> tuple[str, tuple[str, ...
         return None
     if not isinstance(payload, dict):
         return None
-    files = _coerce_file_list(payload.get("files"))
+    files = coerce_file_list(payload.get("files"))
     if not files:
         return None
     raw_task_id = payload.get("task_id")
@@ -460,19 +415,14 @@ def load_plan_files_from_events(runs_db_path: str) -> dict[str, PlanFilesRecord]
     which are TEXT in the live schema.
     """
     records: dict[str, PlanFilesRecord] = {}
-    placeholders = ", ".join("?" for _ in _EVENT_PLAN_SOURCES)
-    conn = sqlite3.connect(f"file:{runs_db_path}?mode=ro", uri=True)
+    conn = connect_readonly(runs_db_path)
     try:
-        cursor = conn.execute(
-            "SELECT id, task_id, event_type, data FROM events "
-            f"WHERE event_type IN ({placeholders}) ORDER BY id",
-            tuple(_EVENT_PLAN_SOURCES),
-        )
+        cursor = conn.execute(PLAN_EVENTS_SQL, PLAN_EVENT_TYPES)
         for _event_id, task_id, event_type, data in cursor:
             if not task_id:
                 continue
-            key, source, fidelity = _EVENT_PLAN_SOURCES[event_type]
-            files = _decode_files(data, key)
+            key, source, fidelity = EVENT_PLAN_SOURCES[event_type]
+            files = decode_files(data, key)
             if not files:
                 continue
             existing = records.get(str(task_id))
@@ -495,8 +445,8 @@ def load_task_records(tasks_db_path: str) -> dict[tuple[str, int], TaskRecord]:
     ``master`` tag, but the schema permits the same numeric id under two tags
     and collapsing them would silently merge two distinct tasks.
 
-    Opens through ``_task_db_scan.py::connect_ro`` (read-only; see there for
-    refusals).
+    Opens through ``shared/src/shared/tasks_db_readonly.py::connect_ro``
+    (read-only; see there for refusals).
     """
     records: dict[tuple[str, int], TaskRecord] = {}
     conn = connect_ro(tasks_db_path)
@@ -507,7 +457,7 @@ def load_task_records(tasks_db_path: str) -> dict[tuple[str, int], TaskRecord]:
                 tag=tag,
                 task_id=task_id,
                 status=status,
-                metadata_files=_decode_files(metadata),
+                metadata_files=decode_files(metadata),
             )
     finally:
         conn.close()
@@ -722,7 +672,7 @@ def _format_candidate_line(candidate: WipeCandidate) -> str:
     ])
 
 
-def _format_coverage(coverage: AuditCoverage) -> list[str]:
+def format_coverage(coverage: AuditCoverage) -> list[str]:
     """Render the always-printed coverage block.
 
     Never omitted, never abbreviated when there are no candidates: the whole
@@ -810,7 +760,7 @@ def format_report(audits: list[ProjectAudit]) -> str:
                 if candidate.plan_files_fidelity == FIDELITY_LOCK_LEVEL:
                     lines.append(_LOCK_LEVEL_CAVEAT)
 
-        lines.extend(_format_coverage(audit.coverage))
+        lines.extend(format_coverage(audit.coverage))
 
     lines.append(
         f"{total_confirmed + total_contradicted} candidate(s) across "
@@ -856,6 +806,13 @@ _MIN_FIDELITY_CHOICES = {
 }
 
 
+# This script's AuditExit meanings, rendered into --help.
+EXIT_MEANINGS = audit_exit_meanings(
+    ok="audited, no candidates",
+    findings="at least one candidate found",
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -865,12 +822,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "task, event, or plan record. Remediation is a separate, "
             "individually-reviewed follow-up."
         ),
-        epilog=(
-            "exit codes: 0 = audited, no candidates; 1 = at least one "
-            "candidate found; 2 = no project root resolved to a readable "
-            "tasks.db; 3 = roots resolved but every one failed to audit, so "
-            "NOTHING was scanned (never treat 3 as a clean run)."
-        ),
+        epilog=render_exit_table(EXIT_MEANINGS),
     )
     parser.add_argument(
         "--project-root", dest="project_roots", action="append",
@@ -927,18 +879,11 @@ def _is_dirty(audits: list[ProjectAudit]) -> bool:
     return any(a.candidates for a in audits)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point.
 
-    Exit codes: 0 = audited, no candidates; 1 = at least one candidate found;
-    2 = no project root resolved to a readable tasks.db; 3 = roots resolved
-    but EVERY one of them failed to audit, so NOTHING was scanned.
-
-    3 exists because 0 would otherwise be returned for two opposite outcomes —
-    "audited everything, found nothing" and "audited nothing at all" — and a
-    CI/cron consumer reading only the exit code would take a total failure for
-    a clean run. That is exactly the silent fail-soft this module refuses to do
-    (see the module docstring).
+    Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings
+    in :data:`EXIT_MEANINGS` (rendered into --help).
 
     A single unreadable project (a corrupt/locked tasks.db) does NOT abort the
     sweep: it is logged to stderr and skipped so every other project is still

@@ -29,17 +29,17 @@ AsyncMock(return_value=[...])``, driving ``acquire_next()`` directly,
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import _psi_admission_yaml
 import pytest
 from _psi_admission_yaml import cpu_arm_cfg
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
-from orchestrator.event_store import EventStore
 from orchestrator.scheduler import Scheduler
 
 _nondefault_psi_admission_yaml = _psi_admission_yaml.nondefault_psi_admission_yaml
@@ -96,6 +96,7 @@ def _psi(
     own_cgroup: str = '',
     own_read_ok: bool = False,
     cpu_some60: float = 0.0,
+    io_full10: float = 0.0,
 ) -> PsiSample:
     """Build a PsiSample; all metrics idle (0.0) unless overridden."""
     return PsiSample(
@@ -110,16 +111,17 @@ def _psi(
         own_cgroup=own_cgroup,
         own_read_ok=own_read_ok,
         cpu_some60=cpu_some60,
+        io_full10=io_full10,
     )
 
 
-async def _sole_deferral_data(sample: PsiSample, psi_cfg: PsiAdmissionConfig) -> dict:
+async def _sole_deferral_data(schedulers: Schedulers, sample: PsiSample, psi_cfg: PsiAdmissionConfig) -> dict:
     """Hold one heavy candidate on *sample*; return its dispatch_deferred data."""
     event_store = _RecordingEventStore()
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         OrchestratorConfig(max_per_module=1, psi_admission=psi_cfg),
-        event_store=cast(EventStore, event_store),
-    )
+        event_store=event_store,
+    ))
     scheduler.finish_startup()
     scheduler._read_psi_sample = lambda: sample
     scheduler._dispatched = {'inflight1'}
@@ -129,6 +131,25 @@ async def _sole_deferral_data(sample: PsiSample, psi_cfg: PsiAdmissionConfig) ->
     deferred_events = [e for e in event_store.events if e[0] == 'dispatch_deferred']
     assert len(deferred_events) == 1
     return deferred_events[0][1]['data']
+
+
+async def _dispatches_undeferred(schedulers: Schedulers, sample: PsiSample, psi_cfg: PsiAdmissionConfig) -> None:
+    """Offer one heavy candidate on *sample*; assert it dispatches, never deferred."""
+    event_store = _RecordingEventStore()
+    scheduler = schedulers.own(Scheduler(
+        OrchestratorConfig(max_per_module=1, psi_admission=psi_cfg),
+        event_store=event_store,
+    ))
+    scheduler.finish_startup()
+    scheduler._read_psi_sample = lambda: sample
+    scheduler._dispatched = {'inflight1'}
+    scheduler.get_tasks = AsyncMock(return_value=[_heavy_task('H')])
+
+    result = await scheduler.acquire_next()
+
+    assert result is not None
+    assert result.task_id == 'H'
+    assert [e for e in event_store.events if e[0] == 'dispatch_deferred'] == []
 
 
 # ---------------------------------------------------------------------------
@@ -141,12 +162,12 @@ class TestDispatchAdmissionThrottleDirection:
     """A saturated host defers a HEAVY candidate but still dispatches a
     DETERMINISTIC candidate scored lower in the same tick."""
 
-    async def test_heavy_deferred_deterministic_dispatches_same_tick(self) -> None:
+    async def test_heavy_deferred_deterministic_dispatches_same_tick(self, schedulers: Schedulers) -> None:
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
-        )
+            event_store=event_store,
+        ))
         scheduler.finish_startup()
         # cpu_some10=90 is OVER this file's explicit cpu_some_avg10=85.0 threshold.
         sample = _psi(cpu_some10=90.0, read_ok=True)
@@ -177,7 +198,7 @@ class TestDispatchAdmissionThrottleDirection:
             'sample': asdict(sample),
         }
 
-    async def test_payload_carries_every_component_of_the_sample(self) -> None:
+    async def test_payload_carries_every_component_of_the_sample(self, schedulers: Schedulers) -> None:
         sample = _psi(
             mem_full10=5.0,
             runqueue_ratio=2.0,
@@ -188,7 +209,7 @@ class TestDispatchAdmissionThrottleDirection:
             cpu_some60=33.0,
         )
 
-        data = await _sole_deferral_data(sample, cpu_arm_cfg())
+        data = await _sole_deferral_data(schedulers, sample, cpu_arm_cfg())
 
         assert data['metric'] == 'mem_full_avg10'
         assert data['sample'] == asdict(sample)
@@ -205,12 +226,12 @@ class TestDispatchAdmissionWorkConserving:
     successive ticks, with zero dispatch_deferred events, even when
     in-flight is already at/above the floor."""
 
-    async def test_idle_psi_dispatches_all_heavy_candidates(self) -> None:
+    async def test_idle_psi_dispatches_all_heavy_candidates(self, schedulers: Schedulers) -> None:
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
-        )
+            event_store=event_store,
+        ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(read_ok=True)  # all metrics 0.0 — idle
         scheduler._dispatched = {'inflight1'}  # already >= default floor=1
@@ -239,12 +260,12 @@ class TestDispatchAdmissionFloorDeadlockFreedom:
     ``min_inflight_floor`` tasks in flight on this orchestrator — "hold with
     nothing running" is unreachable by construction."""
 
-    async def test_zero_in_flight_still_dispatches_under_saturation(self) -> None:
+    async def test_zero_in_flight_still_dispatches_under_saturation(self, schedulers: Schedulers) -> None:
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
-        )
+            event_store=event_store,
+        ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
         # scheduler._dispatched left empty — in_flight=0 < default floor=1.
@@ -259,13 +280,14 @@ class TestDispatchAdmissionFloorDeadlockFreedom:
         assert 'H' in scheduler._dispatched
         assert [e for e in event_store.events if e[0] == 'dispatch_deferred'] == []
 
-    async def test_in_flight_below_configured_floor_still_dispatches(self) -> None:
+    async def test_in_flight_below_configured_floor_still_dispatches(self, schedulers: Schedulers) -> None:
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(
             max_per_module=1,
             psi_admission=cpu_arm_cfg(min_inflight_floor=2),
         )
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
         scheduler._dispatched = {'inflight1'}  # 1 < configured floor=2
@@ -286,27 +308,31 @@ class TestDispatchAdmissionMetricRanking:
     """The metric reported in the dispatch_deferred event is the highest-ranked
     tripping arm, in PRD plans/load-throttle-harmonisation-prd.md D10 rank:
     mem_full_avg10 > runqueue_ratio > own_cpu_some_avg10 > mem_some_avg10 >
-    io_some_avg10 > cpu_some_avg10 (the legacy CPU arm ranks last)."""
+    io_full_avg10 > io_some_avg10 > cpu_some_avg10 (the legacy CPU arm ranks
+    last). The io tests drive io_full_avg10, the default-on io arm (ruling
+    2026-11-26, task 11899)."""
 
-    async def test_cpu_and_io_both_saturated_reports_io(self) -> None:
-        data = await _sole_deferral_data(_psi(cpu_some10=90.0, io_some10=50.0), cpu_arm_cfg())
+    async def test_cpu_and_io_full_both_saturated_reports_io_full(self, schedulers: Schedulers) -> None:
+        data = await _sole_deferral_data(schedulers, _psi(cpu_some10=90.0, io_full10=50.0), cpu_arm_cfg())
 
-        assert data['metric'] == 'io_some_avg10'
+        assert data['metric'] == 'io_full_avg10'
 
-    async def test_io_only_saturated_reports_io(self) -> None:
-        data = await _sole_deferral_data(_psi(io_some10=50.0), cpu_arm_cfg())
+    async def test_io_full_only_saturated_reports_io_full(self, schedulers: Schedulers) -> None:
+        data = await _sole_deferral_data(schedulers, _psi(io_full10=50.0), cpu_arm_cfg())
 
-        assert data['metric'] == 'io_some_avg10'
+        assert data['metric'] == 'io_full_avg10'
 
-    async def test_mem_some_outranks_io(self) -> None:
-        data = await _sole_deferral_data(_psi(mem_some10=20.0, io_some10=50.0), cpu_arm_cfg())
+    async def test_mem_some_outranks_io_full(self, schedulers: Schedulers) -> None:
+        data = await _sole_deferral_data(schedulers, _psi(mem_some10=20.0, io_full10=50.0), cpu_arm_cfg())
 
         assert data['metric'] == 'mem_some_avg10'
 
-    async def test_mem_full_outranks_every_other_arm(self) -> None:
-        sample = _psi(cpu_some10=90.0, mem_some10=99.0, mem_full10=50.0, io_some10=99.0)
+    async def test_mem_full_outranks_every_other_arm(self, schedulers: Schedulers) -> None:
+        sample = _psi(
+            cpu_some10=90.0, mem_some10=99.0, mem_full10=50.0, io_some10=99.0, io_full10=99.0,
+        )
 
-        data = await _sole_deferral_data(sample, cpu_arm_cfg())
+        data = await _sole_deferral_data(schedulers, sample, cpu_arm_cfg())
 
         assert data['metric'] == 'mem_full_avg10'
 
@@ -316,53 +342,45 @@ class TestDispatchAdmissionV2Arms:
     """The v2 vocabulary through the gate, PRD
     plans/load-throttle-harmonisation-prd.md boundary rows 4, 5 and 7."""
 
-    async def test_default_config_ignores_host_cpu_runqueue_and_own_pressure(self) -> None:
+    async def test_default_config_ignores_host_cpu_runqueue_and_own_pressure(self, schedulers: Schedulers) -> None:
         """Row 4: the legacy CPU arm and both v2 arms are off by default."""
-        event_store = _RecordingEventStore()
-        scheduler = Scheduler(
-            OrchestratorConfig(max_per_module=1, psi_admission=PsiAdmissionConfig()),
-            event_store=cast(EventStore, event_store),
-        )
-        scheduler.finish_startup()
-        scheduler._read_psi_sample = lambda: _psi(
+        sample = _psi(
             cpu_some10=99.0,
             runqueue_ratio=9.0,
             runqueue_read_ok=True,
             own_cpu_some10=99.0,
             own_read_ok=True,
         )
-        scheduler._dispatched = {'inflight1'}
-        scheduler.get_tasks = AsyncMock(return_value=[_heavy_task('H')])
 
-        result = await scheduler.acquire_next()
+        await _dispatches_undeferred(schedulers, sample, PsiAdmissionConfig())
 
-        assert result is not None
-        assert result.task_id == 'H'
-        assert [e for e in event_store.events if e[0] == 'dispatch_deferred'] == []
+    async def test_default_config_ignores_io_some_when_io_full_is_low(self, schedulers: Schedulers) -> None:
+        """Ruling 2026-11-26 (task 11899): io "some" is off by default."""
+        await _dispatches_undeferred(schedulers, _psi(io_some10=99.0, io_full10=1.0), PsiAdmissionConfig())
 
-    async def test_runqueue_arm_holds_and_outranks_mem_some(self) -> None:
+    async def test_runqueue_arm_holds_and_outranks_mem_some(self, schedulers: Schedulers) -> None:
         """Row 5: a runqueue ratio over its threshold holds."""
         sample = _psi(mem_some10=20.0, runqueue_ratio=4.3, runqueue_read_ok=True)
 
-        data = await _sole_deferral_data(sample, PsiAdmissionConfig(runqueue_ratio=4.0))
+        data = await _sole_deferral_data(schedulers, sample, PsiAdmissionConfig(runqueue_ratio=4.0))
 
         assert data['metric'] == 'runqueue_ratio'
 
-    async def test_mem_full_outranks_the_runqueue_arm(self) -> None:
+    async def test_mem_full_outranks_the_runqueue_arm(self, schedulers: Schedulers) -> None:
         sample = _psi(
             mem_some10=20.0, mem_full10=5.0, runqueue_ratio=4.3, runqueue_read_ok=True,
         )
 
-        data = await _sole_deferral_data(sample, PsiAdmissionConfig(runqueue_ratio=4.0))
+        data = await _sole_deferral_data(schedulers, sample, PsiAdmissionConfig(runqueue_ratio=4.0))
 
         assert data['metric'] == 'mem_full_avg10'
 
-    async def test_own_cgroup_arm_holds_on_an_idle_host(self) -> None:
+    async def test_own_cgroup_arm_holds_on_an_idle_host(self, schedulers: Schedulers) -> None:
         """Row 7: the orchestrator's own cgroup pressure holds by itself."""
         own_cgroup = '/user.slice/user-1000.slice/user@1000.service/df.slice/df-x.slice'
         sample = _psi(own_cpu_some10=55.0, own_read_ok=True, own_cgroup=own_cgroup)
 
-        data = await _sole_deferral_data(sample, PsiAdmissionConfig(own_cpu_some_avg10=50.0))
+        data = await _sole_deferral_data(schedulers, sample, PsiAdmissionConfig(own_cpu_some_avg10=50.0))
 
         assert data['metric'] == 'own_cpu_some_avg10'
         assert data['sample']['own_cgroup'] == own_cgroup
@@ -392,13 +410,14 @@ class TestDispatchAdmissionDisabledGate:
     read (no per-tick reader cost), no hold, heavy dispatch proceeds exactly
     as it did before DA3."""
 
-    async def test_disabled_gate_never_reads_psi_and_dispatches_normally(self) -> None:
+    async def test_disabled_gate_never_reads_psi_and_dispatches_normally(self, schedulers: Schedulers) -> None:
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(
             max_per_module=1,
             psi_admission=cpu_arm_cfg(enabled=False),
         )
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         reader = Mock(return_value=_psi(cpu_some10=99.0, read_ok=True))
         scheduler._read_psi_sample = reader
@@ -426,13 +445,13 @@ class TestDispatchAdmissionFailOpen:
     component behind an arm that is off costs the gate nothing and is not
     reported."""
 
-    async def test_unreadable_psi_dispatches_and_logs_warning(self, caplog) -> None:
+    async def test_unreadable_psi_dispatches_and_logs_warning(self, schedulers: Schedulers, caplog) -> None:
         caplog.set_level('WARNING')
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
-        )
+            event_store=event_store,
+        ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=99.0, read_ok=False)
         scheduler._dispatched = {'inflight1'}
@@ -450,22 +469,23 @@ class TestDispatchAdmissionFailOpen:
         assert 'host PSI' in warning
         assert 'failing open' in warning
 
-    async def test_degraded_runqueue_behind_a_live_arm_is_named(self, caplog) -> None:
+    async def test_degraded_runqueue_behind_a_live_arm_is_named(self, schedulers: Schedulers, caplog) -> None:
         caplog.set_level('WARNING')
         sample = _psi(runqueue_read_ok=False)
 
-        dispatched = await _dispatch_one_heavy(sample, PsiAdmissionConfig(runqueue_ratio=4.0))
+        dispatched = await _dispatch_one_heavy(schedulers, sample, PsiAdmissionConfig(runqueue_ratio=4.0))
 
         assert dispatched == 'H'
         [warning] = _unreadable_warnings(caplog)
         assert 'runqueue' in warning
 
-    async def test_degraded_own_cgroup_behind_a_live_arm_is_named(self, caplog) -> None:
+    async def test_degraded_own_cgroup_behind_a_live_arm_is_named(self, schedulers: Schedulers, caplog) -> None:
         caplog.set_level('WARNING')
         own_cgroup = '/user.slice/user-1000.slice/user@1000.service/df.slice/df-x.slice'
         sample = _psi(own_read_ok=False, own_cgroup=own_cgroup)
 
         dispatched = await _dispatch_one_heavy(
+            schedulers,
             sample, PsiAdmissionConfig(own_cpu_some_avg10=50.0)
         )
 
@@ -473,33 +493,35 @@ class TestDispatchAdmissionFailOpen:
         [warning] = _unreadable_warnings(caplog)
         assert own_cgroup in warning
 
-    async def test_degraded_components_behind_off_arms_are_not_reported(self, caplog) -> None:
+    async def test_degraded_components_behind_off_arms_are_not_reported(self, schedulers: Schedulers, caplog) -> None:
         caplog.set_level('WARNING')
         five_field_sample = PsiSample(
             cpu_some10=0.0, mem_some10=0.0, mem_full10=0.0, io_some10=0.0, read_ok=True,
         )
 
-        dispatched = await _dispatch_one_heavy(five_field_sample, PsiAdmissionConfig())
+        dispatched = await _dispatch_one_heavy(schedulers, five_field_sample, PsiAdmissionConfig())
 
         assert dispatched == 'H'
         assert _unreadable_warnings(caplog) == []
 
-    async def test_degradation_warning_is_rate_limited_across_ticks(self, caplog) -> None:
+    async def test_degradation_warning_is_rate_limited_across_ticks(self, schedulers: Schedulers, caplog) -> None:
         caplog.set_level('WARNING')
         degraded_runqueue = _psi(runqueue_read_ok=False)
 
         await _dispatch_through(
+            schedulers,
             [degraded_runqueue, degraded_runqueue], PsiAdmissionConfig(runqueue_ratio=4.0)
         )
 
         assert len(_unreadable_warnings(caplog)) == 1
 
     async def test_a_newly_degraded_component_is_reported_inside_the_window(
-        self, caplog
+        self, schedulers: Schedulers, caplog
     ) -> None:
         caplog.set_level('WARNING')
 
         await _dispatch_through(
+            schedulers,
             [_psi(runqueue_read_ok=False), _psi(read_ok=False, runqueue_read_ok=False)],
             PsiAdmissionConfig(runqueue_ratio=4.0),
         )
@@ -509,10 +531,11 @@ class TestDispatchAdmissionFailOpen:
         assert 'host PSI' in with_host
         assert 'runqueue' in with_host
 
-    async def test_a_flapping_component_is_reported_once_per_window(self, caplog) -> None:
+    async def test_a_flapping_component_is_reported_once_per_window(self, schedulers: Schedulers, caplog) -> None:
         caplog.set_level('WARNING')
 
         await _dispatch_through(
+            schedulers,
             [_psi(runqueue_read_ok=False), _psi(runqueue_read_ok=True), _psi(runqueue_read_ok=False)],
             PsiAdmissionConfig(runqueue_ratio=4.0),
         )
@@ -520,16 +543,16 @@ class TestDispatchAdmissionFailOpen:
         assert len(_unreadable_warnings(caplog)) == 1
 
 
-async def _dispatch_through(samples: list[PsiSample], psi_cfg: PsiAdmissionConfig) -> None:
+async def _dispatch_through(schedulers: Schedulers, samples: list[PsiSample], psi_cfg: PsiAdmissionConfig) -> None:
     """Dispatch one heavy candidate per sample, ticks 10s apart.
 
     Every tick lands well inside the 180s degradation-WARNING window.
     """
     clock = _FakeClock()
     feed = iter(samples)
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         OrchestratorConfig(max_per_module=1, psi_admission=psi_cfg), time_source=clock
-    )
+    ))
     scheduler.finish_startup()
     scheduler._read_psi_sample = lambda: next(feed)
     scheduler._dispatched = {'inflight1'}
@@ -549,9 +572,9 @@ def _unreadable_warnings(caplog) -> list[str]:
     ]
 
 
-async def _dispatch_one_heavy(sample: PsiSample, psi_cfg: PsiAdmissionConfig) -> str | None:
+async def _dispatch_one_heavy(schedulers: Schedulers, sample: PsiSample, psi_cfg: PsiAdmissionConfig) -> str | None:
     """Offer one heavy candidate with the floor met; return what dispatched."""
-    scheduler = Scheduler(OrchestratorConfig(max_per_module=1, psi_admission=psi_cfg))
+    scheduler = schedulers.own(Scheduler(OrchestratorConfig(max_per_module=1, psi_admission=psi_cfg)))
     scheduler.finish_startup()
     scheduler._read_psi_sample = lambda: sample
     scheduler._dispatched = {'inflight1'}
@@ -566,12 +589,12 @@ class TestDispatchAdmissionOnceDedupAndRateLimit:
     the deferral WARNING log stream is separately rate-limited across ticks
     (the event stream is not — a dashboard needs one signal per tick)."""
 
-    async def test_single_tick_multiple_heavy_skips_emit_one_event(self) -> None:
+    async def test_single_tick_multiple_heavy_skips_emit_one_event(self, schedulers: Schedulers) -> None:
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
-        )
+            event_store=event_store,
+        ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
         scheduler._dispatched = {'inflight1'}
@@ -588,16 +611,16 @@ class TestDispatchAdmissionOnceDedupAndRateLimit:
         assert len(deferred_events) == 1, 'only the FIRST heavy skip emits an event this tick'
 
     async def test_two_saturated_ticks_within_window_emit_two_events_one_warning(
-        self, caplog
+        self, schedulers: Schedulers, caplog
     ) -> None:
         caplog.set_level('WARNING')
         event_store = _RecordingEventStore()
         clock = _FakeClock()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
+            event_store=event_store,
             time_source=clock,
-        )
+        ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
         scheduler._dispatched = {'inflight1'}
@@ -634,16 +657,18 @@ class TestDispatchAdmissionPinnedLoopParity:
     candidates remain exempt."""
 
     async def test_pinned_heavy_deferred_nonpinned_deterministic_dispatches(
-        self, tmp_path
+        self, schedulers: Schedulers, tmp_path
     ) -> None:
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg())
         store = OverrideStore(tmp_path / 'o.db')
         store.set_override('/proj', 'Z', pinned=True)
 
-        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
@@ -664,15 +689,17 @@ class TestDispatchAdmissionPinnedLoopParity:
         deferred_events = [e for e in event_store.events if e[0] == 'dispatch_deferred']
         assert len(deferred_events) == 1
 
-    async def test_pinned_deterministic_dispatches_under_saturation(self, tmp_path) -> None:
-        from orchestrator.overrides import OverrideStore
+    async def test_pinned_deterministic_dispatches_under_saturation(self, schedulers: Schedulers, tmp_path) -> None:
+        from shared.scheduler_overrides import OverrideStore
 
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg())
         store = OverrideStore(tmp_path / 'o.db')
         store.set_override('/proj', 'W', pinned=True)
 
-        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)

@@ -16,8 +16,9 @@ defined here and nowhere else:
 A pair with no verdict is a miss for both recalls and neither a detach nor a
 flag. A figure whose denominator is 0 is ``None``, never 0, so a gate reading
 it fails closed. ι's ``score_write_triage_pairs.py::score_pairs`` is not used:
-its metrics are rates over a judge's attaches, a different quantity. Only its
-majority rule, ``resolve_verdicts``, is reused, because that rule has one home.
+its metrics are rates over a judge's attaches, a different quantity. Both evals
+resolve rater rows by the one majority rule,
+``fused_memory/maintenance/verdict_majority.py::resolve_verdicts``.
 
 Two populations:
 
@@ -31,7 +32,9 @@ Two populations:
 
 Arm ``fake`` is a deterministic stand-in, pure in the texts, that runs the real
 sharding and parsing path with no CLI call. A real arm names a Claude CLI model
-alias. A storm of failed shards is recorded on its arm row, never filed: this is
+alias, and its calls run on the fleet account pool that ``usage_cap`` names,
+never on the host login (task 10768); the pool's tokens come from the checkout's
+.env. A storm of failed shards is recorded on its arm row, never filed: this is
 measurement.
 
 Usage, from ``fused-memory/``::
@@ -41,13 +44,15 @@ Usage, from ``fused-memory/``::
 
 The report goes to ``--out`` (default ``calibration/link_adjudicator_report.json``,
 or ``calibration/link_adjudicator_report_triage.json`` with ``--pairs``) and to
-stdout. Exit 0 when it is written; 2 when the corpus or pairs are refused.
+stdout. Exit 0 when it is written; 2 when the corpus or pairs are refused, or a
+real arm is named and no pool account resolves.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import copy
 import hashlib
 import json
@@ -55,7 +60,7 @@ import logging
 import math
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -63,13 +68,20 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.safe_io import atomic_write_text
 
 from fused_memory.config.schema import FusedMemoryConfig, LinkHealConfig
 from fused_memory.maintenance._utils import override_config_path
+from fused_memory.maintenance.adjudicator_pool import (
+    NoPoolAccount,
+    load_checkout_env,
+    maintenance_pool,
+)
 from fused_memory.maintenance.link_adjudicator import (
     RATER_BRIEF_PATH,
     ClaudeShardAsker,
+    Invoke,
     LinkPair,
     LinkVerdict,
     Shard,
@@ -96,18 +108,17 @@ from fused_memory.maintenance.link_heal_store import (
     ToolCaller,
     server_tool_caller,
 )
-from fused_memory.server.grouped_read import AMENDMENT_KIND
+from fused_memory.maintenance.verdict_majority import Pair, Resolution, resolve_verdicts
+from fused_memory.memory_metadata import AMENDMENT_KIND
 from fused_memory.utils.script_loader import load_script
 
 _SCRIPTS = Path(__file__).resolve().parent
 
-
-# Pyright cannot follow the by-path loader, so it alone resolves `_iota` through
-# the scripts/ extraPath; at runtime the module is always the by-path load.
 if TYPE_CHECKING:
-    import score_write_triage_pairs as _iota
+    import write_triage_stats as _stats
+    from shared.usage_gate import UsageGate
 else:
-    _iota = load_script(_SCRIPTS / 'score_write_triage_pairs.py', 'score_write_triage_pairs')
+    _stats = load_script(_SCRIPTS / 'write_triage_stats.py', 'write_triage_stats')
 
 
 class TruthClass(StrEnum):
@@ -131,11 +142,11 @@ def truth_class(verdict: Verdict) -> TruthClass:
     return TruthClass.UNCLEAR
 
 
-_RESOLUTION_TRUTH: Mapping[Any, TruthClass] = MappingProxyType({
-    _iota.Resolution.MISFILE: TruthClass.MISFILE,
-    _iota.Resolution.CORRECTS: TruthClass.CORRECTS,
-    _iota.Resolution.AGREEING: TruthClass.AGREEING,
-    _iota.Resolution.UNCLEAR: TruthClass.UNCLEAR,
+_RESOLUTION_TRUTH: Mapping[Resolution, TruthClass] = MappingProxyType({
+    Resolution.MISFILE: TruthClass.MISFILE,
+    Resolution.CORRECTS: TruthClass.CORRECTS,
+    Resolution.AGREEING: TruthClass.AGREEING,
+    Resolution.UNCLEAR: TruthClass.UNCLEAR,
 })
 
 
@@ -192,27 +203,12 @@ class Population:
         }
 
 
-_WILSON_Z = 1.96
-
-
-def wilson95(k: int, n: int) -> list[float] | None:
-    """The Wilson score 95% interval of *k* successes in *n* trials; ``None`` for none."""
-    if n == 0:
-        return None
-    p = k / n
-    z2 = _WILSON_Z * _WILSON_Z
-    denominator = 1 + z2 / n
-    centre = (p + z2 / (2 * n)) / denominator
-    half = _WILSON_Z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / denominator
-    return [max(0.0, centre - half), min(1.0, centre + half)]
-
-
 def _figure(name: str, num: int, den: int) -> dict[str, Any]:
     return {
         name: None if den == 0 else num / den,
         f'{name}_num': num,
         f'{name}_den': den,
-        f'{name}_ci95': wilson95(num, den),
+        f'{name}_ci95': None if den == 0 else list(_stats.wilson_bounds(num / den, den)),
     }
 
 
@@ -303,8 +299,6 @@ TRIAGE_CHILD_TEXT_KEY = 'entry_text'
 TRIAGE_PARENT_TEXT_KEY = 'target_text'
 _TRIAGE_PAIR_KEYS = ('entry_id', 'target_id', TRIAGE_CHILD_TEXT_KEY, TRIAGE_PARENT_TEXT_KEY)
 
-Pair = tuple[str, str]
-
 
 def _pair_texts(pair_rows: Iterable[Mapping[str, Any]]) -> dict[Pair, tuple[Any, Any]]:
     """Each pair's (child, parent) texts; a row lacking a key, or a pair listed twice, is refused."""
@@ -328,12 +322,12 @@ def triage_items(
 ) -> Population:
     """The λ population: each rated pair resolved by majority, with its texts."""
     texts = _pair_texts(pair_rows)
-    resolved = _iota.resolve_verdicts(verdict_rows)
+    resolved = resolve_verdicts(verdict_rows)
     items: list[ScoredItem] = []
     excluded: list[Exclusion] = [Exclusion.UNRATED for pair in texts if pair not in resolved]
     for (entry_id, target_id), resolution in resolved.items():
         child, parent = texts.get((entry_id, target_id), (None, None))
-        if resolution is _iota.Resolution.TIED:
+        if resolution is Resolution.TIED:
             excluded.append(Exclusion.TIED)
         elif not isinstance(child, str) or not isinstance(parent, str):
             excluded.append(Exclusion.NO_TEXTS)
@@ -402,7 +396,7 @@ class EvalRefused(Exception):
     """The eval refused its inputs before scoring anything."""
 
 
-REFUSALS = (EvalRefused, OSError, ValueError)
+REFUSALS = (EvalRefused, OSError, ValueError, NoPoolAccount)
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
@@ -435,8 +429,15 @@ def _fake_word(item: ShardItem) -> str:
     return _FAKE_WORDS[digest[0] % len(_FAKE_WORDS)].value
 
 
-def default_ask_for(arm: str) -> ShardAsker:
-    return FakeShardAsker() if arm == FAKE_ARM else ClaudeShardAsker()
+def default_ask_for(
+    arm: str, gate: UsageGate, *, invoke: Invoke = invoke_with_cap_retry,
+) -> ShardAsker:
+    """A real arm's asker, its CLI calls on the pool's *gate* through *invoke*.
+
+    A test passes an *invoke* whose subprocess is replaced, so it drives this
+    very seam and sees the account each call ran on.
+    """
+    return ClaudeShardAsker(usage_gate=gate, invoke=invoke)
 
 
 class _CostMeter:
@@ -466,7 +467,19 @@ class EvalEnv:
     tool_caller_for: Callable[[str], AbstractAsyncContextManager[ToolCaller]] = (
         server_tool_caller
     )
-    ask_for: Callable[[str], ShardAsker] = default_ask_for
+    ask_for: Callable[[str, UsageGate], ShardAsker] = default_ask_for
+
+
+@contextlib.asynccontextmanager
+async def arm_askers(
+    arms: Sequence[str], config: FusedMemoryConfig, env: EvalEnv,
+) -> AsyncIterator[Callable[[str], ShardAsker]]:
+    """Each arm's asker. The real arms share one account pool, opened only when one is named."""
+    if all(arm == FAKE_ARM for arm in arms):
+        yield lambda _arm: FakeShardAsker()
+        return
+    async with maintenance_pool(config.usage_cap) as gate:
+        yield lambda arm: FakeShardAsker() if arm == FAKE_ARM else env.ask_for(arm, gate)
 
 
 async def _live_pair(row: CorpusRow, store: LinkHealStore) -> tuple[LiveRecord, LiveRecord] | Exclusion:
@@ -619,17 +632,19 @@ async def run(argv: Sequence[str], env: EvalEnv) -> int:
     args = build_parser().parse_args(argv)
     config = env.config_loader(args.config)
     mode = Mode.HAND_LINK if args.pairs is None else Mode.TRIAGE
-    try:
-        population = await _load_population(args, config, env, mode)
-    except REFUSALS as refusal:
-        print(f'eval_link_adjudicator refused: {refusal}', file=sys.stderr)
-        return EXIT_REFUSED
-    arms = [
-        await score_arm_run(
-            arm, population, link_heal=config.link_heal, ask=env.ask_for(arm), mode=mode,
-        )
-        for arm in args.arms
-    ]
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            ask_for = await stack.enter_async_context(arm_askers(args.arms, config, env))
+            population = await _load_population(args, config, env, mode)
+        except REFUSALS as refusal:
+            print(f'eval_link_adjudicator refused: {refusal}', file=sys.stderr)
+            return EXIT_REFUSED
+        arms = [
+            await score_arm_run(
+                arm, population, link_heal=config.link_heal, ask=ask_for(arm), mode=mode,
+            )
+            for arm in args.arms
+        ]
     report = build_report(
         population, arms,
         mode=mode,
@@ -647,6 +662,7 @@ async def run(argv: Sequence[str], env: EvalEnv) -> int:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    load_checkout_env()
     return asyncio.run(run(sys.argv[1:], EvalEnv()))
 
 

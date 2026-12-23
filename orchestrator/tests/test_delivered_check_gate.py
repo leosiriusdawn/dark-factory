@@ -22,13 +22,15 @@ import contextlib
 import logging
 import os
 import signal
-import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from _recording_event_store import _RecordingEventStore
-from df_pytest_isolation import PIPE_CLOSING_LEAKER_SRC, read_leaked_pid
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
+from df_pytest_isolation import PIPE_CLOSING_LEAKER_SRC, read_leaked_pid, wait_pid_gone
 from pydantic import ValidationError
 from shared.delivered_check_polarity import (
     CheckOutcome,
@@ -36,13 +38,13 @@ from shared.delivered_check_polarity import (
     build_path_argv,
     interpret_grep_rc,
 )
-from shared.proc_group import pid_running
 
 from orchestrator.config import RELOADABLE_FIELDS, DeliveredChecksConfig, OrchestratorConfig
 from orchestrator.delivered_checks import (
     DeliveredCheckResult,
     DeliveredChecksBlock,
     DeliveredChecksVerdict,
+    descriptor_digest,
     gate_mark_done_on_delivered_checks,
     run_delivered_check,
     verify_delivered_checks_on_main,
@@ -54,8 +56,9 @@ from orchestrator.scheduler import (
     SchedulerCallbacks,
     TickContext,
     _build_delivered_check_escalation,
-    _delivered_checks_descriptor_digest,
 )
+
+pytestmark = pytest.mark.medium
 
 
 def _gate_on_config(max_per_module: int) -> OrchestratorConfig:
@@ -173,6 +176,77 @@ class TestRunnerGrepKind:
         result = await run_delivered_check(check, project_root='/proj', runner=runner)
 
         assert result is expected
+
+
+class TestRunnerPremiseNeverChangesVerdict:
+    """A check's premise annotates it and never changes its verdict (task 4700).
+
+    The grep finds no match (rc 1), so an ``expect='absent'`` check is
+    DELIVERED and an ``expect='present'`` one FAILED, whatever its premise.
+    """
+
+    OLD_PREMISE = {
+        'stated': 'nothing still names the legacy shim',
+        'as_of': '2020-01-01',
+    }
+    MALFORMED_PREMISE = {'stated': '', 'as_of': 'last year'}
+
+    @staticmethod
+    async def _no_match(argv, **kwargs):
+        return (1, '', '')
+
+    @staticmethod
+    def _grep(expect: str, **extra: object) -> dict[str, object]:
+        return {'name': 'cap', 'kind': 'grep', 'pattern': 'LegacyShim', 'expect': expect, **extra}
+
+    async def _verdict(self, check: dict[str, object]) -> DeliveredCheckResult:
+        return await run_delivered_check(check, project_root='/proj', runner=self._no_match)
+
+    @pytest.mark.asyncio
+    async def test_an_overdue_premise_leaves_an_absent_check_delivered(self):
+        assert await self._verdict(self._grep('absent')) is DeliveredCheckResult.DELIVERED
+        assert (
+            await self._verdict(self._grep('absent', premise=self.OLD_PREMISE))
+            is DeliveredCheckResult.DELIVERED
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_stored_premise_leaves_an_absent_check_delivered(self):
+        assert (
+            await self._verdict(self._grep('absent', premise=self.MALFORMED_PREMISE))
+            is DeliveredCheckResult.DELIVERED
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_stored_premise_leaves_a_present_check_failed(self):
+        assert (
+            await self._verdict(self._grep('present', premise=self.MALFORMED_PREMISE))
+            is DeliveredCheckResult.FAILED
+        )
+
+
+class TestRunnerMalformedDescriptor:
+    """A descriptor that is not a valid check maps to ERRORED and runs nothing."""
+
+    @staticmethod
+    async def _never_runs(argv, **kwargs):
+        raise AssertionError(f'a malformed descriptor must not run {argv!r}')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'check',
+        [['name', 'cap'], 'cap', None, 7],
+        ids=['list', 'str', 'none', 'int'],
+    )
+    async def test_a_non_mapping_descriptor_is_errored(self, check: Any) -> None:
+        result = await run_delivered_check(check, project_root='/proj', runner=self._never_runs)
+        assert result is DeliveredCheckResult.ERRORED
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_mapping_descriptor_is_errored(self) -> None:
+        check = {'name': 'cap', 'kind': 'grep', 'expect': 'present'}
+        result = await run_delivered_check(check, project_root='/proj', runner=self._never_runs)
+        assert result is DeliveredCheckResult.ERRORED
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +508,9 @@ class TestRunnerScriptKind:
         try:
             leaked_pid = await asyncio.to_thread(read_leaked_pid, pidfile)
 
-            assert await _wait_pid_exited(leaked_pid, timeout=check['timeout_secs'] + 5.0), (
+            assert await asyncio.to_thread(
+                wait_pid_gone, leaked_pid, timeout=check['timeout_secs'] + 5.0
+            ), (
                 f'pid {leaked_pid}, a helper the script backgrounded, survived its timeout'
             )
             assert await task is DeliveredCheckResult.ERRORED
@@ -443,21 +519,6 @@ class TestRunnerScriptKind:
             if leaked_pid is not None:
                 with contextlib.suppress(OSError):
                     os.kill(leaked_pid, signal.SIGKILL)
-
-
-async def _wait_pid_exited(pid: int, timeout: float = 5.0) -> bool:
-    """Poll until *pid* is gone or a zombie; False if still running at *timeout*.
-
-    A zombie counts as exited: an orphaned grandchild of a killed group awaits
-    systemd --user's reap, which is not the runner's to perform (task 6029).
-    """
-    deadline = time.monotonic() + timeout
-    while True:
-        if not pid_running(pid):
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        await asyncio.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -884,9 +945,9 @@ class TestDepsSatisfiedDeliveredGate:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config)
+        scheduler = schedulers.own(Scheduler(config))
         scheduler.finish_startup()
         return scheduler
 
@@ -1136,9 +1197,9 @@ class TestEligibilityForwardsDeliveredCache:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config)
+        scheduler = schedulers.own(Scheduler(config))
         scheduler.finish_startup()
         return scheduler
 
@@ -1344,9 +1405,9 @@ class TestPhaseBackfillTerminalDepRecords:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=1)
-        scheduler = Scheduler(config)
+        scheduler = schedulers.own(Scheduler(config))
         scheduler.finish_startup()
         return scheduler
 
@@ -1379,22 +1440,25 @@ class TestPhaseBackfillTerminalDepRecords:
         scheduler.get_task.assert_awaited_once_with('20')
         assert ctx.terminal_dep_records == {'20': fetched}
 
-    # --- (b) kill switch: delivered_checks.enabled=False -> no fetch -------
+    # --- (b) delivered_checks.enabled=False -> still fetched ---------------
 
     @pytest.mark.asyncio
-    async def test_disabled_kill_switch_skips_fetch(self, scheduler: Scheduler):
+    async def test_disabled_delivered_checks_still_backfills_records(self, scheduler: Scheduler):
+        """The records also feed the scheduled-deploy hold, so the delivered-check
+        kill switch does not switch the backfill off."""
         scheduler.config.delivered_checks.enabled = False
         dependent = self._dependent()
         ctx = TickContext(
             tasks=[dependent], status_map={'20': 'done'}, tasks_by_id={'10': dependent}
         )
-        scheduler.get_task = AsyncMock(return_value={'id': '20'})
+        fetched = {'id': '20', 'status': 'done', 'metadata': {}}
+        scheduler.get_task = AsyncMock(return_value=fetched)
 
         result = await scheduler._phase_backfill_terminal_dep_records(ctx)
 
         assert result is _CONTINUE
-        scheduler.get_task.assert_not_awaited()
-        assert ctx.terminal_dep_records == {}
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx.terminal_dep_records == {'20': fetched}
 
     # --- (c) dep already in tasks_by_id -> not "missing", no fetch ---------
 
@@ -1542,6 +1606,33 @@ class TestPhaseBackfillTerminalDepRecords:
         assert ctx.terminal_dep_records['20'] == corrected_record
         assert scheduler._terminal_dep_record_cache['20'] == corrected_record
 
+    @pytest.mark.asyncio
+    async def test_warmed_record_carrying_only_an_unreadable_entry_is_refetched(
+        self, scheduler: Scheduler
+    ):
+        """An unreadable declaration is still a declaration: the record can be
+        repaired in place, so it is never served from the cross-tick cache."""
+        stale_record = {'id': '20', 'status': 'done', 'metadata': {'delivered_checks': ['garbage']}}
+        scheduler._terminal_dep_record_cache['20'] = stale_record
+        repaired_record = {
+            'id': '20',
+            'status': 'done',
+            'metadata': {'delivered_checks': [{'kind': 'grep', 'name': 'c', 'pattern': 'FIXED'}]},
+        }
+        dependent = self._dependent()
+        ctx = TickContext(
+            tasks=[dependent],
+            status_map={'20': 'done'},
+            tasks_by_id={'10': dependent},
+        )
+        scheduler.get_task = AsyncMock(return_value=repaired_record)
+
+        result = await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        assert result is _CONTINUE
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx.terminal_dep_records['20'] == repaired_record
+
     # --- (i) warmed CHECKLESS record -> still served from cache, no re-fetch --
 
     @pytest.mark.asyncio
@@ -1592,7 +1683,7 @@ class TestPhaseBackfillTerminalDepRecords:
         tick after tick. Dep ids are chosen so plain alphabetical sort
         ('21' < '29') would pick the WRONG (re-validation) dep first
         without the fix, proving this isn't an accident of sort order."""
-        scheduler.config.delivered_checks.max_checks_per_tick = 1
+        scheduler.config.delivered_checks.max_record_fetches_per_tick = 1
         stale_record = {
             'id': '21',
             'status': 'done',
@@ -1622,6 +1713,422 @@ class TestPhaseBackfillTerminalDepRecords:
         )
         # the stale cache entry is untouched (not overwritten, not evicted)
         assert scheduler._terminal_dep_record_cache['21'] == stale_record
+
+
+    # --- (k) a held scheduled self-deploy record is mutable until verified ---
+
+    @staticmethod
+    def _scheduled_deploy_record(dep_id: str, phase: str) -> dict:
+        return {
+            'id': dep_id,
+            'status': 'done',
+            'metadata': {
+                'done_provenance': {
+                    'kind': 'deterministic-deploy-scheduled',
+                    'unit': 'orchestrator-dark-factory.service',
+                    'transient_unit': f'orch-redeploy-restart-{dep_id}.service',
+                    'fire_delay_secs': 60,
+                },
+                'deploy_state': {'phase': phase},
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_warmed_record_awaiting_scheduled_restart_is_refetched(
+        self, scheduler: Scheduler
+    ):
+        scheduler._terminal_dep_record_cache['20'] = self._scheduled_deploy_record(
+            '20', 'scheduled'
+        )
+        verified = self._scheduled_deploy_record('20', 'verified')
+        dependent = self._dependent()
+        ctx = TickContext(
+            tasks=[dependent], status_map={'20': 'done'}, tasks_by_id={'10': dependent}
+        )
+        scheduler.get_task = AsyncMock(return_value=verified)
+
+        result = await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        assert result is _CONTINUE
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx.terminal_dep_records['20'] == verified
+        assert scheduler._terminal_dep_record_cache['20'] == verified
+
+    async def _warm_record_cache(self, scheduler: Scheduler, *records: dict) -> None:
+        """Cache *records* the way production does: one tick fetching each as never-cached."""
+        by_id = {record['id']: record for record in records}
+        dependents = [self._dependent(task_id=f'9{dep_id}', dep_id=dep_id) for dep_id in by_id]
+        ctx = TickContext(
+            tasks=dependents,
+            status_map=dict.fromkeys(by_id, 'done'),
+            tasks_by_id={str(t['id']): t for t in dependents},
+        )
+        scheduler.get_task = AsyncMock(side_effect=by_id.__getitem__)
+        await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+    @pytest.mark.asyncio
+    async def test_budget_reserves_a_slot_for_a_never_cached_dep_over_held_revalidation(
+        self, scheduler: Scheduler, caplog
+    ):
+        """Held re-validations recur every tick until the settler releases them,
+        so held-first would starve a never-cached dep forever once they fill the
+        budget.  A deferred held record keeps serving from cache, hold in place,
+        and is counted in the deferral WARNING.  '21' < '29', so held-first or a
+        plain sort would pick the held dep."""
+        held = self._scheduled_deploy_record('21', 'scheduled')
+        await self._warm_record_cache(scheduler, held)
+        scheduler.config.delivered_checks.max_record_fetches_per_tick = 1
+        task_a = self._dependent(task_id='10', dep_id='21')  # held re-validation
+        task_b = self._dependent(task_id='11', dep_id='29')  # never cached
+        ctx = TickContext(
+            tasks=[task_a, task_b],
+            status_map={'21': 'done', '29': 'done'},
+            tasks_by_id={'10': task_a, '11': task_b},
+        )
+        new_record = {'id': '29', 'status': 'done', 'metadata': {}}
+        scheduler.get_task = AsyncMock(return_value=new_record)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            result = await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        assert result is _CONTINUE
+        scheduler.get_task.assert_awaited_once_with('29')
+        assert ctx.terminal_dep_records == {'21': held, '29': new_record}
+        assert ctx.deferred_terminal_deps == frozenset()
+        warnings = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.scheduler' and r.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert isinstance(warnings[0].args, tuple)
+        *_, deferred, deferred_held, deferred_new, deferred_revalidation = warnings[0].args
+        assert (deferred, deferred_held, deferred_new, deferred_revalidation) == (1, 1, 0, 0)
+
+    @pytest.mark.asyncio
+    async def test_held_revalidations_keep_all_but_one_slot_while_a_never_cached_dep_waits(
+        self, scheduler: Scheduler
+    ):
+        held_22 = self._scheduled_deploy_record('22', 'scheduled')
+        await self._warm_record_cache(
+            scheduler, self._scheduled_deploy_record('20', 'scheduled'), held_22
+        )
+        scheduler.config.delivered_checks.max_record_fetches_per_tick = 2
+        dependents = [
+            self._dependent(task_id=task_id, dep_id=dep_id)
+            for task_id, dep_id in (('10', '20'), ('11', '22'), ('12', '29'))
+        ]
+        ctx = TickContext(
+            tasks=dependents,
+            status_map={'20': 'done', '22': 'done', '29': 'done'},
+            tasks_by_id={str(t['id']): t for t in dependents},
+        )
+
+        async def _fake_get_task(task_id):
+            if task_id == '29':
+                return {'id': '29', 'status': 'done', 'metadata': {}}
+            return self._scheduled_deploy_record(task_id, 'scheduled')
+
+        scheduler.get_task = AsyncMock(side_effect=_fake_get_task)
+
+        await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        assert {c.args[0] for c in scheduler.get_task.await_args_list} == {'20', '29'}
+        assert ctx.terminal_dep_records['22'] is held_22
+        assert ctx.deferred_terminal_deps == frozenset()
+
+    # --- (l) a held record survives a failed or deferred re-fetch ----------
+
+    def _held_ctx(self, scheduler: Scheduler) -> tuple[TickContext, dict]:
+        held = self._scheduled_deploy_record('20', 'scheduled')
+        scheduler._terminal_dep_record_cache['20'] = held
+        dependent = self._dependent()
+        ctx = TickContext(
+            tasks=[dependent], status_map={'20': 'done'}, tasks_by_id={'10': dependent}
+        )
+        return ctx, held
+
+    @pytest.mark.asyncio
+    async def test_held_record_is_still_served_when_its_refetch_returns_none(
+        self, scheduler: Scheduler, caplog
+    ):
+        ctx, held = self._held_ctx(scheduler)
+        scheduler.get_task = AsyncMock(return_value=None)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            result = await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        assert result is _CONTINUE
+        assert ctx.terminal_dep_records['20'] == held
+        assert scheduler._terminal_dep_record_cache['20'] == held
+        assert any(
+            'hold retained' in r.getMessage() and '20' in r.getMessage()
+            for r in caplog.records if r.levelno == logging.WARNING
+        )
+
+    @pytest.mark.asyncio
+    async def test_held_record_is_still_served_when_its_refetch_raises(
+        self, scheduler: Scheduler
+    ):
+        ctx, held = self._held_ctx(scheduler)
+        scheduler.get_task = AsyncMock(side_effect=RuntimeError('fused-memory down'))
+
+        result = await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        assert result is _CONTINUE
+        assert ctx.terminal_dep_records['20'] == held
+
+    @pytest.mark.asyncio
+    async def test_held_record_deferred_by_the_budget_is_still_served(
+        self, scheduler: Scheduler
+    ):
+        scheduler.config.delivered_checks.max_record_fetches_per_tick = 1
+        held_21 = self._scheduled_deploy_record('21', 'scheduled')
+        scheduler._terminal_dep_record_cache['20'] = self._scheduled_deploy_record('20', 'scheduled')
+        scheduler._terminal_dep_record_cache['21'] = held_21
+        task_a = self._dependent(task_id='10', dep_id='20')
+        task_b = self._dependent(task_id='11', dep_id='21')
+        ctx = TickContext(
+            tasks=[task_a, task_b],
+            status_map={'20': 'done', '21': 'done'},
+            tasks_by_id={'10': task_a, '11': task_b},
+        )
+        still_held_20 = self._scheduled_deploy_record('20', 'scheduled')
+        scheduler.get_task = AsyncMock(return_value=still_held_20)
+
+        await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx.terminal_dep_records == {'20': still_held_20, '21': held_21}
+        assert ctx.deferred_terminal_deps == frozenset()
+
+    # --- (m) a never-cached dep deferred by the budget is named on ctx -----
+
+    @pytest.mark.asyncio
+    async def test_only_a_never_cached_dep_deferred_by_the_budget_is_named_on_ctx(
+        self, scheduler: Scheduler
+    ):
+        """A deferred dep with no record would fail open; the scheduled-deploy
+        arm waits on it instead.  A deferred re-validation keeps its cached,
+        known-unheld record, so it is not named."""
+        scheduler.config.delivered_checks.max_record_fetches_per_tick = 1
+        scheduler._terminal_dep_record_cache['22'] = {
+            'id': '22',
+            'status': 'done',
+            'metadata': {'delivered_checks': [{'kind': 'grep', 'name': 'c', 'pattern': 'P'}]},
+        }
+        dependents = [
+            self._dependent(task_id=task_id, dep_id=dep_id)
+            for task_id, dep_id in (('10', '20'), ('11', '21'), ('12', '22'))
+        ]
+        ctx = TickContext(
+            tasks=dependents,
+            status_map={'20': 'done', '21': 'done', '22': 'done'},
+            tasks_by_id={str(t['id']): t for t in dependents},
+        )
+        scheduler.get_task = AsyncMock(return_value={'id': '20', 'status': 'done', 'metadata': {}})
+
+        await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx.deferred_terminal_deps == frozenset({'21'})
+
+    # --- (n) the record-fetch budget is its own knob -----------------------
+
+    def _two_never_cached_deps_ctx(self) -> tuple[TickContext, dict]:
+        dependents = [
+            self._dependent(task_id='10', dep_id='20'),
+            self._dependent(task_id='11', dep_id='21'),
+        ]
+        ctx = TickContext(
+            tasks=dependents,
+            status_map={'20': 'done', '21': 'done'},
+            tasks_by_id={str(t['id']): t for t in dependents},
+        )
+        records = {
+            dep_id: {'id': dep_id, 'status': 'done', 'metadata': {}}
+            for dep_id in ('20', '21')
+        }
+        return ctx, records
+
+    @pytest.mark.asyncio
+    async def test_check_budget_does_not_throttle_record_fetches(
+        self, scheduler: Scheduler
+    ):
+        scheduler.config.delivered_checks.max_checks_per_tick = 1
+        ctx, records = self._two_never_cached_deps_ctx()
+
+        async def _fake_get_task(task_id):
+            return records[task_id]
+
+        scheduler.get_task = AsyncMock(side_effect=_fake_get_task)
+
+        await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        assert scheduler.get_task.await_count == 2
+        assert ctx.terminal_dep_records == records
+        assert ctx.deferred_terminal_deps == frozenset()
+
+    @pytest.mark.asyncio
+    async def test_deferral_warning_names_the_record_fetch_budget(
+        self, scheduler: Scheduler, caplog
+    ):
+        scheduler.config.delivered_checks.max_record_fetches_per_tick = 1
+        ctx, records = self._two_never_cached_deps_ctx()
+
+        async def _fake_get_task(task_id):
+            return records[task_id]
+
+        scheduler.get_task = AsyncMock(side_effect=_fake_get_task)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            await scheduler._phase_backfill_terminal_dep_records(ctx)
+
+        assert any(
+            'delivered_checks.max_record_fetches_per_tick' in r.getMessage()
+            for r in caplog.records if r.levelno == logging.WARNING
+        )
+
+    # --- (o) checks-carrying records are re-validated once per interval ----
+    # Task 6656: re-fetching every checks-carrying record on every tick was
+    # ~75% of the fleet's get_task reads.
+
+    @staticmethod
+    def _clocked_scheduler(
+        schedulers: Schedulers, clock: _FakeMonotonicClock, *, interval: float
+    ) -> Scheduler:
+        config = _gate_on_config(max_per_module=1)
+        config.delivered_checks.record_revalidate_interval_secs = interval
+        scheduler = schedulers.own(Scheduler(config, time_source=clock))
+        scheduler.finish_startup()
+        return scheduler
+
+    def _one_dep_ctx(self) -> TickContext:
+        dependent = self._dependent()
+        return TickContext(
+            tasks=[dependent], status_map={'20': 'done'}, tasks_by_id={'10': dependent}
+        )
+
+    @staticmethod
+    def _checks_record(dep_id: str, pattern: str) -> dict:
+        return {
+            'id': dep_id,
+            'status': 'done',
+            'metadata': {
+                'delivered_checks': [{'kind': 'grep', 'name': 'c', 'pattern': pattern}]
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_checks_carrying_record_fetched_within_the_interval_is_served_without_a_refetch(
+        self, schedulers: Schedulers
+    ):
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=900.0)
+        record = self._checks_record('20', 'PATTERN')
+        scheduler.get_task = AsyncMock(return_value=record)
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+        scheduler.get_task.assert_awaited_once_with('20')
+
+        clock.now += 900.0 - 1
+        ctx2 = self._one_dep_ctx()
+        result = await scheduler._phase_backfill_terminal_dep_records(ctx2)
+
+        assert result is _CONTINUE
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx2.terminal_dep_records['20'] == record
+
+    @pytest.mark.asyncio
+    async def test_checks_carrying_record_is_refetched_once_its_fetch_is_interval_old(
+        self, schedulers: Schedulers
+    ):
+        """Task 2977's guarantee, bounded by the interval: an in-place
+        correction of a DONE dep's check descriptor is observed."""
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=900.0)
+        scheduler.get_task = AsyncMock(return_value=self._checks_record('20', 'OLD_BAD'))
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+
+        clock.now += 900.0
+        corrected = self._checks_record('20', 'FIXED')
+        scheduler.get_task = AsyncMock(return_value=corrected)
+        ctx2 = self._one_dep_ctx()
+        await scheduler._phase_backfill_terminal_dep_records(ctx2)
+
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx2.terminal_dep_records['20'] == corrected
+
+    @pytest.mark.asyncio
+    async def test_zero_interval_refetches_every_tick(self, schedulers: Schedulers):
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=0.0)
+        scheduler.get_task = AsyncMock(return_value=self._checks_record('20', 'PATTERN'))
+
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+
+        assert scheduler.get_task.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_held_scheduled_deploy_record_is_refetched_every_tick_whatever_the_interval(
+        self, schedulers: Schedulers
+    ):
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=900.0)
+        scheduler.get_task = AsyncMock(
+            return_value=self._scheduled_deploy_record('20', 'scheduled')
+        )
+
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+
+        assert scheduler.get_task.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_checks_carrying_deps_beyond_the_fetch_budget_are_all_served_once_fetched(
+        self, schedulers: Schedulers
+    ):
+        """Re-validating every checks-carrying dep on every tick left the
+        ones past the budget's prefix unserved on every tick, so their gate
+        failed open.  Fetched at most one per tick, they come due at most one
+        per tick, and in between every one is served."""
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=900.0)
+        scheduler.config.delivered_checks.max_record_fetches_per_tick = 1
+        records = {dep_id: self._checks_record(dep_id, 'P') for dep_id in ('20', '21')}
+        scheduler.get_task = AsyncMock(side_effect=records.__getitem__)
+
+        def _ctx() -> TickContext:
+            dependents = [
+                self._dependent(task_id='10', dep_id='20'),
+                self._dependent(task_id='11', dep_id='21'),
+            ]
+            return TickContext(
+                tasks=dependents,
+                status_map={'20': 'done', '21': 'done'},
+                tasks_by_id={str(t['id']): t for t in dependents},
+            )
+
+        await scheduler._phase_backfill_terminal_dep_records(_ctx())
+        clock.now += 10.0
+        await scheduler._phase_backfill_terminal_dep_records(_ctx())
+        assert {c.args[0] for c in scheduler.get_task.await_args_list} == {'20', '21'}
+
+        clock.now += 10.0
+        ctx3 = _ctx()
+        await scheduler._phase_backfill_terminal_dep_records(ctx3)
+
+        assert scheduler.get_task.await_count == 2
+        assert ctx3.terminal_dep_records == records
+
+
+class _FakeMonotonicClock:
+    """A settable stand-in for the scheduler's injected monotonic clock."""
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
 
 
 # ---------------------------------------------------------------------------
@@ -1677,6 +2184,37 @@ class TestDeliveredChecksConfig:
         budget via mcp__escalation__reload_config without a restart."""
         assert 'delivered_checks.max_checks_per_tick' in RELOADABLE_FIELDS
 
+    @pytest.mark.usefixtures("code_default_config")
+    def test_default_max_record_fetches_per_tick_is_50(self):
+        config = OrchestratorConfig()
+        assert config.delivered_checks.max_record_fetches_per_tick == 50
+
+    def test_max_record_fetches_per_tick_rejects_zero(self):
+        with pytest.raises(ValidationError):
+            DeliveredChecksConfig(max_record_fetches_per_tick=0)
+
+    def test_max_record_fetches_per_tick_is_hot_reloadable(self):
+        assert 'delivered_checks.max_record_fetches_per_tick' in RELOADABLE_FIELDS
+
+    # --- task 6656: re-validation interval for checks-carrying dep records ---
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_default_record_revalidate_interval_secs_is_900(self):
+        config = OrchestratorConfig()
+        assert config.delivered_checks.record_revalidate_interval_secs == 900.0
+
+    def test_record_revalidate_interval_secs_rejects_negative(self):
+        with pytest.raises(ValidationError):
+            DeliveredChecksConfig(record_revalidate_interval_secs=-1)
+
+    def test_record_revalidate_interval_secs_accepts_zero(self):
+        """0 means re-validate every checks-carrying record on every tick."""
+        config = DeliveredChecksConfig(record_revalidate_interval_secs=0)
+        assert config.record_revalidate_interval_secs == 0
+
+    def test_record_revalidate_interval_secs_is_hot_reloadable(self):
+        assert 'delivered_checks.record_revalidate_interval_secs' in RELOADABLE_FIELDS
+
     # --- task 2583 (epsilon) knobs: enabled / grace_cycles / check_timeout_secs -
 
     @pytest.mark.usefixtures("code_default_config")
@@ -1720,6 +2258,18 @@ class TestDeliveredChecksConfig:
         assert 'delivered_checks.grace_cycles' in RELOADABLE_FIELDS
         assert 'delivered_checks.check_timeout_secs' in RELOADABLE_FIELDS
 
+    # --- task 4700 knob: premise_recheck_after_days ---
+
+    def test_default_premise_recheck_after_days_is_14(self):
+        assert DeliveredChecksConfig().premise_recheck_after_days == 14
+
+    def test_premise_recheck_after_days_rejects_zero(self):
+        with pytest.raises(ValidationError):
+            DeliveredChecksConfig(premise_recheck_after_days=0)
+
+    def test_premise_recheck_after_days_is_hot_reloadable(self):
+        assert 'delivered_checks.premise_recheck_after_days' in RELOADABLE_FIELDS
+
 
 # ---------------------------------------------------------------------------
 # TestDeliveredCheckGateEnabledSwitch (task 2583 — step-5 RED / step-6 GREEN)
@@ -1736,9 +2286,10 @@ class TestDeliveredCheckGateEnabledSwitch:
     every checked dep)."""
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=1)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -1884,9 +2435,10 @@ class TestNoteDeliveredHold:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = OrchestratorConfig(max_per_module=1)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -1987,7 +2539,7 @@ class TestNoteDeliveredHold:
 
 
 class TestDeliveredChecksDescriptorDigest:
-    """``_delivered_checks_descriptor_digest`` — the pure canonical-JSON
+    """``descriptor_digest`` — the pure canonical-JSON
     sha256 helper that lets :meth:`Scheduler._compute_delivered_check_cache`
     fold a descriptor digest into its cache key (task 2975), so correcting a
     dep's ``metadata.delivered_checks`` at a FIXED main SHA is a cache MISS
@@ -2003,9 +2555,9 @@ class TestDeliveredChecksDescriptorDigest:
         checks = [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}]
         other = [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}]
 
-        digest1 = _delivered_checks_descriptor_digest(checks)
-        digest2 = _delivered_checks_descriptor_digest(other)
-        digest3 = _delivered_checks_descriptor_digest(checks)
+        digest1 = descriptor_digest(checks)
+        digest2 = descriptor_digest(other)
+        digest3 = descriptor_digest(checks)
 
         assert isinstance(digest1, str)
         assert len(digest1) == 64, 'expected a sha256 hex digest (64 hex chars)'
@@ -2018,8 +2570,8 @@ class TestDeliveredChecksDescriptorDigest:
         original = [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}]
         changed = [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'bar', 'expect': 'present'}]
 
-        assert _delivered_checks_descriptor_digest(original) != (
-            _delivered_checks_descriptor_digest(changed)
+        assert descriptor_digest(original) != (
+            descriptor_digest(changed)
         )
 
     def test_changed_paths_produces_different_digest(self):
@@ -2032,8 +2584,8 @@ class TestDeliveredChecksDescriptorDigest:
             'paths': ['src/', 'lib/'], 'expect': 'present',
         }]
 
-        assert _delivered_checks_descriptor_digest(original) != (
-            _delivered_checks_descriptor_digest(changed)
+        assert descriptor_digest(original) != (
+            descriptor_digest(changed)
         )
 
     def test_changed_script_args_produces_different_digest(self):
@@ -2046,8 +2598,8 @@ class TestDeliveredChecksDescriptorDigest:
             'args': ['--foo', 'baz'], 'expect': 'exit_zero',
         }]
 
-        assert _delivered_checks_descriptor_digest(original) != (
-            _delivered_checks_descriptor_digest(changed)
+        assert descriptor_digest(original) != (
+            descriptor_digest(changed)
         )
 
     def test_changed_script_name_produces_different_digest(self):
@@ -2060,8 +2612,8 @@ class TestDeliveredChecksDescriptorDigest:
             'args': [], 'expect': 'exit_zero',
         }]
 
-        assert _delivered_checks_descriptor_digest(original) != (
-            _delivered_checks_descriptor_digest(changed)
+        assert descriptor_digest(original) != (
+            descriptor_digest(changed)
         )
 
     # --- (c) key reordering within a check dict -> the SAME digest ---------
@@ -2070,18 +2622,18 @@ class TestDeliveredChecksDescriptorDigest:
         forward = [{'name': 'cap-one', 'pattern': 'foo', 'expect': 'present'}]
         reordered = [{'expect': 'present', 'pattern': 'foo', 'name': 'cap-one'}]
 
-        assert _delivered_checks_descriptor_digest(forward) == (
-            _delivered_checks_descriptor_digest(reordered)
+        assert descriptor_digest(forward) == (
+            descriptor_digest(reordered)
         )
 
     # --- (d) empty list and None both hash the same, distinct from 1 check -
 
     def test_empty_list_and_none_produce_same_stable_digest_distinct_from_one_check(self):
-        empty_digest1 = _delivered_checks_descriptor_digest([])
-        empty_digest2 = _delivered_checks_descriptor_digest([])
-        none_digest1 = _delivered_checks_descriptor_digest(None)
-        none_digest2 = _delivered_checks_descriptor_digest(None)
-        one_check_digest = _delivered_checks_descriptor_digest(self._ONE_CHECK)
+        empty_digest1 = descriptor_digest([])
+        empty_digest2 = descriptor_digest([])
+        none_digest1 = descriptor_digest(None)
+        none_digest2 = descriptor_digest(None)
+        one_check_digest = descriptor_digest(self._ONE_CHECK)
 
         assert empty_digest1 == empty_digest2, 'empty-list digest must be stable'
         assert none_digest1 == none_digest2, 'None digest must be stable'
@@ -2106,9 +2658,10 @@ class TestComputeDeliveredCheckCache:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = OrchestratorConfig(max_per_module=1)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -2173,7 +2726,7 @@ class TestComputeDeliveredCheckCache:
         """Build the 3-tuple ``_delivered_check_cache`` key (task 2975),
         using the same digest helper the scheduler uses, for assertions
         that need to name a specific cache entry below."""
-        return (dep_id, sha, _delivered_checks_descriptor_digest(checks))
+        return (dep_id, sha, descriptor_digest(checks))
 
     # --- (a) no checked deps -> {} and the SHA resolver is NEVER called ----
 
@@ -2263,6 +2816,175 @@ class TestComputeDeliveredCheckCache:
         assert scheduler._streak_delivered_hold.value('10') == 0
         assert self._held_events(scheduler) == []
 
+    # --- (d2) an entry that is not a check descriptor folds into ERRORED ---
+
+    @pytest.mark.parametrize(
+        'declaration',
+        [
+            pytest.param(['garbage'], id='non-dict-entry'),
+            pytest.param(
+                {'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'},
+                id='bare-dict-value',
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unreadable_declaration_is_errored_never_run_never_cached(
+        self, scheduler: Scheduler, monkeypatch, declaration
+    ):
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, calls = self._fake_runner({})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        dep = self._dep()
+        dep['metadata'] = {'delivered_checks': declaration}
+        status_map = {'20': 'done'}
+        tasks_by_id = {'20': dep, '10': task}
+
+        result = await scheduler._compute_delivered_check_cache([task], status_map, tasks_by_id)
+
+        assert calls == []
+        assert result == {}
+        assert not any(k[0] == '20' for k in scheduler._delivered_check_cache)
+        assert self._held_events(scheduler) == []
+        assert scheduler._streak_delivered_check_error.value('20') == 1
+
+    @pytest.mark.asyncio
+    async def test_unreadable_entry_beside_a_delivered_check_is_errored(
+        self, scheduler: Scheduler, monkeypatch
+    ):
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, calls = self._fake_runner({'cap-one': DeliveredCheckResult.DELIVERED})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        dep = self._dep(checks=[*self._ONE_CHECK, 'garbage'])
+        status_map = {'20': 'done'}
+        tasks_by_id = {'20': dep, '10': task}
+
+        result = await scheduler._compute_delivered_check_cache([task], status_map, tasks_by_id)
+
+        assert calls == ['cap-one']
+        assert result == {}
+        assert not any(k[0] == '20' for k in scheduler._delivered_check_cache)
+
+    @pytest.mark.asyncio
+    async def test_failed_check_outranks_an_unreadable_sibling(
+        self, scheduler: Scheduler, monkeypatch
+    ):
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, _calls = self._fake_runner({'cap-one': DeliveredCheckResult.FAILED})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        dep = self._dep(checks=[*self._ONE_CHECK, 'garbage'])
+        status_map = {'20': 'done'}
+        tasks_by_id = {'20': dep, '10': task}
+
+        result = await scheduler._compute_delivered_check_cache([task], status_map, tasks_by_id)
+
+        assert result == {'20': False}
+        assert len(self._held_events(scheduler)) == 1
+
+    @pytest.mark.asyncio
+    async def test_errored_dep_warns_once_per_run_and_rearms_after_resolving(
+        self, scheduler: Scheduler, monkeypatch, caplog
+    ):
+        from orchestrator.scheduler import _DELIVERED_CHECK_ERROR_LOG_THRESHOLD as THRESH
+
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, _calls = self._fake_runner({'cap-one': DeliveredCheckResult.DELIVERED})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        unreadable = self._dep()
+        unreadable['metadata'] = {'delivered_checks': ['garbage']}
+        readable = self._dep()
+        status_map = {'20': 'done'}
+
+        async def sweep(dep: dict) -> None:
+            await scheduler._compute_delivered_check_cache(
+                [task], status_map, {'20': dep, '10': task},
+            )
+
+        def warnings_so_far() -> int:
+            return sum(
+                1
+                for r in caplog.records
+                if r.levelno == logging.WARNING
+                and 'at least one check has ERRORED' in r.getMessage()
+            )
+
+        async def warnings_after_each_errored_sweep() -> list[int]:
+            seen = []
+            for _ in range(THRESH + 3):
+                await sweep(unreadable)
+                seen.append(warnings_so_far())
+            return seen
+
+        one_warning_at_the_threshold = [0] * (THRESH - 1) + [1] * 4
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.scheduler'):
+            assert await warnings_after_each_errored_sweep() == one_warning_at_the_threshold
+
+            await sweep(readable)
+            assert scheduler._streak_delivered_check_error.value('20') == 0
+            caplog.clear()
+
+            assert await warnings_after_each_errored_sweep() == one_warning_at_the_threshold
+
+    @pytest.mark.asyncio
+    async def test_streak_gc_naming_the_terminal_dep_keeps_its_error_run(
+        self, scheduler: Scheduler, monkeypatch
+    ):
+        # The error streak is keyed by dep id and a dep is terminal by
+        # construction, so the per-tick GC (which sweeps terminal task ids)
+        # must never end its run: only a definitive resolve does.
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, _calls = self._fake_runner({})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        dep = self._dep()
+        dep['metadata'] = {'delivered_checks': ['garbage']}
+        tasks_by_id = {'20': dep, '10': task}
+
+        await scheduler._compute_delivered_check_cache([task], {'20': 'done'}, tasks_by_id)
+        await scheduler._streak_registry.gc({'20'}, overrides={
+            name: {'20'} for name in scheduler._streak_registry.tracked()
+        })
+        await scheduler._compute_delivered_check_cache([task], {'20': 'done'}, tasks_by_id)
+
+        assert scheduler._streak_delivered_check_error.value('20') == 2
+
+    @pytest.mark.parametrize(
+        'corrupted',
+        [
+            pytest.param(
+                [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}, 'garbage'],
+                id='garbage-entry-added',
+            ),
+            pytest.param(
+                {'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'},
+                id='list-unwrapped-to-bare-dict',
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_cached_delivered_is_not_served_once_the_declaration_turns_unreadable(
+        self, scheduler: Scheduler, monkeypatch, corrupted
+    ):
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, _calls = self._fake_runner({'cap-one': DeliveredCheckResult.DELIVERED})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        dep = self._dep(checks=list(self._ONE_CHECK))
+        status_map = {'20': 'done'}
+        tasks_by_id = {'20': dep, '10': task}
+
+        first = await scheduler._compute_delivered_check_cache([task], status_map, tasks_by_id)
+        assert first == {'20': True}
+
+        dep['metadata'] = {'delivered_checks': corrupted}
+        second = await scheduler._compute_delivered_check_cache([task], status_map, tasks_by_id)
+
+        assert second.get('20') is not True
+
     # --- (e) budget: the first dep this sweep is guaranteed to resolve -----
 
     @pytest.mark.asyncio
@@ -2344,6 +3066,37 @@ class TestComputeDeliveredCheckCache:
         assert not any(
             k[0] == '21' and k[1] == 'sha1' for k in scheduler._delivered_check_cache
         ), 'the deferred dep must not leave ANY digest-variant cache entry'
+
+    # --- (e3) a dep that runs no check leaves the guarantee to the next ----
+
+    @pytest.mark.asyncio
+    async def test_unreadable_only_first_dep_leaves_the_guarantee_to_the_next(
+        self, scheduler: Scheduler, monkeypatch
+    ):
+        """A wholly unreadable declaration runs no check, so it must not use
+        up the sweep's forward-progress guarantee. Otherwise a later dep with
+        more checks than the budget is deferred on every sweep for as long as
+        the malformed record stays unrepaired."""
+        scheduler.config.delivered_checks.max_checks_per_tick = 1
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, calls = self._fake_runner({
+            'cap-a': DeliveredCheckResult.DELIVERED,
+            'cap-b': DeliveredCheckResult.DELIVERED,
+        })
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task_a = self._dependent(task_id='10', dep_id='20')
+        dep_a = self._dep(dep_id='20', checks=['garbage'])
+        task_b = self._dependent(task_id='11', dep_id='21')
+        dep_b = self._dep(dep_id='21', checks=self._TWO_CHECKS)
+        status_map = {'20': 'done', '21': 'done'}
+        tasks_by_id = {'20': dep_a, '21': dep_b, '10': task_a, '11': task_b}
+
+        result = await scheduler._compute_delivered_check_cache(
+            [task_a, task_b], status_map, tasks_by_id
+        )
+
+        assert result == {'21': True}
+        assert calls == ['cap-a', 'cap-b']
 
     # --- (f) cache hit: same-sha re-sweep does NOT re-invoke the runner ----
 
@@ -2941,14 +3694,14 @@ class TestDeliveredCheckGraceEscalation:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=1)
         config.delivered_checks.grace_cycles = 3
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             config,
             event_store=_RecordingEventStore(),  # type: ignore[arg-type]
             callbacks=SchedulerCallbacks(on_delivered_check_block=AsyncMock()),
-        )
+        ))
         scheduler.finish_startup()
         return scheduler
 
@@ -3038,6 +3791,29 @@ class TestDeliveredCheckGraceEscalation:
         assert len(self._held_events(scheduler)) == 2
 
     @pytest.mark.asyncio
+    async def test_escalation_names_the_failed_check_past_an_unreadable_entry(
+        self, scheduler: Scheduler, monkeypatch
+    ):
+        scheduler._resolve_main_sha = self._fake_sha('sha1')
+        monkeypatch.setattr(
+            'orchestrator.scheduler.run_delivered_check',
+            self._fake_runner({'cap-one': DeliveredCheckResult.FAILED}),
+        )
+        task = self._dependent()
+        failing = self._ONE_CHECK[0]
+        dep = self._dep(checks=['garbage', failing])
+        status_map = {'20': 'done'}
+        tasks_by_id = {'20': dep, '10': task}
+        callback = scheduler._callbacks.on_delivered_check_block
+        assert callback is not None
+
+        for _ in range(scheduler.config.delivered_checks.grace_cycles):
+            await scheduler._compute_delivered_check_cache([task], status_map, tasks_by_id)
+
+        callback.assert_called_once()
+        assert callback.call_args.kwargs['check'] == failing
+
+    @pytest.mark.asyncio
     async def test_escalation_survives_sha_advances_and_transient_absence(
         self, scheduler: Scheduler, monkeypatch
     ):
@@ -3075,10 +3851,10 @@ class TestDeliveredCheckGraceEscalation:
             sha_box['value'] = sha
             if present:
                 # The dependent is pending and gate-held — the real tick's
-                # _update_age_anchors stamps its pending-age anchor each tick
+                # AgeAnchors.observe stamps its pending-age anchor each tick
                 # it appears in the fetch; model that so tick3's absence
                 # exercises the stale_sweep absence-GC path under test.
-                scheduler._pending_anchor['10'] = 10
+                scheduler.age_anchors.observe([task], max_id=10)
                 ctx = TickContext(
                     tasks=[task],
                     status_map={'20': 'done'},
@@ -3264,9 +4040,10 @@ class TestAcquireNextDeliveredGate:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=2)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -3455,9 +4232,10 @@ class TestAcquireNextDeliveredGateRealFilteredFetch:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=2)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -3931,6 +4709,8 @@ class TestGateMarkDoneOnDeliveredChecks:
             pytest.param({}, id='empty-metadata'),
             pytest.param(None, id='none-metadata'),
             pytest.param({'delivered_checks': []}, id='empty-checks-list'),
+            pytest.param({'delivered_checks': {}}, id='empty-dict-value'),
+            pytest.param({'delivered_checks': ''}, id='empty-str-value'),
         ],
     )
     @pytest.mark.asyncio
@@ -3974,6 +4754,76 @@ class TestGateMarkDoneOnDeliveredChecks:
         assert 't-1' in text
         assert self._SHA in text
         assert self._SITE in text
+
+    # -- Row 5b: an entry that is not a check descriptor -------------------
+
+    @pytest.mark.parametrize(
+        ('metadata', 'unreadable'),
+        [
+            pytest.param({'delivered_checks': ['garbage']}, 'garbage', id='non-dict-entry'),
+            pytest.param(
+                {'delivered_checks': {'name': 'cap', 'kind': 'grep', 'pattern': 'X', 'expect': 'present'}},
+                {'name': 'cap', 'kind': 'grep', 'pattern': 'X', 'expect': 'present'},
+                id='bare-dict-value',
+            ),
+            pytest.param({'delivered_checks': 'cap-one'}, 'cap-one', id='str-value'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_an_unreadable_declaration_is_never_inert_and_blocks_errored(
+        self, caplog, metadata, unreadable
+    ):
+        """A declaration that is not a list of check descriptors can never be
+        evaluated, so it blocks as ``errored`` even when everything that WAS
+        readable delivered. It is never iterated key- or character-wise."""
+        verify = AsyncMock(return_value=DeliveredChecksVerdict(
+            outcome='all_delivered', main_sha=self._SHA,
+        ))
+
+        with caplog.at_level(logging.WARNING, logger=_SEAM_LOGGER.name):
+            block = await self._call(metadata, verify_mock=verify, git_ops=self._git_ops())
+
+        assert isinstance(block, DeliveredChecksBlock)
+        assert block.reason == 'errored'
+        for awaited in verify.await_args_list:
+            assert awaited.args[0] == []
+        warnings = self._warnings(caplog)
+        assert len(warnings) == 1, f'expected exactly one WARNING, got {warnings}'
+        text = warnings[0].getMessage()
+        assert 't-1' in text
+        assert self._SITE in text
+        assert repr(unreadable) in text
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_entry_beside_a_delivered_check_still_blocks_errored(self):
+        valid = self._grep_check()
+        verify = AsyncMock(return_value=DeliveredChecksVerdict(
+            outcome='all_delivered', main_sha=self._SHA,
+        ))
+
+        block = await self._call(
+            {'delivered_checks': [valid, 'garbage']}, verify_mock=verify, git_ops=self._git_ops(),
+        )
+
+        assert block is not None and block.reason == 'errored'
+        verify.assert_awaited_once()
+        assert verify.await_args is not None
+        assert verify.await_args.args[0] == [valid]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_check_outranks_an_unreadable_sibling(self):
+        valid = self._grep_check()
+        verify = AsyncMock(return_value=DeliveredChecksVerdict(
+            outcome='failed', main_sha=self._SHA, failed_check=valid,
+        ))
+
+        block = await self._call(
+            {'delivered_checks': [valid, 'garbage']}, verify_mock=verify, git_ops=self._git_ops(),
+        )
+
+        assert block is not None
+        assert block.reason == 'failed'
+        assert block.failed_check == valid
 
     # -- Row 6: kill switch ------------------------------------------------
 

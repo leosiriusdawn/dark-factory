@@ -108,6 +108,46 @@ class TestCensusLine:
         assert 'code=invalid_topic_slug' in message
 
 
+class TestRejectionLine:
+    """The grep anchor ``memory_metadata.rejected``: one line per refused write.
+
+    Counted apart from the census stream, so an operator can tell how many
+    writes ``enforce`` actually refused from how many it merely warned on.
+    """
+
+    def test_one_rejection_emits_exactly_one_warning_with_every_field(self, caplog):
+        from fused_memory.services.memory_metadata_census import (
+            CENSUS_ANCHOR,
+            REJECTION_ANCHOR,
+            UNSET_AGENT_ID,
+            emit_rejection,
+        )
+
+        assert REJECTION_ANCHOR == 'memory_metadata.rejected'
+        caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
+
+        emit_rejection(['invalid_topic_slug', 'dead_parent_id'], project_id='p', agent_id=None)
+
+        [record] = caplog.records
+        assert record.levelno == logging.WARNING
+        message = record.getMessage()
+        assert message.startswith(REJECTION_ANCHOR)
+        assert 'project_id=p' in message
+        assert f'agent_id={UNSET_AGENT_ID}' in message
+        assert 'codes=invalid_topic_slug,dead_parent_id' in message
+        assert CENSUS_ANCHOR not in message
+
+    def test_duplicate_codes_are_listed_once_in_order(self, caplog):
+        from fused_memory.services.memory_metadata_census import emit_rejection
+
+        caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
+
+        emit_rejection(['b', 'a', 'b'], project_id='p', agent_id='w')
+
+        [record] = caplog.records
+        assert 'codes=b,a' in record.getMessage().split()
+
+
 class _FakeClock:
     """Injected monotonic clock — deterministic, and no test ever sleeps."""
 

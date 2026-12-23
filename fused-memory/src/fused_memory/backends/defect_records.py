@@ -41,6 +41,7 @@ from shared.defects import (
     parse_outcome_event,
     require_unique_refs,
 )
+from shared.mcp_envelope import McpErrorType
 
 from fused_memory.backends.task_backend_errors import TASKMASTER_TOOL_ERROR, TaskmasterError
 
@@ -94,6 +95,7 @@ class DefectWriteRefused(TaskmasterError):
     it with the refusal code and the human-readable detail.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_WRITE_REFUSED
     refusal: ClassVar[DefectWriteRefusalCode]
 
     def __init__(self, detail: str, **fields: object) -> None:
@@ -112,6 +114,7 @@ class DefectWriteRefused(TaskmasterError):
 
 class DefectEventInvalid(DefectWriteRefused):
     refusal = DefectWriteRefusalCode.EVENT_INVALID
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_EVENT_INVALID
 
     def __init__(self, detail: str, *, expected_events: Sequence[str], **fields: object) -> None:
         super().__init__(detail, expected_events=list(expected_events), **fields)
@@ -119,6 +122,7 @@ class DefectEventInvalid(DefectWriteRefused):
 
 class DefectRefMismatch(DefectEventInvalid):
     refusal = DefectWriteRefusalCode.REF_MISMATCH
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_REF_MISMATCH
 
     def __init__(self, *, ref: str, event_ref: str, expected_events: Sequence[str]) -> None:
         super().__init__(
@@ -131,6 +135,7 @@ class DefectRefMismatch(DefectEventInvalid):
 
 class DefectTransitionRefused(DefectWriteRefused):
     refusal = DefectWriteRefusalCode.TRANSITION_REFUSED
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_TRANSITION_REFUSED
 
     def __init__(self, illegal: IllegalDefectTransition) -> None:
         super().__init__(
@@ -144,6 +149,7 @@ class DefectTransitionRefused(DefectWriteRefused):
 
 class DefectRefsNotUnique(DefectWriteRefused):
     refusal = DefectWriteRefusalCode.REFS_NOT_UNIQUE
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_REFS_NOT_UNIQUE
 
     def __init__(self, key: str, duplicate: DuplicateDefectRef) -> None:
         super().__init__(f'metadata.{key}: {duplicate}', key=key, refs=list(duplicate.refs))
@@ -152,6 +158,7 @@ class DefectRefsNotUnique(DefectWriteRefused):
 class StoredDefectRecordsMalformed(DefectWriteRefused):
     """The stored records cannot be read; ``key`` is None when the whole blob is not an object."""
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.STORED_DEFECT_RECORDS_MALFORMED
     refusal = DefectWriteRefusalCode.STORED_RECORDS_MALFORMED
 
     def __init__(self, key: str | None, index: int | None, detail: str) -> None:
@@ -166,6 +173,7 @@ class StoredDefectRecordsMalformed(DefectWriteRefused):
 
 class DefectTaskTerminal(DefectWriteRefused):
     refusal = DefectWriteRefusalCode.TASK_TERMINAL
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_TASK_TERMINAL
 
     def __init__(self, task_id: str, status: str) -> None:
         super().__init__(
@@ -176,6 +184,7 @@ class DefectTaskTerminal(DefectWriteRefused):
 
 class DefectRefNotLive(DefectWriteRefused):
     refusal = DefectWriteRefusalCode.REF_NOT_LIVE
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_REF_NOT_LIVE
 
     def __init__(self, ref: str, relation: str, *, unreadable_task_ids: Sequence[int] = ()) -> None:
         unreadable = f' (tasks {list(unreadable_task_ids)} could not be read)' if unreadable_task_ids else ''
@@ -191,6 +200,7 @@ class DefectRefNotLive(DefectWriteRefused):
 class DefectCreationRefused(DefectWriteRefused):
     """``detail`` carries the ``shared.defects`` validator's own words, which name the allowed values."""
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_CREATION_REFUSED
     refusal = DefectWriteRefusalCode.CREATION_REFUSED
 
     def __init__(self, key: str, index: int | None, detail: str) -> None:

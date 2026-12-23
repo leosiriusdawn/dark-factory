@@ -122,6 +122,9 @@ survives any revert/reland of 3983.
   templated) are documented in 3983. Consequence: both kill-switches
   (`session_resume.enabled`, `resume_after_restart`) lose their stated
   purpose — their fate is decided in 3991.
+  Outcome (task 3991): `resume_after_restart` was deleted by task 5514;
+  `session_resume.enabled` is kept as a plain circuit-breaker, documented
+  in OPERATIONS.md §14 "Turning session resume off".
 - **D4 [LEO APPROVED]** — R3 is **not** retired. Order: Fix A (done) →
   verify 3727 actually deployed and writing archives (θ) → 3578 →
   reassess 3730/3733 (ι). Task 3989 (the decide-task) was cancelled
@@ -151,6 +154,10 @@ survives any revert/reland of 3983.
   and machine-readable, and the guard change lands in the same task as
   exit-on-drain (δ), never separately**. The guard's storm-escape
   purpose is retained for exits *without* the drained marker (INV-4).
+  *(2026-12-19: task 6473 removed the scheduler pause from the guard, so
+  the landmine is now a supervisor stop plus a `watcher_supervisor_down`
+  L2, not a fleet halt. Task 4000 still owns the drained-marker guard
+  change.)*
 - **D7** — Recon Landlock fix shape (η): grant the **per-run** recon
   config dir to the sandbox writable set as a **computed writable extra**
   appended per invocation, with containment machine-checked at
@@ -175,6 +182,36 @@ survives any revert/reland of 3983.
   (assert a recovery path has executed at least once, fleet-wide) is
   out of scope (§8); the specific instances land via 3986's events and
   θ's deployment check.
+
+  > **CORRECTION 2026-12-16 (task 4944): the `input_tokens`
+  > discriminator above is REFUTED, and the detector that shipped is a
+  > stamp comparison.**
+  >
+  > **(i) No `input_tokens` threshold can exist.** Measured on n=397
+  > transcripts, the first assistant message's `input_tokens` is
+  > dominated by {2, 0, 1, 10}, with zero observations in either claimed
+  > band (~2066 stock, 245-446 custom). The system prompt is billed to
+  > `cache_creation_input_tokens` / `cache_read_input_tokens`, not to
+  > `input_tokens`. Do not re-attempt a token-count proxy without new
+  > evidence.
+  >
+  > **(ii) The detector compares stamps.** Each resumed `invocations`
+  > row's `sysprompt_sha` (task 3986) is compared with the stamp of its
+  > session's first recorded dispatch (the lowest `invocations.id`
+  > sharing its `session_id`):
+  > `shared/src/shared/sysprompt_swap.py::read_resume_checks`, run via
+  > `scripts/sysprompt_swap_report.py`. It observes only dispatches made
+  > after 3986's stamp shipped. A cold-start
+  > `cache_creation_input_tokens` probe (option A) is the revisit
+  > condition named in task 4944.
+  >
+  > **(iii) "3992's audit depends on it" no longer holds.** The 3992
+  > audit is transcript-based because the stamp is forward-only and
+  > cannot select its pre-Fix-A population:
+  > `docs/resume-charter-breach-audit-2026-12/scoping-proposal.md` §2.
+  >
+  > **(iv)** §3 thrust 3's "from the first assistant turn" is superseded
+  > by this block.
 
 ## 5. Pre-conditions for activating
 
@@ -234,7 +271,7 @@ All satisfied at authoring time:
 |---|---|---|---|---|
 | `plans/session-resume-eligibility-seam-prd.md` (3727 done; 3728/3729/3730/3731/3733 pending) | this PRD gates | ordering: eligibility tuning must not outrun a working substrate | eligibility PRD owns its leaves; **this PRD owns the gates** (θ before 3578; ι reassesses 3730/3733 after) | θ, ι queued |
 | `plans/transcript-preservation-seam-prd.md` (3578, 3618, 3619) | this PRD gates | R3 revival = charter-stripping switch-on hazard (D1) | that PRD owns the restore; this PRD owns the Fix-A gate (wired: 3578 `depends_on` 3983) + the θ deployment gate (wired: 3578 `depends_on` θ) | wired |
-| `plans/warm-lane-session-resume-prd.md` | consumes correction | false-belief §9 site 3 ("resumed session runs under the pre-restart system prompt by construction") | 3991 (this programme) | queued |
+| `plans/warm-lane-session-resume-prd.md` | consumes correction | false-belief §9 site 3 ("resumed session runs under the pre-restart system prompt by construction") | 3991 (this programme) | done (task 3991) |
 | `plans/agent-liveness-telemetry-resume-prd.md` | adjacent | `invocations` schema additions (`resumed`, `session_id`, `sysprompt_sha`) | 3986 (this programme) produces; liveness PRD consumes | noted in 3986 |
 | escalation-l2-tiering machinery (tasks 1499/1504, landed) | this PRD amends | compact projection fields; `add_members_to_l2` write path; `find_pending_l2_by_root_cause` matching | α, β (this PRD) | queued |
 | task 3089 (pending, `/tmp` hygiene) | referenced | orphaned `/tmp/sysprompt_*.txt` producer-side fix (step-0 leftover) | 3089 | already filed — not duplicated here |
@@ -256,7 +293,7 @@ All satisfied at authoring time:
 | 3989 | (R3 decision) | **cancelled** — superseded by D4 | — | — |
 | 3990 | (recon transcript question) | **to cancel at decompose** — answered: Landlock (§2, D7); resolution recorded in-task before the flip | — | — |
 | 3991 | 6 — false-belief + kill-switch remediation | pending | 3983 | all §9 sites corrected; kill-switches decided + documented in OPERATIONS.md; **amended at decompose to add §9 item 9** (escalation-watcher SKILL.md's inverse-differential incident note) |
-| 3992 | 8 — damage audit (scope sign-off first) | pending | 3986 | scoping proposal → human sign-off → audit of ~30 recent breaches first |
+| 3992 | 8 — damage audit (scope sign-off first) | **scoped** — Deliverable 1 is `docs/resume-charter-breach-audit-2026-12/scoping-proposal.md`, with the frozen roster `population.json` from `scripts/audit_resume_charter_breaches.py`. Deliverable 2 continues as 14162 (human sign-off) → 14164 (the audit). **Audited** (14164): results in `docs/resume-charter-breach-audit-2026-12/investigation.md`. Tier A 46 → 4 harmful (3 still in effect: the reify 5632 merge's unreviewed tail and two misleading memories), 42 harmless. Tier B triggered: 125 harmless, plus 1 harmful close no longer in effect (corrected by the same rotation and handed to dark_factory task 3180). The tail-walk rule fired, so July 2026 is filed as a follow-up. | 3986 | scoping proposal → human sign-off → audit. *(The "~30 recent breaches" were measured on 2026-08-10; the proposal's window is the 14 days ending at Fix A: 14 breached rotations, 46 unchartered post-resume calls.)* |
 | 3993 | (defence-in-depth) deny `Skill` to watcher-auto | pending | — | `Skill` in `_WATCHER_DISALLOWED_TOOLS` + test |
 | 3994 | (defence-in-depth) lease ownership checks | pending | — | `lease-release`/`heartbeat` enforce holder-only mutation via `--slug`; contention message legible. *(Task 4248 later moved the slug into the CLI — `--slug` is now derived, not required; the ownership check is unchanged.)* |
 
@@ -484,6 +521,17 @@ does not exist today (corrected under η's Amendment finding 1).
    > through `shared/src/shared/cli_invoke.py:1142`. Verified this
    > session. This also settles δ's own §12 INV-1 line in the strong
    > direction rather than the "structured sentinel" one.
+
+   **DECIDED in δ (task 4000): output_schema with a required exit_reason
+   enum** (`drained` / `escalation_limit` / `time_limit` /
+   `rearm_stopped`), defined once at
+   `orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_EXIT_SCHEMA`.
+   The supervisor honours `drained` only when its own actionable-L1 read
+   corroborates it (INV-3). A claim contradicted by an L1 actionable both
+   at launch and after the exit files the `watcher_drained_claim_disputed`
+   born-at-L2; one that only became actionable after launch is a late
+   arrival, relaunched at once. Honoured drained exits, late arrivals
+   included, carry their own `watcher_drained_exit_storm` rate alarm (INV-4).
 4. **ε mechanism split** — how much of the quiet-project saving δ
    already captures; ε's description directs re-measuring after δ lands
    before adding config. Decide in ε.

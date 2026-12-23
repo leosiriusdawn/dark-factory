@@ -193,6 +193,10 @@ class ProjectPrefixRegistry:
     ) -> ProjectPrefixRegistry:
         """Build a registry from a list of project_root paths.
 
+        Each project_id is ``resolve_project_id`` of the resolved root, via
+        :func:`~fused_memory.models.scope.resolve_project_id_for_root`, which
+        logs a manifest declaring a different id at ERROR.
+
         Drops any prefix that appears under more than one root — the path
         guard would not be able to suggest a single target project for a
         candidate citing such a prefix, so silence beats ambiguity.

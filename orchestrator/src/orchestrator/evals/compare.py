@@ -18,15 +18,16 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.review_payload import ReviewPayload, ReviewPayloadError, normalize_review
 
 from .elo import PAIRWISE_RESULT
-from .judge import _strip_metadata, parse_confidence, parse_winner
+from .judge import parse_confidence, parse_winner, strip_metadata
 from .measurement import (
     MeasurementStage,
     Unmeasured,
+    format_invocation_errors,
     json_answer,
     measured_call,
     require_answer_iff_measured,
 )
-from .report import format_invocation_errors
+from .outcome import EvalOutcome, is_excluded_outcome
 from .results import EvalResult
 from .scoring import quality_from_reviews
 from .snapshots import get_diff
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-OUTCOME_PRIORITY = {'done': 3, 'blocked': 2, 'timeout': 1}
+OUTCOME_PRIORITY: Mapping[str, int] = {EvalOutcome.DONE: 3, EvalOutcome.BLOCKED: 2, EvalOutcome.TIMEOUT: 1}
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +87,8 @@ class ComparisonReport:
     ``wins_a``/``wins_b``/``ties`` count measured assessments only;
     ``unmeasured`` counts the assessments that did not measure. ``synthesis``
     is None when no assessment measured, so no synthesis was attempted.
+    ``avg_score_a``/``avg_score_b`` average over the same tasks, those sent to
+    the assessor; a no-contest task counts in neither.
     """
 
     group_a_name: str
@@ -142,8 +145,12 @@ def pick_best_result(results: list[EvalResult]) -> EvalResult | None:
     Priority: results with actual code changes first (gives the assessor
     something to compare), then composite_score, then outcome priority,
     then lines_changed (more work = more informative diff).
+
+    An excluded cell says nothing of its candidate, so it is never picked,
+    and a group holding only excluded cells is no contest.
     """
-    if not results:
+    measured = [r for r in results if not is_excluded_outcome(r.outcome)]
+    if not measured:
         return None
 
     def key(r: EvalResult) -> tuple[int, float, int, int]:
@@ -155,7 +162,7 @@ def pick_best_result(results: list[EvalResult]) -> EvalResult | None:
             r.metrics.get('lines_changed', 0),
         )
 
-    return max(results, key=key)
+    return max(measured, key=key)
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +185,7 @@ def _read_reviewer_verdict_envelopes(artifacts: TaskArtifacts) -> dict[str, Revi
     Returns ``{reviewer_name: ReviewPayload}``. Returns an empty dict if the
     verdicts dir doesn't exist or has no reviewer files.
     """
-    verdicts_dir = artifacts.root / 'verdicts'
+    verdicts_dir = artifacts.artifact_path('verdicts')
     if not verdicts_dir.is_dir():
         return {}
 
@@ -220,7 +227,7 @@ def _read_legacy_reviews(artifacts: TaskArtifacts) -> dict[str, ReviewPayload]:
     Returns ``{reviewer_name: ReviewPayload}``. Returns an empty dict if the
     reviews dir doesn't exist.
     """
-    reviews_dir = artifacts.root / 'reviews'
+    reviews_dir = artifacts.artifact_path('reviews')
     if not reviews_dir.is_dir():
         return {}
 
@@ -351,8 +358,8 @@ def _build_assessor_prompt(
     ma = result_a.metrics
     mb = result_b.metrics
 
-    diff_a_display = _strip_metadata(diff_a) if diff_a else '(no diff available)'
-    diff_b_display = _strip_metadata(diff_b) if diff_b else '(no diff available)'
+    diff_a_display = strip_metadata(diff_a) if diff_a else '(no diff available)'
+    diff_b_display = strip_metadata(diff_b) if diff_b else '(no diff available)'
 
     # Truncate very large diffs to avoid blowing context
     max_diff_chars = 30_000
@@ -708,19 +715,16 @@ async def compare_models(
         best_a = pick_best_result(by_task[task_id]['a'])
         best_b = pick_best_result(by_task[task_id]['b'])
 
-        if best_a:
-            scores_a.append(best_a.metrics.get('composite_score', 0.0))
-        if best_b:
-            scores_b.append(best_b.metrics.get('composite_score', 0.0))
-
         if best_a is None or best_b is None:
             no_contest += 1
             missing = group_b_name if best_b is None else group_a_name
             logger.info(
-                'Skipping %s: %s has no results (no contest)', task_id, missing,
+                'Skipping %s: %s has no candidate-measuring results (no contest)', task_id, missing,
             )
             continue
 
+        scores_a.append(best_a.metrics.get('composite_score', 0.0))
+        scores_b.append(best_b.metrics.get('composite_score', 0.0))
         task = tasks.get(task_id, {'id': task_id, 'name': task_id})
         assessment = await _assess_task(
             task, best_a, best_b, group_a_name, group_b_name,

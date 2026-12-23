@@ -17,38 +17,27 @@ the delegation, the ``level_filter`` echo, and the no-``status`` safety pin
 fast path — that is the exact false-absence trap this PRD exists to
 remove).
 
-Uses the sync-tool FastMCP unit-test pattern established by
-``test_task_runtime_state_tool.py``: ``tool = await server.get_tool(name);
-tool.fn(**kwargs)`` — no ``await`` on ``.fn()`` itself, since the tool body
-is a sync ``def``.
+Drives the tool through ``_tool_calls.py::call_tool``.
 """
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _pending_tool_fixtures import _get_pending
+from _tool_calls import call_tool
 
+from escalation import archive
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
 
 async def _history(server: Any, **kwargs: Any) -> dict[str, Any]:
-    """Invoke the get_task_escalation_history MCP tool directly (sync tool)."""
-    tool = await server.get_tool('get_task_escalation_history')
-    return tool.fn(**kwargs)
-
-
-async def _get_pending(server: Any, **kwargs: Any) -> list[dict[str, Any]]:
-    """Invoke get_pending_escalations directly, for the B6 contrast.
-
-    Async as of task 3543 (it awaits a batched scheduler status read for the
-    pins_recovery annotation), unlike its sync siblings above.
-    """
-    tool = await server.get_tool('get_pending_escalations')
-    return await tool.fn(**kwargs)
+    return await call_tool(server, 'get_task_escalation_history', **kwargs)
 
 
 @pytest.mark.asyncio
@@ -93,7 +82,7 @@ class TestGetTaskEscalationHistoryTool:
         """
         queue = EscalationQueue(tmp_path / 'esc')
         self._seed(queue, 'esc-3164-1', level=2, agent_role='deterministic')
-        queue.resolve('esc-3164-1', 'Human reviewed the gate')
+        queue.resolve('esc-3164-1', 'Human reviewed the gate', resolution_class='actionable')
         self._seed(queue, 'esc-3164-2', level=0, agent_role='implementer')
         return queue
 
@@ -186,6 +175,8 @@ class TestGetTaskEscalationHistoryTool:
             'count': 0,
             'level_filter': None,
             'escalations': [],
+            'pruned_count': 0,
+            'pruned': [],
         }
         assert 'error' not in unknown
 
@@ -208,3 +199,84 @@ class TestGetTaskEscalationHistoryTool:
 
         with pytest.raises(TypeError):
             await _history(server, task_id='3164', status='pending')
+
+
+_TOMBSTONE_KEYS = {'id', 'task_id', 'pruned_at', 'filed_at', 'level', 'category', 'severity'}
+
+
+@pytest.mark.asyncio
+class TestHistoryReportsPrunedRecords:
+    """``count: 0`` stops meaning "never filed" once records were pruned (task 9177, row 14)."""
+
+    def _file_and_resolve(self, queue: EscalationQueue, esc_id: str, *, level: int) -> None:
+        queue.submit(Escalation(
+            id=esc_id, task_id='3164', agent_role='implementer', severity='blocking',
+            category='task_failure', summary=f'{esc_id} test escalation', level=level,
+        ))
+        queue.resolve(esc_id, 'handled', resolution_class='actionable')
+
+    def _pruned_queue(self, tmp_path: Path) -> EscalationQueue:
+        """Two records of task 3164 filed and resolved, then every dated dir pruned past retention.
+
+        The resolves stamp the live clock, so the records may span two dated
+        dirs (UTC midnight between them); the prune clears every one of them.
+        """
+        queue = EscalationQueue(tmp_path / 'esc')
+        self._file_and_resolve(queue, 'esc-3164-1', level=2)
+        self._file_and_resolve(queue, 'esc-3164-2', level=0)
+        dated_dirs = sorted((queue.queue_dir / 'archive').iterdir())
+        newest = datetime.strptime(dated_dirs[-1].name, '%Y-%m-%d').replace(tzinfo=UTC)
+        report = archive.prune_archive(queue.queue_dir, 30, now=newest + timedelta(days=40))
+        assert report.dirs_removed == len(dated_dirs)
+        return queue
+
+    async def test_a_pruned_only_task_reports_its_pruned_records(self, tmp_path: Path):
+        server = create_server(self._pruned_queue(tmp_path))
+
+        result = await _history(server, task_id='3164')
+
+        assert result['count'] == 0 and result['escalations'] == []
+        assert result['pruned_count'] == 2
+        assert {t['id'] for t in result['pruned']} == {'esc-3164-1', 'esc-3164-2'}
+        for tombstone in result['pruned']:
+            assert set(tombstone) == _TOMBSTONE_KEYS, tombstone
+            assert tombstone['task_id'] == '3164'
+
+    async def test_level_filters_both_count_and_pruned_count(self, tmp_path: Path):
+        server = create_server(self._pruned_queue(tmp_path))
+
+        result = await _history(server, task_id='3164', level=2)
+
+        assert result['level_filter'] == 2
+        assert result['count'] == 0
+        assert result['pruned_count'] == 1
+        assert [t['id'] for t in result['pruned']] == ['esc-3164-1']
+        assert result['pruned'][0]['level'] == 2
+
+    async def test_a_task_with_live_and_pruned_records_reports_both(self, tmp_path: Path):
+        queue = self._pruned_queue(tmp_path)
+        queue.submit(Escalation(
+            id='esc-3164-3', task_id='3164', agent_role='implementer', severity='blocking',
+            category='task_failure', summary='still pending',
+        ))
+        server = create_server(queue)
+
+        result = await _history(server, task_id='3164')
+
+        assert [e['id'] for e in result['escalations']] == ['esc-3164-3']
+        assert result['count'] == 1
+        assert result['pruned_count'] == 2
+
+    async def test_a_task_never_filed_reports_nothing_pruned(self, tmp_path: Path):
+        server = create_server(self._pruned_queue(tmp_path))
+
+        result = await _history(server, task_id='never-filed')
+
+        assert (result['count'], result['pruned_count'], result['pruned']) == (0, 0, [])
+
+    async def test_get_task_escalations_keeps_its_bare_list_shape(self, tmp_path: Path):
+        server = create_server(self._pruned_queue(tmp_path))
+
+        result = await call_tool(server, 'get_task_escalations', task_id='3164')
+
+        assert result == []
