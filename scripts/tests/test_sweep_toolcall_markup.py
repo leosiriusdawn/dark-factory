@@ -3063,3 +3063,117 @@ def test_a_file_verdict_refuses_an_inconsistent_rewrite(refusal_reason, repairs,
     assert f'refusal_reason={refusal_reason!r}' in message
     assert f'repairs={repairs!r}' in message
     assert 'rewrite=' + ('present' if with_rewrite else 'None') in message
+
+
+# --- the one accumulator: Summary.with_file --------------------------------
+
+
+def _rw() -> 'sweep.Rewrite':
+    """A filesystem-free Rewrite for a writable-with-repairs verdict."""
+    return _mu_rewrite()
+
+
+def _refused(reason=sweep.REASON_LIVE_LANE_PRESENT, **counts) -> 'sweep.FileVerdict':
+    return sweep.FileVerdict(refusal_reason=reason, **counts)
+
+
+def _writable(repairs: int = 3, **counts) -> 'sweep.FileVerdict':
+    return sweep.FileVerdict(
+        refusal_reason=None, repairs=repairs, rewrite=_rw() if repairs else None, **counts
+    )
+
+
+def test_an_empty_summary_is_all_zero_and_clean():
+    summary = sweep.Summary.empty()
+
+    assert summary.as_dict() == _summary_dict()
+    assert summary.exit_code() == sweep.EXIT_CLEAN
+
+
+def test_a_refused_file_feeds_only_report_only_counters():
+    verdict = _refused(strings_detected=2, leak_unrepaired=0, quoted_only=0, repairs=2, stalls=1)
+
+    summary = sweep.Summary.empty().with_file(verdict, sweep.Landing.NO_REWRITE)
+
+    assert summary.as_dict() == _summary_dict(
+        files_scanned=1,
+        strings_detected=2,
+        skipped={sweep.REASON_LIVE_LANE_PRESENT: 1},
+        skipped_with_markup=1,
+        skipped_did_not_converge=1,
+    )
+    assert summary.exit_code() == sweep.EXIT_CLEAN
+
+
+def test_a_clean_refused_file_is_not_banked_with_markup():
+    once = sweep.Summary.empty().with_file(_refused(), sweep.Landing.NO_REWRITE)
+    twice = once.with_file(_refused(), sweep.Landing.NO_REWRITE)
+
+    assert once.skipped_with_markup == 0
+    assert twice.skipped == {sweep.REASON_LIVE_LANE_PRESENT: 2}
+
+
+def test_a_pending_rewrite_counts_as_repaired_and_pending():
+    summary = sweep.Summary.empty().with_file(_writable(3), sweep.Landing.PENDING)
+
+    assert summary.repaired == 3
+    assert summary.pending == 1
+    assert summary.exit_code() == sweep.EXIT_REPAIRABLE_REMAINS
+
+
+def test_a_written_rewrite_counts_as_repaired_only():
+    summary = sweep.Summary.empty().with_file(_writable(3), sweep.Landing.WRITTEN)
+
+    assert summary.repaired == 3
+    assert summary.pending == 0
+    assert summary.exit_code() == sweep.EXIT_CLEAN
+
+
+def test_a_failed_write_counts_its_repairs_as_not_written():
+    summary = sweep.Summary.empty().with_file(_writable(3), sweep.Landing.WRITE_FAILED)
+
+    assert summary.failed == 1
+    assert summary.pending == 1
+    assert summary.repaired_not_written == 3
+    assert summary.repaired == 0
+    assert summary.exit_code() == sweep.EXIT_WRITE_FAILED
+
+
+def test_a_writable_stall_reddens_the_status():
+    summary = sweep.Summary.empty().with_file(
+        _writable(0, stalls=1), sweep.Landing.NO_REWRITE
+    )
+
+    assert summary.did_not_converge == 1
+    assert summary.skipped_did_not_converge == 0
+    assert summary.exit_code() == sweep.EXIT_DID_NOT_CONVERGE
+
+
+def test_with_file_returns_a_new_summary_and_leaves_the_receiver_alone():
+    s0 = sweep.Summary.empty()
+
+    s0.with_file(_refused(repairs=1), sweep.Landing.NO_REWRITE)
+
+    assert s0.skipped == {}
+    assert s0.files_scanned == 0
+
+
+@pytest.mark.parametrize(
+    ('make_verdict', 'landing_name'),
+    [
+        (_refused, 'WRITTEN'),
+        (lambda: _writable(0), 'PENDING'),
+        (lambda: _writable(3), 'NO_REWRITE'),
+    ],
+    ids=['refused-written', 'clean-pending', 'rewrite-no-rewrite'],
+)
+def test_with_file_refuses_a_landing_that_contradicts_the_verdict(make_verdict, landing_name):
+    verdict = make_verdict()
+    landing = sweep.Landing[landing_name]
+
+    with pytest.raises(ValueError) as excinfo:
+        sweep.Summary.empty().with_file(verdict, landing)
+
+    message = str(excinfo.value)
+    assert repr(landing) in message or str(landing) in message
+    assert 'rewrite=' + ('present' if verdict.rewrite is not None else 'None') in message
