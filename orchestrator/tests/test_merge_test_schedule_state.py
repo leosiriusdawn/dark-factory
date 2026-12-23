@@ -766,6 +766,23 @@ class TestStackedOnLandedEntries:
         assert snapshot.new_members == 4 + 1
         assert states[F].uncovered_members == 5 + 6
 
+    async def test_a_plan_taken_mid_walk_counts_the_walk_unrecorded_and_in_flight(self, repo, git, store):
+        """Two batch members on main before the walk's one row is written: main_base is the second of them.
+
+        The walk counts twice, once as the unrecorded advance and once as the live entry below; the bound
+        stays conservative only while both terms are added. Its two landed members leave new_members, and
+        the unrecorded advance adds back only one, as one more advance of one request.
+        """
+        stack = await _stacked_on_landed_entries(repo, git, store)
+        repo.fast_forward(stack.batch[1])
+
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        states = {state.path: state for state in snapshot.files}
+
+        assert snapshot.new_members == 2 + 1
+        assert states[F].uncovered_moves == 3 + 3 + 1 + 1
+        assert states[F].uncovered_members == 3 + 6 + 1
+
     async def test_a_stacked_tree_whose_main_cannot_be_read_is_tip_unresolved(self, repo, git, store):
         stack = await _stacked_on_landed_entries(repo, git, store)
         blind = _SeamGit(git, failing=frozenset({'main_head'}))
