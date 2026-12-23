@@ -9,7 +9,7 @@ import pytest
 
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
-from fused_memory.reconciliation.run_context import PayloadResult, RunContext
+from fused_memory.reconciliation.run_context import EscalationEndpoint, PayloadResult, RunContext
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -117,14 +117,13 @@ def test_known_projects_reaches_the_constructor():
 
 
 def test_escalation_inputs_land_on_the_stage_escalation_endpoint():
-    queue = object()
+    queue = MagicMock()
 
     stage = build_stage(
         IntegrityCheck, mock_stage_deps(), escalation_url='http://127.0.0.1:9/mcp', escalation_queue=queue
     )
 
-    assert stage._escalation_url == 'http://127.0.0.1:9/mcp'
-    assert stage._escalation_queue is queue
+    assert stage.collaborators.escalation == EscalationEndpoint(queue=queue, url='http://127.0.0.1:9/mcp')
 
 
 def test_build_stage_refuses_another_stage_class_input():
