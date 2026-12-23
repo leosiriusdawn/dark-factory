@@ -239,9 +239,19 @@ class WorkerPasses:
         logger.warning('triage worker: %s pass failed (%s)', name, tick.errors[name])
         return None
 
-    async def run_tick(self, now: datetime) -> TickReport:
-        """Settle, audit, score and purge once at *now*, each pass bounded; never raises."""
+    async def reconcile(self) -> TickReport:
+        """Settle and audit once, each bounded, with no candidate call; never raises.
+
+        The controller's startup reconciliation: what a crash left owed is
+        settled before the first tick, without spending the candidate's budget
+        while the server starts.
+        """
         tick = _Tick()
+        await self._settle_and_audit(tick)
+        tick.detail['pass_errors'] = dict(tick.errors)
+        return TickReport(tick.detail, frozenset(tick.faults), shed=False)
+
+    async def _settle_and_audit(self, tick: _Tick) -> None:
         page, deadline = self._page, self._store_deadline
         settled = await self._bounded(tick, 'settle', deadline, lambda: self._observer.settle_offered(page))
         tick.detail['settled'] = {} if settled is None else _counts(settled)
@@ -250,6 +260,12 @@ class WorkerPasses:
         self._journal_adds += scanned
         tick.detail['scanned'] = scanned
         tick.detail['audit_gaps'] = {} if audit is None else _counts(audit.gaps)
+
+    async def run_tick(self, now: datetime) -> TickReport:
+        """Settle, audit, score and purge once at *now*, each pass bounded; never raises."""
+        tick = _Tick()
+        page, deadline = self._page, self._store_deadline
+        await self._settle_and_audit(tick)
         await self._score(tick, now)
         purged = await self._bounded(
             tick, 'purge', deadline, lambda: self._store.purge_expired(now, limit=page),

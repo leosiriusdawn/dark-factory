@@ -67,7 +67,7 @@ from fused_memory.server.triage_controller import (
     current_freeze,
     mem0_parent_reader,
 )
-from fused_memory.server.triage_evaluation import AppliedAction, arm_of
+from fused_memory.server.triage_evaluation import AppliedAction, Hold, arm_of
 from fused_memory.server.triage_observer import TriageObserver
 from fused_memory.server.write_triage import PARENT_ID_KEY
 from fused_memory.services.triage_control_store import CONTROL_FILENAME, TriageControlStore
@@ -127,7 +127,7 @@ def canary_pass() -> RolloutInputs:
 
 
 def blind(phase: Phase) -> RolloutInputs:
-    """Inputs with no component proven live: the real gates STOP on missing instrumentation."""
+    """Inputs with no component proven live: in FULL the real gates STOP on missing instrumentation at once."""
     return inputs([], phase=phase, now=START + DAY, liveness=frozenset())
 
 
@@ -801,6 +801,33 @@ class TestPhasesThroughTicks:
         assert await controller.store.transitions(epoch.epoch_id) == history
         assert await controller.control.stop_flag() == flag
         assert await controller.authorize_override(PROJECT, 'wk-1') is OverrideRefusal.STOPPED
+
+    @pytest.mark.asyncio
+    async def test_suspend_holds_a_promote(self, rig):
+        epoch = await rig.arm(Phase.SHADOW)
+        controller = await rig.open(inputs=ScriptedInputs({Phase.SHADOW: shadow_pass()}))
+        rig.config.triage_rollout.suspend_overrides = True
+        await rig.renderers_current(controller)
+
+        await controller.run_tick()
+        held = await controller.join_evaluation()
+
+        assert held is not None and (held.action, held.hold) == (AppliedAction.HELD, Hold.SUSPENDED)
+        assert len(await controller.store.transitions(epoch.epoch_id)) == 2
+        assert (await worker_beat(controller)).detail['suspended'] is True
+
+    @pytest.mark.asyncio
+    async def test_suspend_never_holds_a_stop(self, rig):
+        epoch = await rig.arm(Phase.FULL)
+        controller = await rig.open(inputs=ScriptedInputs({Phase.FULL: blind(Phase.FULL)}))
+        rig.config.triage_rollout.suspend_overrides = True
+
+        await controller.run_tick()
+        stopped = await controller.join_evaluation()
+
+        assert stopped is not None and stopped.action is AppliedAction.STOPPED
+        current = await controller.store.current_epoch()
+        assert current is not None and (current.epoch_id, current.phase) == (epoch.epoch_id, Phase.STOPPED)
 
 
 # ---------------------------------------------------------------------------

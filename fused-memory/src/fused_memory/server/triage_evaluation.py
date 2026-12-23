@@ -376,6 +376,8 @@ class Hold(StrEnum):
     RENDERER_UNWITNESSED = 'renderer_unwitnessed'
     #: A stop stands in the control store.
     STOP_LATCHED = 'stop_latched'
+    #: ``triage_rollout.suspend_overrides`` is on: the emergency switch never promotes.
+    SUSPENDED = 'suspended'
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,13 +431,15 @@ def _affected(findings: Sequence[GateFinding]) -> tuple[str, ...]:
 
 async def _promote(
     decision: RolloutDecision, epoch: EpochState, store: TriageStore, control: TriageControlStore,
-    *, renderer_ok: bool, now: datetime,
+    *, renderer_ok: bool, suspended: bool, now: datetime,
 ) -> Applied:
     if decision.target is None:
         raise ValueError(f'a PROMOTE of epoch {epoch.epoch_id} names no target phase')
     held = Applied(AppliedAction.HELD, epoch.epoch_id, epoch.version, decision.outcome)
     if await control.stop_flag() is not None:
         return dataclasses.replace(held, hold=Hold.STOP_LATCHED)
+    if suspended:
+        return dataclasses.replace(held, hold=Hold.SUSPENDED)
     if not renderer_ok:
         return dataclasses.replace(held, hold=Hold.RENDERER_UNWITNESSED)
     report_id = report_id_of(decision)
@@ -523,12 +527,14 @@ async def apply_decision(
     control: TriageControlStore,
     renderer_ok: bool,
     now: datetime,
+    suspended: bool = False,
 ) -> Applied:
     """Apply *decision*, made on *epoch* as read, through β's CAS methods and the control store.
 
     A cut is persisted once and never slides. PROMOTE transitions by CAS on
-    *epoch*'s version with the decision's frozen report, unless a stop stands
-    or *renderer_ok* is False (a hold). STOP latches the flag, keeps the
+    *epoch*'s version with the decision's frozen report, unless a stop stands,
+    *suspended* (``triage_rollout.suspend_overrides``) is on, or *renderer_ok*
+    is False (a hold). STOP latches the flag, keeps the
     findings' op ids behind the report, enqueues one alert under
     ``stop:<epoch>:<report>`` and stops the epoch. WAIT, CONTINUE and INERT
     are recorded only. A decision about another epoch or phase raises
@@ -543,7 +549,9 @@ async def apply_decision(
     if decision.cut is not None:
         cut = await control.save_cut(epoch.epoch_id, epoch.version, decision.cut)
     if decision.outcome is GateOutcome.PROMOTE:
-        applied = await _promote(decision, epoch, store, control, renderer_ok=renderer_ok, now=now)
+        applied = await _promote(
+            decision, epoch, store, control, renderer_ok=renderer_ok, suspended=suspended, now=now,
+        )
     elif decision.outcome is GateOutcome.STOP:
         applied = await _stop(decision, epoch, store, control, now=now)
     else:
@@ -573,6 +581,7 @@ async def evaluate_once(
     config: TriageRolloutConfig,
     now: datetime,
     policy: GatePolicy = GATE_POLICY,
+    suspended: bool = False,
 ) -> Applied:
     """Collect, decide with ζ off the loop, then apply: one evaluation of the current epoch at *now*.
 
@@ -580,7 +589,8 @@ async def evaluate_once(
     bound. An evaluation the bound cuts changes nothing and is counted on the
     EVALUATION beat. The renderer witness is read from the RENDERERS beat by
     ``maintenance/triage_rollout_status.py::blocked_renderers``, the rule
-    status uses. With no epoch there is nothing to evaluate or record.
+    status uses. *suspended* holds a PROMOTE, never a STOP. With no epoch
+    there is nothing to evaluate or record.
     """
     epoch = await store.current_epoch()
     if epoch is None:
@@ -599,4 +609,5 @@ async def evaluate_once(
     renderer_ok = not blocked_renderers(renderers, now=now, expiry_seconds=config.heartbeat_expiry_seconds)
     return await apply_decision(
         decision, epoch=epoch, store=store, control=control, renderer_ok=renderer_ok, now=now,
+        suspended=suspended,
     )
