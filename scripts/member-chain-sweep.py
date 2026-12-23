@@ -11,15 +11,20 @@ the record carrying the ruling had the identical single member id.
 
 For each pending level-2 record with members, this script locates every
 member ACROSS THE ARCHIVE (a ruled member is archived by definition) and
-reports members in a terminal status, classified by their resolution TEXT
-(status alone is useless -- both shapes below read `dismissed`):
+reports members in a terminal status, classified from `duplicate_of` on
+the member or on the L2 its `cascade_parent_id` names (status alone is
+useless -- all three shapes below read `dismissed`). The one home of that
+rule is scripts/sitting/gates.py::classify_member:
 
-- RULED        -- substantive ruling text: the L2 is probably ANSWERED.
-                  Recover the ruling from the record the member's
-                  `cascade_parent_id` names rather than re-deriving.
-- DEDUP-MARKER -- "DUPLICATE of esc-X (survivor, stays open)": the
-                  OPPOSITE -- a dedup pass deliberately kept this record
-                  live; the question may be genuinely open.
+- RULED          -- neither record carries `duplicate_of`: the L2 is
+                    probably ANSWERED. Recover the ruling from the record
+                    the member's `cascade_parent_id` names rather than
+                    re-deriving.
+- DEDUP-SURVIVOR -- `duplicate_of` is set: the OPPOSITE -- a dedup pass
+                    deliberately kept this record live; the question may
+                    be genuinely open.
+- UNKNOWN        -- the member's cascade parent is not readable in this
+                    queue, so a ruling cannot be told from a dedup.
 
 REPORT-ONLY, strictly read-only. Never close anything off this output:
 a record can be a deliberately-preserved PIN whose value is its existence
@@ -49,6 +54,7 @@ import glob
 import json
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import _checkout as _checkout
@@ -57,9 +63,10 @@ from shared.project_layout import (
     escalation_queue_dir,
     reconciliation_escalation_queue_dir,
 )
+from sitting import gates
+from sitting.inventory import index_queue, read_escalation
 
-DEDUP_MARKER = 'survivor, stays open'
-TERMINAL_STATUSES = ('resolved', 'dismissed')
+LABELS = {'ruled': 'RULED', 'dedup_survivor': 'DEDUP-SURVIVOR', 'unknown': 'UNKNOWN'}
 
 
 def _load(path: str) -> dict | None:
@@ -69,6 +76,11 @@ def _load(path: str) -> dict | None:
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) else None
+
+
+def _read(index: Mapping[str, Path], esc_id: str):
+    path = index.get(esc_id)
+    return read_escalation(path)[0] if path is not None else None
 
 
 def sweep_queue(queue_dir: str) -> int:
@@ -84,25 +96,19 @@ def sweep_queue(queue_dir: str) -> int:
         ):
             pending.append((path, record))
 
+    index = index_queue(queue_dir)
     findings = 0
     lines: list[str] = []
     for path, record in pending:
         hits: list[str] = []
-        for member in record['members']:
-            candidates = glob.glob(os.path.join(queue_dir, f'{member}.json')) + glob.glob(
-                os.path.join(queue_dir, 'archive', '*', f'{member}.json')
-            )
-            for member_path in candidates:
-                member_record = _load(member_path)
-                if member_record is None or member_record.get('status') not in TERMINAL_STATUSES:
-                    continue
-                resolution = member_record.get('resolution') or ''
-                kind = 'DEDUP-MARKER' if DEDUP_MARKER in resolution else 'RULED'
-                excerpt = ' '.join(resolution.split())[:140]
-                hits.append(
-                    f'     member {member} status={member_record.get("status")}'
-                    f' [{kind}] {excerpt}'
-                )
+        for member_id in record['members']:
+            member = _read(index, member_id)
+            if member is None or member.status not in gates.TERMINAL_STATUSES:
+                continue
+            parent = _read(index, member.cascade_parent_id) if member.cascade_parent_id else None
+            kind = LABELS[gates.classify_member(member, parent)]
+            excerpt = ' '.join((member.resolution or '').split())[:140]
+            hits.append(f'     member {member_id} status={member.status} [{kind}] {excerpt}')
         if hits:
             findings += 1
             lines.append(

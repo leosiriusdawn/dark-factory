@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+import _checkout as _checkout
 from escalation.models import Escalation
 from sitting.inventory import cited_ids
 
