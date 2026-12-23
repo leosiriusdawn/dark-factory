@@ -31,6 +31,7 @@ import {
   projectRow,
   receiptsFor,
   taskCensus,
+  taskProseBody,
   taskRow,
   tasksSnapshotEntry,
   terminalWindowBody,
@@ -945,4 +946,143 @@ test('tab_tasks.jsx::TaskDetail opens on a selected terminal-window row, beyond 
   const sub = container.querySelector('.task-detail .sub');
   assert.ok(sub, 'the detail pane did not open');
   assert.ok(sub.textContent.includes(window.DF_SHELL.taskId(finished.id)), `the pane names the terminal row: "${sub.textContent}"`);
+});
+
+// ── Prose (task 5815): the selected task's description and details, fetched on demand ──
+
+function proseUrl(window, task) {
+  return window.DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse.url(task.id);
+}
+
+// Answers each task's prose url with answers[task.id]: {description, details}
+// for a 200, or a fetch Response. Every other fetch stays pending. Returns
+// every url asked for.
+function answerProse(window, tasks, answers) {
+  allowAsyncAct(window);
+  const { taskProse } = window.DF_DATA_LOADER.ON_DEMAND_KEYS;
+  return stubFetch(window, Object.fromEntries(tasks.filter(task => task.id in answers).map(task => {
+    const answer = answers[task.id];
+    const response = 'ok' in answer
+      ? answer
+      : { ok: true, status: 200, json: async () => taskProseBody(taskProse.key(task.id), answer) };
+    return [taskProse.url(task.id), response];
+  })));
+}
+
+const proseAsks = (window, asked, task) => asked.filter(url => url === proseUrl(window, task)).length;
+
+// The detail pane's section labels and the .desc each heads.
+function proseSections(container) {
+  const detail = container.querySelector('.task-detail');
+  assert.ok(detail, 'the detail pane is not open');
+  return [...detail.querySelectorAll('.section-lbl')]
+    .filter(label => label.nextElementSibling?.classList.contains('desc'))
+    .map(label => ({ label: label.textContent, desc: label.nextElementSibling }));
+}
+
+const PROSE_TASKS = [
+  taskRow({ id: '1', project: P, title: 'with details' }),
+  taskRow({ id: '2', project: P, title: 'without details' }),
+];
+
+test('tab_tasks.jsx::TaskDetail draws the fetched description and details through MarkdownText', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  window.marked.parse = text => `<em>${text}</em>`;
+  seedTasks(window, { [P]: PROSE_TASKS });
+  answerProse(window, PROSE_TASKS, {
+    1: { description: 'the description', details: 'the details' },
+    2: { description: 'only a description', details: '' },
+  });
+  const { container } = mountTasks(harness);
+
+  click(window, graphNode(container, PROSE_TASKS[0]));
+  await settle(window);
+  assert.deepEqual(proseSections(container).map(({ label, desc }) => [label, desc.innerHTML]), [
+    ['Description', '<em>the description</em>'],
+    ['Details', '<em>the details</em>'],
+  ]);
+
+  click(window, graphNode(container, PROSE_TASKS[1]));
+  await settle(window);
+  assert.deepEqual(proseSections(container).map(({ label, desc }) => [label, desc.innerHTML]), [
+    ['Description', '<em>only a description</em>'],
+  ], 'empty details draw no Details section');
+});
+
+test('tab_tasks.jsx::TaskDetail requests the prose once per selection', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  seedTasks(window, { [P]: PROSE_TASKS });
+  const asked = answerProse(window, PROSE_TASKS, {
+    1: { description: 'one', details: '' },
+    2: { description: 'two', details: '' },
+  });
+  const handle = mountTasks(harness);
+
+  click(window, graphNode(handle.container, PROSE_TASKS[0]));
+  await settle(window);
+  assert.equal(proseAsks(window, asked, PROSE_TASKS[0]), 1, 'opening the pane requests its prose');
+
+  handle.rerender(TAB_PROPS);
+  seedTasks(window, { [P]: PROSE_TASKS });
+  handle.rerender(TAB_PROPS);
+  await settle(window);
+  assert.equal(proseAsks(window, asked, PROSE_TASKS[0]), 1, 'a re-render and a poll request nothing more');
+
+  click(window, graphNode(handle.container, PROSE_TASKS[1]));
+  await settle(window);
+  assert.equal(proseAsks(window, asked, PROSE_TASKS[1]), 1, 'a new selection requests its own prose once');
+  assert.equal(proseAsks(window, asked, PROSE_TASKS[0]), 1);
+});
+
+test('tab_tasks.jsx::TaskDetail says the prose is loading, then that it failed, each distinct from the answer', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const tasks = [
+    taskRow({ id: '1', project: P, title: 'pending' }),
+    taskRow({ id: '2', project: P, title: 'answered' }),
+    taskRow({ id: '3', project: P, title: 'failing' }),
+  ];
+  seedTasks(window, { [P]: tasks });
+  answerProse(window, tasks, {
+    2: { description: 'the answer', details: '' },
+    3: { ok: false, status: 500, json: async () => ({}) },
+  });
+  const { container } = mountTasks(harness);
+  const descriptionText = () => {
+    const sections = proseSections(container).filter(({ label }) => label === 'Description');
+    assert.equal(sections.length, 1, 'the pane draws one Description section');
+    return sections[0].desc.textContent;
+  };
+
+  click(window, graphNode(container, tasks[0]));
+  await settle(window);
+  const loading = descriptionText();
+  click(window, graphNode(container, tasks[1]));
+  await settle(window);
+  const answered = descriptionText();
+  click(window, graphNode(container, tasks[2]));
+  await settle(window);
+  const failed = descriptionText();
+
+  assert.equal(answered, 'the answer');
+  assert.notEqual(loading, answered, 'a pending request must not read as an answer');
+  assert.notEqual(failed, answered, 'a failed request must not read as an answer');
+  assert.notEqual(failed, loading, 'a failed request must not read as still loading');
+});
+
+test("tab_tasks.jsx::TaskDetail ignores a row's own description and shows only the fetched one", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const task = taskRow({ id: '1', project: P, title: 'carries prose', description: 'the row carried this' });
+  seedTasks(window, { [P]: [task] });
+  answerProse(window, [task], { 1: { description: 'the fetched description', details: '' } });
+  const { container } = mountTasks(harness);
+  click(window, graphNode(container, task));
+  await settle(window);
+
+  const detail = container.querySelector('.task-detail');
+  assert.ok(detail.textContent.includes('the fetched description'));
+  assert.ok(!detail.textContent.includes('the row carried this'), "the row's own description reached the pane");
 });
