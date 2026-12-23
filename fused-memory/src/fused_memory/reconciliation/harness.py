@@ -9,13 +9,13 @@ import logging
 import os
 import socket
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
 from shared.cli_invoke import AllAccountsCappedException
@@ -100,11 +100,18 @@ from fused_memory.reconciliation.queue_health import summarize_graphiti_queue_he
 from fused_memory.reconciliation.reserve_step_aside import ReserveStepAside, StepAsideSite
 from fused_memory.reconciliation.run_context import (
     RECON_INTEGRITY_ISSUE_CATEGORY,
+    EscalationEndpoint,
     EventIntake,
+    PipelineInputs,
+    ReconReportEndpoint,
     RunContext,
     RunPreparation,
     RunRequest,
     RunTail,
+    Stage1Inputs,
+    Stage2Inputs,
+    Stage3Inputs,
+    StageCollaborators,
     TierConfig,
     TreeSnapshot,
 )
@@ -603,6 +610,10 @@ class UnknownProjectError(ValueError):
     """
 
 
+def _listed(findings: Sequence[dict] | None) -> list[dict] | None:
+    return None if findings is None else list(findings)
+
+
 @dataclasses.dataclass(frozen=True)
 class _PipelinePrologue:
     """What :meth:`ReconciliationHarness._read_run_prologue` read before a
@@ -832,21 +843,45 @@ def build_reconciliation_usage_gate(
     return gate
 
 
+class StageFactory(Protocol):
+    """Builds one run's stages from its collaborators, scope and inputs (C2 of the S12 PRD)."""
+
+    def __call__(
+        self, collaborators: StageCollaborators, scope: ProjectScope, inputs: PipelineInputs,
+    ) -> Sequence[BaseStage]: ...
+
+
+def build_pipeline_stages(
+    collaborators: StageCollaborators, scope: ProjectScope, inputs: PipelineInputs,
+) -> Sequence[BaseStage]:
+    """The production stage factory: Stage 1, Stage 2 and Stage 3, fresh for one run."""
+    common: dict[str, Any] = {
+        'usage_gate': collaborators.usage_gate,
+        'scope': scope,
+        'known_projects': dict(collaborators.known_projects),
+        'recon_report_port': collaborators.recon_report.port,
+        'recon_report_state': collaborators.recon_report.state,
+        'cost_store': collaborators.cost_store,
+    }
+    shared = (collaborators.memory, collaborators.tasks, collaborators.journal, collaborators.config)
+    return (
+        MemoryConsolidator(
+            StageId.memory_consolidator, *shared,
+            degenerate_lock_busy_streaks=collaborators.degenerate_lock_busy_streaks, **common,
+        ),
+        TaskKnowledgeSync(StageId.task_knowledge_sync, *shared, **common),
+        IntegrityCheck(StageId.integrity_check, *shared, **common),
+    )
+
+
 class ReconciliationHarness:
     """Orchestrates the three-stage reconciliation pipeline."""
 
-    # Declared, never assigned in __init__: production builds a fresh list per
-    # cycle via _make_stages(scope) (task 2146 β, decision 5). Tests assign this
-    # as a convenience instance attribute (harness.stages = harness._make_stages(scope))
-    # to keep their harness.stages[N] access pattern — this annotation is what lets
-    # pyright resolve that access.
-    #
-    # Known trade-off (task 2146 review follow-up): this couples dozens of test
-    # call sites to the private _make_stages signature via monkeypatching. A
-    # dedicated test factory/fixture (e.g. make_pinned_harness) that builds and
-    # pins stages would centralize that contract instead — deferred, since
-    # migrating those call sites spans files/ownership beyond a focused amendment.
-    stages: list[Any]
+    # Declared, never assigned in __init__: production builds each run's stages
+    # through the injected stage factory. Tests assign their pinned stage factory
+    # here to keep their harness.stages[N] access pattern; this annotation is what
+    # lets pyright resolve that access.
+    stages: Sequence[Any]
 
     def __init__(
         self,
@@ -865,8 +900,10 @@ class ReconciliationHarness:
         usage_gate: UsageGate | None = None,
         cost_store: CostStore | None = None,
         active_runs: ActiveRunRegistry | None = None,
+        stage_factory: StageFactory = build_pipeline_stages,
     ):
         self.memory = memory_service
+        self._stage_factory = stage_factory
         # systemd-held listening socket for the escalation port, so it stays
         # bound across fused-memory restarts; None means bind it ourselves.
         self._escalation_listener = escalation_listener
@@ -1318,36 +1355,75 @@ class ReconciliationHarness:
         """True when draining and all project loops have completed."""
         return self._draining and self._no_active_loops()
 
-    def _make_stages(self, scope: ProjectScope) -> list:
-        """Create a fresh set of stage instances for one reconciliation cycle."""
-        stage1 = MemoryConsolidator(
-            StageId.memory_consolidator, self.memory, self.taskmaster, self.journal,
-            self.config, usage_gate=self.usage_gate,
-            scope=scope, known_projects=self._known_projects,
-            recon_report_port=self._recon_report_port,
-            recon_report_state=self._recon_report_state,
-            cost_store=self._cost_store,
-            degenerate_lock_busy_streaks=self._degenerate_lock_busy_streaks,
-        )
-        stage2 = TaskKnowledgeSync(
-            StageId.task_knowledge_sync, self.memory, self.taskmaster, self.journal,
-            self.config, usage_gate=self.usage_gate,
-            scope=scope, known_projects=self._known_projects,
-            recon_report_port=self._recon_report_port,
-            recon_report_state=self._recon_report_state,
-            cost_store=self._cost_store,
-        )
-        stage3 = IntegrityCheck(
-            StageId.integrity_check, self.memory, self.taskmaster, self.journal,
-            self.config, usage_gate=self.usage_gate,
-            scope=scope, known_projects=self._known_projects,
-            recon_report_port=self._recon_report_port,
-            recon_report_state=self._recon_report_state,
-            cost_store=self._cost_store,
-        )
-        stages = [stage1, stage2, stage3]
+    def _make_stages(self, scope: ProjectScope, inputs: PipelineInputs) -> Sequence[BaseStage]:
+        """Build one run's stages through the stage factory."""
+        stages = self._stage_factory(self._stage_collaborators(), scope, inputs)
         self._propagate_escalation_queue(stages)
         return stages
+
+    def _stage_collaborators(self) -> StageCollaborators:
+        """A snapshot of what this harness hands each stage of one run."""
+        return StageCollaborators(
+            memory=self.memory,
+            tasks=self.taskmaster,
+            journal=self.journal,
+            config=self.config,
+            usage_gate=self.usage_gate,
+            cost_store=self._cost_store,
+            known_projects=MappingProxyType(dict(self._known_projects)),
+            recon_report=ReconReportEndpoint(self._recon_report_port, self._recon_report_state),
+            escalation=(
+                None if self._escalation_queue is None
+                else EscalationEndpoint(self._escalation_queue, self._escalation_url or None)
+            ),
+            degenerate_lock_busy_streaks=self._degenerate_lock_busy_streaks,
+        )
+
+    @staticmethod
+    def _stage_inputs(
+        request: RunRequest,
+        prologue: _PipelinePrologue | _RemediationPrologue,
+        overreach_flags: OverreachFlagPage | None,
+    ) -> PipelineInputs:
+        """Each stage's inputs for *request*: what its run read before the first stage."""
+        tier = request.tier
+        snapshot = prologue.tree
+        tree, read_at = snapshot.tree, snapshot.read_at
+        match prologue:
+            case _PipelinePrologue():
+                stage1 = Stage1Inputs(
+                    episode_limit=tier.episode_limit,
+                    memory_limit=tier.memory_limit,
+                    prior_s3_findings=prologue.prior_s3_findings,
+                    assembled_payload=request.assembled_payload,
+                    filtered_task_tree=tree,
+                    filtered_task_tree_fetched_at=read_at,
+                    task_count_verification=prologue.task_count_verification,
+                    graphiti_queue_health=prologue.graphiti_queue_health,
+                    index_health=prologue.index_health,
+                    status_correction_reconciliation=prologue.status_correction_reconciliation,
+                    overreach_flags=overreach_flags,
+                )
+            case _RemediationPrologue():
+                stage1 = Stage1Inputs(
+                    episode_limit=tier.episode_limit,
+                    memory_limit=tier.memory_limit,
+                    remediation_findings=prologue.findings,
+                    filtered_task_tree=tree,
+                    filtered_task_tree_fetched_at=read_at,
+                    overreach_flags=overreach_flags,
+                )
+        remediation_mode = request.kind.policy.remediation_mode
+        return PipelineInputs(
+            stage1=stage1,
+            stage2=Stage2Inputs(
+                filtered_task_tree=tree,
+                filtered_task_tree_fetched_at=read_at,
+                remediation_mode=remediation_mode,
+            ),
+            # A remediation pass's Stage 3 does not do the task-dump spot-check (task 1661).
+            stage3=Stage3Inputs(filtered_task_tree=None if remediation_mode else tree),
+        )
 
     def _propagate_escalation_queue(self, stages: Iterable[Any]) -> None:
         """Apply harness's escalation URL and queue to each stage in *stages*.
@@ -1391,7 +1467,7 @@ class ReconciliationHarness:
     ) -> None:
         """Apply tier limits and mode-specific attributes to MemoryConsolidator.
 
-        Called by :meth:`_wire_consolidator` for every run kind, so the kinds
+        Called by :meth:`_wire_stage` for every run kind, so the kinds
         cannot diverge in attribute configuration.
 
         Note: filtered_task_tree and filtered_task_tree_fetched_at here apply
@@ -3731,7 +3807,6 @@ class ReconciliationHarness:
         )
 
         current_stage_name: StageId | None = None
-        stage_1_overreach_flags: OverreachFlagPage | None = None
         cycle_start_time: datetime | None = None
         with self._activity_for(request, run) as _active:
             try:
@@ -3763,7 +3838,12 @@ class ReconciliationHarness:
                 snapshot = prepared.tree
 
                 cycle_start_time = datetime.now(UTC)
-                stages = self._make_stages(scope)
+                overreach_flags = (
+                    await fetch_overreach_flags(self.memory.overreach_shadow, scope.project_id)
+                    if policy.shows_overreach_flags else None
+                )
+                inputs = self._stage_inputs(request, prepared, overreach_flags)
+                stages = self._make_stages(scope, inputs)
                 context = RunContext(
                     run_id=run_id,
                     kind=request.kind,
@@ -3822,11 +3902,7 @@ class ReconciliationHarness:
                             cycle_start_time,
                         )
 
-                    shown = await self._wire_stage(
-                        stage, request, prepared, scope=scope, cycle_fence=cycle_start_time,
-                    )
-                    if shown is not None:
-                        stage_1_overreach_flags = shown
+                    self._wire_stage(stage, request, inputs, cycle_fence=cycle_start_time)
 
                     report = await stage.run(
                         events, watermark, reports, context.for_stage(stage.stage_id),
@@ -3853,7 +3929,7 @@ class ReconciliationHarness:
             else:
                 # Durably completed: the handlers above can no longer relabel it.
                 await acknowledge_overreach_flags(
-                    self.memory.overreach_shadow, stage_1_overreach_flags,
+                    self.memory.overreach_shadow, inputs.stage1.overreach_flags,
                 )
                 await self._finish_durably_completed_cycle(
                     request, run, scope=scope, tree=snapshot,
@@ -3915,79 +3991,40 @@ class ReconciliationHarness:
             case RunPreparation.scope_freshness:
                 return await self._read_remediation_prologue(request, run, scope)
 
-    async def _wire_stage(
+    def _wire_stage(
         self,
         stage: BaseStage,
         request: RunRequest,
-        prologue: _PipelinePrologue | _RemediationPrologue,
+        inputs: PipelineInputs,
         *,
-        scope: ProjectScope,
         cycle_fence: datetime,
-    ) -> OverreachFlagPage | None:
-        """Hand *stage* what its run read before it; return the overreach page
-        Stage 1 was shown, which the run acknowledges once durably completed."""
-        policy = request.kind.policy
-        snapshot = prologue.tree
+    ) -> None:
+        """Hand *stage* its slot of *inputs* and the run's cycle fence."""
         if isinstance(stage, MemoryConsolidator):
-            return await self._wire_consolidator(
-                stage, request, prologue, scope=scope, cycle_fence=cycle_fence,
+            stage1 = inputs.stage1
+            self._configure_consolidator(
+                stage, request.tier,
+                prior_s3_findings=_listed(stage1.prior_s3_findings),
+                cycle_fence_time=cycle_fence,
+                assembled_payload=stage1.assembled_payload,
+                remediation_findings=_listed(stage1.remediation_findings),
+                filtered_task_tree=stage1.filtered_task_tree,
+                filtered_task_tree_fetched_at=stage1.filtered_task_tree_fetched_at,
+                task_count_verification=stage1.task_count_verification,
+                graphiti_queue_health=stage1.graphiti_queue_health,
+                index_health=stage1.index_health,
+                status_correction_reconciliation=stage1.status_correction_reconciliation,
+                overreach_flags=stage1.overreach_flags,
             )
-        if isinstance(stage, TaskKnowledgeSync):
-            # The harness-fetched tree, through the symmetric helper (task 455).
+        elif isinstance(stage, TaskKnowledgeSync):
             self._configure_task_sync(
                 stage,
-                filtered_task_tree=snapshot.tree,
-                filtered_task_tree_fetched_at=snapshot.read_at,
-                remediation_mode=policy.remediation_mode,
+                filtered_task_tree=inputs.stage2.filtered_task_tree,
+                filtered_task_tree_fetched_at=inputs.stage2.filtered_task_tree_fetched_at,
+                remediation_mode=inputs.stage2.remediation_mode,
             )
-        elif isinstance(stage, IntegrityCheck) and not policy.remediation_mode:
-            # The tree for the task-dump spot-check (task 1661), which a
-            # remediation pass's Stage 3 does not do.
-            stage.filtered_task_tree = snapshot.tree
-        return None
-
-    async def _wire_consolidator(
-        self,
-        stage: MemoryConsolidator,
-        request: RunRequest,
-        prologue: _PipelinePrologue | _RemediationPrologue,
-        *,
-        scope: ProjectScope,
-        cycle_fence: datetime,
-    ) -> OverreachFlagPage | None:
-        """Apply tier limits, cycle fence, task tree and *prologue*'s reads to
-        Stage 1, with the overreach page its kind's policy row shows it; return
-        that page."""
-        overreach_flags = (
-            await fetch_overreach_flags(self.memory.overreach_shadow, scope.project_id)
-            if request.kind.policy.shows_overreach_flags else None
-        )
-        snapshot = prologue.tree
-        match prologue:
-            case _PipelinePrologue():
-                self._configure_consolidator(
-                    stage, request.tier,
-                    prior_s3_findings=prologue.prior_s3_findings,
-                    cycle_fence_time=cycle_fence,
-                    assembled_payload=request.assembled_payload,
-                    filtered_task_tree=snapshot.tree,
-                    filtered_task_tree_fetched_at=snapshot.read_at,
-                    task_count_verification=prologue.task_count_verification,
-                    graphiti_queue_health=prologue.graphiti_queue_health,
-                    index_health=prologue.index_health,
-                    status_correction_reconciliation=prologue.status_correction_reconciliation,
-                    overreach_flags=overreach_flags,
-                )
-            case _RemediationPrologue():
-                self._configure_consolidator(
-                    stage, request.tier,
-                    cycle_fence_time=cycle_fence,
-                    remediation_findings=prologue.findings,
-                    filtered_task_tree=snapshot.tree,
-                    filtered_task_tree_fetched_at=snapshot.read_at,
-                    overreach_flags=overreach_flags,
-                )
-        return overreach_flags
+        elif isinstance(stage, IntegrityCheck):
+            stage.filtered_task_tree = inputs.stage3.filtered_task_tree
 
     async def _advance_watermark(self, run: ReconciliationRun, watermark: Watermark) -> None:
         """Move *run*'s project watermark past the run, which processed its events."""

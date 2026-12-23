@@ -373,7 +373,7 @@ class StageCollaborators:
     """Everything a stage talks to, handed over at construction and never replaced (C2)."""
 
     memory: MemoryService
-    tasks: TaskBackendProtocol
+    tasks: TaskBackendProtocol | None
     journal: ReconciliationJournal
     config: ReconciliationConfig
     usage_gate: UsageGate | None

@@ -17,6 +17,7 @@ from fused_memory.models.reconciliation import (
     RunType,
     StageAgentOutcome,
     StageId,
+    StageReport,
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
@@ -25,8 +26,14 @@ from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.harness_fixtures import make_harness, open_journal
-from reconciliation.stage_builders import build_stage, run_stage
+from reconciliation.harness_fixtures import (
+    make_harness,
+    make_harness_config,
+    open_harness,
+    open_journal,
+    stub_stage_runs,
+)
+from reconciliation.stage_builders import PinnedStages, build_stage, run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -352,41 +359,44 @@ class TestAgentOutcomeStamped:
 class TestHarnessForwardsReconState:
     """ReconciliationHarness must accept recon_report_state and forward it to all stages."""
 
-    def _make_harness(self, state):
-        from fused_memory.config.schema import FusedMemoryConfig
+    @staticmethod
+    async def _built_stages(tmp_path, monkeypatch, state):
+        """The stages a real full cycle builds for a harness given *state*."""
 
-        harness = make_harness(
-            journal=AsyncMock(),
-            event_buffer=MagicMock(),
-            memory_service=AsyncMock(),
-            taskmaster=None,
-            config=FusedMemoryConfig(),
+        async def fake_run(self, events, watermark, prior_reports, run) -> StageReport:
+            now = datetime.now(UTC)
+            return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
+
+        stub_stage_runs(monkeypatch, fake_run)
+        stages = PinnedStages()
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
+        async with open_harness(
+            tmp_path,
+            taskmaster=taskmaster,
+            config=make_harness_config(judge_enabled=False),
+            known_projects={'test_project': '/tmp/test'},
             recon_report_state=state,
-        )
-        # Task 2146 β: the harness no longer pre-builds a long-lived `self.stages`
-        # list at construction — every cycle builds fresh stages via
-        # `_make_stages(scope)`. Build one here and stash it so this fixture's
-        # callers keep their `harness.stages[N]` access pattern.
-        harness.stages = harness._make_stages(
-            ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test'))
-        )
-        return harness
+            stage_factory=stages,
+        ) as harness:
+            await harness.run_full_cycle('test_project', 'test-trigger')
+        return stages.builds[0].stages
 
-    def test_stages_receive_recon_report_state(self):
+    @pytest.mark.asyncio
+    async def test_stages_receive_recon_report_state(self, tmp_path, monkeypatch):
         """All three stages get _recon_report_state set to the injected state object."""
         state = _FakeReconState()
-        harness = self._make_harness(state)
-        for stage in harness.stages:
+        for stage in await self._built_stages(tmp_path, monkeypatch, state):
             assert stage._recon_report_state is state, (
                 f'Stage {stage.stage_id} must have _recon_report_state set'
             )
 
-    def test_stages_receive_recon_report_port_from_config(self):
+    @pytest.mark.asyncio
+    async def test_stages_receive_recon_report_port_from_config(self, tmp_path, monkeypatch):
         """All three stages get _recon_report_port from config.server.recon_report_port."""
         state = _FakeReconState()
-        harness = self._make_harness(state)
         # Default ServerConfig has recon_report_port=8003
-        for stage in harness.stages:
+        for stage in await self._built_stages(tmp_path, monkeypatch, state):
             assert stage._recon_report_port == 8003, (
                 f'Stage {stage.stage_id} must have _recon_report_port=8003 from config'
             )

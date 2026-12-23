@@ -5,17 +5,24 @@ Why one place: plans/review-all-s12-reconciliation-run-lifecycle-and-stage-inter
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import MappingProxyType
-from typing import Any, TypeVar
+from types import CoroutineType, MappingProxyType
+from typing import Any, Protocol, TypeVar, overload
 from unittest.mock import AsyncMock
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import ReconciliationEvent, StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
-from fused_memory.reconciliation.run_context import PayloadResult, RunContext, RunKind
+from fused_memory.reconciliation.harness import build_pipeline_stages
+from fused_memory.reconciliation.run_context import (
+    PayloadResult,
+    PipelineInputs,
+    RunContext,
+    RunKind,
+    StageCollaborators,
+)
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -23,7 +30,10 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledge
 
 __all__ = [
     'PIPELINE_STAGES',
+    'PinnedStages',
     'PipelineStage',
+    'StageBuild',
+    'StageSlot',
     'assemble',
     'assemble_result',
     'build_stage',
@@ -241,3 +251,75 @@ async def assemble(
 ) -> str:
     """Assemble *stage*'s payload text; *run_id* and *run* as for :func:`assemble_result`."""
     return (await assemble_result(stage, events, watermark, prior_reports, run_id=run_id, run=run)).text
+
+
+class StageRun(Protocol):
+    """A run double: BaseStage.run's call shape, without the stage."""
+
+    def __call__(
+        self,
+        events: list[ReconciliationEvent],
+        watermark: Watermark,
+        prior_reports: list[StageReport],
+        run: RunContext,
+    ) -> CoroutineType[Any, Any, StageReport]: ...
+
+
+@dataclass(eq=False)
+class StageSlot:
+    """One pipeline position of a :class:`PinnedStages`: its run double, and the stage the latest build put here."""
+
+    stage_id: StageId
+    run: StageRun | None = None
+    built: BaseStage | None = None
+
+
+@dataclass(frozen=True)
+class StageBuild:
+    """One call of a :class:`PinnedStages` factory: what the harness handed it, and the stages it returned."""
+
+    collaborators: StageCollaborators
+    scope: ProjectScope
+    inputs: PipelineInputs
+    stages: tuple[BaseStage, ...]
+
+
+class PinnedStages(Sequence[StageSlot]):
+    """A harness ``stage_factory`` that builds each run's real stages and installs each slot's run double.
+
+    A double set on a slot applies to every run the harness drives (a full run
+    and its remediation pass alike); a slot with no double keeps the stage's own run.
+    """
+
+    def __init__(self) -> None:
+        self._slots = tuple(
+            StageSlot(stage_id)
+            for stage_id in (StageId.memory_consolidator, StageId.task_knowledge_sync, StageId.integrity_check)
+        )
+        self.builds: list[StageBuild] = []
+
+    @overload
+    def __getitem__(self, index: int) -> StageSlot: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[StageSlot]: ...
+
+    def __getitem__(self, index: int | slice) -> StageSlot | Sequence[StageSlot]:
+        return self._slots[index]
+
+    def __len__(self) -> int:
+        return len(self._slots)
+
+    def __iter__(self) -> Iterator[StageSlot]:
+        return iter(self._slots)
+
+    def __call__(
+        self, collaborators: StageCollaborators, scope: ProjectScope, inputs: PipelineInputs,
+    ) -> Sequence[BaseStage]:
+        stages = tuple(build_pipeline_stages(collaborators, scope, inputs))
+        for slot, stage in zip(self._slots, stages, strict=True):
+            slot.built = stage
+            if slot.run is not None:
+                stage.run = slot.run
+        self.builds.append(StageBuild(collaborators, scope, inputs, stages))
+        return stages

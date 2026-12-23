@@ -88,6 +88,7 @@ from fused_memory.services.live_workflow_detector import WorkflowLiveness
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 from reconciliation.harness_fixtures import make_harness, make_harness_config
 from reconciliation.stage_builders import (
+    PinnedStages,
     assemble,
     assemble_result,
     build_stage,
@@ -467,7 +468,7 @@ class TestWriteStage1CycleSummaryHelper:
 # ---------------------------------------------------------------------------
 
 
-def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc'):
+def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc', **harness_kwargs):
     """Build a minimal ReconciliationHarness wired to a real EscalationQueue.
 
     Uses mocked memory/journal/event_buffer so _escalate can be exercised
@@ -485,6 +486,7 @@ def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc'):
         config=make_harness_config(judge_enabled=False),
         known_projects={},
         escalation_queue=EscalationQueue(queue_dir),
+        **harness_kwargs,
     )
     return harness, queue_dir
 
@@ -912,7 +914,8 @@ class TestReconEscalationDedup:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.run_context import RunRequest, TierConfig, TreeSnapshot
 
-        harness, queue_dir = _make_dedup_harness(tmp_path)
+        stages = PinnedStages()
+        harness, queue_dir = _make_dedup_harness(tmp_path, stage_factory=stages)
         # Override journal with AsyncMock so start_run/complete_run/etc. are awaitable
         harness.journal = AM()
         harness.journal.get_watermark = AM(return_value=None)
@@ -928,9 +931,7 @@ class TestReconEscalationDedup:
         }
         now = datetime.now(UTC)
 
-        # Use real stage instances (to pass the drive's isinstance wiring checks)
-        # with their run() methods patched to return quickly.
-        stages = harness._make_stages(make_scope('test_project', '/tmp/x'))
+        # Real stages are built for the run, with these run doubles installed.
         stages[0].run = AM(return_value=StageReport(
             stage=StageId.memory_consolidator, started_at=now, completed_at=now,
         ))
@@ -941,7 +942,6 @@ class TestReconEscalationDedup:
             stage=StageId.integrity_check, started_at=now, completed_at=now,
             items_flagged=[residue_finding],
         ))
-        harness._make_stages = lambda scope: stages
 
         # Mock _finding_persistence_count to return the threshold value (4) so
         # the escalation gate fires without needing a real journal history.

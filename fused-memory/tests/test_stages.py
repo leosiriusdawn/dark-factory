@@ -113,7 +113,13 @@ from fused_memory.reconciliation.prompts import (
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-from fused_memory.reconciliation.run_context import PayloadResult
+from fused_memory.reconciliation.run_context import (
+    PayloadResult,
+    PipelineInputs,
+    Stage1Inputs,
+    Stage2Inputs,
+    Stage3Inputs,
+)
 from fused_memory.reconciliation.stage_report_format import (
     FLAGGED_ITEMS_CHAR_BUDGET,
     format_flagged_items,
@@ -13241,6 +13247,9 @@ def _minimal_harness(*, escalation_queue=None):
     )
 
 
+_EMPTY_INPUTS = PipelineInputs(stage1=Stage1Inputs(), stage2=Stage2Inputs(), stage3=Stage3Inputs())
+
+
 class TestHarnessWiresEscalationQueueOntoStages:
     """ReconciliationHarness._make_stages wires _escalation_queue onto each stage."""
 
@@ -13249,7 +13258,7 @@ class TestHarnessWiresEscalationQueueOntoStages:
         fake_queue = MagicMock()
         harness = _minimal_harness(escalation_queue=fake_queue)
 
-        stages = harness._make_stages(_scope('test_project', '/tmp/test'))
+        stages = harness._make_stages(_scope('test_project', '/tmp/test'), _EMPTY_INPUTS)
 
         for stage in stages:
             assert stage._escalation_queue is fake_queue, (
@@ -13260,7 +13269,7 @@ class TestHarnessWiresEscalationQueueOntoStages:
         """When the harness has no queue, stages are left with _escalation_queue=None."""
         harness = _minimal_harness()
 
-        stages = harness._make_stages(_scope('test_project', '/tmp/test'))
+        stages = harness._make_stages(_scope('test_project', '/tmp/test'), _EMPTY_INPUTS)
 
         for stage in stages:
             assert stage._escalation_queue is None

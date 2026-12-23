@@ -31,7 +31,15 @@ from fused_memory.reconciliation.run_context import (
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.task_filter import FilteredTaskTree, cross_verify_task_counts
 from fused_memory.services.overreach_shadow import OverreachFlagPage
-from reconciliation.harness_fixtures import make_reconciliation_config, open_harness, stub_stage_runs
+from reconciliation.harness_fixtures import (
+    make_memory_service,
+    make_reconciliation_config,
+    open_harness,
+    stub_stage_runs,
+)
+
+# The remediation pass reads git (the live-workflow gate), which is medium.
+pytestmark = pytest.mark.medium
 
 PROJECT = 'proj'
 PROJECT_ROOT = '/tmp/test-project'
@@ -210,8 +218,9 @@ async def _full_then_remediation(tmp_path, monkeypatch) -> tuple[_RecordingFacto
     _stub_runs(monkeypatch, flag_in_full_runs=True)
     factory = _RecordingFactory()
     shadow = _OneShadowPage()
-    async with open_harness(tmp_path, **_harness_kwargs(factory)) as harness:
-        harness.memory.overreach_shadow = shadow
+    memory = make_memory_service()
+    memory.overreach_shadow = shadow
+    async with open_harness(tmp_path, **_harness_kwargs(factory, memory_service=memory)) as harness:
         with _seed_prologue(harness):
             await harness.run_full_cycle(PROJECT, 'test-trigger', tier=TIER)
     assert len(factory.builds) == 2
@@ -236,7 +245,7 @@ async def test_a_full_runs_inputs_carry_what_its_prologue_read(tmp_path, monkeyp
 
     tree = stage1.filtered_task_tree
     assert isinstance(tree, FilteredTaskTree)
-    assert [task['id'] for task in tree.tasks] == [1]
+    assert [task['id'] for task in tree.active_tasks] == [1]
     assert stage1.task_count_verification == cross_verify_task_counts(tree, STATUSES)
     read_at = stage1.filtered_task_tree_fetched_at
     assert read_at is not None and before <= read_at <= datetime.now(UTC)

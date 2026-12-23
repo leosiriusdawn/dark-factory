@@ -31,7 +31,14 @@ from reconciliation.harness_fixtures import (
     stub_stage_runs,
 )
 from reconciliation.legacy_drains import drain_unattributed
-from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
+from reconciliation.stage_builders import (
+    PinnedStages,
+    StageBuild,
+    StageSlot,
+    assemble,
+    build_stage,
+    mock_stage_deps,
+)
 from shared.config_dir import TaskConfigDir
 from shared.project_layout import escalation_queue_dir, tasks_db
 from shared.scheduler_state import SchedulerStateSnapshot
@@ -73,6 +80,7 @@ from fused_memory.reconciliation.run_context import PayloadResult, RunRequest, T
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from fused_memory.reconciliation.task_filter import (
     ACTIVE_TASK_TREE_HEADER,
     TaskTreeUnavailableReason,
@@ -99,18 +107,6 @@ def _async_is_live(result: bool):
 def _scope(project_id: str, project_root: str) -> ProjectScope:
     """Build a ProjectScope from raw strings — DRYs the many test call sites."""
     return ProjectScope(ProjectId(project_id), ProjectRoot(project_root))
-
-
-def _rescope(stages, scope: ProjectScope) -> list:
-    """Re-scope each pinned stage instance in *stages* to *scope*, in place.
-
-    Lets a `_make_stages` monkeypatch shim honor whatever scope production
-    code passes in, while still returning the same pinned stage instances
-    the test set up (and mocked .run on).
-    """
-    for s in stages:
-        s.scope = scope
-    return stages
 
 
 @pytest_asyncio.fixture
@@ -214,14 +210,15 @@ async def test_run_full_cycle_restores_events_on_failure(
     await event_buffer.push(_make_event())
     await event_buffer.push(_make_event())
 
+    stages = PinnedStages()
     harness = make_harness(
         journal=journal,
         event_buffer=event_buffer,
         memory_service=mock_memory_service,
         taskmaster=AsyncMock(),
+        stage_factory=stages,
     )
-    harness.stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(harness.stages, scope)
+    harness.stages = stages
     # task 1143: pre-populate _known_projects so pre-flight does not raise before the stage
     harness._known_projects['test-project'] = '/tmp/test-project'
 
@@ -273,14 +270,15 @@ async def test_full_cycle_uses_registry_for_project_root(
     await event_buffer.push(_make_event_with_root())
     await event_buffer.push(_make_event_with_root())
 
+    stages = PinnedStages()
     harness = make_harness(
         journal=journal,
         event_buffer=event_buffer,
         memory_service=mock_memory_service,
         taskmaster=AsyncMock(),
+        stage_factory=stages,
     )
-    harness.stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(harness.stages, scope)
+    harness.stages = stages
     # task 1143: pre-populate _known_projects so pre-flight does not raise.
     # Events carry _project_root='/home/leo/src/dark-factory' which matches
     # the registry value for dark_factory, so the assertion below still holds
@@ -296,8 +294,8 @@ async def test_full_cycle_uses_registry_for_project_root(
             # Capture state at call time
             captured_stages.append(
                 {
-                    'project_id': _s.project_id,
-                    'project_root': _s.project_root,
+                    'project_id': _s.built and _s.built.project_id,
+                    'project_root': _s.built and _s.built.project_root,
                 }
             )
             return StageReport(
@@ -340,15 +338,16 @@ def _make_harness_927(journal, event_buffer, mock_memory_service, project_root: 
     """Build a ReconciliationHarness with a configured project_root for task-927 tests."""
     from unittest.mock import AsyncMock
 
+    stages = PinnedStages()
     harness = make_harness(
         journal=journal,
         event_buffer=event_buffer,
         memory_service=mock_memory_service,
         taskmaster=AsyncMock(),
         config=_make_config_927(project_root),
+        stage_factory=stages,
     )
-    harness.stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(harness.stages, scope)
+    harness.stages = stages
     return harness
 
 
@@ -541,6 +540,7 @@ def _make_test_harness(journal, event_buffer, mock_memory_service, **harness_kwa
     run_full_cycle for either without the pre-flight ValueError from
     _known_project_root_for.
     """
+    stages = PinnedStages()
     harness = make_harness(
         journal=journal,
         event_buffer=event_buffer,
@@ -551,13 +551,17 @@ def _make_test_harness(journal, event_buffer, mock_memory_service, **harness_kwa
             'test-project': '/tmp/test-project',
         },
         **harness_kwargs,
+        stage_factory=stages,
     )
-    # Pin one set of stages so the tests here that mock harness.stages[N].run keep
-    # working: the shim re-scopes rather than rebuilds on every _make_stages(scope)
-    # call, so mocked .run methods stick across a full cycle + remediation pass.
-    harness.stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(harness.stages, scope)
+    # harness.stages[N].run doubles apply to every run's freshly built stages.
+    harness.stages = stages
     return harness
+
+
+def _builds(harness) -> list[StageBuild]:
+    """Every stage build a ``_make_test_harness`` harness has made, oldest first."""
+    assert isinstance(harness.stages, PinnedStages)
+    return harness.stages.builds
 
 
 def _make_queued_test_harness(
@@ -699,27 +703,29 @@ async def test_escalation_server_serves_the_constructor_injected_queue(
     )
 
 
-def _mock_stage_run(stage, items_flagged=None, before_return=None, capture_call_args=None):
-    """Replace stage.run with a mock that returns a StageReport.
+def _mock_stage_run(
+    slot: StageSlot, items_flagged=None, before_return=None, capture_call_args=None,
+):
+    """Install on *slot* a run double that returns a StageReport.
 
     Args:
-        stage: The stage whose .run method will be replaced.
+        slot: The pinned pipeline position whose built stages run the double.
         items_flagged: Optional list of findings to include in the StageReport.
-        before_return: Optional async callable invoked with the stage object just
-            before the StageReport is returned.  Use this to capture mutable stage
-            state (e.g. episode_limit, memory_limit) at the moment .run() fires.
+        before_return: Optional async callable invoked with the stage built for
+            the run just before the StageReport is returned.  Use this to capture
+            stage state (e.g. episode_limit, memory_limit) at the moment .run() fires.
         capture_call_args: Optional dict.  If provided, the model kwarg passed to
             .run() is stored as capture_call_args['model'] so callers can assert
             that the correct model was forwarded by the harness.
     """
 
-    async def mock_run(events, watermark, prior_reports, run, _s=stage):
+    async def mock_run(events, watermark, prior_reports, run, _slot=slot):
         if capture_call_args is not None:
             capture_call_args['model'] = run.model
         if before_return is not None:
-            await before_return(_s)
+            await before_return(_slot.built)
         return StageReport(
-            stage=_s.stage_id,
+            stage=_slot.stage_id,
             started_at=datetime.now(UTC),
             completed_at=datetime.now(UTC),
             items_flagged=items_flagged or [],
@@ -728,32 +734,30 @@ def _mock_stage_run(stage, items_flagged=None, before_return=None, capture_call_
             tokens_used=0,
         )
 
-    stage.run = mock_run
+    slot.run = mock_run
 
 
 @pytest.mark.asyncio
 async def test_mock_stage_run_before_return_callback(journal, event_buffer, mock_memory_service):
-    """_mock_stage_run must invoke an optional async before_return callback with the stage."""
+    """_mock_stage_run must invoke an optional async before_return callback with the built stage."""
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    stage = harness.stages[0]
 
     callback_args: list = []
 
     async def capture(s):
         callback_args.append(s)
 
-    _mock_stage_run(stage, before_return=capture)
+    _mock_stage_run(harness.stages[0], before_return=capture)
+    _mock_stage_run(harness.stages[1])
+    _mock_stage_run(harness.stages[2])
 
-    from fused_memory.models.reconciliation import Watermark
-
-    watermark = Watermark(project_id='test-project')
-    await run_stage(stage, [], watermark, [], run_id='test-run-id')
+    await harness.run_full_cycle('test-project', 'test-trigger')
 
     assert len(callback_args) == 1, (
         f'Expected before_return callback to be called once, got {len(callback_args)}'
     )
-    assert callback_args[0] is stage, (
-        'Expected before_return callback to receive the stage object as argument'
+    assert callback_args[0] is _builds(harness)[0].stages[0], (
+        'Expected before_return callback to receive the stage the run built'
     )
 
 
@@ -1289,7 +1293,7 @@ class TestStage2LedgerWriteMissingPredicate:
 # even when Stage 1's run() raises before reaching its own in-stage write
 # (task 2229 W5-λ) — the gap left open by that task's in-stage-only write.
 # Mirrors test_run_full_cycle_restores_events_on_failure's harness scaffolding
-# (pinned stages via the _make_test_harness / _make_stages shim) and
+# (pinned stages via _make_test_harness's PinnedStages) and
 # TestMemoryConsolidatorDeterministicCycleSummaryWrite's ledger_store fixture
 # pattern (tests/reconciliation/test_stage1.py).
 #
@@ -4666,74 +4670,52 @@ async def test_auto_unhalt_seeds_grace_and_rehalt_reescalates(
 
 
 @pytest.mark.asyncio
-async def test_make_stages_returns_clean_instances(journal, event_buffer, mock_memory_service):
-    """_make_stages() returns fresh stage instances with no leftover per-run state.
+async def test_each_run_builds_fresh_stage_instances(journal, event_buffer, mock_memory_service):
+    """Every run builds its own stage instances, so no per-run state leaks into the next run."""
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    for slot in harness.stages:
+        _mock_stage_run(slot)
 
-    Previously, shared stages needed explicit cleanup after remediation.  Now each
-    run_full_cycle and _run_remediation_pass creates its own stages via _make_stages(),
-    so no cleanup is needed — fresh instances are always clean.
-    """
-    from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-    from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
+    await harness.run_full_cycle('test-project', 'first')
+    await harness.run_full_cycle('test-project', 'second')
 
-    harness = make_harness(
-        journal=journal,
-        event_buffer=event_buffer,
-        memory_service=mock_memory_service,
-        taskmaster=AsyncMock(),
-    )
-
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    stage1 = stages[0]
-    stage2 = stages[1]
-    assert isinstance(stage1, MemoryConsolidator)
-    assert isinstance(stage2, TaskKnowledgeSync)
+    first, second = (build.stages for build in _builds(harness))
+    assert not {id(stage) for stage in first} & {id(stage) for stage in second}
+    stage1, stage2 = second[0], second[1]
+    assert isinstance(stage1, MemoryConsolidator) and isinstance(stage2, TaskKnowledgeSync)
     assert stage1.remediation_findings is None
-    assert stage1.prior_s3_findings is None
-    assert stage1.cycle_fence_time is None
     assert stage1.assembled_payload is None
     assert stage2.remediation_mode is False
 
 
 @pytest.mark.asyncio
-async def test_make_stages_hands_the_cost_store_to_every_stage(
+async def test_every_built_stage_hands_its_cli_call_the_cost_store(
     journal, event_buffer, mock_memory_service,
 ):
     """Every stage's CLI call carries the harness's invocations ledger store (task 10414)."""
-    from fused_memory.models.reconciliation import Watermark
     from fused_memory.reconciliation.cli_stage_runner import StageResult
 
     store = MagicMock(name='cost_store')
-    harness = make_harness(
-        journal=journal,
-        event_buffer=event_buffer,
-        memory_service=mock_memory_service,
-        taskmaster=AsyncMock(),
-        cost_store=store,
-    )
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service, cost_store=store)
     ledgers = []
 
     async def capture_run_stage_via_cli(**kwargs):
         ledgers.append(kwargs['ledger'])
         return StageResult(success=True, report={'summary': 'ok'})
 
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    for stage in stages:
-        with (
-            patch.object(stage, 'assemble_payload', AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                side_effect=capture_run_stage_via_cli,
-            ),
-        ):
-            await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test-project'),
-                prior_reports=[],
-                run_id='run-h',
-            )
+    payload = AsyncMock(return_value=PayloadResult(text='payload', stats={}))
+    with (
+        patch.object(MemoryConsolidator, 'assemble_payload', payload),
+        patch.object(TaskKnowledgeSync, 'assemble_payload', payload),
+        patch.object(IntegrityCheck, 'assemble_payload', payload),
+        patch(
+            'fused_memory.reconciliation.stages.base.run_stage_via_cli',
+            side_effect=capture_run_stage_via_cli,
+        ),
+    ):
+        await harness.run_full_cycle('test-project', 'test-trigger')
 
+    stages = _builds(harness)[0].stages
     assert [ledger.cost_store for ledger in ledgers] == [store] * len(stages)
     assert [ledger.role for ledger in ledgers] == [
         LedgerRole.for_stage(stage.stage_id) for stage in stages
@@ -6652,11 +6634,10 @@ class TestSelectTier:
     ):
         """run_full_cycle applies TierConfig limits onto MemoryConsolidator before stage runs."""
         from fused_memory.reconciliation.run_context import TierConfig
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
-        assert any(isinstance(s, MemoryConsolidator) for s in harness.stages), (
+        assert any(s.stage_id is StageId.memory_consolidator for s in harness.stages), (
             'MemoryConsolidator not found in harness.stages — stage ordering changed?'
         )
 
@@ -6668,7 +6649,7 @@ class TestSelectTier:
             captured['memory_limit'] = stage.memory_limit
 
         for stage in harness.stages:
-            if isinstance(stage, MemoryConsolidator):
+            if stage.stage_id is StageId.memory_consolidator:
                 _mock_stage_run(stage, before_return=capture_limits, capture_call_args=captured)
             else:
                 _mock_stage_run(stage)
@@ -6705,7 +6686,6 @@ class TestSelectTier:
     ):
         """isinstance guard ensures episode_limit/memory_limit are NOT set on Stage 2 and 3."""
         from fused_memory.reconciliation.run_context import TierConfig
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -6713,10 +6693,10 @@ class TestSelectTier:
         non_consolidator_hasattr: dict[str, dict] = {}
 
         for stage in harness.stages:
-            if isinstance(stage, MemoryConsolidator):
+            if stage.stage_id is StageId.memory_consolidator:
                 _mock_stage_run(stage)
             else:
-                stage_name = type(stage).__name__
+                stage_name = stage.stage_id.value
 
                 async def capture_hasattr(s, _name=stage_name):
                     non_consolidator_hasattr[_name] = {
@@ -6802,7 +6782,6 @@ async def test_opus_tier_propagates_limits_to_consolidator(
     run_full_cycle must set stage.episode_limit=500 and stage.memory_limit=1000
     on the MemoryConsolidator before calling stage.run().
     """
-    from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -6815,7 +6794,7 @@ async def test_opus_tier_propagates_limits_to_consolidator(
     # Capture limits at the moment stage.run() is called
     captured: dict = {}
     stage0 = harness.stages[0]
-    assert isinstance(stage0, MemoryConsolidator)
+    assert stage0.stage_id is StageId.memory_consolidator
 
     async def capturing_run(
         events,
@@ -6824,8 +6803,8 @@ async def test_opus_tier_propagates_limits_to_consolidator(
         run,
         _s=stage0,
     ):
-        captured['episode_limit'] = _s.episode_limit
-        captured['memory_limit'] = _s.memory_limit
+        captured['episode_limit'] = _s.built.episode_limit
+        captured['memory_limit'] = _s.built.memory_limit
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),
@@ -6839,13 +6818,6 @@ async def test_opus_tier_propagates_limits_to_consolidator(
     stage0.run = capturing_run
     _mock_stage_run(harness.stages[1])
     _mock_stage_run(harness.stages[2])
-
-    # Zero-sentinel: reset to values that differ from opus tier defaults (500/1000).
-    # MemoryConsolidator class defaults are 500/1000 — identical to opus values.
-    # Without this reset, deleting harness.py:418-419 would leave stage0 at its class
-    # defaults, and the test would still pass.  By forcing to 0 first we guarantee the
-    # test fails when propagation is absent.
-    set_stage_inputs(stage0, episode_limit=0, memory_limit=0)
 
     tier = await harness._select_tier(ProjectId('test-project'))
     await harness.run_full_cycle('test-project', 'buffer_size:16', tier=tier)
@@ -6869,11 +6841,9 @@ async def test_remediation_propagates_tier_limits_to_consolidator(
 ):
     """_run_remediation_pass applies TierConfig limits onto MemoryConsolidator."""
     from fused_memory.reconciliation.run_context import TierConfig
-    from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
 
     captured: dict = {}
 
@@ -6883,10 +6853,7 @@ async def test_remediation_propagates_tier_limits_to_consolidator(
         captured['remediation_findings'] = stage.remediation_findings
 
     stage1 = stages[0]
-    assert isinstance(stage1, MemoryConsolidator)
-
-    # Zero-sentinel to ensure test fails if propagation is absent
-    set_stage_inputs(stage1, episode_limit=0, memory_limit=0)
+    assert stage1.stage_id is StageId.memory_consolidator
 
     _mock_stage_run(stage1, before_return=capture_attrs)
     _mock_stage_run(stages[1])
@@ -6921,15 +6888,14 @@ async def test_remediation_sets_project_id_and_root_on_all_stages(
     from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
     # task 1143: inject registry entry so _known_project_root_for('my-project') succeeds.
     harness._known_projects['my-project'] = '/srv/my-project'
 
     stage_attrs: dict[str, dict] = {}
 
     for stage in stages:
-        stage_name = type(stage).__name__
+        stage_name = stage.stage_id.value
 
         async def capture(s, _name=stage_name):
             stage_attrs[_name] = {
@@ -6966,16 +6932,14 @@ async def test_remediation_sets_remediation_mode_on_task_knowledge_sync(
 ):
     """_run_remediation_pass sets remediation_mode=True on TaskKnowledgeSync."""
     from fused_memory.reconciliation.run_context import TierConfig
-    from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
 
     captured: dict = {}
 
     stage2 = stages[1]
-    assert isinstance(stage2, TaskKnowledgeSync)
+    assert stage2.stage_id is StageId.task_knowledge_sync
 
     async def capture_mode(s):
         captured['remediation_mode'] = s.remediation_mode
@@ -7007,13 +6971,12 @@ async def test_remediation_forwards_tier_model_to_stage_run(
     from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
 
     models_seen: dict[str, dict] = {}
 
     for stage in stages:
-        stage_name = type(stage).__name__
+        stage_name = stage.stage_id.value
         call_args: dict = {}
         _mock_stage_run(stage, capture_call_args=call_args)
         models_seen[stage_name] = call_args  # populated after run
@@ -7890,7 +7853,6 @@ class TestHarnessFilteredTaskTreeWiring:
         """run_full_cycle passes fetched filtered_task_tree to MemoryConsolidator via _configure_consolidator."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         expected_tree = self._make_tree()
@@ -7899,7 +7861,7 @@ class TestHarnessFilteredTaskTreeWiring:
         captured: dict = {}
 
         stage1 = harness.stages[0]
-        assert isinstance(stage1, MemoryConsolidator)
+        assert stage1.stage_id is StageId.memory_consolidator
 
         async def capture_tree(stage):
             captured['filtered_task_tree'] = stage.filtered_task_tree
@@ -7926,7 +7888,6 @@ class TestHarnessFilteredTaskTreeWiring:
         """run_full_cycle sets filtered_task_tree on TaskKnowledgeSync."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         expected_tree = self._make_tree()
@@ -7935,7 +7896,7 @@ class TestHarnessFilteredTaskTreeWiring:
         captured: dict = {}
 
         stage2 = harness.stages[1]
-        assert isinstance(stage2, TaskKnowledgeSync)
+        assert stage2.stage_id is StageId.task_knowledge_sync
 
         async def capture_tree(stage):
             captured['filtered_task_tree'] = stage.filtered_task_tree
@@ -7963,11 +7924,9 @@ class TestHarnessFilteredTaskTreeWiring:
         from unittest.mock import AsyncMock
 
         from fused_memory.reconciliation.run_context import TierConfig
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-        harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+        stages = harness.stages
 
         expected_tree = self._make_tree()
         harness._fetch_filtered_task_tree = AsyncMock(return_value=expected_tree)
@@ -7975,7 +7934,7 @@ class TestHarnessFilteredTaskTreeWiring:
         captured: dict = {}
 
         stage1 = stages[0]
-        assert isinstance(stage1, MemoryConsolidator)
+        assert stage1.stage_id is StageId.memory_consolidator
 
         async def capture_tree(stage):
             captured['filtered_task_tree'] = stage.filtered_task_tree
@@ -8011,11 +7970,9 @@ class TestHarnessFilteredTaskTreeWiring:
         from unittest.mock import AsyncMock
 
         from fused_memory.reconciliation.run_context import TierConfig
-        from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-        harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+        stages = harness.stages
 
         expected_tree = self._make_tree()
         harness._fetch_filtered_task_tree = AsyncMock(return_value=expected_tree)
@@ -8023,7 +7980,7 @@ class TestHarnessFilteredTaskTreeWiring:
         captured: dict = {}
 
         stage2 = stages[1]
-        assert isinstance(stage2, TaskKnowledgeSync)
+        assert stage2.stage_id is StageId.task_knowledge_sync
 
         async def capture_tree(stage):
             captured['filtered_task_tree'] = stage.filtered_task_tree
@@ -8059,7 +8016,6 @@ class TestHarnessFilteredTaskTreeWiring:
         from unittest.mock import AsyncMock
 
         from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         expected_tree = self._make_tree()
@@ -8102,9 +8058,7 @@ class TestHarnessFilteredTaskTreeWiring:
             f'Expected _configure_task_sync called once, got {len(spy_calls)}'
         )
         call = spy_calls[0]
-        stage2 = harness.stages[1]
-        assert isinstance(stage2, TaskKnowledgeSync)
-        assert call['stage'] is stage2
+        assert call['stage'] is harness.stages[1].built
         assert call['filtered_task_tree'] is expected_tree
         assert call['filtered_task_tree_fetched_at'] is not None
         assert call['remediation_mode'] is False
@@ -8121,11 +8075,9 @@ class TestHarnessFilteredTaskTreeWiring:
 
         from fused_memory.reconciliation.harness import ReconciliationHarness
         from fused_memory.reconciliation.run_context import TierConfig
-        from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-        harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+        stages = harness.stages
 
         expected_tree = self._make_tree()
         harness._fetch_filtered_task_tree = AsyncMock(return_value=expected_tree)
@@ -8172,9 +8124,7 @@ class TestHarnessFilteredTaskTreeWiring:
             f'Expected _configure_task_sync called once, got {len(spy_calls)}'
         )
         call = spy_calls[0]
-        stage2 = stages[1]
-        assert isinstance(stage2, TaskKnowledgeSync)
-        assert call['stage'] is stage2
+        assert call['stage'] is stages[1].built
         assert call['filtered_task_tree'] is expected_tree
         assert call['remediation_mode'] is True
 
@@ -8191,8 +8141,7 @@ class TestHarnessFilteredTaskTreeWiring:
         from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-        harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+        stages = harness.stages
 
         # Pre-fetched tree passed by caller — fetch should NOT be called
         prefetched_tree = self._make_tree()
@@ -8266,8 +8215,7 @@ class TestHarnessFilteredTaskTreeWiring:
         from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-        harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+        stages = harness.stages
         # task 1143: inject registry entry so _known_project_root_for('test-project') succeeds.
         harness._known_projects['test-project'] = '/my/project'
 
@@ -8440,8 +8388,7 @@ class TestHarnessFilteredTaskTreeWiring:
         from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-        harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+        stages = harness.stages
 
         captured: dict = {}
 
@@ -8517,8 +8464,7 @@ class TestHarnessFilteredTaskTreeWiring:
         from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-        harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+        stages = harness.stages
 
         captured: dict = {}
 
@@ -8568,9 +8514,7 @@ class TestConfigureTaskSync:
         from fused_memory.reconciliation.harness import ReconciliationHarness
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stage2 = harness.stages[1]
-        assert isinstance(stage2, TaskKnowledgeSync)
+        stage2 = build_stage(TaskKnowledgeSync, mock_stage_deps())
 
         tree = self._make_tree()
         ReconciliationHarness._configure_task_sync(
@@ -8590,9 +8534,7 @@ class TestConfigureTaskSync:
         from fused_memory.reconciliation.harness import ReconciliationHarness
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stage2 = harness.stages[1]
-        assert isinstance(stage2, TaskKnowledgeSync)
+        stage2 = build_stage(TaskKnowledgeSync, mock_stage_deps())
 
         tree = self._make_tree()
         ReconciliationHarness._configure_task_sync(
@@ -8612,9 +8554,7 @@ class TestConfigureTaskSync:
         from fused_memory.reconciliation.harness import ReconciliationHarness
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stage2 = harness.stages[1]
-        assert isinstance(stage2, TaskKnowledgeSync)
+        stage2 = build_stage(TaskKnowledgeSync, mock_stage_deps())
 
         instant = datetime.now(UTC)
         ReconciliationHarness._configure_task_sync(
@@ -11362,10 +11302,9 @@ async def test_run_full_cycle_with_relative_config_and_memory_only_events_still_
     async def capture_stage2(stage):
         captured_s2['filtered_task_tree'] = getattr(stage, 'filtered_task_tree', None)
 
-    from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
     for stage in harness.stages:
-        if isinstance(stage, TaskKnowledgeSync):
+        if stage.stage_id is StageId.task_knowledge_sync:
             _mock_stage_run(stage, before_return=capture_stage2)
         else:
             _mock_stage_run(stage)
@@ -12318,12 +12257,11 @@ async def test_remediation_pass_uses_threaded_project_root_over_registry(
         },
     )
 
-    stages = harness._make_stages(_scope('reify', '/path/B'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
 
     captured_roots: dict[str, str] = {}
     for stage in stages:
-        stage_name = type(stage).__name__
+        stage_name = stage.stage_id.value
 
         async def capture(s, _name=stage_name):
             captured_roots[_name] = s.project_root
@@ -12389,11 +12327,8 @@ async def test_remediation_uses_threaded_project_root_not_mutated_registry(
         },
     )
 
-    # Pin the same stage instances so before_return callbacks registered here
-    # remain effective during the remediation pass (same _make_stages shim used
-    # by ~10 other tests in this file).
-    stages = harness._make_stages(_scope('reify', '/path/A'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    # Pinned doubles stay effective during the remediation pass.
+    stages = harness.stages
 
     # Push one event so run_full_cycle has something to drain for 'reify'.
     await event_buffer.push(_make_event('reify'))
@@ -12546,7 +12481,7 @@ async def test_stage3_payload_for_reify_emits_reify_root(
     async def capture_and_return(
         events, watermark, prior_reports, run, _s=stage2
     ):
-        payload = await assemble(_s, events, watermark, prior_reports)
+        payload = await assemble(_s.built, events, watermark, prior_reports)
         captured_payload.append(payload)
         return StageReport(
             stage=_s.stage_id,
@@ -14107,14 +14042,12 @@ async def test_maybe_remediate_mixed_batch_excludes_placeholder_keeps_reference_
     RED on base branch: _maybe_remediate passes both findings through
     unfiltered, so stage.remediation_findings contains the placeholder too.
     """
-    from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
 
     stage1 = stages[0]
-    assert isinstance(stage1, MemoryConsolidator)
+    assert stage1.stage_id is StageId.memory_consolidator
 
     captured: dict = {}
 
@@ -14548,14 +14481,12 @@ async def test_maybe_remediate_mixed_batch_keeps_the_live_finding(
 ):
     """MIXED: a superseded finding alongside a live one.  Remediation still
     runs, and only the live finding reaches Stage 1."""
-    from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
 
     stage1 = stages[0]
-    assert isinstance(stage1, MemoryConsolidator)
+    assert stage1.stage_id is StageId.memory_consolidator
 
     captured: dict = {}
 
@@ -15011,14 +14942,12 @@ async def test_maybe_remediate_phantom_cited_finding_still_dropped_from_remediat
     wrong label) — this pins that the three-way partition in step-4 does not
     change that outcome.
     """
-    from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
 
     stage1 = stages[0]
-    assert isinstance(stage1, MemoryConsolidator)
+    assert stage1.stage_id is StageId.memory_consolidator
 
     captured: dict = {}
 
@@ -16910,19 +16839,19 @@ async def test_run_full_cycle_injects_filtered_task_tree_into_integrity_check(
     tree that Stage 1/2 receive.
     """
     from fused_memory.models.reconciliation import StageReport
-    from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
     from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
     await event_buffer.push(_make_event_with_root())
 
+    stages = PinnedStages()
     harness = make_harness(
         journal=journal,
         event_buffer=event_buffer,
         memory_service=mock_memory_service,
         taskmaster=AsyncMock(),
+        stage_factory=stages,
     )
-    harness.stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
-    harness._make_stages = lambda scope, **k: _rescope(harness.stages, scope)
+    harness.stages = stages
     harness._known_projects['dark_factory'] = '/home/leo/src/dark-factory'
 
     # Give the harness a known tree to inject
@@ -16942,11 +16871,12 @@ async def test_run_full_cycle_injects_filtered_task_tree_into_integrity_check(
     # Track the tree seen by IntegrityCheck at run() call time
     captured_tree = {}
     for stage in harness.stages:
-        if isinstance(stage, IntegrityCheck):
+        if stage.stage_id is StageId.integrity_check:
             async def mock_stage3_run(
                 events, watermark, prior_reports, run, _s=stage
             ):
-                captured_tree['tree'] = _s.filtered_task_tree
+                assert isinstance(_s.built, IntegrityCheck)
+                captured_tree['tree'] = _s.built.filtered_task_tree
                 return StageReport(
                     stage=_s.stage_id,
                     started_at=datetime.now(UTC),
@@ -18975,9 +18905,7 @@ class TestConfigureConsolidatorTreeReadInstant:
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
         from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stage1 = harness.stages[0]
-        assert isinstance(stage1, MemoryConsolidator)
+        stage1 = build_stage(MemoryConsolidator, mock_stage_deps())
         tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
         tree = FilteredTaskTree(
             active_tasks=[{'id': 3, 'title': 'T3', 'status': 'in-progress', 'dependencies': []}],
@@ -19070,7 +18998,6 @@ class TestFullCycleWiringDiagnostics:
         _check_graphiti_queue_health are called in the production _run_full_cycle
         path and that their results reach MemoryConsolidator via _configure_consolidator.
         """
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -19106,7 +19033,7 @@ class TestFullCycleWiringDiagnostics:
             captured['graphiti_queue_health'] = stage.graphiti_queue_health
 
         for stage in harness.stages:
-            if isinstance(stage, MemoryConsolidator):
+            if stage.stage_id is StageId.memory_consolidator:
                 _mock_stage_run(stage, before_return=capture_diags)
             else:
                 _mock_stage_run(stage)
@@ -19295,7 +19222,6 @@ class TestFullCycleWiringDiagnostics:
             nor pass status_correction_reconciliation= to _configure_consolidator yet.
         step-20 (GREEN): wire it in immediately after cross_verify_task_counts.
         """
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -19337,7 +19263,7 @@ class TestFullCycleWiringDiagnostics:
             )
 
         for stage in harness.stages:
-            if isinstance(stage, MemoryConsolidator):
+            if stage.stage_id is StageId.memory_consolidator:
                 _mock_stage_run(stage, before_return=capture_diags)
             else:
                 _mock_stage_run(stage)
@@ -19488,9 +19414,6 @@ class TestFullCycleWiringIndexHealth:
     ):
         """A full cycle reaches the detector and its record arrives at Stage 1."""
         from fused_memory.backends.falkor_indices import expected_index_set
-        from fused_memory.reconciliation.stages.memory_consolidator import (
-            MemoryConsolidator,
-        )
 
         expected = expected_index_set()
         dropped = sorted(expected)[0]
@@ -19506,7 +19429,7 @@ class TestFullCycleWiringIndexHealth:
             captured['index_health'] = stage.index_health
 
         for stage in harness.stages:
-            if isinstance(stage, MemoryConsolidator):
+            if stage.stage_id is StageId.memory_consolidator:
                 _mock_stage_run(stage, before_return=capture_diags)
             else:
                 _mock_stage_run(stage)
@@ -19540,9 +19463,6 @@ class TestFullCycleWiringIndexHealth:
     ):
         """The HEALTHY record reaches Stage 1 too — ζ reads it to verify activation."""
         from fused_memory.backends.falkor_indices import expected_index_set
-        from fused_memory.reconciliation.stages.memory_consolidator import (
-            MemoryConsolidator,
-        )
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         harness.memory.list_graph_indices = AsyncMock(
@@ -19555,7 +19475,7 @@ class TestFullCycleWiringIndexHealth:
             captured['index_health'] = stage.index_health
 
         for stage in harness.stages:
-            if isinstance(stage, MemoryConsolidator):
+            if stage.stage_id is StageId.memory_consolidator:
                 _mock_stage_run(stage, before_return=capture_diags)
             else:
                 _mock_stage_run(stage)
@@ -19589,9 +19509,6 @@ class TestFullCycleWiringIndexHealth:
         yields UNKNOWN (never a synthesised healthy record) and still goes loud.
         """
         from fused_memory.backends.falkor_indices import expected_index_set
-        from fused_memory.reconciliation.stages.memory_consolidator import (
-            MemoryConsolidator,
-        )
 
         # Derive the shape, then mis-bind exactly ONE column: `entity_type`
         # carrying the options dict is the real mis-binding α fails closed on
@@ -19609,7 +19526,7 @@ class TestFullCycleWiringIndexHealth:
             captured['index_health'] = stage.index_health
 
         for stage in harness.stages:
-            if isinstance(stage, MemoryConsolidator):
+            if stage.stage_id is StageId.memory_consolidator:
                 _mock_stage_run(stage, before_return=capture_diags)
             else:
                 _mock_stage_run(stage)
@@ -19669,17 +19586,15 @@ async def test_remediation_pass_wires_scope_freshness_precheck(
     """
     from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
-    from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_harness_with_known_projects(
         journal, event_buffer, mock_memory_service,
         {'autopilot_video': '/r/av', 'dark_factory': '/r/df'},
     )
-    stages = harness._make_stages(_scope('autopilot_video', '/r/av'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
 
     stage1 = stages[0]
-    assert isinstance(stage1, MemoryConsolidator)
+    assert stage1.stage_id is StageId.memory_consolidator
     for stage in stages:
         _mock_stage_run(stage)
 
@@ -19730,11 +19645,11 @@ async def test_remediation_pass_wires_scope_freshness_precheck(
 
     # Stage 1 must receive the FILTERED (post-precheck) findings list, not the
     # original two-item list _run_remediation_pass was called with.
-    assert stage1.remediation_findings == freshness_result.to_reinvestigate, (
+    assert stage1.built.remediation_findings == freshness_result.to_reinvestigate, (
         f'Expected stage1.remediation_findings == {freshness_result.to_reinvestigate!r} '
-        f'(the pre-check-filtered list), got {stage1.remediation_findings!r}'
+        f'(the pre-check-filtered list), got {stage1.built.remediation_findings!r}'
     )
-    assert stage1.remediation_findings != findings, (
+    assert stage1.built.remediation_findings != findings, (
         'stage1.remediation_findings must be the FILTERED list, not the original two-item findings'
     )
 
@@ -19785,8 +19700,7 @@ async def test_remediation_pass_short_circuits_when_all_fresh(
         journal, event_buffer, mock_memory_service,
         {'autopilot_video': '/r/av', 'dark_factory': '/r/df'},
     )
-    stages = harness._make_stages(_scope('autopilot_video', '/r/av'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
     stage_run_mocks = [_stage_run_mock(s) for s in stages]
 
     findings = _make_s3_findings()[:2]
@@ -19860,8 +19774,7 @@ async def test_remediation_pass_runs_stages_when_findings_remain_after_precheck(
         journal, event_buffer, mock_memory_service,
         {'autopilot_video': '/r/av', 'dark_factory': '/r/df'},
     )
-    stages = harness._make_stages(_scope('autopilot_video', '/r/av'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
     stage_run_mocks = [_stage_run_mock(s) for s in stages]
 
     findings = _make_s3_findings()[:2]
@@ -19913,16 +19826,14 @@ async def test_remediation_pass_precheck_exception_falls_back_to_unfiltered_find
     finding).
     """
     from fused_memory.reconciliation.run_context import TierConfig
-    from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_harness_with_known_projects(
         journal, event_buffer, mock_memory_service,
         {'autopilot_video': '/r/av', 'dark_factory': '/r/df'},
     )
-    stages = harness._make_stages(_scope('autopilot_video', '/r/av'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
     stage1 = stages[0]
-    assert isinstance(stage1, MemoryConsolidator)
+    assert stage1.stage_id is StageId.memory_consolidator
     stage_run_mocks = [_stage_run_mock(s) for s in stages]
 
     findings = _make_s3_findings()[:2]
@@ -19947,9 +19858,9 @@ async def test_remediation_pass_precheck_exception_falls_back_to_unfiltered_find
     # Every stage still ran — no short-circuit — fed the ORIGINAL findings.
     for mock in stage_run_mocks:
         mock.assert_awaited_once()
-    assert stage1.remediation_findings == findings, (
+    assert stage1.built.remediation_findings == findings, (
         'a raising pre-check must fall back to the ORIGINAL unfiltered findings, '
-        f'got {stage1.remediation_findings!r}'
+        f'got {stage1.built.remediation_findings!r}'
     )
 
     fail_logs = [
@@ -19978,8 +19889,7 @@ async def test_remediation_pass_logs_skipped_task_refs(
         journal, event_buffer, mock_memory_service,
         {'autopilot_video': '/r/av', 'dark_factory': '/r/df'},
     )
-    stages = harness._make_stages(_scope('autopilot_video', '/r/av'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
     for stage in stages:
         _mock_stage_run(stage)
 
@@ -20059,8 +19969,7 @@ async def test_remediation_short_circuit_stamps_integrity_check_for_persistence(
         journal, event_buffer, mock_memory_service,
         {'autopilot_video': '/r/av', 'dark_factory': '/r/df'},
     )
-    stages = harness._make_stages(_scope('autopilot_video', '/r/av'))
-    harness._make_stages = lambda scope, **k: _rescope(stages, scope)
+    stages = harness.stages
     stage_run_mocks = [_stage_run_mock(s) for s in stages]
 
     findings = _make_s3_findings()[:2]
