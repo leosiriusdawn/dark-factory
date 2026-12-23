@@ -1855,6 +1855,7 @@ def _proj_raw(*roots: str) -> dict:
     from datetime import UTC
 
     from shared.chain_telemetry import ChainTelemetry
+    from shared.runs_read.merge_lane import MergeVerifyActivity
 
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.merge_queue import MergeAttempts
@@ -1875,6 +1876,7 @@ def _proj_raw(*roots: str) -> dict:
             'recent': [],
             'recent_total': Datum(0, read_at, DatumState.FRESH, None, 30),
             'chains': Datum(ChainTelemetry(), read_at, DatumState.FRESH, None, 30),
+            'verifies': Datum(MergeVerifyActivity(), read_at, DatumState.FRESH, None, 30),
             'train_events': [],
             'runs_db_present': True,
         }

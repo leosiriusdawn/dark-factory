@@ -7,6 +7,12 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 from _escalation_rows import escalation_queue_row
 from shared.chain_telemetry import ChainBucket, ChainTelemetry
+from shared.runs_read.merge_lane import (
+    MergeVerifyActivity,
+    MergeVerifyRow,
+    VerdictVoidRow,
+    VerifyCancelRow,
+)
 
 from dashboard.data import burndown, census, redux_api
 from dashboard.data.datum import (
@@ -20,6 +26,7 @@ from dashboard.data.escalation_corpus import EscalationView
 from dashboard.data.label_spans import labels_from_spans
 from dashboard.data.merge_chains import Chain, ChainLink, LinkFlag, VerifyingNow, VerifyRow
 from dashboard.data.merge_queue import MergeAttempts, TrainThroughput, trailing_landing_rates
+from dashboard.data.merge_verifies import verifies_wire
 from dashboard.data.outcome_colors import served_family
 from dashboard.data.performance import PerformanceCards, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
@@ -295,6 +302,7 @@ _MQ_MEASURED_QUEUE = {
         'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0,
     }),
     'chains': _mq_read(ChainTelemetry()),
+    'verifies': _mq_read(MergeVerifyActivity()),
     'verifying_now': Datum(VerifyingNow((), ()), MQ_SERVED_AT, DatumState.FRESH, None, 30),
 }
 """The queue fields the route resolves for every project: here, a measured empty queue."""
@@ -409,6 +417,52 @@ def test_shape_merge_queue_carries_the_recent_window_total():
     )['MERGE_QUEUE']
     assert mq['dark-factory']['recent_total'] == recent_total.to_wire()
     assert _task_ids(mq['dark-factory']['recent']) == _task_ids(recent)
+
+
+def test_shape_merge_queue_serves_the_recent_verifies():
+    at = MQ_SERVED_AT - timedelta(hours=1)
+    activity = MergeVerifyActivity(
+        verifies=(MergeVerifyRow(
+            id=1, timestamp=at, task_id='7', runner='verify-a', passed=False, duration_ms=600000,
+            runner_reason='prefer_remote_free', base_relation='stacked', chain_items=2,
+            chain_task_ids=('7', '9'), chain_id=None,
+        ),),
+        verify_total=4,
+        cancels=(VerifyCancelRow(
+            id=2, timestamp=at, task_id='8', cause='cascade', elapsed_ms=120000,
+            fraction=0.2, host='verify-a',
+        ),),
+        cancel_total=1,
+        voids=(VerdictVoidRow(
+            id=3, timestamp=at, task_id='9', item_commit='b' * 40, killer_site='head_failed',
+            verify_elapsed_ms=None, chain_id=None,
+        ),),
+        void_total=1,
+    )
+
+    wire = _shaped(verifies=_mq_read(activity))['verifies']
+
+    assert wire['state'] == 'fresh'
+    assert wire['value'] == verifies_wire(activity)
+
+
+def test_shape_merge_queue_serves_unknown_recent_verifies_as_their_own_wire():
+    unread = unknown_datum('the merge verifies could not be read from runs.db: OperationalError: boom', 30)
+
+    assert _shaped(verifies=unread)['verifies'] == unread.to_wire()
+
+
+def test_shape_merge_queue_refuses_a_project_without_recent_verifies():
+    """A project the route never gave its recent verifies is a wiring bug, not an empty list."""
+    project = {'recent': [], 'active': [], **_MQ_MEASURED_QUEUE}
+    del project['verifies']
+
+    with pytest.raises(DatumContractError) as excinfo:
+        redux_api.shape_merge_queue(
+            {'/home/leo/src/reify': project}, served_at=MQ_SERVED_AT, labels=_BASENAME_LABELS,
+        )
+
+    assert excinfo.value.invariant is DatumInvariant.DATUM_REQUIRED
 
 
 def test_shape_merge_queue_refuses_a_project_without_a_recent_total():

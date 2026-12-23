@@ -310,6 +310,30 @@ def test_sketch_9_a_window_counts_its_own_merges_and_each_attempt_once(served_bo
     assert latency['without_duration'] == sum(1 for attempt in in_window if not attempt.duration_ms)
 
 
+def test_the_recent_verifies_are_served_newest_first_with_their_members_reading(served_bodies):
+    verifies = served_bodies['merge_7d']['MERGE_QUEUE']['dark-factory']['verifies']
+
+    assert verifies['state'] == 'fresh', verifies
+    value = verifies['value']
+    deep, pre_alpha = value['rows']
+    assert (deep['task_id'], deep['deep'], deep['members'], deep['members_reading']) == (
+        '1', True, ['1', '3'], 'recorded',
+    )
+    assert (deep['runner_reason'], deep['base_relation']) == ('prefer_remote_free', 'stacked')
+    assert (pre_alpha['task_id'], pre_alpha['runner_reason'], pre_alpha['members_reading']) == (
+        '2', None, 'before_9908',
+    )
+    assert value['total'] == 2
+    assert (value['cancelled']['total'], value['voided']['total']) == (1, 1)
+
+
+def test_the_recent_verifies_follow_the_window(served_bodies):
+    verifies = served_bodies['merge_24h']['MERGE_QUEUE']['dark-factory']['verifies']['value']
+
+    assert [row['task_id'] for row in verifies['rows']] == ['1']
+    assert verifies['total'] == 1
+
+
 def test_sketch_9_the_two_windows_hold_different_merges(served_bodies):
     week, day = (served_bodies[f'merge_{window}']['MERGE_QUEUE']['dark-factory'] for window in ('7d', '24h'))
 
