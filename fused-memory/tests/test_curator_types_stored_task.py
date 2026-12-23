@@ -28,8 +28,8 @@ class TestStoredTaskTitle:
 
 
 class TestTaskFiles:
-    def test_direct_files_to_modify(self):
-        task = {'id': '1', 'files_to_modify': ['src/a.py', 'src/b.py']}
+    def test_direct_files(self):
+        task = {'id': '1', 'files': ['src/a.py', 'src/b.py']}
         assert stored_task_files(task) == ['src/a.py', 'src/b.py']
 
     def test_fallback_to_metadata_files(self):
@@ -55,29 +55,29 @@ class TestTaskFiles:
         assert stored_task_files(task) == ['src/a.py']
 
     def test_malformed_top_level_value_declares_nothing(self):
-        task = {'id': '1', 'files_to_modify': 5}
+        task = {'id': '1', 'files': 5}
         assert stored_task_files(task) == []
 
     def test_string_coerced_to_single_item_list(self):
-        task = {'id': '1', 'files_to_modify': 'src/only.py'}
+        task = {'id': '1', 'files': 'src/only.py'}
         assert stored_task_files(task) == ['src/only.py']
 
     def test_empty(self):
         assert stored_task_files({'id': '1'}) == []
 
     def test_filters_empty_strings(self):
-        task = {'id': '1', 'files_to_modify': ['', 'src/a.py', None, '']}
+        task = {'id': '1', 'files': ['', 'src/a.py', None, '']}
         assert stored_task_files(task) == ['src/a.py']
 
     def test_top_level_entries_follow_the_metadata_arm_s_rule(self):
         """Both arms read a path list one way: blank and non-str entries are dropped, never str()-coerced."""
         entries = ['  ', 7, 'src/a.py', ['src/b.py']]
 
-        assert stored_task_files({'id': '1', 'files_to_modify': entries}) == ['src/a.py']
+        assert stored_task_files({'id': '1', 'files': entries}) == ['src/a.py']
         assert stored_task_files({'id': '1', 'metadata': {'files': entries}}) == ['src/a.py']
 
     def test_a_blank_top_level_str_declares_nothing(self):
-        assert stored_task_files({'id': '1', 'files_to_modify': '   '}) == []
+        assert stored_task_files({'id': '1', 'files': '   '}) == []
 
     def test_a_non_mapping_metadata_declares_nothing(self):
         assert stored_task_files({'id': '1', 'metadata': '{"files": ["a.py"]}'}) == []
@@ -85,7 +85,7 @@ class TestTaskFiles:
 
 class TestStoredTaskEmbeddingText:
     def test_it_composes_title_description_and_files(self):
-        task = {'id': '1', 'title': ' T ', 'description': 'D', 'files_to_modify': ['a.py']}
+        task = {'id': '1', 'title': ' T ', 'description': 'D', 'files': ['a.py']}
 
         assert stored_task_embedding_text(task) == embedding_text('T', 'D', ['a.py']) == 'T\n\nD\n\na.py'
 

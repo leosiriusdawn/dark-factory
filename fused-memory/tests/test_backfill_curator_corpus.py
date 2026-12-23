@@ -52,14 +52,14 @@ def _make_task(
     title: str = 'Fix something',
     description: str = 'A description',
     status: str = 'pending',
-    files_to_modify: list[str] | None = None,
+    files: list[str] | None = None,
 ) -> dict:
     return {
         'id': task_id,
         'title': title,
         'description': description,
         'status': status,
-        'files_to_modify': files_to_modify or [],
+        'files': files or [],
     }
 
 
@@ -308,7 +308,7 @@ class TestBackfillEdgeCases:
         assert result == BackfillResult(upserted=3, skipped=0, errors=0)
         payloads = [r.payload for r in records]
         assert all(p is not None for p in payloads)
-        files_by_task = {p['task_id']: p['files_to_modify'] for p in payloads if p is not None}
+        files_by_task = {p['task_id']: p['files'] for p in payloads if p is not None}
         assert files_by_task == {'40': [], '41': [], '42': ['src/good.py']}
 
     @pytest.mark.asyncio
@@ -692,8 +692,11 @@ class TestBackfillPointIdConsistency:
             )
 
         assert captured_payload is not None
-        assert captured_payload['files_to_modify'] == [], (
-            f"Expected [], got {captured_payload['files_to_modify']!r}"
+        assert captured_payload['files'] == [], (
+            f"Expected [], got {captured_payload['files']!r}"
+        )
+        assert 'files_to_modify' not in captured_payload, (
+            f"record_task payload still carries the pre-9307 key: {set(captured_payload)}"
         )
         assert captured_payload['priority'] == DEFAULT_TIER, (
             f"Expected {DEFAULT_TIER!r}, got {captured_payload['priority']!r}"
@@ -758,7 +761,7 @@ class TestBackfillPointIdConsistency:
 
             await curator.backfill_corpus(
                 [{'id': task_id, 'title': 'My task', 'description': 'A desc',
-                  'files_to_modify': ['a.py'], 'priority': 'high', 'status': 'pending'}],
+                  'files': ['a.py'], 'priority': 'high', 'status': 'pending'}],
                 project_id,
             )
 
@@ -775,12 +778,12 @@ class TestBackfillPointIdConsistency:
             f"record={set(record_payload) - {'updated_at'}}, backfill={set(backfill_payload) - {'updated_at'}}"
         )
 
-        # files_to_modify must be a list in both
-        assert isinstance(record_payload['files_to_modify'], list), (
-            f"record_task files_to_modify type: {type(record_payload['files_to_modify'])}"
+        # files must be a list in both
+        assert isinstance(record_payload['files'], list), (
+            f"record_task files type: {type(record_payload['files'])}"
         )
-        assert isinstance(backfill_payload['files_to_modify'], list), (
-            f"backfill files_to_modify type: {type(backfill_payload['files_to_modify'])}"
+        assert isinstance(backfill_payload['files'], list), (
+            f"backfill files type: {type(backfill_payload['files'])}"
         )
 
         # priority must be a str in both

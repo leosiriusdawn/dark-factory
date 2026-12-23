@@ -148,7 +148,7 @@ class TestPoolEntryRender:
     def test_the_header_ends_with_the_item_count_and_a_band_line_follows_the_files(self) -> None:
         lines = _entry(item_count=2, declared_scope=_NARROW).render(400, 400).splitlines()
         assert lines[0].endswith(' followup_items=2')
-        assert lines[4] == '  files_to_modify: pkg/a.py'
+        assert lines[4] == '  files: pkg/a.py'
         assert lines[5] == f'  declared_scope: {render_declared_scope(_NARROW)}'
 
     def test_a_defaulted_entry_renders_zero_items_and_unstamped(self) -> None:

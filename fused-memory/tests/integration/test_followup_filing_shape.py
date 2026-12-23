@@ -38,7 +38,7 @@ _REWRITE = {
     'title': 'Harden the src/app request path',
     'description': 'The request-path follow-ups as one task.',
     'details': '- retry timeout\n- tenant cache key\n- lock release',
-    'files_to_modify': list(_AREA_FILES),
+    'files': list(_AREA_FILES),
     'priority': 'low',
 }
 
