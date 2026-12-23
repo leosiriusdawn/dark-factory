@@ -84,6 +84,7 @@ from shared.task_submit import SubmittedTask
 from shared.transcript_archive import (
     archive_task_transcripts,
     durable_archive_path,
+    resolve_archive_root,
     set_archival_failure_hook,
 )
 from shared.usage_gate import UsageGate
@@ -3551,6 +3552,7 @@ class Harness:
                     ),
                 ),
                 StartupStep('1c1h-t3-sweep', self._sweep_t3_sessions),
+                StartupStep('1c1h-archive-root', self._ensure_transcript_archive_root),
                 StartupStep(
                     '1c1i',
                     functools.partial(
@@ -10028,6 +10030,14 @@ class Harness:
             )
             return
         logger.info('T3 session sweep at startup: %s', verdict)
+
+    def _ensure_transcript_archive_root(self) -> None:
+        """Create this project's transcript archive root at startup, so a project
+        that has not yet archived a transcript still has the root the nightly
+        secret sweep requires (scripts/transcript_secret_sweep.py::swept_trees)."""
+        resolve_archive_root(
+            self.config.project_root, self.config.transcript_archive.root,
+        ).mkdir(parents=True, exist_ok=True)
 
     async def _ensure_project_slice_weight(self, requested: bool) -> None:
         """Give this project's slice and its service their config CPUWeights, only
