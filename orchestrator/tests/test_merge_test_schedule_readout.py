@@ -24,6 +24,7 @@ from _merge_test_schedule_readout_scene import (
     SECONDS,
     STALE,
     TURN_ON_LANDINGS,
+    TWIN,
     Files,
     ReadoutScene,
     all_marks_met,
@@ -1052,6 +1053,11 @@ def _mark_line(lines: list[str], key: str) -> str:
     return found[0]
 
 
+def _add_twins(scene: ReadoutScene) -> None:
+    """TWIN under both modules, committed before the scene's marks are built so they read the new head."""
+    scene.add_files({f'{prefix}/{TWIN}': 'def test_twin():\n    pass\n' for prefix in ('alpha', 'beta')})
+
+
 class TestTurnOnCheck:
     def test_every_mark_met_exits_0(self, readout, capsys, scene):
         config = all_marks_met(scene)
@@ -1145,6 +1151,49 @@ class TestTurnOnCheck:
         _code, lines, verdict = _turn_on(readout, capsys, scene, config)
 
         assert verdict['marks']['subset_failures'] == outcome, lines
+
+    @pytest.mark.defect('review:12430:9c4d073e6eed')
+    def test_a_module_relative_debt_naming_two_modules_twins_owns_nothing(self, readout, capsys, scene):
+        """A debt recorded module-relative cannot say which module's twin it is, so it owns neither module's."""
+        _add_twins(scene)
+        config = all_marks_met(scene, owned=False, failing=f'alpha::{TWIN}::test_twin')
+        assert scene.debt_owner(f'{TWIN}::test_twin')
+
+        code, lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert code == 1, lines
+        assert verdict['failed'] == ['subset_failures']
+        assert verdict['marks']['subset_failures'] == 'not_met'
+
+    @pytest.mark.parametrize(('debt', 'outcome'), [
+        (f'alpha::{TWIN}::test_twin', 'met'),
+        (f'alpha/{TWIN}::test_twin', 'met'),
+        (f'beta/{TWIN}::test_twin', 'not_met'),
+        (f'beta::{TWIN}::test_twin', 'not_met'),
+    ])
+    def test_a_debt_naming_one_twin_owns_only_that_twin(self, readout, capsys, scene, debt, outcome):
+        """An id equal to the failing id owns it; a repo-rooted or module-qualified id names one file, which owns
+        the failure only when it is the failing test's."""
+        _add_twins(scene)
+        config = all_marks_met(scene, owned=False, failing=f'alpha::{TWIN}::test_twin')
+        assert scene.debt_owner(debt)
+
+        code, lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert verdict['marks']['subset_failures'] == outcome, lines
+        if outcome == 'met':
+            assert code == 0, lines
+
+    def test_a_failing_id_naming_two_files_fails_closed(self, readout, capsys, scene):
+        """A root-level twin of alpha's A1 gives FAILING two real readings, so only an equal id could own it."""
+        scene.add_files({'tests/test_a1.py': 'def test_a1():\n    pass\n'})
+        config = all_marks_met(scene, owned=False)
+        assert scene.debt_owner(A1 + '::test_a1')
+
+        code, lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert verdict['marks']['subset_failures'] == 'not_met', lines
+        assert code == 1
 
     def test_a_read_fault_outside_the_readout_errors_still_ends_with_the_json_line(self, readout, capsys, scene):
         config = all_marks_met(scene)

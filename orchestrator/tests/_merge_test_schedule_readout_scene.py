@@ -339,6 +339,10 @@ class ReadoutScene:
     def replay(self, record: ReplayRecord) -> Path:
         return write_replay_record(self.root, record)
 
+    def add_files(self, files: Mapping[str, str]) -> str:
+        """Write *files* (repo-relative path to content) and commit them, so the checkout really holds them."""
+        return commit(self.root, 'add files', dict(files))
+
     def cover(self, run_key: str, paths: Iterable[str] = TEST_FILES, *, at: datetime = RECENT) -> None:
         """file_coverage rows for *paths* under *run_key*, through state.record_verdict."""
         asyncio.run(
@@ -529,6 +533,8 @@ def _covered_episode(node: str, task_id: str) -> Episode:
 TURN_ON_LANDINGS = 5
 #: A failing id of the turn-on replay, as replay.py records one (module::node).
 FAILING = 'alpha::tests/test_a1.py::test_a1'
+#: One module-relative test path that both modules can hold: a twin across alpha and beta.
+TWIN = 'tests/test_twin.py'
 
 
 def all_marks_met(
@@ -542,11 +548,12 @@ def all_marks_met(
     replay_wall: float = 50.0,
     owned: bool = True,
     failing_overflow: int = 0,
+    failing: str = FAILING,
 ) -> Path:
     """A scene meeting every turn-on mark, each knob taking one producer or one figure away; returns the config.
 
     rk1 ran A1 only (10 of U 200), so its replay may take (1 - 0.95/2) x 100 = 52.5 s; the lane move left out a
-    covered file, so no bound breach; the replay's failure is owned by a lane episode.
+    covered file, so no bound breach; the replay's one failure, *failing*, is owned by a lane episode.
     """
     config = scene.write_config(stop={'window_landings': TURN_ON_LANDINGS})
     fit = scene.fit()
@@ -560,9 +567,9 @@ def all_marks_met(
         scene.move('mk1', selection=selection('0' * 40, (A1,)))
     if replays:
         scene.replay(replay_record(
-            'rk1', wall_seconds=replay_wall, baseline_wall=100.0 if baseline else None, failing=(FAILING,),
+            'rk1', wall_seconds=replay_wall, baseline_wall=100.0 if baseline else None, failing=(failing,),
             failing_overflow=failing_overflow,
         ))
     if owned:
-        scene.own(FAILING)
+        scene.own(failing)
     return config
