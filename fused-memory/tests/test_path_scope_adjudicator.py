@@ -66,7 +66,7 @@ def _agent_result(
     turns: int = 0,
 ):
     """Build a minimal AgentResult for patching."""
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     return AgentResult(
         success=success,
@@ -633,7 +633,8 @@ class TestAdjudicatorInvocationLedger:
         assert kwargs['role'] == 'path_scope_adjudicator'
 
     async def test_one_adjudicate_call_lands_one_invocations_row(self, tmp_path):
-        from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+        from shared.cli_invoke import invoke_with_cap_retry
+        from shared.cli_result import AgentResult
         from shared.cost_store import CostStore
 
         from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
@@ -666,7 +667,8 @@ class TestAdjudicatorInvocationLedger:
         assert row['capped'] == 0
 
     async def test_failed_call_still_lands_a_row(self, tmp_path):
-        from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+        from shared.cli_invoke import invoke_with_cap_retry
+        from shared.cli_result import AgentResult
         from shared.cost_store import CostStore
 
         from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator

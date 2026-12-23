@@ -31,7 +31,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _git_root_helper import make_git_root
 from shared.account_reserve import WorkClass, WorkKind
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing import make_gate_mock
 from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 

@@ -29,7 +29,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _git_root_helper import make_git_root
 from pydantic import ValidationError
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import VerificationResult, VerificationVerdict

@@ -21,7 +21,7 @@ from unittest.mock import patch
 import aiosqlite
 import pytest
 from _curator_helpers import agent_result, batch_create_result, empty_corpus, make_config, prepared
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.prompt_artifact import PromptArtifactStore
 from shared.testing_reserve import (

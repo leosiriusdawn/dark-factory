@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from fused_memory.config.schema import ReconciliationConfig
 from reconciliation.stubbed_stage_cli import run_stage_answered_by

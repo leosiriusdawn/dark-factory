@@ -20,7 +20,7 @@ from reconciliation.escalation_queue_fixtures import (
     raising_escalation_queue_factory,
     thread_recording_factory,
 )
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.project_layout import escalation_queue_dir
 from shared.testing import make_gate_mock
 
