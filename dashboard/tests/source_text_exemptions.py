@@ -26,7 +26,6 @@ _LISTED: tuple[str, ...] = (
     'test_tab_tasks_status_counts.py',
     'test_tab_tasks_terminal_window.py',
     # task 9884 (π3 burndown and charts)
-    'test_census_tone_bindings.py',
     'test_charts_axis_labels.py',
     'test_charts_consumer_bindings.py',
     'test_charts_null_samples.py',
@@ -68,7 +67,6 @@ SOURCE_TEXT_EXEMPTIONS = governed_exceptions(
         'test_tab_tasks_runtime.py': Debt(TaskRef(9879)),
         'test_tab_tasks_status_counts.py': Debt(TaskRef(9879)),
         'test_tab_tasks_terminal_window.py': Debt(TaskRef(9879)),
-        'test_census_tone_bindings.py': Debt(TaskRef(9884)),
         'test_charts_axis_labels.py': Debt(TaskRef(9884)),
         'test_charts_consumer_bindings.py': Debt(TaskRef(9884)),
         'test_charts_null_samples.py': Debt(TaskRef(9884)),
