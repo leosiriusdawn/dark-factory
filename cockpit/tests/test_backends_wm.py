@@ -394,3 +394,46 @@ class TestWmBackendGoneTarget:
 
         assert any(r.levelno == logging.WARNING for r in caplog.records)
         assert runner.calls == []
+
+
+class TestWmBackendAgreesWithSharedWindowIds:
+    """B9 cockpit half: WmBackend reads window ids the way shared.session.windows does."""
+
+    _LISTING = '0x03200007 0 host other-title\n'
+
+    @pytest.mark.parametrize('wm_window_id', ['52428807', '0x3200007', '0x03200007'])
+    def test_every_encoding_of_one_window_is_alive(self, wm_window_id):
+        from cockpit.backends.base import CommandResult, DisplayTarget
+        from cockpit.backends.wm import WmBackend
+
+        runner = ScriptedRunner(
+            results={('wmctrl', '-l'): CommandResult(returncode=0, stdout=self._LISTING)}
+        )
+        target = DisplayTarget(kind='wm', wm_title='session-a', wm_window_id=wm_window_id)
+
+        assert WmBackend(run=runner).is_alive(target) is True
+
+    @pytest.mark.parametrize('wm_window_id', ['zz', ''])
+    @pytest.mark.parametrize(('wm_title', 'alive'), [('other-title', True), ('session-a', False)])
+    def test_an_unparseable_id_falls_through_to_the_title(self, wm_window_id, wm_title, alive):
+        from cockpit.backends.base import CommandResult, DisplayTarget
+        from cockpit.backends.wm import WmBackend
+
+        runner = ScriptedRunner(
+            results={('wmctrl', '-l'): CommandResult(returncode=0, stdout=self._LISTING)}
+        )
+        target = DisplayTarget(kind='wm', wm_title=wm_title, wm_window_id=wm_window_id)
+
+        assert WmBackend(run=runner).is_alive(target) is alive
+
+    def test_focus_issues_the_shared_canonical_form_of_a_decimal_id(self):
+        from shared.session.windows import canonical_window_id
+
+        from cockpit.backends.base import DisplayTarget
+        from cockpit.backends.wm import WmBackend
+
+        runner = ScriptedRunner()
+        target = DisplayTarget(kind='wm', wm_window_id='52428807')
+
+        assert WmBackend(run=runner).focus(target).ok is True
+        assert runner.calls == [['wmctrl', '-i', '-a', canonical_window_id('52428807')]]
