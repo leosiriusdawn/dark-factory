@@ -72,10 +72,9 @@ class TestBounds:
 
     def test_a_restart_only_leaf_cannot_be_assigned_in_process(self):
         section = TriageRolloutConfig()
-        with pytest.raises(ValidationError, match='frozen'):
-            section.enabled = True  # type: ignore[misc]
-        with pytest.raises(ValidationError, match='frozen'):
-            section.release_id = 'v1'  # type: ignore[misc]
+        for leaf, value in (('enabled', True), ('release_id', 'v1')):
+            with pytest.raises(ValidationError, match='frozen'):
+                setattr(section, leaf, value)
 
 
 class TestReloadTiers:

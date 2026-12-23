@@ -45,7 +45,7 @@ from fused_memory.services.triage_evidence import (
 from fused_memory.services.triage_store import STORE_FILENAME, TriageStore
 
 # Medium: real sqlite stores and a real escalation queue under tmp_path.
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'scripts' / 'triage_rollout.py'
 cli = load_script_module(SCRIPT_PATH, mod_name='triage_rollout_cli')

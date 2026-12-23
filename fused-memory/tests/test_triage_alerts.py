@@ -67,7 +67,7 @@ async def control(tmp_path: Path) -> AsyncIterator[TriageControlStore]:
 class _Emit:
     """A scripted emit: answers in order, recording the thread and the reminder flag of each call."""
 
-    def __init__(self, *answers: object) -> None:
+    def __init__(self, *answers: str | BaseException | None) -> None:
         self.answers = list(answers)
         self.calls: list[tuple[str, bool]] = []
         self.threads: set[int] = set()
@@ -78,7 +78,7 @@ class _Emit:
         answer = self.answers.pop(0) if self.answers else 'esc-default'
         if isinstance(answer, BaseException):
             raise answer
-        return answer  # type: ignore[return-value]
+        return answer
 
 
 @_needs_escalation

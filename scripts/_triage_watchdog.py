@@ -207,7 +207,7 @@ def register_audit_unit(repo_dir: str, log: LogSink, *, uv_bin: str, deadline_se
     ]
     try:
         result = subprocess.run(argv, check=False, timeout=REGISTRATION_TIMEOUT_SECS, capture_output=True, text=True)
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         log(f"systemd-run registration of {AUDIT_UNIT} failed: {exc!r}")
         return
     banner = (result.stderr or "").strip()

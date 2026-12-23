@@ -349,7 +349,8 @@ class TriageController:
         if model_call is None:
             model_call = candidate_model_call(candidate_client_kwargs(memory_service))
         if inputs is None:
-            inputs = _production_inputs(
+            inputs = await asyncio.to_thread(  # its expectations read the deployed prompt files
+                _production_inputs,
                 config, data_dir=data_dir, store=store, control=control, ledger=ledger,
                 memory_service=memory_service, clock=clock,
             )
@@ -378,7 +379,9 @@ class TriageController:
             if frozen is None:
                 await self._fault_stop(epoch, ControlFault.UNTRUSTED_EPOCH, now)
             else:
-                current = current_freeze(self._config, self._memory_service, project_scope=frozen.project_scope)
+                current = await asyncio.to_thread(  # the adjudicator fingerprint reads its prompt file
+                    current_freeze, self._config, self._memory_service, project_scope=frozen.project_scope,
+                )
                 drifted = _drifted(frozen, current)
                 if drifted:
                     logger.warning('triage controller: epoch %s drifted on %s', epoch.epoch_id, drifted)
@@ -433,10 +436,11 @@ class TriageController:
 
     # -- the supervised tick ---------------------------------------------------
 
-    def _count_error(self, exc: BaseException, where: str) -> None:
+    def _count_error(self, exc: BaseException) -> str:
+        """Count *exc* for the next worker beat and return its class name for the caller's log line."""
         self._tick_errors += 1
         self._last_error = type(exc).__name__
-        logger.warning('triage controller: %s failed (%s)', where, self._last_error)
+        return self._last_error
 
     def _worker_detail(self) -> dict[str, Any]:
         evaluation = self._evaluation
@@ -465,7 +469,7 @@ class TriageController:
             await self._start_due_evaluation(now)
             await self._deliver(now)
         except Exception as exc:  # a tick's failure is counted, never the worker's death
-            self._count_error(exc, 'tick')
+            logger.warning('triage controller: tick failed (%s)', self._count_error(exc))
 
     async def _start_due_evaluation(self, now: datetime) -> None:
         if self._evaluation is not None and not self._evaluation.done():
@@ -486,7 +490,7 @@ class TriageController:
                 suspended=self._config.triage_rollout.suspend_overrides,
             )
         except Exception as exc:  # counted on the next beat; the next due tick evaluates again
-            self._count_error(exc, 'evaluation')
+            logger.warning('triage controller: evaluation failed (%s)', self._count_error(exc))
             return None
 
     async def join_evaluation(self) -> Applied | None:
@@ -527,7 +531,7 @@ class TriageController:
         try:
             await self._beat(self._clock())
         except Exception as exc:  # the next tick beats again
-            self._count_error(exc, 'keep-alive beat')
+            logger.warning('triage controller: keep-alive beat failed (%s)', self._count_error(exc))
 
     # -- the single-service authority ------------------------------------------
 

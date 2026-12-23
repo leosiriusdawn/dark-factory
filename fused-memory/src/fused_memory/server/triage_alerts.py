@@ -193,6 +193,7 @@ async def deliver_due_alerts(
     resolved and never reminded again.
     """
     counts = {'delivered': 0, 'failed': 0, 'reminded': 0, 'resolved': 0}
+    store_unavailable = False
     try:
         for alert in await control.due_alerts(now, limit=limit):
             escalation_id, error = await _file(emit, alert, reminder=False, timeout_s=filing_timeout_s)
@@ -217,5 +218,8 @@ async def deliver_due_alerts(
             counts['reminded' if escalation_id is not None else 'failed'] += 1
     except TriageControlUnavailable as exc:
         logger.warning('triage_alerts: control store unavailable (%s)', exc.reason.value)
-        return DeliveryReport(**counts, store_unavailable=True)
-    return DeliveryReport(**counts)
+        store_unavailable = True
+    return DeliveryReport(
+        delivered=counts['delivered'], failed=counts['failed'], reminded=counts['reminded'],
+        resolved=counts['resolved'], store_unavailable=store_unavailable,
+    )
