@@ -6,8 +6,8 @@ client the production credential path builds is the one under test. The
 triage-count class drives that real client over an in-memory transport
 instead, because its subject is the count and not the wire. Every
 retry wait is configured to zero, or named by a ``retry-after: 0``, so no test
-sleeps: the work units counted are the requests the server recorded and the
-verdict's ``attempts``.
+sleeps: the work units counted are the requests the server (or the in-memory
+handler) recorded and the verdict's ``attempts``.
 """
 
 from __future__ import annotations

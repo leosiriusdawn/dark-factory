@@ -1,4 +1,4 @@
-"""The REAL openai SDK client over an ``httpx.MockTransport``, and the transport failures to feed it."""
+"""The REAL openai SDK client over an ``httpx.MockTransport``, and the canned answers and transport failures to feed it."""
 
 from __future__ import annotations
 
