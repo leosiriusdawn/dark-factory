@@ -29,7 +29,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
 from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeRun
-from orchestrator.merge_lane.known_red import ArmSource, KnownRedBook
+from orchestrator.merge_lane.known_red import ArmSource, KnownRedBook, MainRedRelease
 from orchestrator.merge_lane.known_red_ancestry import GitAncestry
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles, LogControls
 from orchestrator.merge_lane.post_merge_verify import (
@@ -152,7 +152,7 @@ class _Scene:
             in_flight_below=0,
         )
 
-    async def verify(self, verifier: FakeVerifier, **options: Any) -> MergeOutcome | None:
+    async def verify(self, verifier: FakeVerifier, **options: Any) -> MergeOutcome | MainRedRelease | None:
         kwargs: dict[str, Any] = {
             'timeouts': {}, 'enospc_retries': {}, 'max_timeouts': 3, 'max_enospc': 1,
             'on_result': self.results.append, 'halt_hook': self.halts.append,
@@ -253,14 +253,14 @@ class TestTheCoverAtDispatch:
             FakeVerifier(VerifyScript(result=_red(T_ID))), schedule_tree=on.tree(built_on_task=FIX_TASK),
         )
 
-        assert outcome is not None and outcome.status == 'blocked'
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
 
     async def test_scenario_34_a_root_older_than_the_first_red_is_not_covered(self, scenes: SceneFactory) -> None:
         scene = await scenes(first_red=NEWER)
 
         outcome = await scene.verify(FakeVerifier(VerifyScript(result=_red(T_ID))))
 
-        assert outcome is not None and outcome.status == 'blocked'
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
 
     @pytest.mark.parametrize('case', ['off', 'log', 'no_handles', 'no_tree'])
     async def test_no_cover_outside_mode_on_or_without_a_root(self, scenes: SceneFactory, case: str) -> None:
@@ -330,7 +330,7 @@ class TestThePassTail:
 
         outcome = await on.verify(FakeVerifier(VerifyScript(result=_narrow_pass())))
 
-        assert outcome is not None and outcome.status == 'blocked'
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert outcome.reason.startswith(TRIVIAL_PASS_MAIN_RED_REASON_PREFIX), outcome.reason
         assert unowned in outcome.reason
         assert f'{MODULE}/{T_ID}' not in outcome.reason

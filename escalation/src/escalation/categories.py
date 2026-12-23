@@ -60,6 +60,8 @@ class EscalationCategory(StrEnum):
     # orchestrator/src/orchestrator/merge_lane/known_red.py files each.
     KNOWN_RED_BOOK_UNLOADABLE = 'known_red_book_unloadable'
     KNOWN_RED_EXPIRED = 'known_red_expired'
+    # A request past merge_known_red.release_cap (task 12439): merge_lane/known_red_arm.py files it.
+    KNOWN_RED_RELEASE_CAP = 'known_red_release_cap'
     KNOWN_RED_STORM = 'known_red_storm'
     LANDED_ROW_PARKED_OVERDUE = 'landed_row_parked_overdue'
     LANDING_DETECTOR_GIT_ERROR = 'landing_detector_git_error'

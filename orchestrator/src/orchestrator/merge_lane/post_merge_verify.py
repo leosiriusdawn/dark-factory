@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 from shared.merge_evidence import VerdictFacts
 from shared.project_layout import verify_logs_dir
@@ -35,7 +35,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.known_red_wire import WireCover
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.history_leg import HistoryLegRunner
-from orchestrator.merge_lane.known_red import Cover
+from orchestrator.merge_lane.known_red import Cover, MainRedRelease
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.known_red_pass import dispatch_cover, unowned_ids, wire_cover
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
@@ -191,6 +191,86 @@ def placeholder_local_runner(
     )
 
 
+@overload
+async def run_post_merge_verify(
+    git_ops: GitOps,
+    req: MergeRequest,
+    merge_wt: Path,
+    *,
+    timeouts: dict[str, int],
+    enospc_retries: dict[str, int],
+    max_timeouts: int,
+    max_enospc: int,
+    verifier: VerifyPort,
+    max_narrowed: int = 1,
+    narrowed_retries: dict[str, int] | None = None,
+    event_store: EventStore | None = None,
+    merge_sha: str = '',
+    on_result: Callable[[VerifyResult], None] | None = None,
+    verdict_sink: VerdictSink | None = None,
+    shadow_baseline_sink: dict[str, str] | None = None,
+    quarantine_divergent: Callable[[str, str], None] | None = None,
+    keep_worktrees: Collection[Path] | None = None,
+    runner: VerifyRunner | None = None,
+    escalation_queue: Any = None,
+    halt_hook: Callable[[str], None] | None = None,
+    dry_run_handles: DryRunInvestigationHandles | None = None,
+    main_health_probe_handles: MainHealthProbeHandles | None = None,
+    depth: int | None = None,
+    speculative: bool | None = None,
+    chain_items: int = 1,
+    chain_build_ms: int | None = None,
+    merge_base_sha: str | None = None,
+    main_sha: str | None = None,
+    history_leg_command: str | None = None,
+    dispatch_facts: MergeVerifyDispatchFacts | None = None,
+    narrow_gate_base: str | None = None,
+    decided_gate: DecidedGate | None = None,
+    schedule_tree: ScheduleTree | None = None,
+    known_red: None = None,
+) -> MergeOutcome | None: ...
+
+
+@overload
+async def run_post_merge_verify(
+    git_ops: GitOps,
+    req: MergeRequest,
+    merge_wt: Path,
+    *,
+    timeouts: dict[str, int],
+    enospc_retries: dict[str, int],
+    max_timeouts: int,
+    max_enospc: int,
+    verifier: VerifyPort,
+    max_narrowed: int = 1,
+    narrowed_retries: dict[str, int] | None = None,
+    event_store: EventStore | None = None,
+    merge_sha: str = '',
+    on_result: Callable[[VerifyResult], None] | None = None,
+    verdict_sink: VerdictSink | None = None,
+    shadow_baseline_sink: dict[str, str] | None = None,
+    quarantine_divergent: Callable[[str, str], None] | None = None,
+    keep_worktrees: Collection[Path] | None = None,
+    runner: VerifyRunner | None = None,
+    escalation_queue: Any = None,
+    halt_hook: Callable[[str], None] | None = None,
+    dry_run_handles: DryRunInvestigationHandles | None = None,
+    main_health_probe_handles: MainHealthProbeHandles | None = None,
+    depth: int | None = None,
+    speculative: bool | None = None,
+    chain_items: int = 1,
+    chain_build_ms: int | None = None,
+    merge_base_sha: str | None = None,
+    main_sha: str | None = None,
+    history_leg_command: str | None = None,
+    dispatch_facts: MergeVerifyDispatchFacts | None = None,
+    narrow_gate_base: str | None = None,
+    decided_gate: DecidedGate | None = None,
+    schedule_tree: ScheduleTree | None = None,
+    known_red: KnownRedHandles,
+) -> MergeOutcome | MainRedRelease | None: ...
+
+
 async def run_post_merge_verify(
     git_ops: GitOps,
     req: MergeRequest,
@@ -227,12 +307,13 @@ async def run_post_merge_verify(
     decided_gate: DecidedGate | None = None,
     schedule_tree: ScheduleTree | None = None,
     known_red: KnownRedHandles | None = None,
-) -> MergeOutcome | None:
+) -> MergeOutcome | MainRedRelease | None:
     """Run post-merge verification for a single task.
 
     Returns ``None`` when verification passes; returns a ``MergeOutcome``
     (and cleans up *merge_wt*) when it fails via a controlled path (disk
-    guard, verify-not-passed).  Does **not** contain a ``try/except`` — any
+    guard, verify-not-passed), or, only with *known_red* in mode on, a
+    ``MainRedRelease`` when every failing check fails on the root.  Does **not** contain a ``try/except`` — any
     exception from the verify propagates to the caller;
     ``SpeculativeMergeWorker`` wraps the call in a ``try/except`` that maps a
     raised verify to a ``'Verification error: ...'`` outcome.
@@ -471,7 +552,7 @@ class _PostMergeVerify:
     def archive_root(self) -> Path:
         return verify_logs_dir(self.req.config.project_root)
 
-    async def run(self) -> MergeOutcome | None:
+    async def run(self) -> MergeOutcome | MainRedRelease | None:
         # Pre-verify disk guard: if free space is low, prune stale merge
         # worktrees; if still low, skip the build and escalate as transient
         # infra rather than entering a doomed multi-minute ENOSPC build.
@@ -512,7 +593,7 @@ class _PostMergeVerify:
         """
         return dataclasses.replace(self, gate_decision=decision)
 
-    async def _verify(self) -> MergeOutcome | None:
+    async def _verify(self) -> MergeOutcome | MainRedRelease | None:
         planned = dataclasses.replace(self, schedule=await self._plan_schedule(), cover=await self._plan_cover())
         return await planned._verify_planned()
 
@@ -548,7 +629,7 @@ class _PostMergeVerify:
     def _test_selection(self) -> WireSelection | None:
         return None if self.schedule is None else self.schedule.wire
 
-    async def _verify_planned(self) -> MergeOutcome | None:
+    async def _verify_planned(self) -> MergeOutcome | MainRedRelease | None:
         task_files = await self._task_files()
         # Projected from the SAME effective set the LocalRunner receives
         # (INV-5), so the remote's reconstruction of it yields the identical
@@ -570,7 +651,9 @@ class _PostMergeVerify:
             return await dataclasses.replace(self, runner=None)._verdict(task_files, spec)
         return await self._verdict(task_files, remote_spec)
 
-    async def _verdict(self, task_files: tuple[str, ...] | None, spec: MergeVerifySpec) -> MergeOutcome | None:
+    async def _verdict(
+        self, task_files: tuple[str, ...] | None, spec: MergeVerifySpec,
+    ) -> MergeOutcome | MainRedRelease | None:
         started = time.monotonic()
         attempts = await self._dispatch_attempts(self._pool(task_files), spec)
         duration_ms = int((time.monotonic() - started) * 1000)
@@ -1010,6 +1093,18 @@ class _PostMergeVerify:
             root_commit=None if self.schedule_tree is None else self.schedule_tree.tree.root_commit,
             known_red=self.known_red,
             facts=facts,
+            # The schedule's Mode has no `on` until leaf C1, so every failing file counts as stale.
+            stale_files=None,
+            member_task_ids=self._member_task_ids,
+            will_be_scanned=self._will_be_scanned(facts),
+        )
+
+    def _will_be_scanned(self, facts: VerdictFacts | None) -> bool:
+        """Whether the culprit scan takes this red: a batch of two or more, a live scan, and no blocker."""
+        failing = None if facts is None else facts.failing
+        return (
+            self.chain_items >= 2 and self.known_red is not None and self.known_red.scanning()
+            and failing is not None and failing.blocker is None
         )
 
     async def _pass_outcome(self, verify: VerifyResult) -> MergeOutcome | None:

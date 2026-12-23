@@ -492,6 +492,10 @@ class KnownRedBook:
         """Distinct files the root control armed in the trailing window, cleared rows included."""
         return frozenset(row.entry.check.file for row in self._rows.values() if self._in_storm_window(row.entry, now))
 
+    def storming_now(self) -> bool:
+        """:meth:`storming` at the book's own clock."""
+        return self.storming(self._clock())
+
     def storming(self, now: datetime) -> bool:
         """True while more than ``arm_storm_files`` files were armed by the control in 24 hours (D8, INV-4)."""
         return len(self._storm_files(now)) > self._settings().arm_storm_files

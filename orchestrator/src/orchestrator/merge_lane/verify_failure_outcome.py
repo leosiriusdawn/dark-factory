@@ -34,7 +34,18 @@ from orchestrator.merge_lane.disposition import (
     SkewEvidence,
     classify_merge_failure_disposition,
 )
-from orchestrator.merge_lane.known_red_arm import ArmCandidate, KnownRedHandles, arm_decision
+from orchestrator.merge_lane.known_red import MainRedRelease
+from orchestrator.merge_lane.known_red_arm import (
+    ArmCandidate,
+    ArmPorts,
+    ArmResult,
+    BlameOnly,
+    KnownRedHandles,
+    RedAtRoot,
+    Release,
+    TodaysPath,
+    take_red,
+)
 from orchestrator.merge_lane.main_health_probe import (
     MainHealthProbeHandles,
     ProbeAnswer,
@@ -55,6 +66,7 @@ from orchestrator.verify import (
 )
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_classify import reports_disk_full
+from orchestrator.verify_known_red import without_checks
 from orchestrator.verify_runner import (
     UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY,
     is_flock_contention_failure,
@@ -511,6 +523,12 @@ class RedVerifyContext:
     root_commit: str | None = None
     known_red: KnownRedHandles | None = None
     facts: VerdictFacts | None = None
+    # Task 12439: the failing files stale at the root (None: every one), the tested tree's tasks,
+    # whether the culprit scan takes this red, and whether a main probe may run for it.
+    stale_files: frozenset[str] | None = None
+    member_task_ids: frozenset[str] = frozenset()
+    will_be_scanned: bool = False
+    probe_main: bool = True
 
     @property
     def investigates_owner(self) -> bool:
@@ -532,41 +550,39 @@ class RedVerifyContext:
             event_store=self.event_store, verifier=self.verifier,
         )
 
-    def start_known_red_control(self, verify: VerifyResult) -> bool:
-        """Start the detached root control of this red when the arm would take it; True when one started.
+    async def take_known_red(self, verify: VerifyResult) -> ArmResult:
+        """What the known-red arm does with this red (plans/rotating-merge-test-schedule-prd.md §6.7).
 
-        Mode ``log`` records the control and nothing more (plans/rotating-merge-test-schedule-prd.md
-        §6.7): the red's outcome never depends on it, so any failure here is logged and swallowed.
+        A failure inside the arm is logged and gives today's path: the book never makes a red worse.
         """
-        try:
-            return self._start_known_red_control(verify)
-        except Exception:
-            logger.exception('known-red: starting the root control of %s failed; the red is unchanged', self.req.task_id)
-            return False
-
-    def _start_known_red_control(self, verify: VerifyResult) -> bool:
-        known_red = self.known_red
-        settings = self.req.config.merge_known_red
-        decision = arm_decision(ArmCandidate(
-            book_present=known_red is not None,
-            facts=self.facts,
-            red_test_modules=red_test_modules(verify.units),
-            root_commit=self.root_commit,
-            will_be_scanned=not self.investigates_owner,
-            stale_files=None,
-        ))
-        if known_red is None or self.root_commit is None:
-            return False
-        return known_red.controls.start(
-            decision, mode=settings.mode, git_ops=self.git_ops, config=self.req.config,
-            module_configs=self.req.config.module_configs_or_empty, event_store=self.event_store,
-            root_commit=self.root_commit, request_id=self.req.request_id, task_id=self.req.task_id,
-            budget_secs=settings.root_control_budget_secs,
+        red = RedAtRoot(
+            candidate=ArmCandidate(
+                book_present=self.known_red is not None,
+                facts=self.facts,
+                red_test_modules=red_test_modules(verify.units),
+                root_commit=self.root_commit,
+                will_be_scanned=self.will_be_scanned,
+                stale_files=self.stale_files,
+            ),
+            member_task_ids=self.member_task_ids,
+            request_id=self.req.request_id,
+            task_id=self.req.task_id,
         )
+        ports = ArmPorts(
+            git_ops=self.git_ops, config=self.req.config, module_configs=self.req.config.module_configs_or_empty,
+            event_store=self.event_store, escalation_queue=self.escalation_queue,
+        )
+        try:
+            return await take_red(self.known_red, red, settings=self.req.config.merge_known_red, ports=ports)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception('known-red: the arm failed on the red of %s; the red is unchanged', self.req.task_id)
+            return TodaysPath(probe_arms=False)
 
     async def classify_main_health(self, verify: VerifyResult) -> MergeOutcome | None:
         """The synchronous main-health probe's outcome; None when the probe is deferred or the owner not investigated."""
-        if self.main_health_probe_handles is not None or not self.investigates_owner:
+        if self.main_health_probe_handles is not None or not self.investigates_owner or not self.probe_main:
             return None
         return await classify_main_health_red(
             self.git_ops, self.req, verify, self.event_store, escalation_queue=self.escalation_queue,
@@ -576,7 +592,7 @@ class RedVerifyContext:
 
     def spawn_main_health_probe(self, verify: VerifyResult) -> bool:
         """Spawn the deferred main-health probe; True when one is in flight."""
-        if not self.investigates_owner:
+        if not self.investigates_owner or not self.probe_main:
             return False
         return spawn_main_health_probe(
             self.main_health_probe_handles, self.git_ops, self.req, verify,
@@ -585,8 +601,11 @@ class RedVerifyContext:
         )
 
 
-async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome:
-    """The blocked outcome a red post-merge *verify* earns, arm by arm in priority order."""
+async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome | MainRedRelease:
+    """The blocked outcome a red post-merge *verify* earns, arm by arm in priority order.
+
+    In known-red mode on, a red whose failing checks all fail on the root is released instead.
+    """
     infra = infra_red(verify)
     # Flock-worktree-contention sentinel (task 2307 β): a laptop-side verify
     # reported that .merge_verify.lock was already held (task 2306 α).  Checked
@@ -638,8 +657,14 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
             f'and did not clear after retry. {verify.summary}',
         )
 
-    # The known-red book's control (task 12435): detached, recorded, and never steering this outcome.
-    ctx.start_known_red_control(verify)
+    # The known-red arm (tasks 12435, 12439): in log a detached control that steers nothing; in on a
+    # control on the root that may release the request or narrow its blame to main's other checks.
+    taken = await ctx.take_known_red(verify)
+    if isinstance(taken, Release):
+        return taken.release
+    if isinstance(taken, BlameOnly):
+        blamed = without_checks(verify, (check.covered for check in taken.armed))
+        return await _task_fault_outcome(blamed, dataclasses.replace(ctx, probe_main=False))
 
     # Main-health probe: classify whether this failure is pre-existing on bare
     # main HEAD rather than introduced by this merge.  The merge worktree is

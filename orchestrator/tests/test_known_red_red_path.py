@@ -103,6 +103,9 @@ class _Scene:
         self.tasks: set[asyncio.Task[Any]] = set()
         self.runner = ByCheckRunner()
         self.scanning = False
+        #: The dry runs and main probes the reds spawned, each cancelled before it ran any git.
+        self.dry_run_tasks: list[asyncio.Task[Any]] = []
+        self.probe_tasks: list[asyncio.Task[Any]] = []
 
     @property
     def db(self) -> Path:
@@ -126,11 +129,23 @@ class _Scene:
         return RedVerifyContext(**fields)
 
     async def red(self, *checks: FileCheck, **overrides: Any) -> MergeOutcome | MainRedRelease:
-        return await red_verify_outcome(_red(*checks), self.context(*checks, **overrides))
+        outcome = await red_verify_outcome(_red(*checks), self.context(*checks, **overrides))
+        self._stop_investigations()
+        return outcome
 
     async def today(self, *checks: FileCheck) -> MergeOutcome | MainRedRelease:
         """The outcome the same red earns with no book: what mode off and every refusal give."""
-        return await red_verify_outcome(_red(*checks), self.context(*checks, with_book=False))
+        return await self.red(*checks, known_red=None)
+
+    def _stop_investigations(self) -> None:
+        """Record and cancel the investigations the last red spawned, before the loop ever runs them."""
+        for spawned, record in (
+            (self.dry_runs.background_tasks, self.dry_run_tasks), (self.probes.background_tasks, self.probe_tasks),
+        ):
+            fresh = spawned - set(record)
+            for task in fresh:
+                task.cancel()
+            record.extend(fresh)
 
     def rows(self, event_type: str) -> list[tuple[str | None, dict]]:
         with sqlite3.connect(self.db) as conn:
@@ -143,7 +158,7 @@ class _Scene:
         return {entry.check for entry in self.book_scene.book.open()}
 
     def spawned(self) -> set[asyncio.Task[Any]]:
-        return self.dry_runs.background_tasks | self.probes.background_tasks | self.tasks
+        return {*self.dry_run_tasks, *self.probe_tasks, *self.tasks}
 
 
 @pytest_asyncio.fixture
@@ -194,7 +209,7 @@ class TestTheRelease:
         assert release['checks'] == [{'file': T.file, 'test_id': T.test_id}]
         assert release['checks_overflow'] == 0
         assert scene.verifier.investigations == []
-        assert scene.spawned() == set()
+        assert (scene.dry_run_tasks, scene.probe_tasks, scene.tasks) == ([], [], set())
 
     async def test_scenario_19_a_check_passing_on_the_root_is_blamed_as_today(self, scenes) -> None:
         scene = await scenes()
@@ -214,7 +229,7 @@ class TestTheRelease:
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert 'test_u' in outcome.reason
         assert 'test_t' not in outcome.reason
-        assert scene.probes.background_tasks == set()
+        assert scene.probe_tasks == []
 
     async def test_scenario_21_without_handles_the_outcome_is_todays(self, scenes) -> None:
         scene = await scenes()
@@ -256,7 +271,7 @@ class TestWhatTheControlIsNotSent:
         assert scene.runner.calls == []
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert 'test_t' in outcome.reason
-        assert scene.probes.background_tasks == set()
+        assert scene.probe_tasks == []
         assert scene.open_checks() == {T}
 
 
