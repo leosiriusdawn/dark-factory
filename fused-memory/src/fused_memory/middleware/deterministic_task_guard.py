@@ -196,12 +196,12 @@ def _validate_milestone(milestone: Any) -> dict[str, Any] | None:
     return None
 
 
-def _validate_recheck_secs(before_done: dict[str, Any], milestone: Any) -> dict[str, Any] | None:
-    """Validate a declared before_done.recheck_secs by delegating to its shared homes.
+def _validate_recheck_secs_shape(before_done: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate a declared before_done.recheck_secs against ``BeforeDone``, its shared home.
 
     Returns a ValidationError dict on failure, or None when valid or absent.
     ``BeforeDone`` is consulted only when ``recheck_secs`` is present, so a
-    recheck-free submission is judged exactly as before.
+    recheck-free submission is judged exactly as before. Reads only *before_done*.
     """
     if before_done.get('recheck_secs') is None:
         return None
@@ -215,6 +215,18 @@ def _validate_recheck_secs(before_done: dict[str, Any], milestone: Any) -> dict[
                 "kind='predicate' action; drop it if the predicate never answers 'not yet'."
             ),
         )
+    return None
+
+
+def _recheck_secs_milestone_error(before_done: Any, milestone: Any) -> dict[str, Any] | None:
+    """A declared before_done.recheck_secs needs a dated milestone (``recheck_secs_milestone_conflict``).
+
+    Returns a ValidationError dict on failure, or None when *before_done* is not a dict, carries
+    no ``recheck_secs``, or the milestone is dated. Needs no well-formed ``before_done``, so it
+    is judged even behind another ``before_done`` violation.
+    """
+    if not isinstance(before_done, dict) or before_done.get('recheck_secs') is None:
+        return None
     conflict = recheck_secs_milestone_conflict(milestone)
     if conflict is not None:
         return _validation_error(
@@ -517,36 +529,39 @@ def deterministic_task_violations(
 ) -> list[GuardViolation]:
     """Every invariant :func:`deterministic_task_error` checks that *metadata* breaks, in its order.
 
-    Each clause is judged on its own, so a violation behind an earlier one is still reported.
-    Two dependencies stay: an invalid ``task_kind`` or unreadable metadata is the only
-    violation reported, and the recheck clause runs only on a ``before_done`` that passed
-    invariant 4, since it splats that payload into ``BeforeDone``. Arguments as
+    Each clause is judged on its own, so a violation behind an earlier one is still reported,
+    an invalid ``task_kind`` included. Unreadable metadata ends judging, since no clause has
+    anything to read. The recheck clause's shape half runs only on a ``before_done`` that
+    passed invariant 4, since it splats that payload into ``BeforeDone``; its milestone half
+    runs on any dict ``before_done`` carrying ``recheck_secs``. Arguments as
     :func:`deterministic_task_error`.
     """
+    violations: list[GuardViolation] = []
+
+    def note(clause: str, reads: set[str] | frozenset[str], err: dict[str, Any] | None) -> bool:
+        if err is not None:
+            violations.append(GuardViolation(clause, frozenset(reads), err))
+        return err is None
+
     # Invariant 1: enum
     if task_kind not in _VALID_KINDS:
         valid_list = ', '.join(repr(k) for k in sorted(_VALID_KINDS))
-        return [GuardViolation('task_kind', frozenset({'task_kind'}), _validation_error(
+        note('task_kind', {'task_kind'}, _validation_error(
             f"task_kind={task_kind!r} is not valid; must be one of {valid_list}.",
             hint=(
                 "Use task_kind='normal' (default) for ordinary tasks or "
                 "task_kind='deterministic' for tasks with a pre-done action "
                 "(before_done) or a mandatory escalation gate (always_escalates)."
             ),
-        ))]
+        ))
 
     meta = _guarded_projection(metadata)
     if meta is None:
-        return [GuardViolation('not_an_object', GUARDED_METADATA_KEYS, _validation_error(
+        note('not_an_object', GUARDED_METADATA_KEYS, _validation_error(
             'metadata is not a JSON object, so no task metadata invariant can be checked.',
             hint='Send metadata as a JSON object (a dict, or a JSON string that encodes one).',
-        ))]
-    violations: list[GuardViolation] = []
-
-    def note(clause: str, reads: set[str], err: dict[str, Any] | None) -> bool:
-        if err is not None:
-            violations.append(GuardViolation(clause, frozenset(reads), err))
-        return err is None
+        ))
+        return violations
 
     before_done = meta.get('before_done')
     # Use identity check (is True) rather than bool() so that non-bool truthy values
@@ -605,7 +620,11 @@ def deterministic_task_violations(
             stat_script=stat_script,
         ))
         if well_formed:
-            note('recheck_secs', {'before_done', 'milestone'}, _validate_recheck_secs(before_done, milestone))
+            note('recheck_secs', {'before_done'}, _validate_recheck_secs_shape(before_done))
+        note(
+            'recheck_secs_milestone', {'before_done', 'milestone'},
+            _recheck_secs_milestone_error(before_done, milestone),
+        )
 
     # Invariant 5 (PRD recurring-deterministic-tasks C-1, task 4676):
     # metadata.recurrence carrier contract. Deliberately after invariant 4, so a bad
