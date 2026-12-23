@@ -314,3 +314,121 @@ POST has none. No POST case exists to list.
   stale record. That would be a lane that is live but whose record does not
   say assigned (task 7863 freshened the record on reuse), and nothing here
   shows one: every POST reset is accounted for by the gate.
+
+## Free space: trend, floors, plateau
+
+Script: `free_space.py.txt`. The source is the pool-health `free=NNNGiB`
+5-minute series, from 12-08 to the snapshot, plus the snapshot `df`.
+
+**Units.** df and pool-health print GiB (2^30 bytes). The task's "3.2 TB"
+OCT figure is decimal: 3.2 × 10^12 bytes is 2,980 GiB [i, arithmetic]. The
+anchors are esc-7865-1's flip-time figures [r]: 2,412 GiB at the 14:00–14:20Z
+evidence check and 2,461 GiB at 19:55Z. The first POST sample reads 2,453 GiB
+[m].
+
+### Daily series [m]
+
+| day (UTC) | PRE min / mean / max | | day (UTC) | POST min / mean / max |
+|---|---|---|---|---|
+| 12-08 (from 16:57) | 3,220 / 3,302 / 3,381 | | 12-15 (from 19:55) | 2,286 / 2,405 / 2,524 |
+| 12-09 | 2,879 / 3,183 / 3,312 | | 12-16 | 2,074 / 2,313 / 2,477 |
+| 12-10 | 2,798 / 3,012 / 3,178 | | 12-17 | 1,739 / 2,004 / 2,239 |
+| 12-11 | 2,873 / 3,048 / 3,129 | | 12-18 | 1,680 / 1,869 / 2,040 |
+| 12-12 | 2,793 / 3,069 / 3,129 | | 12-19 | 1,334 / 1,543 / 1,661 |
+| 12-13 | 2,781 / 3,004 / 3,124 | | 12-20 | **1,172** / 1,525 / 1,898 |
+| 12-14 | 2,100 / 2,574 / 3,013 | | 12-21 | 1,527 / 1,814 / 1,939 |
+| 12-15 (to 16:57) | 2,120 / 2,328 / 2,511 | | 12-22 (to 19:55) | 1,600 / 1,794 / 2,096 |
+
+- **POST minimum: 1,172 GiB at 2026-12-20T14:51Z** [m]. The PRE minimum was
+  2,100 GiB at 12-14T20:00Z. At the snapshot, `df` read 1,959 GiB.
+- **The series is not monotone** [m]. After the minimum, free space rose
+  in steps. Seven 5-minute intervals in POST+ gained 150 GiB or more:
+  12-18 02:15Z +169, 12-20 16:01Z +162, 12-20 17:37Z **+485**,
+  12-20 21:27Z +174, 12-20 22:12Z +258, 12-21 00:28Z +153 and
+  12-22 18:28Z +151. The largest, +485 GiB at 12-20 17:32→17:37Z, overlaps
+  no orchestrator pass that reset anything (the passes at 17:31:08Z and
+  17:41:56Z reset 0). The timer did nothing but print `not invoked`, and
+  runs.db holds no worktree event in that interval. Its cause is not
+  attributed here. Something other than the two GC arms frees, and consumes,
+  hundreds of GiB on this pool.
+
+### Slope [m]
+
+| window | 5-min OLS (naive SE) | daily-mean OLS, 95% CI (t, n−2 df) |
+|---|---|---|
+| PRE | −119.4 GiB/day (2.2) | −120.4 [−210.4, −30.5], 7 days |
+| POST | −92.0 GiB/day (2.4) | −92.9 [−202.7, +16.9], 7 days |
+| POST+ (flip → snapshot) | −61.9 GiB/day (2.4) | – |
+
+The 5-minute samples are strongly autocorrelated, so the naive SE is far too
+small. The daily-mean CI is the honest one. **Free space fell faster in PRE,
+with both arms resetting about 1,400 lanes/day, than in POST** [m]. The POST
+CI includes zero. The cutover did not speed up the decline. The decline
+predates the cutover, so it is not an effect of the record gate.
+
+### Floor events [m]
+
+None. No sample in PRE, POST or POST+ is below 500 GiB (soft floor) or
+200 GiB (emergency floor). The timer printed `not invoked` on all 671 POST
+runs (see GC arms), and the orchestrator logged no soft-pressure defer: its
+minimum free was 1,172 GiB.
+
+### Plateau
+
+**(a) Turnover-bounded accretion** [i]. Inputs, all from POST:
+
+- lanes accreting: `preserved_assigned` averages 51.4 per pass. It was 51.6
+  on the first day and 52.4 on the last [m].
+- re-key rate: 278 acquires gave a `_lane-N` to a different task than its
+  previous acquirer, 39.7/day over 57 lanes. Routes: recycle 241, reuse 173,
+  reset_in_place_reattach 32, disk_backstop_reuse 2 [m]. (OCT: 32 of 56
+  records re-keyed in 1.5 days [r].)
+- lane lifetime: a tenure is one task's hold on a lane, from its acquire to
+  the next acquire by another task. 278 tenures started in POST, censored at
+  POST end. Mean 1.02 days, p50 0.54 days, steady-state mean age
+  E[T²]/(2E[T]) = 1.24 days [m].
+- per-lane accretion: the POST slope over the lanes accreting,
+  92.9 / 51.4 = 1.81 GiB per lane-day [i]. That is net of what the GC and the
+  recycle reseeds free.
+- the 14-day bound: no lane reached it (`downgraded_assigned` = 0) [m].
+
+Arithmetic, plateau ≈ free at the flip − lanes × accretion × lifetime:
+
+- With the measured lifetime (mean age 1.24 d): 51.4 × 1.81 × 1.24 = 115 GiB,
+  so the plateau would be about 2,461 − 115 = 2,346 GiB. **The data refute
+  this variant.** The observed POST minimum, 1,172 GiB, is 1,174 GiB below
+  it. Re-keyed lanes turn over in about a day, so whatever drove the 5-day
+  decline is not bounded by their turnover.
+- With the lifetime capped at 14 days: 51.4 × 1.81 × 14 = 1,302 GiB, a
+  plateau of about 1,159 GiB. Because the per-lane rate was derived from the
+  slope, this is the same as "decline at the POST slope for 14 days, then
+  stop". It is a bound, not an independent estimate.
+- esc-7865-1's projections [r]: at 62 GiB/lane × 43 lanes, about 640 GiB
+  left; at the 122 GB historical mean, 1,580 GiB short. The POST minimum is
+  1,289 GiB below the flip figure. That is about 25 GiB per preserved lane,
+  under half the 62 GiB/lane assumption, and free space then recovered.
+
+**(b) Saturating fit** [m], free(t) = F∞ + (F0 − F∞)·e^(−t/τ), on the 8
+POST+ daily means (2,352, 2,062, 1,873, 1,611, 1,482, 1,784, 1,801 and
+2,025 GiB). The best fit is τ = 1.0 d, F∞ = 1,750 GiB (SSE 194,421, AIC
+86.8). The linear fit gives 2,072 − 49.8·t (SSE 422,444, AIC 91.0). The
+saturating form is preferred by ΔAIC 4.2. But saturating fits at least as
+good as the linear one span τ from 0.1 to 59.9 days and F∞ from −1,202 to
+1,805 GiB, and the best fit is carried by the unattributed steps after 12-20.
+**The plateau is not yet identifiable from one week.**
+
+### Projections from the snapshot (1,959 GiB) [i], not predictions
+
+| model | days to 500 GiB (soft) | days to 200 GiB (emergency) |
+|---|---:|---:|
+| linear, POST daily-mean slope −92.9/day | 15.7 | 18.9 |
+| linear, the CI's steep end −202.7/day | 7.2 | 8.7 |
+| linear, the CI's shallow end +16.9/day | never | never |
+| linear, POST+ 5-min slope −61.9/day | 23.6 | 28.4 |
+| linear, PRE slope −120.4/day | 12.1 | 14.6 |
+| saturating best fit, F∞ 1,750 | never | never |
+| turnover with the 14-day cap, plateau about 1,159 | never | never |
+
+At the soft floor, the orchestrator only throttles new allocations. At the
+emergency floor, the timer's `--disk-pressure` pass removes `target/` from
+assigned lanes with no live process, as Leo accepted at 7865.
