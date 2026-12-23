@@ -57,7 +57,7 @@ def cold_fallback_events(events_db: Path) -> list[dict]:
 
 def bound_reporter(
     tmp_path: Path, *, project_id: str = 'proj-x', host: str = 'host-a',
-    stopping: Callable[[], bool] | None = None,
+    stopping: Callable[[], bool] = lambda: False,
 ) -> ReportedStores:
     """A reporter bound to a queue at ``tmp_path/'queue'`` and an event store at ``tmp_path/'runs.db'``."""
     queue = EscalationQueue(tmp_path / 'queue')

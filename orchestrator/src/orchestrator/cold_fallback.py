@@ -283,11 +283,10 @@ class ColdFallbackReporter:
         escalation_queue: EscalationQueue,
         event_store: EventStore | None,
         filing_claimant_run_id: str | None,
-        stopping: Callable[[], bool] | None = None,
+        stopping: Callable[[], bool] = _never_stopping,
     ) -> None:
         """Bind the stores; *stopping* answers whether this orchestrator process is shutting down."""
-        if stopping is not None:
-            self._stopping = stopping
+        self._stopping = stopping
         self._queue = escalation_queue
         self._event_store = event_store
         self._filing_claimant_run_id = filing_claimant_run_id
