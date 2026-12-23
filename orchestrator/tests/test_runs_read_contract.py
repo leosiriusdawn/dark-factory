@@ -40,10 +40,12 @@ from shared.run_events import EventType
 from shared.runs_read.events import (
     EventRow,
     MalformedEventRow,
+    NewestEvents,
     events_of_any_type,
     events_of_types,
     first_event_at,
     latest_event_per_task,
+    newest_events_per_type,
     tasks_with_event,
 )
 from shared.runs_read.fixture import write_runs_db_fixture
@@ -179,6 +181,12 @@ def _check_every_event(rows: list[EventRow]) -> None:
     assert all(r.timestamp.tzinfo is not None for r in rows)
     emitted = [r.event_type for r in rows if r.event_type in _EMITTED]
     assert emitted == list(reversed(_EMITTED))
+
+
+def _check_newest_events_per_type(newest: NewestEvents) -> None:
+    assert [r.event_type for r in newest.rows] == list(_EMITTED)
+    assert all(r.task_id == _TASK for r in newest.rows)
+    assert dict(newest.totals) == {EventType.task_started: 1, EventType.task_completed: 1}
 
 
 def _check_latest_event_per_task(latest: Mapping[str, datetime]) -> None:
@@ -372,6 +380,12 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.events.events_of_any_type": _Row(
         build=lambda: events_of_any_type(newest_first=True),
         check_real=_check_every_event,
+    ),
+    "shared.runs_read.events.newest_events_per_type": _Row(
+        build=lambda: newest_events_per_type(
+            [EventType.task_started, EventType.task_completed], per_type=1, since=_LONG_AGO,
+        ),
+        check_real=_check_newest_events_per_type,
     ),
     "shared.runs_read.events.latest_event_per_task": _Row(
         build=lambda: latest_event_per_task(
