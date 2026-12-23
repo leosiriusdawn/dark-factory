@@ -271,6 +271,7 @@ from orchestrator.main_health_fix_owner import (
 )
 from orchestrator.main_probe_events import main_probe_sink
 from orchestrator.main_probe_record import ProbeCallContext, skip_path
+from orchestrator.mcp.markup_outbox import has_outbox as has_markup_outbox
 from orchestrator.mcp.plan_tools import (
     deliver_markup_outbox as deliver_plan_tools_markup_outbox,
 )
@@ -19342,15 +19343,13 @@ class TaskWorkflow:
     def _has_markup_outbox(self) -> bool:
         """Whether this task has a markup outbox for ``_invoke`` to deliver.
 
-        The first spool creates the outbox root
-        (``orchestrator/src/orchestrator/mcp/markup_outbox.py::_spool``), so a
-        task whose servers never spooled, which covers every unsandboxed one,
-        has none. ``_invoke`` then skips the worker-thread hop and does not
-        yield the event loop in its ``finally``, as it did not before the hop.
-        One ``lstat``; a link or a stray file there still reaches the delivery,
-        which refuses it with a log line.
+        The rule is ``orchestrator/src/orchestrator/mcp/markup_outbox.py::has_outbox``.
+        A task whose servers never spooled, which covers every unsandboxed
+        one, has none. ``_invoke`` then skips the worker-thread hop and does
+        not yield the event loop in its ``finally``, as it did not before the
+        hop.
         """
-        return self.artifacts is not None and os.path.lexists(
+        return self.artifacts is not None and has_markup_outbox(
             self.artifacts.artifact_path(MARKUP_OUTBOX),
         )
 

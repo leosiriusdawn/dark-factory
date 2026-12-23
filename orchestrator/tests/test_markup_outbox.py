@@ -22,7 +22,7 @@ from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import LT, closer, param_opener
 from _markup_records import declared_residue_record, storm_record
 from _markup_sink_rig import LossRecorder, RefusingQueue
-from escalation.filing import EscalationFiler
+from escalation.filing import EscalationFiler, FilingOnLoopThread
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.mcp_markup_middleware import SpooledResidue
@@ -179,6 +179,18 @@ class TestTheWriterSpoolsEachRecord:
         assert [json.loads(p.read_text())['record'] for p in entries(outbox)] == [first, second]
 
     @pytest.mark.asyncio
+    async def test_the_first_spool_creates_the_outbox_a_delivery_looks_for(
+        self, checkout_and_lane, outbox,
+    ):
+        """``has_outbox`` is the workflow's gate on its relay (``TaskWorkflow._has_markup_outbox``)."""
+        _, lane = checkout_and_lane
+        assert not markup_outbox.has_outbox(outbox.root)
+
+        await spool(outbox, lane, residue_record())
+
+        assert markup_outbox.has_outbox(outbox.root)
+
+    @pytest.mark.asyncio
     async def test_an_unwritable_outbox_is_a_counted_loss(self, checkout_and_lane, outbox):
         _checkout, lane = checkout_and_lane
         outbox.root.parent.mkdir(parents=True)
@@ -263,6 +275,33 @@ class TestAFailedDeliveryIsRetriedWithoutDuplication:
             if r.name == OUTBOX_LOGGER and r.levelno >= logging.ERROR and r.exc_info
         ]
         assert isinstance(traced.exc_info[1], OSError)
+
+        assert (await deliver_off_loop(outbox, worktree=lane)).filed == 1
+        assert len(pending_under(checkout, SPEC.residue_anchor_task_id)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_delivery_on_the_loop_thread_keeps_every_entry(
+        self, checkout_and_lane, outbox, caplog,
+    ):
+        """A wrong-thread delivery is a programming error, not a record the queue refused.
+
+        The door refuses the blocking filing, and the entry stays for the next
+        delivery rather than being set aside as ``.rejected``, which is never
+        retried.
+        """
+        checkout, lane = checkout_and_lane
+        await spool(outbox, lane, residue_record())
+
+        with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
+            report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+
+        assert report == markup_outbox.OutboxDelivery(filed=0, kept=1, rejected=0)
+        assert len(entries(outbox)) == 1
+        assert sorted(outbox.records_dir.glob('*.rejected')) == []
+        assert any(
+            r.exc_info and isinstance(r.exc_info[1], FilingOnLoopThread)
+            for r in error_records(caplog)
+        )
 
         assert (await deliver_off_loop(outbox, worktree=lane)).filed == 1
         assert len(pending_under(checkout, SPEC.residue_anchor_task_id)) == 1
