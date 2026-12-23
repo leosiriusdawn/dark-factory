@@ -37,7 +37,9 @@ from fused_memory.llm.openai_responses import ResponsesReply, TokenUsage
 from fused_memory.maintenance import link_adjudicator, triage_readers
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.triage_readers import (
+    ANSWER_FAULTS,
     QUESTIONS_DIGEST,
+    ROUTE_FAULTS,
     Binary,
     Clutter,
     HarmReading,
@@ -60,6 +62,7 @@ from fused_memory.maintenance.triage_readers import (
     questions_digest,
     system_text,
 )
+from fused_memory.services.provider_billing import classify_billing_exhaustion
 
 ITEM = 'itm-7f3a91c2'
 # A timeout the transport tests only forward and compare; nothing waits on it.
@@ -74,12 +77,18 @@ RENDERED = (
 )
 
 
-def route(reader: ReaderId, *, timeout: float = 5.0) -> ReaderRoute:
+def route(reader: ReaderId, *, timeout: float = 5.0, plan_billed: bool = False) -> ReaderRoute:
     base_url = 'http://127.0.0.1:8787' if reader is ReaderId.OPUS else None
     return ReaderRoute(
         reader=reader, base_url=base_url, api_key='synthetic-key',
-        call_timeout_seconds=timeout, throttle_floor_seconds=60.0,
+        call_timeout_seconds=timeout, throttle_floor_seconds=60.0, plan_billed=plan_billed,
     )
+
+
+def spent_allowance_429(reader: str, code: str) -> Exception:
+    """A 429 whose body names a spent allowance *code*, as ``services/provider_billing.py`` reads one."""
+    body = {'error': {'type': code, 'code': code, 'message': 'synthetic spent allowance'}}
+    return http_error(reader, {'status': 429, 'body': body})
 
 
 def pair_item(child: str = CHILD_TEXT, parent: str = PARENT_TEXT) -> ReaderItem:
@@ -585,6 +594,71 @@ class TestTransportFaults:
             await ask_reader(route(ReaderId.OPUS), Question.HARM, pair_item(), call=call)
 
 
+class TestPlanCap:
+    """On a plan-billed route a 429 is the plan's cap: waited out, never a failure.
+
+    Leo's rule (``shared/src/shared/cli_invoke.py``): a cap is deferred and
+    retried, never counted against the route or the item. A per-token route's
+    429 is outside that rule and keeps its THROTTLED and QUOTA_EXHAUSTED faults.
+    """
+
+    @pytest.mark.parametrize(('reader', 'answer', 'billing_named', 'retry_after'), [
+        ('opus', 'opus_throttled.json', False, 120.0),
+        ('astra', 'astra_throttled.json', False, 60.0),
+        ('opus', spent_allowance_429('opus', 'usage_limit_reached'), True, 60.0),
+        ('astra', spent_allowance_429('astra', 'usage_limit_reached'), True, 60.0),
+    ], ids=['opus-rate-limit', 'astra-rate-limit', 'opus-spent', 'astra-spent'])
+    @pytest.mark.asyncio
+    async def test_any_429_on_a_plan_route_is_plan_capped_with_a_floored_back_off(
+        self, reader: str, answer: Any, billing_named: bool, retry_after: float,
+    ):
+        call = ReplayReaderCall.answering(reader, harm=answer)
+        plan = route(ReaderId(reader), plan_billed=True)
+
+        outcome = await ask_reader(plan, Question.HARM, pair_item(), call=call)
+
+        if not isinstance(answer, str):
+            assert (classify_billing_exhaustion(answer) is not None) is billing_named
+        assert outcome.fault is ReaderFault.PLAN_CAPPED
+        assert outcome.reading is None
+        assert outcome.retry_after == retry_after
+        assert outcome.retry_after >= plan.throttle_floor_seconds
+        assert len(call.requests) == 1
+        assert outcome.as_record()['fault'] == 'plan_capped'
+
+    @pytest.mark.parametrize(('answer', 'fault', 'retry_after'), [
+        ('astra_throttled.json', ReaderFault.THROTTLED, 60.0),
+        (spent_allowance_429('astra', 'insufficient_quota'), ReaderFault.QUOTA_EXHAUSTED, None),
+    ], ids=['rate-limit', 'spent'])
+    @pytest.mark.asyncio
+    async def test_a_per_token_routes_429_keeps_its_fault(
+        self, answer: Any, fault: ReaderFault, retry_after: float | None,
+    ):
+        call = ReplayReaderCall.answering('astra', harm=answer)
+
+        outcome = await ask_reader(
+            route(ReaderId.ASTRA, plan_billed=False), Question.HARM, pair_item(), call=call,
+        )
+
+        assert outcome.fault is fault
+        assert outcome.retry_after == retry_after
+
+    @pytest.mark.asyncio
+    async def test_a_refused_key_on_a_plan_route_is_still_authentication(self):
+        error = http_error('opus', {'status': 401, 'body': {'error': {'message': 'no'}}})
+        call = ReplayReaderCall.answering('opus', harm=error)
+
+        outcome = await ask_reader(
+            route(ReaderId.OPUS, plan_billed=True), Question.HARM, pair_item(), call=call,
+        )
+
+        assert outcome.fault is ReaderFault.AUTHENTICATION
+
+    def test_a_plan_cap_is_a_route_fault_never_an_answer_fault(self):
+        assert ReaderFault.PLAN_CAPPED in ROUTE_FAULTS
+        assert ReaderFault.PLAN_CAPPED not in ANSWER_FAULTS
+
+
 class TestBlinding:
     @pytest.mark.asyncio
     async def test_a_request_carries_only_the_item_id_and_its_texts(self):
@@ -804,6 +878,23 @@ class TestBuildRoutes:
 
         assert set(routes) == {ReaderId.ASTRA}
         assert routes[ReaderId.ASTRA].base_url is None
+
+    def test_the_plan_proxy_routes_are_plan_billed_and_the_sdk_default_is_not(self):
+        environ = {'OPUS_PLAN_KEY': 'k1', 'ASTRA_KEY': 'k2'}
+        opus = OpusRouteConfig(base_url='http://127.0.0.1:8787', api_key_env='OPUS_PLAN_KEY')
+
+        proxied = build_routes(
+            audit_config(opus=opus, astra=AstraRouteConfig(base_url=PROXY, api_key_env='ASTRA_KEY')),
+            PlanRouteConfig(proxy_url=PROXY), environ,
+        )
+        direct = build_routes(
+            audit_config(astra=AstraRouteConfig(api_key_env='ASTRA_KEY')),
+            PlanRouteConfig(proxy_url=PROXY), environ,
+        )
+
+        assert proxied[ReaderId.OPUS].plan_billed is True
+        assert proxied[ReaderId.ASTRA].plan_billed is True
+        assert direct[ReaderId.ASTRA].plan_billed is False
 
     @pytest.mark.parametrize('environ', [{}, {'OPUS_PLAN_KEY': ''}, {'OPUS_PLAN_KEY': '  '}])
     def test_a_missing_credential_is_refused_naming_the_route(self, environ: dict[str, str]):
