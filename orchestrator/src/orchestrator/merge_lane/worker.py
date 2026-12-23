@@ -3847,11 +3847,25 @@ class _WorkerDocsLandingPorts:
         self._allocator = worker.ensure_host_allocator(req.config)
         self._branch_tip: str | None = None
 
-    async def lease_local_host(self) -> HostLease:
-        local = functools.partial(placeholder_local_runner, self._req.worktree, self._req, self._worker._verifier)
+    async def lease_host(self) -> HostLease:
+        """The fastest free host by ``verify_host_policy``; only when none is free, the local host once free."""
+        lease = await self._allocator.acquire(self._local_factory(), policy=self._req.config.verify_host_policy)
+        return lease if lease is not None else await self._local_when_free()
+
+    async def fall_back_to_local(self, lease: HostLease, exc: RunnerUnavailable) -> HostLease:
+        """Quarantine-release and bench remote *lease*, as ``_TrainVerifyHost.fall_back_to_local`` does, then lease local."""
+        await self._allocator.quarantine_and_release(lease)
+        self._worker.bench_unavailable_runner(lease.name, exc)
+        return await self._local_when_free()
+
+    def _local_factory(self) -> Callable[[], LocalRunner]:
+        return functools.partial(placeholder_local_runner, self._req.worktree, self._req, self._worker._verifier)
+
+    async def _local_when_free(self) -> HostLease:
+        """The local host, waited for while the snapshot reads this request 'awaiting_host'."""
         self._worker._docs_awaiting_host = self._req.request_id
         try:
-            return await self._allocator.acquire_local_when_free(local)
+            return await self._allocator.acquire_local_when_free(self._local_factory())
         finally:
             self._worker._docs_awaiting_host = None
 
