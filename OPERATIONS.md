@@ -10951,7 +10951,10 @@ lives in that store. `watch` then files one level-1 escalation directly,
 under the fixed `write-triage-rollout-control-store-unavailable` anchor
 (`server/triage_alerts.py::emit_triage_control_store_escalation`), and
 prints its id as `alerts.control_store_escalation`. Every later watch over
-the same damage folds into that one open record. No override is authorized
+the same damage folds into that one open record; a watch that finds another
+reason resolves that record as superseded and files the current one, and a
+watch that reads the store again resolves it, printing the ids as
+`alerts.control_store_escalations_resolved`. No override is authorized
 meanwhile (`store_unavailable`), so writes keep baseline. The record carries
 `reason=`, and `status` and `watch` print each unreadable store's reason
 under `unavailable_reasons`. For `busy` or `timeout`, re-run `watch`; if it

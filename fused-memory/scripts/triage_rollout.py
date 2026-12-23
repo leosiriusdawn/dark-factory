@@ -22,7 +22,8 @@ wrote nothing, and 3 when a store could not be read:
   incident of each alert-class finding and attempts delivery once. A control
   store it cannot read holds the outbox itself, so that loss is filed directly,
   with the store's reason
-  (``server/triage_alerts.py::emit_triage_control_store_escalation``). It never
+  (``server/triage_alerts.py::emit_triage_control_store_escalation``), and a
+  watch that reads that store again resolves the record. It never
   transitions an epoch or touches an override.
 
 No note text is printed. Operations: ``OPERATIONS.md`` §"Write-triage rollout
@@ -90,6 +91,7 @@ from fused_memory.server.triage_alerts import (
     escalation_emitter,
     fault_alert_key,
     incident_standing,
+    resolve_triage_control_store_escalation,
     stop_alert_key,
     watch_alert_key,
     watch_alert_prefix,
@@ -170,6 +172,8 @@ class CommandDeps:
     emit: Emit
     #: Files the loss of the control store, off the outbox that store holds; the escalation id or None.
     emit_control_store_lost: Callable[[UnavailableReason], str | None]
+    #: Resolves that filing once the control store answers again; the resolved escalation ids.
+    resolve_control_store_lost: Callable[[], list[str]]
     clock: Callable[[], datetime]
 
     async def status(self, now: datetime) -> RolloutStatus:
@@ -224,6 +228,9 @@ async def open_deps(
             unopened=unopened, emit=emit or escalation_emitter(rollout.operator_project_root),
             emit_control_store_lost=functools.partial(
                 emit_triage_control_store_escalation, rollout.operator_project_root, data_dir=data_dir,
+            ),
+            resolve_control_store_lost=functools.partial(
+                resolve_triage_control_store_escalation, rollout.operator_project_root,
             ),
             clock=clock,
         )
@@ -448,6 +455,15 @@ async def _escalate_control_store_lost(deps: CommandDeps, reason: UnavailableRea
         return None
 
 
+async def _resolve_control_store_lost(deps: CommandDeps) -> list[str]:
+    """Resolve the control store's open loss record: this watch read that store."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(deps.resolve_control_store_lost), FILING_TIMEOUT_SECONDS)
+    except Exception as exc:  # the next watch resolves it
+        print(f'triage_rollout: control store escalation not resolved ({type(exc).__name__})', file=sys.stderr)
+        return []
+
+
 async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     now = deps.clock()
     # A control store that cannot answer is reported by the status below, never raised.
@@ -473,10 +489,14 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
 
     delivery = await deliver_due_alerts(deps.control, deps.emit, now, deps.config.triage_rollout, standing=standing)
     control_reason = reading.unavailable.get(STORE_CONTROL)
-    lost = (
-        await _escalate_control_store_lost(deps, control_reason)
-        if isinstance(control_reason, UnavailableReason) else None
-    )
+    lost: str | None = None
+    settled: list[str] = []
+    if control_reason is None:
+        settled = await _resolve_control_store_lost(deps)
+    elif isinstance(control_reason, UnavailableReason):
+        lost = await _escalate_control_store_lost(deps, control_reason)
+    else:
+        raise TypeError(f'the control store answered a reason that is not an UnavailableReason: {control_reason!r}')
     epoch = reading.epoch
     return (EXIT_UNREADABLE if reading.unavailable else EXIT_OK), {
         'status_version': STATUS_VERSION,
@@ -489,7 +509,10 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
         'required_renderer_version': required,
         'unavailable': list(reading.unavailable),
         'unavailable_reasons': reading.unavailable_reasons(),
-        'alerts': {'enqueued': raised.enqueued, 'resolved': raised.resolved, 'control_store_escalation': lost},
+        'alerts': {
+            'enqueued': raised.enqueued, 'resolved': raised.resolved,
+            'control_store_escalation': lost, 'control_store_escalations_resolved': settled,
+        },
         'delivery': dataclasses.asdict(delivery),
     }
 

@@ -157,6 +157,10 @@ class Workspace:
     def filed(self) -> list[dict]:
         return [json.loads(path.read_text()) for path in sorted(escalation_queue_dir(self.root).glob('esc-*.json'))]
 
+    def records(self) -> list[dict]:
+        """Every escalation record on disk, the archive a resolve moves one to included."""
+        return [json.loads(path.read_text()) for path in sorted(escalation_queue_dir(self.root).rglob('esc-*.json'))]
+
 
 @pytest.fixture
 def ws(tmp_path: Path) -> Workspace:
@@ -619,18 +623,48 @@ class TestWatch:
         assert again['alerts']['control_store_escalation'] == filed['id']
 
     @_needs_escalation
-    def test_a_busy_control_store_is_escalated_with_its_reason_and_no_move_aside_advice(self, ws, capsys):
-        """Moving the control store aside discards the stop flag, faults and freeze: wrong advice for a transient."""
+    def test_the_control_store_record_follows_its_reason_and_is_resolved_once_the_store_answers(self, ws, capsys):
+        """A locked store is a transient, and moving it aside discards the stop flag, faults and freeze.
+
+        Whether sqlite's busy wait or the store's own deadline ends the open
+        first, the reason is transient and the advice the same. A record kept
+        from that blip would advise against moving aside a store that later
+        broke for good, so it is superseded; a watch that reads the store again
+        resolves what is open.
+        """
         ws.write_config(enabled=True, release_id=FIRST_RELEASE)
         ws.arm(to=Phase.SHADOW)
-
         with held_write_lock(ws.data_dir / CONTROL_FILENAME):
             code, record = ws.main('watch', capsys=capsys)
-            scode, status = ws.main('status', capsys=capsys)
 
-        assert code == scode == EXIT_UNREADABLE, (record, status)
-        assert record['unavailable_reasons'] == status['unavailable_reasons'] == {'write_triage_control': 'busy'}
-        [filed] = ws.filed()
-        assert filed['task_id'] == CONTROL_STORE_ANCHOR
-        assert 'reason=busy' in filed['detail']
-        assert 'move that store aside' not in filed['detail']
+        assert code == EXIT_UNREADABLE, record
+        reason = record['unavailable_reasons']['write_triage_control']
+        assert reason in {'busy', 'timeout'}, record
+        [transient] = ws.filed()
+        assert transient['task_id'] == CONTROL_STORE_ANCHOR
+        assert f'reason={reason}' in transient['detail']
+        assert 'move that store aside' not in transient['detail']
+
+        ws.corrupt_control_store()
+        ws.now += timedelta(minutes=5)
+        code, record = ws.main('watch', capsys=capsys)
+
+        assert code == EXIT_UNREADABLE, record
+        current = {filed['id']: filed for filed in ws.records()}
+        assert current[transient['id']]['status'] == 'resolved'
+        [broken] = [filed for filed in current.values() if filed['status'] == 'pending']
+        assert broken['task_id'] == CONTROL_STORE_ANCHOR
+        assert 'reason=schema_mismatch' in broken['detail']
+        assert 'move that store aside' in broken['detail']
+        assert record['alerts']['control_store_escalation'] == broken['id']
+
+        for path in ws.data_dir.glob(f'{CONTROL_FILENAME}*'):
+            path.unlink()
+        ws.now += timedelta(minutes=5)
+        _code, healed = ws.main('watch', capsys=capsys)
+
+        assert 'write_triage_control' not in healed['unavailable'], healed
+        assert healed['alerts']['control_store_escalations_resolved'] == [broken['id']]
+        assert {
+            filed['status'] for filed in ws.records() if filed['task_id'] == CONTROL_STORE_ANCHOR
+        } == {'resolved'}
