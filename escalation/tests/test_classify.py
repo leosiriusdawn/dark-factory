@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 from _info_l0_records import done_step_tripwire, info_l0_note, info_scope_divergence
 
-from escalation.authority import COORDINATOR_IDENTITY
+from escalation.authority import COORDINATOR_IDENTITY, HUMAN_IDENTITIES
 from escalation.classify import (
     DONE_STEP_COMMIT_ORPHAN_CLASS,
     INFO_L0_MECHANICAL_ROLES,
@@ -538,3 +538,9 @@ class TestIsHarnessFiled:
     )
     def test_an_agent_role_is_not_harness_filed(self, role: str):
         assert is_harness_filed(info_l0_note(agent_role=role)) is False
+
+
+@pytest.mark.parametrize('identity', sorted(HUMAN_IDENTITIES))
+def test_the_human_tier_reads_the_one_human_set(identity: str) -> None:
+    """S2 ε D11: classify's human tier is ``authority.HUMAN_IDENTITIES``, not a second copy."""
+    assert classify_resolver_tier(identity) is SeatTier.HUMAN
