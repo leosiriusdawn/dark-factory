@@ -20,6 +20,7 @@ import {
   mergeQueueBlock,
   memoryOps,
   mergeRecentRow,
+  mergeVerifyRow,
   openEscalationItem,
   performanceEntry,
   qualityBody,
@@ -31,12 +32,15 @@ import {
   qualityPayload,
   qualitySnapshotPoint,
   qualitySnapshots,
+  recentVerifiesValue,
   schedulerLockRow,
   schedulerModule,
   schedulerSnapshot,
   taskCensus,
   taskRow,
   tasksSnapshotEntry,
+  verdictVoidRow,
+  verifyCancelRow,
   verifyRow,
   verifyingNowValue,
   wireDatum,
@@ -232,6 +236,19 @@ test('a verifying_now Datum is built only with keys /merge-queue serves', () => 
   assertSameKeys(builtVerify, servedVerify, 'a verify row');
   assertSameKeys(builtVerify.chain, servedVerify.chain, 'a chain');
   assertSameKeys(builtVerify.chain.links[0], servedVerify.chain.links[0], 'a chain link');
+});
+
+test('the Recent verifies rows are built with exactly the keys /merge-queue serves on each', () => {
+  const served = payload('merge_7d').MERGE_QUEUE['dark-factory'].verifies;
+  assert.equal(served.state, 'fresh', 'the merge_7d body serves no verifies reading to check against');
+  const { value } = served;
+  assert.ok(value.rows.length > 0 && value.cancelled.rows.length > 0 && value.voided.rows.length > 0,
+    'the merge_7d body serves no verify, cancel and void row to check the builders against');
+
+  assertBuiltKeysServed(recentVerifiesValue(), value, 'MERGE_QUEUE[project].verifies.value');
+  assertSameKeys(mergeVerifyRow(), value.rows[0], 'a verify row');
+  assertSameKeys(verifyCancelRow(), value.cancelled.rows[0], 'a cancelled verify row');
+  assertSameKeys(verdictVoidRow(), value.voided.rows[0], 'a voided verdict row');
 });
 
 test('a MERGE_QUEUE recent row is built only with keys /merge-queue serves on one', () => {
