@@ -201,7 +201,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 mode, script_dir, repo, label, *mode_args = sys.argv[1:]
-sys.path.insert(0, script_dir)
+# `python -` puts the caller's cwd ('') on sys.path; import from script_dir and installed packages only.
+sys.path[:] = [script_dir, *(entry for entry in sys.path if entry != "")]
 FAILED = 1
 
 
