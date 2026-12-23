@@ -12,6 +12,7 @@ import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 import pytest_asyncio  # strict-mode async fixtures land here in later steps
@@ -768,7 +769,7 @@ async def test_drain_stats_does_not_classify_final_consolidation_as_a_chunk(reco
 async def test_drain_stats_reads_the_count_set_events_processed_writes(recon_db):
     """The throughput reader sees the count the driver records after its drain (task 9757)."""
     db = recon_db._db_path
-    journal = ReconciliationJournal(db.parent)
+    journal = ReconciliationJournal(Path(db).parent)
     await journal.initialize()
     try:
         run_id = str(uuid.uuid4())
