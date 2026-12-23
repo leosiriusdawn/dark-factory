@@ -1,0 +1,160 @@
+# Task 7866, section "Reuse-route warmth: own target vs GC clone".
+# One-off evidence. Run after gc_arms.py.txt: python3 -I reuse_warmth.py.txt
+# Inputs: /tmp/7866-orch-{pre,post}.log, /tmp/7866-verify-runs.jsonl, /tmp/7866-gc.json.
+import re, json, collections, statistics as st, datetime as dt
+
+U = dt.timezone.utc
+def T(s): return dt.datetime.fromisoformat(s).astimezone(U).timestamp()
+PRE0 = T('2026-12-08T16:57:15+00:00'); POST0 = T('2026-12-15T19:55:28+00:00')
+WIN = {'PRE': (PRE0, PRE0 + 7 * 86400), 'POST': (POST0, POST0 + 7 * 86400)}
+def win_of(t):
+    for w, (a, b) in WIN.items():
+        if a <= t < b: return w
+def pct(xs, q):
+    xs = sorted(xs)
+    if not xs: return float('nan')
+    k = q * (len(xs) - 1); f = int(k); c = min(f + 1, len(xs) - 1)
+    return xs[f] + (xs[c] - xs[f]) * (k - f)
+G = json.load(open('/tmp/7866-gc.json'))
+# only passes/runs that reset at least one lane can have seeded one; POST timer runs reset nothing
+gc_iv = [(p['start'], p['end']) for p in G['passes'] if p['fields'].get('reset', 0) > 0] + \
+        [(r['start'], r['end']) for r in G['timer_runs'] if (r.get('summary') or {}).get('reset', 0) > 0]
+def in_gc(t): return any(s <= t <= e for s, e in gc_iv)
+for w, (a, b) in WIN.items():
+    print(f'{w}: resetting GC pass/run time {sum(min(e, b) - max(s, a) for s, e in gc_iv if e > a and s < b)/3600:.1f} h of 168')
+
+# ---- step 1: reuse events and route counts ----
+LINE = re.compile(r'^(\S+) \S+ (\S+?)\[(\d+)\]: (.*)$')
+SEEDING = {'recycle', 'create_once_fresh', 'create_once_reattach'}
+acq = []           # (t, route, lane basename, task)
+reused_lines = collections.Counter()
+for f in ('/tmp/7866-orch-pre.log', '/tmp/7866-orch-post.log'):
+    for raw in open(f, errors='replace'):
+        m = LINE.match(raw.rstrip('\n'))
+        if not m: continue
+        t = T(m.group(1)); msg = m.group(4)
+        r = re.search(r'acquire_warm_lane: route=(\S+) edge=\S+ lane=\S+/(_lane-\d+) task=(\S+)', msg)
+        if r: acq.append((t, r.group(1), r.group(2), r.group(3))); continue
+        if '_reuse_warm_lane: reused' in msg and win_of(t): reused_lines[win_of(t)] += 1
+print('== route counts ==')
+for w in WIN:
+    c = collections.Counter(x[1] for x in acq if win_of(x[0]) == w)
+    print(f'{w}: {dict(c)}; per day {({k: round(v/7, 1) for k, v in c.items()})}; _reuse_warm_lane: reused lines {reused_lines[w]}')
+
+# ---- step 2: classify each non-seeding reuse by the target the task found ----
+rows = collections.defaultdict(list)   # (task, lane) -> ledger rows
+for l in open('/tmp/7866-verify-runs.jsonl', errors='replace'):
+    try: r = json.loads(l)
+    except Exception: continue
+    mt = re.fullmatch(r'task/(\d+)', r.get('branch') or '')
+    if not mt or '/_lane-' not in r.get('lane', ''): continue
+    rows[(mt.group(1), r['lane'].rsplit('/', 1)[1])].append(r)
+for v in rows.values(): v.sort(key=lambda r: r['started_at'])
+acq_by_lane = collections.defaultdict(list)
+for x in acq: acq_by_lane[x[2]].append(x)
+for v in acq_by_lane.values(): v.sort()
+
+def classify(t, route, lane, task):
+    nxt_other = [x[0] for x in acq_by_lane[lane] if x[0] > t and x[3] != task]
+    horizon = min(nxt_other) if nxt_other else float('inf')
+    R = rows.get((task, lane), [])
+    after = [r for r in R if t < r['started_at'] < horizon]
+    if not after: return 'UNKNOWN', None
+    first = after[0]; ls = first.get('lane_seed')
+    if not ls or not ls.get('seed'): return 'NO_STAMP', first
+    sid = ls['seed']['seed_id']; ss = ls['seed']['started_at']; se = ls['seed']['exited_at']
+    # an acquire's route line is logged when the acquire returns, i.e. AFTER its seed: match on the seed's span
+    before = [r for r in R if r['ended_at'] <= t and r.get('lane_seed') and r['lane_seed'].get('seed')]
+    if before and before[-1]['lane_seed']['seed']['seed_id'] == sid: return 'OWN_TARGET', first
+    own_acq = [x for x in acq_by_lane[lane] if x[3] == task and x[1] in SEEDING and ss - 900 <= x[0] <= se + 900 and x[0] < t]
+    if own_acq: return 'OWN_ACQUIRE_SEED', first
+    any_acq = [x for x in acq_by_lane[lane] if x[1] in SEEDING and ss - 900 <= x[0] <= se + 900]
+    if any_acq: return 'ACQUIRE_SEED', first
+    if in_gc(ss): return 'GC_CLONE', first
+    if not win_of(ss): return 'UNATTRIBUTED_SEED_OUTSIDE_EXTRACT', first   # seeded in the gap or before PRE
+    return 'UNATTRIBUTED', first
+
+print('\n== reuse classes (non-seeding routes: reuse, reuse_repair, disk_backstop_reuse, reset_in_place_reattach) ==')
+res = collections.defaultdict(list)
+for t, route, lane, task in acq:
+    w = win_of(t)
+    if not w or route in SEEDING: continue
+    k, row = classify(t, route, lane, task)
+    res[(w, k)].append((route, row))
+for w in WIN:
+    tot = sum(len(v) for (ww, k), v in res.items() if ww == w)
+    print(f'{w}: non-seeding reuses {tot}: ' + ', '.join(f'{k} {len(v)}' for (ww, k), v in sorted(res.items()) if ww == w))
+
+# A task that reuses a lane several times before its next verify maps every one of those
+# events to the same first-verify row, and so to the same seed. Count both, keyed on a
+# stable row identity (lane path, started_at) and on lane_seed.seed.seed_id.
+def row_key(row): return (row['lane'], row['started_at'])
+def seed_of(row):
+    ls = row.get('lane_seed') if row else None
+    return ls['seed']['seed_id'] if ls and ls.get('seed') else None
+def distinct_rows(v):
+    seen = {}
+    for route, row in v:
+        if row is not None: seen.setdefault(row_key(row), row)
+    return list(seen.values())
+def distinct_seeds(v): return {seed_of(row) for row in distinct_rows(v)} - {None}
+print('\n== events vs distinct first-verify rows vs distinct seeds, per class ==')
+for (w, k), v in sorted(res.items()):
+    if k == 'UNKNOWN':
+        print(f'{w} {k:17s} events {len(v):4d}  distinct seeds    –  distinct rows    –')
+        continue
+    ns, nr = len(distinct_seeds(v)), len(distinct_rows(v))
+    print(f'{w} {k:17s} events {len(v):4d}  distinct seeds {ns:4d}  distinct rows {nr:4d}  seeds==rows {ns == nr}')
+
+# ---- step 3: warmth per class, basis kept separate, once per distinct first-verify row ----
+print('\n== warmth per class (one sample per distinct first-verify row): seed_to_first_build_secs (p50/p90) and units_written_since_seed (p50), by basis ==')
+for (w, k), v in sorted(res.items()):
+    by = collections.defaultdict(lambda: ([], []))
+    for row in distinct_rows(v):
+        if not row.get('lane_seed'): continue
+        ls = row['lane_seed']; fb = ls.get('first_build') or {}
+        basis = fb.get('basis', 'no-first-build')
+        if fb.get('seed_to_first_build_secs') is not None: by[basis][0].append(fb['seed_to_first_build_secs'])
+        by[basis][1].append(ls['fingerprint']['units_written_since_seed'])
+    for basis, (s2f, units) in by.items():
+        print(f'{w} {k:17s} {basis:18s} n={len(units)} s2fb p50 {pct(s2f,.5):.0f} p90 {pct(s2f,.9):.0f}; units_written p50 {pct(units,.5):.0f}')
+# the same metrics for verify rows right after a seeding acquire (fresh acquire seed), as a reference
+print('\nreference: first verify after a seeding acquire by the same task (one sample per distinct row)')
+for w in WIN:
+    by = collections.defaultdict(lambda: ([], []))
+    ref_rows = {}
+    for t, route, lane, task in acq:
+        if win_of(t) != w or route not in SEEDING: continue
+        R = [r for r in rows.get((task, lane), []) if r['started_at'] > t]
+        if not R or not R[0].get('lane_seed'): continue
+        ref_rows.setdefault(row_key(R[0]), R[0])
+    for row in ref_rows.values():
+        ls = row['lane_seed']; fb = ls.get('first_build') or {}
+        basis = fb.get('basis', 'no-first-build')
+        if fb.get('seed_to_first_build_secs') is not None: by[basis][0].append(fb['seed_to_first_build_secs'])
+        by[basis][1].append(ls['fingerprint']['units_written_since_seed'])
+    for basis, (s2f, units) in by.items():
+        print(f'{w} SEEDING_ACQUIRE    {basis:18s} n={len(units)} s2fb p50 {pct(s2f,.5):.0f} p90 {pct(s2f,.9):.0f}; units_written p50 {pct(units,.5):.0f}')
+
+# ---- step 4: A+ inputs ----
+# Under A+ only the first reuse after a delete would seed-if-absent, so the cost base is
+# distinct GC-clone seeds, not reuse events.
+# Task-lane (_lane-N) acquire-path whole-seed p50 in POST, from seed_cost.py.txt's output
+# (/tmp/7866-seed.out, row "_lane-N ... POST n=43 p50 854").
+LANE_SEED_P50_POST_S = 854
+print('\n== A+ inputs ==')
+for w in WIN:
+    gcv = res[(w, 'GC_CLONE')]
+    gce, gcs = len(gcv), len(distinct_seeds(gcv))
+    classified = sum(len(v) for (ww, k), v in res.items() if ww == w and k != 'UNKNOWN')
+    allreuse = sum(len(v) for (ww, k), v in res.items() if ww == w)
+    lo = gcs / 7
+    hi = gcs * allreuse / classified / 7 if classified else float('nan')
+    seeding = sum(1 for x in acq if win_of(x[0]) == w and x[1] in SEEDING)
+    print(f'{w}: GC_CLONE events {gce}; distinct GC_CLONE seeds {gcs} ({gcs/7:.2f}/day)')
+    print(f'{w}: classified non-seeding reuse events (all classes but UNKNOWN) {classified}; all non-seeding reuse events {allreuse}')
+    print(f'{w}: lower bound = {gcs}/7 = {lo:.3f} seeds/day; upper bound = {gcs} x {allreuse}/{classified}/7 = {hi:.3f} seeds/day')
+    for name, b in (('lower', lo), ('upper', hi)):
+        s = b * LANE_SEED_P50_POST_S
+        print(f'{w}: {name} bound x {LANE_SEED_P50_POST_S} s = {s:.0f} s/day = {s/60:.1f} min/day')
+    print(f'{w}: seeding acquires on task lanes {seeding} ({seeding/7:.1f}/day)')
