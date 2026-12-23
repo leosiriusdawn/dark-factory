@@ -29,7 +29,7 @@ Tags: [m] measured here from the frozen inputs, [r] read from a record,
 | floor events | emergency arm 0 (floor 2 GiB) | 0 | 0 (soft 500, emergency 200) |
 | whole seed p50 / p99 | 148 / 899 s | 319 / 1,722 s | 635 / 2,479 s |
 | seed-lock timeouts/day | 4 lock timeouts in the window, forcing cold verifies | 0 | 0.29 (2, neither fell back cold) |
-| cold fallbacks/day | 4 in the window (the same 4) | 0 | 0.43 (3, all killed by orchestrator stops) |
+| cold fallbacks/day: runs.db `cold_build_fallback`; unseeded `_merge-<hex>` verifies | 4 cold verifies in the window (the same 4), not split by source | 0; 0.29 (2) | 0.43 (3, all killed by orchestrator stops); 0.29 (2) |
 
 OCT sources: task 7866's text (timer 390/day, 92% freeing nothing,
 5.5 CPU-h/day, busy 97%, 3.2 TB) and Rounds 3–5 of
@@ -869,7 +869,8 @@ support:
   mark (gate 3078's soak), not evidence for changing a floor now.
 - **Seed cost moved, but not because of the GC.** Whole-seed p50 doubled
   (319 → 635 s), within every concurrency stratum with work in it. POST's
-  only cold fallbacks were the three killed by orchestrator stops. The two
+  only runs.db cold fallbacks were the three killed by orchestrator stops.
+  Its 2 verifies in unseeded `_merge-<hex>` lanes equal PRE's 2. The two
   seed-lock timeouts did not fall back cold. Neither A+ nor a rollback
   addresses the doubling, whose cause is open.
 
