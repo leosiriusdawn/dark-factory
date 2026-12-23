@@ -11,8 +11,8 @@
 // under test (a data-testid, the tab's own wording, a reason from the
 // producer's vocabulary).
 //
-// This file replaced the source-text modules test_tab_memory.py and
-// test_tab_memory_evals.py. Behaviours rendered elsewhere are not repeated
+// This file replaced the Memory and Memory-evals tabs' Python source-text
+// modules (task 9885). Behaviours rendered elsewhere are not repeated
 // here: the plan route and the Write queue hint naming a failed path
 // (jsx_render_memory.test.mjs); the referent panel's served columns, rows and
 // filtered head (jsx_render_memory_referent.test.mjs); the provenance
