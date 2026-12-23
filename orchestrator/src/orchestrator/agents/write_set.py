@@ -64,6 +64,7 @@ from shared.project_layout import markup_guard_journal_dir, worktree_store_root
 
 from orchestrator.agents.codex_login import chatgpt_login_present, codex_home
 from orchestrator.agents.docs_scope import docs_only_paths, is_in_docs_tree
+from orchestrator.agents.worktree_gitdir import common_git_dir, parse_gitdir
 from orchestrator.artifacts import TaskArtifacts
 
 logger = logging.getLogger(__name__)
@@ -226,39 +227,6 @@ class WriteSet:
         )
 
 
-_GITDIR_PREFIX = 'gitdir:'
-
-
-def _parse_gitdir(worktree: Path) -> Path:
-    """Read ``<worktree>/.git`` (a linked-worktree gitdir file) and return
-    the resolved admindir it points at.
-
-    Raises ``ValueError`` (naming the ``.git`` path) if it is missing, is a
-    directory (a non-linked/main repo), or lacks a well-formed ``gitdir:``
-    line with a non-empty value. A relative gitdir value is resolved
-    against ``worktree`` — not the process cwd — matching git's own
-    convention for relocatable worktrees.
-    """
-    git_path = worktree / '.git'
-    if not git_path.is_file():
-        raise ValueError(
-            f'compute_write_set: expected a linked-worktree gitdir file at '
-            f'{git_path}, but it is missing or not a regular file'
-        )
-    content = git_path.read_text()
-    if not content.startswith(_GITDIR_PREFIX):
-        raise ValueError(
-            f"compute_write_set: {git_path} does not start with 'gitdir:': {content!r}"
-        )
-    value = content[len(_GITDIR_PREFIX):].strip()
-    if not value:
-        raise ValueError(f'compute_write_set: {git_path} has an empty gitdir value')
-    admindir = Path(value)
-    if not admindir.is_absolute():
-        admindir = worktree / admindir
-    return admindir.resolve()
-
-
 def compute_write_set(
     worktree: Path, *, task_id: str, task_root: Path | None = None, home: Path | None = None,
     declared_files: object = None, backend: Backend = Backend.CLAUDE,
@@ -323,8 +291,8 @@ def _derive_write_set(
         )
     home = home or Path.home()
 
-    admindir = _parse_gitdir(worktree)
-    main_git = admindir.parent.parent
+    admindir = parse_gitdir(worktree)
+    main_git = common_git_dir(worktree)
     resolved_worktree = worktree.resolve()
     # .resolve() walks EVERY intermediate path component (not just the
     # trailing one), so a symlinked lane base (e.g. reify's symlinked
