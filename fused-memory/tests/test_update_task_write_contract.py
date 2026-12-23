@@ -47,7 +47,7 @@ from fused_memory.backends.task_backend_errors import (
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
-    deterministic_task_violations,
+    judge_update_write,
 )
 from fused_memory.middleware.task_interceptor import TaskInterceptor, interceptor_write_succeeded
 from fused_memory.recon_state.event_buffer import EventBuffer
@@ -456,12 +456,10 @@ async def test_a_refusal_the_stored_row_already_draws_does_not_lock_it(seam: _Se
 
 def _introduced(stored: dict[str, Any], delta: dict[str, Any], root: str) -> dict[str, Any]:
     """The guard's error for the first violation of the merged result that reads a key of *delta*."""
-    for violation in deterministic_task_violations(
-        {**stored, **delta}.get('task_kind', 'normal'), {**stored, **delta}, root,
-    ):
-        if not violation.reads.isdisjoint(delta):
-            return violation.error
-    raise AssertionError('the delta introduces no violation')
+    refusal = judge_update_write({**stored, **delta}, frozenset(delta), root, stat_script=True).refusal
+    if refusal is None:
+        raise AssertionError('the delta introduces no violation')
+    return refusal
 
 
 # (i) A legacy JSON-bool milestone (esc-4528-2) breaks the first clause the guard checks, so a

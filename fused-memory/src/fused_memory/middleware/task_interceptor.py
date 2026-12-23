@@ -155,8 +155,7 @@ from fused_memory.middleware.deferral_gate import StatusWriteScope
 from fused_memory.middleware.deterministic_task_guard import (
     GUARDED_METADATA_KEYS,
     SCRIPT_STAT_KEYS,
-    deterministic_task_error,
-    deterministic_task_violations,
+    judge_update_write,
 )
 from fused_memory.middleware.done_provenance import (
     GitProbeRunner,
@@ -7742,7 +7741,9 @@ async def _deterministic_update_refusal(
     delta under the call's mode (*known_row* reused when the call already read it), through
     ``merged_metadata``, so a stored blob that is not an object keeps nothing there, as in the
     backend. The script is stat'ed only for a ``task_kind`` or ``before_done`` delta. Only a
-    violation reading a key the delta touches stops it: see :func:`_introduced_refusal`.
+    violation reading a key the delta touches stops it: see
+    ``fused_memory/middleware/deterministic_task_guard.py::judge_update_write``. A violation
+    reading none of them is legacy state and is let through, logged.
     """
     delta = kwargs.get('metadata')
     mode = kwargs.get('metadata_mode')
@@ -7753,49 +7754,17 @@ async def _deterministic_update_refusal(
         row = known_row if known_row is not None else await tm.get_task(task_id, project_root, kwargs.get('tag'))
         stored = coerce_task_metadata(row.get('metadata'))
     merged = merged_metadata(stored, delta, mode=mode, task_id=task_id)
-    return await asyncio.to_thread(
-        _introduced_refusal, task_id, merged, stored, frozenset(delta), project_root,
+    verdict = await asyncio.to_thread(
+        judge_update_write, merged, None if stored is None else frozenset(delta), project_root,
         stat_script=not SCRIPT_STAT_KEYS.isdisjoint(delta),
     )
-
-
-def _introduced_refusal(
-    task_id: str,
-    merged: dict[str, Any],
-    stored: dict[str, Any] | None,
-    touched: frozenset[str],
-    project_root: str,
-    *,
-    stat_script: bool,
-) -> dict[str, Any] | None:
-    """The deterministic guard's refusal of *merged* that this write is answerable for, or None.
-
-    When *stored* is None (a ``replace`` write, or a stored blob that is not an object, which
-    keeps nothing) the write states the whole result, so the guard's first refusal is its own.
-    Otherwise every violation of *merged* is judged on its own: one reading a key in *touched*
-    (the delta's keys) is this write's, and the first such is returned. One reading none of
-    them has the inputs the stored row has, so it is legacy state from before a rule (such as
-    an unknown ``before_done`` key) and must not lock every later write; it is let through,
-    logged. This is the backend floor's ``incoming_keys`` scoping (tasks 2401/5281), per
-    clause. May stat the script.
-    """
-    if stored is None:
-        return deterministic_task_error(
-            merged.get('task_kind', 'normal'), merged, project_root, stat_script=stat_script,
-        )
-    violations = deterministic_task_violations(
-        merged.get('task_kind', 'normal'), merged, project_root, stat_script=stat_script,
-    )
-    for violation in violations:
-        if not violation.reads.isdisjoint(touched):
-            return violation.error
-    if violations:
+    if verdict.refusal is None and verdict.legacy:
         logger.info(
             'update_task %s: the stored metadata already breaks deterministic guard clause(s) %s '
             'on keys this write leaves alone, so it goes through',
-            task_id, [violation.clause for violation in violations],
+            task_id, [violation.clause for violation in verdict.legacy],
         )
-    return None
+    return verdict.refusal
 
 
 @dataclasses.dataclass(frozen=True)

@@ -110,9 +110,11 @@ __all__ = [
     'GUARDED_METADATA_KEYS',
     'SCRIPT_STAT_KEYS',
     'GuardViolation',
+    'WriteVerdict',
     'deterministic_task_error',
     'deterministic_task_violations',
     'inject_task_kind',
+    'judge_update_write',
 ]
 
 DETERMINISTIC_ROUTING_HINT = (
@@ -483,6 +485,46 @@ class GuardViolation:
     clause: str
     reads: frozenset[str]
     error: dict[str, Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class WriteVerdict:
+    """What :func:`judge_update_write` rules on one ``update_task`` write.
+
+    *refusal* is the guard's error this write answers for, or None when it may land; *legacy*
+    is every violation of the result that reads no key the write touches.
+    """
+
+    refusal: dict[str, Any] | None
+    legacy: tuple[GuardViolation, ...]
+
+
+def judge_update_write(
+    merged: dict[str, Any],
+    touched: frozenset[str] | None,
+    project_root: str,
+    *,
+    stat_script: bool,
+) -> WriteVerdict:
+    """The deterministic guard's ruling on an ``update_task`` write that leaves *merged* behind.
+
+    *touched* None means the write states the whole result (a ``replace`` write, or a stored
+    blob that is not an object, which keeps nothing), so the guard's first refusal is its own.
+    Otherwise *touched* is the delta's keys and every violation of *merged* is judged on its
+    own: one reading a touched key is this write's, and the first such is the refusal. One
+    reading none of them has the inputs the stored row has, so it is legacy state from before
+    a rule (such as an unknown ``before_done`` key) and must not lock every later write; it is
+    returned in *legacy* and the write goes through. This is the backend floor's
+    ``incoming_keys`` scoping (tasks 2401/5281), per clause. May stat the script; logs nothing.
+    """
+    task_kind = merged.get('task_kind', 'normal')
+    if touched is None:
+        return WriteVerdict(
+            deterministic_task_error(task_kind, merged, project_root, stat_script=stat_script), (),
+        )
+    violations = deterministic_task_violations(task_kind, merged, project_root, stat_script=stat_script)
+    refusal = next((v.error for v in violations if not v.reads.isdisjoint(touched)), None)
+    return WriteVerdict(refusal, tuple(v for v in violations if v.reads.isdisjoint(touched)))
 
 
 def deterministic_task_error(
