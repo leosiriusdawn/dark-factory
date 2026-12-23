@@ -15,6 +15,7 @@ from typing import Any
 
 import anyio
 import httpx
+from escalation.models import IDENTITY_HEADER
 from shared.mcp_envelope import (  # noqa: F401 — re-exported for agents/memory_recall.py  # debt: task 7688
     tool_error_text,
     tool_text_blocks,
@@ -579,6 +580,31 @@ def managed_runtime_data_dirs(project_id: str) -> tuple[Path, Path]:
     return root / 'queue', root / 'reconciliation'
 
 
+def _identified_escalation_headers(
+    url: str, headers: Mapping[str, str], identity: str | None,
+) -> dict[str, str]:
+    """headers plus exactly one IDENTITY_HEADER entry, or ValueError if none or two differ."""
+    # HTTP header names are case-insensitive; the server lower-cases them.
+    identity_keys = [k for k in headers if k.lower() == IDENTITY_HEADER.lower()]
+    from_headers = {headers[k] for k in identity_keys if headers[k].strip()}
+    from_kwarg = identity if identity and identity.strip() else None
+    candidates = from_headers | ({from_kwarg} if from_kwarg else set())
+    if not candidates:
+        raise ValueError(
+            f'mcp_config_json: escalation_url {url!r} given without escalation_identity '
+            f'(nor a non-blank {IDENTITY_HEADER} in escalation_headers); an escalation '
+            'entry without an identity is an unidentified connection',
+        )
+    if len(candidates) > 1:
+        raise ValueError(
+            f'mcp_config_json: conflicting escalation identities {sorted(candidates)!r} '
+            f'from escalation_identity and escalation_headers[{IDENTITY_HEADER!r}]',
+        )
+    out = {k: v for k, v in headers.items() if k not in identity_keys}
+    out[IDENTITY_HEADER] = candidates.pop()
+    return out
+
+
 class McpLifecycle:
     """Manages the fused-memory MCP HTTP server process."""
 
@@ -697,19 +723,15 @@ class McpLifecycle:
         self,
         escalation_url: str | None = None,
         escalation_headers: Mapping[str, str] | None = None,
+        *,
+        escalation_identity: str | None = None,
     ) -> dict:
         """Return MCP server config dict suitable for --mcp-config.
 
-        escalation_headers, when provided ALONGSIDE escalation_url, is copied
-        into the escalation server block as 'headers' (e.g. the connection
-        -capability X-Escalation-Levels / X-Escalation-Identity headers the
-        supervised watcher rotation attaches — see
-        plans/escalation-connection-capability-guard-prd.md task beta). It is
-        a no-op when escalation_url is absent, and the default (None) leaves
-        the escalation block — and this method's output overall — byte-for
-        -byte unchanged, so every other caller (steward, review-checkpoint,
-        workflow, dry-run-unblock) keeps full-authority, header-less
-        connections.
+        With escalation_url, the escalation block always carries an
+        IDENTITY_HEADER, taken from escalation_identity or from
+        escalation_headers (plans/review-all-s2-typed-escalation-record-facts-prd.md
+        C6); without one this raises ValueError.
         """
         config = {
             'mcpServers': {
@@ -720,11 +742,11 @@ class McpLifecycle:
             },
         }
         if escalation_url:
-            escalation_block: dict = {
+            config['mcpServers']['escalation'] = {
                 'type': 'http',
                 'url': escalation_url,
+                'headers': _identified_escalation_headers(
+                    escalation_url, escalation_headers or {}, escalation_identity,
+                ),
             }
-            if escalation_headers:
-                escalation_block['headers'] = dict(escalation_headers)
-            config['mcpServers']['escalation'] = escalation_block
         return config
