@@ -173,6 +173,7 @@ from escalation.ruling_target import (
 from escalation.server_instructions import ESCALATION_SERVER_INSTRUCTIONS
 from escalation.sha_citations import resolve_cited_shas
 from escalation.store_identity import StoreIdentity
+from escalation.task_status import blocking_task_status
 from escalation.tool_description_block import AppendToEveryToolDescription
 
 if TYPE_CHECKING:
@@ -1576,7 +1577,8 @@ def create_server(
     and ``escalate_info`` will auto-resolve any escalation whose target task is
     already in a terminal state (``'done'`` or ``'cancelled'``).  When omitted
     (the default), the auto-resolve chokepoint is disabled and all escalations
-    are submitted normally.
+    are submitted normally.  It is also the read behind the corroborated policy
+    rows (``stale_task_scoped``), which refuse without it.
 
     *task_claimant_lookup* is the deliberate MIRROR of *task_status_lookup*
     (task 3550): an optional async callable ``(task_id) -> str|None`` returning
@@ -1808,6 +1810,8 @@ def create_server(
     filer = EscalationFiler(queue, lookups=FilingLookups(
         task_status=task_status_lookup, task_claimant=task_claimant_lookup,
     ))
+    # The blocking read the corroborated policy rows call from resolve_issue's worker thread.
+    task_status = blocking_task_status(task_status_lookup)
 
     # --- Optional project_root assertion (PRD §6.3) ---
     # Sync tools call check() directly: FastMCP already runs them on a worker
@@ -2491,6 +2495,7 @@ def create_server(
             now=datetime.now(UTC),
             duplicate_of=duplicate_of,
             survivor=queue.get(duplicate_of) if duplicate_of is not None else None,
+            task_status=task_status,
         )
 
     def _park_issue(
@@ -2648,6 +2653,8 @@ def create_server(
         (``authority.COORDINATOR_IDENTITY``) gets ``claimed_by_executor`` on a
         record carrying a fresh executor claim.  Both answers are shaped by
         ``escalation/src/escalation/policy_gate.py::identity_resolve_refusal``.
+        A row with a corroborate predicate authorises only on the task store's
+        read (``escalation/src/escalation/authority.py::corroboration_refusal``).
         Both gates judge a SNAPSHOT: the record as read before the per-id
         lock, and the class switches as read before ``queue.resolve`` takes
         it.  A claim landing, or a class leaving live, inside that window is

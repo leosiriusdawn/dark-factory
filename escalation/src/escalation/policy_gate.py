@@ -46,6 +46,7 @@ from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, CallerIdentity, Es
 from escalation.policy_state import PolicyStateUnreadable, load_class_states
 from escalation.queue import EscalationQueue
 from escalation.store_identity import QueueKind, StoreIdentity
+from escalation.task_status import TaskStatusLookup
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,8 @@ def identity_resolve_refusal(
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable,
     queue_kind: QueueKind,
     now: datetime,
+    candidates: Sequence[Escalation],
+    task_status: TaskStatusLookup,
 ) -> dict[str, Any] | None:
     """The error ``resolve_issue`` returns for *identity* on *rec*, or ``None``.
 
@@ -122,7 +125,9 @@ def identity_resolve_refusal(
     ``resolution_class`` and a verdict of ``None`` from
     :func:`~escalation.authority.executor_refusal`. The coordinator is refused
     while *rec* carries a fresh executor claim. *class_states* is
-    :func:`read_class_states`' answer; only the executor branch reads it.
+    :func:`read_class_states`' answer; only the executor branch reads it, as it
+    does the pending cascade *candidates* and the *task_status* read a corroborated
+    row needs.
     """
     if ruled_by_human is True and identity in RULED_BY_HUMAN_FORBIDDEN:
         return {
@@ -142,6 +147,7 @@ def identity_resolve_refusal(
             return _state_unreadable(class_states)
         refusal = executor_refusal(
             rec, action, resolution, class_states, now=now, queue_kind=queue_kind,
+            candidates=candidates, task_status=task_status,
         )
         if refusal is None:
             return None
