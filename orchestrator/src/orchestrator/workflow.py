@@ -14323,6 +14323,7 @@ class TaskWorkflow:
     async def _submit_to_merge_queue(
         self, branch_name: str, pre_rebased: bool = False,
         *, merge_phase: bool = False, submitted_by_settle: bool = False,
+        after_merger_skip: bool = False,
     ) -> WorkflowOutcome:
         """Submit a merge request to the queue and await the result.
 
@@ -14336,6 +14337,8 @@ class TaskWorkflow:
         the merge in-place instead of requeueing via the scheduler.
         *submitted_by_settle* marks the first submission after the settle
         at merge entry (``MergeRequest.submitted_by_settle``).
+        *after_merger_skip* marks a resubmit that skipped the merger, so a
+        conflict on it always runs the merger (task 10465).
         """
         from orchestrator.merge_lane.intake import (
             emit_merge_deduplicated,
@@ -14781,7 +14784,7 @@ class TaskWorkflow:
         if result.status == 'conflict':
             return await self._resolve_and_resubmit(
                 branch_name, result.conflict_details,
-                merge_phase=merge_phase,
+                merge_phase=merge_phase, may_skip_merger=not after_merger_skip,
             )
         return await self._handle_blocked_merge_outcome(result, merge_phase=merge_phase)
 
@@ -15231,12 +15234,16 @@ class TaskWorkflow:
 
     async def _resolve_and_resubmit(
         self, branch_name: str, conflict_details: str,
-        *, merge_phase: bool = False,
+        *, merge_phase: bool = False, may_skip_merger: bool = True,
     ) -> WorkflowOutcome:
         """Resolve merge conflicts in the task worktree, then re-submit.
 
         This runs OUTSIDE the merge queue — the worker is free to process
-        other merges while this task resolves its conflicts.
+        other merges while this task resolves its conflicts.  When the
+        rebase onto main succeeds and moves the branch, the conflict is
+        presumed cleared and the branch is resubmitted with no merger run
+        (task 10465).  Skips never chain: the resubmit after a skip passes
+        *may_skip_merger* False to the next conflict.
         """
         assert self.worktree is not None and self.artifacts is not None
         logger.info(
@@ -15244,11 +15251,18 @@ class TaskWorkflow:
             f'resolving outside queue'
         )
         # Rebase onto current main so MERGER works on up-to-date state
-        if (
-            not await self._whole_branch_rebase_withheld('the conflict resolution')
-            and await self.git_ops.rebase_onto_main(self.worktree)
-        ):
-            await self._restamp_branch_base_if_no_own_commits()
+        if not await self._whole_branch_rebase_withheld('the conflict resolution'):
+            head_before = (
+                await self._head_commit_or_none('merger skip check') if may_skip_merger else None
+            )
+            if await self.git_ops.rebase_onto_main(self.worktree):
+                await self._restamp_branch_base_if_no_own_commits()
+                if head_before is not None:
+                    skipped = await self._skip_merger_if_rebase_moved(
+                        branch_name, head_before, merge_phase=merge_phase,
+                    )
+                    if skipped is not None:
+                        return skipped
         merger_result, verdict = await self._invoke_merger(
             partial(self.briefing.build_merger_prompt, conflict_details),
         )
@@ -15274,6 +15288,37 @@ class TaskWorkflow:
         # Re-submit to queue (now resolved, needs fresh merge)
         return await self._submit_to_merge_queue(
             branch_name, pre_rebased=False, merge_phase=merge_phase,
+        )
+
+    async def _skip_merger_if_rebase_moved(
+        self, branch_name: str, head_before: str, *, merge_phase: bool,
+    ) -> WorkflowOutcome | None:
+        """Resubmit with no merger run when the rebase just moved HEAD; None means run the merger.
+
+        An unreadable HEAD after the rebase, or a rebase that left HEAD in
+        place, runs the merger (fail-safe).
+        """
+        head_after = await self._head_commit_or_none('merger skip check')
+        if head_after is None or head_after == head_before:
+            return None
+        logger.info(
+            'Task %s: the pre-merger rebase moved the branch %s -> %s; '
+            'resubmitting without a merger run',
+            self.task_id, head_before[:12], head_after[:12],
+        )
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.merger_skipped_after_rebase,
+                task_id=self.task_id,
+                data={
+                    'branch': f'{self.git_ops.config.branch_prefix}{branch_name.split("/")[-1]}',
+                    'pre_rebase_head': head_before,
+                    'rebased_head': head_after,
+                },
+            )
+        return await self._submit_to_merge_queue(
+            branch_name, pre_rebased=False, merge_phase=merge_phase,
+            after_merger_skip=True,
         )
 
     async def _invoke_merger(
