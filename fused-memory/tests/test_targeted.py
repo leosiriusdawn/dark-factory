@@ -4310,18 +4310,22 @@ async def test_on_task_done_unblocks_dependents_before_the_verify_returns(
         project_root=project_root,
         task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
     ))
+    verify_parked = asyncio.ensure_future(verify_started.wait())
     try:
         # The run's steps are sequential awaits, so once the verify has parked
         # nothing after it in _on_task_done can run until it returns: the
-        # unblock write must already have happened by then.
-        await asyncio.wait_for(verify_started.wait(), timeout=30)
+        # unblock write must already have happened by then. Waiting on the run
+        # too means a run that never reaches the verify fails instead of hanging.
+        await asyncio.wait({verify_parked, run}, return_when=asyncio.FIRST_COMPLETED)
+        assert verify_parked.done(), 'the run returned without starting the verify'
         assert unblocked.is_set(), (
             'the dependent was not unblocked while the verify was still pending'
         )
         assert not run.done()
     finally:
+        verify_parked.cancel()
         verify_may_return.set()
-        result = await asyncio.wait_for(run, timeout=30)
+        result = await run
 
     applied = [a for a in result['actions'] if a['type'] == 'dependent_unblock_applied']
     assert [a['task_id'] for a in applied] == ['2']
