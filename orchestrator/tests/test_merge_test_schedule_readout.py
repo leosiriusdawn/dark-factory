@@ -872,3 +872,33 @@ class TestCausingLandings:
         assert _readout_json(readout, capsys, scene)['causing_landings'] is None
         _code, text = _readout_text(readout, capsys, scene)
         assert NO_PRODUCER in _section(text, 'causing landing')
+
+
+class TestNegativeValue:
+    def test_section_14_prints_both_lists_at_main_head(self, readout, capsys, scene):
+        scene.write_config()
+        scene.write_fit(ModelFit(
+            fit_id=0, fitted_at=NOW - timedelta(days=1), full_run_seconds=1000.0,
+            seconds={A1: 30.0, A2: 30.0, B1: 30.0, B2: 15.0}, flake_rate={A1: 0.5, A2: 1.0, B1: 0.3, B2: 0.1},
+            hazard={cls: 4e-4 for cls in PRICED_CLASSES}, catches={cls: 0 for cls in PRICED_CLASSES},
+        ))
+
+        value = _readout_json(readout, capsys, scene)['negative_value']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert value['head'] == scene.head()
+        assert [entry['path'] for entry in value['run_longer_than_value']] == [A1, A2, B1, B2]
+        assert value['run_longer_than_value'][0]['excess'] == pytest.approx(20.0)
+        assert [entry['path'] for entry in value['flake_costlier_than_value']] == [A2, A1, B1]
+        assert value['flake_costlier_than_value'][0]['flake_cost'] == pytest.approx(50.0)
+        body = _section(text, 'D14')
+        assert A1 in body
+        assert 'no owner' in body
+        assert NO_PRODUCER not in body
+
+    def test_no_fit_is_no_producer(self, readout, capsys, scene):
+        scene.write_config()
+
+        assert _readout_json(readout, capsys, scene)['negative_value'] is None
+        _code, text = _readout_text(readout, capsys, scene)
+        assert NO_PRODUCER in _section(text, 'D14')
