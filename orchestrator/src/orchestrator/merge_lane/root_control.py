@@ -20,6 +20,7 @@ from shared.merge_evidence import Check, CheckKind
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem, TreeRun, run_tree
+from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import (
     GLOBAL_MODULE,
     Leg,
@@ -108,10 +109,15 @@ def file_checks_of(checks: Sequence[Check], red_test_modules: frozenset[str]) ->
     return tuple(file_check for file_check in mapped if file_check is not None)
 
 
-def red_test_modules(units: Iterable[VerifyUnit]) -> frozenset[str]:
-    """The modules whose test leg ran red in *units*."""
-    legs = filter(None, map(module_leg_of, red_module_legs(units)))
+def red_test_modules(units: Iterable[VerifyUnit] | None) -> frozenset[str]:
+    """The modules whose test leg ran red in *units*; none when no units were recorded."""
+    legs = filter(None, map(module_leg_of, red_module_legs(units or ())))
     return frozenset(module for module, leg in legs if leg is Leg.TEST)
+
+
+def result_red_test_modules(result: VerifyResult | None) -> frozenset[str]:
+    """The modules whose test leg ran red in *result*; none for no result."""
+    return frozenset() if result is None else red_test_modules(result.units)
 
 
 #: At most this many checks are written on one control_run row; the rest are counted.

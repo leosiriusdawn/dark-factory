@@ -12,6 +12,7 @@ import asyncio
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
@@ -208,3 +209,15 @@ class KnownRedHandles:
 
     book: KnownRedBook
     controls: LogControls
+
+
+def known_red_handles(
+    book: KnownRedBook | None, background_tasks: set[asyncio.Task[Any]], run: ControlRunner = run_control,
+) -> KnownRedHandles | None:
+    """The merge worker's bundle over its *background_tasks*; None without a book."""
+    return None if book is None else KnownRedHandles(book, LogControls(background_tasks, run=run))
+
+
+def known_red_status(handles: KnownRedHandles | None, now: datetime) -> dict[str, Any] | None:
+    """The lane snapshot's ``known_red`` block: the book's status, or None without a book."""
+    return None if handles is None else handles.book.status(now)

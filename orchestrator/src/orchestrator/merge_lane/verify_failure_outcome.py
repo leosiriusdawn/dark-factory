@@ -543,7 +543,7 @@ class RedVerifyContext:
         decision = arm_decision(ArmCandidate(
             book_present=known_red is not None,
             facts=self.facts,
-            red_test_modules=red_test_modules(verify.units or ()),
+            red_test_modules=red_test_modules(verify.units),
             root_commit=self.root_commit,
             will_be_scanned=not self.investigates_owner,
             stale_files=None,

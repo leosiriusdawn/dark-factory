@@ -55,7 +55,7 @@ from orchestrator.merge_lane.culprit_scan import (
     scan_input,
 )
 from orchestrator.merge_lane.ports import ClockPort, EscalationPort
-from orchestrator.merge_lane.root_control import red_test_modules
+from orchestrator.merge_lane.root_control import result_red_test_modules
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import EscalationRecord, MergeRequest
 from orchestrator.verify import VerifyResult
@@ -189,10 +189,10 @@ def scan_candidate(verdict: EntryVerdict, observation_id: str) -> ScanInput | No
         return None
     if facts.evidence is not Evidence.RED or facts.failing is None:
         return None
-    result = verdict.result
-    units = () if result is None or result.units is None else result.units
     try:
-        return scan_input(observation_id, verdict.tree, facts.failing, red_test_modules=red_test_modules(units))
+        return scan_input(
+            observation_id, verdict.tree, facts.failing, red_test_modules=result_red_test_modules(verdict.result),
+        )
     except ScanInputViolation:
         return None
 

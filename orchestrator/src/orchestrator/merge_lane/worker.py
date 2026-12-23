@@ -173,7 +173,12 @@ from orchestrator.merge_lane.intake_buffers import (
     ignore_pick,
 )
 from orchestrator.merge_lane.known_red import KnownRedBook
-from orchestrator.merge_lane.known_red_arm import ControlRunner, KnownRedHandles, LogControls
+from orchestrator.merge_lane.known_red_arm import (
+    ControlRunner,
+    KnownRedHandles,
+    known_red_handles,
+    known_red_status,
+)
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
@@ -5196,9 +5201,8 @@ class SpeculativeMergeWorker:
         self._cost_store = cost_store
         self._background_tasks: set[asyncio.Task] = set()
         # The known-red book (task 12435): its detached controls run in the worker's background set.
-        self._known_red: KnownRedHandles | None = (
-            None if known_red_book is None
-            else KnownRedHandles(known_red_book, LogControls(self._background_tasks, run=root_control_run))
+        self._known_red: KnownRedHandles | None = known_red_handles(
+            known_red_book, self._background_tasks, run=root_control_run,
         )
         self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(
@@ -9740,7 +9744,7 @@ class SpeculativeMergeWorker:
                 None if (record := self.operator_halt_record) is None else record.to_wire()
             ),
             'occupancy': occupancy,
-            'known_red': None if self._known_red is None else self._known_red.book.status(datetime.now(UTC)),
+            'known_red': known_red_status(self._known_red, datetime.now(UTC)),
             'evidence': {
                 'rebuilt_ok': self._batch_state.rebuilt_ok,
                 'scanning': self._scan_queue.scanning,
