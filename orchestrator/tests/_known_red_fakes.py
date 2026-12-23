@@ -173,7 +173,6 @@ class Clock:
 class BookScene:
     """A book and every fake it was built over."""
 
-    book: KnownRedBook
     db: Path
     store: KnownRedStore
     event_store: EventStore
@@ -184,6 +183,8 @@ class BookScene:
     observer: RecordingObserver
     clock: Clock
     settings: dict[str, Any]
+    #: Set by reopen, which make_book calls before handing the scene out.
+    book: KnownRedBook = field(init=False)
 
     async def reopen(self) -> KnownRedBook:
         """A fresh book over the same stores and fakes, as a restart builds one."""
@@ -222,7 +223,6 @@ async def make_book(tmp_path: Path, *, tables_db: Path | None = None, **settings
     """
     db = tmp_path / 'runs.db'
     scene = BookScene(
-        book=None,  # type: ignore[arg-type]  # set by reopen below
         db=db,
         store=KnownRedStore(db if tables_db is None else tables_db),
         event_store=EventStore(db, run_id='known-red-test'),

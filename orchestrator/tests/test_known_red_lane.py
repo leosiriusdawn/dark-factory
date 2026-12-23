@@ -18,7 +18,8 @@ import pytest_asyncio
 from _batch_state_scene import deep_scene, running, task_request
 from _known_red_fakes import GatedRunner, make_book
 from _merge_lane_fakes import FakeVerifier, TreeKeyedVerifier, passes
-from _orch_helpers import make_placeholder_future
+from _orch_helpers import make_placeholder_future, wait_responsive
+from _poll_responsive import poll_responsive
 from _scan_scene import T, holding, red_of
 from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 
@@ -63,12 +64,7 @@ def _control_rows(db: Path) -> list[tuple[str | None, dict]]:
 
 async def _row_written(db: Path) -> list[tuple[str | None, dict]]:
     """The control_run rows once one is written; the write runs on a worker thread after the runner returns."""
-    for _ in range(500):
-        rows = _control_rows(db)
-        if rows:
-            return rows
-        await asyncio.sleep(0.01)
-    return _control_rows(db)
+    return await poll_responsive(lambda: _control_rows(db), label=f'a control_run row in {db}')
 
 
 class _Scene:
@@ -136,7 +132,7 @@ class TestScenario48RedOutcome:
         bare = await red_verify_outcome(_RED, off.context(with_book=False))
 
         assert _shape(logged) == _shape(today) == _shape(bare)
-        await asyncio.wait_for(log.runner.entered.wait(), 10)
+        await wait_responsive(log.runner.entered.wait(), label='the log-mode control run to start')
         assert log.runner.calls == [(ROOT, (FileCheck(_CHECK, 'pkg/tests/test_x.py'),), 600.0)]
         assert off.runner.calls == []
         assert _control_rows(log.db) == []
@@ -184,7 +180,7 @@ class TestScenario48Lane:
         async with running(scene, verifier, known_red_book=book, root_control_run=runner) as run:
             run.put(request)
             outcome = await run.run.outcome(request)
-            await asyncio.wait_for(runner.entered.wait(), 30)
+            await wait_responsive(runner.entered.wait(), label='the lane control run to start')
             snapshot = run.lane.snapshot()
             runner.release.set()
             rows = await _row_written(scene.events_db)

@@ -26,6 +26,9 @@ from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.root_control import FileCheck
 from shared.merge_evidence import Check, CheckKind
 
+# default_db is anchored on the repository root, so the module reads beyond its imports.
+pytestmark = pytest.mark.whole_tree_guard
+
 FIRST_RED = 'a' * 40
 LANDING = 'b' * 40
 T = FileCheck(Check(CheckKind.TEST, None, 'tests/test_x.py::test_t'), 'pkg/tests/test_x.py')

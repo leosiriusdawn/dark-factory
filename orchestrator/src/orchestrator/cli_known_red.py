@@ -18,15 +18,6 @@ from shared.project_layout import runs_db
 from orchestrator.cli_config import pass_config
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.merge_lane.known_red import (
-    ClearReason,
-    KnownRedLoadError,
-    Transition,
-    group_by_episode_file,
-    known_red_event_data,
-    status_entries,
-)
-from orchestrator.merge_lane.known_red_store import KnownRedStore
 
 #: The run id of the event rows an operator clear writes.
 CLI_RUN_ID = 'known-red-cli'
@@ -38,6 +29,11 @@ def known_red_group() -> None:
 
 
 def _open_items(config: OrchestratorConfig) -> list[dict]:
+    # Deferred: the known-red modules pull in the merge lane (git_ops, verify, ...), which
+    # ``orchestrator.cli`` must not load at import time (tests/repo_guards/test_deferred_import_gate.py).
+    from orchestrator.merge_lane.known_red import KnownRedLoadError, status_entries
+    from orchestrator.merge_lane.known_red_store import KnownRedStore
+
     db = runs_db(config.project_root)
     if not db.exists():
         return []
@@ -80,6 +76,15 @@ def clear_command(
     file: str, *, config: OrchestratorConfig, test_id: str | None, reason: str, by: str | None,
 ) -> None:
     """Clear the open entries of FILE (or of one test) with reason OPERATOR."""
+    # Deferred for the same reason as in _open_items.
+    from orchestrator.merge_lane.known_red import (
+        ClearReason,
+        Transition,
+        group_by_episode_file,
+        known_red_event_data,
+    )
+    from orchestrator.merge_lane.known_red_store import KnownRedStore
+
     if not reason.strip():
         raise click.BadParameter('a reason text is required', param_hint='--reason')
     operator = by or getpass.getuser()

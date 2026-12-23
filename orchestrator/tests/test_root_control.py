@@ -22,6 +22,9 @@ from orchestrator.merge_lane.root_control import (
 )
 from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 
+#: Assigned through a name, so the frozen-field write type-checks and is still made at runtime.
+_FILE_FIELD = 'file'
+
 
 def _test(test_id: str) -> Check:
     return Check(CheckKind.TEST, None, test_id)
@@ -63,7 +66,7 @@ class TestFileCheck:
         check = FileCheck(_test('tests/test_x.py::t'), 'pkg/tests/test_x.py')
 
         with pytest.raises(dataclasses.FrozenInstanceError):
-            check.file = 'other'  # type: ignore[misc]
+            setattr(check, _FILE_FIELD, 'other')
         assert {check, FileCheck(_test('tests/test_x.py::t'), 'pkg/tests/test_x.py')} == {check}
 
 

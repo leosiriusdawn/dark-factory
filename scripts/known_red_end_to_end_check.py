@@ -9,7 +9,8 @@ known_red_event_data`` fixes).
 
 Exit 0 when such an event exists; EXIT_NOT_YET (75) when the store is readable and holds none yet;
 EXIT_ERROR (1) for an absent or unreadable store, a store with no events table, or a bad argument.
-The last stdout line is a compact JSON verdict under 400 characters. Stdlib only.
+The last stdout line is a compact JSON verdict under 400 characters. Stdlib only, apart from
+shared.project_layout (itself stdlib only), the home of the runs.db path.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET, PredicateParser
+from shared.project_layout import runs_db
 
 CHECK = 'known_red_end_to_end'
 MISSING = 'no main_known_red cleared event with reason PASSED_AT_LANDING'
@@ -35,7 +37,7 @@ WHERE event_type = 'main_known_red'
 
 def default_db() -> Path:
     """``<repo root of this script>/data/orchestrator/runs.db``."""
-    return Path(__file__).resolve().parents[1] / 'data' / 'orchestrator' / 'runs.db'
+    return runs_db(Path(__file__).resolve().parents[1])
 
 
 def _read_only_uri(db: Path) -> str:
@@ -81,7 +83,7 @@ def _verdict_line(*, ok: bool, count: int, latest: str | None, db: Path, missing
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = PredicateParser(description=__doc__.splitlines()[0])
+    parser = PredicateParser(description=(__doc__ or CHECK).splitlines()[0])
     parser.add_argument('--db', type=Path, default=default_db(), help='The runs.db to read (default: %(default)s).')
     args = parser.parse_args(argv)
     db: Path = args.db
