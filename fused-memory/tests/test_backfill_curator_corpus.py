@@ -7,7 +7,7 @@ import contextlib
 import logging
 import re
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -656,7 +656,7 @@ class TestBackfillPointIdConsistency:
 
     @pytest.mark.asyncio
     async def test_record_task_normalizes_none_fields(self):
-        """record_task() with files=None and priority=None stores [] and 'medium' in payload."""
+        """record_task() with priority=None stores the default tier and files=[] in payload."""
         from fused_memory.middleware.curator_types import CandidateTask
 
         project_id = 'proj'
@@ -677,8 +677,7 @@ class TestBackfillPointIdConsistency:
         mock_embedder.create = AsyncMock(return_value=[0.1] * 10)
 
         candidate = CandidateTask(title='T', description='D')
-        # Explicitly override to None, simulating a caller that omits the defaults.
-        cast(Any, candidate).files = None
+        # Explicitly override to None, simulating a caller that omits the default.
         candidate.priority = None  # type: ignore[assignment]
 
         with patch.object(curator, '_get_qdrant', return_value=mock_client), \

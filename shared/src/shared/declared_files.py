@@ -4,7 +4,8 @@
 the files it changes under, and :func:`declared_files` is its one reader. It
 reads the value by :func:`declared_paths`, the one rule for what a path list
 is, which a reader of another field that carries a path list (the curator's
-own ``files_to_modify`` field) applies too:
+own ``files`` field,
+``fused_memory/middleware/curator_types.py::CURATOR_FILES_FIELD``) applies too:
 
 - a ``str`` is one path, never shredded into characters;
 - a list or tuple keeps its non-blank ``str`` entries, in order, with no
