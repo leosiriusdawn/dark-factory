@@ -32,12 +32,14 @@ from orchestrator.merge_test_schedule.state import LeakRow, MainMove, WouldLeakR
 __all__ = [
     'PASS_MARKS',
     'DispatchShare',
+    'MarkVerdict',
     'PassMarks',
     'ReadWindow',
     'ReadoutReadError',
     'Section',
     'dispatch_shares',
     'dispatches',
+    'mark_verdicts',
     'read_mark_evidence',
     'read_readout_evidence',
     'readout_sections',
@@ -770,6 +772,7 @@ def subset_replays(evidence: MarkEvidence, marks: PassMarks = PASS_MARKS) -> Sec
         'allowed_wall_seconds': allowed,
         'pass_mark': mark_text,
         'met': met,
+        **_subset_failures(evidence, marks),
     }
     figure = NO_PRODUCER if wall is None or allowed is None else f'{wall:.1f} replay wall against {allowed:.1f} allowed'
     apart = value['max_apart_seconds']
@@ -778,8 +781,29 @@ def subset_replays(evidence: MarkEvidence, marks: PassMarks = PASS_MARKS) -> Sec
         f'{value["without_baseline"]}; with a baseline but not judged: {judgement.unjudged}',
         f'largest apart_seconds: {"n/a" if apart is None else f"{apart:.0f}"}',
         f'replay time over {len(judgement.judged)} judged replays: {figure}: {_met(met)}',
+        f'failing ids: {value["failing_ids"]}; unowned: {len(value["unowned"])}; hidden by the cap: '
+        f'{value["failing_overflow"]}; pass mark: {value["subset_failures_pass_mark"]}: '
+        f'{_met(value["subset_failures_met"])}',
+        *(f'  unowned: {test_id}' for test_id in value['unowned']),
     )
     return Section('subset_replays', title, rule, lines, value)
+
+
+def _subset_failures(evidence: MarkEvidence, marks: PassMarks) -> dict[str, Any]:
+    """Who owns the window's subset-only failures: a merge-schedule-replay episode's covering task, or an open
+    flake debt's owner. An id the record's cap hid cannot be shown to have one, so any overflow fails."""
+    failing = sorted({test_id for record in evidence.replays for test_id in record.failing})
+    unowned = [
+        test_id for test_id in failing if test_id not in evidence.replay_owners and test_id not in evidence.open_owners
+    ]
+    overflow = sum(record.failing_overflow for record in evidence.replays)
+    return {
+        'failing_ids': len(failing),
+        'unowned': unowned,
+        'failing_overflow': overflow,
+        'subset_failures_pass_mark': f'at most {marks.unowned_subset_failures} unowned failing ids, none hidden',
+        'subset_failures_met': len(unowned) <= marks.unowned_subset_failures and overflow == 0,
+    }
 
 
 def controls(evidence: ReadoutEvidence) -> Section:
@@ -889,6 +913,87 @@ def negative_value(evidence: ReadoutEvidence) -> Section:
         *(_entry_line(entry, f'flake cost {entry.flake_cost or 0.0:.2f}') for entry in second),
     )
     return Section('negative_value', title, rule, lines, value)
+
+
+@dataclass(frozen=True)
+class MarkVerdict:
+    """One turn-on mark: what was measured, against what, and whether it is met (no_producer is not met)."""
+
+    key: str
+    measured: str | None
+    threshold: str
+    verdict: str
+    reason: str | None = None
+
+    @property
+    def met(self) -> bool:
+        return self.verdict == MET
+
+
+MET, NOT_MET, NO_PRODUCER_VERDICT = 'met', 'not_met', 'no_producer'
+
+#: Why the turn-on needs as many landings as the stop rule's window (§6.9, L5).
+LANDING_MINIMUM_REASON = (
+    'the stop rule (§6.9, L5) judges the leak rate over stop.window_landings landings, so a turn-on on fewer '
+    'would pass evidence the stop rule could not judge; fourteen days at 190 to 290 landings a week is about '
+    '380 to 580'
+)
+
+
+def _from_section(
+    key: str, section: Section, measured: Any, threshold: str, met_key: str = 'met',
+) -> MarkVerdict:
+    """A mark read off its section's value: no producer when the section or its figure measured nothing."""
+    if section.value is None or measured is None:
+        return MarkVerdict(key, None, threshold, NO_PRODUCER_VERDICT)
+    return MarkVerdict(key, str(measured), threshold, MET if section.value[met_key] else NOT_MET)
+
+
+def mark_verdicts(evidence: MarkEvidence, marks: PassMarks = PASS_MARKS) -> tuple[MarkVerdict, ...]:
+    """The turn-on marks, each judged from the value of the function that prints its section."""
+    leaks = would_leaks(evidence, marks)
+    bound = bound_breaches(evidence, marks)
+    unavailable = unavailable_plans(evidence, marks)
+    replays = subset_replays(evidence, marks)
+    leaks_value, bound_value, unavailable_value = leaks.value or {}, bound.value or {}, unavailable.value or {}
+    replay_value = replays.value or {}
+    per_100 = leaks_value.get('per_100_landings')
+    wall, allowed = replay_value.get('replay_wall_seconds'), replay_value.get('allowed_wall_seconds')
+    minimum = evidence.schedule.stop.window_landings
+    landed = len(evidence.landings)
+    return (
+        _from_section(
+            'would_leaks', leaks,
+            None if leaks.value is None else f'{_fmt(per_100)} per 100 landings ({leaks_value["catches"]} catches)',
+            f'at most {marks.would_leaks_per_100_landings:g} per 100 landings',
+        ),
+        _from_section(
+            'bound', bound, None if bound.value is None else f'{bound_value["breach_files"]} breach entries',
+            bound_value.get('pass_mark', 'none' if marks.bound_breaches == 0 else f'at most {marks.bound_breaches}'),
+        ),
+        _from_section(
+            'unavailable', unavailable,
+            None if unavailable.value is None else f'share {_fmt(unavailable_value["share"])}',
+            f'under {marks.unavailable_share:.0%}',
+        ),
+        _from_section(
+            'replay_time', replays,
+            None if wall is None or allowed is None else f'{wall:.1f} replay wall against {allowed:.1f} allowed',
+            f'sum of replay wall at most sum of (1 - {marks.replay_saving_factor:g} x share left out) x plain-pass wall',
+        ),
+        _from_section(
+            'subset_failures', replays,
+            None if replays.value is None
+            else f'{len(replay_value["unowned"])} unowned of {replay_value["failing_ids"]}, '
+            f'{replay_value["failing_overflow"]} hidden',
+            f'at most {marks.unowned_subset_failures} unowned failing ids, none hidden',
+            met_key='subset_failures_met',
+        ),
+        MarkVerdict(
+            'landings', str(landed), f'at least {minimum} landings', MET if landed >= minimum else NOT_MET,
+            reason=LANDING_MINIMUM_REASON,
+        ),
+    )
 
 
 def readout_sections(evidence: ReadoutEvidence) -> tuple[Section, ...]:

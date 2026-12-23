@@ -214,7 +214,8 @@ def render_json(sections: Sequence[Any]) -> str:
 
 
 def _readout(args: argparse.Namespace, now: datetime) -> int:
-    """The readout; the one place this script imports the orchestrator package, which a bare python3 lacks."""
+    """The readout. It and _turn_on_check are the two places this script imports the orchestrator package,
+    which a bare python3 lacks."""
     from orchestrator.config import load_config
     from orchestrator.merge_test_schedule import readout
 
@@ -234,6 +235,41 @@ def _readout(args: argparse.Namespace, now: datetime) -> int:
     return EXIT_OK
 
 
+def _turn_on_failure(why: str) -> int:
+    print(f'merge_test_schedule_readout: {why}', file=sys.stderr)
+    print(compact_line({'verdict': 'fail', 'marks': {}, 'failed': [], 'error': why}, 'failed'))
+    return EXIT_FAILED
+
+
+def _turn_on_check(args: argparse.Namespace, now: datetime) -> int:
+    """The turn-on marks, judged on the marks' evidence alone (no git work); exit 0 iff every mark is met."""
+    from orchestrator.config import load_config
+    from orchestrator.merge_test_schedule import readout
+
+    try:
+        config = load_config(args.config)
+    except Exception as exc:  # the config's own error types vary (missing file, yaml, validation)
+        return _turn_on_failure(f'the config {args.config} could not be loaded: {exc}')
+    window = readout.ReadWindow(now - timedelta(days=args.days), now)
+    try:
+        evidence = readout.read_mark_evidence(args.project_root, config.merge_test_schedule, window)
+    except readout.ReadoutReadError as exc:
+        return _turn_on_failure(str(exc))
+    verdicts = readout.mark_verdicts(evidence)
+    print(f'merge test schedule turn-on check, window {window.text()}')
+    for mark in verdicts:
+        shown = 'met' if mark.met else NO_PRODUCER if mark.verdict == 'no_producer' else 'not met'
+        print(f'mark {mark.key}: measured {mark.measured or NO_PRODUCER}; threshold {mark.threshold}; verdict: {shown}')
+        if mark.reason is not None:
+            print(f'landing minimum: {mark.threshold.removeprefix("at least ")} (stop.window_landings): {mark.reason}')
+    failed = [mark.key for mark in verdicts if not mark.met]
+    print(compact_line({
+        'verdict': 'fail' if failed else 'pass', 'marks': {mark.key: mark.verdict for mark in verdicts},
+        'failed': failed,
+    }, 'failed'))
+    return EXIT_FAILED if failed else EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None, now: datetime | None = None) -> int:
     args = build_parser().parse_args(argv)
     moment = datetime.now(UTC) if now is None else now
@@ -250,6 +286,8 @@ def main(argv: Sequence[str] | None = None, now: datetime | None = None) -> int:
     start = moment - timedelta(days=args.days)
     if args.live_check:
         return live_check(args.project_root, start, moment)
+    if args.turn_on_check:
+        return _turn_on_check(args, moment)
     return _readout(args, moment)
 
 

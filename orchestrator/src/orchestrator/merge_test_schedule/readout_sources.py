@@ -28,6 +28,7 @@ from orchestrator.merge_test_schedule.model import ModelFit, require_aware
 from orchestrator.merge_test_schedule.negative_value import NegativeValueLists, negative_value_lists
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, ScheduleUnavailableReason
 from orchestrator.merge_test_schedule.replay import (
+    REPLAY_COMMAND,
     MalformedReplayRecord,
     ReplayRecord,
     replay_records,
@@ -47,6 +48,7 @@ from orchestrator.merge_test_schedule.state import (
     schedule_db_path,
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.offline_lane_episode_state import EpisodeStore
 from orchestrator.verify_outcome_store import LOCAL_RUNNER, Stage
 
 if TYPE_CHECKING:
@@ -458,6 +460,23 @@ def read_open_owners(project_root: Path) -> dict[str, str]:
     return {str(test_id): str(owner) for test_id, owner in _runs_db_rows(project_root, 'flake_debt', _OPEN_OWNERS, ())}
 
 
+def read_replay_owners(project_root: Path, now: datetime) -> dict[str, str]:
+    """The covering task of each node in the lane's merge-schedule-replay episodes, read strictly: a record
+    the lane would read as empty is a read error here, never an absence of owners."""
+    try:
+        records = EpisodeStore(project_root, clock=lambda: now).strict_records()
+    except ValueError as exc:
+        raise ReadoutReadError(f'offline lane episodes: {exc}') from exc
+    record = records.get(REPLAY_COMMAND)
+    if record is None:
+        return {}
+    return {
+        node: episode.covering_task_id
+        for node, episode in record.episodes.items()
+        if episode.covering_task_id is not None
+    }
+
+
 @dataclass(frozen=True)
 class MarkEvidence:
     """What the turn-on marks are judged on; a subset of ReadoutEvidence, read with no git work."""
@@ -476,6 +495,10 @@ class MarkEvidence:
     breaches: tuple[BreachEvent, ...]
     #: The replay records started in the window, oldest first.
     replays: tuple[ReplayRecord, ...]
+    #: The covering task of each node the lane's merge-schedule-replay episodes hold.
+    replay_owners: Mapping[str, str]
+    #: Each open flake debt's owner task, by test id.
+    open_owners: Mapping[str, str]
 
 
 @dataclass(frozen=True)
@@ -512,6 +535,8 @@ async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, win
         moves=_window_moves(moves, window, MOVE_CAP),
         breaches=breach_events(read_events(project_root, EventType.merge_schedule_bound_breach, window)),
         replays=read_replays(project_root, window),
+        replay_owners=read_replay_owners(project_root, window.end),
+        open_owners=read_open_owners(project_root),
     )
 
 
@@ -548,7 +573,8 @@ def read_readout_evidence(project_root: Path, config: OrchestratorConfig, window
     evidence = asyncio.run(_read_readout(project_root, schedule, window))
     if evidence.newest_fit is None:
         return evidence
-    owners = read_open_owners(project_root)
     flake_rows = read_flake_rows(project_root, window.end - timedelta(days=schedule.older_red_days))
-    lists = negative_value_lists(project_root, config, evidence.newest_fit, flake_rows, owners, window.end)
+    lists = negative_value_lists(
+        project_root, config, evidence.newest_fit, flake_rows, evidence.marks.open_owners, window.end,
+    )
     return dataclasses.replace(evidence, negative_value=lists)
