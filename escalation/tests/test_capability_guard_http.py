@@ -471,6 +471,13 @@ class TestHumanUnrestrictedFullAuthority:
             f'Expected tool-arg resolved_by (no Identity header), got: {reread_c.resolved_by!r}'
         )
 
+        # S2 ε (row 18a): each header-less success keeps its authority but is
+        # warned until ο refuses it.
+        assert all('identity_warning' in result for result in (result_a, result_b, result_c)), (
+            f'Expected identity_warning on every header-less success, got: '
+            f'{[sorted(result) for result in (result_a, result_b, result_c)]}'
+        )
+
 
 # ---------------------------------------------------------------------------
 # TestCascadeIntactHeaderless: L2 cascade member resolution is unaffected by
