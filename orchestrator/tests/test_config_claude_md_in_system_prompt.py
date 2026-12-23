@@ -97,16 +97,20 @@ def test_check_config_census_knows_the_key(tmp_path):
     assert _FIELD not in unknown_paths
 
 
+_RULED_CARRIERS = {'reviewer_comprehensive', 'architect', 'implementer', 'debugger', 'steward', 'simple_task'}
+
+
 @pytest.mark.medium
-def test_the_shipped_config_carries_claude_md_for_the_live_reviewer_alone(monkeypatch):
-    """Gate 10455's ruling as dispatch reads it: the live reviewer roster first, and no other role yet (gate 13884)."""
+def test_the_shipped_config_carries_claude_md_for_the_ruled_roles_alone(monkeypatch):
+    """Gates 10455 and 13884 as dispatch reads them: the live reviewers and the five ruled roles; merger and the rest stay off."""
     shipped = shipped_config(monkeypatch)
 
     live_reviewers = reviewers_for(shipped.review.reviewer_briefing)
     dispatched_roles = [*ROLES.values(), RESETTLED_ADJUDICATOR, BLOCKER_SEVERITY_CHECKER]
     carrying = {role.name for role in dispatched_roles if invocation_scope(shipped, role).claude_md_in_system_prompt}
 
-    assert shipped.claude_md_in_system_prompt == ['reviewer_comprehensive']
+    assert set(shipped.claude_md_in_system_prompt) == _RULED_CARRIERS
     assert live_reviewers
     assert all(invocation_scope(shipped, role).claude_md_in_system_prompt for role in live_reviewers)
-    assert carrying == {'reviewer_comprehensive'}
+    assert carrying == _RULED_CARRIERS
+    assert 'merger' not in carrying

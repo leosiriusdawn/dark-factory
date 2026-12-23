@@ -1582,11 +1582,13 @@ sandbox:
 # next orchestrator restart.
 strict_mcp_config: true
 
-# Leo 2026-12-13, gate 10455: the reviewer's system prompt carries CLAUDE.md
-# (task 10454), so its prefix and the CLAUDE.md tokens are read from cache across
-# worktrees instead of being written again per dispatch. One role first; a
-# one-week read of its sessions gates the rest. Hot-reloadable (green tier).
-claude_md_in_system_prompt: [reviewer_comprehensive]
+# These roles' system prompts carry CLAUDE.md (task 10454), so the CLAUDE.md
+# tokens are read from cache across worktrees instead of being written again per
+# dispatch. Leo 2026-12-13, gate 10455: the reviewer first. Leo 2026-12-23,
+# gate 13884 (reviewer week-read: write -13k tokens, behaviour unchanged): the
+# five below join it; merger stays off. Gate 15171 reads their first week.
+# Hot-reloadable (green tier).
+claude_md_in_system_prompt: [reviewer_comprehensive, architect, implementer, debugger, steward, simple_task]
 
 # The blocker severity check (task 12182; Leo's ruling 2026-11-29): after each review
 # with a blocking finding, one claude-fable-5-2 call (high, 60 turns, $8) demotes the
