@@ -42,6 +42,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import _checkout as _checkout
 from escalation.models import CallerChannel
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 from shared.project_layout import escalation_queue_dir, known_project_roots
