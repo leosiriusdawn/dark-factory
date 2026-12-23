@@ -135,7 +135,7 @@ def test_the_database_is_opened_read_only(tmp_path, capsys):
 
 
 def test_a_very_long_path_still_gives_a_short_last_line(tmp_path, capsys):
-    deep = tmp_path.joinpath(*(['d' * 60] * 8))
+    deep = tmp_path.joinpath(*(['d' * 60] * 5))  # under SQLite's 512-character path limit
     deep.mkdir(parents=True)
     db = deep / 'runs.db'
     _record(db, clear='landing')
