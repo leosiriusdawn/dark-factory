@@ -119,6 +119,8 @@ def _make(
     plan_base_commit: str | None = None,
     plan_confirmed: bool = True,
     escalation_queue: EscalationQueue | None = None,
+    rebase_distance: int = 1,
+    max_revalidation_skip_commits: int = 300,
 ) -> _Fixture:
     if plan_files is None:
         plan_files = ['mod_a/file.py']
@@ -189,6 +191,7 @@ def _make(
     config.git = GitConfig(main_branch='main')
     config.revalidation_skip_enabled = revalidation_skip_enabled
     config.max_revalidation_age_hours = max_revalidation_age_hours
+    config.max_revalidation_skip_commits = max_revalidation_skip_commits
     config.plan_text_fp_gate_enabled = plan_text_fp_gate_enabled
 
     update_task = AsyncMock(return_value=True)
@@ -233,6 +236,8 @@ def _make(
     git_ops.get_commit_subjects = AsyncMock(return_value=[])
     git_ops.find_equivalent_commit = AsyncMock(return_value=None)
     git_ops.get_commit_changed_files = AsyncMock(return_value=[])
+    # How far main moved since the plan's revalidation base (Lever B's commit bound).
+    git_ops.get_rebase_distance = AsyncMock(return_value=rebase_distance)
 
     briefing = MagicMock()
     briefing.build_revalidation_prompt = AsyncMock(return_value='revalidate-prompt')
@@ -1753,3 +1758,51 @@ async def test_a_replan_ruling_resolved_before_confirmation_archives_nothing_and
     assert f.invoke_called == []
     assert not _superseded_archive(f).exists()
     assert f.artifacts.artifact_path('plan.json').exists()
+
+
+# ---------------------------------------------------------------------------
+# Task 7708: a plan validated against a main that has since moved too far is
+# not skip-eligible.
+# ---------------------------------------------------------------------------
+
+def _make_with_distance(tmp_path: Path, distance: int, *, bound: int = 300) -> _Fixture:
+    return _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        rebase_distance=distance, max_revalidation_skip_commits=bound,
+    )
+
+
+@pytest.mark.asyncio
+async def test_main_moved_beyond_the_commit_bound_declines_the_skip(tmp_path: Path):
+    f = _make_with_distance(tmp_path, 301)
+
+    await _plan_falls_through_to_architect(f)
+
+    f.build_revalidation_prompt.assert_awaited_once()
+    assert _events(f, EventType.phase_skipped) == []
+
+
+@pytest.mark.asyncio
+async def test_main_moved_exactly_the_commit_bound_still_skips(tmp_path: Path):
+    f = _make_with_distance(tmp_path, 300)
+
+    assert await f.wf._plan() == WorkflowOutcome.PLANNED
+    assert f.invoke_called == []
+
+
+@pytest.mark.asyncio
+async def test_an_unmeasurable_distance_declines_the_skip(tmp_path: Path):
+    f = _make_with_distance(tmp_path, -1)
+
+    await _plan_falls_through_to_architect(f)
+
+    f.build_revalidation_prompt.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_distance_is_measured_from_the_revalidation_base_to_current_main(tmp_path: Path):
+    f = _make_with_distance(tmp_path, 1)
+
+    assert await f.wf._plan() == WorkflowOutcome.PLANNED
+
+    f.git_ops.get_rebase_distance.assert_awaited_once_with('oldmain123', 'newmain456')
