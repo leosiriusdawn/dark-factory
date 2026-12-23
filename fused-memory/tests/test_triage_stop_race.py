@@ -12,9 +12,11 @@ flag and stopping the epoch. Rig: ``_triage_writer_fixtures.py``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import uuid
 
 import pytest
+from _triage_observer_fixtures import throttled
 from _triage_writer_fixtures import (
     CHILD_TEXT,
     EXTENSION,
@@ -27,7 +29,10 @@ from _triage_writer_fixtures import (
     writer_rig,
 )
 
+from fused_memory.maintenance.triage_cohort import Arm
+from fused_memory.server.triage_candidate import Check
 from fused_memory.server.triage_controller import OverrideRefusal, mem0_parent_reader
+from fused_memory.server.triage_evaluation import arm_of
 from fused_memory.server.triage_writer import LiveKeep, TriageWriter
 from fused_memory.services.triage_controls import ControlFault
 from fused_memory.services.triage_evidence import Phase
@@ -175,23 +180,58 @@ async def test_an_overrun_before_the_gate_latches_a_stop(tmp_path, mock_config, 
         assert await rig.intents(op) == ()
 
 
+def _control_arm_key(epoch) -> str:
+    return next(
+        key for key in (f'wk-control-{n}' for n in range(10_000))
+        if arm_of(epoch.phase, epoch.bucket(key)) is Arm.CONTROL
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.defect(_OVERRUN_DEFECT)
-async def test_an_authorize_past_the_allowance_latches_a_stop(tmp_path, mock_config, build_memory_service):
-    async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
-        async def slow_authorize() -> None:
-            rig.clock.advance(20.0)
-
+@pytest.mark.parametrize('exit_after_authorize', ['treated', 'control_arm', 'backing_off'])
+async def test_an_authorize_past_the_allowance_latches_a_stop(
+    tmp_path, mock_config, build_memory_service, exit_after_authorize,
+):
+    phase = Phase.CANARY if exit_after_authorize == 'control_arm' else Phase.FULL
+    transport = CheckTransport(bodies={**EXTENSION, Check.SHARED_CLAIM: throttled(5)})
+    async with writer_rig(tmp_path, mock_config, build_memory_service, phase=phase, transport=transport) as rig:
         async def hung_reader(project_id: str, memory_id: str):
             await hang_forever()
 
-        rig.authority.on_authorize = slow_authorize
         rig.writer = TriageWriter(
-            rig.authority, model_call=rig.transport, parent_reader=hung_reader,
+            rig.authority, model_call=rig.transport,
+            parent_reader=hung_reader if exit_after_authorize == 'treated' else mem0_parent_reader(rig.service),
             duplicate_probe=lambda *_: asyncio.sleep(0, False), clock=rig.clock,
         )
+        request = live_request(str(uuid.uuid4()))
+        if exit_after_authorize == 'control_arm':
+            request = dataclasses.replace(request, write_key=_control_arm_key(rig.epoch))
+        elif exit_after_authorize == 'backing_off':
+            assert await rig.writer.propose(live_request(str(uuid.uuid4()))) is None
+            assert rig.writer.status().kept.get(LiveKeep.CANDIDATE_KEPT) == 1
 
-        assert await rig.writer.propose(live_request(str(uuid.uuid4()))) is None
+        async def slow_authorize() -> None:
+            rig.clock.advance(20.0)
+
+        rig.authority.on_authorize = slow_authorize
+        assert await rig.writer.propose(request) is None
 
         assert rig.writer.status().kept.get(LiveKeep.LATE) == 1
         await _stops_on_overrun(rig)
+
+
+@pytest.mark.asyncio
+async def test_an_authorize_that_outlives_the_deadline_is_cut_off(tmp_path, mock_config, build_memory_service):
+    async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+        rig.authority.on_authorize = hang_forever
+        rig.writer = TriageWriter(
+            rig.authority, model_call=rig.transport, parent_reader=mem0_parent_reader(rig.service),
+            duplicate_probe=lambda *_: asyncio.sleep(0, False), budget_seconds=0.05,
+        )
+
+        async with asyncio.timeout(5):
+            assert await rig.writer.propose(live_request(str(uuid.uuid4()))) is None
+
+        assert rig.writer.status().kept.get(LiveKeep.LATE) == 1
+        assert rig.transport.calls == []

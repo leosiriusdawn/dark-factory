@@ -312,10 +312,16 @@ class TriageWriter:
             return LiveKeep.DUAL_WRITE
         if request.write_op_id is None:
             return LiveKeep.UNBOUND
-        grant = await self._authority.authorize_override(request.project_id, request.write_key)
+        try:
+            async with asyncio.timeout(max(0.0, deadline - self._clock())):
+                grant = await self._authority.authorize_override(request.project_id, request.write_key)
+        except TimeoutError:
+            return LiveKeep.LATE
         if isinstance(grant, OverrideRefusal):
             self._refusals[grant] += 1
             return LiveKeep.REFUSED
+        if late := await self._past_deadline(grant, deadline):
+            return late
         if not grant.treated:
             return LiveKeep.CONTROL_ARM
         if self._clock() < self._backoff_until:
