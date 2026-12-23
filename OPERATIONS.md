@@ -10772,6 +10772,26 @@ The watchdog's `watch` opens the same three files through the operator
 command, so on a host whose watchdog runs they exist even while the config
 is inert. They stay empty until an epoch is armed.
 
+### A controller that fails to open
+
+With `triage_rollout.enabled` set, any failure while the controller opens,
+for example a damaged or mismatched `write_triage.db`, control store or audit
+ledger, or an unreadable prompt file, degrades the server to baseline. The
+server does not exit (`server/triage_controller.py::open_or_baseline`). It
+logs the failure's class and reason at ERROR, files one level-1
+`write_triage_rollout_stop` escalation under the
+`write-triage-rollout-startup-fault` anchor and keeps serving, with no worker,
+no observer and no override. Each restart over the same damage folds into
+that one open record. Whatever opened before the failure is closed again.
+
+Recovery does not touch any epoch. `triage_rollout.py status` exits 3 and
+names the store it cannot read, with the reason (for example
+`schema_mismatch`). Repair that file (its permissions and the disk, as for
+`store_lost` below) or move it aside, then restart. Moving a file aside
+discards what it holds. A moved control store leaves a live epoch with no
+freeze, which the next start stops as `untrusted_epoch`. A moved evidence
+store leaves no epoch until one is armed.
+
 ### Normal controls
 
 Run them on the fused-memory host, with or without the server:
@@ -10792,7 +10812,7 @@ wrote nothing, and 3 when a store could not be read.
 | `stop --epoch E [--reason operator]` | Latches the independent stop flag, stops the epoch by β's CAS (`operator_stop`, with a frozen `operator_stop-…` report), and enqueues one alert. A stale `E`, or a second stop, exits 1. Only `operator` is accepted as a reason: gates and faults stop through the controller. |
 | `rearm --expected-epoch E --release R --policy-digest D` | Arms a fresh BASELINE only when `E` is the latest epoch and STOPPED, `R` has never been consumed and `D` is the deployed `CANDIDATE_POLICY_DIGEST`. It writes the new epoch's freeze, then clears the stop it supersedes. It never reopens `E` or touches its decisions. `E`'s faults and transitions stay as history, and the new epoch starts clean. The frozen project scope is `link_heal.projects` while `write_triage.enabled` (`server/triage_controller.py::epoch_scope`). An empty scope is refused. |
 | `remediation <report_id> [--limit N]` | The restricted op ids a stop kept behind its report (`N` ≤ 256). They never appear in an alert. |
-| `watch [--renderer UNIT=VERDICT …]` | The watchdog's pass (below). An operator may run it. |
+| `watch [--renderer UNIT=VERSION\|absent\|unrefreshed\|malformed …]` | The watchdog's pass (below). It judges each unit's raw renderer witness against `triage_audit.renderer_version` and prints that version as `required_renderer_version`. A judged verdict (`current`, `outdated`) is refused at the boundary. An operator may run it. |
 
 A rearm needs a fresh release id, and a live epoch whose release differs from
 the configured `release_id` shows `release_mismatch`. So after a rearm, set
@@ -10827,12 +10847,16 @@ interval plus grace), status shows `awaiting_deployment` (a notice). After it,
 `ORCH_TRIAGE_WATCH_MIN_INTERVAL_SECS`, default 300 s, stamped on attempt). It:
 
 1. reads each `<unit>.json` heartbeat in the fleet dir (`ORCH_FLEET_DIR`)
-   with a stdlib mirror of `orchestrator.fleet_heartbeat.renderer_verdict`;
-   a heartbeat older than `ORCH_TRIAGE_HEARTBEAT_MAX_AGE_SECS` (900 s) is
-   `unrefreshed`;
-2. runs `scripts/fused-memory-triage.sh watch --renderer unit=verdict …`
-   (bounded at 120 s), which records the RENDERERS beat and any first
-   sighting, raises the alerts and attempts delivery once;
+   for its raw renderer witness, using a stdlib mirror of
+   `orchestrator.fleet_heartbeat.renderer_verdict` without the version
+   comparison. The witness is the `related_notes` version it names, or
+   `absent`, `unrefreshed` (older than `ORCH_TRIAGE_HEARTBEAT_MAX_AGE_SECS`,
+   900 s) or `malformed`;
+2. runs `scripts/fused-memory-triage.sh watch --renderer unit=<version|witness> …`
+   (bounded at 120 s). `watch` judges each version against
+   `triage_audit.renderer_version`, at or above it `current` and below it
+   `outdated`, then records the RENDERERS beat and any first sighting, raises
+   the alerts and attempts delivery once;
 3. logs every finding on one journal line and records the outcome in
    `data/orchestrator/last_triage_watch_outcome.json` for the `--report`
    row;
@@ -10847,7 +10871,12 @@ The pass never restarts, resets or stamps a deploy clock, so it has no
 effect on restart decisions, and it never raises. `--report` prints a
 read-only `write-triage rollout:` row from the last recorded outcome.
 
-Only a CURRENT witness from every unit lets a PROMOTE proceed. Any other
+The required renderer version has one copy, `triage_audit.renderer_version`,
+which each epoch's freeze also records. A renderer bump is that one config
+edit; the watchdog carries no version of its own, and the old
+`ORCH_TRIAGE_RENDERER_VERSION` variable no longer exists.
+
+Only a CURRENT verdict for every unit lets a PROMOTE proceed. Any other
 verdict, an absent RENDERERS beat, or one older than
 `renderer_witness_expiry_seconds` (900 s) holds it (`hold:
 renderer_unwitnessed`) and never stops the epoch. A stale heartbeat file left
@@ -10866,6 +10895,12 @@ one table `triage_rollout_status.py::SEVERITY`:
 | Alert | Notice |
 |---|---|
 | `store_unavailable`, `worker_stale`, `producer_absent`, `expired_holds`, `audit_stale`, `commissioning_overdue`, `release_mismatch`, `policy_mismatch`, `faulted` | `inert`, `zero_writes`, `queue_pressure`, `awaiting_deployment`, `stopped`, `renderer_blocked` |
+
+The PRODUCER beat is stamped when it is written, not when its tick began.
+While a tick runs long (a scoring page can take minutes), the worker's
+keep-alive refreshes it with the observer's live state. So `producer_absent`
+means the observer is not running, or has written no beat for
+`heartbeat_expiry_seconds`. A tick that simply ran long does not raise it.
 
 A PROMOTE or gate STOP freezes ζ's `RolloutDecision.metrics` (D, the readers'
 wrong links avoided and useful links lost, coverage and the operational
