@@ -9,7 +9,7 @@ from types import ModuleType
 import pytest
 from escalation.models import Escalation
 
-pytestmark = [pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 ARCHIVE = 'archive/2026-12-01'
