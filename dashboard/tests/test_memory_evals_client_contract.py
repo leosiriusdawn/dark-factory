@@ -22,12 +22,12 @@ unreadable read differently) is ``dashboard/tests/js/memory_evals_fmt.test.mjs``
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _dashboard_helpers import node_path
+from shared.testing_own_time import run_on_own_time
 
 from dashboard.data.memory_evals import _KNOWN_VERDICTS, PARITY_STATES
 from dashboard.data.redux_api import shape_memory_evals
@@ -35,6 +35,10 @@ from dashboard.data.redux_api import shape_memory_evals
 pytestmark = pytest.mark.large
 
 _PROBE = Path(__file__).parent / 'js' / '_memory_evals_client_probe.mjs'
+
+# Node's own time to load the classic scripts and print the globals; a loaded
+# host stretches only the wall clock, which run_on_own_time does not count.
+_PROBE_OWN_TIME_BUDGET_S = 120.0
 
 _VERDICTS = 'memory_evals.py::_KNOWN_VERDICTS'
 _PARITIES = 'memory_evals.py::PARITY_STATES'
@@ -44,11 +48,9 @@ _PARITIES = 'memory_evals.py::PARITY_STATES'
 def probe() -> dict[str, Any]:
     """The client's memory-eval globals, read by the probe for the producer's vocabulary."""
     vocabulary = {'verdicts': sorted(_KNOWN_VERDICTS), 'parities': sorted(PARITY_STATES)}
-    result = subprocess.run(
+    result = run_on_own_time(
         [node_path(), str(_PROBE), json.dumps(vocabulary)],
-        capture_output=True,
-        text=True,
-        timeout=60,
+        budget=_PROBE_OWN_TIME_BUDGET_S,
     )
     assert result.returncode == 0, (
         f'{_PROBE.name} exited {result.returncode}\n'
