@@ -2,11 +2,13 @@
 
 Validates and injects ``task_kind`` at the fused-memory ``submit_task``
 boundary, blocking ill-formed deterministic task submissions with a clear
-diagnostic before any persistence happens. ``update_task`` judges the
-metadata a write would leave behind with :func:`deterministic_task_violations`
-whenever its delta touches a key this guard reads, and refuses every violation
-one of whose keys the delta touches; there the script is stat'ed only when the
-delta touches ``task_kind`` or ``before_done``.
+diagnostic before any persistence happens. This module also owns the
+``update_task`` scoping rule, :func:`judge_update_write`: whenever a write's
+delta touches a key this guard reads, the metadata it would leave behind is
+judged clause by clause, the first violation reading a key the delta touches is
+refused, and violations reading only untouched keys are returned as legacy and
+let through. There the script is stat'ed only when the delta touches
+``task_kind`` or ``before_done``.
 
 ## Contract (PRD §4 decisions 1-3, §11.1; §5 decisions 1,7,8; boundary
 scenarios B10, B11)
@@ -110,9 +112,11 @@ __all__ = [
     'GUARDED_METADATA_KEYS',
     'SCRIPT_STAT_KEYS',
     'GuardViolation',
+    'WriteVerdict',
     'deterministic_task_error',
     'deterministic_task_violations',
     'inject_task_kind',
+    'judge_update_write',
 ]
 
 DETERMINISTIC_ROUTING_HINT = (
@@ -196,12 +200,12 @@ def _validate_milestone(milestone: Any) -> dict[str, Any] | None:
     return None
 
 
-def _validate_recheck_secs(before_done: dict[str, Any], milestone: Any) -> dict[str, Any] | None:
-    """Validate a declared before_done.recheck_secs by delegating to its shared homes.
+def _validate_recheck_secs_shape(before_done: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate a declared before_done.recheck_secs against ``BeforeDone``, its shared home.
 
     Returns a ValidationError dict on failure, or None when valid or absent.
     ``BeforeDone`` is consulted only when ``recheck_secs`` is present, so a
-    recheck-free submission is judged exactly as before.
+    recheck-free submission is judged exactly as before. Reads only *before_done*.
     """
     if before_done.get('recheck_secs') is None:
         return None
@@ -215,6 +219,18 @@ def _validate_recheck_secs(before_done: dict[str, Any], milestone: Any) -> dict[
                 "kind='predicate' action; drop it if the predicate never answers 'not yet'."
             ),
         )
+    return None
+
+
+def _recheck_secs_milestone_error(before_done: Any, milestone: Any) -> dict[str, Any] | None:
+    """A declared before_done.recheck_secs needs a dated milestone (``recheck_secs_milestone_conflict``).
+
+    Returns a ValidationError dict on failure, or None when *before_done* is not a dict, carries
+    no ``recheck_secs``, or the milestone is dated. Needs no well-formed ``before_done``, so it
+    is judged even behind another ``before_done`` violation.
+    """
+    if not isinstance(before_done, dict) or before_done.get('recheck_secs') is None:
+        return None
     conflict = recheck_secs_milestone_conflict(milestone)
     if conflict is not None:
         return _validation_error(
@@ -473,6 +489,46 @@ class GuardViolation:
     error: dict[str, Any]
 
 
+@dataclasses.dataclass(frozen=True)
+class WriteVerdict:
+    """What :func:`judge_update_write` rules on one ``update_task`` write.
+
+    *refusal* is the guard's error this write answers for, or None when it may land; *legacy*
+    is every violation of the result that reads no key the write touches.
+    """
+
+    refusal: dict[str, Any] | None
+    legacy: tuple[GuardViolation, ...]
+
+
+def judge_update_write(
+    merged: dict[str, Any],
+    touched: frozenset[str] | None,
+    project_root: str,
+    *,
+    stat_script: bool,
+) -> WriteVerdict:
+    """The deterministic guard's ruling on an ``update_task`` write that leaves *merged* behind.
+
+    *touched* None means the write states the whole result (a ``replace`` write, or a stored
+    blob that is not an object, which keeps nothing), so the guard's first refusal is its own.
+    Otherwise *touched* is the delta's keys and every violation of *merged* is judged on its
+    own: one reading a touched key is this write's, and the first such is the refusal. One
+    reading none of them has the inputs the stored row has, so it is legacy state from before
+    a rule (such as an unknown ``before_done`` key) and must not lock every later write; it is
+    returned in *legacy* and the write goes through. This is the backend floor's
+    ``incoming_keys`` scoping (tasks 2401/5281), per clause. May stat the script; logs nothing.
+    """
+    task_kind = merged.get('task_kind', 'normal')
+    if touched is None:
+        return WriteVerdict(
+            deterministic_task_error(task_kind, merged, project_root, stat_script=stat_script), (),
+        )
+    violations = deterministic_task_violations(task_kind, merged, project_root, stat_script=stat_script)
+    refusal = next((v.error for v in violations if not v.reads.isdisjoint(touched)), None)
+    return WriteVerdict(refusal, tuple(v for v in violations if v.reads.isdisjoint(touched)))
+
+
 def deterministic_task_error(
     task_kind: str,
     metadata: str | dict[str, Any] | None,
@@ -517,36 +573,39 @@ def deterministic_task_violations(
 ) -> list[GuardViolation]:
     """Every invariant :func:`deterministic_task_error` checks that *metadata* breaks, in its order.
 
-    Each clause is judged on its own, so a violation behind an earlier one is still reported.
-    Two dependencies stay: an invalid ``task_kind`` or unreadable metadata is the only
-    violation reported, and the recheck clause runs only on a ``before_done`` that passed
-    invariant 4, since it splats that payload into ``BeforeDone``. Arguments as
+    Each clause is judged on its own, so a violation behind an earlier one is still reported,
+    an invalid ``task_kind`` included. Unreadable metadata ends judging, since no clause has
+    anything to read. The recheck clause's shape half runs only on a ``before_done`` that
+    passed invariant 4, since it splats that payload into ``BeforeDone``; its milestone half
+    runs on any dict ``before_done`` carrying ``recheck_secs``. Arguments as
     :func:`deterministic_task_error`.
     """
+    violations: list[GuardViolation] = []
+
+    def note(clause: str, reads: set[str] | frozenset[str], err: dict[str, Any] | None) -> bool:
+        if err is not None:
+            violations.append(GuardViolation(clause, frozenset(reads), err))
+        return err is None
+
     # Invariant 1: enum
     if task_kind not in _VALID_KINDS:
         valid_list = ', '.join(repr(k) for k in sorted(_VALID_KINDS))
-        return [GuardViolation('task_kind', frozenset({'task_kind'}), _validation_error(
+        note('task_kind', {'task_kind'}, _validation_error(
             f"task_kind={task_kind!r} is not valid; must be one of {valid_list}.",
             hint=(
                 "Use task_kind='normal' (default) for ordinary tasks or "
                 "task_kind='deterministic' for tasks with a pre-done action "
                 "(before_done) or a mandatory escalation gate (always_escalates)."
             ),
-        ))]
+        ))
 
     meta = _guarded_projection(metadata)
     if meta is None:
-        return [GuardViolation('not_an_object', GUARDED_METADATA_KEYS, _validation_error(
+        note('not_an_object', GUARDED_METADATA_KEYS, _validation_error(
             'metadata is not a JSON object, so no task metadata invariant can be checked.',
             hint='Send metadata as a JSON object (a dict, or a JSON string that encodes one).',
-        ))]
-    violations: list[GuardViolation] = []
-
-    def note(clause: str, reads: set[str], err: dict[str, Any] | None) -> bool:
-        if err is not None:
-            violations.append(GuardViolation(clause, frozenset(reads), err))
-        return err is None
+        ))
+        return violations
 
     before_done = meta.get('before_done')
     # Use identity check (is True) rather than bool() so that non-bool truthy values
@@ -605,7 +664,11 @@ def deterministic_task_violations(
             stat_script=stat_script,
         ))
         if well_formed:
-            note('recheck_secs', {'before_done', 'milestone'}, _validate_recheck_secs(before_done, milestone))
+            note('recheck_secs', {'before_done'}, _validate_recheck_secs_shape(before_done))
+        note(
+            'recheck_secs_milestone', {'before_done', 'milestone'},
+            _recheck_secs_milestone_error(before_done, milestone),
+        )
 
     # Invariant 5 (PRD recurring-deterministic-tasks C-1, task 4676):
     # metadata.recurrence carrier contract. Deliberately after invariant 4, so a bad
