@@ -1,4 +1,4 @@
-"""A shared driver for ``ReconciliationHarness._run_remediation_pass``.
+"""A shared driver for a remediation pass through ``ReconciliationHarness.drive``.
 
 Builds a harness over a real ``EscalationQueue``, seeds the integrity-finding
 persistence the live-workflow gate needs, and stubs every pipeline stage so the
@@ -24,10 +24,8 @@ import fused_memory.services.live_workflow_detector as live_workflow_detector
 from fused_memory.models.reconciliation import (
     StageReport,
 )
-from fused_memory.reconciliation.harness import (
-    _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
-    TierConfig,
-)
+from fused_memory.reconciliation.harness import _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
+from fused_memory.reconciliation.run_context import RunRequest, TierConfig, TreeSnapshot
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_scope
@@ -115,7 +113,7 @@ async def prepare_remediation_pass(
     findings: list[dict], cited_tasks: list[dict] | None = None,
     project_root: str = PROJECT_ROOT, **harness_kwargs,
 ):
-    """Wire a harness to drive ``_run_remediation_pass`` over *findings*.
+    """Wire a harness to drive a remediation pass over *findings*.
 
     The pass runs for ``PROJECT_ID`` rooted at *project_root*, which is where
     the routed-finding filer writes its orchestrator queue. *harness_kwargs*
@@ -159,11 +157,12 @@ async def prepare_remediation_pass(
     tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
 
     def run_pass():
-        return harness._run_remediation_pass(
-            PROJECT_ID, 'parent-run-id', findings, tier,
-            scope=make_scope(PROJECT_ID, project_root),
-            filtered_task_tree=tree,
-            filtered_task_tree_fetched_at=datetime.now(UTC),
-        )
+        return harness.drive(RunRequest.remediation(
+            make_scope(PROJECT_ID, project_root),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+            tree=TreeSnapshot(tree=tree, read_at=datetime.now(UTC)),
+        ))
 
     return harness, esc_queue, run_pass

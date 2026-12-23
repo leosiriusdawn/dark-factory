@@ -2,8 +2,9 @@
 
 ``fused_memory.reconciliation.escalation_archive.scan_recently_resolved_fingerprints``
 is the single implementation of a scan that task 5550 found duplicated twice in
-``reconciliation/harness.py`` — once inline in ``_run_remediation_pass`` (the
-per-pass ``resolved_fps`` build) and once in ``_finding_recently_resolved``'s
+``reconciliation/harness.py`` — once inline in the remediation pass's tail
+(the per-pass ``resolved_fps`` build, now in
+``ReconciliationHarness._escalate_persistent_findings``) and once in ``_finding_recently_resolved``'s
 fallback arm.  Both copies walked ``iter_all_escalation_paths`` over the queue
 root AND the dated archive subtree, parsed every hit, and kept the
 ``dedupe_fingerprint`` of in-window resolved/dismissed records.

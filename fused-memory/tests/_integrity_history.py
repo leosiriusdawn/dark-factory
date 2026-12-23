@@ -2,8 +2,8 @@
 
 Each seeded run is a completed full run whose ``integrity_check`` report flags
 the given findings with no agent launched. That is the typed ``not_launched``
-report a short-circuited remediation pass records
-(``fused_memory/reconciliation/harness.py::ReconciliationHarness._run_remediation_pass``).
+report an all-fresh remediation pass records
+(``fused_memory/reconciliation/harness.py::ReconciliationHarness._complete_all_fresh_pass``).
 It is written through the journal's own writer, so a seed depends on the typed
 run record alone. The legacy stored shapes the journal still decodes are pinned
 once, in ``tests/reconciliation/test_run_record.py``.

@@ -1,9 +1,10 @@
-"""ReconciliationHarness.drive: one lifecycle for full and backlog-chunk runs (task 9757).
+"""ReconciliationHarness.drive: one lifecycle for every run kind (tasks 9757, 9762).
 
 The run row is written before any event is drained under it, and every way a
 run ends either completes the row or ends it failed with its own drained
-events buffered again. Each case runs for both kinds: a FULL run drains every
-buffered event, a BACKLOG_CHUNK run drains exactly its request's ids.
+events buffered again. A FULL run drains every buffered event, a
+BACKLOG_CHUNK run drains exactly its request's ids, and a REMEDIATION pass
+drains none, so the events buffered beside it stay buffered.
 """
 from __future__ import annotations
 
@@ -29,27 +30,58 @@ from fused_memory.models.reconciliation import (
     ReconciliationEvent,
     ReconciliationRun,
     RunStatus,
+    RunType,
+    StageAgentOutcome,
     StageId,
     StageReport,
 )
 from fused_memory.models.reconciliation import EventSource as EventOrigin
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.harness import ReconciliationHarness
-from fused_memory.reconciliation.run_context import RunContext, RunKind, RunRequest
+from fused_memory.reconciliation.run_context import (
+    RunContext,
+    RunKind,
+    RunRequest,
+    TreeSnapshot,
+)
+from fused_memory.reconciliation.scope_freshness import (
+    build_scope_snapshot_metadata,
+    compute_scope_signature,
+)
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
+from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.overreach_shadow import OverreachFlagPage
+from reconciliation._cycle_progress_fixtures import FakeClock
 from reconciliation.blocked_calls import block_first_call, wait_until_entered
+from reconciliation.consolidator_fixtures import make_scope
 from reconciliation.harness_fixtures import (
     make_harness,
     make_harness_config,
+    make_memory_service,
     open_event_buffer,
     open_harness,
     open_journal,
     stub_stage_runs,
 )
+from reconciliation.remediation_pass_fixtures import (
+    finding_citing,
+    in_progress_task,
+    seed_persistence,
+)
 
 pytestmark = pytest.mark.medium
 
 PROJECT_ID = 'test-project'
+TEST_PROJECT_ROOT = '/tmp/test-project'
+FOREIGN_PROJECT_ID = 'other-project'
+FOREIGN_PROJECT_ROOT = '/tmp/other-project'
+PARENT_RUN_ID = 'parent-run-id'
+CITED_TASK_ID = '901'
 KINDS = [RunKind.FULL, RunKind.BACKLOG_CHUNK]
+ALL_KINDS = [*KINDS, RunKind.REMEDIATION]
 DRAIN_METHOD = {RunKind.FULL: 'drain', RunKind.BACKLOG_CHUNK: 'drain_by_ids'}
 
 FakeRun = Callable[..., Awaitable[StageReport]]
@@ -62,14 +94,23 @@ def escalation_queue(tmp_path):
 
 @asynccontextmanager
 async def _open_driver_harness(
-    tmp_path: Path, escalation_queue: EscalationQueue, **config_overrides: Any,
+    tmp_path: Path,
+    escalation_queue: EscalationQueue,
+    *,
+    known_projects: dict[str, str] | None = None,
+    active_runs: ActiveRunRegistry | None = None,
+    memory_service: MemoryService | None = None,
+    taskmaster: AsyncMock | None = None,
+    **config_overrides: Any,
 ) -> AsyncIterator[ReconciliationHarness]:
     async with open_harness(
         tmp_path,
-        taskmaster=AsyncMock(),
-        config=make_harness_config(judge_enabled=False, **config_overrides),
-        known_projects={PROJECT_ID: '/tmp/test-project'},
+        taskmaster=AsyncMock() if taskmaster is None else taskmaster,
+        config=make_harness_config(**{'judge_enabled': False, **config_overrides}),
+        known_projects=known_projects or {PROJECT_ID: TEST_PROJECT_ROOT},
         escalation_queue=escalation_queue,
+        active_runs=active_runs,
+        memory_service=memory_service,
     ) as h:
         yield h
 
@@ -111,12 +152,41 @@ async def _push_events(harness: ReconciliationHarness, count: int) -> None:
         ))
 
 
+def remediation_request(
+    *,
+    findings: list[dict] | None = None,
+    tree: TreeSnapshot | None = None,
+    project_root: str = TEST_PROJECT_ROOT,
+) -> RunRequest:
+    """A remediation request for ``PROJECT_ID`` rooted at *project_root*.
+
+    By default it carries one referenceable actionable finding citing
+    ``CITED_TASK_ID`` and a tree holding that task, read now.
+    """
+    if findings is None:
+        findings = [finding_citing(CITED_TASK_ID)]
+    if tree is None:
+        tree = TreeSnapshot(
+            tree=FilteredTaskTree(active_tasks=[in_progress_task(CITED_TASK_ID)], total_count=1),
+            read_at=datetime.now(UTC),
+        )
+    return RunRequest.remediation(
+        make_scope(PROJECT_ID, project_root),
+        parent_run_id=PARENT_RUN_ID, findings=findings, tree=tree,
+    )
+
+
 async def request_for(kind: RunKind, harness: ReconciliationHarness) -> tuple[RunRequest, set[str]]:
-    """Buffer 3 events and build *kind*'s request; return it with the ids it owns."""
+    """Buffer 3 events and build *kind*'s request; return it with the ids it owns.
+
+    A remediation request owns none of them.
+    """
     await _push_events(harness, 3)
     buffered = await harness.buffer.peek_buffered(PROJECT_ID, limit=3)
     if kind is RunKind.FULL:
         return RunRequest.full(PROJECT_ID, 'unit-test'), {e.id for e in buffered}
+    if kind is RunKind.REMEDIATION:
+        return remediation_request(), set()
     chunk = buffered[:2]
     request = RunRequest.backlog_chunk(PROJECT_ID, 'backlog_chunk:1:2', events=chunk)
     return request, {e.id for e in chunk}
@@ -264,7 +334,7 @@ async def test_the_run_row_is_running_when_its_drain_is_called(harness, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('kind', ALL_KINDS)
 async def test_a_cancel_in_a_stage_ends_the_run_failed_and_rebuffers_its_events(
     harness, monkeypatch, kind,
 ):
@@ -279,6 +349,7 @@ async def test_a_cancel_in_a_stage_ends_the_run_failed_and_rebuffers_its_events(
     assert row.error.error_type == 'CancelledError'
     assert row.error.failed_stage == StageId.task_knowledge_sync
     assert len(await _buffered_ids(harness)) == 3
+    assert await _drained_ids(harness, request.run_id) == set()
     assert harness.recon_busy_snapshot() == []
 
 
@@ -429,7 +500,7 @@ async def test_a_run_killed_after_its_drain_is_recovered_by_its_successors_start
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('kind', ALL_KINDS)
 async def test_a_capped_stage_defers_the_run_and_rebuffers_its_events(
     harness, escalation_queue, monkeypatch, kind,
 ):
@@ -449,4 +520,431 @@ async def test_a_capped_stage_defers_the_run_and_rebuffers_its_events(
     assert row.error is not None
     assert row.error.deferred is True
     assert len(await _buffered_ids(harness)) == 3
-    assert [e for e in escalation_queue.get_pending() if e.category == 'recon_failure'] == []
+    assert await _drained_ids(harness, request.run_id) == set()
+    assert [
+        e for e in escalation_queue.get_pending()
+        if e.category in ('recon_failure', 'recon_integrity_issue')
+    ] == []
+
+
+# --- Remediation (task 9762) ------------------------------------------------
+
+
+def _records_named(caplog, message: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage() == message]
+
+
+def _pending_in(escalation_queue: EscalationQueue, category: str) -> list:
+    return [e for e in escalation_queue.get_pending() if e.category == category]
+
+
+@pytest.mark.asyncio
+async def test_a_completed_remediation_pass_records_its_parent_and_drains_nothing(
+    harness, monkeypatch, caplog,
+):
+    request, _ = await request_for(RunKind.REMEDIATION, harness)
+    last_full_run_before = (await harness.journal.get_watermark(PROJECT_ID)).last_full_run_id
+    stage_1_findings: list[list[dict] | None] = []
+    stage_2_remediation_mode: list[bool] = []
+
+    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        if isinstance(self, MemoryConsolidator):
+            stage_1_findings.append(self.remediation_findings)
+        if isinstance(self, TaskKnowledgeSync):
+            stage_2_remediation_mode.append(self.remediation_mode)
+        return _report(self.stage_id)
+
+    stub_stage_runs(monkeypatch, fake_run)
+
+    with caplog.at_level(logging.INFO):
+        run = await harness.drive(request)
+
+    assert run.status == RunStatus.completed
+    row = await harness.journal.get_run(request.run_id)
+    assert row is not None
+    assert row.status == RunStatus.completed
+    assert row.run_type == RunType.remediation
+    assert row.triggered_by == PARENT_RUN_ID
+    assert row.events_processed == 0
+    assert set(row.stage_reports) == set(StageId)
+    watermark = await harness.journal.get_watermark(PROJECT_ID)
+    assert watermark.last_full_run_id == last_full_run_before
+    assert len(await _buffered_ids(harness)) == 3
+    assert await _drained_ids(harness, request.run_id) == set()
+    for message in ('reconciliation.remediation_started', 'reconciliation.remediation_completed'):
+        (record,) = _records_named(caplog, message)
+        assert getattr(record, 'run_id', None) == request.run_id
+        assert getattr(record, 'parent_run_id', None) == PARENT_RUN_ID
+    assert stage_1_findings == [list(request.findings)]
+    assert stage_2_remediation_mode == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_remediation_pass_shows_stage_1_no_overreach_flags_and_stage_3_no_tree(
+    tmp_path, escalation_queue, monkeypatch,
+):
+    """A remediation pass's Stage 1 payload renders no overreach flags, so the
+    pass neither fetches a page nor acknowledges one; its Stage 3 does no
+    task-dump spot-check (task 1661), so it is handed no tree."""
+    memory_service = make_memory_service()
+    shadow = AsyncMock()
+    shadow.overreach_flag_page = AsyncMock(
+        return_value=OverreachFlagPage(graph=PROJECT_ID, flags=(), omitted=0),
+    )
+    memory_service.overreach_shadow = shadow
+    async with _open_driver_harness(
+        tmp_path, escalation_queue, memory_service=memory_service,
+    ) as harness:
+        request = remediation_request()
+        stage_1_flags: list[OverreachFlagPage | None] = []
+        stage_3_trees: list[FilteredTaskTree | None] = []
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            if isinstance(self, MemoryConsolidator):
+                stage_1_flags.append(self.overreach_flags)
+            if isinstance(self, IntegrityCheck):
+                stage_3_trees.append(self.filtered_task_tree)
+            return _report(self.stage_id)
+
+        stub_stage_runs(monkeypatch, fake_run)
+
+        run = await harness.drive(request)
+
+    assert run.status == RunStatus.completed
+    assert stage_1_flags == [None]
+    assert stage_3_trees == [None]
+    shadow.overreach_flag_page.assert_not_awaited()
+    shadow.acknowledge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_remediation_tail_keeps_the_pass_completed(
+    tmp_path, escalation_queue, monkeypatch, caplog,
+):
+    async with _open_driver_harness(tmp_path, escalation_queue, judge_enabled=True) as harness:
+        request = remediation_request()
+        stub_stage_runs(monkeypatch, _completing_stage)
+        monkeypatch.setattr(
+            harness.journal, 'mark_judge_pending',
+            AsyncMock(side_effect=RuntimeError('judge marker write failed')),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            run = await harness.drive(request)
+
+        assert run.status == RunStatus.completed
+        row = await harness.journal.get_run(request.run_id)
+        assert row is not None
+        assert row.status == RunStatus.completed
+        assert row.error is None
+    assert _pending_in(escalation_queue, 'recon_integrity_issue') == []
+    tail_failures = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING
+        and r.getMessage().startswith('reconciliation.post_completion_tail_failed')
+    ]
+    assert len(tail_failures) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failing_judge_spawn_still_escalates_a_persistent_finding(
+    tmp_path, escalation_queue, monkeypatch, caplog,
+):
+    """The judge is fire-and-forget and the persistence-gated escalation does
+    not read its marker, so a judge spawn failure is logged and the pass still
+    escalates a finding that has persisted past the threshold."""
+    finding = {
+        'description': 'Stale edge: uses_framework->React on project_alpha',
+        'severity': 'moderate',
+        'actionable': True,
+        'category': 'memory_stale',
+        'affected_ids': ['edge-abc123'],
+        'suggested_action': 'Delete stale edge',
+    }
+    async with _open_driver_harness(tmp_path, escalation_queue, judge_enabled=True) as harness:
+        await seed_persistence(harness.journal, [finding])
+        request = remediation_request(findings=[finding])
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            now = datetime.now(UTC)
+            flagged = [finding] if isinstance(self, IntegrityCheck) else []
+            return StageReport(
+                stage=self.stage_id, started_at=now, completed_at=now, items_flagged=flagged,
+            )
+
+        stub_stage_runs(monkeypatch, fake_run)
+        monkeypatch.setattr(
+            harness.journal, 'mark_judge_pending',
+            AsyncMock(side_effect=RuntimeError('judge marker write failed')),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            run = await harness.drive(request)
+
+    assert run.status == RunStatus.completed
+    (issue,) = [
+        e for e in _pending_in(escalation_queue, 'recon_integrity_issue')
+        if e.summary.startswith('Persistently unresolved after remediation')
+    ]
+    assert finding['description'] in issue.summary
+    (judge_failure,) = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING
+        and r.getMessage().startswith('reconciliation.post_completion_tail_failed')
+    ]
+    assert 'judge marker write failed' in judge_failure.getMessage()
+
+
+def _scope_correction_finding() -> dict:
+    """An actionable cross-project scope-correction finding about a foreign task."""
+    return {
+        'description': f'Thread on {FOREIGN_PROJECT_ID}:77 is filed under {PROJECT_ID}',
+        'severity': 'moderate',
+        'actionable': True,
+        'category': 'cross_project_routing',
+        'cited_tasks': [{'project_id': FOREIGN_PROJECT_ID, 'task_id': '77'}],
+        'suggested_action': 'Re-scope the thread',
+    }
+
+
+def _unchanged_since_its_snapshot(finding: dict) -> tuple[AsyncMock, MemoryService]:
+    """A taskmaster and a memory service under which *finding*'s subject task is
+    unchanged since the freshness snapshot the memory service holds for it."""
+    signature = compute_scope_signature(finding, PROJECT_ID)
+    assert signature is not None
+    task_ref, flag_key = signature
+    subject = {
+        'id': 77, 'status': 'pending',
+        'updatedAt': '2026-12-01T00:00:00+00:00', 'description': 'A foreign task',
+    }
+    snapshot = build_scope_snapshot_metadata(
+        task_ref=task_ref, flag_key=flag_key,
+        subject_project_id=FOREIGN_PROJECT_ID, subject_task_id='77',
+        status=subject['status'], updated_at=subject['updatedAt'],
+        description=subject['description'],
+        run_id='an-earlier-run', snapshot_at='2026-12-01T00:00:00+00:00',
+    )
+    memory_service = make_memory_service()
+    memory_service.get_memories_by_metadata = AsyncMock(return_value=[
+        {'id': 'snapshot-1', 'created_at': '2026-12-01T00:00:00+00:00', 'metadata': snapshot},
+    ])
+    taskmaster = AsyncMock()
+    taskmaster.get_task = AsyncMock(return_value=subject)
+    return taskmaster, memory_service
+
+
+@pytest.mark.asyncio
+async def test_an_all_fresh_remediation_pass_completes_without_running_a_stage(
+    tmp_path, escalation_queue, monkeypatch, caplog,
+):
+    finding = _scope_correction_finding()
+    taskmaster, memory_service = _unchanged_since_its_snapshot(finding)
+    async with _open_driver_harness(
+        tmp_path, escalation_queue,
+        known_projects={PROJECT_ID: TEST_PROJECT_ROOT, FOREIGN_PROJECT_ID: FOREIGN_PROJECT_ROOT},
+        taskmaster=taskmaster, memory_service=memory_service,
+    ) as harness:
+        request = remediation_request(findings=[finding])
+        ran: list[StageId] = []
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            ran.append(self.stage_id)
+            return _report(self.stage_id)
+
+        stub_stage_runs(monkeypatch, fake_run)
+
+        with caplog.at_level(logging.INFO):
+            run = await harness.drive(request)
+
+        row = await harness.journal.get_run(request.run_id)
+
+    assert run.status == RunStatus.completed
+    assert row is not None
+    assert row.status == RunStatus.completed
+    report = row.stage_reports[StageId.integrity_check]
+    assert isinstance(report, StageReport)
+    assert report.agent_outcome is StageAgentOutcome.not_launched
+    assert report.items_flagged == [finding]
+    assert report.started_at == run.started_at
+    assert report.completed_at == run.completed_at
+    assert ran == []
+    assert escalation_queue.get_pending() == []
+    assert _records_named(caplog, 'reconciliation.remediation_completed') == []
+    taskmaster.get_task.assert_awaited_once_with(task_id='77', project_root=FOREIGN_PROJECT_ROOT)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_remediation_stage_reraises_and_files_one_integrity_issue(
+    harness, escalation_queue, monkeypatch,
+):
+    request = remediation_request()
+
+    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        if self.stage_id is StageId.task_knowledge_sync:
+            raise RuntimeError('stage 2 broke')
+        return _report(self.stage_id)
+
+    stub_stage_runs(monkeypatch, fake_run)
+
+    with pytest.raises(RuntimeError, match='stage 2 broke'):
+        await harness.drive(request)
+
+    row = await _failed_row(harness, request.run_id)
+    assert row.error is not None
+    assert row.error.failed_stage == StageId.task_knowledge_sync
+    (issue,) = _pending_in(escalation_queue, 'recon_integrity_issue')
+    assert issue.task_id == f'recon-{request.run_id[:8]}'
+    assert _pending_in(escalation_queue, 'recon_failure') == []
+
+
+@pytest.mark.asyncio
+async def test_a_remediation_pass_reports_its_stages_on_its_parents_entry(
+    tmp_path, escalation_queue, monkeypatch,
+):
+    registry = ActiveRunRegistry(clock=FakeClock())
+    async with _open_driver_harness(
+        tmp_path, escalation_queue, active_runs=registry,
+    ) as harness:
+        request = remediation_request()
+        seen: list[tuple[str, str, tuple, list[dict]]] = []
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            seen.append((
+                self.stage_id.value, run_id,
+                registry.progress_snapshot(), harness.recon_busy_snapshot(),
+            ))
+            return _report(self.stage_id)
+
+        stub_stage_runs(monkeypatch, fake_run)
+
+        with registry.track(PARENT_RUN_ID, PROJECT_ID, '2026-12-23T06:00:00+00:00'):
+            await harness.drive(request)
+            (after,) = registry.progress_snapshot()
+            busy_after = harness.recon_busy_snapshot()
+
+    assert [stage for stage, *_ in seen] == [stage.value for stage in StageId]
+    for stage_name, run_id, snapshot, busy in seen:
+        (entry,) = snapshot
+        assert entry.run_id == PARENT_RUN_ID
+        assert entry.stage == stage_name
+        assert entry.stage_run_id == run_id == request.run_id
+        assert [e['run_id'] for e in busy] == [PARENT_RUN_ID]
+    assert after.run_id == PARENT_RUN_ID
+    assert after.stage_run_id == PARENT_RUN_ID
+    assert [e['run_id'] for e in busy_after] == [PARENT_RUN_ID]
+
+
+@pytest.mark.asyncio
+async def test_a_remediation_requests_scope_wins_over_the_registry(
+    tmp_path, escalation_queue, monkeypatch,
+):
+    async with _open_driver_harness(
+        tmp_path, escalation_queue, known_projects={PROJECT_ID: '/tmp/registry-root'},
+    ) as harness:
+        request = remediation_request(project_root=TEST_PROJECT_ROOT)
+        roots: list[str] = []
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            roots.append(self.project_root)
+            return _report(self.stage_id)
+
+        stub_stage_runs(monkeypatch, fake_run)
+
+        run = await harness.drive(request)
+
+    assert run.status == RunStatus.completed
+    assert roots == [TEST_PROJECT_ROOT] * len(StageId)
+
+
+# --- Row 17 / invariant 11 (task 9762) --------------------------------------
+
+
+async def _remediation_rows(harness: ReconciliationHarness) -> list[ReconciliationRun]:
+    runs = await harness.journal.get_recent_runs(PROJECT_ID, limit=10)
+    return [r for r in runs if r.run_type == RunType.remediation]
+
+
+def _orchestration_failures(escalation_queue: EscalationQueue) -> list:
+    return [
+        e for e in _pending_in(escalation_queue, 'recon_integrity_issue')
+        if e.summary.startswith('Remediation orchestration failed')
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_remediation_pass_is_filed_once_and_reaches_the_parents_tail_log(
+    harness, escalation_queue, monkeypatch, caplog,
+):
+    request, _ = await request_for(RunKind.FULL, harness)
+    stage_1_calls: list[str] = []
+
+    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        if self.stage_id is StageId.memory_consolidator:
+            stage_1_calls.append(run_id)
+            if len(stage_1_calls) == 2:
+                raise RuntimeError('remediation stage 1 broke')
+        if self.stage_id is StageId.integrity_check:
+            now = datetime.now(UTC)
+            return StageReport(
+                stage=self.stage_id, started_at=now, completed_at=now,
+                items_flagged=[finding_citing(CITED_TASK_ID)],
+            )
+        return _report(self.stage_id)
+
+    stub_stage_runs(monkeypatch, fake_run)
+
+    with caplog.at_level(logging.WARNING):
+        run = await harness.drive(request)
+
+    assert run.status == RunStatus.completed
+    parent = await harness.journal.get_run(request.run_id)
+    assert parent is not None
+    assert parent.status == RunStatus.completed
+    (remediation,) = await _remediation_rows(harness)
+    assert remediation.status == RunStatus.failed
+    assert remediation.triggered_by == request.run_id
+    assert stage_1_calls == [request.run_id, remediation.id]
+    (issue,) = _pending_in(escalation_queue, 'recon_integrity_issue')
+    assert issue.task_id == f'recon-{remediation.id[:8]}'
+    assert _orchestration_failures(escalation_queue) == []
+    tail_failures = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING
+        and r.getMessage().startswith('reconciliation.post_completion_tail_failed')
+    ]
+    assert len(tail_failures) == 1
+    assert f'run_id={request.run_id}' in tail_failures[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_remediation_orchestration_files_once_for_the_parent(
+    tmp_path, escalation_queue, monkeypatch,
+):
+    async with _open_driver_harness(
+        tmp_path, escalation_queue, max_backlog_remediation_deferrals=1,
+    ) as harness:
+        request, _ = await request_for(RunKind.FULL, harness)
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            now = datetime.now(UTC)
+            flagged = (
+                [finding_citing(CITED_TASK_ID)]
+                if self.stage_id is StageId.integrity_check else []
+            )
+            return StageReport(
+                stage=self.stage_id, started_at=now, completed_at=now, items_flagged=flagged,
+            )
+
+        stub_stage_runs(monkeypatch, fake_run)
+        monkeypatch.setattr(
+            harness.buffer, 'get_buffer_stats',
+            AsyncMock(side_effect=RuntimeError('buffer stats unreadable')),
+        )
+
+        run = await harness.drive(request)
+
+        assert run.status == RunStatus.completed
+        assert await _remediation_rows(harness) == []
+    (issue,) = _orchestration_failures(escalation_queue)
+    assert issue.task_id == f'recon-{request.run_id[:8]}'
+    assert _pending_in(escalation_queue, 'recon_integrity_issue') == [issue]
