@@ -239,6 +239,10 @@ class WorkerPasses:
         logger.warning('triage worker: %s pass failed (%s)', name, tick.errors[name])
         return None
 
+    def producer_detail(self) -> dict[str, Any]:
+        """The observer's live running, attempts and journal-adds fields, read without running any pass."""
+        return _observer_detail(self._observer.status(), self._journal_adds)
+
     async def reconcile(self) -> TickReport:
         """Settle and audit once, each bounded, with no candidate call; never raises.
 

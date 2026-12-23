@@ -17,7 +17,8 @@ the lifecycle and the authority:
   escalated once (``server/triage_alerts.py::emit_triage_startup_fault_escalation``)
   and answered with None, so the server serves baseline rather than exiting.
 * :meth:`TriageController.run_tick`: the WORKER beat, the worker passes and
-  their PRODUCER beat, the latch of any fault (which stops the epoch), the due
+  their PRODUCER beat, stamped when it is written rather than at the tick's
+  start, the latch of any fault (which stops the epoch), the due
   evaluation, and alert delivery (``server/triage_alerts.py``). A tick never
   waits for an evaluation: it starts the due one as a task of its own,
   ``server/triage_evaluation.py::evaluate_once`` bounded by
@@ -29,7 +30,10 @@ the lifecycle and the authority:
 * :meth:`TriageController.start` runs the supervised loop as one task. While a
   tick runs past ``heartbeat_seconds`` (a scoring page can take minutes), the
   loop keeps the WORKER beat fresh, because the beat witnesses that the worker
-  supervises, and every pass inside a tick is bounded by its own deadline.
+  supervises, and every pass inside a tick is bounded by its own deadline. It
+  refreshes the PRODUCER beat too, from the observer's live state over the
+  last tick's detail, so a long tick never reads as an absent producer and an
+  observer that stopped mid-tick reads as not running.
 * :meth:`TriageController.authorize_override` and :meth:`TriageController.confirm`
   are θ's single-service epoch checks. Authority needs an enabled, open
   controller with ``suspend_overrides`` off (read live from the shared config),
@@ -341,6 +345,8 @@ class TriageController:
         self._ticks = 0
         self._tick_errors = 0
         self._last_error: str | None = None
+        #: The last tick's PRODUCER detail, which a keep-alive beat during the next long tick refreshes.
+        self._last_producer_detail: dict[str, Any] = {}
 
     @classmethod
     async def from_config(
@@ -489,7 +495,8 @@ class TriageController:
         try:
             await self._beat(now)
             report = await self._passes.run_tick(now)
-            await self.control.beat(Pulse.PRODUCER, at=now, detail=report.beat_detail)
+            self._last_producer_detail = dict(report.beat_detail)
+            await self.control.beat(Pulse.PRODUCER, at=self._clock(), detail=report.beat_detail)
             await self._latch(report, now)
             await self._start_due_evaluation(now)
             await self._deliver(now)
@@ -552,11 +559,20 @@ class TriageController:
             await asyncio.sleep(interval)
 
     async def _keep_alive(self) -> None:
-        """The WORKER beat while one tick runs past the cadence; each pass in it is bounded by its own deadline."""
+        """The WORKER and PRODUCER beats while one tick runs past the cadence; each pass in it is bounded by its own deadline.
+
+        The PRODUCER detail is the last tick's with the observer's live fields
+        over it, so it says whether the observer is running now.
+        """
         try:
             await self._beat(self._clock())
         except Exception as exc:  # the next tick beats again
             logger.warning('triage controller: keep-alive beat failed (%s)', self._count_error(exc))
+        try:
+            detail = {**self._last_producer_detail, **self._passes.producer_detail()}
+            await self.control.beat(Pulse.PRODUCER, at=self._clock(), detail=detail)
+        except Exception as exc:  # the next tick beats again
+            logger.warning('triage controller: keep-alive producer beat failed (%s)', self._count_error(exc))
 
     # -- the single-service authority ------------------------------------------
 
