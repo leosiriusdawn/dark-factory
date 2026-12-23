@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
+import _checkout as _checkout
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET, PredicateParser
 from shared.project_layout import runs_db
 
