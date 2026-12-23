@@ -23,7 +23,15 @@ import pytest
 from _escalation_seed import seed_escalation
 from _resolve_issue_call import call_resolve_issue
 
-from escalation.models import Escalation, ResolutionEvent, duplicate_of_conflict
+from escalation.ladder_gates import RESOLVE_GATES, duplicate_of_survivor
+from escalation.models import (
+    INVALID_DUPLICATE_OF_CODE,
+    DuplicateOfRefused,
+    Escalation,
+    ResolutionEvent,
+    duplicate_of_conflict,
+    duplicate_of_survivor_conflict,
+)
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
@@ -98,6 +106,34 @@ class TestTheConflictRule:
         assert conflict is not None
         assert 'esc-1-2' in conflict
 
+    def test_the_message_names_no_queue_keyword(self) -> None:
+        conflict = duplicate_of_conflict('esc-1-2', 'esc-1-1', dismiss=False)
+        assert conflict is not None
+        assert 'dismiss=' not in conflict
+
+
+class TestTheSurvivorRule:
+    """The survivor is judged by the id it carries, not by the string that found it."""
+
+    def test_a_survivor_read_by_its_own_id_is_legal(self) -> None:
+        assert duplicate_of_survivor_conflict('esc-1-2', 'esc-1-1', _model('esc-1-1')) is None
+
+    def test_no_survivor_is_a_conflict(self) -> None:
+        conflict = duplicate_of_survivor_conflict('esc-1-2', 'esc-nowhere-1', None)
+        assert conflict is not None
+        assert 'esc-nowhere-1' in conflict
+
+    def test_an_alias_of_another_record_is_a_conflict(self) -> None:
+        conflict = duplicate_of_survivor_conflict('esc-1-2', './esc-1-1', _model('esc-1-1'))
+        assert conflict is not None
+        assert './esc-1-1' in conflict
+        assert "'esc-1-1'" in conflict
+
+    def test_an_alias_of_the_record_itself_is_a_conflict(self) -> None:
+        conflict = duplicate_of_survivor_conflict('esc-1-2', './esc-1-2', _model('esc-1-2'))
+        assert conflict is not None
+        assert 'itself' in conflict
+
 
 class TestTheQueueStamp:
     def test_a_dismissal_naming_a_pending_survivor_stamps_it(self, queue) -> None:
@@ -152,6 +188,36 @@ class TestTheQueueRefusal:
         with pytest.raises(ValueError, match='esc-nowhere-1'):
             queue.resolve(rec.id, 'dup', dismiss=True, duplicate_of='esc-nowhere-1')
 
+        self._assert_untouched(queue, rec, fired)
+
+    def test_a_path_alias_of_the_record_itself_raises(self, queue, fired) -> None:
+        rec = _seed(queue, '9758-ha')
+        assert _stored(queue, f'./{rec.id}').id == rec.id
+
+        with pytest.raises(ValueError, match='itself'):
+            queue.resolve(rec.id, 'dup', dismiss=True, duplicate_of=f'./{rec.id}')
+
+        self._assert_untouched(queue, rec, fired)
+
+    def test_a_path_alias_of_another_record_raises(self, queue, fired) -> None:
+        survivor = _seed(queue, '9758-hb')
+        rec = _seed(queue, '9758-hc')
+        assert _stored(queue, f'./{survivor.id}').id == survivor.id
+
+        with pytest.raises(ValueError, match=survivor.id):
+            queue.resolve(rec.id, 'dup', dismiss=True, duplicate_of=f'./{survivor.id}')
+
+        self._assert_untouched(queue, rec, fired)
+
+    @pytest.mark.parametrize('dismiss', [False, True])
+    def test_each_refusal_carries_the_wire_code(self, queue, fired, dismiss: bool) -> None:
+        rec = _seed(queue, '9758-hd')
+        duplicate_of = rec.id if dismiss else 'esc-nowhere-1'
+
+        with pytest.raises(DuplicateOfRefused) as raised:
+            queue.resolve(rec.id, 'dup', dismiss=dismiss, duplicate_of=duplicate_of)
+
+        assert raised.value.code == INVALID_DUPLICATE_OF_CODE == 'invalid_duplicate_of'
         self._assert_untouched(queue, rec, fired)
 
 
@@ -266,6 +332,50 @@ class TestTheToolRefusal:
     async def test_the_record_itself(self, queue, server, fired) -> None:
         rec = _seed(queue, '9758-y')
         await self._assert_refused(queue, server, fired, rec, 'close_only', rec.id)
+
+    async def test_a_path_alias_of_the_record_itself(self, queue, server, fired) -> None:
+        rec = _seed(queue, '9758-ya')
+        await self._assert_refused(queue, server, fired, rec, 'close_only', f'./{rec.id}')
+
+    async def test_a_path_alias_of_another_record(self, queue, server, fired) -> None:
+        survivor = _seed(queue, '9758-yb')
+        rec = _seed(queue, '9758-yc')
+        await self._assert_refused(queue, server, fired, rec, 'abandon', f'./{survivor.id}')
+
+    async def test_a_non_dismissing_row_is_told_which_actions_may_name_one(
+        self, queue, server,
+    ) -> None:
+        survivor = _seed(queue, '9758-yd')
+        rec = _seed(queue, '9758-ye')
+
+        result = await _resolve(server, rec, 'resume', duplicate_of=survivor.id)
+
+        assert result.get('code') == 'invalid_duplicate_of', result
+        assert 'dismiss=' not in result['error']
+        assert 'abandon or close_only' in result['error']
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium
+class TestTheStoreRefusalThroughTheTool:
+    """A survivor the gate saw but the write did not (a prune between them) answers the wire code."""
+
+    async def test_the_stores_refusal_answers_invalid_duplicate_of(self, queue, fired) -> None:
+        gates_without_the_survivor_check = tuple(
+            gate for gate in RESOLVE_GATES if gate is not duplicate_of_survivor
+        )
+        server = create_server(
+            queue, startup_sweep=False, resolve_gates=gates_without_the_survivor_check,
+        )
+        rec = _seed(queue, '9758-yf')
+        before = _stored(queue, rec.id).to_dict()
+
+        result = await _resolve(server, rec, 'close_only', duplicate_of='esc-nowhere-1')
+
+        assert result.get('code') == 'invalid_duplicate_of', result
+        assert 'esc-nowhere-1' in result['error']
+        assert _stored(queue, rec.id).to_dict() == before
+        assert fired == []
 
 
 @pytest.mark.asyncio

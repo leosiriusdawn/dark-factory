@@ -12,6 +12,7 @@ from shared.eval_lane import eval_lane_provenance
 
 from escalation.abandon_children import AbandonDispositions
 from escalation.action_effects import (
+    DISMISSING_ACTIONS,
     RESOLVE_ACTIONS,
     ActionPrecondition,
     RecordDisposition,
@@ -24,7 +25,12 @@ from escalation.authority import (
     l2_auto_close_class,
 )
 from escalation.declared_pins import blocking_pin_declarations, format_refusal
-from escalation.models import Escalation, duplicate_of_conflict
+from escalation.models import (
+    INVALID_DUPLICATE_OF_CODE,
+    Escalation,
+    duplicate_of_conflict,
+    duplicate_of_survivor_conflict,
+)
 from escalation.pins import classify_pins
 from escalation.policy_gate import automated_seat_close_refusal, identity_resolve_refusal
 from escalation.policy_state import PolicyStateUnreadable
@@ -277,27 +283,27 @@ def action_preconditions(ctx: ResolveGateInput) -> Refusal | None:
 
 
 def duplicate_of_survivor(ctx: ResolveGateInput) -> Refusal | None:
-    """Refuse a ``duplicate_of`` the row cannot carry, or one naming no record (S2 PRD C5).
+    """Refuse a ``duplicate_of`` the row cannot carry, or one no survivor answers to (S2 PRD C5).
 
-    The structural rule is ``models.py::duplicate_of_conflict``, the one
-    ``EscalationQueue.resolve`` enforces too: only an ARCHIVE_DISMISSED row names a
-    survivor, and never the record itself. The survivor may have any status.
+    Both rules are the ones ``EscalationQueue.resolve`` enforces too: only a dismissing
+    row names a survivor (``models.py::duplicate_of_conflict``), and the survivor, of
+    any status, is judged by its own id (``models.py::duplicate_of_survivor_conflict``),
+    so an alias of a record, or of the record itself, is refused.
     """
     if ctx.duplicate_of is None or ctx.effect is None:
         return None
     rec = ctx.rec
     disposition = ctx.effect.record_disposition
-    dismisses = disposition.dismisses
-    if (conflict := duplicate_of_conflict(rec.id, ctx.duplicate_of, dismiss=dismisses)) is not None:
-        error = conflict if dismisses else f'{conflict}; action {ctx.action!r} is {disposition}'
-    elif ctx.survivor is None:
-        error = (
-            f'duplicate_of={ctx.duplicate_of!r} on escalation {rec.id} names no record '
-            'in this store, pending or archived'
+    if (conflict := duplicate_of_conflict(rec.id, ctx.duplicate_of, dismiss=disposition.dismisses)) is not None:
+        error = conflict if disposition.dismisses else (
+            f'{conflict}; action {ctx.action!r} leaves the record {disposition}, and only '
+            f"{' or '.join(DISMISSING_ACTIONS)} dismiss it"
         )
+    elif (conflict := duplicate_of_survivor_conflict(rec.id, ctx.duplicate_of, ctx.survivor)) is not None:
+        error = conflict
     else:
         return None
-    return Refusal(gate='duplicate_of_survivor', code='invalid_duplicate_of', facts={
+    return Refusal(gate='duplicate_of_survivor', code=INVALID_DUPLICATE_OF_CODE, facts={
         'error': error,
         'escalation_id': rec.id,
         'duplicate_of': ctx.duplicate_of,

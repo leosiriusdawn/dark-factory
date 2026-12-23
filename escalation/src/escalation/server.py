@@ -129,6 +129,7 @@ from escalation.models import (
     AGENT_FILABLE_LEVELS,
     KNOWN_SEVERITIES,
     RESOLUTION_CLASSES,
+    DuplicateOfRefused,
     Escalation,
     MainFixTaskRefusal,
     ResolutionClassRequired,
@@ -2525,7 +2526,9 @@ def create_server(
                 superseded_by=ctx.dispositions.superseded_by_json(),
                 duplicate_of=ctx.duplicate_of,
             )
-        except ResolutionClassRequired as exc:
+        except (ResolutionClassRequired, DuplicateOfRefused) as exc:
+            # DuplicateOfRefused here is the gate's survivor read gone stale (say, a
+            # prune between it and the write); nothing was written.
             return {'error': str(exc), 'code': exc.code}
         if esc is None:
             return {'error': f'Escalation {escalation_id} not found'}
@@ -2686,9 +2689,10 @@ def create_server(
         'none_no_orchestrator'``.
 
         ``duplicate_of`` (S2 PRD C5) names the record this one duplicates, the
-        survivor: legal on an ARCHIVE_DISMISSED row only (``close_only``,
-        ``abandon``), naming a record of any status in this store other than the
-        target. Anything else is refused ``invalid_duplicate_of``
+        survivor: legal on an ARCHIVE_DISMISSED row only
+        (``action_effects.py::DISMISSING_ACTIONS``), naming by its own id a record
+        of any status in this store other than the target. Anything else, an alias
+        such as ``./<id>`` included, is refused ``invalid_duplicate_of``
         (``ladder_gates.py::duplicate_of_survivor``) with no record change. It is
         stamped on the applied path only and is not inherited by cascade members.
 

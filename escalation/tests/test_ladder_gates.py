@@ -446,6 +446,21 @@ class TestDuplicateOfSurvivor:
         ctx = self._input(tmp_path, 'close_only', duplicate_of='esc-nowhere-1', survivor=None)
         assert 'esc-nowhere-1' in self._assert_refused(ctx).facts['error']
 
+    def test_a_path_alias_of_the_survivor_is_refused(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'close_only', duplicate_of=f'./{self._SURVIVOR.id}')
+        error = self._assert_refused(ctx).facts['error']
+        assert repr(self._SURVIVOR.id) in error
+
+    def test_a_path_alias_of_the_record_itself_is_refused(self, tmp_path) -> None:
+        rec = _rec()
+        ctx = self._input(tmp_path, 'close_only', rec=rec, duplicate_of=f'./{rec.id}', survivor=rec)
+        assert 'itself' in self._assert_refused(ctx).facts['error']
+
+    def test_a_non_dismissing_row_names_the_dismissing_actions(self, tmp_path) -> None:
+        error = self._assert_refused(self._input(tmp_path, 'resume')).facts['error']
+        assert 'dismiss=' not in error
+        assert 'abandon or close_only' in error
+
 
 class TestDeclaredPin:
     def _pinned_l2(self) -> tuple[Escalation, Escalation]:

@@ -62,6 +62,7 @@ from escalation.models import (
     PERSIST_CHECK_UNREADABLE,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
+    DuplicateOfRefused,
     Escalation,
     EscalationStatus,
     FilingSite,
@@ -70,6 +71,7 @@ from escalation.models import (
     ResolveAction,
     UnknownEscalationValue,
     duplicate_of_conflict,
+    duplicate_of_survivor_conflict,
     max_severity,
     parse_action,
     recut_action_conflict,
@@ -1246,9 +1248,12 @@ class EscalationQueue:
         a cascade member's event carries its parent's, as it does the action.
 
         ``duplicate_of`` (S2 PRD C5): the id of the survivor this record
-        duplicates. A non-dismissing close, the record's own id
-        (``models.duplicate_of_conflict``) or an id in neither tier raises
-        ``ValueError`` BEFORE the lock, so nothing is persisted (INV-1).
+        duplicates. A non-dismissing close or the record's own id
+        (``models.duplicate_of_conflict``), or a value that reads no record or
+        reads one under another id, an alias of this record included
+        (``models.duplicate_of_survivor_conflict``), raises
+        ``models.DuplicateOfRefused``, a ``ValueError``, BEFORE the lock, so
+        nothing is persisted (INV-1).
         Stamped on the applied path only; never on the already-terminal path
         and not propagated through the member cascade: a member is no
         duplicate of the survivor.
@@ -1366,12 +1371,11 @@ class EscalationQueue:
         if (conflict := recut_action_conflict(parsed_action, recut)) is not None:
             raise ValueError(conflict)
         if (conflict := duplicate_of_conflict(escalation_id, duplicate_of, dismiss=dismiss)) is not None:
-            raise ValueError(conflict)
-        if duplicate_of is not None and self.get(duplicate_of) is None:
-            raise ValueError(
-                f'duplicate_of={duplicate_of!r} on escalation {escalation_id} names no '
-                f'record in {self.queue_dir} (pending or archived)'
-            )
+            raise DuplicateOfRefused(conflict)
+        if duplicate_of is not None and (conflict := duplicate_of_survivor_conflict(
+            escalation_id, duplicate_of, self.get(duplicate_of),
+        )) is not None:
+            raise DuplicateOfRefused(f'{conflict} (store {self.queue_dir})')
 
         # Seed BEFORE the lock so the early returns below leave a complete dict
         # rather than a stale caller-supplied one (the add_members_to_l2
