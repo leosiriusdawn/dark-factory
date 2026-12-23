@@ -568,7 +568,12 @@ subtracted and the file holds none of them.
 | A remote host that returns no junit | Yes: the leg's outcome, its failing ids and the shipped selection are enough |
 
 The dispatcher passes `in_flight_below` as the number of live entries whose verified commit is among the tree's
-built-on merge commits. Coverage is the tested commit, compared by git ancestry, so the tree need not land.
+built-on merge commits. Moves are counted on the first-parent history of the tree's newest commit main already
+holds: its last landed built-on member, else its root. A stacked tree keeps the root of the bottom of its stack
+(`TestedTree.root_commit`), so entries it was built on that have since landed are `main_move` rows on that
+history, not live entries, and `new_members` counts only the members main does not yet hold (2026-12-23, task
+15124: the first S2 breach, 38 files, was this undercount). Coverage is the tested commit, compared by git
+ancestry, so the tree need not land.
 Every advance of main writes one `main_move` row with the mode in force; the advances of one landing walk share
 their verdict's run key and count as one move. In `log` mode coverage is what the schedule would have run,
 which is always a subset of what really ran, so `log` to `on` needs no reset. `history_cap_commits`: a covered
@@ -1015,6 +1020,7 @@ lane and the runner, the schedule against the book. Fakes answer by tree; no row
 | 46 | The fix task inside a batch | A batch of three contains fix task X; the armed test T still fails | The cover does not list T; the tree is red; X is blocked for T; the other members take the red-batch path they would for any member's failure |
 | 47 | Helpers and root inputs | (a) A request changes module A's `conftest.py`. (b) A request changes the lock file. (c) A direct commit changes the lock file | (a) and (b) force nothing; the block records `helper_changed` and `root_input_changed`. (c) is recorded on the next tree's block and forces nothing |
 | 48 | Controls in record-only | `merge_known_red.mode: log`; a red verify the arm would take | A detached control runs and writes a `control_run` row; nothing is armed, covered or released; no verify host is held |
+| 49 | A stack whose lower entries landed | T is built on entries E1..E3, which land, and on a live batch B; its root predates E1 | T's plan counts E1..E3 as moves and B as one; a file bound-due at plan time runs as `BOUND`; B landing member by member, then T, reports no breach (`orchestrator/tests/test_merge_test_schedule_state.py::TestStackedOnLandedEntries`) |
 
 ## 8. Decomposition plan
 
