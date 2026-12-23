@@ -93,12 +93,9 @@ class TestRunErrorFromException:
         assert err.deferred is True
 
     def test_a_sqlite3_error_is_classified(self):
-        try:
+        with pytest.raises(sqlite3.OperationalError) as excinfo:
             sqlite3.connect(':memory:').execute('SELECT * FROM missing_table')
-        except sqlite3.OperationalError as exc:
-            err = RunError.from_exception(exc, failed_stage=StageId.integrity_check)
-        else:  # pragma: no cover - the query always fails
-            pytest.fail('expected sqlite3.OperationalError')
+        err = RunError.from_exception(excinfo.value, failed_stage=StageId.integrity_check)
 
         assert isinstance(err.sqlite['sqlite_errorname'], str)
         assert err.sqlite['sqlite_errorname']
