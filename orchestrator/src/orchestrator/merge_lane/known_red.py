@@ -311,12 +311,28 @@ def known_red_event_data(
     }
 
 
-def _groups(entries: Iterable[KnownRed]) -> list[tuple[KnownRed, ...]]:
+def group_by_episode_file(entries: Iterable[KnownRed]) -> list[tuple[KnownRed, ...]]:
     """*entries* grouped by (episode, file), in first-seen order: one event row each."""
     grouped: dict[tuple[str, str], list[KnownRed]] = {}
     for entry in entries:
         grouped.setdefault((entry.episode_id, entry.check.file), []).append(entry)
     return [tuple(group) for group in grouped.values()]
+
+
+def status_entries(entries: Iterable[KnownRed], now: datetime) -> list[dict[str, Any]]:
+    """One item per open (episode, file): the status block's and ``orchestrator known-red list``'s rows."""
+    return [
+        {
+            'episode_id': group[0].episode_id,
+            'file': group[0].check.file,
+            'test_ids': sorted(entry.check.test_id for entry in group),
+            'first_red_sha': group[0].first_red_sha,
+            'age_secs': int((now - min(entry.armed_at for entry in group)).total_seconds()),
+            'fix_task_id': group[0].fix_task_id,
+            'passed_over': max(entry.passed_over for entry in group),
+        }
+        for group in group_by_episode_file(entries)
+    ]
 
 
 def _require_k1(checks: Sequence[FileCheck], first_red_sha: str, evidence: ArmEvidence) -> None:
@@ -462,24 +478,12 @@ class KnownRedBook:
 
     def status(self, now: datetime) -> dict[str, Any]:
         """The ``known_red`` block of the merge-halt status and the lane snapshot."""
-        items = [
-            {
-                'episode_id': group[0].episode_id,
-                'file': group[0].check.file,
-                'test_ids': sorted(entry.check.test_id for entry in group),
-                'first_red_sha': group[0].first_red_sha,
-                'age_secs': int((now - min(entry.armed_at for entry in group)).total_seconds()),
-                'fix_task_id': group[0].fix_task_id,
-                'passed_over': max(entry.passed_over for entry in group),
-            }
-            for group in _groups(self.open())
-        ]
         return {
             'mode': self._settings().mode.value,
             'ok': self._load_error is None,
             'reason': self._load_error,
             'storm': self.storming(now),
-            'entries': items,
+            'entries': status_entries(self.open(), now),
         }
 
     def owned_by(self, task_ids: Collection[str]) -> frozenset[FileCheck]:
@@ -583,7 +587,7 @@ class KnownRedBook:
     async def _announce_armed(
         self, opened: Sequence[KnownRed], prior: Mapping[str, KnownRed], source: ArmSource,
     ) -> None:
-        for group in _groups(opened):
+        for group in group_by_episode_file(opened):
             transition = Transition.EXTENDED if group[0].check.file in prior else Transition.ARMED
             await self._emit(transition, group, source=source)
         if opened:
@@ -606,7 +610,7 @@ class KnownRedBook:
             if await self._update(row, changes, closed):
                 cleared.append(row.entry)
             # Otherwise it was cleared elsewhere (the operator CLI): the next tick's re-read announces it.
-        for group in _groups(cleared):
+        for group in group_by_episode_file(cleared):
             await self._emit(Transition.CLEARED, group, reason=reason, by=by, moved_sha=moved_sha)
         if cleared:
             self._observer.on_cleared(tuple(cleared), reason)
@@ -749,7 +753,7 @@ class KnownRedBook:
         if task_id is None:
             return
         owned = await self._set_owner(rows, task_id, max(row.replacements for row in rows))
-        for group in _groups(owned):
+        for group in group_by_episode_file(owned):
             await self._emit(Transition.OWNER_FILED, group)
 
     async def _replace_owner(self, task_id: str, rows: Sequence[BookRow]) -> None:
@@ -762,7 +766,7 @@ class KnownRedBook:
             return
         replacements = max(row.replacements for row in rows) + 1
         owned = await self._set_owner(rows, replacement, replacements)
-        for group in _groups(owned):
+        for group in group_by_episode_file(owned):
             await self._emit(Transition.OWNER_REPLACED, group, replacements=replacements)
 
     def _rows_by(self, key: Callable[[BookRow], str | None]) -> dict[str, list[BookRow]]:
@@ -797,13 +801,11 @@ class KnownRedBook:
         await self._announce_outside_clears(outside)
 
     async def _announce_outside_clears(self, rows: Sequence[BookRow]) -> None:
-        by_reason: dict[tuple[ClearReason, str], list[KnownRed]] = {}
+        """Tell the observer of clears another writer made; that writer wrote their event rows (the CLI does)."""
+        by_reason: dict[ClearReason, list[KnownRed]] = {}
         for row in rows:
-            key = (row.cleared_reason or ClearReason.OPERATOR, row.cleared_by or '')
-            by_reason.setdefault(key, []).append(row.entry)
-        for (reason, by), entries in by_reason.items():
-            for group in _groups(entries):
-                await self._emit(Transition.CLEARED, group, reason=reason, by=by or None)
+            by_reason.setdefault(row.cleared_reason or ClearReason.OPERATOR, []).append(row.entry)
+        for reason, entries in by_reason.items():
             self._observer.on_cleared(tuple(entries), reason)
 
     async def _expire(self, now: datetime) -> None:
@@ -817,7 +819,7 @@ class KnownRedBook:
                 if await self._update(row, {'expired_at': now}, dataclasses.replace(row, entry=entry)):
                     expired.append(entry)
             if expired:
-                for group in _groups(expired):
+                for group in group_by_episode_file(expired):
                     await self._emit(Transition.EXPIRED, group)
                 await self._alarm_expired(episode_id, expired)
 

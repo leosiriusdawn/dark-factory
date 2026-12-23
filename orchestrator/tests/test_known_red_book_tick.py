@@ -240,8 +240,8 @@ async def test_an_operator_clear_from_the_tables_lands_at_the_next_tick(tmp_path
     ((entries, reason),) = scene.observer.cleared
     assert reason is ClearReason.OPERATOR
     assert entries[0].check == T
-    ((_, data),) = scene.events('cleared')
-    assert (data['reason'], data['by']) == ('OPERATOR', 'leo')
+    # The writer of an outside clear writes its event row (orchestrator known-red clear); the book adds none.
+    assert scene.events('cleared') == []
 
 
 async def test_the_status_block_lists_each_open_file(tmp_path):
