@@ -14537,8 +14537,8 @@ class SpeculativeMergeWorker:
 
     async def _spawn_main_health_fix_task(
         self, req: MergeRequest, brk: MainBreak, esc_id: str,
-    ) -> None:
-        """Give *brk* its HIGH-lane auto-heal fix task.
+    ) -> str | None:
+        """Give *brk* its HIGH-lane auto-heal fix task; its id, or None on the fire-and-forget fallback.
 
         Worker-side mirror of ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._spawn_main_health_fix_task``.
         With a task store wired, the shared filer adopts an open owner of the
@@ -14547,11 +14547,11 @@ class SpeculativeMergeWorker:
         on shutdown.
         """
         if self.main_fix_filer is not None:
-            await self.main_fix_filer.ensure(
+            owner = await self.main_fix_filer.ensure(
                 brk, project_root=str(req.config.project_root),
                 spawn_context=FixSpawnContext.AUTO_HEAL, escalation_id=esc_id,
             )
-            return
+            return owner.task_id
         arguments = build_main_fix_task_arguments(
             brk,
             project_root=str(req.config.project_root),
@@ -14570,6 +14570,7 @@ class SpeculativeMergeWorker:
                 'Task %s: failed to spawn main-health fix task: %s',
                 req.task_id, exc,
             )
+        return None
 
     async def _escalate_owned_main_break(
         self,
@@ -14578,8 +14579,8 @@ class SpeculativeMergeWorker:
         brk: MainBreak,
         *,
         otherwise: MainHealthNextAction,
-    ) -> None:
-        """Ensure *brk*'s fix-main task, then file the escalation naming it.
+    ) -> str | None:
+        """Ensure *brk*'s fix-main task, file the escalation naming it, and return its id.
 
         *otherwise* is the next action when no task could be ensured.
         """
@@ -14591,11 +14592,15 @@ class SpeculativeMergeWorker:
             suggested_action=owner.next_action(otherwise),
             detail=owner.escalation_detail(outcome.reason),
         )
+        return owner.task_id
 
     async def _auto_heal_main_health_deferred(
         self, outcome: MergeOutcome, req: MergeRequest,
-    ) -> None:
+    ) -> str | None:
         """Worker-side auto-heal for a confirmed deferred main-health break (task 2564).
+
+        Returns the id of the fix task it ensured on every branch, None when none could be
+        ensured; the known-red book's PROBE arm records it as the break's owner (task 12439).
 
         Mirrors ``TaskWorkflow._auto_heal_main_health`` in full: branch (d)
         non-mechanical / no escalation_queue and branch (e) attempt-cap each
@@ -14628,10 +14633,9 @@ class SpeculativeMergeWorker:
         # a halt-owner → unhalt_lanes_owned_by can never match → the 'normal'
         # lane would stay halted permanently → livelock).  No halt/spawn.
         if not is_auto_heal_eligible(brk.category, brk.cause_hint) or self._escalation_queue is None:
-            await self._escalate_owned_main_break(
+            return await self._escalate_owned_main_break(
                 req, outcome, brk, otherwise=MainHealthNextAction.NO_FIX_OWNER,
             )
-            return
 
         sig = brk.signature
 
@@ -14643,10 +14647,9 @@ class SpeculativeMergeWorker:
             self.auto_heal_registry.attempts(sig) >= MAIN_HEALTH_AUTO_HEAL_MAX_ATTEMPTS
             and not self.is_lane_halted('normal')
         ):
-            await self._escalate_owned_main_break(
+            return await self._escalate_owned_main_break(
                 req, outcome, brk, otherwise=MainHealthNextAction.AUTO_HEAL_EXHAUSTED,
             )
-            return
 
         # Branch (idempotency): the lane is already halted.  No second
         # attempt/halt/spawn; the break is owned by whatever task owns its
@@ -14663,7 +14666,7 @@ class SpeculativeMergeWorker:
                 ),
                 detail=owner.escalation_detail(outcome.reason),
             )
-            return
+            return owner.task_id
 
         esc_id = file_main_health_escalation(
             self._escalation_queue, req, outcome,
@@ -14680,7 +14683,7 @@ class SpeculativeMergeWorker:
         if esc_id:
             self.set_lane_halt_owner('normal', esc_id)
 
-        await self._spawn_main_health_fix_task(req, brk, esc_id or '')
+        return await self._spawn_main_health_fix_task(req, brk, esc_id or '')
 
     def _next_contended_lease_cap_out(self) -> int:
         """Count one more terminal contended-lane cap-out and return its ordinal."""

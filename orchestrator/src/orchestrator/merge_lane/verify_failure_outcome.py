@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 from collections.abc import Sequence
 from enum import StrEnum
@@ -44,9 +45,11 @@ from orchestrator.merge_lane.known_red_arm import (
     RedAtRoot,
     Release,
     TodaysPath,
+    arm_from_probe,
     take_red,
 )
 from orchestrator.merge_lane.main_health_probe import (
+    ConfirmedBreak,
     MainHealthProbeHandles,
     ProbeAnswer,
     classify_main_health_red,
@@ -529,6 +532,8 @@ class RedVerifyContext:
     member_task_ids: frozenset[str] = frozenset()
     will_be_scanned: bool = False
     probe_main: bool = True
+    #: Told a break the deferred main probe confirmed; set when the known-red arm's probe may arm.
+    on_main_confirmed: ConfirmedBreak | None = None
 
     @property
     def investigates_owner(self) -> bool:
@@ -578,7 +583,7 @@ class RedVerifyContext:
             raise
         except Exception:
             logger.exception('known-red: the arm failed on the red of %s; the red is unchanged', self.req.task_id)
-            return TodaysPath(probe_arms=False)
+            return TodaysPath()
 
     async def classify_main_health(self, verify: VerifyResult) -> MergeOutcome | None:
         """The synchronous main-health probe's outcome; None when the probe is deferred or the owner not investigated."""
@@ -598,6 +603,15 @@ class RedVerifyContext:
             self.main_health_probe_handles, self.git_ops, self.req, verify,
             escalation_queue=self.escalation_queue, event_store=self.event_store,
             origin_is_local=self.origin_is_local, on_answer=self.on_main_probe_answer,
+            on_confirmed=self.on_main_confirmed,
+        )
+
+    def probe_arms(self, taken: TodaysPath) -> RedVerifyContext:
+        """This context with a deferred probe that arms *taken*'s checks once it confirms them on main."""
+        if self.known_red is None or not taken.probe_checks:
+            return self
+        return dataclasses.replace(
+            self, on_main_confirmed=functools.partial(arm_from_probe, self.known_red.book, taken.probe_checks),
         )
 
 
@@ -665,6 +679,7 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
     if isinstance(taken, BlameOnly):
         blamed = without_checks(verify, (check.covered for check in taken.armed))
         return await _task_fault_outcome(blamed, dataclasses.replace(ctx, probe_main=False))
+    ctx = ctx.probe_arms(taken)
 
     # Main-health probe: classify whether this failure is pre-existing on bare
     # main HEAD rather than introduced by this merge.  The merge worktree is

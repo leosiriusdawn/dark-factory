@@ -330,9 +330,9 @@ class BlameOnly:
 
 @dataclass(frozen=True)
 class TodaysPath:
-    """The red takes today's probe and task fault; *probe_arms* lets a confirming probe arm its checks."""
+    """The red takes today's probe and task fault; a probe confirming it on main arms *probe_checks*."""
 
-    probe_arms: bool
+    probe_checks: tuple[FileCheck, ...] = ()
 
 
 ArmResult = Release | BlameOnly | TodaysPath
@@ -385,7 +385,7 @@ async def take_red(
     controlled; the rest run on the root under the held lease and those that fail twice are armed.
     """
     if handles is None or settings.mode is KnownRedMode.OFF:
-        return TodaysPath(probe_arms=False)
+        return TodaysPath()
     decision = arm_decision(red.candidate)
     root = red.candidate.root_commit
     if settings.mode is KnownRedMode.LOG:
@@ -395,11 +395,13 @@ async def take_red(
                 module_configs=ports.module_configs, event_store=ports.event_store, root_commit=root,
                 request_id=red.request_id, task_id=red.task_id, budget_secs=settings.root_control_budget_secs,
             )
-        return TodaysPath(probe_arms=False)
-    probe_arms = bool(_mapped_checks(red.candidate))
+        return TodaysPath()
+    probe_checks = _mapped_checks(red.candidate)
     if not decision.takes or root is None or handles.book.storming_now():
-        return TodaysPath(probe_arms=probe_arms)
-    return await _on_arm(handles, red, decision.checks, root, settings=settings, ports=ports, probe_arms=probe_arms)
+        return TodaysPath(probe_checks)
+    return await _on_arm(
+        handles, red, decision.checks, root, settings=settings, ports=ports, probe_checks=probe_checks,
+    )
 
 
 async def _on_arm(
@@ -410,17 +412,17 @@ async def _on_arm(
     *,
     settings: MergeKnownRedConfig,
     ports: ArmPorts,
-    probe_arms: bool,
+    probe_checks: tuple[FileCheck, ...],
 ) -> ArmResult:
     own = handles.book.owned_by(red.member_task_ids) & frozenset(checks)
     candidates = tuple(check for check in checks if check not in own and _collects(check))
     blamed_without_control = len(candidates) < len(checks)
     armed = await _control_and_arm(handles, red, candidates, root, settings=settings, ports=ports)
     if not armed:
-        return BlameOnly(armed=()) if own else TodaysPath(probe_arms=probe_arms)
+        return BlameOnly(armed=()) if own else TodaysPath(probe_checks)
     if blamed_without_control or len(armed) < len(checks):
         return BlameOnly(armed=armed)
-    return await _release(handles, red, armed, root, settings=settings, ports=ports, probe_arms=probe_arms)
+    return await _release(handles, red, armed, root, settings=settings, ports=ports, probe_checks=probe_checks)
 
 
 async def _control_and_arm(
@@ -471,14 +473,14 @@ async def _release(
     *,
     settings: MergeKnownRedConfig,
     ports: ArmPorts,
-    probe_arms: bool,
+    probe_checks: tuple[FileCheck, ...],
 ) -> ArmResult:
     """Release the request unless it is past ``release_cap``; past it, one L1 for the request and today's path."""
     request_id = red.request_id or red.task_id or ''
     count = await handles.book.note_release(request_id)
     if count > settings.release_cap:
         await asyncio.to_thread(file_sentinel_l1, ports.escalation_queue, _release_cap_l1(red, count, settings))
-        return TodaysPath(probe_arms=probe_arms)
+        return TodaysPath(probe_checks)
     first_red = next(
         (entry.first_red_sha for entry in handles.book.open() if entry.check == armed[0]), root,
     )
@@ -508,3 +510,22 @@ def _release_cap_l1(red: RedAtRoot, count: int, settings: MergeKnownRedConfig) -
         suggested_action='Check the known-red book (orchestrator known-red list) and the fix task of these checks.',
         agent_role=KNOWN_RED_ROLE,
     )
+
+
+async def arm_from_probe(
+    book: KnownRedBook, checks: Iterable[FileCheck], main_sha: str, fix_task_id: str | None,
+) -> None:
+    """Arm *checks* from a confirmed main probe on *main_sha*, owned by *fix_task_id* (PRD §6.6).
+
+    The signature probe and its isolated confirm re-run on *main_sha* are K1's two failures. A check
+    that does not collect is recorded with ``collects=False``: owned, never covered.
+    """
+    listed = tuple(dict.fromkeys(checks))
+    proof = ArmEvidence(sha=main_sha, failed_twice=frozenset(listed))
+    for collects in (True, False):
+        group = [check for check in listed if _collects(check) is collects]
+        if group:
+            await book.arm(
+                group, first_red_sha=main_sha, source=ArmSource.PROBE, evidence=proof,
+                collects=collects, fix_task_id=fix_task_id,
+            )
