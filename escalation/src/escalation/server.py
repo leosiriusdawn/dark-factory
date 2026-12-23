@@ -2651,9 +2651,13 @@ def create_server(
         +--------------+------------+----------------------------+------------------------+
         | restart      | resolved   | workflow killed, task re-  | reset to pending       |
         |              |            | pended; branch, worktree   |                        |
-        |              |            | and plan are REUSED, and a |                        |
-        |              |            | recent plan may skip the   |                        |
-        |              |            | architect (Lever B); pass  |                        |
+        |              |            | REUSED; a plan confirmed   |                        |
+        |              |            | before this resolution is  |                        |
+        |              |            | revalidated by the         |                        |
+        |              |            | architect with the ruling  |                        |
+        |              |            | (Lever B declines); pass   |                        |
+        |              |            | replan=True to plan fresh  |                        |
+        |              |            | keeping the branch, or     |                        |
         |              |            | recut=True to re-cut       |                        |
         +--------------+------------+----------------------------+------------------------+
         | park         | kept OPEN  | workflow killed; task      | → blocked (held under  |
@@ -2684,6 +2688,17 @@ def create_server(
         (``orchestrator/src/orchestrator/recut_ruling.py``).  Use it when the
         plan or branch itself is in question; a plain restart keeps committed
         branch work.  The archived record carries ``recut``.
+
+        ``replan`` (task 7708) qualifies ``action='restart'`` only; any other
+        pairing (``escalation.models.replan_action_conflict``) is refused with
+        code ``replan_requires_restart`` and no record change.  With
+        ``replan=True`` the next dispatch archives, never deletes, a plan
+        confirmed before the ruling into the task's ``superseded-plans/`` and
+        plans fresh with the architect, shown the old plan as reference only;
+        the branch and worktree are kept
+        (``orchestrator/src/orchestrator/superseded_plan.py``).  Use it when a
+        ruling changes the approach but committed branch work may still be
+        reusable.  The archived record carries ``replan``.
 
         **Policy-table identities** (tasks 8422, 8477).  The executor
         (``authority.EXECUTOR_IDENTITY``) must pass ``resolution_class`` and

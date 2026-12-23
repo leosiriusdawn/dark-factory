@@ -57,7 +57,7 @@ Args:
 - resolution: your text. It reaches the agent only on an L0 resume; otherwise it is stored for audit.
 - action (default 'resume'):
   - resume: the task continues from its pause point.
-  - restart: the task is re-pended; its branch, worktree and plan are reused. recut=True (restart only) instead re-cuts it fresh from main with a fresh architect plan; the old branch and worktree are set aside, nothing is deleted. Recut when the plan or branch itself is in question; a plain restart keeps committed branch work.
+  - restart: the task is re-pended, reusing its branch and worktree; a plan confirmed before this ruling goes back to the architect with it. replan=True (restart only) plans fresh and keeps the branch; the old plan is archived as reference. recut=True (restart only) re-cuts fresh from main; the old branch and worktree are set aside, nothing deleted. Recut when the branch itself is in question.
   - park: the record stays open at L2 and the task is blocked, with no re-dispatch. Refused on an info record (park_on_info): follow its hint.
   - abandon: the record is dismissed and the task cancelled. Decide its live children with children and superseded_by, in set_task_status's cancel shape (recipe: the {CANCEL_CHILDREN_SKILL} skill).
   - close_only: the record is dismissed, with no task effect.
@@ -68,13 +68,14 @@ Args:
 - duplicate_of: {' or '.join(DISMISSING_ACTIONS)} only; the exact id of the record this one duplicates (any status, not itself). Stored on the dismissed record; members do not inherit it.
 - escalate_model: resume or restart only; the next dispatch runs one model rung stronger.
 - ruled_by_human: assert True only when a human ruled on this record and resolution cites that ruling.
-- project_root: optional; when given it must name the project root this store serves, else an error and nothing changes.
+- project_root: optional; if given it must name this store's project root, else it is refused.
 - cited_task_id: optional audit note naming the task your resolution cites; it is logged and authorises nothing. A stale_task_scoped auto-close is decided by the task store's read of the record's own task (and its pending members' tasks).
 - terminate: removed. Passing it is refused; name the action instead.
 
 Refusals. Each changes nothing; fix the call and resend:
 - illegal_transition: action is not one of the five above.
 - recut_requires_restart: recut=True needs action='restart'.
+- replan_requires_restart: replan=True needs action='restart'.
 - {INVALID_DUPLICATE_OF_CODE}: duplicate_of on another action, or not the exact id of another record.
 - invalid_resolution_class: the class is not listed, or conflicts with the record's note_to_file flag.
 - {', '.join(_ABANDON_PREFLIGHT_CODES)}: the abandon pre-flight; the payload names the children to fix.
