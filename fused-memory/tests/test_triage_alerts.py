@@ -44,6 +44,13 @@ def _alert(kind: AlertKind = AlertKind.STOP, epoch_id: str = 'epoch1', report_id
     )
 
 
+def _watch(dedup_key: str, epoch_id: str = 'e1') -> AlertRecord:
+    return AlertRecord(
+        dedup_key=dedup_key, kind=AlertKind.WATCH, epoch_id=epoch_id,
+        report_id=None, enqueued_at=T0, next_attempt_at=T0,
+    )
+
+
 FACTS = AlertFacts(
     reason='gates', observed={'d_points': 1.2}, required={'d_points': 3.0}, affected_ops=7,
 )
@@ -83,13 +90,13 @@ class _Emit:
 
 @_needs_escalation
 class TestTheEscalation:
-    def test_one_record_per_kind_and_epoch_carrying_handles_and_counts_only(self, tmp_path: Path):
+    def test_one_record_per_incident_carrying_handles_and_counts_only(self, tmp_path: Path):
         esc_id = emit_triage_rollout_escalation(str(tmp_path), _alert(), FACTS)
 
         filed = _filed(tmp_path)
         assert [record['id'] for record in filed] == [esc_id]
         record = filed[0]
-        assert record['task_id'] == alert_anchor(AlertKind.STOP, 'epoch1')
+        assert record['task_id'] == alert_anchor(_alert().dedup_key)
         assert record['agent_role'] == AGENT_ROLE
         assert record['category'] == 'write_triage_rollout_stop'
         assert record['severity'] == 'blocking'
@@ -108,10 +115,43 @@ class TestTheEscalation:
         assert first == second
         assert len(_filed(tmp_path)) == 1
 
-    def test_the_anchor_is_its_own_and_never_the_fail_open_storms(self):
-        anchors = {alert_anchor(kind, epoch) for kind in AlertKind for epoch in ('e1', 'e2')}
+    def test_two_different_incidents_of_one_kind_and_epoch_file_two_records(self, tmp_path: Path):
+        stale = _watch('watch:e1:worker_stale:-#0')
+        audit = _watch('watch:e1:audit_stale:-#0')
 
-        assert len(anchors) == len(AlertKind) * 2
+        first = emit_triage_rollout_escalation(str(tmp_path), stale, FACTS)
+        second = emit_triage_rollout_escalation(str(tmp_path), audit, FACTS)
+
+        assert first is not None and second is not None
+        assert first != second
+        filed = _filed(tmp_path)
+        assert sorted(record['id'] for record in filed) == sorted([first, second])
+        by_id = {record['id']: record['detail'] for record in filed}
+        assert 'dedup_key=watch:e1:worker_stale:-#0' in by_id[first]
+        assert 'dedup_key=watch:e1:audit_stale:-#0' in by_id[second]
+
+    def test_a_reminder_folds_into_its_own_incident_and_a_recurrence_files_anew(self, tmp_path: Path):
+        first = emit_triage_rollout_escalation(str(tmp_path), _watch('watch:e1:worker_stale:-#0'), FACTS)
+        reminder = emit_triage_rollout_escalation(
+            str(tmp_path), _watch('watch:e1:worker_stale:-#0'), FACTS, reminder=True,
+        )
+        recurrence = emit_triage_rollout_escalation(str(tmp_path), _watch('watch:e1:worker_stale:-#1'), FACTS)
+
+        assert reminder == first
+        assert recurrence != first
+        assert len(_filed(tmp_path)) == 2
+
+    def test_the_anchor_is_its_own_and_never_the_fail_open_storms(self):
+        keys = [
+            'stop:e1:r1', 'stop:e2:r1', 'fault:e1:untrusted_epoch', 'watch:e1:worker_stale:-#0',
+            'watch:e1:audit_stale:-#0', 'watch:e1:worker_stale:-#1', 'watch:r-1:release_mismatch:-#0',
+            'watch:r.1:release_mismatch:-#0',
+        ]
+        anchors = {alert_anchor(key) for key in keys}
+
+        assert len(anchors) == len(keys)
+        assert all(set(anchor) <= set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-')
+                   for anchor in anchors)
         assert all(anchor.startswith(ANCHOR_PREFIX) for anchor in anchors)
         assert FAIL_OPEN_ANCHOR not in anchors
         assert not FAIL_OPEN_ANCHOR.startswith(ANCHOR_PREFIX)

@@ -10931,7 +10931,9 @@ That is a back-off, not a fault.
 
 Alerts go through `file_folded_escalation`, category
 `write_triage_rollout_stop`, at level 1 and severity blocking, under one
-anchor per (alert kind, epoch). An escalation carries the report handle, the
+anchor per incident: the anchor is derived from the outbox key below, so two
+different incidents of one kind and epoch file two records, and a reminder
+folds into its own incident's record. An escalation carries the report handle, the
 observed against required values and the affected-op count. It never carries
 an op id or note text: those stay behind `remediation`. The durable dedup key
 is the control-store outbox key:

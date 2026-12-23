@@ -24,7 +24,9 @@ write-triage-shadow η)".
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -40,7 +42,7 @@ from fused_memory.services.triage_control_store import (
     TriageControlStore,
     TriageControlUnavailable,
 )
-from fused_memory.services.triage_controls import AlertKind, AlertRecord, ControlFault
+from fused_memory.services.triage_controls import AlertRecord, ControlFault
 from fused_memory.services.triage_store import STORE_FILENAME
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,9 @@ logger = logging.getLogger(__name__)
 ANCHOR_PREFIX: Final = 'write-triage-rollout'
 #: The one anchor of a failed controller open: a restart over the same damage folds into its open record.
 STARTUP_FAULT_ANCHOR: Final = f'{ANCHOR_PREFIX}-startup-fault'
+_UNSAFE: Final = re.compile(r'[^A-Za-z0-9_.]+')
+_SLUG_MAX: Final = 80
+_DIGEST_LEN: Final = 12
 AGENT_ROLE: Final = 'fused-memory/write-triage-rollout'
 CATEGORY: Final = 'write_triage_rollout_stop'
 #: The first retry of an undelivered alert waits this long; each further one doubles.
@@ -97,9 +102,20 @@ class DeliveryReport:
     store_unavailable: bool = False
 
 
-def alert_anchor(kind: AlertKind, epoch_id: str | None) -> str:
-    """The escalation anchor of *kind* for *epoch_id*: one open record per incident."""
-    return f'{ANCHOR_PREFIX}-{kind.value}-{epoch_id or "none"}'
+def alert_anchor(dedup_key: str) -> str:
+    """The escalation anchor of the alert whose outbox key is *dedup_key*: one open record per incident.
+
+    The outbox key already names one incident (a stop's report, a fault, a
+    watch finding's generation), so the anchor is derived from it, never from
+    the alert kind alone: a kind-and-epoch anchor folded every later incident
+    of that kind into the first open record and silenced it. A reminder reuses
+    its alert's key, so it folds into that incident's own record. The readable
+    slug keeps only filename-safe characters; the digest of the whole key keeps
+    two keys that slug alike apart.
+    """
+    slug = _UNSAFE.sub('-', dedup_key).strip('-')[:_SLUG_MAX] or 'alert'
+    digest = hashlib.sha256(dedup_key.encode()).hexdigest()[:_DIGEST_LEN]
+    return f'{ANCHOR_PREFIX}-{slug}-{digest}'
 
 
 def stop_alert_key(epoch_id: str, report_id: str) -> str:
@@ -143,7 +159,7 @@ def emit_triage_rollout_escalation(
     ])
     return file_folded_escalation(
         project_root,
-        anchor_task_id=alert_anchor(alert.kind, alert.epoch_id),
+        anchor_task_id=alert_anchor(alert.dedup_key),
         agent_role=AGENT_ROLE,
         category=CATEGORY,
         severity='blocking',
