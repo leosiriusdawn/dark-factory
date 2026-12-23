@@ -6,7 +6,12 @@ Cover stays in merge_lane; a runner sees only ``WireCover`` and answers with
 """
 from __future__ import annotations
 
-from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_checks_field, covered_from_wire
+from orchestrator.known_red_wire import (
+    CoveredCheck,
+    WireCover,
+    covered_checks_field,
+    covered_from_wire,
+)
 from orchestrator.remote_gate import wire_classes
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import result_from_dict, result_to_dict

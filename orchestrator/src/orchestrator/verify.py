@@ -122,6 +122,7 @@ from orchestrator.isolated_rerun_reach import (
     isolation_scope,
     require_pytest_rerun_call_sites,
 )
+from orchestrator.known_red_wire import CoveredCheck, covered_from_wire
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -177,6 +178,7 @@ from orchestrator.verify_admission_record import (
     legs_from_wire,
     plan_request,
 )
+from orchestrator.verify_breadth import Breadth, derive_breadth
 from orchestrator.verify_cache import per_test
 from orchestrator.verify_cache.attested_counts import (
     TEST_COUNTS_ENV,
@@ -6115,6 +6117,9 @@ class VerifyResult:
     schedule_report: ScheduleReport | None = field(default=None, compare=False)
     # Task 12427: the dispatcher's own plan for this verify, carried to its landing the way run_key rides.
     schedule_dispatch: ScheduledDispatch | None = remote_gate.off_wire_field(default=None, compare=False)
+    # Task 12439: the known-red checks this verdict passed over (known_red_wire.py, PRD §6.7), on the wire;
+    # () when it subtracted nothing. Set only by verify_known_red.py::subtract_known_red.
+    over_known_red: tuple[CoveredCheck, ...] = ()
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -6131,6 +6136,7 @@ class VerifyResult:
             self.command_resources = command_resources_from_wire(self.command_resources)
         if self.units is not None:
             self.units = verify_evidence.units_from_wire(self.units)
+        self.over_known_red = covered_from_wire(self.over_known_red)
         self.cache_mode = CacheMode(self.cache_mode)
         if self.narrow_gate is not None:
             self.narrow_gate = MergeGateResolution(self.narrow_gate)
@@ -6145,16 +6151,27 @@ class VerifyResult:
         return self.narrow_gate is not None and self.narrow_gate.is_narrow
 
     @property
+    def breadth(self) -> Breadth:
+        """How much of the tree this verdict ran (verify_breadth.py::derive_breadth)."""
+        return derive_breadth(trivial=self.trivial, ran_narrow_gate=self.ran_narrow_gate, plan=self.plan)
+
+    @property
     def is_whole_tree_evidence(self) -> bool:
-        """Whether this verdict ran a gate over the whole tree: not a trivial pass, nor a narrow gate's."""
-        return not self.trivial and not self.ran_narrow_gate
+        """Whether this verdict ran the whole tree and passed over no known red: what may seed a main baseline."""
+        return self.breadth is Breadth.WHOLE_TREE and not self.over_known_red
+
+    @property
+    def ran_a_suite(self) -> bool:
+        """Whether a full-breadth suite ran, over the whole tree or a scheduled subset, known reds passed over or not."""
+        return self.breadth in (Breadth.WHOLE_TREE, Breadth.SUBSET)
 
     @property
     def partial_evidence_label(self) -> str | None:
-        """What this verdict ran short of the whole tree, its narrow gate or 'trivial'; None for whole-tree evidence."""
-        if self.is_whole_tree_evidence:
-            return None
-        return self.narrow_gate.value if self.narrow_gate is not None else 'trivial'
+        """A narrow gate's resolution or 'trivial' for a verdict that ran short of a suite; None otherwise."""
+        breadth = self.breadth
+        if breadth is Breadth.NARROW and self.narrow_gate is not None:
+            return self.narrow_gate.value
+        return 'trivial' if breadth is Breadth.TRIVIAL else None
 
     @property
     def plan_hash(self) -> str | None:
