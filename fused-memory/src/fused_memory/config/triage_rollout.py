@@ -60,7 +60,10 @@ class TriageRolloutConfig(BaseModel):
         60.0, 'least back-off after one candidate 429 (or the longer Retry-After).', gt=0,
     )
     failure_latch: int = _restart_only(
-        5, 'consecutive failed probes or candidate failures that latch a stop.', gt=0,
+        5,
+        'consecutive failed probes or candidate failures, or consecutive ticks whose evidence store '
+        'was only busy or slow, that latch a stop.',
+        gt=0,
     )
     saturation_latch_seconds: float = _restart_only(
         300.0, 'persistent queue saturation that latches a stop.', gt=0,

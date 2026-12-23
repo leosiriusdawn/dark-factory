@@ -4,8 +4,11 @@
 passes (``server/triage_observer.py::TriageObserver``): settle OFFERED trials
 from the journal, audit one journal page, score pending linked trials, and
 purge what retention has expired. Each pass runs under its own deadline, and
-a tick never raises: a store that cannot answer is the STORE_LOST fault, and
-any other failure is named, by exception class only, in the beat detail.
+a tick never raises: any other failure is named, by exception class only,
+in the beat detail. :class:`StoreLossWatch` decides when a store that cannot
+answer is the STORE_LOST fault: at once for a closed, unreadable, refused or
+foreign-schema store, and after ``failure_latch`` consecutive ticks for one
+that was only busy or slow.
 
 :class:`CandidateBackoff` is the one home of the PRD's candidate back-off. One
 candidate 429 keeps the baseline (the observer records its verdict) and sheds
@@ -29,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -52,7 +55,11 @@ from fused_memory.server.triage_observer import (
 )
 from fused_memory.services.triage_controls import ControlFault
 from fused_memory.services.triage_evidence import TriageLimits
-from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable
+from fused_memory.services.triage_store import (
+    TriageStore,
+    TriageStoreUnavailable,
+    UnavailableReason,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +143,29 @@ class SaturationWatch:
         return now - self.since >= timedelta(seconds=self.latch_seconds)
 
 
+@dataclass
+class StoreLossWatch:
+    """How many consecutive ticks the store has failed only transiently; when its failures are STORE_LOST."""
+
+    failure_latch: int
+    streak: int = 0
+
+    def observe(self, reasons: Collection[UnavailableReason]) -> bool:
+        """Fold one tick's store failures in: whether they latch STORE_LOST.
+
+        Any non-transient reason latches at once. A tick failing only
+        transiently extends the streak, which latches at *failure_latch*. A
+        tick with no store failure resets it.
+        """
+        if any(not reason.transient for reason in reasons):
+            return True
+        if not reasons:
+            self.streak = 0
+            return False
+        self.streak += 1
+        return self.streak >= self.failure_latch
+
+
 @dataclass(frozen=True, slots=True)
 class TickReport:
     """One tick: the PRODUCER beat's text-free detail, the faults it found, and whether scoring was shed."""
@@ -150,8 +180,8 @@ class _Tick:
     detail: dict[str, Any] = field(default_factory=dict)
     faults: set[ControlFault] = field(default_factory=set)
     errors: dict[str, str] = field(default_factory=dict)
-    #: The passes a store that could not answer ended.
-    store_lost: set[str] = field(default_factory=set)
+    #: The passes a store that could not answer ended, each with its reason.
+    store_lost: dict[str, UnavailableReason] = field(default_factory=dict)
     shed: bool = False
 
 
@@ -214,6 +244,7 @@ class WorkerPasses:
         self._score_deadline = score_deadline_seconds
         self.backoff = CandidateBackoff.from_config(config)
         self.saturation = SaturationWatch(config.saturation_latch_seconds)
+        self.store_loss = StoreLossWatch(config.failure_latch)
         self._journal_adds = 0
 
     def _score_bound(self, limit: int) -> float:
@@ -226,18 +257,25 @@ class WorkerPasses:
     async def _bounded(
         self, tick: _Tick, name: str, deadline: float, call: Callable[[], Awaitable[_T]],
     ) -> _T | None:
-        """*call* under *deadline*; any failure is named in *tick*, and a store failure is STORE_LOST."""
+        """*call* under *deadline*; any failure is named in *tick*, and a store failure's reason is kept per pass.
+
+        Whether those reasons are STORE_LOST is decided once per tick, by
+        :meth:`_judge_store_loss`.
+        """
         try:
             async with asyncio.timeout(deadline):
                 return await call()
         except TriageStoreUnavailable as exc:
-            tick.faults.add(ControlFault.STORE_LOST)
-            tick.store_lost.add(name)
+            tick.store_lost[name] = exc.reason
             tick.errors[name] = exc.reason.value
         except Exception as exc:  # a pass's failure is the tick's finding, never the worker's death
             tick.errors[name] = type(exc).__name__
         logger.warning('triage worker: %s pass failed (%s)', name, tick.errors[name])
         return None
+
+    def _judge_store_loss(self, tick: _Tick) -> None:
+        if self.store_loss.observe(tuple(tick.store_lost.values())):
+            tick.faults.add(ControlFault.STORE_LOST)
 
     def producer_detail(self) -> dict[str, Any]:
         """The observer's live running, attempts and journal-adds fields, read without running any pass."""
@@ -252,6 +290,7 @@ class WorkerPasses:
         """
         tick = _Tick()
         await self._settle_and_audit(tick)
+        self._judge_store_loss(tick)
         tick.detail['pass_errors'] = dict(tick.errors)
         return TickReport(tick.detail, frozenset(tick.faults), shed=False)
 
@@ -281,6 +320,7 @@ class WorkerPasses:
             'wal_truncated': purged.wal_truncated,
         }
         await self._queue(tick, now)
+        self._judge_store_loss(tick)
         tick.detail.update(_observer_detail(self._observer.status(), self._journal_adds))
         tick.detail['candidate'] = self.backoff.as_detail(now)
         tick.detail['shed'] = tick.shed

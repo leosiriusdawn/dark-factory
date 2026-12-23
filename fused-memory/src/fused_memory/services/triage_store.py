@@ -276,6 +276,11 @@ class UnavailableReason(StrEnum):
     TIMEOUT = 'timeout'
     STORAGE = 'storage'
 
+    @property
+    def transient(self) -> bool:
+        """May answer on a retry, because another writer holds the lock or the op deadline ran out."""
+        return self in (UnavailableReason.BUSY, UnavailableReason.TIMEOUT)
+
 
 class TriageStoreUnavailable(RuntimeError):
     """The store could not answer *operation*; the caller keeps baseline.

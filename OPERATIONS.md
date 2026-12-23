@@ -10915,7 +10915,7 @@ epoch: recovery is always `rearm` to a fresh epoch, after fixing the cause.
 
 | Fault | Raised when | Before rearming |
 |---|---|---|
-| `store_lost` | the evidence store stopped answering | check the file, its permissions and the disk |
+| `store_lost` | the evidence store stopped answering: at once when it is closed, unreadable, refused or of a foreign schema; after `failure_latch` (5) consecutive ticks when it was only busy or slow | check the file, its permissions and the disk |
 | `auth_lost` | the candidate route's key was refused | restore the judge route's credentials |
 | `probe_failures` | `failure_latch` (5) consecutive failed probes or candidate failures | check the candidate route |
 | `saturation` | the pending queue stayed full for `saturation_latch_seconds` (300) | find what is starving the worker |
