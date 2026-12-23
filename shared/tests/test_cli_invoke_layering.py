@@ -255,14 +255,6 @@ HOME_MODULES = frozenset({
 #: plan); a file that postdates them takes its directory's leaf.
 IMPORT_ALLOWLIST: dict[str, Owner] = {
     # fused-memory, scripts and tests/scripts outside ο1 (ξ2)
-    'fused-memory/scripts/probe_schema_max_turns.py': XI2,
-    'fused-memory/src/fused_memory/maintenance/link_adjudicator.py': XI2,
-    'fused-memory/src/fused_memory/maintenance/overtaken_claim_adjudicator.py': XI2,
-    'fused-memory/src/fused_memory/middleware/pack_judge.py': XI2,
-    'fused-memory/src/fused_memory/middleware/path_scope_adjudicator.py': XI2,
-    'fused-memory/src/fused_memory/models/invocation_ledger.py': XI2,
-    'fused-memory/src/fused_memory/reconciliation/agent_loop.py': XI2,
-    'fused-memory/src/fused_memory/reconciliation/judge.py': XI2,
     'fused-memory/tests/_invocation_tokens.py': XI2,
     'fused-memory/tests/_pack_sweep_fixtures.py': XI2,
     'fused-memory/tests/reconciliation/stubbed_stage_cli.py': XI2,

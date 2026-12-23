@@ -110,7 +110,6 @@ HOME_MODULES = frozenset({'shared.account_state'})
 #: names the file, else its directory's leaf.
 IMPORT_ALLOWLIST: dict[str, Owner] = {
     # fused-memory and scripts outside ο1 (ξ2)
-    'fused-memory/src/fused_memory/middleware/curation_deferral.py': XI2,
     'fused-memory/tests/test_curation_deferral.py': XI2,
     'fused-memory/tests/test_curator_pool_deferral.py': XI2,
     'fused-memory/tests/test_pack_judge.py': XI2,
