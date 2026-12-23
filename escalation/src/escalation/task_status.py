@@ -11,8 +11,9 @@ import functools
 import time
 from collections.abc import Awaitable, Callable
 
-import anyio
-import anyio.from_thread
+# anyio is imported inside the two functions that use it: escalation.queue reaches
+# this module through authority.py, and scripts/check_auto_consolidation.py imports
+# escalation.queue on the standard library alone (python -S).
 
 # The task statuses that moot an escalation about the task.
 TERMINAL_TASK_STATUSES: frozenset[str] = frozenset({'done', 'cancelled'})
@@ -41,6 +42,8 @@ async def read_task_status(
     lookup: AsyncTaskStatusLookup, task_id: str, *, timeout_s: float,
 ) -> str | None:
     """*lookup*'s answer for *task_id*; TimeoutError when it takes longer than *timeout_s*."""
+    import anyio
+
     with anyio.fail_after(timeout_s):
         return await lookup(task_id)
 
@@ -61,6 +64,8 @@ def blocking_task_status(
             )
 
         return unavailable
+
+    import anyio.from_thread
 
     def read(task_id: str) -> str | None:
         return anyio.from_thread.run(
