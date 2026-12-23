@@ -65,7 +65,7 @@ from reconciliation.remediation_pass_fixtures import finding_citing, in_progress
 pytestmark = pytest.mark.medium
 
 PROJECT_ID = 'test-project'
-PROJECT_ROOT = '/tmp/test-project'
+TEST_PROJECT_ROOT = '/tmp/test-project'
 PARENT_RUN_ID = 'parent-run-id'
 CITED_TASK_ID = '901'
 KINDS = [RunKind.FULL, RunKind.BACKLOG_CHUNK]
@@ -93,7 +93,7 @@ async def _open_driver_harness(
         tmp_path,
         taskmaster=AsyncMock(),
         config=make_harness_config(**{'judge_enabled': False, **config_overrides}),
-        known_projects=known_projects or {PROJECT_ID: PROJECT_ROOT},
+        known_projects=known_projects or {PROJECT_ID: TEST_PROJECT_ROOT},
         escalation_queue=escalation_queue,
         active_runs=active_runs,
     ) as h:
@@ -141,7 +141,7 @@ def remediation_request(
     *,
     findings: list[dict] | None = None,
     tree: TreeSnapshot | None = None,
-    project_root: str = PROJECT_ROOT,
+    project_root: str = TEST_PROJECT_ROOT,
 ) -> RunRequest:
     """A remediation request for ``PROJECT_ID`` rooted at *project_root*.
 
@@ -705,7 +705,7 @@ async def test_a_remediation_requests_scope_wins_over_the_registry(
     async with _open_driver_harness(
         tmp_path, escalation_queue, known_projects={PROJECT_ID: '/tmp/registry-root'},
     ) as harness:
-        request = remediation_request(project_root=PROJECT_ROOT)
+        request = remediation_request(project_root=TEST_PROJECT_ROOT)
         roots: list[str] = []
 
         async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
@@ -717,7 +717,7 @@ async def test_a_remediation_requests_scope_wins_over_the_registry(
         run = await harness.drive(request)
 
     assert run.status == RunStatus.completed
-    assert roots == [PROJECT_ROOT] * len(StageId)
+    assert roots == [TEST_PROJECT_ROOT] * len(StageId)
 
 
 # --- Row 17 / invariant 11 (task 9762) --------------------------------------
