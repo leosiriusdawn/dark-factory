@@ -1214,6 +1214,19 @@ class DeliveredChecksConfig(BaseModel):
             'wait.'
         ),
     )
+    record_revalidate_interval_secs: float = Field(
+        default=900.0,
+        ge=0,
+        description=(
+            'Age in seconds at which the scheduler re-fetches a cached '
+            'terminal dep record that carries metadata.delivered_checks; '
+            'until its last fetch is this old the cached record is served. '
+            "An operator's in-place correction of a DONE dep's check "
+            'descriptor is therefore observed within this interval. 0 '
+            're-fetches on every tick. Held scheduled-deploy records are '
+            're-fetched every tick regardless (task 6656).'
+        ),
+    )
     grace_cycles: int = Field(
         default=3,
         ge=1,
@@ -5982,8 +5995,10 @@ class OrchestratorConfig(BaseSettings):
     # Catches tasks stranded by transient backend failures (taskmaster
     # restart, fused-memory crash) that the workflow's own retry layer
     # exhausted; they sit in-progress with no live claimant otherwise.
-    # Also fires opportunistically when the main loop is stuck-blocked
-    # (no acquirable assignment, no active workflows) — see Fix 4.
+    # The main loop also sweeps once per work cycle, on the first drained
+    # poll (no acquirable assignment, no active workflows) after a dispatch
+    # — see Fix 4; dead-idle polls leave the periodic pass to this service
+    # (task 6656).
     stranded_reconcile_enabled: bool = Field(default=True)
     stranded_reconcile_interval_secs: float = Field(default=900.0)
 
@@ -8720,9 +8735,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Delivered-check dep-gate sweep budget (task 2580, capability-
         # delivered-checks PRD delta) and the terminal-dep record-fetch budget
         # (task 9029, S16 D13) — scheduler tuning, same tier as
-        # starvation_watchdog.*.
+        # starvation_watchdog.*. The checks-carrying record re-validation
+        # interval (task 6656) is the same family: the scheduler reads it at
+        # each tick's fetch plan, so a reload applies from the next tick.
         'delivered_checks.max_checks_per_tick',
         'delivered_checks.max_record_fetches_per_tick',
+        'delivered_checks.record_revalidate_interval_secs',
         # Delivered-check grace-streak escalation knobs (task 2583, epsilon
         # of the same PRD) — same green tier: an operator may flip the kill
         # switch, retune the grace window, or adjust the per-check timeout

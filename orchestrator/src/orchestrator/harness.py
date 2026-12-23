@@ -3681,6 +3681,15 @@ class Harness:
             )
 
             slot_wait: SlotWait | None = None
+            # The startup pass has just swept stranded tasks; a launched slot
+            # makes the next drained poll sweep again, and so does a drained
+            # sweep that aborted on a failed read.
+            drained_sweep_due = False
+
+            def rearm_drained_sweep() -> None:
+                nonlocal drained_sweep_due
+                drained_sweep_due = True
+
             while True:
                 # A slot is taken before a task is picked, so no picked task
                 # holds its module locks while waiting for one (task 8480).
@@ -3741,16 +3750,23 @@ class Harness:
                         # in-progress.  Tasks stranded by transient backend
                         # failures may unblock pending dependents; a clean
                         # exit here would leave them for the next restart.
-                        # See Fix 4 — stuck-blocked recovery.
-                        changed = await self._reconcile_stranded_in_progress(
-                            mid_run=True,
-                        )
-                        if changed > 0:
-                            logger.info(
-                                'Mid-run reconcile freed %d task(s) '
-                                '— continuing main loop', changed,
+                        # See Fix 4 — stuck-blocked recovery.  Work ending
+                        # leaves the strands, so the sweep runs on the first
+                        # drained poll after a dispatch only, retried while it
+                        # aborts; dead-idle polls leave the periodic pass to
+                        # the stranded-reconcile service
+                        # (stranded_reconcile_interval_secs; task 6656).
+                        if drained_sweep_due:
+                            drained_sweep_due = False
+                            changed = await self._reconcile_stranded_in_progress(
+                                mid_run=True, on_abort=rearm_drained_sweep,
                             )
-                            continue
+                            if changed > 0:
+                                logger.info(
+                                    'Mid-run reconcile freed %d task(s) '
+                                    '— continuing main loop', changed,
+                                )
+                                continue
 
                         # Genuine empty queue (not paused, nothing freed).
                         if self._until_idle:
@@ -3818,6 +3834,7 @@ class Harness:
                         assignment.task_id,
                     )
                 self._launch_slot(assignment, lease, task_reports)
+                drained_sweep_due = True
 
             self._compute_tallies(task_reports)
 
@@ -6278,6 +6295,7 @@ class Harness:
 
     async def _reconcile_stranded_in_progress(
         self, *, mid_run: bool = False, failures: EntryFailures | None = None,
+        on_abort: Callable[[], None] | None = None,
     ) -> int:
         """Sweep stranded in-progress tasks back to pending (or done).
 
@@ -6298,7 +6316,9 @@ class Harness:
 
         Returns the number of tasks reverted or marked done so the caller can
         decide whether to keep the main loop running (Fix 4: stuck-blocked
-        recovery).
+        recovery).  A pass that aborts on an unusable ``get_statuses`` read
+        (:func:`resolver_failed`) also returns 0; it calls *on_abort*, if
+        given, so a caller can tell it from a clean pass that changed nothing.
 
         **Ground-truth delegation** (task 2243, W10-θ2): per-candidate
         branch-state derivation and recovery classification are NOT performed
@@ -6367,6 +6387,8 @@ class Harness:
                     '%s: get_statuses() returned empty — aborting sweep (no tasks)',
                     log_prefix,
                 )
+            if on_abort is not None:
+                on_abort()
             return 0
 
         # R4: sweep both 'in-progress' AND 'blocked' so out-of-band-merged
