@@ -70,7 +70,6 @@ from fused_memory.reconciliation.degenerate_task_node_sweep import (
     DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
 )
 from fused_memory.reconciliation.drained_event_restore import (
-    restore_on_raise,
     restore_unless_completed_best_effort,
 )
 from fused_memory.reconciliation.episode_window import next_episode_window_anchor
@@ -3434,14 +3433,11 @@ class ReconciliationHarness:
         self, project_id: str, reason: str, tier: TierConfig | None,
     ) -> None:
         """Run one full cycle within cycle_timeout_seconds, under the injected
-        ``full_cycle_deadline``, as a caller-minted run; if it raises or is
-        cancelled, a deadline or a shutdown, its own drained events are
-        restored unless the journal records it completed."""
+        ``full_cycle_deadline``, as a caller-minted run. If it raises or is
+        cancelled, a deadline or a shutdown, :meth:`drive`'s failure ladder has
+        already restored its own drained events unless it completed."""
         run_id = str(uuid4())
-        async with (
-            restore_on_raise(self.journal, self.buffer, project_id, run_id),
-            self._full_cycle_deadline(self.config.cycle_timeout_seconds),
-        ):
+        async with self._full_cycle_deadline(self.config.cycle_timeout_seconds):
             await self.run_full_cycle(project_id, reason, tier=tier, run_id=run_id)
 
     async def _heartbeat_loop(self, project_id: str) -> None:
@@ -6280,10 +6276,10 @@ class BacklogIterator:
 
         The whole invocation is bounded by cycle_timeout_seconds under the
         injected ``iteration_deadline`` (task 2040).  Each chunk and the final
-        consolidation restore their own events on any raise
-        (``restore_on_raise``), so on the deadline the in-flight run's events
-        come back unless it completed, and TimeoutError propagates to the
-        caller's log (tasks 6453, 6695).
+        consolidation is one :meth:`ReconciliationHarness.drive` run, whose
+        cancellation arm restores the in-flight run's own events before
+        TimeoutError reaches this iterator, unless it completed; TimeoutError
+        then propagates to the caller's log (tasks 6453, 9757).
         """
         opus_tier = TierConfig(
             model=self.config.opus_model,
@@ -6368,56 +6364,44 @@ class BacklogIterator:
         assembled: AssembledPayload,
         tier: TierConfig,
     ) -> bool:
-        """Drain and process one chunk as its own run; False when it failed
-        and iteration must stop. A failure is escalated before its events are
-        restored, so a deadline expiring during the restore cannot suppress the
-        escalation; on any raise, cancellation included, the chunk's own events
-        are restored."""
-        run_id = str(uuid4())
+        """Process one chunk as its own :meth:`ReconciliationHarness.drive` run,
+        which drains the chunk's ids after writing its row and restores them on
+        failure; False when it failed and iteration must stop. A failure is
+        escalated as ``recon_backlog_overflow``."""
         chunk_id = str(uuid4())
         try:
-            async with restore_on_raise(self.journal, self.buffer, project_id, run_id):
-                try:
-                    await self.buffer.drain_by_ids(
-                        project_id, [e.id for e in assembled.events], run_id=run_id,
-                    )
-                    await self.journal.record_chunk_boundary(
-                        project_id, chunk_id, len(assembled.events),
-                    )
+            await self.journal.record_chunk_boundary(
+                project_id, chunk_id, len(assembled.events),
+            )
 
-                    logger.info(
-                        f'Backlog chunk {chunk_num}: processing {len(assembled.events)} events '
-                        f'({assembled.total_tokens} tokens, {len(assembled.context_items)} context items, '
-                        f'{assembled.events_remaining} remaining) for {project_id}'
-                    )
+            logger.info(
+                f'Backlog chunk {chunk_num}: processing {len(assembled.events)} events '
+                f'({assembled.total_tokens} tokens, {len(assembled.context_items)} context items, '
+                f'{assembled.events_remaining} remaining) for {project_id}'
+            )
 
-                    await self.harness.run_full_cycle(
-                        project_id, f'backlog_chunk:{chunk_num}:{len(assembled.events)}',
-                        tier=tier,
-                        events=assembled.events,
-                        assembled_payload=assembled,
-                        run_id=run_id,
-                    )
-                except Exception as e:
-                    logger.error(f'Backlog chunk {chunk_num} failed: {e}')
-                    await self.harness._escalate_off_loop(
-                        'recon_backlog_overflow', chunk_id,
-                        f'Backlog chunk {chunk_num} failed, stopping iteration: {e}',
-                    )
-                    raise
-        except Exception:
+            await self.harness.drive(RunRequest.backlog_chunk(
+                project_id, f'backlog_chunk:{chunk_num}:{len(assembled.events)}',
+                events=assembled.events,
+                tier=tier,
+                assembled_payload=assembled,
+            ))
+        except Exception as e:
+            logger.error(f'Backlog chunk {chunk_num} failed: {e}')
+            await self.harness._escalate_off_loop(
+                'recon_backlog_overflow', chunk_id,
+                f'Backlog chunk {chunk_num} failed, stopping iteration: {e}',
+            )
             return False
         return True
 
     async def _run_final_consolidation(self, project_id: str, tier: TierConfig) -> None:
-        """One consolidation cycle after the chunks, as its own run; on any
-        raise, cancellation included, its own events are restored first."""
+        """One full consolidation run after the chunks; its drive restores its
+        own events on any raise, cancellation included."""
         logger.info(f'Backlog final consolidation for {project_id}')
-        run_id = str(uuid4())
         try:
-            async with restore_on_raise(self.journal, self.buffer, project_id, run_id):
-                await self.harness.run_full_cycle(
-                    project_id, 'backlog_final_consolidation', tier=tier, run_id=run_id,
-                )
+            await self.harness.drive(
+                RunRequest.full(project_id, 'backlog_final_consolidation', tier=tier),
+            )
         except Exception as e:
             logger.error(f'Backlog final consolidation failed: {e}')

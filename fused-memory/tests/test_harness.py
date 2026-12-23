@@ -10803,7 +10803,7 @@ async def test_backlog_iterator_files_a_chunk_failure_off_the_loop(
     harness, esc_queue = _make_completing_harness(
         journal, event_buffer, mock_memory_service, tmp_path,
     )
-    harness.run_full_cycle = AsyncMock(side_effect=RuntimeError('chunk exploded'))
+    harness.drive = AsyncMock(side_effect=RuntimeError('chunk exploded'))
     await event_buffer.push(_make_event())
     probe = LoopFreedomProbe()
     probe_escalation_queue_io(monkeypatch, probe)
@@ -10967,17 +10967,21 @@ async def test_backlog_iterator_budget_yield_stops_after_one_chunk(
     for _ in range(3):
         await event_buffer.push(_make_event('dark_factory'))
 
-    run_full_cycle_calls: list[str] = []
+    drive_calls: list[str] = []
 
-    async def fake_run_full_cycle(project_id, trigger_reason, **kwargs):
-        run_full_cycle_calls.append(trigger_reason)
+    async def fake_drive(request):
+        # Models the driver's own drain: the chunk's ids, under its run id.
+        drive_calls.append(request.trigger_reason)
+        await event_buffer.drain_by_ids(
+            request.project_id, list(request.events.ids), run_id=request.run_id,
+        )
         return ReconciliationRun(
-            id=str(uuid.uuid4()),
-            project_id=project_id,
+            id=request.run_id,
+            project_id=request.project_id,
             run_type=RunType.full,
-            trigger_reason=trigger_reason,
+            trigger_reason=request.trigger_reason,
             started_at=datetime.now(UTC),
-            events_processed=len(kwargs.get('events') or []),
+            events_processed=len(request.events.ids),
             status=RunStatus.completed,
         )
 
@@ -11001,7 +11005,7 @@ async def test_backlog_iterator_budget_yield_stops_after_one_chunk(
     event_buffer.restore_drained = spy_restore
 
     with (
-        patch.object(harness, 'run_full_cycle', side_effect=fake_run_full_cycle),
+        patch.object(harness, 'drive', side_effect=fake_drive),
         patch(
             'fused_memory.reconciliation.context_assembler.ContextAssembler',
             side_effect=_one_event_per_chunk_assembler,
@@ -11015,8 +11019,8 @@ async def test_backlog_iterator_budget_yield_stops_after_one_chunk(
 
     # Exactly one chunk executed — the budget check stopped a 2nd chunk from
     # launching, and no final-consolidation cycle ran either.
-    assert run_full_cycle_calls == ['backlog_chunk:1:1'], (
-        f'Expected exactly one chunk cycle before the budget yield, got {run_full_cycle_calls!r}'
+    assert drive_calls == ['backlog_chunk:1:1'], (
+        f'Expected exactly one chunk cycle before the budget yield, got {drive_calls!r}'
     )
 
     # The 2 unprocessed events remain buffered (net-drain of exactly 1 event).
@@ -11131,17 +11135,21 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
     for _ in range(total_events):
         await event_buffer.push(_make_event('dark_factory'))
 
-    run_full_cycle_calls: list[str] = []
+    drive_calls: list[str] = []
 
-    async def fake_run_full_cycle(project_id, trigger_reason, **kwargs):
-        run_full_cycle_calls.append(trigger_reason)
+    async def fake_drive(request):
+        # Models the driver's own drain: the chunk's ids, under its run id.
+        drive_calls.append(request.trigger_reason)
+        await event_buffer.drain_by_ids(
+            request.project_id, list(request.events.ids), run_id=request.run_id,
+        )
         return ReconciliationRun(
-            id=str(uuid.uuid4()),
-            project_id=project_id,
+            id=request.run_id,
+            project_id=request.project_id,
             run_type=RunType.full,
-            trigger_reason=trigger_reason,
+            trigger_reason=request.trigger_reason,
             started_at=datetime.now(UTC),
-            events_processed=len(kwargs.get('events') or []),
+            events_processed=len(request.events.ids),
             status=RunStatus.completed,
         )
 
@@ -11173,7 +11181,7 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
     )
 
     with (
-        patch.object(harness, 'run_full_cycle', side_effect=fake_run_full_cycle),
+        patch.object(harness, 'drive', side_effect=fake_drive),
         patch(
             'fused_memory.reconciliation.context_assembler.ContextAssembler',
             side_effect=_one_event_per_chunk_assembler,
@@ -11186,11 +11194,11 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
         expected_chunk_calls = [
             'backlog_chunk:1:1', 'backlog_chunk:2:1', 'backlog_chunk:3:1', 'backlog_chunk:4:1',
         ]
-        assert run_full_cycle_calls == expected_chunk_calls, (
+        assert drive_calls == expected_chunk_calls, (
             f'Expected exactly 4 bounded chunk cycles before the budget yield '
-            f'(no final consolidation), got {run_full_cycle_calls!r}'
+            f'(no final consolidation), got {drive_calls!r}'
         )
-        assert len(run_full_cycle_calls) < total_events, (
+        assert len(drive_calls) < total_events, (
             'Chunk count must be strictly bounded below the total backlog size.'
         )
 
@@ -11230,12 +11238,12 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
         caplog.clear()
 
         # --- Invocation 2: continued draining converges below the threshold ---
-        run_full_cycle_calls.clear()
+        drive_calls.clear()
         await iterator.run('dark_factory')
 
-        assert run_full_cycle_calls == expected_chunk_calls, (
+        assert drive_calls == expected_chunk_calls, (
             f'Expected invocation 2 to also bound itself to 4 chunk cycles, '
-            f'got {run_full_cycle_calls!r}'
+            f'got {drive_calls!r}'
         )
         stats = await event_buffer.get_buffer_stats('dark_factory')
         assert stats['size'] == total_events - 8, (
