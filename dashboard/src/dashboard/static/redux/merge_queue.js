@@ -27,7 +27,7 @@
 // THE CLIENT NEVER ALTERS A SERVED COUNT. Each project's `in_queue` is the
 // server's Datum — the live probe, or its own sampled history's last value,
 // stale and saying why — and its `recent_total`, `depth`, `landing_rate`,
-// `attempts` and `chains` are its runs.db window reads, unknown when that read failed. The
+// `attempts`, `chains` and `verifies` are its runs.db window reads, unknown when that read failed. The
 // only envelopes built here are datum.js's own: a receipt stamp, an unknown
 // placeholder, and a combined total. A lower-bound total over the readable
 // projects that names the unread ones is a combination, not an alteration.
@@ -51,7 +51,8 @@
 // projects' total is a true '≥' of the whole: it is served lower_bound and
 // totalHint names the unreadable projects. The chains Datum joins no total: its
 // rates are per project, and one pooled over several projects would hide how
-// they differ.
+// they differ. Nor does the verifies Datum: its lists and window totals are
+// drawn per project, in each project's own Recent verifies panel.
 //
 // SPARKS KEEP THE BLANK-ON-HOLE RULE. A spark over only the readable projects
 // draws a dip that never happened, and a shape has no '≥' to carry.
@@ -435,15 +436,16 @@ function linkViews(chain) {
   return chain ? chain.links.map(linkView) : [];
 }
 
-// A hole has no rows: the panel renders the head's reason, never a stale row.
-// datum.js::datumView decides what a hole is, so this reader never re-derives it.
-function knownVerifyingNow(datum) {
+// A hole has no value to draw: a panel renders the head's reason, never a stale
+// row. datum.js::datumView decides what a hole is, so no reader here re-derives
+// it; the Verifying now and Recent verifies row builders all ask this.
+function knownQueueValue(datum) {
   return viewOfQueueDatum(datum).isHole ? null : datum.value;
 }
 
 // One display row per verify in flight, in served order.
 function verifyRows(datum) {
-  const value = knownVerifyingNow(datum);
+  const value = knownQueueValue(datum);
   if (!value) return [];
   return value.verifies.map(row => ({
     taskId: row.task_id,
@@ -459,7 +461,7 @@ function verifyRows(datum) {
 
 // One display row per reserved chain no verify row carries.
 function heldRows(datum) {
-  const value = knownVerifyingNow(datum);
+  const value = knownQueueValue(datum);
   if (!value) return [];
   return value.held_without_verify.map(chain => ({
     ownerTaskId: chain.owner_task_id,
@@ -489,17 +491,13 @@ function verifiesReading(value) {
   return `${value.total} verifies · ${value.cancelled.total} cancelled · ${value.voided.total} voided`;
 }
 
-function knownVerifies(datum) {
-  return viewOfQueueDatum(datum).isHole ? null : datum.value;
-}
-
 function shownOverTotal(list) {
   return { shown: list.rows.length, total: list.total };
 }
 
 // Each list's rows shown over its window total, for its caption; null for a hole.
 function verifyTableTotals(datum) {
-  const value = knownVerifies(datum);
+  const value = knownQueueValue(datum);
   if (!value) return null;
   return {
     verifies: shownOverTotal(value),
@@ -544,7 +542,7 @@ function verifyOutcome(passed) {
 
 // One display row per served merge verify, newest first as served.
 function recentVerifyRows(datum) {
-  const value = knownVerifies(datum);
+  const value = knownQueueValue(datum);
   if (!value) return [];
   return value.rows.map(row => {
     const outcome = verifyOutcome(row.passed);
@@ -566,7 +564,7 @@ function recentVerifyRows(datum) {
 
 // One display row per served cancel; the fraction is of the host's median verify.
 function cancelledVerifyRows(datum) {
-  const value = knownVerifies(datum);
+  const value = knownQueueValue(datum);
   if (!value) return [];
   return value.cancelled.rows.map(row => ({
     taskId: row.task_id,
@@ -580,7 +578,7 @@ function cancelledVerifyRows(datum) {
 
 // One display row per served voided verdict.
 function voidedVerdictRows(datum) {
-  const value = knownVerifies(datum);
+  const value = knownQueueValue(datum);
   if (!value) return [];
   return value.voided.rows.map(row => ({
     taskId: row.task_id,

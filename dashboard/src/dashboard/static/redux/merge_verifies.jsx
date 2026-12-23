@@ -42,7 +42,7 @@ const {
   cancelledVerifyRows: mvCancelledVerifyRows,
   voidedVerdictRows: mvVoidedVerdictRows,
 } = window.DF_MERGE_QUEUE;
-const { recentMergesCaption: mvRecentMergesCaption } = window.DF_WINDOW_CHIP;
+const { recentMergesCaption: mvShownOfTotalCaption } = window.DF_WINDOW_CHIP;
 
 // One titled, captioned list under the verify table; `columns` heads its cells.
 function MVSubTable({ title, caption, columns, children }) {
@@ -69,7 +69,7 @@ const MV_VOID_COLUMNS = [['Task'], ['Item commit'], ['Killer site'], ['Verify el
 function RecentVerifiesPanel({ verifies, echo }) {
   const totals = mvVerifyTableTotals(verifies);
   const rows = mvRecentVerifyRows(verifies);
-  const caption = list => mvRecentMergesCaption(list.shown, list.total, echo);
+  const caption = list => mvShownOfTotalCaption(list.shown, list.total, echo);
   return (
     <div className="col-span-12 panel">
       <div className="panel-head">
