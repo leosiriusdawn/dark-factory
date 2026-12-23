@@ -76,6 +76,7 @@ from escalation.authority import (
     identity_required_refusal,
     l2_auto_close_class,
     policy_row,
+    release_refusal,
     residue_close_blockers,
     resolve_attribution,
     storm_escape_target,
@@ -1498,6 +1499,28 @@ class TestCoordinatorDenied:
         assert coordinator_denied(record, _LIVE, now=_NOW) is False
 
 
+class TestReleaseRefusal:
+    def test_a_fresh_executor_claim_is_releasable(self) -> None:
+        assert release_refusal(_record(), now=_NOW) is None
+
+    @pytest.mark.parametrize(
+        ('claimed_at', 'claimed_by'),
+        (
+            pytest.param(None, None, id='no-claim'),
+            pytest.param(_STALE, EXECUTOR_IDENTITY, id='seven-hours-old'),
+            pytest.param((_NOW - CLAIM_TTL).isoformat(), EXECUTOR_IDENTITY, id='exactly-ttl'),
+            pytest.param(_FRESH, 'interactive', id='another-claimant'),
+            pytest.param('not-a-timestamp', EXECUTOR_IDENTITY, id='unparsable'),
+        ),
+    )
+    def test_anything_but_a_fresh_executor_claim_is_refused(
+        self, claimed_at: str | None, claimed_by: str | None,
+    ) -> None:
+        refusal = release_refusal(_record(claimed_at=claimed_at, claimed_by=claimed_by), now=_NOW)
+        assert refusal is not None
+        assert refusal.code is RefusalCode.NO_FRESH_CLAIM
+
+
 class TestClassTransitions:
     @pytest.mark.parametrize(
         ('current', 'target'),
@@ -1740,10 +1763,13 @@ class TestHumanIdentitiesAndPromoteAllowed:
         assert frozenset({WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY}) | HUMAN_IDENTITIES == PROMOTE_ALLOWED
 
 
-_TOOL_LEVEL_ROWS = ('promote_to_l2', 'stamp_triage', 'amend_escalation', 'claim_policy_class', 'declare_pin')
+_TOOL_LEVEL_ROWS = (
+    'promote_to_l2', 'stamp_triage', 'amend_escalation', 'claim_policy_class',
+    'release_policy_class', 'declare_pin',
+)
 
 
-def test_authority_bearing_is_every_resolve_action_and_the_five_tool_rows() -> None:
+def test_authority_bearing_is_every_resolve_action_and_the_tool_rows() -> None:
     assert frozenset(
         {('resolve_issue', str(action)) for action in RESOLVE_ACTIONS}
         | {(tool, None) for tool in _TOOL_LEVEL_ROWS}

@@ -76,6 +76,14 @@ async def _resolve(
     )
 
 
+async def _release(
+    base_url: str, escalation_id: str, *, identity: str | None = EXECUTOR_IDENTITY,
+) -> dict[str, Any]:
+    return await escalation_http_call(
+        base_url, 'release_policy_class', identity=identity, escalation_id=escalation_id,
+    )
+
+
 def _claim_of(queue: EscalationQueue, escalation_id: str) -> tuple[Any, ...]:
     record = queue.get(escalation_id)
     assert record is not None
@@ -308,6 +316,64 @@ class TestClaimRefusals:
 
         assert claimed.get('code') == 'level_forbidden', claimed
         assert _claim_of(queue, record.id) == (None, None, None)
+
+
+class TestClaimRelease:
+    async def test_a_released_live_claim_frees_the_coordinator(self, served):
+        base_url, queue = served
+        record = _landing_record(queue)
+        set_class_state(queue.queue_dir, _LANDING, ClassSwitch.LIVE)
+        claimed = await _claim(base_url, record.id)
+        assert claimed.get('policy_class') == _LANDING, claimed
+        refused = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
+        assert refused.get('code') == 'claimed_by_executor', refused
+
+        released = await _release(base_url, record.id)
+
+        assert 'error' not in released, released
+        assert {field: released[field] for field in _CLAIM_FIELDS} == dict.fromkeys(_CLAIM_FIELDS)
+        pending = await escalation_http_rows(base_url, 'get_pending_escalations', compact=True)
+        (row,) = [r for r in pending if r['id'] == record.id]
+        assert {field: row[field] for field in _CLAIM_FIELDS} == dict.fromkeys(_CLAIM_FIELDS)
+
+        result = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
+        assert 'error' not in result, result
+        closed = queue.get(record.id)
+        assert closed is not None
+        assert closed.status == 'dismissed'
+        assert closed.resolved_by == COORDINATOR_IDENTITY
+
+    async def test_a_released_claim_can_be_reclaimed_as_another_class(self, served):
+        base_url, queue = served
+        record = _landing_record(queue)
+        first = await _claim(base_url, record.id)
+        assert first.get('policy_class') == _LANDING, first
+        released = await _release(base_url, record.id)
+        assert 'error' not in released, released
+
+        second = await _claim(base_url, record.id, 'found_on_main')
+
+        assert second.get('policy_class') == 'found_on_main', second
+
+    async def test_releasing_an_unclaimed_record_is_refused(self, served):
+        base_url, queue = served
+        record = _landing_record(queue)
+
+        released = await _release(base_url, record.id)
+
+        assert released.get('code') == 'release_refused', released
+        assert released.get('policy_refusal') == 'no_fresh_claim'
+
+    @pytest.mark.parametrize('identity', [COORDINATOR_IDENTITY, None], ids=['coordinator', 'header-less'])
+    async def test_only_the_executor_may_release(self, served, identity: str | None):
+        base_url, queue = served
+        claim = _executor_claim(timedelta(minutes=10))
+        record = _landing_record(queue, **claim)
+
+        released = await _release(base_url, record.id, identity=identity)
+
+        assert released.get('code') == 'level_forbidden', released
+        assert _claim_of(queue, record.id) == (_LANDING, claim['claimed_at'], EXECUTOR_IDENTITY)
 
 
 class TestStateFileAndPromotion:
