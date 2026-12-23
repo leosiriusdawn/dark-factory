@@ -21340,9 +21340,8 @@ async def test_maybe_remediate_deferral_leaves_the_findings_forward_feedable(
 
     persisted = await journal.get_run(parent_run.id)
     assert persisted is not None
-    s3 = persisted.stage_reports['integrity_check']
-    items = s3['items_flagged'] if isinstance(s3, dict) else s3.items_flagged
-    assert items == findings, 'Deferral must leave the persisted S3 findings untouched'
+    s3 = persisted.stage_reports[StageId.integrity_check]
+    assert s3.items_flagged == findings, 'Deferral must leave the persisted S3 findings untouched'
 
     forward_fed = await harness._get_prior_s3_findings('test-project')
     assert forward_fed == findings, (

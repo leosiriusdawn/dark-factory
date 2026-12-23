@@ -1082,7 +1082,7 @@ class TestComputedStatsOverride:
     ``test_stats_verifier.py::test_verify_boundary_s1_computed_stats_override_llm_report``.
     """
 
-    _STAGE = 'memory_consolidator'
+    _STAGE = StageId.memory_consolidator
 
     async def test_journal_truth_overrides_self_reported_stats(self, journal) -> None:
         """Given 2 real journal-observed add_memory ops and a self-reported

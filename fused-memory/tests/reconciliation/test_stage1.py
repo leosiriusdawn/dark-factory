@@ -662,6 +662,9 @@ class TestReconEscalationDedup:
             ReconciliationRun,
             RunStatus,
             RunType,
+            StageAgentOutcome,
+            StageId,
+            StageReport,
         )
         from fused_memory.reconciliation.harness import TierConfig
 
@@ -674,15 +677,24 @@ class TestReconEscalationDedup:
             'actionable': False,
             'severity': 'minor',
         }
+        started_at = datetime.now(UTC)
         parent_run = ReconciliationRun(
             id='parent-run-id',
             project_id='test_project',
             run_type=RunType.full,
             trigger_reason='buffer',
-            started_at=datetime.now(UTC),
+            started_at=started_at,
             events_processed=0,
             status=RunStatus.running,
-            stage_reports={'integrity_check': {'items_flagged': [finding]}},
+            stage_reports={
+                StageId.integrity_check: StageReport(
+                    stage=StageId.integrity_check,
+                    started_at=started_at,
+                    completed_at=started_at,
+                    items_flagged=[finding],
+                    agent_outcome=StageAgentOutcome.not_launched,
+                ),
+            },
         )
 
         await harness._maybe_remediate(
