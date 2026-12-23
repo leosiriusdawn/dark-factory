@@ -20321,9 +20321,10 @@ async def test_run_full_cycle_attributes_drained_events_to_run_id(
     journal, event_buffer, mock_memory_service,
 ):
     """run_full_cycle must stamp drained_by_run_id on the events it drains,
-    in both the self-drain path and the iterator-fed (pre-drained events=)
-    path, so a later run-scoped restore_drained can target exactly this
-    run's events (task 2711 / E7)."""
+    in both the self-drain path and the iterator-fed (events=) path, which
+    drains exactly those ids by id under the run's own id (task 9757), so a
+    later run-scoped restore_drained can target exactly this run's events
+    (task 2711 / E7)."""
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     for stage in harness.stages:
         _mock_stage_run(stage)
@@ -20346,24 +20347,20 @@ async def test_run_full_cycle_attributes_drained_events_to_run_id(
     # 'buffered' set.
     await event_buffer.drain('test-project', run_id='scenario-a-cleanup')
 
-    # (b) Iterator-fed path: events pre-drained by the caller must be
-    # attributed via buffer.mark_drained_run_id(project_id, event_ids, run_id).
-    original_mark = event_buffer.mark_drained_run_id
-    harness.buffer.mark_drained_run_id = AsyncMock(side_effect=original_mark)
-
-    pre_drained = [_make_event(), _make_event()]
-    for e in pre_drained:
+    # (b) Iterator-fed path: the run drains the events it is handed by id,
+    # under its own run id, after writing its row.
+    chunk = [_make_event(), _make_event()]
+    for e in chunk:
         await event_buffer.push(e)
-    # Pre-drained under another run's id, as BacklogIterator's drain_by_ids
-    # does; run_full_cycle must re-attribute them to its own run.
-    await event_buffer.drain('test-project', run_id='pre-drain-chunk')
 
     run_b = await harness.run_full_cycle(
-        'test-project', 'backlog_chunk:1:2', events=pre_drained,
+        'test-project', 'backlog_chunk:1:2', events=chunk,
     )
 
-    harness.buffer.mark_drained_run_id.assert_awaited_once_with(
-        'test-project', [e.id for e in pre_drained], run_b.id,
+    restored_b = await event_buffer.restore_drained('test-project', run_id=run_b.id)
+    assert restored_b == 2, (
+        f'Expected run_full_cycle to drain the 2 events it was handed under '
+        f'run_id={run_b.id!r}; restore_drained(run_id=run_b.id) restored {restored_b}'
     )
 
 
