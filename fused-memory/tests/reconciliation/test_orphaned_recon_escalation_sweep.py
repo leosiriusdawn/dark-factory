@@ -44,7 +44,7 @@ from shared.task_statuses import TaskStatus
 from fused_memory.backends.task_backend_errors import StatusCensusUnavailable
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.config.schema import ReconciliationConfig
-from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import FINDING_ITEM_SCHEMA
 from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
@@ -59,9 +59,8 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
     sole_subject_status,
     sweep_orphaned_recon_escalations,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from reconciliation.stage_builders import build_stage, run_stage
+from reconciliation.stage_builders import build_stage, finish_stage
 
 GATE_BACKLOG = 'reconciliation_stale_gate_backlog'
 HUMAN_OPERATOR = 'reconciliation_stale_human_operator'
@@ -1553,17 +1552,14 @@ async def _run_stage(stage, *, base_flags=None, dedup_mock=None):
     if dedup_mock is None:
         dedup_mock = AsyncMock(side_effect=lambda **kw: list(kw['flags']))
     with (
-        patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
         patch(
             'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
             new=dedup_mock,
         ),
     ):
-        report = await run_stage(
+        report = await finish_stage(
             stage,
-            events=[],
-            watermark=Watermark(project_id='dark_factory'),
-            prior_reports=[],
+            base_report,
             run_id='run-3052',
         )
     return report, dedup_mock

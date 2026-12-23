@@ -85,7 +85,13 @@ from fused_memory.services.live_workflow_detector import WorkflowLiveness
 # Add a new shared consolidator fixture there, not here.
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 from reconciliation.harness_fixtures import make_harness, make_harness_config
-from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
+from reconciliation.stage_builders import (
+    assemble,
+    build_stage,
+    finish_stage,
+    run_stage,
+    set_stage_inputs,
+)
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -283,12 +289,11 @@ class TestMemoryConsolidatorDeterministicCycleSummaryWrite:
         if remediation:
             set_stage_inputs(stage, remediation_findings=[{'description': 'fix this'}])
 
-        watermark = Watermark(project_id='test_project')
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=self._base_report())):
-            return await run_stage(
-                stage,
-                events=[], watermark=watermark, prior_reports=[], run_id=run_id,
-            )
+        return await finish_stage(
+            stage,
+            self._base_report(),
+            run_id=run_id,
+        )
 
     @pytest.mark.asyncio
     async def test_run_writes_one_authoritative_ledger_row(self, ledger_store):
@@ -1024,17 +1029,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=list(all_flags))
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-a',
             )
 
@@ -1095,17 +1097,16 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[event_high_id, event_low_id],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
+                [event_high_id, event_low_id],
+                [],
                 run_id='run-step11-b',
             )
 
@@ -1158,17 +1159,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=[absence_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-c',
             )
 
@@ -1222,17 +1220,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=list(all_flags))
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step16',
             )
 
@@ -1273,17 +1268,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=[plain_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step5-a',
             )
 
@@ -1331,17 +1323,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=[completion_flag, plain_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step5-b',
             )
 
@@ -1390,17 +1379,14 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-tcv',
             )
 
@@ -1438,18 +1424,15 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-tcv-warn',
             )
 
@@ -1473,17 +1456,14 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-tcv-none',
             )
 
@@ -1528,17 +1508,14 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step13-gqh',
             )
 
@@ -1572,18 +1549,15 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step13-gqh-warn',
             )
 
@@ -1607,17 +1581,14 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step13-gqh-none',
             )
 
@@ -1656,19 +1627,14 @@ class TestMemoryConsolidatorIndexHealthWiring:
     async def _run(self, stage, run_id: str) -> StageReport:
         dedup_mock = AsyncMock(return_value=[])
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report())
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id=run_id,
             )
 
@@ -1710,20 +1676,15 @@ class TestMemoryConsolidatorIndexHealthWiring:
 
         dedup_mock = AsyncMock(return_value=[])
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report())
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3709-ih-warn',
             )
 
@@ -1758,20 +1719,15 @@ class TestMemoryConsolidatorIndexHealthWiring:
 
         dedup_mock = AsyncMock(return_value=[])
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report())
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
             caplog.at_level(logging.WARNING),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3709-ih-healthy',
             )
 
@@ -1838,17 +1794,14 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step17-scr',
             )
 
@@ -1875,17 +1828,14 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step17-scr-none',
             )
 
@@ -2054,17 +2004,14 @@ class TestStaleCountSnapshotCorrectionWiring:
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-1786-step3',
             )
 
@@ -2333,14 +2280,11 @@ class TestConsolidatorRunFetchDegradedStat:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=watermark,
-                prior_reports=[],
-                run_id='run-step03-degraded',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-step03-degraded',
+        )
 
         assert 'stage1_fetch_degraded' in report.stats, (
             "run() must set report.stats['stage1_fetch_degraded']; key is missing. "
@@ -2369,14 +2313,11 @@ class TestConsolidatorRunFetchDegradedStat:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=watermark,
-                prior_reports=[],
-                run_id='run-step03-clean',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-step03-clean',
+        )
 
         assert report.stats.get('stage1_fetch_degraded') == [], (
             f"Expected report.stats['stage1_fetch_degraded'] == [] on clean fetch, "
@@ -2412,14 +2353,11 @@ class TestConsolidatorRunFetchDegradedStat:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=watermark,
-                prior_reports=[],
-                run_id='run-assembled-degraded-status',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-assembled-degraded-status',
+        )
 
         assert 'stage1_fetch_degraded' in report.stats, (
             "run() must set report.stats['stage1_fetch_degraded']; key is missing."
@@ -2474,11 +2412,11 @@ class TestAFailedContextFetchIsUnknownToStage1:
             items_flagged=[],
             stats={},
         )
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='run-ctx-fetch',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-ctx-fetch',
+        )
         return text, report
 
     @pytest.mark.asyncio
@@ -2926,7 +2864,6 @@ class TestDegenerateTaskNodeSweepWiring:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -2936,11 +2873,9 @@ class TestDegenerateTaskNodeSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2107-step7',
             )
 
@@ -2998,17 +2933,14 @@ class TestDegenerateTaskNodeSweepGuards:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.sweep_degenerate_task_nodes',
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2107-step9a',
             )
 
@@ -3034,17 +2966,14 @@ class TestDegenerateTaskNodeSweepGuards:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.sweep_degenerate_task_nodes',
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2107-step9b',
             )
 
@@ -3084,7 +3013,6 @@ class TestDegenerateTaskNodeSweepGuards:
         sweep_mock = AsyncMock(side_effect=RuntimeError('graphiti backend down'))
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -3094,11 +3022,9 @@ class TestDegenerateTaskNodeSweepGuards:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2107-step9c',
             )
 
@@ -3149,14 +3075,11 @@ class TestStatusSnapshotSweepRetired:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-10087',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-10087',
+        )
 
         retired = sorted(
             key for key in report.stats
@@ -3211,18 +3134,15 @@ class TestStalePriorityOverrideEdgeSweepWiring:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stale_priority_override_edge_sweep.'
                 'read_live_override_state',
                 new=AsyncMock(return_value={'999': {'ttl_until': None}}),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2781-step13a',
             )
 
@@ -3275,7 +3195,6 @@ class TestStalePriorityOverrideEdgeSweepWiring:
         sweep_mock = AsyncMock(side_effect=RuntimeError('graphiti backend down'))
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.'
                 'sweep_stale_priority_override_edges',
@@ -3286,11 +3205,9 @@ class TestStalePriorityOverrideEdgeSweepWiring:
                 new=degenerate_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2781-step13b',
             )
 
@@ -3349,14 +3266,11 @@ class TestSweepEnumerationCompletenessWiring:
         )
 
     async def _run(self, stage) -> StageReport:
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=self._base_report())):
-            return await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-4386',
-            )
+        return await finish_stage(
+            stage,
+            self._base_report(),
+            run_id='run-4386',
+        )
 
     @pytest.mark.asyncio
     async def test_incomplete_read_surfaces_false_and_the_kind(self):
@@ -3472,17 +3386,14 @@ class TestAlreadyTrackedSystemicPatternWiring:
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2416-step9',
             )
 
@@ -3532,17 +3443,14 @@ class TestAlreadyTrackedSystemicPatternWiring:
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2416-step9-noop',
             )
 
@@ -3586,17 +3494,14 @@ class TestDedupFlagsCrossProjectWiring:
             stats={},
         )
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-4381-step11',
             )
 
@@ -3811,18 +3716,15 @@ class TestCrossProjectSuppressedFlagIsNotAcknowledged:
             stats={},
         )
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.'
                 'acknowledge_resolved_flags',
                 new=ack_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id=self.PROJECT_ID),
-                prior_reports=[],
+                base_report,
                 run_id='run-4381-ack-carveout',
             )
         return report, ack_mock
@@ -4099,19 +4001,14 @@ class TestMemoryConsolidatorGateBacklogWiring:
             _FrozenGateDatetime,
         )
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report())
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(return_value=[]),
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id=run_id,
             )
 
@@ -4350,7 +4247,6 @@ class TestCuratorGateResolutionSweepWiring:
         })
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -4360,11 +4256,9 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-3084-step11a',
             )
 
@@ -4419,9 +4313,6 @@ class TestCuratorGateResolutionSweepWiring:
         })
 
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report()),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -4431,11 +4322,9 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3084-step11b',
             )
 
@@ -4467,9 +4356,6 @@ class TestCuratorGateResolutionSweepWiring:
         })
 
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report(items_flagged=[])),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -4479,11 +4365,9 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(items_flagged=[]),
                 run_id='run-3084-step11c',
             )
 
@@ -4514,9 +4398,6 @@ class TestCuratorGateResolutionSweepWiring:
         })
 
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report()),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
@@ -4526,11 +4407,9 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3084-amend-errors',
             )
 
@@ -4574,19 +4453,14 @@ class TestCuratorGateResolutionSweepWiring:
         )
 
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report()),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3084-amend-realsweep',
             )
 
@@ -4652,10 +4526,6 @@ class TestCuratorGateResolutionSweepGuards:
 
     async def _run(self, stage, sweep_mock, run_id: str, *, base_report=None) -> StageReport:
         with (
-            patch.object(
-                BaseStage, 'run',
-                new=AsyncMock(return_value=base_report or self._base_report()),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
@@ -4665,11 +4535,9 @@ class TestCuratorGateResolutionSweepGuards:
                 new=sweep_mock,
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report or self._base_report(),
                 run_id=run_id,
             )
 
@@ -5027,17 +4895,14 @@ class TestStyleOnlyAuthorshipFlagWiring:
             return kw['flags']
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=_dedup),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-3138-step9',
             )
 
@@ -5110,17 +4975,14 @@ class TestStyleOnlyAuthorshipFlagWiring:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-3138-step9b',
             )
 
@@ -5199,17 +5061,14 @@ class TestAccountedClusterGrowthWiring:
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id=run_id,
             )
         return report, dedup_mock
@@ -5388,10 +5247,6 @@ class TestGateOwnedActionPhrasingWiring:
         which deliberately does not stub it.
         """
         with (
-            patch.object(
-                BaseStage, 'run',
-                new=AsyncMock(return_value=self._base_report(items_flagged)),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
@@ -5403,11 +5258,9 @@ class TestGateOwnedActionPhrasingWiring:
                 }),
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(items_flagged),
                 run_id=run_id,
             )
 
@@ -5617,20 +5470,14 @@ class TestGateOwnedActionPhrasingWiring:
         stage.memory.get_memories_by_metadata = AsyncMock(return_value=[{'id': 'mem-a'}])
 
         with (
-            patch.object(
-                BaseStage, 'run',
-                new=AsyncMock(return_value=self._base_report([self._citing_flag('645')])),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report([self._citing_flag('645')]),
                 run_id='run-4814-carveout',
             )
 

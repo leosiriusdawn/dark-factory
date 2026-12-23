@@ -10,8 +10,9 @@ forgetting to call it.
 
 **These tests patch ``base.run_stage_via_cli``, NOT ``BaseStage.run``.**
 That is load-bearing, not stylistic. The prevailing idiom elsewhere in the
-suite — ``patch.object(BaseStage, 'run', new=AsyncMock(...))`` — stubs out the
-exact code this task adds, so a test written that way could never go green.
+suite — ``stage_builders.finish_stage``, which hands a canned agent report to
+the stage's post-agent processing — skips the exact code this task adds, so a
+test written that way could never go green.
 Patching one layer lower keeps the real assembly path executing while still
 hermetically controlling the stage's "LLM" output. Template: the five
 ``patch('...stages.base.run_stage_via_cli')`` sites in

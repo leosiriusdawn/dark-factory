@@ -17,6 +17,7 @@ from reconciliation.stage_builders import (
     assemble,
     binds_run_id,
     build_stage,
+    finish_stage,
     mock_stage_deps,
     run_stage,
     set_stage_inputs,
@@ -176,6 +177,23 @@ async def test_run_stage_forwards_the_production_harness_call_shape():
         (([], watermark, [], 'r-1'), {'model': None}),
         (([], watermark, [], 'r-2'), {'model': 'opus'}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_finish_stage_hands_the_report_through_the_stages_post_processing():
+    stage = build_stage(IntegrityCheck, mock_stage_deps(), filtered_task_tree=None)
+    canned = StageReport(
+        stage=StageId.integrity_check,
+        started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        completed_at=datetime(2026, 1, 1, tzinfo=UTC),
+        items_flagged=[],
+        stats={},
+    )
+
+    report = await finish_stage(stage, canned)
+
+    assert report is canned
+    assert report.stats['phantom_task_creation_findings_dropped'] == 0
 
 
 @pytest.mark.asyncio

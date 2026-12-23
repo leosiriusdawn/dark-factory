@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, TypeVar
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import ReconciliationEvent, StageId, StageReport, Watermark
@@ -25,6 +25,7 @@ __all__ = [
     'assemble',
     'binds_run_id',
     'build_stage',
+    'finish_stage',
     'mock_stage_deps',
     'run_stage',
     'set_stage_inputs',
@@ -146,6 +147,27 @@ async def run_stage(
 ) -> StageReport:
     """Run *stage* with the production harness's call shape."""
     return await stage.run(events, watermark, prior_reports, run_id, model=model)
+
+
+async def finish_stage(
+    stage: BaseStage,
+    report: StageReport,
+    events: Iterable[ReconciliationEvent] = (),
+    prior_reports: Iterable[StageReport] = (),
+    *,
+    run_id: str = 'test-run',
+    model: str | None = None,
+    watermark: Watermark | None = None,
+) -> StageReport:
+    """Run *stage*'s handling of an agent *report* (everything after the agent turn) and return the report."""
+    with patch.object(BaseStage, 'run', new=AsyncMock(return_value=report)):
+        return await stage.run(
+            list(events),
+            watermark or Watermark(project_id=stage.project_id),
+            list(prior_reports),
+            run_id,
+            model=model,
+        )
 
 
 def binds_run_id(stage: BaseStage) -> bool:

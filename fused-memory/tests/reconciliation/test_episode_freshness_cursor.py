@@ -37,7 +37,13 @@ from fused_memory.reconciliation.episode_window import (
 from fused_memory.reconciliation.stage1_payload_format import is_newer_than_watermark
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
+from reconciliation.stage_builders import (
+    assemble,
+    build_stage,
+    finish_stage,
+    run_stage,
+    set_stage_inputs,
+)
 
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
@@ -427,14 +433,11 @@ class TestUndatableFreshnessRecords:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-undatable-stats',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-undatable-stats',
+        )
 
         assert report.stats.get('stage1_undatable_freshness_records') == 4, (
             f'Expected report.stats["stage1_undatable_freshness_records"]=4, '
@@ -456,14 +459,11 @@ class TestUndatableFreshnessRecords:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-undatable-stats-clean',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-undatable-stats-clean',
+        )
 
         assert 'stage1_undatable_freshness_records' in report.stats, (
             f'Expected key always present; got stats={report.stats!r}'
@@ -534,8 +534,8 @@ class TestUndatableFreshnessRecords:
     async def test_run_end_to_end_surfaces_real_undatable_count(self):
         """Drives MemoryConsolidator.run() with assemble_payload NOT
         pre-set and NOT itself patched — only BaseStage.run's CLI-invoking
-        tail is replaced (mirroring this file's existing
-        patch.object(BaseStage, 'run', ...) convention), but the substitute
+        tail is replaced (as stage_builders.finish_stage does for this
+        file's other run tests), but the substitute
         actually calls the real stage.assemble_payload() first, exactly as
         BaseStage.run does before invoking the CLI. This guards the
         ORDERING, not just the assignment: a future edit that moved
