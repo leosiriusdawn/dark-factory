@@ -60,7 +60,7 @@ from escalation.ladder_gates import (
     sentinel_task_id,
     table_b,
 )
-from escalation.models import Escalation, ResolveAction
+from escalation.models import CallerChannel, CallerIdentity, Escalation, ResolveAction
 from escalation.policy_gate import cascade_candidates, read_class_states
 from escalation.policy_state import PolicyStateUnreadable
 
@@ -173,6 +173,7 @@ def _resolve_input(
     members: tuple[Escalation | None, ...] = (),
     identity: str | None = None,
     levels: frozenset[int] | None = None,
+    channel: CallerChannel | None = None,
     resolution: str = 'resolved in a test',
     resolution_class: str | None = None,
     ruled_by_human: bool | None = None,
@@ -187,8 +188,7 @@ def _resolve_input(
         resolution=resolution,
         resolution_class=resolution_class,
         ruled_by_human=ruled_by_human,
-        identity=identity,
-        levels=levels,
+        caller=_caller_defaulting_in_process(identity, levels, channel),
         rec=rec,
         members=members,
         candidates=tuple(cascade_candidates(rec, members)),
@@ -201,6 +201,33 @@ def _resolve_input(
         duplicate_of=duplicate_of,
         survivor=survivor,
     )
+
+
+def _caller_defaulting_in_process(
+    identity: str | None = None,
+    levels: frozenset[int] | None = None,
+    channel: CallerChannel | None = None,
+) -> CallerIdentity:
+    """A parsed caller; the channel defaults to IDENTIFIED with an identity, else IN_PROCESS.
+
+    test_authority.py::_caller_defaulting_unidentified defaults to UNIDENTIFIED instead: name
+    the channel explicitly when a test's result depends on it.
+    """
+    if channel is None:
+        channel = CallerChannel.IDENTIFIED if identity is not None else CallerChannel.IN_PROCESS
+    return CallerIdentity(identity=identity, levels=levels, channel=channel)
+
+
+def _promote_caller(
+    identity: str | None = None,
+    levels: frozenset[int] | None = None,
+    channel: CallerChannel | None = None,
+    *,
+    task_id: str = '500',
+) -> PromoteCaller:
+    """A promote's caller, its channel defaulted as :func:`_caller_defaulting_in_process` does."""
+    caller = _caller_defaulting_in_process(identity, levels, channel)
+    return PromoteCaller(caller=caller, task_id=task_id)
 
 
 _T = TypeVar('_T')
@@ -556,15 +583,24 @@ def _promote_input(**kw: Any) -> PromoteGateInput:
 
 
 class TestPromoteIdentity:
-    def test_a_header_less_caller_is_admitted(self) -> None:
-        assert promote_identity(PromoteCaller(identity=None, task_id='500')) is None
+    @pytest.mark.parametrize('channel', [CallerChannel.UNIDENTIFIED, CallerChannel.IN_PROCESS])
+    def test_a_header_less_caller_is_admitted(self, channel: CallerChannel) -> None:
+        """Admitted and warned (S2 ε) until ο refuses an unidentified promote."""
+        assert promote_identity(_promote_caller(channel=channel)) is None
 
     @pytest.mark.parametrize('identity', sorted(PROMOTE_ALLOWED))
     def test_every_allowed_identity_is_admitted(self, identity) -> None:
-        assert promote_identity(PromoteCaller(identity=identity, task_id='500')) is None
+        assert promote_identity(_promote_caller(identity)) is None
+
+    def test_the_watcher_is_admitted_by_identity_whatever_its_ceiling(self) -> None:
+        """Identity first: the auto-watcher's {0,1} ceiling is not asked about level 2."""
+        assert promote_identity(_promote_caller(WATCHER_AUTO_IDENTITY, frozenset({0, 1}))) is None
+
+    def test_a_human_identity_with_no_levels_is_admitted(self) -> None:
+        assert promote_identity(_promote_caller('interactive')) is None
 
     def test_any_other_identity_is_level_forbidden(self) -> None:
-        caller = PromoteCaller(identity='not-a-promote-identity', task_id='500')
+        caller = _promote_caller('not-a-promote-identity')
         refusal = _refused_by(promote_identity, caller)
         assert refusal.response() == {
             'error': "identity 'not-a-promote-identity' is not permitted to mint L2 escalations",
@@ -572,11 +608,26 @@ class TestPromoteIdentity:
             'gate': 'promote_identity',
         }
 
+    def test_levels_without_identity_lacking_level_2_are_level_forbidden(self) -> None:
+        """PRD row 18: a levels header such as '0,1' with no identity may not mint an L2."""
+        refusal = promote_identity(
+            _promote_caller(levels=frozenset({0, 1}), channel=CallerChannel.UNIDENTIFIED),
+        )
+        assert refusal == Refusal(
+            gate='promote_identity', code='level_forbidden',
+            facts={'error': 'connection not permitted to mint level-2 escalations'},
+        )
+
+    def test_levels_without_identity_including_level_2_are_admitted(self) -> None:
+        assert promote_identity(
+            _promote_caller(levels=frozenset({0, 1, 2}), channel=CallerChannel.UNIDENTIFIED),
+        ) is None
+
 
 class TestEvalLaneTask:
     def test_an_eval_fixture_task_id_is_contained(self) -> None:
         refusal = _refused_by(
-            eval_lane_task, PromoteCaller(identity=None, task_id=EVAL_FIXTURE_ID),
+            eval_lane_task, _promote_caller(task_id=EVAL_FIXTURE_ID),
         )
         assert refusal.response() == {
             'error': (
@@ -588,7 +639,7 @@ class TestEvalLaneTask:
         }
 
     def test_a_production_task_id_is_admitted(self) -> None:
-        assert eval_lane_task(PromoteCaller(identity=None, task_id='3096')) is None
+        assert eval_lane_task(_promote_caller(task_id='3096')) is None
 
 
 class TestAlreadyClustered:

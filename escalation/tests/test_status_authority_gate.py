@@ -545,17 +545,21 @@ class TestAuthorityTablesMatchDrivenIdentities:
             'C2/C3 drive this exact identity expecting an {0,1} ceiling'
         )
 
-    def test_promote_allowed_is_exactly_the_three_promoting_identities(self) -> None:
+    def test_promote_allowed_is_exactly_the_promoting_identities(self) -> None:
         assert frozenset({
             'orchestrator-escalation-watcher-auto',
             'orchestrator-escalation-executor',
             'interactive:coordinator',
+            'interactive',
+            'escalation-watcher',
         }) == PROMOTE_ALLOWED, (
             'PROMOTE_ALLOWED is exactly the auto-watcher, the executor '
             '(plans/decision-stream-prd.md §3 decision 3: "promote allowed") '
-            'and the coordinator (decision 3: "full levels, denied only on a '
-            'record carrying a fresh executor claim", which an identified '
-            'caller refused promote_to_l2 would contradict); any other change '
+            'and every human identity (plans/review-all-s2-typed-escalation-'
+            'record-facts-prd.md D11: the header names the channel, so the '
+            'interactive and escalation-watcher channels and the coordinator, '
+            'whose decision 3 "full levels" an identified caller refused '
+            'promote_to_l2 would contradict, all promote); any other change '
             'to who may mint an L2 needs re-examination here'
         )
         assert 'some-other-agent' not in PROMOTE_ALLOWED, (

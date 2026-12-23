@@ -37,6 +37,8 @@ from escalation.models import (
     NOTE_TO_FILE_CLASS,
     PRE_SUBMIT_CHECK_RESOLVER,
     PREFIX_SENTINELS,
+    PROMOTED_LEVEL,
+    CallerChannel,
     DeliveredCheckOwner,
     Escalation,
     EvidenceEntry,
@@ -54,6 +56,7 @@ from escalation.models import (
     check_evidence,
     is_harness_sentinel_role,
     is_sentinel_subject,
+    parse_caller_channel,
     parse_filing_site,
     parse_original_severity,
     parse_severity,
@@ -224,6 +227,11 @@ class EscalationDraft:
     view at every depth, so neither the caller's references nor the draft
     itself can change what a filing writes.  The record is rebuilt mutable
     (lists and dicts) at write time.
+
+    ``filed_via`` / ``resolved_via`` (S2 PRD ε, C6) are parsed to CallerChannel
+    members.  The MCP tools pass the parsed channel of their request; an
+    in-process filer keeps the ``IN_PROCESS`` default.  ``resolved_via`` is set
+    only by ``promote_to_l2``, whose mint is itself an authority-bearing act.
     """
 
     subject: Subject
@@ -263,6 +271,8 @@ class EscalationDraft:
     failure_signature: str | None = None
     original_severity: str | None = None
     hypothesis: str | None = None
+    filed_via: CallerChannel = CallerChannel.IN_PROCESS
+    resolved_via: CallerChannel | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.subject, TaskSubject | SentinelSubject):
@@ -279,6 +289,14 @@ class EscalationDraft:
             )
         if self.failure_signature is not None:
             object.__setattr__(self, 'failure_signature', self.failure_signature.strip() or None)
+        object.__setattr__(
+            self, 'filed_via', parse_caller_channel(self.filed_via, field_name='filed_via', record_id=task_id),
+        )
+        if self.resolved_via is not None:
+            object.__setattr__(
+                self, 'resolved_via',
+                parse_caller_channel(self.resolved_via, field_name='resolved_via', record_id=task_id),
+            )
         if not isinstance(self.summary, str) or not self.summary.strip():
             raise ValueError(f'EscalationDraft for {task_id!r} needs a non-empty summary')
         entries = [dict(e) if isinstance(e, Mapping) else e for e in self.evidence]
@@ -696,6 +714,8 @@ def _record_from_draft(
         failure_signature=draft.failure_signature,
         original_severity=decided.original_severity,
         hypothesis=draft.hypothesis,
+        filed_via=draft.filed_via,
+        resolved_via=draft.resolved_via,
         resolution_action=resolution_action,
     )
 
@@ -821,7 +841,12 @@ class EscalationFiler:
         ):
             # The request is kept as a record fact; the summary stays as written (S2 PRD C4).
             original_severity, severity = severity, Severity.BLOCKING
-        level = 2 if policy.promotion or severity in BORN_AT_L2_SEVERITIES else policy.level
+        if policy.promotion:
+            level = PROMOTED_LEVEL
+        elif severity in BORN_AT_L2_SEVERITIES:
+            level = 2
+        else:
+            level = policy.level
         self._refuse_at_filing_time(draft, policy, level)
         contained = None
         if level >= 1 or policy.eval_lane is EvalLaneScope.ALL_LEVELS:

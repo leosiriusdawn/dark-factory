@@ -28,13 +28,17 @@ import pytest
 from shared.cancel_dispositions import rows_to_json
 from shared.testing_cancel_children import child_row
 
+from escalation.action_effects import RESOLVE_ACTIONS
 from escalation.authority import (
+    AUTHORITY_BEARING,
     CLAIM_TTL,
     COORDINATOR_IDENTITY,
     EXECUTOR_DENY_ROLES,
     EXECUTOR_IDENTITY,
     HALT_CLOSE_FORBIDDEN,
     HOST_FILER_ROLES,
+    HUMAN_IDENTITIES,
+    IDENTITY_REQUIRED_CODE,
     L2_AUTO_CLOSE_ACTION,
     L2_AUTO_CLOSE_ALLOWLIST,
     L2_AUTO_CLOSE_DENY_CATEGORIES,
@@ -49,7 +53,9 @@ from escalation.authority import (
     ROLE_LEVEL_ALLOWLIST,
     RULED_BY_HUMAN_FORBIDDEN,
     SUPERVISOR_OUTAGE_ROLES,
+    Attribution,
     ClassSwitch,
+    IdentityRequired,
     IllegalClassTransition,
     PolicyAction,
     PolicyMatch,
@@ -60,12 +66,15 @@ from escalation.authority import (
     check_class_transition,
     claim_refusal,
     coordinator_denied,
+    effective_levels,
     executor_policy_class,
     executor_refusal,
     halt_close_blockers,
+    identity_required_refusal,
     l2_auto_close_class,
     policy_row,
     residue_close_blockers,
+    resolve_attribution,
     storm_escape_target,
     watcher_connection_headers,
 )
@@ -74,6 +83,8 @@ from escalation.models import (
     IDENTITY_HEADER,
     LEVELS_HEADER,
     WATCHER_AUTO_IDENTITY,
+    CallerChannel,
+    CallerIdentity,
     Escalation,
 )
 from escalation.store_identity import QueueKind
@@ -1466,3 +1477,175 @@ class TestHaltCloseBlockers:
         first = _halt_record('esc-4838-1', category='stash_failed')
         second = _halt_record('esc-4838-2', category='wip_conflict')
         assert halt_close_blockers(EXECUTOR_IDENTITY, [ordinary, first, second]) == (first, second)
+
+
+
+# ---------------------------------------------------------------------------
+# S2 ε (plans/review-all-s2-typed-escalation-record-facts-prd.md ε, C6, D11):
+# the one ceiling, the one human set, the authority-bearing rows, the identity
+# refusal (row 18a) and the resolver attribution.
+# ---------------------------------------------------------------------------
+
+
+def _caller_defaulting_unidentified(
+    identity: str | None = None,
+    levels: frozenset[int] | None = None,
+    channel: CallerChannel | None = None,
+) -> CallerIdentity:
+    """A parsed caller; the channel defaults to IDENTIFIED with an identity, else UNIDENTIFIED.
+
+    test_ladder_gates.py::_caller_defaulting_in_process defaults to IN_PROCESS instead: name
+    the channel explicitly when a test's result depends on it.
+    """
+    if channel is None:
+        channel = CallerChannel.IDENTIFIED if identity is not None else CallerChannel.UNIDENTIFIED
+    return CallerIdentity(identity=identity, levels=levels, channel=channel)
+
+
+class TestEffectiveLevels:
+    """``effective_levels`` is the one ceiling: a role's allowlist, narrowed by a levels header."""
+
+    @pytest.mark.parametrize('channel', [CallerChannel.IN_PROCESS, CallerChannel.UNIDENTIFIED])
+    def test_no_identity_and_no_levels_is_unrestricted(self, channel: CallerChannel) -> None:
+        assert effective_levels(_caller_defaulting_unidentified(channel=channel)) is None
+
+    def test_levels_without_identity_are_the_header_levels(self) -> None:
+        caller = _caller_defaulting_unidentified(levels=frozenset({0, 1}))
+        assert effective_levels(caller) == frozenset({0, 1})
+
+    @pytest.mark.parametrize(('levels', 'expected'), [
+        (None, frozenset({0, 1})),
+        (frozenset({0, 1, 2}), frozenset({0, 1})),
+        (frozenset({0}), frozenset({0})),
+    ])
+    def test_the_watcher_role_is_authoritative_and_a_header_only_narrows_it(
+        self, levels: frozenset[int] | None, expected: frozenset[int],
+    ) -> None:
+        caller = _caller_defaulting_unidentified(WATCHER_AUTO_IDENTITY, levels)
+        assert effective_levels(caller) == expected
+
+    def test_the_executor_ceiling_is_every_level(self) -> None:
+        caller = _caller_defaulting_unidentified(EXECUTOR_IDENTITY)
+        assert effective_levels(caller) == frozenset({0, 1, 2})
+
+    def test_an_identity_outside_the_allowlist_gets_its_header_levels(self) -> None:
+        caller = _caller_defaulting_unidentified('interactive', frozenset({1}))
+        assert effective_levels(caller) == frozenset({1})
+        assert effective_levels(_caller_defaulting_unidentified('interactive')) is None
+
+
+class TestHumanIdentitiesAndPromoteAllowed:
+    """D11: one human set, and every human channel may promote."""
+
+    def test_human_identities_is_the_one_human_set(self) -> None:
+        assert frozenset({'interactive', 'escalation-watcher', COORDINATOR_IDENTITY}) == HUMAN_IDENTITIES
+
+    def test_promote_allowed_is_the_automated_promoters_and_every_human(self) -> None:
+        assert frozenset({WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY}) | HUMAN_IDENTITIES == PROMOTE_ALLOWED
+
+
+_TOOL_LEVEL_ROWS = ('promote_to_l2', 'stamp_triage', 'amend_escalation', 'claim_policy_class', 'declare_pin')
+
+
+def test_authority_bearing_is_every_resolve_action_and_the_five_tool_rows() -> None:
+    assert frozenset(
+        {('resolve_issue', str(action)) for action in RESOLVE_ACTIONS}
+        | {(tool, None) for tool in _TOOL_LEVEL_ROWS}
+    ) == AUTHORITY_BEARING
+
+
+_IDENTITY_REQUIRED_TAIL = (
+    ' is an authority-bearing escalation act, and this connection sent no '
+    'X-Escalation-Identity header. Add the header to the escalation server\'s entry '
+    'in the MCP configuration this session was launched with (the project\'s '
+    '.mcp.json, or the file passed to --mcp-config): '
+    '"headers": {"X-Escalation-Identity": "<your identity>"}'
+)
+
+
+class TestIdentityRequiredRefusal:
+    """Row 18a: an UNIDENTIFIED authority-bearing call gets a self-explaining identity refusal."""
+
+    @pytest.mark.parametrize(('tool', 'action'), sorted(AUTHORITY_BEARING, key=repr))
+    def test_every_authority_bearing_row_is_refused_for_an_unidentified_caller(
+        self, tool: str, action: str | None,
+    ) -> None:
+        refusal = identity_required_refusal(
+            _caller_defaulting_unidentified(channel=CallerChannel.UNIDENTIFIED),
+            tool=tool, action=action, level=1,
+        )
+        assert isinstance(refusal, IdentityRequired)
+        assert (refusal.tool, refusal.action, refusal.level) == (tool, action, 1)
+        assert refusal.code == IDENTITY_REQUIRED_CODE == 'identity_required'
+        message = refusal.message()
+        for part in (
+            IDENTITY_HEADER, tool, f'action={action!r}', f'level={1!r}', '.mcp.json',
+            '--mcp-config', '"headers"',
+        ):
+            assert part in message, (part, message)
+
+    def test_the_resolve_message_is_pinned_word_for_word(self) -> None:
+        refusal = IdentityRequired('resolve_issue', 'close_only', 0)
+        assert refusal.message() == (
+            "resolve_issue(action='close_only', level=0) is an authority-bearing escalation "
+            'act, and this connection sent no X-Escalation-Identity header. Add the header to '
+            "the escalation server's entry in the MCP configuration this session was launched "
+            "with (the project's .mcp.json, or the file passed to --mcp-config): "
+            '"headers": {"X-Escalation-Identity": "<your identity>"}'
+        )
+
+    def test_the_promote_message_is_pinned_word_for_word(self) -> None:
+        refusal = IdentityRequired('promote_to_l2', None, 2)
+        assert refusal.message() == 'promote_to_l2(action=None, level=2)' + _IDENTITY_REQUIRED_TAIL
+
+    @pytest.mark.parametrize(('tool', 'action'), [('escalate_blocker', None), ('get_escalation', None)])
+    def test_a_non_authority_bearing_tool_is_never_refused(self, tool: str, action: str | None) -> None:
+        assert identity_required_refusal(
+            _caller_defaulting_unidentified(channel=CallerChannel.UNIDENTIFIED),
+            tool=tool, action=action, level=1,
+        ) is None
+
+    def test_an_unknown_resolve_action_is_not_a_row(self) -> None:
+        assert identity_required_refusal(
+            _caller_defaulting_unidentified(channel=CallerChannel.UNIDENTIFIED),
+            tool='resolve_issue', action='bogus', level=1,
+        ) is None
+
+    @pytest.mark.parametrize(('tool', 'action'), sorted(AUTHORITY_BEARING, key=repr))
+    def test_an_in_process_caller_is_never_refused(self, tool: str, action: str | None) -> None:
+        assert identity_required_refusal(
+            _caller_defaulting_unidentified(channel=CallerChannel.IN_PROCESS),
+            tool=tool, action=action, level=1,
+        ) is None
+
+    @pytest.mark.parametrize(('tool', 'action'), sorted(AUTHORITY_BEARING, key=repr))
+    def test_an_identified_caller_is_never_refused(self, tool: str, action: str | None) -> None:
+        assert identity_required_refusal(
+            _caller_defaulting_unidentified('interactive'), tool=tool, action=action, level=1,
+        ) is None
+
+
+class TestResolveAttribution:
+    """D11: an identity names the resolver; a human identity keeps its own argument as detail."""
+
+    def test_no_identity_keeps_the_claimed_resolver(self) -> None:
+        assert resolve_attribution(_caller_defaulting_unidentified(), 'steward') == Attribution(
+            'steward', None,
+        )
+
+    def test_a_human_identity_keeps_a_differing_claim_as_detail(self) -> None:
+        caller = _caller_defaulting_unidentified('interactive')
+        assert resolve_attribution(caller, 'claude-team-7174-carry') == Attribution(
+            'interactive', 'claude-team-7174-carry',
+        )
+
+    @pytest.mark.parametrize('claimed', [None, 'interactive'])
+    def test_a_human_identity_with_no_differing_claim_has_no_detail(self, claimed: str | None) -> None:
+        caller = _caller_defaulting_unidentified('interactive')
+        assert resolve_attribution(caller, claimed) == Attribution('interactive', None)
+
+    def test_a_non_human_identity_overrides_the_claim_without_detail(self) -> None:
+        caller = _caller_defaulting_unidentified('claude-task-9-steward')
+        assert resolve_attribution(caller, 'x') == Attribution(
+            'claude-task-9-steward', None,
+        )

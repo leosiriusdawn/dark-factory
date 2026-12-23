@@ -37,8 +37,8 @@ pytestmark = pytest.mark.medium
 
 # The capability header names no test module may spell as a literal (C6): they
 # have one home, escalation/src/escalation/models.py. These are the exact
-# title-case wire spellings only. The lower-case keys read_caller_headers looks
-# up (fastmcp's get_http_headers folds names) still appear as literals in the
+# title-case wire spellings only. The lower-case keys parse_caller_identity
+# looks up (fastmcp's get_http_headers folds names) still appear as literals in the
 # monkeypatched get_http_headers dicts of test_server.py and
 # test_level_forbidden_audit.py; S2's repo-wide C6 scan (task 9760 lineage)
 # owns those. A rename of either constant still fails them, so they cannot
@@ -52,7 +52,7 @@ _CAPABILITY_HEADER_NAMES = frozenset({LEVELS_HEADER, IDENTITY_HEADER})
 # deployed MCP configs and archived ``resolved_by`` values spell them, so a
 # rename must fail loudly there rather than follow the constant. Any other
 # module reads the names from ``escalation.models``.
-_EXEMPT_MODULES = frozenset({'test_caller_headers.py'})
+_EXEMPT_MODULES = frozenset({'test_caller_identity.py'})
 
 # ---------------------------------------------------------------------------
 # Pure seam: capability_headers
@@ -116,9 +116,10 @@ class TestCapabilityHeaders:
         gate is ``is not None``, so a "tidy-up" to ``if levels:`` would silently
         collapse ``''`` (send an empty header) into ``None`` (send nothing).
         Those are different requests on the wire and the server distinguishes
-        them — ``server.py::stamp_triage`` does ``if identity is not None``, so
-        an empty identity header stamps ``triaged_by == ''`` while an omitted
-        one leaves the tool arg intact.
+        them on the levels header: an empty one is malformed
+        (``bad_capability_header``) while an omitted one is no restriction.
+        Since S2 ε an empty identity header counts as none
+        (``escalation.models.parse_caller_identity``).
         """
         assert capability_headers(**kwargs) == expected
 
@@ -152,8 +153,8 @@ class TestHeaderReachesServer:
     so identity forwarding is observable here without entangling the level
     gate. Its ``triaged_by`` attribution makes the contract a visible PRODUCT
     OUTCOME rather than a claim about a mock's call args:
-    ``server.py::stamp_triage`` reads the identity through ``read_caller_headers`` and
-    overrides *triaged_by* only ``if identity is not None``.
+    ``server.py::stamp_triage`` reads the identity through ``parse_caller_identity`` and
+    overrides *triaged_by* only when an identity is asserted.
     """
 
     @pytest.fixture
@@ -219,11 +220,13 @@ class TestHeaderReachesServer:
     ) -> None:
         """``identity=None`` sends NO header — never an empty one.
 
-        The load-bearing assertion of this module. ``stamp_triage`` overrides
-        *triaged_by* ``if identity is not None``, so a helper that sent ``''``
-        instead of omitting the header would stamp ``triaged_by == ''`` here.
-        That makes "omitted entirely, never an empty string" directly OBSERVABLE
-        end-to-end instead of mock-asserted.
+        Since S2 ε an empty identity header also counts as none
+        (``escalation.models.parse_caller_identity``), so this test no longer
+        tells an omitted identity header from an empty one: the tool arg
+        survives either way. The omission stays observable end to end on the
+        levels header, where an empty value is malformed
+        (``bad_capability_header``). The assertions stay: an omitted identity
+        header must leave *triaged_by* to the tool arg.
         """
         base_url, queue, seed = seeded
         esc = seed('probe-4345-omitted')
@@ -411,5 +414,5 @@ def test_no_module_spells_a_title_case_capability_header_name() -> None:
         f'{sites}.\n'
         'Import LEVELS_HEADER / IDENTITY_HEADER from escalation.models instead. '
         'The one independent pin of the wire values lives in '
-        'test_caller_headers.py (the _EXEMPT_MODULES entry).'
+        'test_caller_identity.py (the _EXEMPT_MODULES entry).'
     )

@@ -15,7 +15,9 @@ Seven boundary scenarios, each mapped to its asserting test class:
   1. Deny an out-of-set resolve on an L2 record            -> TestLevelForbidden
   2. Deny an out-of-set park on an L2 record                -> TestLevelForbidden
   3. Allowed L1 resolve + X-Escalation-Identity override    -> TestIdentityOverride
-  4. promote_to_l2 is never gated by X-Escalation-Levels    -> TestIdentityOverride
+  4. promote_to_l2 refuses a levels-only connection whose
+     ceiling lacks level 2 (S2 PRD row 18, superseding the
+     2041 "never gated by levels" contrast)                 -> TestIdentityOverride
   5. Header-less (human) connection keeps FULL L2 authority
      (resume / park / close_only all succeed; resolved_by
      comes from the tool arg, not a server override)        -> TestHumanUnrestrictedFullAuthority
@@ -29,7 +31,7 @@ plans/review-all-s3-escalation-server-and-queue-boundary-prd.md §κ): the
 mapping ``escalation.authority.watcher_connection_headers()`` returns -- the
 exact title-case headers the harness puts in the supervised watcher's
 mcp_config -- is sent verbatim to this running server, which reads it through
-``escalation.models.read_caller_headers`` after fastmcp lower-cases the names
+``escalation.models.parse_caller_identity`` after fastmcp lower-cases the names
 -> TestWatcherConnectionHeaders. Every other call here that impersonates the
 watcher sends the same mapping, so this module imports nothing from
 orchestrator.
@@ -151,8 +153,8 @@ async def _resolve_over_http(base_url: str, **kwargs: Any) -> dict[str, Any]:
 
 
 async def _promote_over_http(base_url: str, **kwargs: Any) -> dict[str, Any]:
-    """``promote_to_l2`` over real HTTP — used to prove it is never gated by
-    X-Escalation-Levels (it is intentionally left ungated)."""
+    """``promote_to_l2`` over real HTTP — used to prove a levels-only connection
+    whose ceiling lacks level 2 may not mint an L2 (S2 PRD row 18)."""
     return await escalation_http_call(base_url, 'promote_to_l2', **kwargs)
 
 
@@ -279,16 +281,17 @@ class TestLevelForbidden:
 
 # ---------------------------------------------------------------------------
 # TestIdentityOverride: X-Escalation-Identity overrides resolved_by on an
-# allowed resolve; promote_to_l2 stays ungated by X-Escalation-Levels.
+# allowed resolve; a levels-only '0,1' promote_to_l2 is level_forbidden
+# (S2 PRD row 18).
 # ---------------------------------------------------------------------------
 
 
 class TestIdentityOverride:
-    """X-Escalation-Identity wins over the resolved_by tool arg; promote_to_l2
-    is never gated by X-Escalation-Levels (contrast)."""
+    """X-Escalation-Identity wins over the resolved_by tool arg; a levels-only
+    '0,1' promote_to_l2 is level_forbidden (S2 PRD row 18)."""
 
     @pytest.mark.asyncio
-    async def test_identity_override_and_promote_ungated_contrast(
+    async def test_identity_override_and_levels_only_promote_refused(
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
         base_url, queue = http_server
@@ -310,7 +313,10 @@ class TestIdentityOverride:
             f'Expected the header identity to win over the tool arg, got: {reread.resolved_by!r}'
         )
 
-        # (b) Contrast: promote_to_l2 is never gated by X-Escalation-Levels.
+        # (b) A levels-only '0,1' promote is refused and mints no L2: PRD
+        # plans/review-all-s2-typed-escalation-record-facts-prd.md row 18 and
+        # lead ruling S2/OQ-9 (as amended) supersede the 2041 contrast that
+        # promote_to_l2 is never gated by X-Escalation-Levels.
         m1 = _seed(queue, level=1, task_id='task-promote-m1')
         m2 = _seed(queue, level=1, task_id='task-promote-m2')
         result_b = await _promote_over_http(
@@ -319,8 +325,11 @@ class TestIdentityOverride:
             member_ids=[m1.id, m2.id], root_cause='rc-α', evidence='e',
             options=['A', 'B'], summary='cluster',
         )
-        assert result_b.get('status') in {'created', 'updated'}, (
-            f"Expected status in {{'created','updated'}}, got: {result_b}"
+        assert result_b.get('code') == 'level_forbidden', (
+            f"Expected code='level_forbidden', got: {result_b}"
+        )
+        assert queue.find_pending_l2_by_root_cause('rc-α') is None, (
+            'a refused promote must mint no L2'
         )
 
 
@@ -461,6 +470,13 @@ class TestHumanUnrestrictedFullAuthority:
         assert reread_c.status == 'dismissed', f'Expected dismissed, got: {reread_c.status}'
         assert reread_c.resolved_by == 'escalation-watcher', (
             f'Expected tool-arg resolved_by (no Identity header), got: {reread_c.resolved_by!r}'
+        )
+
+        # S2 ε (row 18a): each header-less success keeps its authority but is
+        # warned until ο refuses it.
+        assert all('identity_warning' in result for result in (result_a, result_b, result_c)), (
+            f'Expected identity_warning on every header-less success, got: '
+            f'{[sorted(result) for result in (result_a, result_b, result_c)]}'
         )
 
 

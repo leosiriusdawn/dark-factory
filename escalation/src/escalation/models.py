@@ -163,7 +163,17 @@ import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, TypeGuard, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    NotRequired,
+    Protocol,
+    TypedDict,
+    TypeGuard,
+    TypeVar,
+)
 
 from shared import escalation_layout
 
@@ -729,32 +739,101 @@ def is_harness_sentinel_role(agent_role: str | None) -> bool:
 # plans/review-all-s3-escalation-server-and-queue-boundary-prd.md, C6): the
 # connection-capability header names the harness sends and the server reads,
 # and the identity the watcher connects as.  Every client and the server read
-# these constants, so a rename cannot split them.
+# these constants, so a rename cannot split them.  parse_caller_identity below
+# is the one parse of the headers off a request (S2 PRD ε, C6).
 LEVELS_HEADER: str = 'X-Escalation-Levels'
 IDENTITY_HEADER: str = 'X-Escalation-Identity'
 WATCHER_AUTO_IDENTITY: str = 'orchestrator-escalation-watcher-auto'
 
 
-@dataclass(frozen=True)
-class CallerHeaders:
-    """The raw capability header values of one request (``None`` = absent)."""
+class CallerChannel(StrEnum):
+    """How a call reached the escalation server (S2 PRD ε, C6).
 
-    levels_raw: str | None
-    identity: str | None
-
-
-def read_caller_headers(headers: Mapping[str, str]) -> CallerHeaders:
-    """The only reader of the capability headers off a request's headers.
-
-    Values come back verbatim: levels unparsed, and ``''`` distinct from an
-    absent header.
+    IDENTIFIED: an HTTP request carrying an identity header. UNIDENTIFIED: an
+    HTTP request without one. IN_PROCESS: no request at all (``tool.fn()``,
+    stdio, an in-process filer).
     """
-    # fastmcp's get_http_headers lower-cases header names, so look up the
-    # lower-cased forms.
-    return CallerHeaders(
-        levels_raw=headers.get(LEVELS_HEADER.lower()),
-        identity=headers.get(IDENTITY_HEADER.lower()),
+
+    IDENTIFIED = 'identified'
+    UNIDENTIFIED = 'unidentified'
+    IN_PROCESS = 'in_process'
+
+
+@dataclass(frozen=True)
+class CallerIdentity:
+    """One call's parsed capability headers and the channel it arrived on.
+
+    *identity* is the asserted identity header (None when absent or blank).
+    *levels* is the levels restriction, None when no levels header was sent.
+    The ceiling the two give together is ``authority.effective_levels``.
+    """
+
+    identity: str | None
+    levels: frozenset[int] | None
+    channel: CallerChannel
+
+
+class BadCapabilityHeader(ValueError):
+    """A capability header is present but unparseable; every reading tool refuses it."""
+
+    code: ClassVar[str] = 'bad_capability_header'
+
+    def __init__(self, header: str, value: str) -> None:
+        self.header = header
+        self.value = value
+        super().__init__(
+            f'unparseable {header} header {value!r}; '
+            'expected comma-separated non-negative ints'
+        )
+
+
+def _asserted_identity(headers: Mapping[str, str]) -> str | None:
+    """The one identity-header rule: absent, empty or blank is no identity."""
+    # fastmcp's get_http_headers lower-cases header names.
+    raw = headers.get(IDENTITY_HEADER.lower())
+    if raw is None or not raw.strip():
+        return None
+    return raw
+
+
+def _asserted_levels(headers: Mapping[str, str]) -> frozenset[int] | None:
+    """The levels header as a set of ints, None when absent.
+
+    Whitespace around each token is tolerated (``"0, 1"``). Fail-closed: an
+    empty value, an empty token (``"0,,1"``) or a token that is not a
+    non-negative integer (``"-1"``, ``"1.0"``) raises BadCapabilityHeader, so a
+    malformed restriction is never read as no restriction.
+    """
+    raw = headers.get(LEVELS_HEADER.lower())
+    if raw is None:
+        return None
+    tokens = [token.strip() for token in raw.split(',')]
+    if any(not token or not token.isdigit() for token in tokens):
+        raise BadCapabilityHeader(LEVELS_HEADER, raw)
+    return frozenset(int(token) for token in tokens)
+
+
+def caller_channel(headers: Mapping[str, str], *, in_request: bool) -> CallerChannel:
+    """The channel of a call; never raises, so a filing is never refused for a header."""
+    if not in_request:
+        return CallerChannel.IN_PROCESS
+    if _asserted_identity(headers) is None:
+        return CallerChannel.UNIDENTIFIED
+    return CallerChannel.IDENTIFIED
+
+
+def parse_caller_identity(headers: Mapping[str, str], *, in_request: bool) -> CallerIdentity:
+    """The one parse of a call's capability headers; raises BadCapabilityHeader."""
+    return CallerIdentity(
+        identity=_asserted_identity(headers),
+        levels=_asserted_levels(headers),
+        channel=caller_channel(headers, in_request=in_request),
     )
+
+
+def parse_caller_channel(raw: object, *, field_name: str, record_id: str | None = None) -> CallerChannel:
+    """*raw* as a CallerChannel member, else UnknownEscalationValue naming *field_name*."""
+    return _parse(CallerChannel, field_name, raw, record_id)
 
 # All valid severity values accepted by the MCP tools (escalate_blocker /
 # escalate_info).  Used to validate caller input and return a clear error
@@ -816,6 +895,12 @@ def max_severity(a: str, b: str) -> str:
 # downgrades an agent-filed critical/urgent to 'blocking'.
 _AGENT_FILABLE: dict[int, Literal[0, 1]] = {0: 0, 1: 1}
 AGENT_FILABLE_LEVELS: frozenset[int] = frozenset(_AGENT_FILABLE)
+
+# The level a promotion mints: ``escalation/src/escalation/filing.py::FilingPolicy.promoted_l2``
+# files at it, ``escalation/src/escalation/ladder_gates.py::promote_identity`` asks a ceiling
+# for it, and ``escalation/src/escalation/server.py::promote_to_l2`` names it in its identity
+# warning, so all three state one level.
+PROMOTED_LEVEL: Literal[2] = 2
 
 
 def parse_filable_level(level: object) -> Literal[0, 1] | None:
@@ -1453,6 +1538,13 @@ class Escalation:
     # EscalationQueue.resolve on a dismissing close; never inherited by cascade
     # members. Zero migration via the from_dict filter.
     duplicate_of: str | None = None
+    # The caller channels (S2 PRD ε, C6). Zero migration via the from_dict filter.
+    # How the filing reached the server; written by the filing door.
+    filed_via: CallerChannel | None = None
+    # How the resolving call reached the server; stamped at resolve, park and promote.
+    resolved_via: CallerChannel | None = None
+    # A human identity's own resolved_by argument, kept beside the identity (D11).
+    resolver_detail: str | None = None
 
     def __post_init__(self) -> None:
         # The closed fields are parsed here, so a record holding a value
@@ -1466,6 +1558,12 @@ class Escalation:
             self.filing_site = parse_filing_site(self.filing_site, record_id=self.id)
         if self.original_severity is not None:
             self.original_severity = parse_original_severity(self.original_severity, record_id=self.id)
+        if self.filed_via is not None:
+            self.filed_via = parse_caller_channel(self.filed_via, field_name='filed_via', record_id=self.id)
+        if self.resolved_via is not None:
+            self.resolved_via = parse_caller_channel(
+                self.resolved_via, field_name='resolved_via', record_id=self.id,
+            )
         # An unregistered category rehydrates verbatim (task 5257): registration
         # is enforced at queue submit, never on rehydration.
         with contextlib.suppress(ValueError):

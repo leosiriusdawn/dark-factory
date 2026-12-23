@@ -883,7 +883,7 @@ class TestComparabilityIsDecidedFromBothSides:
 class TestSelfResolvedBucket:
     """The bucket task 5361 made necessary.
 
-    `escalation/src/escalation/classify.py::_HUMAN_RESOLVERS` contains
+    `escalation/src/escalation/authority.py::HUMAN_IDENTITIES` contains
     `escalation-watcher`, so a watcher that stamps a proposal and then closes
     the record itself is read back in the SAME tier as a Leo ruling. Without
     this bucket the session inflates its own class toward its own adoption
