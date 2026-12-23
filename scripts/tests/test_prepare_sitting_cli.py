@@ -20,6 +20,7 @@ from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import ledger as ledger_mod
 from sitting import preparation as prep_mod
 from sitting import prepare_sitting as mod
+from sitting.gates import MemberOutcome, evaluate_carveout
 from sitting.inventory import (
     AUDIT_KIND,
     ItemKey,
@@ -884,6 +885,37 @@ class TestHandoverPerProject:
 
         assert exited.value.code == 2
         assert f'--handover takes PROJECT=PATH, got {str(elsewhere)!r}' in capsys.readouterr().err
+
+
+def _facts_for(env: Env, esc_id: str):
+    sources = _sources(env, [env.df])
+    item = next(i for i in sources.inventory.items if i.escalation_id == esc_id)
+    return mod.gather_facts(item, sources, None)
+
+
+class TestMemberChainReadsDuplicateOf:
+    """B10: the member chain is classified from duplicate_of, read through the member's cascade parent."""
+
+    def test_a_member_closed_by_a_dismissed_duplicates_cascade_is_a_dedup_survivor(self, env):
+        _esc(env.queue, id='esc-800-1', members=['esc-800-0'])
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-800-0', level=1, status='dismissed',
+             cascade_parent_id='esc-800-2', resolution='folded into esc-800-1')
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-800-2', status='dismissed',
+             duplicate_of='esc-800-1', resolution='duplicate')
+
+        facts = _facts_for(env, 'esc-800-1')
+
+        assert facts.members == (MemberOutcome('esc-800-0', 'dismissed', 'dedup_survivor'),)
+        assert 'sideways_check_ran' in evaluate_carveout(facts, recommend_only=True).missed_gates
+
+    def test_marker_text_without_the_field_is_a_ruled_member(self, env):
+        _esc(env.queue, id='esc-810-1', members=['esc-810-0'])
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-810-0', level=1, status='dismissed',
+             resolution='DUPLICATE of esc-810-1 (survivor, stays open)')
+
+        facts = _facts_for(env, 'esc-810-1')
+
+        assert facts.members == (MemberOutcome('esc-810-0', 'dismissed', 'ruled'),)
 
 
 class TestMachineOutputs:
