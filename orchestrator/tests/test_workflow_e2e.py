@@ -947,16 +947,17 @@ class TestFailedInvocationsAreRecorded:
     async def test_a_refused_debugger_is_recorded_on_the_backend_it_ran_on(
         self, config, git_ops, task_assignment, monkeypatch
     ):
+        # Not the default, so the record must come from the backend _invoke resolved.
+        backend = 'zcode'
         stub = _RefusedDebuggerStub()
         assert isinstance(
-            classify_invocation(stub.refusal, strict_confirm=True, backend='zcode'),
+            classify_invocation(stub.refusal, strict_confirm=True, backend=backend),
             Failure,
         ), (
             'the refusal must be a non-cap Failure: a cap is waited out, never '
             'returned (task 14766), so only a non-cap refusal reaches failed_invocations'
         )
-        # Not the default, so the record must come from the backend _invoke resolved.
-        monkeypatch.setattr(config.backends, 'debugger', 'zcode')
+        monkeypatch.setattr(config.backends, 'debugger', backend)
         workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
         monkeypatch.setattr(
@@ -968,7 +969,7 @@ class TestFailedInvocationsAreRecorded:
         failures = workflow.metrics.failed_invocations
         assert failures
         assert [f.role for f in failures] == ['debugger'] * stub.calls.count('debugger')
-        assert all(f.backend == 'zcode' for f in failures)
+        assert all(f.backend == backend for f in failures)
         assert all(f.result is stub.refusal for f in failures)
 
     async def test_a_run_without_failures_records_none(
