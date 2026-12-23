@@ -1,0 +1,388 @@
+// The Burndown tab and the chart primitives, rendered in a jsdom window
+// (dom_harness.mjs): which series each burndown chart and spark draws, over
+// which labels, from which served Datum. Every expected value comes from the
+// public globals (DF_CHARTS, DF_BURNDOWN_BANDS, DF_SPARK_PATH, DF_TASK_VOCAB,
+// DF_SHELL) over the seeded DF_DATA, usually by mounting the same DF_CHARTS
+// component directly on the props a correct call site would pass; never from
+// script text.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  click,
+  group,
+  openPage,
+  openTab,
+  openWindow,
+  panelTitled,
+  statTile,
+} from './_render_helpers.mjs';
+import { seedDashboardData } from './dom_harness.mjs';
+import {
+  burndownBlock,
+  burndownProjectBlock,
+  orchestratorRow,
+  projectRow,
+  receiptsFor,
+  taskCensus,
+  taskRow,
+  tasksSnapshotEntry,
+} from './wire_fixtures.mjs';
+
+// ── Readers ──
+
+// Each drawn path's geometry and paint, in document order.
+function pathMarks(root) {
+  return [...root.querySelectorAll('svg path')].map(path => ({
+    d: path.getAttribute('d'),
+    fill: path.getAttribute('fill'),
+    stroke: path.getAttribute('stroke'),
+  }));
+}
+
+function viewBoxHeight(svg) {
+  return Number(svg.getAttribute('viewBox').split(' ')[3]);
+}
+
+// The innermost element under `container` whose text starts with `prefix`:
+// a caption, not the wrapper that happens to begin with it.
+function captionNode(container, prefix) {
+  const starts = element => element.textContent.startsWith(prefix);
+  const found = [...container.querySelectorAll('*')].filter(
+    element => starts(element) && ![...element.children].some(starts),
+  );
+  assert.equal(found.length, 1, `expected exactly one element captioned "${prefix}…", found ${found.length}`);
+  return found[0];
+}
+
+// The first svg after the `prefix` caption, in document order; with
+// `withTicks`, the first one carrying y-tick labels (a chart, not a spark).
+function svgAfter(container, prefix, { withTicks = false } = {}) {
+  const caption = captionNode(container, prefix);
+  const svg = [...container.querySelectorAll('svg')].find(
+    candidate =>
+      caption.compareDocumentPosition(candidate) & caption.ownerDocument.defaultView.Node.DOCUMENT_POSITION_FOLLOWING &&
+      (!withTicks || candidate.querySelector('text[text-anchor="end"]')),
+  );
+  assert.ok(svg, `nothing is drawn after the "${prefix}" caption`);
+  return svg;
+}
+
+// The paths a DF_CHARTS component draws mounted directly on `props`.
+function referenceMarks(harness, name, props) {
+  const marks = pathMarks(harness.mount(harness.window.DF_CHARTS[name], props).container);
+  assert.ok(marks.length > 0, `a reference ${name} drew nothing, so a match would prove nothing`);
+  return marks;
+}
+
+// ── The Burndown tab ──
+
+const P = 'p';
+const BURN_PROPS = { projectFilter: [], displayWindow: '24h' };
+const VERDICT = { alarm: false, cap: 4, peak: 6, breachCount: 0 };
+
+// The aggregate and the project differ in sample count and in every value,
+// and each member has its own slope and curvature, so a chart handed another
+// block's labels or values, another member's series, or one velocity in place
+// of another draws different paths. (A Sparkline scales each series to its own
+// extent, so members that differed only in slope would draw alike.)
+const AGGREGATE_SAMPLES = 5;
+const PROJECT_SAMPLES = 3;
+const AGGREGATE_SERIES = (member, sample) => (member + 1) * (sample + 1) + member * sample * sample;
+const PROJECT_SERIES = (member, sample) => AGGREGATE_SERIES(member, sample) + 50;
+
+// `aggregate` and `project` rewrite the built blocks.
+function burnSeed(window, { aggregate = block => block, project = block => block } = {}) {
+  const vocab = window.DF_TASK_VOCAB;
+  return {
+    PROJECTS: [projectRow(P)],
+    BURNDOWN: aggregate(burndownBlock(vocab, AGGREGATE_SAMPLES, { ...VERDICT, projects: [] }, { series: AGGREGATE_SERIES })),
+    BURNDOWN_BY_PROJECT: {
+      [P]: project(burndownProjectBlock(vocab, PROJECT_SAMPLES, AGGREGATE_SAMPLES, VERDICT, { series: PROJECT_SERIES })),
+    },
+    __receipt: receiptsFor(window.DF_DATA_LOADER, ['BURNDOWN', 'PROJECTS']),
+  };
+}
+
+function mountBurnTab(harness, seed = burnSeed(harness.window)) {
+  seedDashboardData(harness.window, seed);
+  return harness.mount(harness.window.DF_TABS.BurnTab, BURN_PROPS).container;
+}
+
+function showPerProject(window, container) {
+  const button = [...container.querySelectorAll('.seg button')].find(b => b.textContent === 'Per project');
+  assert.ok(button, 'BurnTab rendered no Per project view switch');
+  click(window, button);
+}
+
+// The project's own labels are the union's newest PROJECT_SAMPLES, stated from
+// the seed rather than through projectBurndownBlock, the decoder under test.
+const ownLabels = window => window.DF_DATA.BURNDOWN.labels.slice(AGGREGATE_SAMPLES - PROJECT_SAMPLES);
+
+function smoothSecsFor(window, displayWindow = BURN_PROPS.displayWindow) {
+  const { defaultSmoothingForWindow, smoothingLabelToSeconds } = window.DF_CHARTS;
+  return smoothingLabelToSeconds(defaultSmoothingForWindow(displayWindow));
+}
+
+function statusMixSvg(container) {
+  const panels = [...container.querySelectorAll('.panel')].filter(panel =>
+    panel.querySelector(':scope > .panel-head > .title')?.textContent.startsWith('Status mix'),
+  );
+  assert.equal(panels.length, 1, 'expected exactly one Status mix panel in the rendered view');
+  const svg = panels[0].querySelector('svg');
+  assert.ok(svg, 'the Status mix panel drew no chart');
+  return svg;
+}
+
+const BURN_VIEWS = [
+  {
+    view: 'aggregate',
+    show() {},
+    block: window => window.DF_DATA.BURNDOWN,
+    labels: window => window.DF_DATA.BURNDOWN.labels,
+  },
+  {
+    view: 'per-project',
+    show: showPerProject,
+    block: window => window.DF_DATA.BURNDOWN_BY_PROJECT[P],
+    labels: ownLabels,
+  },
+];
+
+for (const { view, show, block, labels } of BURN_VIEWS) {
+  test(`tabs.jsx::BurnTab ${view} Status mix draws its own block's cumulative bands over its own labels`, t => {
+    const harness = openWindow(t);
+    const container = mountBurnTab(harness);
+    show(harness.window, container);
+    const svg = statusMixSvg(container);
+
+    const { DF_CHARTS, DF_BURNDOWN_BANDS, DF_SHELL } = harness.window;
+    const expected = referenceMarks(harness, 'StackedAreaChart', {
+      labels: labels(harness.window),
+      stacks: DF_BURNDOWN_BANDS.burndownStacks(block(harness.window), DF_CHARTS.PALETTE),
+      height: viewBoxHeight(svg),
+      countAxis: true,
+      formatX: DF_SHELL.fmtDateTime,
+    });
+    assert.deepEqual(
+      pathMarks(svg),
+      expected,
+      `the ${view} Status mix must draw burndownStacks of its own block, raw, over its own ${labels(harness.window).length} labels`,
+    );
+  });
+}
+
+const BURN_TILES = ['Net velocity', 'Completed (window)', 'Pending', 'Forecast clear'];
+
+function tileSpark(container, label) {
+  return statTile(container, label).querySelector('.spark');
+}
+
+test('tabs.jsx::BurnTab aggregate tiles each spark their own series: velocity derived, the rest cumulative', t => {
+  const harness = openWindow(t);
+  const container = mountBurnTab(harness);
+  const { PALETTE, deriveVelocitySeries } = harness.window.DF_CHARTS;
+  const b = harness.window.DF_DATA.BURNDOWN;
+
+  const tileGrid = container.querySelector('.grid.cols-4');
+  assert.deepEqual(
+    [...tileGrid.querySelectorAll('.kpi .lbl')].map(lbl => lbl.firstChild.textContent).sort(),
+    [...BURN_TILES].sort(),
+  );
+
+  const velocity = deriveVelocitySeries(b.done, b.labels, smoothSecsFor(harness.window));
+  const expected = {
+    'Net velocity': referenceMarks(harness, 'Sparkline', { values: velocity, color: PALETTE.ok }),
+    'Completed (window)': referenceMarks(harness, 'Sparkline', { values: b.done, color: PALETTE.ok }),
+    Pending: referenceMarks(harness, 'Sparkline', { values: b.pending, color: PALETTE.warn }),
+    'Forecast clear': referenceMarks(harness, 'Sparkline', { values: b.pending, color: PALETTE.ok }),
+  };
+  assert.notDeepEqual(expected['Net velocity'], expected['Completed (window)'], 'the fixture cannot tell velocity from the cumulative series');
+  for (const label of BURN_TILES) {
+    assert.deepEqual(pathMarks(tileSpark(container, label)), expected[label], `the ${label} tile sparks the wrong series`);
+  }
+});
+
+test("tabs.jsx::BurnTab per-project Velocity panel sparks the derived velocity of the project's own done and pending", t => {
+  const harness = openWindow(t);
+  const container = mountBurnTab(harness);
+  showPerProject(harness.window, container);
+  const { PALETTE, deriveVelocitySeries } = harness.window.DF_CHARTS;
+  const pb = harness.window.DF_DATA.BURNDOWN_BY_PROJECT[P];
+  const smoothSecs = smoothSecsFor(harness.window);
+
+  const completion = referenceMarks(harness, 'Sparkline', {
+    values: deriveVelocitySeries(pb.done, ownLabels(harness.window), smoothSecs),
+    color: PALETTE.ok,
+  });
+  const backlog = referenceMarks(harness, 'Sparkline', {
+    values: deriveVelocitySeries(pb.pending, ownLabels(harness.window), smoothSecs),
+    color: PALETTE.warn,
+  });
+  assert.notDeepEqual(completion.map(mark => mark.d), backlog.map(mark => mark.d), 'the fixture cannot tell done velocity from pending velocity');
+
+  const panel = panelTitled(group(container, P), 'Velocity');
+  assert.deepEqual(pathMarks(svgAfter(panel, 'Completion trend')), completion);
+  assert.deepEqual(pathMarks(svgAfter(panel, 'Backlog change rate')), backlog);
+});
+
+const R_AGG = 'aggregate carried forward from the last sample';
+const R_FC = 'forecast carried forward from the last sample';
+const R_P = 'project carried forward from the last sample';
+
+function staleSeed(window) {
+  return burnSeed(window, {
+    aggregate: b => ({
+      ...b,
+      latest: { ...b.latest, state: 'stale', reason: R_AGG },
+      forecast: { ...b.forecast, state: 'stale', reason: R_FC },
+    }),
+    project: pb => ({ ...pb, latest: { ...pb.latest, state: 'stale', reason: R_P } }),
+  });
+}
+
+test('tabs.jsx::BurnTab aggregate tiles and summary cells read the served latest and forecast Datums', t => {
+  const harness = openWindow(t);
+  const container = mountBurnTab(harness, staleSeed(harness.window));
+
+  for (const label of ['Net velocity', 'Completed (window)', 'Pending']) {
+    assert.equal(statTile(container, label).querySelector('.val').title, R_AGG, `the ${label} tile must carry the served latest Datum's reason`);
+  }
+  assert.equal(statTile(container, 'Forecast clear').querySelector('.val').title, R_FC);
+
+  const table = panelTitled(container, 'Per project · summary').querySelector('table');
+  const headers = [...table.querySelectorAll('thead th')].map(th => th.textContent);
+  const row = [...table.querySelectorAll('tbody tr')].find(tr => tr.querySelector('td')?.textContent === P);
+  assert.ok(row, `the summary table has no row for ${P}`);
+  for (const column of ['Completed', 'Running', 'Blocked', 'Pending', 'Held']) {
+    const cell = row.querySelectorAll('td')[headers.indexOf(column)];
+    assert.ok(cell, `the summary table has no ${column} column`);
+    assert.equal(cell.firstElementChild?.title, R_P, `the ${P} ${column} cell must read the project's served latest Datum`);
+  }
+});
+
+test("tabs.jsx::BurnTab per-project pips and Velocity readings read the project's served latest Datum", t => {
+  const harness = openWindow(t);
+  const container = mountBurnTab(harness, staleSeed(harness.window));
+  showPerProject(harness.window, container);
+  const projectGroup = group(container, P);
+
+  const pips = [...projectGroup.querySelectorAll('.proj-head .pip')];
+  assert.ok(pips.length >= 4, `the ${P} group summary draws ${pips.length} pips`);
+  for (const pip of pips) {
+    assert.equal(pip.title, R_P, `the pip "${pip.textContent}" must read the project's served latest Datum`);
+  }
+  const readings = [...panelTitled(projectGroup, 'Velocity').querySelectorAll('.mono > span')];
+  assert.equal(readings.length, 2, 'the Velocity panel draws a velocity and a pending reading');
+  for (const reading of readings) {
+    assert.equal(reading.title, R_P, `the Velocity reading "${reading.textContent}" must read the project's served latest Datum`);
+  }
+});
+
+test('tabs.jsx::BurnTab renders a burndown block with no latest Datum as a hole saying so', t => {
+  const harness = openWindow(t);
+  const container = mountBurnTab(harness, burnSeed(harness.window, { aggregate: ({ latest: _latest, ...b }) => b }));
+
+  const val = statTile(container, 'Net velocity').querySelector('.val');
+  assert.equal(val.firstChild.textContent, harness.window.DF_DATUM.EM_DASH);
+  assert.equal(val.title, 'the burndown payload has no latest Datum');
+});
+
+for (const [shape, forecast] of [
+  ['a range', { forecast_low: 1, forecast_high: 2 }],
+  ['agreeing ends', { forecast_low: 3, forecast_high: 3 }],
+]) {
+  test(`tabs.jsx::BurnTab Forecast clear tile reads the served forecast as forecastText gives it, for ${shape}`, t => {
+    const harness = openWindow(t);
+    const container = mountBurnTab(harness, burnSeed(harness.window, {
+      aggregate: b => ({ ...b, forecast: { ...b.forecast, value: forecast } }),
+    }));
+
+    const tile = statTile(container, 'Forecast clear');
+    assert.equal(tile.querySelector('.val').textContent, harness.window.DF_BURNDOWN_BANDS.forecastText(forecast));
+    const hint = tile.querySelector('.lbl').textContent;
+    assert.ok(hint.includes('backlog drain') && hint.includes('not landings'), `the Forecast clear hint "${hint}" must say it is backlog drain, not landings`);
+  });
+}
+
+function smoothingChips(window, root) {
+  const { SMOOTHING_OPTIONS } = window.DF_CHARTS;
+  const groups = [...root.querySelectorAll('.chips')].filter(
+    chips => JSON.stringify([...chips.querySelectorAll('button')].map(b => b.textContent)) === JSON.stringify([...SMOOTHING_OPTIONS]),
+  );
+  assert.equal(groups.length, 1, 'expected exactly one smoothing chip group offering SMOOTHING_OPTIONS');
+  return groups[0];
+}
+
+function onChip(chips) {
+  const on = [...chips.querySelectorAll('button.on')];
+  assert.equal(on.length, 1, 'exactly one smoothing chip must be on');
+  return on[0].textContent;
+}
+
+function chooseWindow(page, win) {
+  const button = [...page.root.querySelectorAll('.toolbar .chips button')].find(chip => chip.textContent === win);
+  assert.ok(button, `the toolbar offers no "${win}" window chip`);
+  click(page.window, button);
+}
+
+test("app.jsx hands BurnTab the page's display window, which picks the default smoothing chip", t => {
+  const page = openPage(t, window => seedDashboardData(window, burnSeed(window)));
+  openTab(page, 'Burndown');
+  const { defaultSmoothingForWindow } = page.window.DF_CHARTS;
+  const { windowForTab, DEFAULT_WINDOW } = page.window.DF_WINDOW_CHIP;
+  const pageWindow = windowForTab('burn', DEFAULT_WINDOW);
+  const chosen = '90d';
+  assert.notEqual(defaultSmoothingForWindow(pageWindow), defaultSmoothingForWindow(chosen), 'the two windows share a default smoothing');
+  for (const win of [pageWindow, chosen]) {
+    assert.notEqual(defaultSmoothingForWindow(win), defaultSmoothingForWindow(undefined), `${win} smooths like no window at all`);
+  }
+
+  assert.equal(onChip(smoothingChips(page.window, page.root)), defaultSmoothingForWindow(pageWindow));
+  chooseWindow(page, chosen);
+  assert.equal(onChip(smoothingChips(page.window, page.root)), defaultSmoothingForWindow(chosen));
+  assert.deepEqual(page.consoleErrors, [], 'the page wrote to console.error');
+});
+
+test('tabs.jsx::BurnTab redraws the Net velocity spark at the smoothing chip the user picks', t => {
+  const harness = openWindow(t);
+  const container = mountBurnTab(harness);
+  const { PALETTE, deriveVelocitySeries, defaultSmoothingForWindow, smoothingLabelToSeconds } = harness.window.DF_CHARTS;
+  const b = harness.window.DF_DATA.BURNDOWN;
+  const picked = '1h';
+  assert.notEqual(picked, defaultSmoothingForWindow(BURN_PROPS.displayWindow), 'the picked chip is already the default');
+  const sparkAt = secs => referenceMarks(harness, 'Sparkline', { values: deriveVelocitySeries(b.done, b.labels, secs), color: PALETTE.ok });
+  const expected = sparkAt(smoothingLabelToSeconds(picked));
+  assert.notDeepEqual(expected, sparkAt(smoothSecsFor(harness.window)), 'the fixture smooths alike at both chips');
+
+  const chips = smoothingChips(harness.window, container);
+  click(harness.window, [...chips.querySelectorAll('button')].find(button => button.textContent === picked));
+
+  assert.equal(onChip(chips), picked);
+  assert.deepEqual(pathMarks(tileSpark(container, 'Net velocity')), expected);
+});
+
+const CLOSED_PER_DAY_CAPTION = 'Closed / day (any path: gates, recon and bulk closes included)';
+
+test("tabs.jsx::OrchTab Closed / day sparks the project's served completed_per_day", t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const vocab = window.DF_TASK_VOCAB;
+  const task = taskRow({ project: P, agent: 'impl' });
+  const completedPerDay = { labels: ['2026-10-12', '2026-10-13', '2026-10-14'], values: [2, 0, 5] };
+  seedDashboardData(window, {
+    ORCHESTRATORS: [orchestratorRow({ pid: 1, project: P, running: true })],
+    PROJECTS: [projectRow(P)],
+    TASKS_SNAPSHOT: { [P]: tasksSnapshotEntry([task], taskCensus({ [task.status]: 1 }, vocab)) },
+    BURNDOWN: burndownBlock(vocab, AGGREGATE_SAMPLES, { ...VERDICT, projects: [] }),
+    BURNDOWN_BY_PROJECT: {
+      [P]: burndownProjectBlock(vocab, PROJECT_SAMPLES, AGGREGATE_SAMPLES, VERDICT, { completedPerDay }),
+    },
+    __receipt: receiptsFor(window.DF_DATA_LOADER, ['ORCHESTRATORS', 'TASKS_SNAPSHOT', 'BURNDOWN']),
+  });
+  const { container } = harness.mount(window.DF_TABS.OrchTab, { projectFilter: [], search: '' });
+
+  assert.ok(!container.textContent.includes('Completed / day'), "OrchTab still captions its spark 'Completed / day'");
+  const expected = referenceMarks(harness, 'Sparkline', { values: [2, 0, 5], color: window.DF_CHARTS.PALETTE.accent });
+  assert.deepEqual(pathMarks(svgAfter(container, CLOSED_PER_DAY_CAPTION)), expected);
+});
