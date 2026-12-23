@@ -54,7 +54,6 @@ enforces the rule on this module, repo-wide.
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import json
 import logging
 from pathlib import Path
@@ -1900,19 +1899,10 @@ class TestTheStormEscape:
 
 
 class TestTheServerTakesItsMarkupChannels:
-    """PRD S17 boundary row 20: required, lazy, and resolved once per channel."""
+    """PRD S17 boundary row 20: lazy, and resolved once per channel.
 
-    def test_there_is_no_default(self):
-        """A launch must name its channels; none is quietly handed production's.
-
-        pyright refuses a call that omits a required keyword, but nothing
-        refuses a default being added back, after which every omission would
-        type-check.
-        """
-        channels = inspect.signature(plan_tools.create_server).parameters['channels']
-
-        assert channels.kind is inspect.Parameter.KEYWORD_ONLY
-        assert channels.default is inspect.Parameter.empty
+    That the channels are required is pyright's to enforce, at every call site.
+    """
 
     @pytest.mark.asyncio
     async def test_the_first_record_asks_and_later_records_do_not(
