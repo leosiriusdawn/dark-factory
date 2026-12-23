@@ -1,13 +1,11 @@
 /* esc_flow_diagram.jsx — lifecycle flow diagram (hand-rolled mini-Sankey) for
  * the escalation-analytics Workflow panel.
  *
- * No JS test runner for .jsx in this project (see scheduler_drawer.jsx /
- * tab_escalation_analytics.jsx comments) — all aggregation/geometry
- * correctness lives in esc_flow_layout.js's node:test suite
- * (dashboard/tests/js/esc_flow_layout.test.mjs). This file is a THIN
- * React/SVG render shell with no aggregation/geometry logic of its own,
- * verified only by the Python source-assertion tests in
- * dashboard/tests/test_esc_flow_diagram.py.
+ * All aggregation/geometry correctness lives in esc_flow_layout.js's
+ * node:test suite (dashboard/tests/js/esc_flow_layout.test.mjs). This file is
+ * a THIN React/SVG render shell with no aggregation/geometry logic of its
+ * own; its mount in the Workflow panel is rendered in a jsdom window by
+ * dashboard/tests/js/render_escalation_tabs.test.mjs.
  *
  * Load order: esc_flow_layout.js (classic script) -> charts.jsx ->
  * esc_flow_diagram.jsx -> tab_escalation_analytics.jsx (see index.html) —
