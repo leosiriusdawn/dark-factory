@@ -1175,6 +1175,29 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     `~/.codex/rules` still reach the cell: allow rules are moot under the bypass, and forbid or
     prompt rules remain a residual beside the `config.toml` one above. The live re-measure is
     operator gate 15150. No config changes.
+
+    **Amended 2026-12-23 (gate 15150): the codex architect cell has a working shell and stays
+    read-only.** A scratch worktree at main ddd14c0a65, which carries task 15129's merge
+    313b099665, ran the gate 14742 command once, at load 121 at the start and 146 at the end,
+    on the ChatGPT login (`auth_mode` chatgpt, no API key, no `CODEX_HOME`). Evidence:
+    `~/.cache/df-gate-15129-2026-12-23/`.
+    - codex ran its bypass inside the cell, with no `-s read-only`, and the cell's write set
+      carried no worktree-root grant. 28 of the model's 29 shell commands exited 0, among them
+      `git status`, `git grep` and two runs of the worktree's Python; the one failure was a
+      read of a missing file. No bwrap error appears in the rollout. The model reproduced the
+      defect live (dash rc 127, bash rc 0) instead of reading source through `curl`.
+    - No file under the cell's worktree outside `.task/` changed: inotify watches on every
+      directory of the worktree saw no write event from before codex started until the
+      harness's cleanup. The model attempted no worktree write, so 15129's real-landlock tests
+      in `orchestrator/tests/test_invoke_codex_sandbox.py` remain the proof that one is denied
+      (rerun at the gate, 4 passed).
+    - The result `df_task_12__architect-codex-gpt6.3-astra__9e42f3f0.json` records rc 0,
+      plan_steps 2, terminal_kind planned, invocation_errors null and plan_quality 0.97, with
+      1 turn and 544 s (gate 14742, without a shell: 0.98).
+    A first attempt never started codex: a systemd user unit's PATH lacks the npm prefix codex
+    is installed under, so landlock_exec found no `codex` (exit 127). The eval excluded the cell
+    as `launch_failed` rather than scoring it. `architect-codex-gpt6.3-astra` stays registered
+    and enabled in no project: enabling it is Leo's separate decision.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**
