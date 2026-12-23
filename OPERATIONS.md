@@ -404,6 +404,19 @@ shell exits 0, as one that traps SIGTERM can: the pass reads a cut-off
 detection as red, whatever its exit code. The next command in the pass
 still runs.
 
+**A run that gives no verdict.** A generic command's detect that exits 77
+(`shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS`) on its own, naming
+no test and reporting no per-test outcome, is a pass that saw nothing: no
+outage probe, no confirm, no ledger row. Held episodes are neither counted nor
+ended, and the command's last green head does not move. The journal's sub-run
+line says `status=NO_VERDICT`. The lane tells only a generic detect that it
+reads 77, by setting `DF_LANE_READS_NO_VERDICT=1` in its environment, and a
+command exits 77 only when told, so a command and an older lane never
+disagree. Any other run exiting 77 is an ordinary red. `merge-schedule-replay`
+exits 77 whenever it did not run (the mode, the daily cap, no replayable move,
+a digest mismatch) or ran no test, so a capped or gated recheck never clears
+a held red.
+
 **Escalations.** The lane files them as role `orchestrator-offline-lane`,
 level 1, against a per-command sentinel task id `__offline_lane__<command-slug>`
 (look them up with `mcp__escalation__get_task_escalations`). Category

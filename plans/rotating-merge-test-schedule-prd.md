@@ -608,7 +608,9 @@ the row's files really left out. It plans nothing, advances no cursor and writes
 `replay_runs_per_day` times and only while the effective mode is `log`. Its record carries the row's run key,
 the replay's test-leg wall seconds and those of the lane's nearest full audit pass on the same host; the merge
 verify's own wall time is recorded beside them and not compared, because it ran on another host with other
-legs. A test that fails in the replay reaches the lane's existing red path. Price: two runs a day at about a
+legs. A test that fails in the replay reaches the lane's existing red path. A replay that does not run, or runs
+no test, gives the lane no verdict (offline-lane PRD D5, amended by task 15015), so a capped or gated replay never
+clears a held red. Price: two runs a day at about a
 fifth of a full run each, about 1.5 CPU-hours a day, for as long as record-only lasts.
 
 ### 6.5 What every merge verify records
