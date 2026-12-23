@@ -12,9 +12,9 @@ from pathlib import Path
 
 import pytest
 from _escalation_seed import seed_escalation
+from shared import escalation_layout
 
 from escalation.queue import EscalationQueue
-from shared import escalation_layout
 
 pytestmark = pytest.mark.medium
 
