@@ -415,7 +415,10 @@ command exits 77 only when told, so a command and an older lane never
 disagree. Any other run exiting 77 is an ordinary red. `merge-schedule-replay`
 exits 77 whenever it did not run (the mode, the daily cap, no replayable move,
 a digest mismatch) or ran no test, so a capped or gated recheck never clears
-a held red.
+a held red. It does not file it either: a no-verdict recheck still uses up
+its head's one recheck (D12), so on an idle main the held red waits for the
+next head's pass, or expires unfiled `red_unlanded_hours` after its last
+counted pass.
 
 **Escalations.** The lane files them as role `orchestrator-offline-lane`,
 level 1, against a per-command sentinel task id `__offline_lane__<command-slug>`

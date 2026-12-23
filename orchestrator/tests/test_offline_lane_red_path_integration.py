@@ -19,6 +19,7 @@ import logging
 import signal
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from _offline_lane_red_path_fixtures import (
@@ -44,6 +45,7 @@ from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 
 from orchestrator.offline_lane_episode_state import EPISODES_FILE, unconfirmable_node
 from orchestrator.offline_lane_filing import HEAD_PREFIX_CHARS, SPAWN_CONTEXT, EvidenceNote
+from orchestrator.offline_lane_records import PassRecord
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
@@ -549,45 +551,65 @@ async def test_scenario_20_main_idle_one_recheck_per_head_and_a_never_extended_e
 DID_NOT_RUN = Run(printed=('# lane-suite: did not run: capped',), junit=False, complete=False, exit=NO_VERDICT_EXIT_STATUS)
 
 
-@pytest.mark.asyncio
-@pytest.mark.timeout(lane_test_timeout(drives=3))
-@pytest.mark.parametrize('no_verdict', [True, False], ids=['exit-77-no-verdict', 'exit-0-ends-the-held-red'])
-async def test_a_recheck_that_gives_no_verdict_neither_clears_nor_counts_a_held_red(
-    tmp_path, monkeypatch, no_verdict,
-):
-    """Task 15015: a same-head recheck that did not run leaves the held red to be filed.
+class _Recheck(NamedTuple):
+    """A red held at one counted pass, then its same-head recheck 30 minutes later."""
 
-    The contrast row is the behaviour a gated command exiting 0 used to trigger: the episode ended
-    as passed at the head that reproduced it, which the ledger reads as a recovery and offers flake debt.
-    """
+    lane: RedPathLane
+    red: PassRecord
+    recheck: PassRecord
+    green_head_before: str | None
+
+
+async def _red_then_recheck(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recheck_run: Run) -> _Recheck:
+    """Hold a red of A, then drive the idle tick whose recheck detect is *recheck_run*: it ran once, no confirm."""
     lane = await RedPathLane.open(tmp_path, monkeypatch, command=OPAQUE_COMMAND)
     red = await lane.advance(RED_A, RED_A)
-    green_head = lane.record().last_green_head
+    green_head_before = lane.record().last_green_head
     invocations = len(lane.stub.invocations())
 
-    recheck_run = DID_NOT_RUN if no_verdict else dataclasses.replace(DID_NOT_RUN, exit=0)
     [recheck] = await lane.tick(recheck_run, minutes=30)
 
     assert recheck.head == red.head
     assert len(lane.stub.invocations()) == invocations + 1
     assert recheck.outcome is None
-    if not no_verdict:
-        assert ended(recheck) == [(A, 'passed')]
-        assert offered(recheck) == [(A, 'recovered')]
-        return
+    return _Recheck(lane, red, recheck, green_head_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=3))
+async def test_a_recheck_that_gives_no_verdict_neither_clears_nor_counts_a_held_red(tmp_path, monkeypatch):
+    """Task 15015: a same-head recheck that did not run leaves the held red to be filed."""
+    lane, red, recheck, green_head_before = await _red_then_recheck(tmp_path, monkeypatch, DID_NOT_RUN)
+
     assert effect_of(recheck)['tests_counted'] == []
     assert (ended(recheck), offered(recheck)) == ([], [])
     assert lane.store.lane_tasks() == []
     episode = lane.episode(A)
     assert episode is not None and episode.ended_at is None
     assert episode.counted_passes == (red.pass_id,)
-    assert lane.record().last_green_head == green_head
+    assert lane.record().last_green_head == green_head_before
 
     reproduced = await lane.advance(RED_A, RED_A, minutes=30)
 
     [task] = lane.store.lane_tasks()
     assert effect_of(reproduced)['tests_counted'] == [A]
     assert effect_of(reproduced)['tasks_filed'] == [task['id']]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2))
+async def test_a_recheck_that_did_not_run_but_exits_0_ends_the_held_red_as_a_recovery(tmp_path, monkeypatch):
+    """The contrast: the behaviour a gated command exiting 0 used to trigger (task 15015).
+
+    The episode ends as passed at the head that reproduced it, which the ledger reads as a recovery
+    and offers flake debt for a test that never re-ran.
+    """
+    _lane, _red, recheck, _green_head = await _red_then_recheck(
+        tmp_path, monkeypatch, dataclasses.replace(DID_NOT_RUN, exit=0),
+    )
+
+    assert ended(recheck) == [(A, 'passed')]
+    assert offered(recheck) == [(A, 'recovered')]
 
 
 @pytest.mark.asyncio
