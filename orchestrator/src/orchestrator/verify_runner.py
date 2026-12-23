@@ -1322,6 +1322,21 @@ class SshHealthProbe:
 # command as one -c argument, so a shipped cache view is trimmed to fit it (task 9123).
 _MAX_REMOTE_COMMAND_BYTES = 131_072 - 1
 
+# What the one remote argument needs beside the shell-quoted merge spec: the gate
+# wrapper, the verify's own arguments and a cache view trimmed to no candidates.
+_REMOTE_COMMAND_HEADROOM_BYTES = 4_096
+
+
+def merge_spec_fits_one_remote_argument(spec: MergeVerifySpec) -> bool:
+    """Whether *spec*, shell-quoted as RemoteRunner ships it, leaves the remote verify command
+    room within _MAX_REMOTE_COMMAND_BYTES for its wrapper and a minimal cache view.
+
+    Only the shipped view is trimmed to fit; a spec carrying a large narrow plan is not, and
+    an oversized command fails at ssh spawn with E2BIG (task 14033).
+    """
+    quoted = shlex.quote(spec_to_json(dataclasses.replace(spec, verify_cache=None)))
+    return len(quoted.encode()) + _REMOTE_COMMAND_HEADROOM_BYTES <= _MAX_REMOTE_COMMAND_BYTES
+
 # Env probes only: the dispatch sites keep _SSH_BASE_OPTS, because the
 # verify-merge ssh child must own its connection for the heartbeat protocol.
 # The socket lives in the dispatching user's home, which always exists and is

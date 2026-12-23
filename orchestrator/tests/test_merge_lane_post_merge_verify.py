@@ -54,7 +54,8 @@ from orchestrator.verify import (
     narrow_merge_gate_decision,
     seed_main_baseline,
 )
-from orchestrator.verify_cmd import render
+from orchestrator.verify_cmd import parse_config_command, render
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     FLOCK_CONTENTION_CATEGORY,
     UNSCOPED_TYPECHECK_FAILED_CATEGORY,
@@ -736,6 +737,19 @@ async def _docs_decision(scene: _Scene, base: str) -> NarrowGateDecision:
     return decision
 
 
+def _too_large_for_one_remote_argument(decision: NarrowGateDecision) -> NarrowGateDecision:
+    """*decision* with a guard run scoped to enough targets that its wire spec passes MAX_ARG_STRLEN."""
+    assert decision.plan is not None
+    targets = tuple(f'pkg/tests/test_whole_tree_guard_family_case_{case:05d}.py' for case in range(1500))
+    guard = PlannedRun(
+        'pkg', parse_config_command(f'cd pkg && uv run pytest {" ".join(targets)}'), ScopeKind.FILE_SCOPED,
+        'pytest: docs_gate: an outsized whole-tree guard family', scoped_targets=targets,
+    )
+    return NarrowGateDecision(
+        decision.classification, VerifyPlan(runs=(*decision.plan.runs, guard)), decision.changed_paths,
+    )
+
+
 @pytest.mark.asyncio
 class TestDecidedGate:
     """Task 6661: a gate the caller already decided runs as handed, on the host it was handed (task 14033)."""
@@ -760,6 +774,19 @@ class TestDecidedGate:
             'runner': 'laptop',
         }
         assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
+
+    async def test_a_gate_too_large_for_one_remote_argument_runs_on_the_local_host(self, lane: _NarrowLane) -> None:
+        # Task 14033: the spec rides one shell-quoted ssh argument; past the limit the spawn fails E2BIG.
+        scene, base = await lane.merge(_DOCS)
+        decision = _too_large_for_one_remote_argument(await _docs_decision(scene, base))
+        remote = _EvidencingRemote()
+
+        assert await lane.verify(scene, decided_gate=DecidedGate(decision, base_sha=base), runner=remote) is None
+
+        assert remote.calls == []
+        assert lane.recorder.decisions == [decision]
+        [event] = lane.resolutions()
+        assert (event['resolution'], event['runner']) == ('docs_gate', 'local')
 
     @pytest.mark.parametrize('other', ['history_leg_command', 'narrow_gate_base'])
     async def test_a_decided_gate_is_exclusive_with_the_other_gate_inputs(
