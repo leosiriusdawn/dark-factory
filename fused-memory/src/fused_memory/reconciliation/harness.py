@@ -135,7 +135,6 @@ from fused_memory.reconciliation.task_filter import (
     diff_status_correction,
     filter_task_tree,
 )
-from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
 from fused_memory.services.live_workflow_detector import (
     Corroboration,
@@ -5278,305 +5277,15 @@ class ReconciliationHarness:
 
         *tree* is the parent's task tree with the instant it was read (task
         4115), forwarded to the pass unchanged.
+
+        A failure choosing the findings is filed once, for the parent. The pass
+        runs outside that guard: drive files its failure for the remediation
+        run id, and the raise reaches the parent's post-completion tail, which
+        logs it (invariant 11 of the S12 PRD).
         """
         try:
-            s3_report = parent_run.stage_reports.get(StageId.integrity_check)
-            if s3_report is None:
-                return
-
-            all_findings = s3_report.items_flagged
-
-            if not all_findings:
-                return
-
-            # Partition into actionable vs escalation
-            actionable = [f for f in all_findings if _finding_is_live_actionable(f)]
-            non_actionable = [f for f in all_findings if not _finding_is_live_actionable(f)]
-
-            # Task 1512 / plans/afk-A7-recon-closure.md:
-            # Non-actionable findings are NOT escalated.  Per the Stage-3 contract
-            # they are already (a) persisted in stage_reports.integrity_check.items_flagged
-            # and (b) forward-fed into the next cycle's S1/S2 via _get_prior_s3_findings.
-            # The only possible human action — "accept as known" — is achieved by *not*
-            # filing, so escalating them is a category error.  Instead, emit a structured
-            # log record so the finding stays observable in the recon log/journal.
-            for finding in non_actionable:
-                self._log_non_actionable_finding(project_id, parent_run_id, finding)
-
-            if not actionable:
-                return
-
-            # Task 1970: drop any actionable finding that cites nothing (no
-            # legacy affected_ids and no typed citation) — a synthetic/
-            # placeholder finding that cannot be investigated or remediated
-            # (e.g. Stage 3 filed add_finding but never followed up with a
-            # cite_* call).  This is the last line of defense before findings
-            # become a production remediation batch: _run_remediation_pass is
-            # reached only through this method, so this guard fully closes
-            # the leak.  Fail-open: _finding_has_reference only drops a
-            # finding when _derive_affected_ids is clearly empty; anything
-            # ambiguous (legacy affected_ids or any typed citation) passes.
-            # Task 4781: split the drop bucket a second way.  Precedence is
-            # deliberate — _finding_has_citation_failures is checked BEFORE
-            # falling back to "never cited", because a citation_failures
-            # marker can only exist on a finding that DID have a citation to
-            # verify (see _finding_has_citation_failures's docstring). A
-            # phantom-cited finding must never be miscounted as evidence that
-            # Stage 3 stopped citing.
-            referenceable: list[dict] = []
-            dropped_phantom_cited: list[dict] = []
-            dropped_placeholders: list[dict] = []
-            for finding in actionable:
-                if _finding_has_reference(finding):
-                    referenceable.append(finding)
-                elif _finding_has_citation_failures(finding):
-                    dropped_phantom_cited.append(finding)
-                else:
-                    dropped_placeholders.append(finding)
-
-            # Task 4781: a phantom-cited finding is a REAL finding whose
-            # evidence evaporated after Stage 3 cited it (its cited mem0 id(s)
-            # no longer resolve — see citation_verifier.py::verify_cited_memories).
-            # It is still dropped here, same as a never-cited placeholder:
-            # _derive_affected_ids(finding) is empty either way, so a
-            # remediation agent would have no task/entity/edge/memory identity
-            # to investigate, and _escalate's fingerprint would fall back to a
-            # description-only hash that folds unrelated findings together —
-            # exactly the leak _finding_has_reference exists to close. What
-            # changes is attribution: this drop is logged and (step-6) alarmed
-            # under its own name, so it is never misfiled as "Stage 3 stopped
-            # citing findings".
-            #
-            # COVERAGE TRADE-OFF (reviewer_comprehensive, task 4781 amendment):
-            # splitting one counter into two independently-thresholded counters
-            # is NOT coverage-neutral for a MIXED burst. Before this split, both
-            # causes fed one counter at threshold 5, so e.g. 3 never-cited drops
-            # + 3 phantom-cited drops in a window summed to 6 and fired (under
-            # the wrong label) the placeholder storm. Now each cause has its own
-            # threshold-5 counter, so that same 3+3 burst trips NEITHER alarm —
-            # six actionable findings can vanish from remediation in one window
-            # with no escalation at all. Accepted deliberately: correct
-            # attribution was judged more valuable than aggregate-sum
-            # sensitivity to a mixed burst (see this task's plan
-            # design_decisions), and a genuinely sustained single-cause outage
-            # still fires its own alarm at the same threshold as before the
-            # split.
-            # fused-memory/tests/test_harness.py::test_maybe_remediate_mixed_phantom_and_placeholder_drops_below_threshold_neither_storm_escalates
-            # pins the current, reduced-coverage-on-mixed-bursts behaviour so a
-            # future reader sees it as a decision, not a bug. If mixed-cause
-            # bursts under each per-cause threshold prove to matter
-            # operationally, the fix is a THIRD StormCounter fed by BOTH loops
-            # below, whose escalation names both per-cause counts — not raising
-            # these two thresholds, which would blunt each alarm's own
-            # single-cause sensitivity instead of restoring aggregate coverage.
-            for finding in dropped_phantom_cited:
-                logger.warning(
-                    'reconciliation.remediation_dropped_phantom_cited_finding',
-                    extra={
-                        'project_id': project_id,
-                        'parent_run_id': parent_run_id,
-                        'finding_category': finding.get('category', ''),
-                        'description': finding.get('description', ''),
-                        'citation_failures': finding.get('citation_failures') or [],
-                    },
-                )
-                # Task 4781: coarse aggregate alarm for a sustained
-                # phantom-citation-verification outage (e.g. mem0/Qdrant
-                # health, a bad bulk-delete) — the sibling of the
-                # placeholder-storm alarm below, but for the OTHER drop
-                # cause. Without this, a real evidence-loss event would push
-                # findings out of every remediation batch with no alarm at
-                # all: an individual drop is logged-only, and a dropped
-                # finding never enters a remediation run, so it can no longer
-                # accumulate toward _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
-                # either (same gap the module comment above
-                # _PLACEHOLDER_DROP_STORM_THRESHOLD documents for the other
-                # cause).
-                storm = self._record_phantom_citation_finding_drop(project_id)
-                if storm is not None:
-                    window_min = storm['window_seconds'] / 60
-                    proj_label = ', '.join(storm['projects']) or project_id
-                    storm_summary = (
-                        f"phantom-cited finding drop storm: {storm['count']} in "
-                        f'{window_min:.0f} min (projects: {proj_label}) — actionable '
-                        f'findings are reaching remediation with every citation stripped '
-                        f'by phantom-citation verification (cited mem0 ids no longer '
-                        f'resolve); their evidence evaporated — check mem0/Qdrant health '
-                        f'and recent memory deletions'
-                    )
-                    storm_detail = f'project={project_id} parent_run={parent_run_id}'
-                    await self._escalate_off_loop(
-                        'recon_remediation_phantom_citation_storm',
-                        parent_run_id,
-                        storm_summary,
-                        storm_detail,
-                        finding=_PHANTOM_CITATION_DROP_STORM_FINDING,
-                    )
-
-            for finding in dropped_placeholders:
-                logger.warning(
-                    'reconciliation.remediation_dropped_placeholder_finding',
-                    extra={
-                        'project_id': project_id,
-                        'parent_run_id': parent_run_id,
-                        'finding_category': finding.get('category', ''),
-                        'description': finding.get('description', ''),
-                    },
-                )
-                # Task 1970 amendment: coarse aggregate alarm for a runaway
-                # Stage 3 that stops citing anything.  Each individual drop
-                # stays logged-only (never escalated on its own — see the
-                # module comment above _PLACEHOLDER_DROP_STORM_THRESHOLD);
-                # this counter fires ONE 'recon_remediation_placeholder_storm'
-                # escalation when drops recur often enough within the
-                # rolling window.  Mirrors the dead_owner_shielded storm
-                # wiring in _recover_stale_runs (~line 1122).
-                storm = self._record_placeholder_finding_drop(project_id)
-                if storm is not None:
-                    window_min = storm['window_seconds'] / 60
-                    proj_label = ', '.join(storm['projects']) or project_id
-                    storm_summary = (
-                        f"referenceless placeholder-finding drop storm: {storm['count']} in "
-                        f"{window_min:.0f} min (projects: {proj_label}) — "
-                        f'Stage 3 may have stopped citing findings (add_finding '
-                        f'without a follow-up cite_* call)'
-                    )
-                    storm_detail = f'project={project_id} parent_run={parent_run_id}'
-                    await self._escalate_off_loop(
-                        'recon_remediation_placeholder_storm',
-                        parent_run_id,
-                        storm_summary,
-                        storm_detail,
-                        finding=_PLACEHOLDER_DROP_STORM_FINDING,
-                    )
-
-            if not referenceable:
-                return
-
-            actionable = referenceable
-
-            # Task 1570 / FIX A: suppress remediation for any actionable finding
-            # that already has an OPEN pending recon_integrity_issue escalation.
-            # Performance: call get_pending() ONCE and build a fingerprint set
-            # (single directory scan per cycle) rather than O(N findings) scans.
-            # Fail-open: on any queue-read error emit a warning, treat pending_fps
-            # as empty (no suppressions), and proceed with full remediation.
-            pending_fps: set[str] = set()
-            if HAS_ESCALATION and self._escalation_queue is not None:
-                try:
-                    pending_fps = {
-                        e.dedupe_fingerprint
-                        for e in self._escalation_queue.get_pending()
-                        if e.category == _RECON_INTEGRITY_ISSUE_CATEGORY
-                        and e.dedupe_fingerprint is not None
-                    }
-                except Exception as _fps_err:
-                    logger.warning(
-                        'reconciliation.open_escalation_check_failed',
-                        extra={
-                            'finding_category': '',
-                            'error': str(_fps_err),
-                        },
-                    )
-                    # pending_fps stays empty → no suppressions → remediation
-                    # proceeds normally (fail-open).
-
-            suppressed: list[dict] = []
-            to_remediate: list[dict] = []
-            for finding in actionable:
-                if self._finding_has_open_escalation(finding, pending_fps=pending_fps):
-                    suppressed.append(finding)
-                else:
-                    to_remediate.append(finding)
-
-            for finding in suppressed:
-                logger.info(
-                    'reconciliation.remediation_suppressed_open_escalation',
-                    extra={
-                        'project_id': project_id,
-                        'parent_run_id': parent_run_id,
-                        'finding_category': finding.get('category', ''),
-                        'affected_ids': _derive_affected_ids(finding),
-                        'description': finding.get('description', ''),
-                    },
-                )
-
-            if not to_remediate:
-                return
-
-            # Task 3049 lever 1: while the project is still in backlog mode,
-            # DEFER this inline remediation pass rather than running it now.
-            #
-            # Placed here — after the non-actionable, placeholder and
-            # open-escalation filters — so a deferral is only ever recorded for
-            # findings that would genuinely have been remediated; the earlier
-            # filters' logging/escalation side effects still happen every cycle.
-            #
-            # WHY THIS IS LOSSLESS: the parent run's Stage-3 findings were
-            # already persisted by update_run_stage_reports (in run_full_cycle,
-            # BEFORE this method is called) and are forward-fed into the next
-            # cycle's S1/S2 by _get_prior_s3_findings.  Deferring therefore
-            # delays remediation; it never drops a finding.
-            #
-            # WHY IT SELF-TERMINATES: _backlog_state re-reads the buffer, so
-            # as the backlog drains the answer flips on its own — notably on
-            # BacklogIterator's backlog_final_consolidation pass, which runs
-            # against a drained buffer.  No flag has to be threaded down, and
-            # the non-iterator path (a plain cycle whose buffer meanwhile grew
-            # past the threshold) is covered by the same predicate.
-            #
-            # WHY THE BOUND: without it, a project whose buffer never falls
-            # below the threshold would starve remediation indefinitely.
-            # max_backlog_remediation_deferrals caps the consecutive streak; 0
-            # disables deferral entirely (exact pre-3049 behaviour).
-            #
-            # WHY THE CEILING: the streak also has to leave the persistence
-            # counter's meaning intact — see _MAX_BACKLOG_REMEDIATION_DEFERRALS.
-            # The config field is schema-bounded to the same ceiling; the min()
-            # here is what ENFORCES it at the point of use, so a duck-typed or
-            # hand-patched config cannot quietly buy more rope than the
-            # escalation semantics can absorb.
-            configured_deferrals = getattr(
-                self.config, 'max_backlog_remediation_deferrals', 0)
-            max_deferrals = min(configured_deferrals, _MAX_BACKLOG_REMEDIATION_DEFERRALS)
-            deferred_so_far = self._remediation_deferrals.get(project_id, 0)
-            if max_deferrals > 0 and deferred_so_far < max_deferrals:
-                # ONE buffer read, on the defer path only: the depth that gates
-                # is the depth that gets logged.  Two reads could straddle an
-                # arrival or a drain and print a size at or below the threshold
-                # next to a 'deferred because backlogged' message.
-                in_backlog, buffer_size = await self._backlog_state(project_id)
-                if in_backlog:
-                    self._remediation_deferrals[project_id] = deferred_so_far + 1
-                    logger.info(
-                        'reconciliation.remediation_deferred_backlog',
-                        extra={
-                            'project_id': project_id,
-                            'parent_run_id': parent_run_id,
-                            'deferred_finding_count': len(to_remediate),
-                            'buffer_size': buffer_size,
-                            'consecutive_deferrals': self._remediation_deferrals[project_id],
-                            'max_backlog_remediation_deferrals': max_deferrals,
-                            'configured_max_backlog_remediation_deferrals':
-                                configured_deferrals,
-                        },
-                    )
-                    return
-
-            # Dispatching (or the bound was reached) — the streak is over.
-            self._remediation_deferrals[project_id] = 0
-
-            logger.info(
-                f'Remediation: {len(to_remediate)} actionable findings from run {parent_run_id}, '
-                f'triggering second pass'
-                + (
-                    f' ({len(suppressed)} suppressed — open escalation exists)'
-                    if suppressed else ''
-                )
-            )
-            await self._run_remediation_pass(
-                project_id, parent_run_id, to_remediate, tier,
-                scope=scope, tree=tree,
+            to_remediate = await self._findings_to_remediate(
+                project_id, parent_run_id, parent_run,
             )
         except Exception as e:
             logger.error(f'Remediation check failed for run {parent_run_id}: {e}')
@@ -5585,6 +5294,317 @@ class ReconciliationHarness:
                 parent_run_id,
                 f'Remediation orchestration failed: {e}',
             )
+            return
+        if to_remediate:
+            await self._run_remediation_pass(
+                parent_run_id, to_remediate, tier, scope=scope, tree=tree,
+            )
+
+    async def _findings_to_remediate(
+        self, project_id: str, parent_run_id: str, parent_run: ReconciliationRun,
+    ) -> list[dict]:
+        """The findings of *parent_run*'s Stage 3 that a remediation pass should
+        take now; an empty list when there are none or the pass is deferred.
+
+        On the way it logs the non-actionable findings, drops the placeholder
+        and phantom-cited ones (with their storm alarms), suppresses those
+        with an open escalation, and applies the backlog deferral gate.
+        """
+        s3_report = parent_run.stage_reports.get(StageId.integrity_check)
+        if s3_report is None:
+            return []
+
+        all_findings = s3_report.items_flagged
+
+        if not all_findings:
+            return []
+
+        # Partition into actionable vs escalation
+        actionable = [f for f in all_findings if _finding_is_live_actionable(f)]
+        non_actionable = [f for f in all_findings if not _finding_is_live_actionable(f)]
+
+        # Task 1512 / plans/afk-A7-recon-closure.md:
+        # Non-actionable findings are NOT escalated.  Per the Stage-3 contract
+        # they are already (a) persisted in stage_reports.integrity_check.items_flagged
+        # and (b) forward-fed into the next cycle's S1/S2 via _get_prior_s3_findings.
+        # The only possible human action — "accept as known" — is achieved by *not*
+        # filing, so escalating them is a category error.  Instead, emit a structured
+        # log record so the finding stays observable in the recon log/journal.
+        for finding in non_actionable:
+            self._log_non_actionable_finding(project_id, parent_run_id, finding)
+
+        if not actionable:
+            return []
+
+        # Task 1970: drop any actionable finding that cites nothing (no
+        # legacy affected_ids and no typed citation) — a synthetic/
+        # placeholder finding that cannot be investigated or remediated
+        # (e.g. Stage 3 filed add_finding but never followed up with a
+        # cite_* call).  This is the last line of defense before findings
+        # become a production remediation batch: _run_remediation_pass is
+        # reached only through this method, so this guard fully closes
+        # the leak.  Fail-open: _finding_has_reference only drops a
+        # finding when _derive_affected_ids is clearly empty; anything
+        # ambiguous (legacy affected_ids or any typed citation) passes.
+        # Task 4781: split the drop bucket a second way.  Precedence is
+        # deliberate — _finding_has_citation_failures is checked BEFORE
+        # falling back to "never cited", because a citation_failures
+        # marker can only exist on a finding that DID have a citation to
+        # verify (see _finding_has_citation_failures's docstring). A
+        # phantom-cited finding must never be miscounted as evidence that
+        # Stage 3 stopped citing.
+        referenceable: list[dict] = []
+        dropped_phantom_cited: list[dict] = []
+        dropped_placeholders: list[dict] = []
+        for finding in actionable:
+            if _finding_has_reference(finding):
+                referenceable.append(finding)
+            elif _finding_has_citation_failures(finding):
+                dropped_phantom_cited.append(finding)
+            else:
+                dropped_placeholders.append(finding)
+
+        # Task 4781: a phantom-cited finding is a REAL finding whose
+        # evidence evaporated after Stage 3 cited it (its cited mem0 id(s)
+        # no longer resolve — see citation_verifier.py::verify_cited_memories).
+        # It is still dropped here, same as a never-cited placeholder:
+        # _derive_affected_ids(finding) is empty either way, so a
+        # remediation agent would have no task/entity/edge/memory identity
+        # to investigate, and _escalate's fingerprint would fall back to a
+        # description-only hash that folds unrelated findings together —
+        # exactly the leak _finding_has_reference exists to close. What
+        # changes is attribution: this drop is logged and (step-6) alarmed
+        # under its own name, so it is never misfiled as "Stage 3 stopped
+        # citing findings".
+        #
+        # COVERAGE TRADE-OFF (reviewer_comprehensive, task 4781 amendment):
+        # splitting one counter into two independently-thresholded counters
+        # is NOT coverage-neutral for a MIXED burst. Before this split, both
+        # causes fed one counter at threshold 5, so e.g. 3 never-cited drops
+        # + 3 phantom-cited drops in a window summed to 6 and fired (under
+        # the wrong label) the placeholder storm. Now each cause has its own
+        # threshold-5 counter, so that same 3+3 burst trips NEITHER alarm —
+        # six actionable findings can vanish from remediation in one window
+        # with no escalation at all. Accepted deliberately: correct
+        # attribution was judged more valuable than aggregate-sum
+        # sensitivity to a mixed burst (see this task's plan
+        # design_decisions), and a genuinely sustained single-cause outage
+        # still fires its own alarm at the same threshold as before the
+        # split.
+        # fused-memory/tests/test_harness.py::test_maybe_remediate_mixed_phantom_and_placeholder_drops_below_threshold_neither_storm_escalates
+        # pins the current, reduced-coverage-on-mixed-bursts behaviour so a
+        # future reader sees it as a decision, not a bug. If mixed-cause
+        # bursts under each per-cause threshold prove to matter
+        # operationally, the fix is a THIRD StormCounter fed by BOTH loops
+        # below, whose escalation names both per-cause counts — not raising
+        # these two thresholds, which would blunt each alarm's own
+        # single-cause sensitivity instead of restoring aggregate coverage.
+        for finding in dropped_phantom_cited:
+            logger.warning(
+                'reconciliation.remediation_dropped_phantom_cited_finding',
+                extra={
+                    'project_id': project_id,
+                    'parent_run_id': parent_run_id,
+                    'finding_category': finding.get('category', ''),
+                    'description': finding.get('description', ''),
+                    'citation_failures': finding.get('citation_failures') or [],
+                },
+            )
+            # Task 4781: coarse aggregate alarm for a sustained
+            # phantom-citation-verification outage (e.g. mem0/Qdrant
+            # health, a bad bulk-delete) — the sibling of the
+            # placeholder-storm alarm below, but for the OTHER drop
+            # cause. Without this, a real evidence-loss event would push
+            # findings out of every remediation batch with no alarm at
+            # all: an individual drop is logged-only, and a dropped
+            # finding never enters a remediation run, so it can no longer
+            # accumulate toward _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
+            # either (same gap the module comment above
+            # _PLACEHOLDER_DROP_STORM_THRESHOLD documents for the other
+            # cause).
+            storm = self._record_phantom_citation_finding_drop(project_id)
+            if storm is not None:
+                window_min = storm['window_seconds'] / 60
+                proj_label = ', '.join(storm['projects']) or project_id
+                storm_summary = (
+                    f"phantom-cited finding drop storm: {storm['count']} in "
+                    f'{window_min:.0f} min (projects: {proj_label}) — actionable '
+                    f'findings are reaching remediation with every citation stripped '
+                    f'by phantom-citation verification (cited mem0 ids no longer '
+                    f'resolve); their evidence evaporated — check mem0/Qdrant health '
+                    f'and recent memory deletions'
+                )
+                storm_detail = f'project={project_id} parent_run={parent_run_id}'
+                await self._escalate_off_loop(
+                    'recon_remediation_phantom_citation_storm',
+                    parent_run_id,
+                    storm_summary,
+                    storm_detail,
+                    finding=_PHANTOM_CITATION_DROP_STORM_FINDING,
+                )
+
+        for finding in dropped_placeholders:
+            logger.warning(
+                'reconciliation.remediation_dropped_placeholder_finding',
+                extra={
+                    'project_id': project_id,
+                    'parent_run_id': parent_run_id,
+                    'finding_category': finding.get('category', ''),
+                    'description': finding.get('description', ''),
+                },
+            )
+            # Task 1970 amendment: coarse aggregate alarm for a runaway
+            # Stage 3 that stops citing anything.  Each individual drop
+            # stays logged-only (never escalated on its own — see the
+            # module comment above _PLACEHOLDER_DROP_STORM_THRESHOLD);
+            # this counter fires ONE 'recon_remediation_placeholder_storm'
+            # escalation when drops recur often enough within the
+            # rolling window.  Mirrors the dead_owner_shielded storm
+            # wiring in _recover_stale_runs (~line 1122).
+            storm = self._record_placeholder_finding_drop(project_id)
+            if storm is not None:
+                window_min = storm['window_seconds'] / 60
+                proj_label = ', '.join(storm['projects']) or project_id
+                storm_summary = (
+                    f"referenceless placeholder-finding drop storm: {storm['count']} in "
+                    f"{window_min:.0f} min (projects: {proj_label}) — "
+                    f'Stage 3 may have stopped citing findings (add_finding '
+                    f'without a follow-up cite_* call)'
+                )
+                storm_detail = f'project={project_id} parent_run={parent_run_id}'
+                await self._escalate_off_loop(
+                    'recon_remediation_placeholder_storm',
+                    parent_run_id,
+                    storm_summary,
+                    storm_detail,
+                    finding=_PLACEHOLDER_DROP_STORM_FINDING,
+                )
+
+        if not referenceable:
+            return []
+
+        actionable = referenceable
+
+        # Task 1570 / FIX A: suppress remediation for any actionable finding
+        # that already has an OPEN pending recon_integrity_issue escalation.
+        # Performance: call get_pending() ONCE and build a fingerprint set
+        # (single directory scan per cycle) rather than O(N findings) scans.
+        # Fail-open: on any queue-read error emit a warning, treat pending_fps
+        # as empty (no suppressions), and proceed with full remediation.
+        pending_fps: set[str] = set()
+        if HAS_ESCALATION and self._escalation_queue is not None:
+            try:
+                pending_fps = {
+                    e.dedupe_fingerprint
+                    for e in self._escalation_queue.get_pending()
+                    if e.category == _RECON_INTEGRITY_ISSUE_CATEGORY
+                    and e.dedupe_fingerprint is not None
+                }
+            except Exception as _fps_err:
+                logger.warning(
+                    'reconciliation.open_escalation_check_failed',
+                    extra={
+                        'finding_category': '',
+                        'error': str(_fps_err),
+                    },
+                )
+                # pending_fps stays empty → no suppressions → remediation
+                # proceeds normally (fail-open).
+
+        suppressed: list[dict] = []
+        to_remediate: list[dict] = []
+        for finding in actionable:
+            if self._finding_has_open_escalation(finding, pending_fps=pending_fps):
+                suppressed.append(finding)
+            else:
+                to_remediate.append(finding)
+
+        for finding in suppressed:
+            logger.info(
+                'reconciliation.remediation_suppressed_open_escalation',
+                extra={
+                    'project_id': project_id,
+                    'parent_run_id': parent_run_id,
+                    'finding_category': finding.get('category', ''),
+                    'affected_ids': _derive_affected_ids(finding),
+                    'description': finding.get('description', ''),
+                },
+            )
+
+        if not to_remediate:
+            return []
+
+        # Task 3049 lever 1: while the project is still in backlog mode,
+        # DEFER this inline remediation pass rather than running it now.
+        #
+        # Placed here — after the non-actionable, placeholder and
+        # open-escalation filters — so a deferral is only ever recorded for
+        # findings that would genuinely have been remediated; the earlier
+        # filters' logging/escalation side effects still happen every cycle.
+        #
+        # WHY THIS IS LOSSLESS: the parent run's Stage-3 findings were
+        # already persisted by update_run_stage_reports (in run_full_cycle,
+        # BEFORE this method is called) and are forward-fed into the next
+        # cycle's S1/S2 by _get_prior_s3_findings.  Deferring therefore
+        # delays remediation; it never drops a finding.
+        #
+        # WHY IT SELF-TERMINATES: _backlog_state re-reads the buffer, so
+        # as the backlog drains the answer flips on its own — notably on
+        # BacklogIterator's backlog_final_consolidation pass, which runs
+        # against a drained buffer.  No flag has to be threaded down, and
+        # the non-iterator path (a plain cycle whose buffer meanwhile grew
+        # past the threshold) is covered by the same predicate.
+        #
+        # WHY THE BOUND: without it, a project whose buffer never falls
+        # below the threshold would starve remediation indefinitely.
+        # max_backlog_remediation_deferrals caps the consecutive streak; 0
+        # disables deferral entirely (exact pre-3049 behaviour).
+        #
+        # WHY THE CEILING: the streak also has to leave the persistence
+        # counter's meaning intact — see _MAX_BACKLOG_REMEDIATION_DEFERRALS.
+        # The config field is schema-bounded to the same ceiling; the min()
+        # here is what ENFORCES it at the point of use, so a duck-typed or
+        # hand-patched config cannot quietly buy more rope than the
+        # escalation semantics can absorb.
+        configured_deferrals = getattr(
+            self.config, 'max_backlog_remediation_deferrals', 0)
+        max_deferrals = min(configured_deferrals, _MAX_BACKLOG_REMEDIATION_DEFERRALS)
+        deferred_so_far = self._remediation_deferrals.get(project_id, 0)
+        if max_deferrals > 0 and deferred_so_far < max_deferrals:
+            # ONE buffer read, on the defer path only: the depth that gates
+            # is the depth that gets logged.  Two reads could straddle an
+            # arrival or a drain and print a size at or below the threshold
+            # next to a 'deferred because backlogged' message.
+            in_backlog, buffer_size = await self._backlog_state(project_id)
+            if in_backlog:
+                self._remediation_deferrals[project_id] = deferred_so_far + 1
+                logger.info(
+                    'reconciliation.remediation_deferred_backlog',
+                    extra={
+                        'project_id': project_id,
+                        'parent_run_id': parent_run_id,
+                        'deferred_finding_count': len(to_remediate),
+                        'buffer_size': buffer_size,
+                        'consecutive_deferrals': self._remediation_deferrals[project_id],
+                        'max_backlog_remediation_deferrals': max_deferrals,
+                        'configured_max_backlog_remediation_deferrals':
+                            configured_deferrals,
+                    },
+                )
+                return []
+
+        # Dispatching (or the bound was reached) — the streak is over.
+        self._remediation_deferrals[project_id] = 0
+
+        logger.info(
+            f'Remediation: {len(to_remediate)} actionable findings from run {parent_run_id}, '
+            f'triggering second pass'
+            + (
+                f' ({len(suppressed)} suppressed — open escalation exists)'
+                if suppressed else ''
+            )
+        )
+        return to_remediate
 
     async def _escalate_persistent_findings(
         self, run: ReconciliationRun, scope: ProjectScope, tree: TreeSnapshot,
@@ -6072,388 +6092,23 @@ class ReconciliationHarness:
 
     async def _run_remediation_pass(
         self,
-        project_id: str,
         parent_run_id: str,
         findings: list[dict],
         tier: TierConfig,
         *,
         scope: ProjectScope,
         tree: TreeSnapshot | None = None,
-        filtered_task_tree: FilteredTaskTree | None = None,
-        filtered_task_tree_fetched_at: datetime | None = None,
-    ) -> None:
-        """Run a focused S1→S2→S3 pass to remediate actionable findings.
+    ) -> ReconciliationRun:
+        """Drive a remediation pass over *findings*, flagged by run *parent_run_id*.
 
-        scope is threaded from the parent caller: run_full_cycle resolves it
-        once at entry via _known_project_scope_for, before any side-effects, and
-        threads it through _maybe_remediate so remediation always uses the pre-cycle
-        snapshot, immune to any mid-cycle registry mutations (task 1163).
-
-        If filtered_task_tree is provided it is used directly; otherwise a fresh
-        tree is fetched via _fetch_filtered_task_tree.  Callers that already hold
-        a fetched tree (e.g. run_full_cycle) should pass it through to avoid a
-        redundant taskmaster round-trip.
-
-        filtered_task_tree_fetched_at must accompany filtered_task_tree and be
-        timezone-aware: it is the instant that tree was READ (task 4115),
-        consumed below to age cited tasks' heartbeats against the read rather
-        than against a fresh clock taken after this pass's S1→S2→S3 stages.
-        Ignored when filtered_task_tree is None (the self-fetch path stamps
-        its own instant); if filtered_task_tree is given without it, or with
-        a naive (tzinfo-less) datetime, falls back to datetime.now(UTC) with a
-        WARNING log — the pre-4115 behaviour existing direct callers depend on
-        for the omitted case, extended to fail loud rather than silently
-        suppressing every escalation in the pass on a malformed one.
+        *scope* is the parent's pre-cycle scope (task 1163); *tree* the
+        parent's task tree with its read instant, or None for a self-fetch.
+        The pass is a ``RunKind.REMEDIATION`` run of :meth:`drive` (D2, D3 and
+        D5 of plans/review-all-s12-reconciliation-run-lifecycle-and-stage-interface-prd.md).
         """
-        if tree is not None:
-            filtered_task_tree = tree.tree
-            filtered_task_tree_fetched_at = tree.read_at
-        project_root = scope.project_root
-        # Defense-in-depth assert deliberately omitted.  A registry-bound check such
-        # as `assert project_root in self._known_projects.values()` would fail during
-        # the mid-cycle mutation window that task 1163 was specifically designed to
-        # tolerate: both test_remediation_pass_uses_threaded_project_root_over_registry
-        # and test_remediation_uses_threaded_project_root_not_mutated_registry pass a
-        # project_root that intentionally differs from the current registry value.
-
-        run_id = str(uuid4())
-        run = ReconciliationRun(
-            id=run_id,
-            project_id=project_id,
-            run_type=RunType.remediation,
-            trigger_reason=f'integrity_findings:{len(findings)}',
-            started_at=datetime.now(UTC),
-            events_processed=0,
-            status=RunStatus.running,
-            triggered_by=parent_run_id,
-            instance_id=self.buffer.instance_id,
-        )
-        await self.journal.start_run(run)
-
-        logger.info(
-            'reconciliation.remediation_started',
-            extra={
-                'run_id': run_id,
-                'parent_run_id': parent_run_id,
-                'project_id': project_id,
-                'findings_count': len(findings),
-            },
-        )
-
-        current_stage_name: StageId | None = None
-        try:
-            # Task 4115: resolve the tree and the instant it was read as ONE unit
-            # (ref: task 455, task 478 for the caller-supplied-tree short-circuit
-            # itself), so a caller's read instant can never be paired with a tree
-            # it does not describe. Caller-supplied tree: resolve_tree_read_instant
-            # honours the caller's instant or falls back to now() with a WARNING;
-            # the ~30 existing direct _run_remediation_pass callers that pass a
-            # tree without an instant depend on that pre-4115 fallback.
-            # Self-fetch: always stamp a fresh now() — a caller instant
-            # (if one was even supplied) describes a different tree, or no tree at
-            # all, and must never leak onto the tree just fetched here.
-            #
-            # Task 2964: `_tasks_snapshot_at` is the instant the per-task snapshot
-            # below (task_by_id, and therefore every heartbeat_at it carries) was
-            # read. It is threaded into corroboration_verdict ONLY to age-check
-            # that snapshot's own heartbeat_at against DEFAULT_CLAIMANT_HEARTBEAT_TTL, so it
-            # must be the snapshot's clock, not the clock at the moment the gate
-            # runs: the gate fires AFTER the focused S1→S2→S3 stages, i.e. after
-            # minutes of LLM work, and the TTL is 10 minutes — comparable to a
-            # whole pass. Using a fresh now() there would age a heartbeat that was
-            # fresh when read past the TTL purely because the pass was slow,
-            # reporting corroborated=False for a task that is in fact live and
-            # filing a spurious stranded-work escalation — task 4115 found this
-            # happening on exactly the caller-supplied-tree path, the one
-            # production always takes (run_full_cycle threads its pre-stage-loop
-            # fetch straight through): this stamp used to be an unconditional
-            # datetime.now(UTC) taken here regardless of which tree was in play,
-            # so a caller's own (earlier, more accurate) read instant was silently
-            # discarded. Pinning the clock to the read makes the verdict "was
-            # there a fresh per-task signal in the snapshot we hold" — evaluable,
-            # and biased toward suppression (the fail-safe direction) rather than
-            # toward escalating. task_by_id's own staleness is pre-existing and
-            # orthogonal.
-            _tasks_snapshot_at: datetime
-            if filtered_task_tree is not None:
-                remediation_tree = filtered_task_tree
-                _tasks_snapshot_at = resolve_tree_read_instant(
-                    filtered_task_tree_fetched_at,
-                    event='reconciliation.remediation_tree_read_instant_missing',
-                    extra={'project_id': project_id, 'parent_run_id': parent_run_id},
-                )
-            else:
-                remediation_tree = await self._fetch_filtered_task_tree(project_root)
-                _tasks_snapshot_at = datetime.now(UTC)
-
-            # Task 2417: cheap, deterministic freshness pre-check — BEFORE any
-            # stage is built or run. Filters cross-project scope-correction
-            # findings whose subject task is unchanged since the last
-            # consolidated snapshot out of `findings`, the single choke point
-            # shared by both Stage 1 (remediation_findings, wired below via
-            # _configure_consolidator) and Stage 2 (remediation_mode=True — no
-            # findings list of its own) remediation re-derivation. Best-effort:
-            # any failure here (unresolvable project, get_task/Mem0 errors, ...)
-            # falls back to the original, unfiltered `findings` — see the
-            # fused_memory.reconciliation.scope_freshness module docstring.
-            # `freshness` is pre-initialized to None so the except branch below
-            # (the pre-check raising before ever assigning it) leaves an
-            # unambiguous "pre-check did not run" sentinel for the short-circuit
-            # guard just below to key off of.
-            # `max_consecutive_skips` is wired to the SAME
-            # _INTEGRITY_FINDING_RECURRENCE_THRESHOLD used by the persistence-gated
-            # escalation loop below (amendment: reviewer finding
-            # robustness_silent_degradation) — a (task_ref, flag_key) pair can be
-            # skipped by the pre-check at most threshold-1 cycles in a row before
-            # it is forced back through a real Stage 1-3 pass. The cap ALONE is
-            # not sufficient for the loud-failure guarantee, though: the
-            # persistence-gated escalation loop only counts a run toward a
-            # finding's recurrence if that run's stage_reports carries an
-            # integrity_check entry, and a short-circuited run built none.  The
-            # short-circuit block below also stamps `freshness.skipped` into a
-            # synthetic integrity_check report before completing the run
-            # (amendment — reviewer finding behavior_change), so BOTH the cap's
-            # periodic forced re-investigation AND every intervening
-            # short-circuited skip contribute to the window — only together do
-            # they guarantee a genuinely stranded cross-project thread escalates
-            # within a bounded number of cycles instead of being silently
-            # suppressed forever.
-            freshness: ScopeFreshnessResult | None = None
-            try:
-                if self.taskmaster is None:
-                    raise RuntimeError('taskmaster is not configured')
-                freshness = await precheck_scope_correction_freshness(
-                    memory_service=self.memory,
-                    taskmaster=self.taskmaster,
-                    project_id=project_id,
-                    resolve_project_root=self._resolve_known_root,
-                    run_id=run_id,
-                    findings=findings,
-                    max_consecutive_skips=_INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
-                )
-                findings = freshness.to_reinvestigate
-                skipped_task_refs = []
-                for _skipped in freshness.skipped:
-                    _sig = compute_scope_signature(_skipped, project_id)
-                    if _sig is not None:
-                        skipped_task_refs.append(_sig[0])
-                logger.info(
-                    'reconciliation.scope_freshness_precheck',
-                    extra={
-                        'run_id': run_id,
-                        'project_id': project_id,
-                        'skipped_task_refs': skipped_task_refs,
-                        **freshness.stats,
-                    },
-                )
-            except Exception as exc:
-                logger.warning(
-                    'reconciliation.scope_freshness_precheck_wiring_failed',
-                    extra={'run_id': run_id, 'project_id': project_id, 'error': str(exc)},
-                )
-
-            # Short-circuit: every finding was confirmed fresh (unchanged) by the
-            # pre-check above — skip building/running any stage entirely (no LLM
-            # subprocess launches) and journal-complete the run as-is. Guarded on
-            # `freshness is not None` so a pre-check that raised (and therefore
-            # fell back to the original, unfiltered `findings` above) never
-            # short-circuits — only a POSITIVE freshness confirmation may skip
-            # remediation, never an error/uncertainty path.
-            if freshness is not None and not findings and freshness.skipped:
-                logger.info(
-                    'reconciliation.remediation_skipped_all_fresh',
-                    extra={
-                        'run_id': run_id,
-                        'project_id': project_id,
-                        'parent_run_id': parent_run_id,
-                        **freshness.stats,
-                    },
-                )
-                # Stamp the skipped findings into a synthetic integrity_check
-                # stage report BEFORE completing the run, so this short-circuited
-                # run still counts toward _finding_persistence_count's lookback
-                # window exactly as a real Stage 3 re-flag would have (task 2417
-                # amendment — reviewer finding behavior_change).  Without this,
-                # a short-circuited run occupied a slot in the persistence
-                # window while contributing 0, and the loud-failure guarantee
-                # described above depended on BOTH the consecutive-skip cap's
-                # periodic forced re-investigation AND this stamp — the cap
-                # alone forces a real pass only every threshold-th cycle, which
-                # is not by itself enough to saturate the persistence window.
-                # No stage is built or run here, so the report records that no
-                # agent was launched and spans the run itself.
-                run.completed_at = datetime.now(UTC)
-                run.stage_reports[StageId.integrity_check] = StageReport(
-                    stage=StageId.integrity_check,
-                    started_at=run.started_at,
-                    completed_at=run.completed_at,
-                    items_flagged=list(freshness.skipped),
-                    agent_outcome=StageAgentOutcome.not_launched,
-                )
-                await self.journal.update_run_stage_reports(run)
-                run.status = RunStatus.completed
-                await self.journal.complete_run(run_id, 'completed')
-                return
-
-            stages = self._make_stages(scope)
-            # Configure stages for remediation mode
-            stage1 = stages[0]
-            stage2 = stages[1]
-            assert isinstance(stage1, MemoryConsolidator)
-            assert isinstance(stage2, TaskKnowledgeSync)
-            self._configure_consolidator(
-                stage1, tier,
-                remediation_findings=findings,
-                filtered_task_tree=remediation_tree,
-                filtered_task_tree_fetched_at=_tasks_snapshot_at,
-            )
-            self._configure_task_sync(
-                stage2,
-                filtered_task_tree=remediation_tree,
-                filtered_task_tree_fetched_at=_tasks_snapshot_at,
-                remediation_mode=True,
-            )
-
-            watermark = await self.journal.get_watermark(project_id)
-            reports = []
-            for stage in stages:
-                current_stage_name = stage.stage_id
-                self._active_runs.enter_stage(
-                    parent_run_id, current_stage_name, stage_run_id=run_id,
-                )
-
-                # Task 4186 — pre-Stage-3 cycle_summary flush, the very same
-                # call run_full_cycle makes (see the long WHY comment there);
-                # both go through _flush_cycle_summaries so the two drivers
-                # cannot drift. Same defect on this driver: a Stage-2 in-stage write that failed transiently is
-                # only re-attempted in the finally below, i.e. AFTER this pass's
-                # own Stage 3 has already read the ledger and ruled the summary
-                # genuinely absent. The stakes differ — this driver's Stage-3
-                # findings feed the persistence-gated escalation path, so a
-                # false "summary missing" here costs an escalation rather than a
-                # second remediation pass — but the window is the same one.
-                #
-                # Anchored at run.started_at because this driver has no separate
-                # cycle_start_time local, exactly as its own finally already is.
-                # The helper's Stage 1 arm is INERT here by that arm's
-                # run_type != RunType.remediation gate (a remediation pass's
-                # Stage 1 deliberately writes no summary of its own), so it can
-                # never fabricate a Stage-1 row.
-                if current_stage_name is StageId.integrity_check:
-                    await self._flush_cycle_summaries(
-                        run, run_id, project_id, current_stage_name,
-                        run.started_at,
-                    )
-
-                report = await stage.run(
-                    [], watermark, reports, run_id, model=tier.model,
-                )
-                reports.append(report)
-                run.stage_reports[stage.stage_id] = report
-
-            # Do NOT update watermark — remediation processed no new episodes/events
-
-            run.completed_at = datetime.now(UTC)
-            run.status = RunStatus.completed
-            await self.journal.complete_run(run_id, 'completed')
-
-            # Cross-check self-reported stats against write-journal ops before
-            # the judge reads them (same as run_full_cycle).
-            await verify_and_rewrite_stats(
-                run_id, run.stage_reports, self.journal.write_journal,
-            )
-
-            # Persist stage reports before judge (same fix as run_full_cycle)
-            await self.journal.update_run_stage_reports(run)
-
-            # Judge review for remediation run. Same _spawn_judge seam as
-            # run_full_cycle: durable judge_pending marker + tracked task (task 2708).
-            if self.judge:
-                await self._spawn_judge(run_id, project_id)
-
-            await self._escalate_persistent_findings(
-                run, scope, TreeSnapshot(tree=remediation_tree, read_at=_tasks_snapshot_at),
-            )
-
-        except asyncio.CancelledError as e:
-            run.status = RunStatus.failed
-            run.error = RunError.from_exception(
-                e, failed_stage=current_stage_name,
-                message='Remediation pass cancelled (shutdown, timeout or external cancellation)',
-            )
-            try:
-                await asyncio.shield(self.journal.complete_run(run_id, 'failed'))
-            except BaseException as cleanup_err:
-                logger.error(
-                    'complete_run(failed) failed after remediation cancellation: %r (%s)',
-                    cleanup_err,
-                    sqlite_log_fields(run_id, sqlite_classification(cleanup_err)),
-                )
-            logger.error(
-                'Remediation pass %s (parent %s) cancelled for %s (stage: %s)',
-                run_id, parent_run_id, project_id, current_stage_name,
-            )
-            raise
-        except AllAccountsCappedException as e:
-            run.status = RunStatus.failed
-            run.error = RunError.from_exception(e, failed_stage=current_stage_name, deferred=True)
-            await self.journal.complete_run(run_id, 'failed')
-            # Do NOT re-raise — parent run already completed
-            # Do NOT restore events — there are none (remediation has no drained events)
-            logger.warning(
-                f'Remediation deferred: all accounts capped during stage '
-                f'{current_stage_name} ({e.retries} retries in {e.elapsed_secs:.1f}s)'
-            )
-        except Exception as e:
-            error = RunError.from_exception(e, failed_stage=current_stage_name)
-            logger.error(
-                'Remediation pass failed: %s (%s)', e, sqlite_log_fields(run_id, error.sqlite),
-            )
-            run.status = RunStatus.failed
-            run.error = error
-            try:
-                await self.journal.complete_run(run_id, 'failed')
-            except Exception as write_err:
-                logger.error(
-                    'complete_run(failed) failed after remediation failure: %r (%s)',
-                    write_err,
-                    sqlite_log_fields(run_id, sqlite_classification(write_err)),
-                )
-            # Do NOT re-raise — parent run already completed
-            # Do NOT restore events — there are none
-            await self._escalate_off_loop(
-                _RECON_INTEGRITY_ISSUE_CATEGORY,
-                run_id,
-                f'Remediation pass failed at {current_stage_name}: {e}',
-            )
-
-        finally:
-            # TERMINAL backstop, mirroring drive's: task 4186 hoisted a
-            # copy of this call to the top of the Stage-3 iteration above (the
-            # pre-Stage-3 flush). This stays as the last resort for the paths
-            # that flush cannot reach — a stage that raised before Stage 3 — and
-            # as the second attempt after a flush attempt that did not CONFIRM.
-            # A flush that DID confirm makes it no-op via
-            # _cycle_summary_ledger_write_missing's write-recovered exclusion.
-            #
-            # Task 3732: unlike the helper's Stage 1 arm — which deliberately
-            # no-ops on a remediation pass, since Stage 1 skips its own summary
-            # write there — the Stage 2 backstop is wired into this driver with
-            # NO remediation exclusion: Stage 2's in-stage write is unconditional
-            # by explicit design, so a lost row here is a genuine gap. Anchored
-            # at run.started_at (this driver has no separate cycle_start_time
-            # local), and placed strictly before the stage_reports persist so
-            # the persisted copy captures whatever markers either arm stamped.
-            await self._flush_cycle_summaries(
-                run, run_id, project_id, current_stage_name, run.started_at,
-            )
-            # Hand the parent's entry back before the GC deletes this run's
-            # transcripts, so the cycle's tail ages from this pass's end.
-            if current_stage_name is not None:
-                self._active_runs.enter_stage(
-                    parent_run_id, current_stage_name, stage_run_id=parent_run_id,
-                )
-            await self._persist_stage_reports_then_gc_config_dir(run)
+        return await self.drive(RunRequest.remediation(
+            scope, parent_run_id=parent_run_id, findings=findings, tier=tier, tree=tree,
+        ))
 
 
 # ── Backlog iteration ──────────────────────────────────────────────────
