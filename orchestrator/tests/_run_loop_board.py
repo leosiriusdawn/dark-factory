@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -94,7 +94,8 @@ class Board:
         self.max_live = 0
         self.turnover_waits = 0
         self.restart_safe_waits = 0
-        self.stranded_sweep = AsyncMock(return_value=0)
+        self._drained_sweep_aborts = 0
+        self.stranded_sweep = AsyncMock(side_effect=self._stranded_sweep)
         self._change = asyncio.Event()
         self._all_open = False
         self._inside_next_restricted_tick: Callable[[], Awaitable[None]] | None = None
@@ -150,6 +151,23 @@ class Board:
     def drained_sweeps(self) -> int:
         """The stranded in-progress sweeps the run loop made on finding its queue drained."""
         return sum(1 for call in self.stranded_sweep.await_args_list if call.kwargs.get('mid_run'))
+
+    def abort_drained_sweeps(self, count: int) -> None:
+        """Make the next *count* drained-queue sweeps abort, as one does on a failed ``get_statuses`` read."""
+        self._drained_sweep_aborts = count
+
+    def stop_run_when(self, predicate: Callable[[], bool] | None) -> None:
+        """End a run-forever ``Harness.run`` at the first dispatch tick to begin while *predicate* holds."""
+        self._stop_run_when = predicate
+
+    async def _stranded_sweep(
+        self, *, mid_run: bool = False, on_abort: Callable[[], None] | None = None, **_: object,
+    ) -> int:
+        if mid_run and self._drained_sweep_aborts:
+            self._drained_sweep_aborts -= 1
+            if on_abort is not None:
+                on_abort()
+        return 0
 
     def _changed(self) -> None:
         change, self._change = self._change, asyncio.Event()
@@ -320,28 +338,36 @@ async def run_driven(h: Harness, board: Board, drive: Callable[[], Awaitable[Non
 async def run_forever_until(
     h: Harness,
     board: Board,
-    drive: Callable[[], Coroutine[object, object, None]],
+    drive: Callable[[], Awaitable[None]],
     stop_when: Callable[[], bool],
 ) -> None:
     """Run ``h.run()`` forever, as a service does, in this task while ``drive`` steers it.
 
     The run ends at the first dispatch tick to begin once ``drive`` has
     returned and ``stop_when()`` holds, or once ``drive`` has failed, whose
-    error is then raised.
+    error is then raised.  A finished or failed drive opens every gate, so a
+    loop waiting on held slots still reaches that tick.
     """
-    steering = asyncio.create_task(drive())
+
+    async def driver() -> None:
+        try:
+            await drive()
+        finally:
+            board.open_all()
+
+    steering = asyncio.create_task(driver())
 
     def stop() -> bool:
         if not steering.done():
             return False
         return steering.cancelled() or steering.exception() is not None or stop_when()
 
-    board._stop_run_when = stop
+    board.stop_run_when(stop)
     try:
         with contextlib.suppress(_StopRun):
             await h.run(until_idle=False)
     finally:
-        board._stop_run_when = None
+        board.stop_run_when(None)
         if not steering.done():
             steering.cancel()
     await steering
