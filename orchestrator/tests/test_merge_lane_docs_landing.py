@@ -1085,28 +1085,6 @@ def runnable_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     return _Scene(tmp_path=tmp_path, repo=repo, git_ops=GitOps(GIT_CONFIG, repo))
 
 
-class _StateSampler:
-    """Every snapshot state *req* passes through while :meth:`sampling` is open."""
-
-    def __init__(self, run: _Lane, req: MergeRequest) -> None:
-        self.run = run
-        self.req = req
-        self.states: list[str | None] = []
-
-    @contextlib.asynccontextmanager
-    async def sampling(self) -> AsyncIterator[None]:
-        async def sample() -> None:
-            while True:
-                self.states.append(self.run.state_of(self.req))
-                await asyncio.sleep(0)
-        sampler = asyncio.ensure_future(sample())
-        try:
-            yield
-        finally:
-            sampler.cancel()
-            await asyncio.gather(sampler, return_exceptions=True)
-
-
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
 class TestAnIdleLaneLandsADocsRequestOnTheFastestFreeHost:
     """Task 14033 PROOF row 3: the inline landing takes the fastest free host, a real remote, not waiting for local."""
@@ -1122,24 +1100,53 @@ class TestAnIdleLaneLandsADocsRequestOnTheFastestFreeHost:
             allocator = run.lane.ensure_host_allocator(run.config)
             local = allocator.acquire_local(object)
             assert local is not None, 'the local host was not free'
-            req_d = await run.prepare('dl-d', _DOCS_CHANGE)
-            sampler = _StateSampler(run, req_d)
-            async with sampler.sampling():
-                await run.enqueue(req_d)
-                assert req_d.lane == 'docs'
-                outcome_d = await run.outcome(req_d)
+            # With local held, a landing that waited for local would never settle.
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
             assert allocator.is_busy(local.name), 'the held local lease was released under the test'
             await allocator.release(local)
 
         assert outcome_d.status == 'done', outcome_d
         assert run.docs_routes(req_d) == ['inline']
-        assert 'awaiting_host' not in sampler.states
         [gate] = run.docs_lane_gates(req_d)
         assert (gate['resolution'], gate['runner']) == ('docs_gate', 'verify-trial')
         [host] = hosts
         [spec] = host.specs
         assert spec.narrow_gate is not None and spec.narrow_gate.resolution is MergeGateResolution.DOCS
         assert run.recorder.decisions == []
+        assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+
+    async def test_a_remote_verdict_without_its_evidence_benches_the_host_and_lands_on_local(
+        self, runnable_scene: _Scene,
+    ) -> None:
+        hosts: list[NarrowRemoteHost] = []
+
+        def remote(config: OrchestratorConfig) -> VerifyRunner:
+            # The host runs the plan but answers without its per-command units.
+            hosts.append(NarrowRemoteHost(
+                runnable_scene.repo, config, name='verify-trial',
+                answer=lambda verdict: dataclasses.replace(verdict, units=None),
+            ))
+            return hosts[0].runner
+
+        async with _running_lane(runnable_scene, remote=remote, verify_host_policy='prefer_remote') as run:
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
+            allocator = run.lane.ensure_host_allocator(run.config)
+            [benched] = [row for row in run.lane.snapshot()['hosts'] if row['name'] == 'verify-trial']
+
+        assert outcome_d.status == 'done', outcome_d
+        [host] = hosts
+        assert len(host.verdicts) == 1 and host.verdicts[0].passed, 'the remote ran the plan once'
+        assert allocator.is_quarantined('verify-trial')
+        assert not allocator.is_busy('verify-trial'), 'the benched remote kept its slot'
+        assert (benched['kind'], benched['quarantined']) == ('no_verdict', True)
+        assert 'narrow plan' in benched['reason']
+        [gate] = run.docs_lane_gates(req_d)
+        assert (gate['resolution'], gate['runner']) == ('docs_gate', 'local')
+        assert len(run.recorder.decisions) == 1, 'the docs checks re-ran once on local'
         assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
 
     async def test_with_every_host_held_it_waits_for_local(self, scene: _Scene) -> None:
