@@ -49,10 +49,12 @@ from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.narrow_gate_class import GateClassification, MergeGateResolution
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_cache.registry import registry_db_path
+from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_evidence import UnitOutcome
-from orchestrator.verify_plan import VerifyPlan
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     CANCEL_PROBE_INTERVAL_SECS,
     GIT_PUSH_SSH_CONFIG,
@@ -77,6 +79,7 @@ from orchestrator.verify_runner import (
     spec_from_json,
     spec_to_json,
 )
+from orchestrator.verify_spec_shared import canonical_json
 
 pytestmark = pytest.mark.medium
 
@@ -407,6 +410,39 @@ class TestMergeVerifySpec:
         spec = dataclasses.replace(self._make_spec(), merge_config_only_full_gate_globs=())
         assert MergeVerifySpec.from_dict(spec.to_dict()).merge_config_only_full_gate_globs == ()
         assert spec_from_json(spec_to_json(spec)).merge_config_only_full_gate_globs == ()
+
+    # --- task 14033: a narrow decision rides the spec to a remote host ---
+
+    def test_a_carried_narrow_gate_round_trips(self):
+        plan = VerifyPlan(runs=(
+            PlannedRun('src/a', parse_config_command('pytest src/a/tests/test_guard.py'), ScopeKind.FILE_SCOPED,
+                       'pytest: docs_gate: guard', scoped_targets=('src/a/tests/test_guard.py',)),
+        ))
+        decision = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), plan, ('docs/x.md',))
+        wire = NarrowGateWire.of(decision, [ModuleConfig(prefix='src/a', test_command='pytest src/a')])
+        spec = dataclasses.replace(self._make_spec(), narrow_gate=wire)
+
+        restored = spec_from_json(spec_to_json(spec))
+
+        assert restored == spec
+        assert restored.narrow_gate is not None and restored.narrow_gate.decision() == decision
+
+    def test_a_spec_without_a_narrow_gate_is_byte_identical_to_a_pre_14033_spec(self, tmp_path):
+        spec = build_merge_verify_spec(
+            OrchestratorConfig(project_root=tmp_path),
+            [ModuleConfig(prefix='src/a', test_command='pytest src/a', type_check_command='pyright src/a')],
+            ('src/a/f.py',),
+        )
+        record = spec.to_dict()
+
+        assert spec.narrow_gate is None
+        assert 'narrow_gate' not in record
+        assert set(record) == {
+            'verify_commands', 'unscoped_typecheck', 'task_files', 'verify_env', 'cold_timeout_secs',
+            'is_merge_verify', 'merge_verify_workspace', 'merge_verify_breadth', 'global_verify_command',
+            'verify_cold_preprovision_command', 'scope_cargo', 'merge_config_only_full_gate_globs', 'verify_cache',
+        }
+        assert spec_to_json(spec) == canonical_json(record)
 
 
 # ---------------------------------------------------------------------------
