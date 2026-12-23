@@ -37,6 +37,7 @@ from _merge_test_schedule_readout_scene import (
     would_leak,
 )
 from _scripts_loader import SCRIPTS_DIR, load_script
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.merge_test_schedule.model import PRICED_CLASSES, FileClass, ModelFit
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailableReason
@@ -46,18 +47,14 @@ from orchestrator.verify_outcome_store import Stage
 pytestmark = pytest.mark.medium
 
 SCRIPT = SCRIPTS_DIR / 'merge_test_schedule_readout.py'
+#: CPU seconds the bare-python live check may spend; it reads two small sqlite files.
+BARE_LIVE_CHECK_OWN_TIME_BUDGET_SECS = 60.0
 CONDITIONS = ('schedule_blocks', 'coverage_from_verdicts', 'remote_digest_matched')
 
 
 @pytest.fixture(scope='module')
 def readout():
     return load_script('merge_test_schedule_readout.py', 'merge_test_schedule_readout_under_test')
-
-
-@pytest.fixture(autouse=True)
-def _config_env(monkeypatch):
-    """load_config records the path it loaded in ORCH_CONFIG_PATH; monkeypatch restores it after each test."""
-    monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
 
 
 @pytest.fixture
@@ -197,13 +194,15 @@ class TestLiveCheck:
 
 
 class TestLiveCheckUnderBarePython:
-    """-S drops site-packages, so a module-level import outside the stdlib fails the run."""
+    """-S drops site-packages and -E the PYTHON* environment, so a module-level import outside the stdlib and
+    the checkout's own stdlib-only source (bound by _checkout, which needs the script's directory on sys.path,
+    hence not -I) fails the run."""
 
     @staticmethod
     def _bare(scene: ReadoutScene) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, '-I', '-S', str(SCRIPT), '--live-check', '--project-root', str(scene.root)],
-            capture_output=True, text=True, check=False, timeout=120,
+        return run_on_own_time(
+            [sys.executable, '-E', '-S', str(SCRIPT), '--live-check', '--project-root', str(scene.root)],
+            budget=BARE_LIVE_CHECK_OWN_TIME_BUDGET_SECS,
         )
 
     def test_a_passing_scene_exits_as_main_does(self, readout, capsys, scene):

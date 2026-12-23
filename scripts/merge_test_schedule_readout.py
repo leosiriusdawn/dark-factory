@@ -6,8 +6,9 @@ Usage:
     uv run --project orchestrator python scripts/merge_test_schedule_readout.py
         [--project-root ROOT] [--config PATH] [--days N] [--json] [--turn-on-check]
 
---live-check runs under a bare python3 with no virtualenv: this file imports only the standard library at
-module level. The readout and --turn-on-check import the orchestrator package, so they run under
+--live-check runs under a bare python3 with no virtualenv: at module level this file imports only the
+standard library and shared.project_layout, a stdlib-only module that ``import _checkout`` binds from this
+checkout's own source. The readout and --turn-on-check import the orchestrator package, so they run under
 ``uv run --project orchestrator`` or the main checkout's ``.venv/bin/python``.
 
 The window is [now - days, now), 14 days unless --days says otherwise. --project-root defaults to the main
@@ -37,6 +38,9 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import _checkout as _checkout
+from shared.project_layout import orchestrator_data_dir, runs_db
 
 DEFAULT_DAYS = 14
 NOTE_CAP = 400
@@ -97,10 +101,6 @@ def _main_checkout() -> Path:
 def _connect_ro(path: Path) -> sqlite3.Connection:
     """Open *path* read-only: a write fails loudly and a wrong path raises instead of creating a db."""
     return sqlite3.connect(f'file:{path.resolve()}?mode=ro', uri=True)
-
-
-def _data_dir(root: Path) -> Path:
-    return root / 'data' / 'orchestrator'
 
 
 def compact_line(payload: dict[str, Any], list_key: str) -> str:
@@ -171,13 +171,12 @@ def _digest_matched(block: dict[str, Any]) -> bool:
 
 
 def live_check(root: Path, start: datetime, end: datetime) -> int:
-    data = _data_dir(root)
     try:
-        blocks = _live_blocks(data / 'runs.db', start, end)
+        blocks = _live_blocks(runs_db(root), start, end)
         run_keys = [block['run_key'] for block in blocks if isinstance(block.get('run_key'), str)]
         counts = {
             SCHEDULE_BLOCKS: len(blocks),
-            COVERAGE_FROM_VERDICTS: _live_coverage(data / 'merge_test_schedule.db', run_keys),
+            COVERAGE_FROM_VERDICTS: _live_coverage(orchestrator_data_dir(root) / 'merge_test_schedule.db', run_keys),
             REMOTE_DIGEST_MATCHED: sum(1 for block in blocks if _digest_matched(block)),
         }
     except sqlite3.Error as exc:
