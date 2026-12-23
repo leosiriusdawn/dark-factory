@@ -23,10 +23,16 @@ import yaml
 from _gate_fixtures import gate_argv, gated_remote_runner
 from _git_fixtures import RepoSeed, seed_repo
 from _narrow_gate_fixtures import REGISTERED_MODULE, scene_config_with_registry
+from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.verify import VerifyResult, narrow_merge_gate_decision
+from orchestrator.verify_cmd import ToolKind
+from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_plan import planned_run_leg
 from orchestrator.verify_runner import (
     MergeVerifySpec,
     RemoteRunner,
@@ -107,6 +113,34 @@ async def seeded_decision(
     decision = await narrow_merge_gate_decision(repo, config, base_sha=base, merge_sha=merge)
     assert decision.resolution.is_narrow, decision
     return SeededDecision(decision, config, repo, base, merge)
+
+
+def evidenced_verdict(wire: NarrowGateWire, *, passed: bool = True) -> VerifyResult:
+    """A verdict on *wire*'s plan carrying its per-command evidence: plan identity, a unit per
+    planned command, and a junit table with one executed case per pytest test leg."""
+    commanded = [run for run in wire.plan.runs if run.cmd is not None]
+    return VerifyResult(
+        passed=passed, test_output='', lint_output='', type_output='',
+        summary='All checks passed' if passed else 'Failures: 1 failed',
+        category='passed' if passed else 'test_failure',
+        failing_test_ids=[], skipped_test_ids=[],
+        narrow_gate=wire.resolution, plan=wire.plan.to_dict(),
+        units=tuple(
+            VerifyUnit(
+                module_leg_name(run.module_prefix, leg), UnitTier.MODULE, None,
+                UnitOutcome.RAN_GREEN if passed else UnitOutcome.RAN_RED,
+            )
+            for run in commanded if (leg := planned_run_leg(run)) is not None
+        ),
+        case_timings=tuple(
+            LegCaseTimings(run.module_prefix, None, CaseTimingTable(
+                floor_secs=0.0, rows_below_floor=0,
+                cases=(JunitCase('tests.test_guard', 'test_guard', 0.25, CaseOutcome.PASSED),),
+            ))
+            for run in commanded
+            if run.cmd is not None and run.cmd.tool is ToolKind.PYTEST and planned_run_leg(run) is Leg.TEST
+        ),
+    )
 
 
 RunScoped = Callable[..., Awaitable[VerifyResult]]
