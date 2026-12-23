@@ -23,7 +23,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeAlias, TypeVar
 
-from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE, OUTAGE_EXIT_STATUS
+from shared.lane_probe import (
+    LANE_ROLE_VARIABLE,
+    NO_VERDICT_VARIABLE,
+    OFFLINE_LANE_ROLE,
+    OUTAGE_EXIT_STATUS,
+)
 from shared.proc_group import (
     reap_process_groups,
     scan_process_groups_under_path,
@@ -698,7 +703,9 @@ def command_runner(
 ) -> CommandRunner:
     """A generic command's detect seam: ``sh -c`` at idle nice/ionice in ``<wt>/<cmd.cwd>``.
 
-    A structured pytest command also writes a junit report into the pass directory.
+    A structured pytest command also writes a junit report into the pass directory.  The run's
+    environment carries ``NO_VERDICT_VARIABLE=1``, telling the command this lane reads its no-verdict exit
+    (``shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS``); no confirm or probe is told.
     """
 
     async def run_command(cmd: LaneCommand, wt_path: Path, head: str) -> tuple[int, str]:
@@ -708,7 +715,7 @@ def command_runner(
             ['sh', '-c', command],
             nice=nice_prefix('background'),
             cwd=await asyncio.to_thread(command_cwd, wt_path, cmd),
-            env=_lane_env(),
+            env={**_lane_env(), NO_VERDICT_VARIABLE: '1'},
             store=store,
             lane_pass=lane_pass,
             phase=Phase.DETECT,
