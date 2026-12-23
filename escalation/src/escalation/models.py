@@ -739,32 +739,11 @@ def is_harness_sentinel_role(agent_role: str | None) -> bool:
 # plans/review-all-s3-escalation-server-and-queue-boundary-prd.md, C6): the
 # connection-capability header names the harness sends and the server reads,
 # and the identity the watcher connects as.  Every client and the server read
-# these constants, so a rename cannot split them.
+# these constants, so a rename cannot split them.  parse_caller_identity below
+# is the one parse of the headers off a request (S2 PRD ε, C6).
 LEVELS_HEADER: str = 'X-Escalation-Levels'
 IDENTITY_HEADER: str = 'X-Escalation-Identity'
 WATCHER_AUTO_IDENTITY: str = 'orchestrator-escalation-watcher-auto'
-
-
-@dataclass(frozen=True)
-class CallerHeaders:
-    """The raw capability header values of one request (``None`` = absent)."""
-
-    levels_raw: str | None
-    identity: str | None
-
-
-def read_caller_headers(headers: Mapping[str, str]) -> CallerHeaders:
-    """The only reader of the capability headers off a request's headers.
-
-    Values come back verbatim: levels unparsed, and ``''`` distinct from an
-    absent header.
-    """
-    # fastmcp's get_http_headers lower-cases header names, so look up the
-    # lower-cased forms.
-    return CallerHeaders(
-        levels_raw=headers.get(LEVELS_HEADER.lower()),
-        identity=headers.get(IDENTITY_HEADER.lower()),
-    )
 
 
 class CallerChannel(StrEnum):
@@ -817,7 +796,7 @@ def _asserted_identity(headers: Mapping[str, str]) -> str | None:
     return raw
 
 
-def _parse_levels(headers: Mapping[str, str]) -> frozenset[int] | None:
+def _asserted_levels(headers: Mapping[str, str]) -> frozenset[int] | None:
     """The levels header as a set of ints, None when absent.
 
     Whitespace around each token is tolerated (``"0, 1"``). Fail-closed: an
@@ -847,7 +826,7 @@ def parse_caller_identity(headers: Mapping[str, str], *, in_request: bool) -> Ca
     """The one parse of a call's capability headers; raises BadCapabilityHeader."""
     return CallerIdentity(
         identity=_asserted_identity(headers),
-        levels=_parse_levels(headers),
+        levels=_asserted_levels(headers),
         channel=caller_channel(headers, in_request=in_request),
     )
 

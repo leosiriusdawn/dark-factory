@@ -31,7 +31,7 @@ plans/review-all-s3-escalation-server-and-queue-boundary-prd.md §κ): the
 mapping ``escalation.authority.watcher_connection_headers()`` returns -- the
 exact title-case headers the harness puts in the supervised watcher's
 mcp_config -- is sent verbatim to this running server, which reads it through
-``escalation.models.read_caller_headers`` after fastmcp lower-cases the names
+``escalation.models.parse_caller_identity`` after fastmcp lower-cases the names
 -> TestWatcherConnectionHeaders. Every other call here that impersonates the
 watcher sends the same mapping, so this module imports nothing from
 orchestrator.

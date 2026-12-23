@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, assert_never
 
 from fastmcp import FastMCP
-from fastmcp.server.dependencies import get_http_headers
+from fastmcp.server.dependencies import get_http_headers, get_http_request
 from pydantic import Field
 from shared.branch_names import bare_queued_branch_id
 from shared.escalation_project_scope import escalation_project_for
@@ -129,17 +129,21 @@ from escalation.models import (
     AGENT_FILABLE_LEVELS,
     KNOWN_SEVERITIES,
     RESOLUTION_CLASSES,
+    BadCapabilityHeader,
+    CallerChannel,
+    CallerIdentity,
     DuplicateOfRefused,
     Escalation,
     MainFixTaskRefusal,
     ResolutionClassRequired,
     Sentinel,
+    caller_channel,
     is_harness_sentinel_role,
     max_severity,
     note_to_file_class_conflict,
+    parse_caller_identity,
     parse_evidence,
     parse_filable_level,
-    read_caller_headers,
     recut_action_conflict,
 )
 from escalation.note_to_file import note_to_file_refusal
@@ -503,19 +507,43 @@ def _warn_if_unexpected_l1_filer(agent_role: str, task_id: str, category: str) -
     )
 
 
-def _parse_levels(raw: str) -> set[int]:
-    """Parse a comma-separated X-Escalation-Levels header value into a set of ints.
+def _in_http_request() -> bool:
+    """True when this call is served under an HTTP request; fastmcp raises RuntimeError outside one."""
+    try:
+        get_http_request()
+    except RuntimeError:
+        return False
+    return True
 
-    Whitespace around each token is tolerated (e.g. ``"0, 1"``). Raises
-    ``ValueError`` — fail-closed — when the header is empty/whitespace-only,
-    any token is empty (e.g. ``"0,,1"``), or any token is not a non-negative
-    integer (rejects negatives like ``"-1"`` and floats like ``"1.0"``), so a
-    malformed restriction is never silently treated as "no restriction".
-    """
-    tokens = [t.strip() for t in raw.split(',')]
-    if not tokens or any(not t or not t.isdigit() for t in tokens):
-        raise ValueError(f'invalid X-Escalation-Levels value: {raw!r}')
-    return {int(t) for t in tokens}
+
+# The request reader (S2 PRD ε, C6). Each helper reads this module's own
+# ``get_http_headers`` name, so an in-process test that monkeypatches it still
+# injects headers; such a call is parsed all the same, and its channel is
+# IN_PROCESS because no HTTP request is active.
+def _request_caller() -> CallerIdentity:
+    """The one parse of this call's capability headers; raises BadCapabilityHeader."""
+    return parse_caller_identity(get_http_headers(), in_request=_in_http_request())
+
+
+def _request_channel() -> CallerChannel:
+    """This call's channel, for a filing; never raises, so no header refuses a filing."""
+    return caller_channel(get_http_headers(), in_request=_in_http_request())
+
+
+def _caller_or_refusal() -> CallerIdentity | dict[str, Any]:
+    """This call's parsed caller, or the ``bad_capability_header`` refusal every reading tool answers."""
+    try:
+        return _request_caller()
+    except BadCapabilityHeader as exc:
+        return {'error': str(exc), 'code': exc.code}
+
+
+def _attributed_identity() -> str | None:
+    """The asserted identity for attribution only, None on a malformed header; never a refusal."""
+    try:
+        return _request_caller().identity
+    except BadCapabilityHeader:
+        return None
 
 
 def _get_merge_worker(harness: Any | None) -> Any | None:
@@ -1738,9 +1766,7 @@ def create_server(
         escalation_sink=_file_markup_residue,
         fact_sink=_emit_markup_fact,
         # Attribution only, never a gate: the same header stamp_triage reads.
-        host_attribution=lambda: HostAttribution(
-            agent_id=read_caller_headers(get_http_headers()).identity,
-        ),
+        host_attribution=lambda: HostAttribution(agent_id=_attributed_identity()),
     ))
     # --- Truncated-uuid citations (PRD uuid-prefix-resolution §4-C3) ---
     # After the markup guard, so a parameter it recovers is scanned too (B15).
@@ -2413,23 +2439,13 @@ def create_server(
     ) -> ResolveGateInput | dict[str, Any]:
         """Parse and read everything the resolve gates judge, or the parse refusal that stops first.
 
-        ``get_http_headers()`` answers ``{}`` outside an ASGI request (in-process
-        ``tool.fn()`` calls, stdio), so such a caller is header-less: unrestricted.
+        An in-process call (``tool.fn()``, stdio) is IN_PROCESS: no HTTP request is
+        active, so with no injected headers it is unrestricted.
         ``rec`` is a read-only gating snapshot; every write re-reads under the per-id lock.
         """
-        caller = read_caller_headers(get_http_headers())
-        levels: frozenset[int] | None = None
-        if caller.levels_raw is not None:
-            try:
-                levels = frozenset(_parse_levels(caller.levels_raw))
-            except ValueError:
-                return {
-                    'error': (
-                        f'unparseable X-Escalation-Levels header {caller.levels_raw!r}; '
-                        'expected comma-separated non-negative ints'
-                    ),
-                    'code': 'bad_capability_header',
-                }
+        caller = _caller_or_refusal()
+        if not isinstance(caller, CallerIdentity):
+            return caller
         rec = queue.get(escalation_id)
         if rec is None:
             return {'error': f'Escalation {escalation_id} not found'}
@@ -2453,8 +2469,7 @@ def create_server(
             resolution=resolution,
             resolution_class=resolution_class,
             ruled_by_human=ruled_by_human,
-            identity=caller.identity,
-            levels=levels,
+            caller=caller,
             rec=rec,
             members=members,
             candidates=tuple(cascade_candidates(rec, members)),
@@ -3318,16 +3333,21 @@ def create_server(
         *triaged_by* attribution: when the connection sends an
         X-Escalation-Identity header, that identity overrides the *triaged_by*
         arg — mirroring ``resolve_issue``'s non-spoofable ``resolved_by``
-        override (server.py's identity gate). This is attribution ONLY, never
-        a deny path, so the tool stays ungated: reading the identity header
-        must never turn an annotation into a level denial.
+        override (server.py's identity gate). An empty identity header counts
+        as none (``escalation.models.parse_caller_identity``). This is
+        attribution ONLY, never a level denial, so the tool stays ungated:
+        reading the identity header must never turn an annotation into one. A
+        malformed capability header is refused ``bad_capability_header``, as
+        by every tool that reads the headers.
 
         Returns the updated record as a full dict on success, or
         ``{'error': ...}`` when *escalation_id* is not found or not pending.
         """
-        identity = read_caller_headers(get_http_headers()).identity
-        if identity is not None:
-            triaged_by = identity
+        caller = _caller_or_refusal()
+        if not isinstance(caller, CallerIdentity):
+            return caller
+        if caller.identity is not None:
+            triaged_by = caller.identity
         esc = queue.stamp_triage(escalation_id, triaged_by=triaged_by, triage_note=triage_note)
         if esc is None:
             return {'error': f'Escalation {escalation_id} not found or not pending'}
@@ -3365,7 +3385,10 @@ def create_server(
         ``resolve_issue`` refuses its close (task 12940); one reaching a pending
         merge-halt record, with ``merge_halt_record_requires_human`` (task 14655).
         """
-        identity = read_caller_headers(get_http_headers()).identity
+        caller = _caller_or_refusal()
+        if not isinstance(caller, CallerIdentity):
+            return caller
+        identity = caller.identity
         return _level_forbidden_audit.observe(
             perform_claim(
                 queue,
@@ -3446,7 +3469,14 @@ def create_server(
           rationale correction needs a declarer that is not already present.
         - ``{'error': ...}`` — the record is not in the queue root, is
           unparseable, or is not pending.
+
+        A malformed capability header is refused first with
+        ``{'error': ..., 'code': 'bad_capability_header'}``, as by every tool
+        that reads the headers, and nothing is stamped.
         """
+        caller = _caller_or_refusal()
+        if not isinstance(caller, CallerIdentity):
+            return caller
         if not [entry for entry in declared_by if entry.strip()]:
             return {
                 'error': (
@@ -3514,8 +3544,10 @@ def create_server(
         an L0/L1-capped connection may amend an L2 it cannot resolve.
 
         *agent_role* attribution: an X-Escalation-Identity header overrides
-        the arg, mirroring ``triaged_by`` / ``resolved_by``.  Attribution only,
-        never a deny path.
+        the arg, mirroring ``triaged_by`` / ``resolved_by``; an empty identity
+        header counts as none.  Attribution only, never a level denial; a
+        malformed capability header is refused ``bad_capability_header``, as
+        by every tool that reads the headers.
 
         A recorded amendment bumps ``updated_at``, the watcher's re-assess
         trigger (``updated_at > triaged_at``).
@@ -3537,9 +3569,11 @@ def create_server(
         so the reason flock'd writes elsewhere stay inline (stated beside
         ``dedupe.py::submit_or_dedupe_off_loop``) does not apply.
         """
-        identity = read_caller_headers(get_http_headers()).identity
-        if identity is not None:
-            agent_role = identity
+        caller = _caller_or_refusal()
+        if not isinstance(caller, CallerIdentity):
+            return caller
+        if caller.identity is not None:
+            agent_role = caller.identity
 
         result = await asyncio.to_thread(
             queue.amend, escalation_id, root_cause=root_cause, summary=summary,
@@ -3766,11 +3800,15 @@ def create_server(
         it.  The caller gates, the eval-lane refusal among them, still run
         before any of this.
 
-        **Identity gate** (PRD task-status-authority C8/D7): the create side
-        is gated by ``escalation.authority.PROMOTE_ALLOWED`` — a connection
-        asserting an ``X-Escalation-Identity`` not in that set is denied
-        (``{'error': ..., 'code': 'level_forbidden'}``, no L2 minted); a
-        header-less connection (no identity asserted) is always allowed.
+        **Identity gate** (PRD task-status-authority C8/D7, S2 ε row 18):
+        identity first. A connection asserting an ``X-Escalation-Identity`` in
+        ``escalation.authority.PROMOTE_ALLOWED`` is admitted whatever its
+        levels, and one outside it is denied (``{'error': ..., 'code':
+        'level_forbidden'}``, no L2 minted). With no identity, a levels header
+        whose ceiling lacks level 2 (such as ``'0,1'``) is ``level_forbidden``.
+        A header-less connection is admitted and warned (S2 ε) until ο
+        refuses it. A malformed capability header is refused
+        ``bad_capability_header`` before any gate.
 
         **Refusal precedence**: the caller gates
         ``escalation/src/escalation/ladder_gates.py::PROMOTE_CALLER_GATES``
@@ -3960,10 +3998,13 @@ def create_server(
             {'error': '<reason>', 'code': 'sentinel_task_id_required',
              'required_task_ids': [<sorted sentinel task ids>]}
         """
-        identity = read_caller_headers(get_http_headers()).identity
+        caller = _caller_or_refusal()
+        if not isinstance(caller, CallerIdentity):
+            return caller
+        identity = caller.identity
         subject = f'task_id={task_id!r} root_cause={root_cause!r} members={member_ids!r}'
         if (refusal := first_refusal(
-            PROMOTE_CALLER_GATES, PromoteCaller(identity=identity, task_id=task_id),
+            PROMOTE_CALLER_GATES, PromoteCaller(caller=caller, task_id=task_id),
         )) is not None:
             return _refused(
                 'promote_to_l2', refusal, identity=identity, escalation_id=None, subject=subject,

@@ -4,7 +4,7 @@
 header names, the supervised watcher's identity and ``parse_caller_identity``,
 the only parse of those headers off a request (PRD
 ``plans/review-all-s2-typed-escalation-record-facts-prd.md`` ε, C6, superseding
-S3 κ's ``read_caller_headers``). The parse answers a frozen ``CallerIdentity``:
+S3 κ's raw header reader). The parse answers a frozen ``CallerIdentity``:
 the asserted identity, the levels restriction and the ``CallerChannel`` the
 call arrived on. ``caller_channel`` is the never-raising half that filings use.
 The record side is here too: ``Escalation.filed_via`` / ``resolved_via`` /

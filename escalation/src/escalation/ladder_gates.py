@@ -20,13 +20,14 @@ from escalation.action_effects import (
 )
 from escalation.authority import (
     PROMOTE_ALLOWED,
-    ROLE_LEVEL_ALLOWLIST,
     ClassSwitch,
+    effective_levels,
     l2_auto_close_class,
 )
 from escalation.declared_pins import blocking_pin_declarations, format_refusal
 from escalation.models import (
     INVALID_DUPLICATE_OF_CODE,
+    CallerIdentity,
     Escalation,
     duplicate_of_conflict,
     duplicate_of_survivor_conflict,
@@ -104,7 +105,8 @@ class ResolveGateInput:
     effect-only: no gate reads them; the archive effect does (the abandon pre-flight and
     ``queue.resolve``'s children). The gates judge ``candidates`` instead.
 
-    ``levels`` is the parsed ``X-Escalation-Levels`` header, or None when none was sent.
+    ``caller`` is the call's one parse of its capability headers (identity, levels, channel);
+    :attr:`identity` is its asserted identity.
     ``class_states`` is the policy-state file as read, or the PolicyStateUnreadable it raised.
     :attr:`record_disposition` is the row's record column, so the write a resolve makes is
     read from ``effect`` and never from the action name.
@@ -116,8 +118,7 @@ class ResolveGateInput:
     resolution: str
     resolution_class: str | None
     ruled_by_human: bool | None
-    identity: str | None
-    levels: frozenset[int] | None
+    caller: CallerIdentity
     rec: Escalation
     members: tuple[Escalation | None, ...]
     candidates: tuple[Escalation, ...]
@@ -131,6 +132,11 @@ class ResolveGateInput:
     survivor: Escalation | None
 
     @property
+    def identity(self) -> str | None:
+        """The caller's asserted identity, None when it sent none."""
+        return self.caller.identity
+
+    @property
     def record_disposition(self) -> RecordDisposition | None:
         """Where the row leaves the record; None for an action Table B has no row for."""
         return None if self.effect is None else self.effect.record_disposition
@@ -141,24 +147,12 @@ class ResolveGateInput:
         return self.record_disposition is not None and self.record_disposition.archives
 
 
-def _effective_levels(identity: str | None, levels: frozenset[int] | None) -> frozenset[int] | None:
-    """The levels a connection may change; None for unrestricted (decision D7).
-
-    A role in ROLE_LEVEL_ALLOWLIST is authoritative and a header only narrows it. Any other
-    connection gets its header's levels, and a header-less one is never default-denied.
-    """
-    role_ceiling = ROLE_LEVEL_ALLOWLIST.get(identity) if identity is not None else None
-    if role_ceiling is None:
-        return levels
-    return role_ceiling & levels if levels is not None else role_ceiling
-
-
 def capability_ceiling(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse a connection whose level ceiling excludes the record, bar the task-2630 L2 carve-out.
 
     The carve-out (``authority.py::l2_auto_close_class``) is asked only when the ceiling denies.
     """
-    effective = _effective_levels(ctx.identity, ctx.levels)
+    effective = effective_levels(ctx.caller)
     rec = ctx.rec
     if effective is None or rec.level in effective:
         return None
@@ -360,8 +354,17 @@ RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
 class PromoteCaller:
     """What the caller gates judge: who calls, and the task id it would mint the L2 under."""
 
-    identity: str | None
+    caller: CallerIdentity
     task_id: str
+
+    @property
+    def identity(self) -> str | None:
+        """The caller's asserted identity, None when it sent none."""
+        return self.caller.identity
+
+
+# The level promote_to_l2 mints.
+_PROMOTED_LEVEL = 2
 
 
 @dataclass(frozen=True)
@@ -411,12 +414,25 @@ def _eval_lane_contained(gate: str, subject: str) -> Refusal:
 
 
 def promote_identity(caller: PromoteCaller) -> Refusal | None:
-    """Refuse an identity outside ``authority.PROMOTE_ALLOWED``; a header-less caller is admitted."""
-    if caller.identity is None or caller.identity in PROMOTE_ALLOWED:
-        return None
-    return Refusal(gate='promote_identity', code='level_forbidden', facts={
-        'error': f'identity {caller.identity!r} is not permitted to mint L2 escalations',
-    })
+    """Authorise a promote by identity first, then by the levels ceiling of an unidentified caller.
+
+    An asserted identity is admitted when it is in ``authority.PROMOTE_ALLOWED`` and refused
+    otherwise, whatever its levels (the auto-watcher's {0,1} ceiling is not asked). With no
+    identity, a levels header whose ceiling lacks level 2 is refused. A header-less caller is
+    admitted, and warned and stamped unidentified by the server (S2 ε) until ο refuses it.
+    """
+    if caller.identity is not None:
+        if caller.identity in PROMOTE_ALLOWED:
+            return None
+        return Refusal(gate='promote_identity', code='level_forbidden', facts={
+            'error': f'identity {caller.identity!r} is not permitted to mint L2 escalations',
+        })
+    ceiling = effective_levels(caller.caller)
+    if ceiling is not None and _PROMOTED_LEVEL not in ceiling:
+        return Refusal(gate='promote_identity', code='level_forbidden', facts={
+            'error': f'connection not permitted to mint level-{_PROMOTED_LEVEL} escalations',
+        })
+    return None
 
 
 def eval_lane_task(caller: PromoteCaller) -> Refusal | None:

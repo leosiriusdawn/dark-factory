@@ -30,10 +30,10 @@ real HTTP, is pinned end to end by boundary row 16 in
 
 THE ``None`` / ``''`` DISTINCTION. A value of ``None`` omits the header
 ENTIRELY; any non-None value — including ``''`` — is sent verbatim. The gate is
-``is not None``, never truthiness, and the difference is observable end-to-end:
-``server.py::stamp_triage`` does ``if identity is not None: triaged_by =
-identity``, so an omitted header leaves the tool arg intact while an empty one
-stamps ``triaged_by == ''``. Both halves are pinned in
+``is not None``, never truthiness. Since S2 ε an empty identity header counts as
+none (``escalation.models.parse_caller_identity``), while an empty levels header
+is malformed (``bad_capability_header``), so the omission stays observable end
+to end on the levels header. Both halves of the helper's contract are pinned in
 ``test_escalation_http_helper.py``.
 """
 
