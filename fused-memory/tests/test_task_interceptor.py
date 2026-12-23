@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import json
 import logging
 import os
@@ -15139,13 +15140,25 @@ class TestSoftScopeCappedAdjudicationDefers:
 
     Leo's rule (shared/src/shared/cli_invoke.py): an invocation never ends on
     a cap, and a verdict is never left unmeasured.  The inline call keeps its
-    60 s bound because it runs inside submit_task; when that bound runs out
-    the branch defers, re-adjudicating with the shared 14-day patience in a
-    tracked background task, and the deferred run is what produces the census
-    line and, in enforce mode, the advisory escalation.
+    inline bound because it runs inside submit_task; when that bound runs out
+    the branch logs a ``soft_scope_lint.deferred`` line, so the firing is
+    counted before any wait, and re-adjudicates with the shared 14-day
+    patience in a tracked background task.  The deferred run is what produces
+    the census line, marked ``deferred=True``, and, in enforce mode, the
+    advisory escalation.
     """
 
-    async def _run(self, interceptor, tmp_path, caplog, second):
+    @dataclasses.dataclass(frozen=True)
+    class _Outcome:
+        result: Any
+        kwargs: dict[str, Any]
+        stub: Any
+        census_before: list[str]
+        deferrals_before: list[str]
+        census_after: list[str]
+        deferrals_after: list[str]
+
+    async def _run(self, interceptor, tmp_path, caplog, second) -> '_Outcome':
         from fused_memory.middleware.path_scope_adjudicator import AdjudicationVerdict
 
         registry = _soft_scope_registry(interceptor, tmp_path)
@@ -15169,17 +15182,22 @@ class TestSoftScopeCappedAdjudicationDefers:
             result = await interceptor._path_guard_or_skip(
                 kwargs, str(tmp_path / 'reify'), 'reify',
             )
-            census_before = self._census(caplog)
+            census_before = self._lines(caplog, 'soft_scope_lint.flagged')
+            deferrals_before = self._lines(caplog, 'soft_scope_lint.deferred')
             await interceptor.drain()
-        return result, kwargs, stub, census_before, self._census(caplog)
+        return self._Outcome(
+            result=result,
+            kwargs=kwargs,
+            stub=stub,
+            census_before=census_before,
+            deferrals_before=deferrals_before,
+            census_after=self._lines(caplog, 'soft_scope_lint.flagged'),
+            deferrals_after=self._lines(caplog, 'soft_scope_lint.deferred'),
+        )
 
     @staticmethod
-    def _census(caplog) -> list[str]:
-        return [
-            r.getMessage()
-            for r in caplog.records
-            if 'soft_scope_lint.flagged' in r.getMessage()
-        ]
+    def _lines(caplog, marker: str) -> list[str]:
+        return [r.getMessage() for r in caplog.records if marker in r.getMessage()]
 
     @staticmethod
     def _reject():
@@ -15195,23 +15213,44 @@ class TestSoftScopeCappedAdjudicationDefers:
         self, interceptor, tmp_path, caplog, monkeypatch,
     ):
         from fused_memory.middleware.path_scope_adjudicator import (
-            _ADJUDICATOR_CAP_WAIT_SANITY_SECS,
+            INLINE_CAP_WAIT_SANITY_SECS,
         )
 
         monkeypatch.delenv('FUSED_SOFT_SCOPE_ENFORCE', raising=False)
-        result, _, stub, census_before, census_after = await self._run(
-            interceptor, tmp_path, caplog, self._reject(),
-        )
+        outcome = await self._run(interceptor, tmp_path, caplog, self._reject())
 
-        assert result is None, 'a capped adjudication must never block creation'
-        first = stub.adjudicate.await_args_list[0].kwargs
+        assert outcome.result is None, 'a capped adjudication must never block creation'
+        first = outcome.stub.adjudicate.await_args_list[0].kwargs
         assert first.get(
-            'cap_wait_sanity_secs', _ADJUDICATOR_CAP_WAIT_SANITY_SECS,
-        ) == _ADJUDICATOR_CAP_WAIT_SANITY_SECS
-        assert not [line for line in census_before if 'failed=True' in line], (
-            f'a capped inline attempt is not an unmeasured failure: {census_before!r}'
+            'cap_wait_sanity_secs', INLINE_CAP_WAIT_SANITY_SECS,
+        ) == INLINE_CAP_WAIT_SANITY_SECS
+        assert outcome.census_before == [], (
+            f'a capped inline attempt is not a measured verdict: {outcome.census_before!r}'
         )
-        assert not [line for line in census_after if 'failed=True' in line]
+        assert not [line for line in outcome.census_after if 'failed=True' in line]
+
+    async def test_the_deferral_is_counted_before_the_wait(
+        self, interceptor, tmp_path, caplog, monkeypatch,
+    ):
+        """A restart during the 14-day wait cannot lose the firing from the census.
+
+        The deferral line is written inline, before the background wait, and
+        the deferred run's census line says it resolves a deferral, so
+        deferrals that never resolved are countable.
+        """
+        monkeypatch.delenv('FUSED_SOFT_SCOPE_ENFORCE', raising=False)
+        outcome = await self._run(interceptor, tmp_path, caplog, self._reject())
+
+        assert len(outcome.deferrals_before) == 1, outcome.deferrals_before
+        deferral = outcome.deferrals_before[0]
+        assert 'kinds=' in deferral
+        assert 'suggested_project=dark_factory' in deferral
+        assert 'enforced=False' in deferral
+        assert outcome.deferrals_after == outcome.deferrals_before, (
+            'the deferred run must not log a second deferral'
+        )
+        assert len(outcome.census_after) == 1
+        assert 'deferred=True' in outcome.census_after[0]
 
     async def test_deferred_run_waits_with_default_patience_and_censuses_the_real_verdict(
         self, interceptor, tmp_path, caplog, monkeypatch,
@@ -15219,10 +15258,9 @@ class TestSoftScopeCappedAdjudicationDefers:
         from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 
         monkeypatch.delenv('FUSED_SOFT_SCOPE_ENFORCE', raising=False)
-        _, kwargs, stub, _, census = await self._run(
-            interceptor, tmp_path, caplog, self._reject(),
-        )
+        outcome = await self._run(interceptor, tmp_path, caplog, self._reject())
 
+        stub, census = outcome.stub, outcome.census_after
         assert stub.adjudicate.await_count == 2
         first, second = (c.kwargs for c in stub.adjudicate.await_args_list)
         assert second['cap_wait_sanity_secs'] == DEFAULT_CAP_WAIT_SANITY_SECS
@@ -15233,25 +15271,45 @@ class TestSoftScopeCappedAdjudicationDefers:
         assert 'failed=False' in census[0]
         # Warn-only: the deferred verdict is observed, not acted on.
         assert interceptor._scope_violation_escalator.calls == []
-        assert 'possible_scope_mismatch' not in (kwargs.get('metadata') or {})
+        assert 'possible_scope_mismatch' not in (outcome.kwargs.get('metadata') or {})
 
     async def test_deferred_confirmed_misroute_files_the_advisory_in_enforce_mode(
         self, interceptor, tmp_path, caplog, monkeypatch,
     ):
         monkeypatch.setenv('FUSED_SOFT_SCOPE_ENFORCE', '1')
-        _, kwargs, _, _, census = await self._run(
-            interceptor, tmp_path, caplog, self._reject(),
-        )
+        outcome = await self._run(interceptor, tmp_path, caplog, self._reject())
 
         calls = interceptor._scope_violation_escalator.calls
         assert len(calls) == 1
         assert calls[0]['advisory'] is True
         assert calls[0]['suggested_project'] == 'dark_factory'
         assert calls[0]['llm_reason'] == 'the asked work is entirely dark-factory-side'
-        assert len(census) == 1
+        assert len(outcome.census_after) == 1
         # The submission was already handed on when the deferred verdict
         # landed, so its stamp goes to the deferred run's own copy only.
-        assert 'possible_scope_mismatch' not in (kwargs.get('metadata') or {})
+        assert 'possible_scope_mismatch' not in (outcome.kwargs.get('metadata') or {})
+
+    async def test_a_raise_in_the_deferred_run_is_logged_when_it_happens(
+        self, interceptor, tmp_path, caplog, monkeypatch,
+    ):
+        """No caller is left to see the deferred run fail, so its own callback says so."""
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError('stamp seam broke')
+
+        monkeypatch.setenv('FUSED_SOFT_SCOPE_ENFORCE', '1')
+        monkeypatch.setattr(interceptor, '_attach_possible_scope_mismatch', _boom)
+        await self._run(interceptor, tmp_path, caplog, self._reject())
+
+        failures = [
+            r for r in caplog.records
+            if r.levelno == logging.ERROR
+            and 'soft_scope_lint.deferred_run_failed' in r.getMessage()
+        ]
+        assert len(failures) == 1, [r.getMessage() for r in caplog.records]
+        assert failures[0].exc_info is not None
+        assert isinstance(failures[0].exc_info[1], RuntimeError)
+        assert 'suggested_project=dark_factory' in failures[0].getMessage()
 
 
 @pytest.mark.asyncio

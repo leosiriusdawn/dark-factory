@@ -133,7 +133,7 @@ Do not add explanatory text outside the JSON.
 # creation on the verdict, and it re-runs a capped adjudication
 # (AdjudicationVerdict.capped) in the background with the default patience, so
 # the cap is still waited out; only the client is not made to wait for it.
-_ADJUDICATOR_CAP_WAIT_SANITY_SECS: float = 60.0
+INLINE_CAP_WAIT_SANITY_SECS: float = 60.0
 
 # The invocations-ledger role this adjudicator's calls are recorded under.
 _LEDGER_ROLE = 'path_scope_adjudicator'
@@ -310,7 +310,7 @@ class PathScopeAdjudicator:
         project_id: str,
         suggested_project: str | None,
         project_root: str,
-        cap_wait_sanity_secs: float | None = _ADJUDICATOR_CAP_WAIT_SANITY_SECS,
+        cap_wait_sanity_secs: float | None = INLINE_CAP_WAIT_SANITY_SECS,
     ) -> AdjudicationVerdict:
         """Run the LLM adjudication and return a structured verdict.
 

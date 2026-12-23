@@ -293,8 +293,8 @@ class TestFailSafeOnLLMTrouble:
 class TestAdjudicateCapPatience:
     """adjudicate() takes its cap patience as a parameter (task 14768).
 
-    The inline call keeps the module's 60 s bound; the soft-scope branch's
-    background re-run passes the shared 14-day default.
+    The inline call keeps the module's INLINE_CAP_WAIT_SANITY_SECS; the
+    soft-scope branch's background re-run passes the shared 14-day default.
     """
 
     async def test_forwards_given_cap_wait_sanity_secs(self, tmp_path):
@@ -307,16 +307,15 @@ class TestAdjudicateCapPatience:
 
     async def test_defaults_to_the_inline_bound(self, tmp_path):
         from fused_memory.middleware.path_scope_adjudicator import (
-            _ADJUDICATOR_CAP_WAIT_SANITY_SECS,
+            INLINE_CAP_WAIT_SANITY_SECS,
         )
 
         adj = _make_adjudicator(tmp_path=tmp_path)
         with patch(_INVOKE_PATH, new=AsyncMock(return_value=_OK)) as mock_invoke:
             await _do_adjudicate(adj)
 
-        assert _ADJUDICATOR_CAP_WAIT_SANITY_SECS == 60.0
         assert mock_invoke.await_args is not None
-        assert mock_invoke.await_args.kwargs['cap_wait_sanity_secs'] == 60.0
+        assert mock_invoke.await_args.kwargs['cap_wait_sanity_secs'] == INLINE_CAP_WAIT_SANITY_SECS
 
 
 # ===========================================================================
