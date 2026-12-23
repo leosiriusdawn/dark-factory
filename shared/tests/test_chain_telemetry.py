@@ -6,7 +6,13 @@ import dataclasses
 
 import pytest
 
-from shared.chain_telemetry import ChainBucket, ChainTelemetry, summarize_chain_telemetry
+from shared.chain_telemetry import (
+    ChainBucket,
+    ChainTelemetry,
+    is_deep_chain,
+    summarize_chain_telemetry,
+    usable_chain_items,
+)
 
 
 def _histogram_counts(telemetry: ChainTelemetry) -> dict[int, tuple[int, int]]:
@@ -160,3 +166,25 @@ class TestSummarizeChainTelemetryLegacyDepthExclusion:
             [{'depth': d, 'chain_items': k, 'passed': True} for d, k in ((2, 1), (5, 4))], [],
         )
         assert telemetry.excluded_legacy_depth == 0, f'{telemetry=}'
+
+
+class TestPublicChainRules:
+    """The trust guard and deep threshold the Recent verifies list shares with the Deep chains card."""
+
+    @pytest.mark.parametrize('chain_items', [1, 3])
+    def test_a_native_positive_int_is_usable(self, chain_items):
+        value = usable_chain_items({'chain_items': chain_items})
+        assert value == chain_items and type(value) is int, f'{value=}'
+
+    @pytest.mark.parametrize(
+        'payload',
+        [{}, {'chain_items': None}, {'chain_items': '2'}, {'chain_items': True},
+         {'chain_items': 2.0}, {'chain_items': 0}],
+        ids=['absent', 'none', 'str', 'bool', 'float', 'zero'],
+    )
+    def test_an_untrusted_value_is_skipped_not_coerced(self, payload):
+        assert usable_chain_items(payload) is None, f'{payload=}'
+
+    @pytest.mark.parametrize(('chain_items', 'deep'), [(None, False), (1, False), (2, True), (5, True)])
+    def test_deep_threshold(self, chain_items, deep):
+        assert is_deep_chain(chain_items) is deep, f'{chain_items=}'
