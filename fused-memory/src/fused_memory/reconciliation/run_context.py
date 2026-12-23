@@ -38,15 +38,13 @@ class RunKind(StrEnum):
     REMEDIATION = 'remediation'
 
     @property
+    def policy(self) -> RunPolicy:
+        """This kind's row of the run policy table: every choice ``drive`` makes per kind."""
+        return _POLICY_BY_KIND[self]
+
+    @property
     def run_type(self) -> RunType:
-        return _RUN_TYPE_BY_KIND[self]
-
-
-_RUN_TYPE_BY_KIND = MappingProxyType({
-    RunKind.FULL: RunType.full,
-    RunKind.BACKLOG_CHUNK: RunType.full,
-    RunKind.REMEDIATION: RunType.remediation,
-})
+        return self.policy.run_type
 
 
 class EventIntake(StrEnum):
@@ -88,10 +86,67 @@ class EventSource:
         return tuple(event.id for event in self.events)
 
 
-_INTAKE_BY_KIND = MappingProxyType({
-    RunKind.FULL: EventIntake.drain,
-    RunKind.BACKLOG_CHUNK: EventIntake.by_ids,
-    RunKind.REMEDIATION: EventIntake.none,
+class RunPreparation(StrEnum):
+    """What a run reads before its first stage."""
+
+    prologue = 'prologue'
+    scope_freshness = 'scope_freshness'
+
+
+class RunTail(StrEnum):
+    """The last step of a durably completed run's post-completion tail."""
+
+    remediate = 'remediate'
+    escalate_persistent_findings = 'escalate_persistent_findings'
+
+
+@dataclass(frozen=True)
+class RunPolicy:
+    """One kind's row of the run policy table (D1 of the S12 PRD).
+
+    ``advances_watermark`` also decides whether Stage 1 is handed overreach
+    flags, which only a watermark-advancing run acknowledges.
+    """
+
+    run_type: RunType
+    intake: EventIntake
+    preparation: RunPreparation
+    remediation_mode: bool
+    advances_watermark: bool
+    failure_category: str
+    tail: RunTail
+
+
+_PIPELINE_FAILURE_CATEGORY = 'recon_failure'
+
+_POLICY_BY_KIND = MappingProxyType({
+    RunKind.FULL: RunPolicy(
+        run_type=RunType.full,
+        intake=EventIntake.drain,
+        preparation=RunPreparation.prologue,
+        remediation_mode=False,
+        advances_watermark=True,
+        failure_category=_PIPELINE_FAILURE_CATEGORY,
+        tail=RunTail.remediate,
+    ),
+    RunKind.BACKLOG_CHUNK: RunPolicy(
+        run_type=RunType.full,
+        intake=EventIntake.by_ids,
+        preparation=RunPreparation.prologue,
+        remediation_mode=False,
+        advances_watermark=True,
+        failure_category=_PIPELINE_FAILURE_CATEGORY,
+        tail=RunTail.remediate,
+    ),
+    RunKind.REMEDIATION: RunPolicy(
+        run_type=RunType.remediation,
+        intake=EventIntake.none,
+        preparation=RunPreparation.scope_freshness,
+        remediation_mode=True,
+        advances_watermark=False,
+        failure_category='recon_integrity_issue',
+        tail=RunTail.escalate_persistent_findings,
+    ),
 })
 
 
@@ -104,9 +159,13 @@ class RunRequest:
     events: EventSource
     run_id: str
     assembled_payload: AssembledPayload | None = None
+    parent_run_id: str | None = None
+    findings: tuple[dict, ...] = ()
+    scope: ProjectScope | None = None
+    tree: TreeSnapshot | None = None
 
     def __post_init__(self) -> None:
-        expected = _INTAKE_BY_KIND[self.kind]
+        expected = self.kind.policy.intake
         if self.events.intake is not expected:
             raise ValueError(
                 f'a {self.kind.value} run takes events={expected.value}, '
@@ -117,6 +176,35 @@ class RunRequest:
                 f'a {self.kind.value} run takes no assembled_payload; '
                 f'only {RunKind.BACKLOG_CHUNK.value} does'
             )
+        if self.kind is RunKind.REMEDIATION:
+            self._check_remediation_fields()
+        else:
+            self._refuse_remediation_fields()
+
+    def _check_remediation_fields(self) -> None:
+        if self.parent_run_id is None:
+            raise ValueError(f'a {self.kind.value} run takes a parent_run_id; got None')
+        if self.scope is None:
+            raise ValueError(f'a {self.kind.value} run takes a scope; got None')
+        if self.scope.project_id != self.project_id:
+            raise ValueError(
+                f'a {self.kind.value} run takes project_id=scope.project_id '
+                f'({self.scope.project_id!r}), got project_id={self.project_id!r}'
+            )
+
+    def _refuse_remediation_fields(self) -> None:
+        carried = {
+            'parent_run_id': self.parent_run_id is not None,
+            'findings': bool(self.findings),
+            'scope': self.scope is not None,
+            'tree': self.tree is not None,
+        }
+        for name, present in carried.items():
+            if present:
+                raise ValueError(
+                    f'a {self.kind.value} run takes no {name}; '
+                    f'only {RunKind.REMEDIATION.value} does'
+                )
 
     @classmethod
     def full(
@@ -157,11 +245,49 @@ class RunRequest:
             assembled_payload=assembled_payload,
         )
 
+    @classmethod
+    def remediation(
+        cls,
+        scope: ProjectScope,
+        *,
+        parent_run_id: str,
+        findings: Sequence[dict],
+        tier: TierConfig | None = None,
+        tree: TreeSnapshot | None = None,
+        run_id: str | None = None,
+    ) -> RunRequest:
+        """A remediation pass over *findings*, flagged by run *parent_run_id*.
+
+        *scope* is the parent's pre-cycle scope (task 1163), so the pass never
+        re-resolves the registry. *tree* is the parent's task tree with the
+        instant it was read; without one the pass fetches its own.
+        """
+        return cls(
+            kind=RunKind.REMEDIATION,
+            project_id=scope.project_id,
+            trigger_reason=f'integrity_findings:{len(findings)}',
+            tier=tier or TierConfig(),
+            events=EventSource.none(),
+            run_id=run_id or str(uuid4()),
+            parent_run_id=parent_run_id,
+            findings=tuple(findings),
+            scope=scope,
+            tree=tree,
+        )
+
 
 @dataclass(frozen=True)
 class TreeSnapshot:
+    """A task tree with the instant it was read; the instant must be tz-aware."""
+
     tree: FilteredTaskTree
     read_at: datetime
+
+    def __post_init__(self) -> None:
+        if self.read_at.tzinfo is None or self.read_at.utcoffset() is None:
+            raise ValueError(
+                f'TreeSnapshot takes a timezone-aware read_at, got naive read_at={self.read_at!r}'
+            )
 
 
 @dataclass(frozen=True)

@@ -100,6 +100,7 @@ from fused_memory.reconciliation.reserve_step_aside import ReserveStepAside, Ste
 from fused_memory.reconciliation.run_context import (
     EventIntake,
     RunContext,
+    RunKind,
     RunRequest,
     TierConfig,
     TreeSnapshot,
@@ -177,7 +178,7 @@ supersedes. A STORED spelling, also read by E4 to attribute this writer's
 reaped ``supersedes`` edges
 (``fused-memory/scripts/memory_eval_staleness_sweep.py::by_design_reaper``)."""
 
-_RECON_INTEGRITY_ISSUE_CATEGORY = 'recon_integrity_issue'
+_RECON_INTEGRITY_ISSUE_CATEGORY = RunKind.REMEDIATION.policy.failure_category
 """The recon-queue category of a Stage-3 integrity finding, and the category
 that keys the finding's persistence identity (:func:`_recon_finding_fingerprint`).
 The routed orchestrator record carries that identity, so the recon filing, the
