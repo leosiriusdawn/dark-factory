@@ -91,4 +91,4 @@ class TestBlockingTaskStatus:
 
 
 def test_terminal_task_statuses_are_done_and_cancelled() -> None:
-    assert TERMINAL_TASK_STATUSES == frozenset({'done', 'cancelled'})
+    assert frozenset({'done', 'cancelled'}) == TERMINAL_TASK_STATUSES
