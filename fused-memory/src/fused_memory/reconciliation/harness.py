@@ -3433,12 +3433,10 @@ class ReconciliationHarness:
         self, project_id: str, reason: str, tier: TierConfig | None,
     ) -> None:
         """Run one full cycle within cycle_timeout_seconds, under the injected
-        ``full_cycle_deadline``, as a caller-minted run. If it raises or is
-        cancelled, a deadline or a shutdown, :meth:`drive`'s failure ladder has
-        already restored its own drained events unless it completed."""
-        run_id = str(uuid4())
+        ``full_cycle_deadline``; :meth:`drive`'s ladder restores its events on
+        any raise, a deadline or a shutdown included."""
         async with self._full_cycle_deadline(self.config.cycle_timeout_seconds):
-            await self.run_full_cycle(project_id, reason, tier=tier, run_id=run_id)
+            await self.run_full_cycle(project_id, reason, tier=tier)
 
     async def _heartbeat_loop(self, project_id: str) -> None:
         """Keep the reconciliation lock alive while a run is in progress."""
@@ -3659,9 +3657,15 @@ class ReconciliationHarness:
         ``events=None`` is a full run that drains the project's buffer.  Given
         events make a backlog-chunk run that drains exactly their ids, and
         whose Stage 1 reads *assembled_payload* in place of its time-windowed
-        fetches.  *run_id* defaults to a freshly minted id.
+        fetches; *assembled_payload* without events raises ValueError, as
+        :class:`RunRequest` refuses it.  *run_id* defaults to a freshly minted id.
         """
         if events is None:
+            if assembled_payload is not None:
+                raise ValueError(
+                    'assembled_payload is read only by a backlog-chunk run; '
+                    'pass the events it was assembled from'
+                )
             request = RunRequest.full(project_id, trigger_reason, tier=tier, run_id=run_id)
         else:
             request = RunRequest.backlog_chunk(
@@ -3699,8 +3703,11 @@ class ReconciliationHarness:
         with self._active_runs.track(
             run_id, project_id, run.started_at.isoformat()
         ) as _active:
-            await self.journal.start_run(run)
             try:
+                # First in the try, so a cancel landing after its commit, but
+                # before it returns, still ends the row failed (INV-6); before
+                # the commit, the arm's writes find no row and nothing drained.
+                await self.journal.start_run(run)
                 events = await self._take_run_events(request, run)
                 logger.info(
                     'reconciliation.run_started',
@@ -3900,9 +3907,19 @@ class ReconciliationHarness:
         """Drain *request*'s events under *run*, whose row already exists, and
         return the events its stages read.
 
-        The drain is not shielded: a cancel landing in it leaves nothing for
-        the cancellation arm's restore to race (see the task 9757 plan's design
-        decision). Only the count write after it is.
+        The drain is deliberately NOT shielded, although D4 and invariant 10 of
+        plans/review-all-s12-reconciliation-run-lifecycle-and-stage-interface-prd.md
+        put it in the count write's shielded section (task 9757). A drain is two
+        awaits, a SELECT of the buffered rows and then the UPDATE that marks
+        them drained under *run*. Shielded, a cancel landing at the SELECT
+        would run the cancellation arm's restore first, and the shielded drain
+        would then commit its UPDATE behind it, leaving rows drained under a
+        failed run that no recovery pass revisits (an INV-11 breach).
+        Unshielded, the cancel stops the drain before its UPDATE, or lands
+        after the UPDATE has committed, and the arm's restore then finds the
+        rows. Only the count write after the drain is shielded.
+        tests/reconciliation/test_run_driver.py::test_a_cancel_after_the_drain_commits_ends_the_row_failed_with_its_events_buffered
+        pins the second case.
         """
         match request.events.intake:
             case EventIntake.drain:
@@ -4141,6 +4158,13 @@ class ReconciliationHarness:
 
         Each write is best-effort, so neither skips the other nor replaces the
         failure being handled.
+
+        Accepted residual (task 9757): this is the run's only restore attempt.
+        If it fails, say on a transient SQLITE_BUSY, the failure is logged at
+        ERROR and the rows stay drained under a failed run. No recovery pass
+        takes those (the stale reaper takes running rows, predecessor drain
+        recovery takes rows with no run row), so cleanup_drained deletes them
+        after an hour.
         """
         await await_best_effort(
             self.journal.complete_run(run_id, 'failed'),

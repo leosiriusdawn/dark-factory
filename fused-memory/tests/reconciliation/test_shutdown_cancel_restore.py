@@ -75,7 +75,7 @@ async def _cancel_once_entered(
 
 
 @pytest.mark.asyncio
-async def test_project_loop_shutdown_cancel_before_the_run_row_restores_the_drained_events(
+async def test_project_loop_shutdown_cancel_before_the_run_row_leaves_the_events_buffered(
     harness, monkeypatch,
 ):
     await _push_events(harness, 2)
@@ -122,8 +122,10 @@ async def test_backlog_chunk_failure_escalates_even_when_a_cancel_lands_during_i
     stub_stage_runs(monkeypatch, stage_1_raises)
     original_restore = harness.buffer.restore_drained
     iterator_task_ref: list[asyncio.Task[None]] = []
+    restores_entered: list[str] = []
 
     async def restore_cancelling_the_iterator(*args, **kwargs):
+        restores_entered.append(kwargs['run_id'])
         iterator_task_ref[0].cancel()
         return await original_restore(*args, **kwargs)
 
@@ -137,8 +139,10 @@ async def test_backlog_chunk_failure_escalates_even_when_a_cancel_lands_during_i
         await task
     await asyncio.gather(*(asyncio.all_tasks() - tasks_before))
 
+    assert task.cancelled()
     assert [e for e in escalation_queue.get_pending() if e.category == 'recon_failure']
     [run] = await harness.journal.get_recent_runs(PROJECT_ID)
+    assert restores_entered == [run.id]
     assert run.status == RunStatus.failed
     assert await harness.buffer.count_buffered(PROJECT_ID) == 1
 

@@ -12,7 +12,7 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -23,8 +23,8 @@ import pytest_asyncio
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import AllAccountsCappedException
 
-from fused_memory.models.reconciliation import EventSource as EventOrigin
 from fused_memory.models.reconciliation import (
+    AssembledPayload,
     EventType,
     ReconciliationEvent,
     ReconciliationRun,
@@ -32,12 +32,19 @@ from fused_memory.models.reconciliation import (
     StageId,
     StageReport,
 )
-from fused_memory.recon_state import event_buffer as event_buffer_module
-from fused_memory.recon_state import journal as journal_module
+from fused_memory.models.reconciliation import EventSource as EventOrigin
 from fused_memory.reconciliation.harness import ReconciliationHarness
-from fused_memory.reconciliation.run_context import RunKind, RunRequest
+from fused_memory.reconciliation.run_context import RunContext, RunKind, RunRequest
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from reconciliation.blocked_calls import block_first_call, wait_until_entered
-from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
+from reconciliation.harness_fixtures import (
+    make_harness,
+    make_harness_config,
+    open_event_buffer,
+    open_harness,
+    open_journal,
+    stub_stage_runs,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -176,6 +183,59 @@ async def test_a_completed_run_drains_its_own_events_and_counts_them_before_stag
     assert count_at_stage_1 == [len(own)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', KINDS)
+async def test_each_stage_runs_under_a_context_carrying_the_runs_own_values(
+    harness, monkeypatch, kind,
+):
+    request, _ = await request_for(kind, harness)
+    contexts: list[RunContext] = []
+    stage_2_tree_read_at: list[datetime | None] = []
+    original_for_stage = RunContext.for_stage
+
+    def spy_for_stage(self, stage):
+        ctx = original_for_stage(self, stage)
+        contexts.append(ctx)
+        return ctx
+
+    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        if isinstance(self, TaskKnowledgeSync):
+            stage_2_tree_read_at.append(self.filtered_task_tree_fetched_at)
+        return _report(self.stage_id)
+
+    monkeypatch.setattr(RunContext, 'for_stage', spy_for_stage)
+    stub_stage_runs(monkeypatch, fake_run)
+
+    await harness.drive(request)
+
+    row = await harness.journal.get_run(request.run_id)
+    assert row is not None
+    assert [ctx.stage for ctx in contexts] == list(StageId)
+    assert {ctx.run_id for ctx in contexts} == {request.run_id}
+    assert {ctx.kind for ctx in contexts} == {kind}
+    assert {ctx.scope.project_id for ctx in contexts} == {PROJECT_ID}
+    assert {ctx.model for ctx in contexts} == {request.tier.model}
+    assert {ctx.window_start for ctx in contexts} == {row.started_at}
+    assert {ctx.tree_read_at for ctx in contexts} == set(stage_2_tree_read_at)
+    (fence,) = {ctx.cycle_fence for ctx in contexts}
+    (tree_read_at,) = stage_2_tree_read_at
+    assert tree_read_at is not None
+    assert row.started_at <= tree_read_at <= fence
+
+
+@pytest.mark.asyncio
+async def test_run_full_cycle_refuses_an_assembled_payload_without_its_events(harness):
+    await _push_events(harness, 1)
+
+    with pytest.raises(ValueError, match='assembled_payload'):
+        await harness.run_full_cycle(
+            PROJECT_ID, 'unit-test', assembled_payload=AssembledPayload(events=[]),
+        )
+
+    assert await harness.journal.get_recent_runs(PROJECT_ID) == []
+    assert len(await _buffered_ids(harness)) == 1
+
+
 # --- Invariant 1 ------------------------------------------------------------
 
 
@@ -284,53 +344,85 @@ async def test_a_cancel_before_the_first_stage_ends_the_row_failed_with_its_even
     assert await _drained_ids(harness, request.run_id) == set()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', KINDS)
+async def test_a_cancel_after_the_drain_commits_ends_the_row_failed_with_its_events_buffered(
+    harness, monkeypatch, kind,
+):
+    """The drain commits, then the cancel lands before it returns: the
+    cancellation arm still finds the rows and buffers them again (the
+    unshielded-drain rationale on ReconciliationHarness._take_run_events)."""
+    request, own = await request_for(kind, harness)
+    stub_stage_runs(monkeypatch, _completing_stage)
+    name = DRAIN_METHOD[kind]
+    original = getattr(harness.buffer, name)
+    entered = asyncio.Event()
+
+    async def drain_then_park(*args, **kwargs):
+        await original(*args, **kwargs)
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(harness.buffer, name, drain_then_park)
+
+    task = asyncio.ensure_future(harness.drive(request))
+    await wait_until_entered(entered, task)
+    assert await _drained_ids(harness, request.run_id) == own
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    row = await _failed_row(harness, request.run_id)
+    assert row.error is not None
+    assert row.error.error_type == 'CancelledError'
+    assert len(await _buffered_ids(harness)) == 3
+    assert await _drained_ids(harness, request.run_id) == set()
+
+
 # --- Row 4, hard-kill stand-in ----------------------------------------------
-
-
-def _advance_store_clocks(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
-    """Move the journal's and the buffer's wall clock forward by ``seconds``.
-
-    Ages the run row and its lock heartbeat past the reaper's cutoff without
-    sleeping in real time.
-    """
-    real = datetime
-
-    class _Shifted(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return real.now(tz) + timedelta(seconds=seconds)
-
-    for module in (journal_module, event_buffer_module):
-        monkeypatch.setattr(module, 'datetime', _Shifted)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', KINDS)
-async def test_a_run_killed_after_its_drain_is_recovered_by_the_stale_run_reaper(
+async def test_a_run_killed_after_its_drain_is_recovered_by_its_successors_startup(
     tmp_path, escalation_queue, monkeypatch, kind,
 ):
-    # stale_run_recovery_seconds is gt=0, so the row must age past 1s.
-    async with _open_driver_harness(
-        tmp_path, escalation_queue, stale_run_recovery_seconds=1,
-    ) as harness:
-        request, own = await request_for(kind, harness)
+    """The production store layout of task 9655: a dead instance's run parks
+    after its drain, still holding the lock, and a live instance on the same
+    stores recovers it at startup, whatever its age."""
+    config = make_harness_config(judge_enabled=False)
+    known_projects = {PROJECT_ID: '/tmp/test-project'}
+    async with (
+        open_journal(tmp_path / 'journal') as journal,
+        open_event_buffer(tmp_path / 'events.db', instance_id='dead-predecessor') as dead_buffer,
+        open_event_buffer(tmp_path / 'events.db', instance_id='live') as live_buffer,
+    ):
+        dead = make_harness(
+            journal=journal, event_buffer=dead_buffer, taskmaster=AsyncMock(),
+            config=config, known_projects=known_projects, escalation_queue=escalation_queue,
+        )
+        live = make_harness(
+            journal=journal, event_buffer=live_buffer, taskmaster=AsyncMock(),
+            config=config, known_projects=known_projects, escalation_queue=escalation_queue,
+        )
+        request, own = await request_for(kind, dead)
+        assert await dead_buffer.mark_run_active(PROJECT_ID)
         entered = asyncio.Event()
         stub_stage_runs(monkeypatch, _parking_at(StageId.memory_consolidator, entered))
-        parked = asyncio.ensure_future(harness.drive(request))
+        parked = asyncio.ensure_future(dead.drive(request))
         try:
             await wait_until_entered(entered, parked)
-            assert await _drained_ids(harness, request.run_id) == own
-            _advance_store_clocks(monkeypatch, 2)
+            assert await _drained_ids(dead, request.run_id) == own
 
-            await harness._recover_stale_runs()
+            await live._recover_predecessor_runs()
 
-            await _failed_row(harness, request.run_id)
-            assert len(await _buffered_ids(harness)) == 3
+            await _failed_row(live, request.run_id)
+            assert len(await _buffered_ids(live)) == 3
         finally:
             parked.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await parked
-        assert len(await _buffered_ids(harness)) == 3
+        assert len(await _buffered_ids(live)) == 3
 
 
 # --- Row 7 ------------------------------------------------------------------
