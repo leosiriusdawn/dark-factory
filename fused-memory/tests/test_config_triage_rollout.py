@@ -28,6 +28,8 @@ class TestDefaults:
 
         assert section.heartbeat_seconds == 30
         assert section.heartbeat_expiry_seconds == 120
+        # The watchdog's watch rewrites the renderer witness every ~5 min, not every 30 s heartbeat.
+        assert section.renderer_witness_expiry_seconds == 900
         assert section.evaluation_interval_seconds == 3600
         assert section.throttle_floor_seconds == 60
         assert section.failure_latch == 5

@@ -4861,6 +4861,8 @@ def test_cli_report_flag_routes_to_report_only(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None, raising=False)
     parity_args: list[tuple[object, ...]] = []
     monkeypatch.setattr(wdog, "print_unit_parity", lambda *a: parity_args.append(a))
+    # The write-triage row (scripts/_triage_watchdog.py) is pinned by its own tests.
+    monkeypatch.setattr(wdog, "print_triage_status", lambda *_: None)
 
     exit_code = wdog._cli(["--report"])
 
@@ -4887,6 +4889,12 @@ def test_cli_report_flag_returns_reports_exit_code(monkeypatch: pytest.MonkeyPat
     # test_cli_report_flag_routes_to_report_only above.
     monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None, raising=False)
     monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: None)
+    monkeypatch.setattr(wdog, "print_triage_status", lambda *_: None)
+    monkeypatch.setattr(
+        wdog,
+        "triage_watchdog_pass",
+        lambda *_a, **_k: pytest.fail("triage_watchdog_pass() must not run under --report"),
+    )
 
     assert wdog._cli(["--report"]) == 1
 
@@ -4913,6 +4921,11 @@ def test_cli_default_runs_main_then_staleness_pass(monkeypatch: pytest.MonkeyPat
         parity_args.append(args)
 
     monkeypatch.setattr(wdog, "unit_parity_pass", _record_unit_parity_pass)
+    # Stubbed, not run: the real write-triage pass would stamp the main
+    # checkout's clock and launch its watch (scripts/_triage_watchdog.py).
+    monkeypatch.setattr(
+        wdog, "triage_watchdog_pass", lambda *_a, **_k: calls.append("triage_watchdog_pass")
+    )
 
     wdog._cli([])
 
@@ -4922,9 +4935,11 @@ def test_cli_default_runs_main_then_staleness_pass(monkeypatch: pytest.MonkeyPat
         "staleness_pass",
         "fused_memory_staleness_pass",
         "unit_parity_pass",
+        "triage_watchdog_pass",
     ], (
         "Expected liveness passes, then both staleness passes, then the purely "
-        f"observational dashboard unit-parity pass LAST, got {calls}"
+        "observational dashboard unit-parity and write-triage passes LAST, "
+        f"got {calls}"
     )
     assert parity_args == [(wdog.REPO_DIR, wdog.log)], (
         "the timer-path parity pass must check the watchdog's own checkout and "
@@ -4949,6 +4964,9 @@ def test_cli_unknown_flag_does_not_crash(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(
         wdog, "unit_parity_pass", lambda *_: calls.append("unit_parity_pass")
     )
+    monkeypatch.setattr(
+        wdog, "triage_watchdog_pass", lambda *_a, **_k: calls.append("triage_watchdog_pass")
+    )
 
     # Must not raise
     wdog._cli(["--bogus"])
@@ -4959,6 +4977,7 @@ def test_cli_unknown_flag_does_not_crash(monkeypatch: pytest.MonkeyPatch) -> Non
         "staleness_pass",
         "fused_memory_staleness_pass",
         "unit_parity_pass",
+        "triage_watchdog_pass",
     ]
 
 
@@ -8759,6 +8778,11 @@ def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         wdog, "unit_parity_pass", lambda *_: reached.append("unit_parity_pass")
     )
+    # Stubbed for the same reason: the real triage pass would stamp the main
+    # checkout's clock and hand its watch argv to the fake below.
+    monkeypatch.setattr(
+        wdog, "triage_watchdog_pass", lambda *_a, **_k: reached.append("triage_watchdog_pass")
+    )
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
     unit = "orchestrator-probe-escape.service"
@@ -8785,9 +8809,15 @@ def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyP
     assert _probe_calls(calls), (
         f"the stale unit must have reached the delegation and its probe: {calls}"
     )
-    assert reached == ["main", "fm_liveness_pass", "fm_staleness_pass", "unit_parity_pass"], (
-        "the fm staleness backstop and the unit-parity pass must still run after "
-        f"a fleet probe error; got {reached}"
+    assert reached == [
+        "main",
+        "fm_liveness_pass",
+        "fm_staleness_pass",
+        "unit_parity_pass",
+        "triage_watchdog_pass",
+    ], (
+        "the fm staleness backstop and the observational passes must still run "
+        f"after a fleet probe error; got {reached}"
     )
 
 
@@ -11390,6 +11420,9 @@ def test_cli_continues_past_a_liveness_persistence_failure(
     monkeypatch.setattr(
         wdog, "unit_parity_pass", lambda *_: calls.append("unit_parity_pass")
     )
+    monkeypatch.setattr(
+        wdog, "triage_watchdog_pass", lambda *_a, **_k: calls.append("triage_watchdog_pass")
+    )
     _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"])
 
     def boom(*_a, **_k):
@@ -11398,9 +11431,13 @@ def test_cli_continues_past_a_liveness_persistence_failure(
     monkeypatch.setattr(wdog, "_record_fm_liveness_failure", boom)
 
     assert wdog._cli([]) == 0
-    assert calls == ["main", "staleness_pass", "fm_staleness_pass", "unit_parity_pass"], (
-        f"the tick must continue past a liveness persistence failure; got {calls}"
-    )
+    assert calls == [
+        "main",
+        "staleness_pass",
+        "fm_staleness_pass",
+        "unit_parity_pass",
+        "triage_watchdog_pass",
+    ], f"the tick must continue past a liveness persistence failure; got {calls}"
 
 
 def test_liveness_pass_http_error_is_healthy_and_never_restarts(

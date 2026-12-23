@@ -293,8 +293,13 @@ class TestStopsFaultsAndRenderers:
         assert [f.subject for f in blocked] == ['orchestrator-reify']
 
         await rig.control.beat(Pulse.RENDERERS, at=T0, detail={'units': {'orchestrator': 'current'}})
-        later = T0 + timedelta(seconds=CONFIG.heartbeat_expiry_seconds + 1)
-        await rig.control.beat(Pulse.WORKER, at=later, detail={'ticks': 2})
+        # The witness is rewritten per watchdog watch, so it outlives the worker's heartbeat expiry.
+        between = T0 + timedelta(seconds=CONFIG.heartbeat_expiry_seconds + 1)
+        await rig.control.beat(Pulse.WORKER, at=between, detail={'ticks': 2})
+        assert WatchFinding.RENDERER_BLOCKED not in _findings(await rig.status(between))
+
+        later = T0 + timedelta(seconds=CONFIG.renderer_witness_expiry_seconds + 1)
+        await rig.control.beat(Pulse.WORKER, at=later, detail={'ticks': 3})
         assert WatchFinding.RENDERER_BLOCKED in _findings(await rig.status(later))
 
 
