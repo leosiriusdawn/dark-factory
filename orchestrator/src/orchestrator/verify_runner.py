@@ -103,7 +103,7 @@ from orchestrator.merge_test_schedule import wire as schedule_wire
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
 from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
-from orchestrator.narrow_gate_evidence import worktree_miss
+from orchestrator.narrow_gate_evidence import remote_verdict_miss, worktree_miss
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.remote_gate import (
@@ -2344,7 +2344,10 @@ class RemoteRunner:
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
         its stderr, streams and summary exactly as a red does, plus an
-        ``attempt-1.remote-<name>.no-verdict-<utc_ts>.json`` record.
+        ``attempt-1.remote-<name>.no-verdict-<utc_ts>.json`` record.  A spec
+        carrying ``narrow_gate`` also raises ``no_verdict``, before settlement,
+        for a verdict ``narrow_gate_evidence.py::remote_verdict_miss`` refuses
+        (task 14033).
         Returns any other verdict unchanged — even passed=False or
         timed_out=True (PRD §A Invariant 5) — but for its archive_log_paths
         and the verify-result cache:
@@ -2379,6 +2382,10 @@ class RemoteRunner:
                 _merge_pass_summary_payload(self.name, spec, result, merge_sha, outcome.duration_ms),
             )
             result = dataclasses.replace(result, archive_log_paths=[str(path) for path in archived])
+        if spec.narrow_gate is not None and (miss := remote_verdict_miss(spec.narrow_gate, result)) is not None:
+            raise RunnerUnavailable(
+                f'{self.name!r} returned no verdict on the narrow plan it was sent: {miss}', kind='no_verdict',
+            )
         return await self._settled(verify_cache, view, 'merge', commands, result, landing_sha=merge_sha)
 
     async def run_task_verify(

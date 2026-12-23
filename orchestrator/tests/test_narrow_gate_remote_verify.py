@@ -17,11 +17,13 @@ from _narrow_remote_host import (
     RUNNABLE_MODULE,
     NarrowRemoteHost,
     SeededDecision,
+    evidenced_verdict,
     seeded_decision,
 )
 from _verify_cache_fixtures import MARKERS_ENV, put_pytest_on_path
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.leg_timings import JunitReportRef
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.narrow_gate_wire import NarrowGateWire
@@ -33,21 +35,30 @@ pytestmark = pytest.mark.medium
 
 
 class _ScopedRecorder:
-    """A scoped verify recording the config and narrow decision it was handed; answers as the executor would."""
+    """A scoped verify recording the config and narrow decision it was handed; answers as the executor
+    would, with a narrow verdict's per-command evidence."""
 
     def __init__(self) -> None:
         self.configs: list[OrchestratorConfig] = []
         self.decisions: list[NarrowGateDecision | None] = []
 
-    async def __call__(self, _worktree: Path, config: OrchestratorConfig, *_args: Any, **options: Any) -> VerifyResult:
+    async def __call__(self, worktree: Path, config: OrchestratorConfig, *_args: Any, **options: Any) -> VerifyResult:
         decision = options.get('narrow_gate')
         self.configs.append(config)
         self.decisions.append(decision)
+        if decision is not None:
+            # The remote rebuilds case_timings from the junit its legs wrote, so the pytest leg writes one.
+            junit = worktree / 'pkg-junit.xml'
+            junit.write_text(
+                '<testsuites><testsuite name="pytest">'
+                '<testcase classname="pkg.tests.test_guard" name="test_guard" time="0.25"/>'
+                '</testsuite></testsuites>'
+            )
+            verdict = evidenced_verdict(NarrowGateWire.of(decision, []))
+            return dataclasses.replace(verdict, junit_reports=(JunitReportRef(junit, 'pkg', None),))
         return VerifyResult(
             passed=True, test_output='', lint_output='', type_output='', summary='ok',
             failing_test_ids=[], skipped_test_ids=[],
-            narrow_gate=None if decision is None else decision.resolution,
-            plan=None if decision is None or decision.plan is None else decision.plan.to_dict(),
         )
 
 
