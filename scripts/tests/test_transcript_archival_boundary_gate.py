@@ -46,6 +46,7 @@ import gc_agent_transcripts as gct
 import pytest
 from legibility import config as legibility_config
 from legibility import inventory, sampling
+from shared.session.records import encode_cwd
 from shared.transcript_archive import archive_task_transcripts
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -103,7 +104,7 @@ def _archive_a_real_session(tmp_path: Path) -> tuple[Path, Path, Path]:
     """
     project_root = tmp_path / 'fake-project-root'
     config_dir = project_root / '.task' / 'claude-config-2732'
-    enc = inventory.encode_cwd(WORKTREE_CWD)
+    enc = encode_cwd(WORKTREE_CWD)
     src = config_dir / 'projects' / enc / f'{SESSION_SID}.jsonl'
     src.parent.mkdir(parents=True)
     src.write_text(
@@ -182,7 +183,7 @@ class TestE5MiningEnumeratesTheArchive:
         record = records[0]
         assert record.path == archived
         assert record.cwd == WORKTREE_CWD
-        assert record.encoded_dir == inventory.encode_cwd(WORKTREE_CWD)
+        assert record.encoded_dir == encode_cwd(WORKTREE_CWD)
         assert record.date == SESSION_DATE
 
         # Membership is decided on the REAL decoded cwd, not the encoded dir.
@@ -325,7 +326,7 @@ def _archive_five_real_task_dirs(tmp_path: Path) -> tuple[Path, dict[str, Path]]
     archived: dict[str, Path] = {}
     for index, task_id in enumerate(GC_TASK_IDS):
         # Each task really does run in its own worktree, hence its own <enc>.
-        enc = inventory.encode_cwd(f'/home/leo/src/dark-factory/.worktrees/{task_id}')
+        enc = encode_cwd(f'/home/leo/src/dark-factory/.worktrees/{task_id}')
         sid = f'{task_id}0000-0000-4000-8000-abcdefabcdef'
         config_dir = project_root / '.task' / f'claude-config-{task_id}'
         src = config_dir / 'projects' / enc / f'{sid}.jsonl'
