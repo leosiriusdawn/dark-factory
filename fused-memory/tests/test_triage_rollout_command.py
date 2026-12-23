@@ -157,9 +157,12 @@ class Workspace:
     def filed(self) -> list[dict]:
         return [json.loads(path.read_text()) for path in sorted(escalation_queue_dir(self.root).glob('esc-*.json'))]
 
-    def records(self) -> list[dict]:
-        """Every escalation record on disk, the archive a resolve moves one to included."""
-        return [json.loads(path.read_text()) for path in sorted(escalation_queue_dir(self.root).rglob('esc-*.json'))]
+    def records(self, task_id: str) -> list[dict]:
+        """Every escalation record filed under *task_id*, the archive a resolve moves one to included."""
+        from escalation.queue import EscalationQueue
+
+        queue = EscalationQueue(escalation_queue_dir(self.root))
+        return [esc.to_dict() for esc in queue.get_by_task(task_id)]
 
 
 @pytest.fixture
@@ -650,7 +653,7 @@ class TestWatch:
         code, record = ws.main('watch', capsys=capsys)
 
         assert code == EXIT_UNREADABLE, record
-        current = {filed['id']: filed for filed in ws.records()}
+        current = {filed['id']: filed for filed in ws.records(CONTROL_STORE_ANCHOR)}
         assert current[transient['id']]['status'] == 'resolved'
         [broken] = [filed for filed in current.values() if filed['status'] == 'pending']
         assert broken['task_id'] == CONTROL_STORE_ANCHOR
@@ -665,6 +668,4 @@ class TestWatch:
 
         assert 'write_triage_control' not in healed['unavailable'], healed
         assert healed['alerts']['control_store_escalations_resolved'] == [broken['id']]
-        assert {
-            filed['status'] for filed in ws.records() if filed['task_id'] == CONTROL_STORE_ANCHOR
-        } == {'resolved'}
+        assert {filed['status'] for filed in ws.records(CONTROL_STORE_ANCHOR)} == {'resolved'}
