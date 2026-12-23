@@ -7,7 +7,7 @@ the lifecycle and the authority:
   ``triage_rollout.enabled``. Enabled, it opens the evidence store
   (``services/triage_store.py``), the control store
   (``services/triage_control_store.py``) and ε's audit ledger, checks the live
-  epoch against the freeze it was armed under (:func:`current_freeze`), and
+  epoch against the freeze it was armed under (``server/triage_freeze.py``), and
   settles what a crash left owed (``server/triage_worker.py::WorkerPasses.reconcile``)
   before the observer starts. A live epoch with no freeze is UNTRUSTED_EPOCH,
   one whose freeze differs is DRIFT; either latches the fault and the stop
@@ -55,7 +55,7 @@ import contextlib
 import functools
 import logging
 import os
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -71,10 +71,8 @@ from fused_memory.maintenance.triage_audit_setup import (
     GroupedSiblings,
     deployed_renderer,
     expectations,
-    expected_adjudicator,
 )
 from fused_memory.maintenance.triage_cohort import Arm
-from fused_memory.maintenance.triage_gates import GATE_POLICY
 from fused_memory.maintenance.triage_readers import RouteRefused, build_routes, reader_call
 from fused_memory.maintenance.triage_rollout_status import LIVE_PHASES, RolloutStatus, read_status
 from fused_memory.server.triage_alerts import (
@@ -86,11 +84,7 @@ from fused_memory.server.triage_alerts import (
     fault_alert_key,
     incident_standing,
 )
-from fused_memory.server.triage_candidate import (
-    CANDIDATE_POLICY_DIGEST,
-    TargetRecord,
-    candidate_model_call,
-)
+from fused_memory.server.triage_candidate import TargetRecord, candidate_model_call
 from fused_memory.server.triage_evaluation import (
     Applied,
     InputsSource,
@@ -98,7 +92,8 @@ from fused_memory.server.triage_evaluation import (
     arm_of,
     evaluate_once,
 )
-from fused_memory.server.triage_observer import ParentReader, TriageObserver, settings_digest
+from fused_memory.server.triage_freeze import current_freeze, drifted_fields
+from fused_memory.server.triage_observer import ParentReader, TriageObserver
 from fused_memory.server.triage_worker import TickReport, WorkerPasses
 from fused_memory.server.write_triage import PARENT_ID_KEY
 from fused_memory.server.write_triage_judge import candidate_client_kwargs
@@ -106,7 +101,6 @@ from fused_memory.services.triage_control_store import TriageControlStore, Triag
 from fused_memory.services.triage_controls import (
     AlertKind,
     ControlFault,
-    EpochFreeze,
     Pulse,
     StopFlag,
     StopReason,
@@ -123,8 +117,6 @@ __all__ = [
     'OverrideGrant',
     'OverrideRefusal',
     'TriageController',
-    'current_freeze',
-    'epoch_scope',
     'mem0_parent_reader',
     'open_or_baseline',
 ]
@@ -203,45 +195,6 @@ def mem0_parent_reader(memory_service: Any) -> ParentReader:
         )
 
     return read
-
-
-def current_freeze(config: FusedMemoryConfig, memory_service: Any, *, project_scope: Iterable[str]) -> EpochFreeze:
-    """What an epoch armed by this process now would be frozen under, over *project_scope*.
-
-    The triage settings digest (read live, as the write path reads them), the
-    embedder identity and dimensions, the candidate and gate policy digests,
-    the renderer version and the sweep adjudicator's fingerprint.
-    """
-    digest, _judge_model = settings_digest(memory_service)
-    adjudicator = expected_adjudicator(config)
-    return EpochFreeze(
-        settings_digest=digest,
-        embedder_provider=config.embedder.provider,
-        embedder_model=config.embedder.model,
-        embedder_dimensions=config.embedder.dimensions,
-        candidate_policy_digest=CANDIDATE_POLICY_DIGEST,
-        gate_policy_digest=GATE_POLICY.digest(),
-        renderer_version=config.triage_audit.renderer_version,
-        adjudicator_fingerprint=f'{adjudicator.model}:{adjudicator.prompt_sha256 or "legacy"}',
-        project_scope=frozenset(project_scope),
-    )
-
-
-def epoch_scope(config: FusedMemoryConfig) -> frozenset[str]:
-    """The projects an epoch armed now is frozen over: ``link_heal.projects`` while ``write_triage.enabled``, else none.
-
-    PRD §5 freezes the intersection of the enabled triage projects, the
-    readers' authorized scopes and the nightly link_heal projects. On this
-    base triage is enabled service-wide and the readers carry no per-project
-    setting, so neither narrows the sweep's projects.
-    """
-    return frozenset(config.link_heal.projects) if config.write_triage.enabled else frozenset()
-
-
-def _drifted(frozen: EpochFreeze, current: EpochFreeze) -> list[str]:
-    """The freeze fields *current* differs on; the scope is frozen at arm and never compared."""
-    mine, theirs = frozen.as_record(), current.as_record()
-    return sorted(name for name in mine if name != 'project_scope' and mine[name] != theirs[name])
 
 
 def _production_inputs(
@@ -414,7 +367,7 @@ class TriageController:
                 current = await asyncio.to_thread(  # the adjudicator fingerprint reads its prompt file
                     current_freeze, self._config, self._memory_service, project_scope=frozen.project_scope,
                 )
-                drifted = _drifted(frozen, current)
+                drifted = drifted_fields(frozen, current)
                 if drifted:
                     logger.warning('triage controller: epoch %s drifted on %s', epoch.epoch_id, drifted)
                     await self._fault_stop(epoch, ControlFault.DRIFT, now, observed={'drifted': drifted})

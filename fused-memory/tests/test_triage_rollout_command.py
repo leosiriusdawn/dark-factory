@@ -31,7 +31,7 @@ from fused_memory.maintenance.triage_rollout_status import STATUS_VERSION
 from fused_memory.middleware import _folded_escalation
 from fused_memory.server.triage_alerts import CONTROL_STORE_ANCHOR, fault_alert_key, stop_alert_key
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
-from fused_memory.server.triage_controller import current_freeze
+from fused_memory.server.triage_freeze import current_freeze
 from fused_memory.services.triage_control_store import CONTROL_FILENAME, TriageControlStore
 from fused_memory.services.triage_controls import AlertKind, ControlFault, Pulse, StopReason
 from fused_memory.services.triage_evidence import (

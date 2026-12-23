@@ -94,7 +94,7 @@ from fused_memory.server.triage_alerts import (
     watch_incident_prefix,
 )
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
-from fused_memory.server.triage_controller import current_freeze, epoch_scope
+from fused_memory.server.triage_freeze import current_freeze, epoch_scope
 from fused_memory.services.triage_control_store import (
     MAX_PAGE,
     TriageControlStore,
