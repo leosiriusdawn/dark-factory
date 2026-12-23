@@ -50,14 +50,15 @@ p50/p99, and the 4 lock timeouts forcing cold verifies.
   identifiable from one week [i], and large steps of up to +485 GiB are
   unexplained by either GC arm.
 - **Seed cost doubled for reasons this report cannot attribute** [m].
-  Whole-seed p50 went from 319 to 635 s, within each concurrency stratum.
+  Whole-seed p50 went from 319 to 635 s, and POST is slower in each loaded
+  concurrency stratum (1, 2, ≥3; stratum 0 is inconclusive at n = 8 and 5).
   POST has no clone split, because no seed record survives (task 7858).
 - **A+ would buy little now** [i]. At most 17.7 resets/day and about
   1 CPU-h/day remain to remove. The cost is 0.7–2.8 GC-clone reuses/day ×
   854 s of seed time on task starts, plus a two-repo lock design. Task 7867's
   text assumes about 15 seeds/day at about 167 s [r]; both figures are off.
 - **The 14-day bound is untested** [m]. No lane reached it in the week. Its
-  first effect is due about 12-29.
+  first effect is due about 12-29, 14 days after the flip [i].
 
 ## Windows and data
 
