@@ -6618,7 +6618,9 @@ class TaskWorkflow:
                     self.config.revalidation_skip_enabled
                     and not overlap
                     and text_drift is None
-                    and await self._can_skip_revalidation(reconciled)
+                    and await self._can_skip_revalidation(
+                        reconciled, revalidation_base=revalidation_base, current_main=current_main,
+                    )
                 ):
                     skipped = await self._apply_revalidation_skip(
                         reconciled, current_main,
@@ -7435,7 +7437,9 @@ class TaskWorkflow:
             )
         return self._old_plan_base
 
-    async def _can_skip_revalidation(self, plan: Plan) -> bool:
+    async def _can_skip_revalidation(
+        self, plan: Plan, *, revalidation_base: str, current_main: str,
+    ) -> bool:
         """Lever B pre-flight checks for the revalidation skip.
 
         All checks must pass for the optimisation to apply. Conservative —
@@ -7508,14 +7512,33 @@ class TaskWorkflow:
                 self.task_id,
             )
             return False
-        if rulings := await self._rulings_since_confirmation(plan, purpose='revalidation skip'):
+        if await self._rulings_await_revalidation(plan):
+            return False
+        return not await self._main_moved_too_far(revalidation_base, current_main)
+
+    async def _rulings_await_revalidation(self, plan: Plan) -> bool:
+        """Whether rulings resolved since *plan* was confirmed decline the skip, so they reach the architect."""
+        rulings = await self._rulings_since_confirmation(plan, purpose='revalidation skip')
+        if rulings:
             logger.info(
                 'Task %s: revalidation skip declined — %d ruling(s) resolved since '
                 'the plan was confirmed await the architect',
                 self.task_id, len(rulings),
             )
-            return False
-        return True
+        return bool(rulings)
+
+    async def _main_moved_too_far(self, revalidation_base: str, current_main: str) -> bool:
+        """Whether main gained more than ``max_revalidation_skip_commits`` since *revalidation_base*, or an unmeasurable number."""
+        distance = await self.git_ops.get_rebase_distance(revalidation_base, current_main)
+        bound = self.config.max_revalidation_skip_commits
+        too_far = distance < 0 or distance > bound
+        if too_far:
+            logger.info(
+                'Task %s: revalidation skip declined — main moved %s commit(s) since '
+                'the plan was validated (bound %d)',
+                self.task_id, distance if distance >= 0 else 'an unmeasurable number of', bound,
+            )
+        return too_far
 
     async def _rulings_since_confirmation(self, plan: Plan, *, purpose: str) -> tuple[Ruling, ...]:
         """The task's rulings resolved after *plan* was last confirmed; read-only, recording no briefing."""
