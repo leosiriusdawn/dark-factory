@@ -1,12 +1,14 @@
-"""Contract for the suite-wide confinement of the UsageGate probe-dir sweep.
+"""Contract for the suite-wide private tempdir every test runs under (D15).
 
-``conftest.py`` arms it via ``df_pytest_isolation.py::arm_usage_gate_sweep_confinement``.
+``conftest.py`` arms it via ``df_pytest_isolation.py::arm_private_tempdir``.
 
-``UsageGate.__init__`` reclaims dead-PID probe dirs under the system tempdir, so
-every gate a test builds must have that sweep re-based onto a private per-test
-root unless the test opts out with ``real_probe_dir_sweep``. These tests pin the
-autouse fixture's effect from inside the suite it guards, against a stand-in
-system tempdir, so neither the hazard nor the check can ever reach the real one.
+Every in-process scratch-root owner (``UsageGate`` among them) resolves its root
+through ``shared.config_dir.default_scratch_root()``, which reads
+``tempfile.gettempdir()`` at call time. Re-pointing ``tempfile.tempdir`` at a
+fresh per-test dir therefore confines every owner's scratch dirs and dead-PID
+sweeps at once, with no module-name patch. These tests pin that effect from
+inside the suite it guards, so neither the hazard nor the check can ever reach
+the real system tempdir.
 """
 
 from __future__ import annotations
@@ -14,14 +16,12 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 from _usage_gate_test_helpers import make_gate
-from df_pytest_isolation import arm_usage_gate_sweep_confinement
-from test_config_dir import PROBE_PREFIX, find_dead_pid, plant
+from df_pytest_isolation import arm_private_tempdir
+from test_config_dir import PROBE_PREFIX, plant
 
-from shared import usage_gate
 from shared.config_dir import reset_sweep_once_state
 
 
@@ -33,54 +33,30 @@ def _fresh_usage_gate_sweep_mark():
     reset_sweep_once_state(PROBE_PREFIX)
 
 
-@pytest.fixture
-def system_tempdir(tmp_path, monkeypatch) -> Path:
-    """A private stand-in for the system tempdir, for the unconfined sweep and probe dirs alike."""
-    stand_in = tmp_path / 'system-tmp'
-    stand_in.mkdir()
-    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(stand_in))
-    return stand_in
+def test_the_tempdir_is_a_fresh_private_dir_beside_tmp_path(
+    private_tempdir, tmp_path, tmp_path_factory,
+):
+    assert Path(tempfile.gettempdir()) == private_tempdir
+    assert private_tempdir.is_relative_to(tmp_path_factory.getbasetemp())
+    assert not private_tempdir.is_relative_to(tmp_path)
+    assert list(private_tempdir.iterdir()) == []
 
 
-def test_a_gate_that_did_not_opt_in_never_sweeps_the_system_tempdir(system_tempdir):
-    ghost = plant(system_tempdir, f'{PROBE_PREFIX}ghost-{find_dead_pid()}')
-
-    make_gate(['work'])
-
-    assert ghost.exists(), (
-        f'the UsageGate probe-dir sweep reached the system tempdir and reclaimed '
-        f'{ghost.name}; it must be confined for every test that did not opt out'
-    )
-
-
-def test_the_confined_sweep_still_reclaims_dead_pid_dirs(system_tempdir, usage_gate_sweep_root):
-    ghost = plant(usage_gate_sweep_root, f'{PROBE_PREFIX}ghost-{find_dead_pid()}')
-    live_sibling = plant(usage_gate_sweep_root, f'{PROBE_PREFIX}alive-{os.getpid()}')
+def test_a_gate_with_no_scratch_root_sweeps_and_keeps_its_probe_dir_in_the_private_tempdir(
+    private_tempdir, plant_dead_pid_dir,
+):
+    ghost = plant_dead_pid_dir(private_tempdir, PROBE_PREFIX)
+    live_sibling = plant(private_tempdir, f'{PROBE_PREFIX}alive-{os.getpid()}')
 
     make_gate(['work'])
 
-    assert not ghost.exists(), f'{ghost.name} should have been reclaimed by the confined sweep'
+    assert not ghost.exists(), f'{ghost.name} should have been reclaimed by the gate sweep'
     assert live_sibling.exists()
     assert (live_sibling / '.credentials.json').exists()
+    assert (private_tempdir / f'{PROBE_PREFIX}work-{os.getpid()}').is_dir()
 
 
-def test_real_probe_dir_sweep_restores_the_unconfined_sweep(real_probe_dir_sweep, system_tempdir):
-    ghost = plant(system_tempdir, f'{PROBE_PREFIX}ghost-{find_dead_pid()}')
+def test_re_arming_is_a_no_op(pytestconfig, private_tempdir):
+    arm_private_tempdir(pytestconfig)
 
-    make_gate(['work'])
-
-    assert not ghost.exists(), f'{ghost.name} should have been reclaimed by the real sweep'
-
-
-def test_re_arming_with_the_same_module_is_a_no_op(pytestconfig):
-    arm_usage_gate_sweep_confinement(pytestconfig, usage_gate)
-
-
-def test_re_arming_with_a_different_module_is_refused(pytestconfig):
-    impostor = ModuleType('shared.usage_gate')
-
-    with pytest.raises(pytest.UsageError) as refusal:
-        arm_usage_gate_sweep_confinement(pytestconfig, impostor)
-
-    assert repr(usage_gate) in str(refusal.value), 'the refusal must name the module already patched'
-    assert repr(impostor) in str(refusal.value), 'the refusal must name the module it refused'
+    assert Path(tempfile.gettempdir()) == private_tempdir
