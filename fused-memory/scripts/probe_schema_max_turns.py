@@ -246,25 +246,22 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_FM_SRC = _REPO_ROOT / 'fused-memory' / 'src'
-_SHARED_SRC = _REPO_ROOT / 'shared' / 'src'
-for _p in (_FM_SRC, _SHARED_SRC):
-    if _p.is_dir() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+# Bare sys.path calls, so the imports below them need no E402 suppression.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'fused-memory' / 'src'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared' / 'src'))
 
-from shared.agent_failure import AgentFailureKind, classify_agent_failure  # noqa: E402
-from shared.claude_argv import claude_binary_spec, resolve_claude_binary  # noqa: E402
-from shared.claude_runner import invoke_claude_agent  # noqa: E402
-from shared.cli_invoke import invoke_with_cap_retry  # noqa: E402
-from shared.cli_result import AgentResult, CliSubtype  # noqa: E402
-from shared.transcript import (  # noqa: E402
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.claude_argv import claude_binary_spec, resolve_claude_binary
+from shared.claude_runner import invoke_claude_agent
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult, CliSubtype
+from shared.transcript import (
     transcript_evidence_for_session,
     transcript_model_id_for_session,
 )
 
-from fused_memory.config.schema import ReconciliationConfig  # noqa: E402
-from fused_memory.models.reconciliation import (  # noqa: E402
+from fused_memory.config.schema import ReconciliationConfig
+from fused_memory.models.reconciliation import (
     ReconciliationRun,
     RunStatus,
     RunType,
@@ -275,6 +272,7 @@ from fused_memory.models.reconciliation import (  # noqa: E402
 if TYPE_CHECKING:
     from fused_memory.recon_state.journal import ReconciliationJournal
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_ACCOUNTS_FILE = _REPO_ROOT / 'config' / 'usage-accounts.yaml'
 _PRECHECK_TIMEOUT_SECS = 120.0
 # A run this close to its production timeout is flagged: it passed here, but
