@@ -1,0 +1,275 @@
+"""The schedule readout's read-only reads (task 12430; plans/rotating-merge-test-schedule-prd.md §6.5).
+
+Every read here leaves the stores as it found them. runs.db is queried through a ``mode=ro`` connection
+rather than through EventStore or the flake ledger's readers, whose opening provisions a schema; the schedule
+store is read through state.py's public readers, which never create it. A store that does not exist reads as
+no rows. Any fault of a read that ran raises ReadoutReadError, so the readout never prints a figure computed
+from a partial read.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from collections.abc import Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from shared.project_layout import runs_db
+from shared.run_events import EventType
+
+from orchestrator.config import LOCAL_VERIFY_HOST_NAME
+from orchestrator.merge_test_schedule.model import ModelFit, require_aware
+from orchestrator.merge_test_schedule.plan import ScheduleUnavailable
+from orchestrator.merge_test_schedule.state import ScheduleStore, read_model_fits, schedule_db_path
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+
+
+class ReadoutReadError(Exception):
+    """A store the readout reads could not be read, or held a row it cannot decode."""
+
+
+@dataclass(frozen=True)
+class ReadWindow:
+    """The readout's window, [start, end)."""
+
+    start: datetime
+    end: datetime
+
+    def __post_init__(self) -> None:
+        require_aware('ReadWindow.start', self.start)
+        require_aware('ReadWindow.end', self.end)
+        if self.start >= self.end:
+            raise ValueError(f'ReadWindow: start {self.start} is not before end {self.end}')
+
+    def text(self) -> str:
+        return f'[{self.start.isoformat()}, {self.end.isoformat()})'
+
+    def holds(self, moment: datetime) -> bool:
+        return self.start <= moment < self.end
+
+
+@dataclass(frozen=True)
+class ReasonSeconds:
+    files: int
+    seconds: float
+
+
+@dataclass(frozen=True)
+class ScheduleBlock:
+    """One merge_verify row's ``schedule`` block (record.py::schedule_block), with the row's own facts."""
+
+    row_id: int
+    timestamp: datetime
+    task_id: str | None
+    runner: str | None
+    merge_sha: str | None
+    passed: bool | None
+    attempt: int | None
+    run_key: str
+    status: str
+    mode: str
+    reason: str | None
+    fit_id: int | None
+    cursor: int | None
+    new_members: int | None
+    by_reason: Mapping[str, ReasonSeconds]
+    bound_deficit_seconds: float
+    root_input_changed: bool
+    helper_changed: tuple[str, ...]
+    remote_report: Mapping[str, Any] | None
+
+    @property
+    def planned(self) -> bool:
+        return self.status == 'planned'
+
+    @property
+    def remote(self) -> bool:
+        return self.runner != LOCAL_VERIFY_HOST_NAME
+
+    @property
+    def run_seconds(self) -> float:
+        """The fitted seconds of the files the plan ran, over every run reason."""
+        return sum(entry.seconds for entry in self.by_reason.values())
+
+    @property
+    def digest_matched(self) -> bool:
+        return self.remote_report is not None and self.remote_report.get('digest_matched') is True
+
+
+_BLOCK_STATUSES = frozenset({'planned', 'unavailable'})
+
+
+def _event_time(text: object, row_id: int) -> datetime:
+    try:
+        moment = datetime.fromisoformat(str(text))
+    except ValueError as exc:
+        raise ReadoutReadError(f'events row {row_id}: timestamp {text!r} does not parse') from exc
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+class _BlockFields:
+    """Typed reads of one block's keys, each failure naming the row and the key."""
+
+    def __init__(self, row_id: int, block: Mapping[str, Any]) -> None:
+        self._row_id = row_id
+        self._block = block
+
+    def fail(self, key: str, why: str) -> ReadoutReadError:
+        return ReadoutReadError(f'merge_verify row {self._row_id}: schedule.{key} {why}')
+
+    def get(self, key: str, kind: type | tuple[type, ...], *, optional: bool = False) -> Any:
+        if key not in self._block:
+            if optional:
+                return None
+            raise self.fail(key, 'is missing')
+        value = self._block[key]
+        if value is None and optional:
+            return None
+        if isinstance(value, bool) and kind in (int, float, (int, float)):
+            raise self.fail(key, f'is {value!r}, not a number')
+        if not isinstance(value, kind):
+            raise self.fail(key, f'is {value!r}')
+        return value
+
+    def by_reason(self) -> dict[str, ReasonSeconds]:
+        raw = self.get('by_reason', dict)
+        entries: dict[str, ReasonSeconds] = {}
+        for reason, entry in raw.items():
+            if not isinstance(entry, dict):
+                raise self.fail(f'by_reason.{reason}', f'is {entry!r}')
+            files, seconds = entry.get('files'), entry.get('seconds')
+            if type(files) is not int or isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+                raise self.fail(f'by_reason.{reason}', f'is {entry!r}')
+            entries[str(reason)] = ReasonSeconds(files=files, seconds=float(seconds))
+        return entries
+
+
+def _schedule_block(row_id: int, timestamp: datetime, task_id: str | None, data: Mapping[str, Any]) -> ScheduleBlock:
+    raw = data['schedule']
+    if not isinstance(raw, dict):
+        raise ReadoutReadError(f'merge_verify row {row_id}: schedule is {raw!r}, not a block')
+    fields = _BlockFields(row_id, raw)
+    status = fields.get('status', str)
+    if status not in _BLOCK_STATUSES:
+        raise fields.fail('status', f'is {status!r}')
+    planned = status == 'planned'
+    helper = fields.get('helper_changed', list) if planned else []
+    if not all(isinstance(module, str) for module in helper):
+        raise fields.fail('helper_changed', f'is {helper!r}')
+    return ScheduleBlock(
+        row_id=row_id,
+        timestamp=timestamp,
+        task_id=task_id,
+        runner=data.get('runner') if isinstance(data.get('runner'), str) else None,
+        merge_sha=data.get('merge_sha') if isinstance(data.get('merge_sha'), str) else None,
+        passed=data.get('passed') if isinstance(data.get('passed'), bool) else None,
+        attempt=data.get('attempt') if type(data.get('attempt')) is int else None,
+        run_key=fields.get('run_key', str),
+        status=status,
+        mode=fields.get('mode', str),
+        reason=None if planned else fields.get('reason', str),
+        fit_id=fields.get('fit_id', int) if planned else None,
+        cursor=fields.get('cursor', int) if planned else None,
+        new_members=fields.get('new_members', int) if planned else None,
+        by_reason=fields.by_reason() if planned else {},
+        bound_deficit_seconds=float(fields.get('bound_deficit_seconds', (int, float))) if planned else 0.0,
+        root_input_changed=fields.get('root_input_changed', bool) if planned else False,
+        helper_changed=tuple(helper),
+        remote_report=fields.get('remote_report', dict, optional=True) if planned else None,
+    )
+
+
+@dataclass(frozen=True)
+class EventRow:
+    row_id: int
+    timestamp: datetime
+    task_id: str | None
+    data: Mapping[str, Any]
+
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
+
+
+def read_events(project_root: Path, event_type: EventType | str, window: ReadWindow) -> tuple[EventRow, ...]:
+    """The window's events of *event_type*, oldest first; none when runs.db does not exist."""
+    path = runs_db(project_root)
+    if not path.exists():
+        return ()
+    name = event_type.value if isinstance(event_type, EventType) else event_type
+    try:
+        with closing(_connect_ro(path)) as conn:
+            rows = conn.execute(
+                'SELECT id, timestamp, task_id, data FROM events '
+                'WHERE event_type = ? AND timestamp >= ? AND timestamp < ? ORDER BY id',
+                (name, window.start.astimezone(UTC).isoformat(), window.end.astimezone(UTC).isoformat()),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise ReadoutReadError(f'{path}: events: {exc}') from exc
+    events = []
+    for row_id, timestamp, task_id, data in rows:
+        try:
+            parsed = json.loads(data) if data else {}
+        except ValueError as exc:
+            raise ReadoutReadError(f'events row {row_id}: data is not JSON: {exc}') from exc
+        if not isinstance(parsed, dict):
+            raise ReadoutReadError(f'events row {row_id}: data is {parsed!r}, not an object')
+        events.append(EventRow(row_id, _event_time(timestamp, row_id), task_id, parsed))
+    return tuple(events)
+
+
+def schedule_blocks(rows: Sequence[EventRow]) -> tuple[ScheduleBlock, ...]:
+    """The blocks of the merge_verify *rows* that carry one; a row from before the producer carries none."""
+    return tuple(
+        _schedule_block(row.row_id, row.timestamp, row.task_id, row.data) for row in rows if 'schedule' in row.data
+    )
+
+
+def _checked(result: Any, what: str) -> Any:
+    if isinstance(result, ScheduleUnavailable):
+        raise ReadoutReadError(f'{what}: {result.reason.value}: {result.detail}')
+    return result
+
+
+@dataclass(frozen=True)
+class MarkEvidence:
+    """What the turn-on marks are judged on; a subset of ReadoutEvidence, read with no git work."""
+
+    window: ReadWindow
+    schedule: MergeTestScheduleConfig
+    blocks: tuple[ScheduleBlock, ...]
+    fits: Mapping[int, ModelFit]
+
+
+@dataclass(frozen=True)
+class ReadoutEvidence:
+    marks: MarkEvidence
+
+
+async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
+    store = ScheduleStore(schedule_db_path(project_root))
+    blocks = schedule_blocks(read_events(project_root, EventType.merge_verify, window))
+    fit_ids = {block.fit_id for block in blocks if block.fit_id is not None}
+    fits = _checked(await read_model_fits(store, fit_ids), 'model fits')
+    return MarkEvidence(window=window, schedule=schedule, blocks=blocks, fits=fits)
+
+
+def read_mark_evidence(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
+    """The marks' evidence; synchronous, so call it with no running event loop."""
+    return asyncio.run(_read_marks(project_root, schedule, window))
+
+
+async def _read_readout(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> ReadoutEvidence:
+    marks = await _read_marks(project_root, schedule, window)
+    return ReadoutEvidence(marks=marks)
+
+
+def read_readout_evidence(
+    project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow,
+) -> ReadoutEvidence:
+    """Every section's evidence; synchronous, so call it with no running event loop."""
+    return asyncio.run(_read_readout(project_root, schedule, window))

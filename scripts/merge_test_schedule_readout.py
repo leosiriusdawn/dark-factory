@@ -197,9 +197,41 @@ def live_check(root: Path, start: datetime, end: datetime) -> int:
 # ---------------------------------------------------------------------------
 
 
+def render_text(sections: Sequence[Any]) -> str:
+    """Each section's title, its rule, then its lines, or the no-producer phrase when it measured nothing."""
+    out: list[str] = []
+    for section in sections:
+        out.append(f'== {section.title} ==')
+        out.append(f'rule: {section.rule}')
+        out.extend(f'  {line}' for line in (section.lines if section.lines is not None else (NO_PRODUCER,)))
+        out.append('')
+    return '\n'.join(out)
+
+
+def render_json(sections: Sequence[Any]) -> str:
+    """One JSON document of every section's value, null where no producer has written."""
+    return json.dumps({section.key: section.value for section in sections}, indent=2, sort_keys=True)
+
+
 def _readout(args: argparse.Namespace, now: datetime) -> int:
-    print('the readout is not wired yet', file=sys.stderr)
-    return EXIT_FAILED
+    """The readout; the one place this script imports the orchestrator package, which a bare python3 lacks."""
+    from orchestrator.config import load_config
+    from orchestrator.merge_test_schedule import readout
+
+    try:
+        config = load_config(args.config)
+    except Exception as exc:  # the config's own error types vary (missing file, yaml, validation)
+        print(f'merge_test_schedule_readout: the config {args.config} could not be loaded: {exc}', file=sys.stderr)
+        return EXIT_FAILED
+    window = readout.ReadWindow(now - timedelta(days=args.days), now)
+    try:
+        evidence = readout.read_readout_evidence(args.project_root, config.merge_test_schedule, window)
+    except readout.ReadoutReadError as exc:
+        print(f'merge_test_schedule_readout: {exc}', file=sys.stderr)
+        return EXIT_FAILED
+    sections = readout.readout_sections(evidence)
+    print(render_json(sections) if args.json else render_text(sections))
+    return EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None, now: datetime | None = None) -> int:

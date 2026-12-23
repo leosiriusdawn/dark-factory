@@ -45,6 +45,12 @@ def readout():
     return load_script('merge_test_schedule_readout.py', 'merge_test_schedule_readout_under_test')
 
 
+@pytest.fixture(autouse=True)
+def _config_env(monkeypatch):
+    """load_config records the path it loaded in ORCH_CONFIG_PATH; monkeypatch restores it after each test."""
+    monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
+
+
 @pytest.fixture
 def scene(tmp_path) -> ReadoutScene:
     return ReadoutScene.build(tmp_path / 'project')
