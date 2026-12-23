@@ -205,7 +205,11 @@ def test_without_checks_removes_exactly_those_ids():
 
 
 @pytest.mark.large
-def test_q10_an_xdist_worker_death_exits_neither_0_nor_1_and_is_refused(tmp_path: Path):
+def test_q10_an_xdist_worker_death_exits_1_like_a_test_failure_and_only_its_output_refuses_it(tmp_path: Path):
+    """Measured 2026-12-23 (pytest 9.0.3, xdist 3.8.0): exit status 1, the same as a plain test failure.
+
+    So the exit status cannot tell a worker death from a red; K4's refusal rests on verify.py's output detectors.
+    """
     package = tmp_path / 'q10pkg'
     package.mkdir()
     (package / 'test_q10.py').write_text(textwrap.dedent('''
@@ -226,7 +230,7 @@ def test_q10_an_xdist_worker_death_exits_neither_0_nor_1_and_is_refused(tmp_path
     )
     output = proc.stdout + proc.stderr
 
-    assert proc.returncode not in (0, 1), f'measured exit status {proc.returncode}; output:\n{output}'
+    assert proc.returncode == 1, f'measured exit status {proc.returncode}; output:\n{output}'
     red = _red('test_q10.py::test_dies', test_output=output)
     assert subtraction_refusal(red) in (SubtractionRefusal.WORKER_DEATH, SubtractionRefusal.TRUNCATED_SESSION), (
         f'measured exit status {proc.returncode}; output:\n{output}'
