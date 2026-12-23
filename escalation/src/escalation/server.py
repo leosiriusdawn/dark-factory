@@ -2595,6 +2595,7 @@ def create_server(
         children: dict[str, Any] | None = None,
         superseded_by: list[int] | None = None,
         duplicate_of: str | None = None,
+        cited_task_id: str | None = None,
     ) -> dict[str, Any]:
         """Resolve or dismiss an escalation.
 
@@ -2766,6 +2767,10 @@ def create_server(
         naming both stores (or naming the reconciliation store), and nothing
         is read or changed. Omitted or ``''``, the call is unchanged. The rule
         is ``escalation.project_root_guard::ProjectRootGuard``'s.
+
+        ``cited_task_id`` — optional audit annotation naming the task the
+        resolution cites (task 9765). It is logged at INFO and read by no gate,
+        so it authorises nothing.
 
         **A resolve on an ALREADY-AUTO-DISMISSED record does NOT take effect**
         (task 4495).  ``queue.resolve``'s status check is an atomic
@@ -2960,6 +2965,11 @@ def create_server(
         )
         if isinstance(ctx, dict):
             return ctx
+        if cited_task_id is not None:
+            logger.info(
+                'resolve_issue %s (task %s) by %s cites task %s: an audit annotation the policy '
+                'doors do not read', escalation_id, ctx.rec.task_id, ctx.identity, cited_task_id,
+            )
         if (gate_refusal := first_refusal(resolve_gates, ctx)) is not None:
             return _refused(
                 'resolve_issue', gate_refusal, identity=ctx.identity, escalation_id=escalation_id,

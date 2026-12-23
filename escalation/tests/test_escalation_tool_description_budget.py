@@ -50,7 +50,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'merge_status': 1500,
         'promote_to_l2': 2250,
         'resolve_escalation_shas': 1500,
-        'resolve_issue': 4500,
+        'resolve_issue': 4750,
         'stamp_triage': 1250,
     }),
     instructions=500,
