@@ -21,8 +21,9 @@ This module adds only what ζ leaves to its caller:
   the report in the owner-only control store, enqueues one alert and stops
   the epoch. Every application is recorded as the EVALUATION beat, which
   status reads.
-* :func:`evaluate_once`: collect, then ζ off the loop, inside one wall bound;
-  a cut evaluation changes nothing and is counted on the beat.
+* :func:`evaluate_once`: collect, then ζ off the loop, inside one wall bound.
+  A cut evaluation makes no transition, stop or hold and is counted on the
+  beat; the carry its collection already saved stands.
 
 What each liveness component is proven by, and how coverage and
 reconciliation are counted, is stated beside :func:`_liveness` and
@@ -586,8 +587,11 @@ async def evaluate_once(
     """Collect, decide with ζ off the loop, then apply: one evaluation of the current epoch at *now*.
 
     Collection and the decision share one ``evaluation_timeout_seconds`` wall
-    bound. An evaluation the bound cuts changes nothing and is counted on the
-    EVALUATION beat. The renderer witness is read from the RENDERERS beat by
+    bound. An evaluation the bound cuts makes no transition, stop or hold and is
+    counted on the EVALUATION beat. Its collected carry stands:
+    :meth:`StoreInputs.collect` saves the prior ops and refusal first-seen
+    before ζ decides, both derived from durable state at *now*. The renderer
+    witness is read from the RENDERERS beat by
     ``maintenance/triage_rollout_status.py::blocked_renderers``, the rule
     status uses. *suspended* holds a PROMOTE, never a STOP. With no epoch
     there is nothing to evaluate or record.
