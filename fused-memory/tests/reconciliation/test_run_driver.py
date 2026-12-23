@@ -126,12 +126,12 @@ def _report(stage_id: StageId) -> StageReport:
     return StageReport(stage=stage_id, started_at=now, completed_at=now)
 
 
-async def _completing_stage(self, events, watermark, prior_reports, run_id, model=None):
+async def _completing_stage(self, events, watermark, prior_reports, run):
     return _report(self.stage_id)
 
 
 def _parking_at(stage_id: StageId, entered: asyncio.Event) -> FakeRun:
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
         if self.stage_id is stage_id:
             entered.set()
             await asyncio.Event().wait()
@@ -230,9 +230,9 @@ async def test_a_completed_run_drains_its_own_events_and_counts_them_before_stag
     request, own = await request_for(kind, harness)
     count_at_stage_1: list[int] = []
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
         if self.stage_id is StageId.memory_consolidator:
-            row = await harness.journal.get_run(run_id)
+            row = await harness.journal.get_run(run.run_id)
             assert row is not None
             count_at_stage_1.append(row.events_processed)
         return _report(self.stage_id)
@@ -261,19 +261,13 @@ async def test_each_stage_runs_under_a_context_carrying_the_runs_own_values(
     request, _ = await request_for(kind, harness)
     contexts: list[RunContext] = []
     stage_2_tree_read_at: list[datetime | None] = []
-    original_for_stage = RunContext.for_stage
 
-    def spy_for_stage(self, stage):
-        ctx = original_for_stage(self, stage)
-        contexts.append(ctx)
-        return ctx
-
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
+        contexts.append(run)
         if isinstance(self, TaskKnowledgeSync):
             stage_2_tree_read_at.append(self.filtered_task_tree_fetched_at)
         return _report(self.stage_id)
 
-    monkeypatch.setattr(RunContext, 'for_stage', spy_for_stage)
     stub_stage_runs(monkeypatch, fake_run)
 
     await harness.drive(request)
@@ -506,7 +500,7 @@ async def test_a_capped_stage_defers_the_run_and_rebuffers_its_events(
 ):
     request, _ = await request_for(kind, harness)
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
         if self.stage_id is StageId.memory_consolidator:
             raise AllAccountsCappedException(retries=3, elapsed_secs=1.0, label='stage')
         return _report(self.stage_id)
@@ -547,7 +541,7 @@ async def test_a_completed_remediation_pass_records_its_parent_and_drains_nothin
     stage_1_findings: list[list[dict] | None] = []
     stage_2_remediation_mode: list[bool] = []
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
         if isinstance(self, MemoryConsolidator):
             stage_1_findings.append(self.remediation_findings)
         if isinstance(self, TaskKnowledgeSync):
@@ -599,7 +593,7 @@ async def test_a_remediation_pass_shows_stage_1_no_overreach_flags_and_stage_3_n
         stage_1_flags: list[OverreachFlagPage | None] = []
         stage_3_trees: list[FilteredTaskTree | None] = []
 
-        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        async def fake_run(self, events, watermark, prior_reports, run):
             if isinstance(self, MemoryConsolidator):
                 stage_1_flags.append(self.overreach_flags)
             if isinstance(self, IntegrityCheck):
@@ -665,7 +659,7 @@ async def test_a_failing_judge_spawn_still_escalates_a_persistent_finding(
         await seed_persistence(harness.journal, [finding])
         request = remediation_request(findings=[finding])
 
-        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        async def fake_run(self, events, watermark, prior_reports, run):
             now = datetime.now(UTC)
             flagged = [finding] if isinstance(self, IntegrityCheck) else []
             return StageReport(
@@ -747,7 +741,7 @@ async def test_an_all_fresh_remediation_pass_completes_without_running_a_stage(
         request = remediation_request(findings=[finding])
         ran: list[StageId] = []
 
-        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        async def fake_run(self, events, watermark, prior_reports, run):
             ran.append(self.stage_id)
             return _report(self.stage_id)
 
@@ -779,7 +773,7 @@ async def test_a_failed_remediation_stage_reraises_and_files_one_integrity_issue
 ):
     request = remediation_request()
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
         if self.stage_id is StageId.task_knowledge_sync:
             raise RuntimeError('stage 2 broke')
         return _report(self.stage_id)
@@ -808,9 +802,9 @@ async def test_a_remediation_pass_reports_its_stages_on_its_parents_entry(
         request = remediation_request()
         seen: list[tuple[str, str, tuple, list[dict]]] = []
 
-        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        async def fake_run(self, events, watermark, prior_reports, run):
             seen.append((
-                self.stage_id.value, run_id,
+                self.stage_id.value, run.run_id,
                 registry.progress_snapshot(), harness.recon_busy_snapshot(),
             ))
             return _report(self.stage_id)
@@ -844,7 +838,7 @@ async def test_a_remediation_requests_scope_wins_over_the_registry(
         request = remediation_request(project_root=TEST_PROJECT_ROOT)
         roots: list[str] = []
 
-        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        async def fake_run(self, events, watermark, prior_reports, run):
             roots.append(self.project_root)
             return _report(self.stage_id)
 
@@ -878,9 +872,9 @@ async def test_a_failed_remediation_pass_is_filed_once_and_reaches_the_parents_t
     request, _ = await request_for(RunKind.FULL, harness)
     stage_1_calls: list[str] = []
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
         if self.stage_id is StageId.memory_consolidator:
-            stage_1_calls.append(run_id)
+            stage_1_calls.append(run.run_id)
             if len(stage_1_calls) == 2:
                 raise RuntimeError('remediation stage 1 broke')
         if self.stage_id is StageId.integrity_check:
@@ -925,7 +919,7 @@ async def test_a_failed_remediation_orchestration_files_once_for_the_parent(
     ) as harness:
         request, _ = await request_for(RunKind.FULL, harness)
 
-        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        async def fake_run(self, events, watermark, prior_reports, run):
             now = datetime.now(UTC)
             flagged = (
                 [finding_citing(CITED_TASK_ID)]

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, TypeVar
 from unittest.mock import AsyncMock, patch
@@ -14,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import ReconciliationEvent, StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.run_context import RunContext, RunKind
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -27,6 +29,7 @@ __all__ = [
     'build_stage',
     'finish_stage',
     'mock_stage_deps',
+    'run_context',
     'run_stage',
     'set_stage_inputs',
 ]
@@ -70,6 +73,7 @@ _ENDPOINT_INPUTS = MappingProxyType({'escalation_url': '_escalation_url', 'escal
 _ALWAYS_ACCEPTED = frozenset({'known_projects', *_ENDPOINT_INPUTS})
 _ANY_STAGE_INPUT = _ALWAYS_ACCEPTED.union(*(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()))
 _RUN_ID_ATTRIBUTE = '_current_run_id'
+_CYCLE_FENCE = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _pipeline_entry(stage_cls: type[BaseStage]) -> PipelineStage | None:
@@ -136,17 +140,51 @@ def set_stage_inputs(stage: BaseStage, **inputs: Any) -> None:
         setattr(stage, _ENDPOINT_INPUTS.get(key, key), value)
 
 
+def run_context(
+    stage: BaseStage,
+    *,
+    run_id: str = 'test-run',
+    model: str | None = None,
+    kind: RunKind = RunKind.FULL,
+    stage_id: StageId | None = None,
+    scope: ProjectScope | None = None,
+) -> RunContext:
+    """A RunContext for *stage*: its own scope and stage id unless overridden, a fixed cycle fence."""
+    return RunContext(
+        run_id=run_id,
+        kind=kind,
+        scope=stage.scope if scope is None else scope,
+        stage=stage.stage_id if stage_id is None else stage_id,
+        model=model,
+        window_start=None,
+        cycle_fence=_CYCLE_FENCE,
+        tree_read_at=None,
+    )
+
+
+def _context_for(stage: BaseStage, run_id: str | None, model: str | None, run: RunContext | None) -> RunContext:
+    if (run_id is None) == (run is None):
+        raise TypeError('pass exactly one of run_id= or run=')
+    if run is not None:
+        if model is not None:
+            raise TypeError('model= comes from the run context; pass it to run_context()')
+        return run
+    assert run_id is not None
+    return run_context(stage, run_id=run_id, model=model)
+
+
 async def run_stage(
     stage: BaseStage,
     events: list[ReconciliationEvent],
     watermark: Watermark,
     prior_reports: list[StageReport],
     *,
-    run_id: str,
+    run_id: str | None = None,
     model: str | None = None,
+    run: RunContext | None = None,
 ) -> StageReport:
-    """Run *stage* with the production harness's call shape."""
-    return await stage.run(events, watermark, prior_reports, run_id, model=model)
+    """Run *stage* with the production harness's call shape, under *run* or a context built from *run_id*/*model*."""
+    return await stage.run(events, watermark, prior_reports, _context_for(stage, run_id, model, run))
 
 
 async def finish_stage(
@@ -165,8 +203,7 @@ async def finish_stage(
             list(events),
             watermark or Watermark(project_id=stage.project_id),
             list(prior_reports),
-            run_id,
-            model=model,
+            run_context(stage, run_id=run_id, model=model),
         )
 
 

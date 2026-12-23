@@ -37,6 +37,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
     recon_transcript_archive_key,
     run_stage_via_cli,
 )
+from fused_memory.reconciliation.run_context import RunContext
 from fused_memory.utils.validation import require_project_id, require_run_id
 
 if TYPE_CHECKING:
@@ -154,12 +155,14 @@ class BaseStage:
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
+        run: RunContext,
     ) -> StageReport:
-        """Execute this stage via Claude CLI with MCP tools."""
+        """Execute this stage via Claude CLI with MCP tools, under *run*'s context."""
         require_project_id(self.project_id)
-        require_run_id(run_id)
+        require_run_id(run.run_id)
+        self._require_own_context(run)
+        run_id = run.run_id
+        model = run.model
 
         # Validate watermark.project_id consistency (skip if watermark has no project_id)
         # Defensive strip: model_construct() bypasses the Pydantic field_validator that
@@ -494,6 +497,19 @@ class BaseStage:
             )
 
         return stage_report
+
+    def _require_own_context(self, run: RunContext) -> None:
+        """Refuse a context minted for another stage or project: a stage runs only under its own."""
+        if run.stage is not self.stage_id:
+            raise ValueError(
+                f'a stage runs only under its own context: stage {self.stage_id.value!r} '
+                f'was handed a context for stage {run.stage.value!r}'
+            )
+        if run.scope.project_id != self.project_id:
+            raise ValueError(
+                f'a stage runs only under its own context: stage project {self.project_id!r} '
+                f'was handed a context for project {run.scope.project_id!r}'
+            )
 
     def _archive_stage_transcripts(self, config_dir: TaskConfigDir, run_id: str) -> None:
         """Producer half of recon transcript archival (task 3972).

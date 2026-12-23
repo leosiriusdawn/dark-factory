@@ -292,7 +292,7 @@ async def test_full_cycle_uses_registry_for_project_root(
     for stage in harness.stages:
         original_stage = stage
 
-        async def mock_run(events, watermark, prior_reports, run_id, model=None, _s=original_stage):
+        async def mock_run(events, watermark, prior_reports, run, _s=original_stage):
             # Capture state at call time
             captured_stages.append(
                 {
@@ -713,9 +713,9 @@ def _mock_stage_run(stage, items_flagged=None, before_return=None, capture_call_
             that the correct model was forwarded by the harness.
     """
 
-    async def mock_run(events, watermark, prior_reports, run_id, model=None, _s=stage):
+    async def mock_run(events, watermark, prior_reports, run, _s=stage):
         if capture_call_args is not None:
-            capture_call_args['model'] = model
+            capture_call_args['model'] = run.model
         if before_return is not None:
             await before_return(_s)
         return StageReport(
@@ -1569,13 +1569,13 @@ class TestStage1CycleSummaryHarnessBackstop:
             tokens_used=4242,
         )
 
-        async def real_stage1_run(events, watermark, prior_reports, run_id, model=None):
+        async def real_stage1_run(events, watermark, prior_reports, run):
             # Mirrors MemoryConsolidator.run()'s actual last statement: the
             # real in-stage write completes, and only then is the report
             # returned — so current_stage_name has already moved to Stage 2
             # by the time it raises below.
             written = await write_stage1_cycle_summary(
-                mock_memory_service, 'test-project', real_report, run_id,
+                mock_memory_service, 'test-project', real_report, run.run_id,
             )
             real_report.stats['stage1_cycle_summary_ledger_written'] = 1 if written else 0
             return real_report
@@ -2617,11 +2617,11 @@ class TestPreStage3CycleSummaryFlush:
         """
         from fused_memory.models.reconciliation import StageId
 
-        async def _s3(events, watermark, prior_reports, run_id, model=None):
+        async def _s3(events, watermark, prior_reports, run):
             observed.append(
                 await ledger_store.get_by_identity(
                     'test-project', 'cycle_summary', task_id='',
-                    flag_type=flag_type, run_id=run_id,
+                    flag_type=flag_type, run_id=run.run_id,
                 )
             )
             return StageReport(
@@ -2959,21 +2959,21 @@ class TestStage2CycleSummaryRemediationBackstop:
         observed_stage1: list = []
         observed_run_ids: list = []
 
-        async def _s3(events, watermark, prior_reports, run_id, model=None):
+        async def _s3(events, watermark, prior_reports, run):
             # run_id comes from Stage 3's own 4th positional arg:
             # _run_remediation_pass mints a FRESH uuid4 per pass, never the
             # parent cycle's, so it cannot be recovered from the caller.
-            observed_run_ids.append(run_id)
+            observed_run_ids.append(run.run_id)
             observed.append(
                 await ledger_store.get_by_identity(
                     'test-project', 'cycle_summary', task_id='',
-                    flag_type='task_knowledge_sync', run_id=run_id,
+                    flag_type='task_knowledge_sync', run_id=run.run_id,
                 )
             )
             observed_stage1.append(
                 await ledger_store.get_by_identity(
                     'test-project', 'cycle_summary', task_id='',
-                    flag_type='memory_consolidator', run_id=run_id,
+                    flag_type='memory_consolidator', run_id=run.run_id,
                 )
             )
             return StageReport(
@@ -3037,11 +3037,11 @@ class TestStage2CycleSummaryRemediationBackstop:
 
         observed: list = []
 
-        async def _s3(events, watermark, prior_reports, run_id, model=None):
+        async def _s3(events, watermark, prior_reports, run):
             observed.append(
                 await ledger_store.get_by_identity(
                     'test-project', 'cycle_summary', task_id='',
-                    flag_type='task_knowledge_sync', run_id=run_id,
+                    flag_type='task_knowledge_sync', run_id=run.run_id,
                 )
             )
             return StageReport(
@@ -3391,7 +3391,7 @@ async def test_remediation_failure_does_not_fail_parent(
     # Track call count to distinguish parent vs remediation stages
     call_count = {'s1': 0}
 
-    async def s1_run_that_fails_on_second(events, watermark, prior_reports, run_id, model=None):
+    async def s1_run_that_fails_on_second(events, watermark, prior_reports, run):
         call_count['s1'] += 1
         if call_count['s1'] == 2:  # Remediation pass
             raise RuntimeError('remediation exploded')
@@ -3485,7 +3485,7 @@ async def test_timeout_marks_run_failed(journal, event_buffer, mock_memory_servi
 
     # Make first stage sleep forever (simulating a long-running stage)
     async def slow_stage_run(
-        events, watermark, prior_reports, run_id, model=None, _s=harness.stages[0]
+        events, watermark, prior_reports, run, _s=harness.stages[0]
     ):
         stage_entered.set()
         await asyncio.sleep(999)  # Will be cancelled by the signal-then-cancel below
@@ -4782,8 +4782,7 @@ async def test_cancellation_cleanup_failure_preserves_cancelled_error(
         events,
         watermark,
         prior_reports,
-        run_id,
-        model=None,
+        run,
         _s=harness.stages[0],
     ):
         await asyncio.sleep(999)
@@ -4837,7 +4836,7 @@ async def test_run_full_cycle_cancelled_marks_failed_and_restores_events(
     # Stage 1 completes; Stage 2 is cancelled (a restart or the cycle deadline).
     _mock_stage_run(harness.stages[0])
 
-    async def cancel_run(events, watermark, prior_reports, run_id, model=None):
+    async def cancel_run(events, watermark, prior_reports, run):
         raise asyncio.CancelledError()
 
     harness.stages[1].run = cancel_run
@@ -4898,8 +4897,7 @@ async def test_cancellation_cleanup_shielded_from_second_cancel(
         events,
         watermark,
         prior_reports,
-        run_id,
-        model=None,
+        run,
         _s=harness.stages[0],
     ):
         stage_entered.set()
@@ -5071,9 +5069,9 @@ def _slow_stage(stage, stage_entered, *, on_enter=None):
     `stage_entered`, then blocks until cancelled — the slowed stage the
     second-cancellation rig above cancels mid-flight."""
 
-    async def slow_stage_run(events, watermark, prior_reports, run_id, model=None):
+    async def slow_stage_run(events, watermark, prior_reports, run):
         if on_enter is not None:
-            on_enter(run_id)
+            on_enter(run.run_id)
         stage_entered.set()
         await asyncio.sleep(999)
         return StageReport(
@@ -5399,7 +5397,7 @@ _RUN_FAILURE_CASES = [
 def _raising_stage_run(make_error):
     """A stage.run stand-in that raises a fresh `make_error()` when invoked."""
 
-    async def failing_run(events, watermark, prior_reports, run_id, model=None):
+    async def failing_run(events, watermark, prior_reports, run):
         raise make_error()
 
     return failing_run
@@ -5521,7 +5519,7 @@ async def test_run_full_cycle_failure_records_traceback_and_sqlite_classificatio
 def _stalling_stage_run(entered: asyncio.Event):
     """A stage.run stand-in that sets `entered` and then waits to be cancelled."""
 
-    async def stalled_run(events, watermark, prior_reports, run_id, model=None):
+    async def stalled_run(events, watermark, prior_reports, run):
         entered.set()
         await asyncio.sleep(999)
 
@@ -6823,8 +6821,7 @@ async def test_opus_tier_propagates_limits_to_consolidator(
         events,
         watermark,
         prior_reports,
-        run_id,
-        model=None,
+        run,
         _s=stage0,
     ):
         captured['episode_limit'] = _s.episode_limit
@@ -7693,10 +7690,10 @@ async def _stage2_payload_after_full_cycle(
     """The real Stage 2 payload that run_full_cycle assembles, with no stage reaching an LLM."""
     payloads: dict[StageId, str] = {}
 
-    async def canned_run(self, events, watermark, prior_reports, run_id, model=None, **_kw):
+    async def canned_run(self, events, watermark, prior_reports, run, **_kw):
         return _empty_stage_report(self.stage_id)
 
-    async def assemble_then_report(self, events, watermark, prior_reports, run_id, **_kw):
+    async def assemble_then_report(self, events, watermark, prior_reports, run, **_kw):
         payloads[self.stage_id] = await assemble(self, events, watermark, prior_reports)
         return _empty_stage_report(self.stage_id)
 
@@ -11078,7 +11075,7 @@ async def _expire_then_wait(deadline: _ManualDeadline) -> None:
 def _expiring_stage_run(deadline: _ManualDeadline):
     """A stage.run stand-in that expires *deadline* and then waits to be cancelled."""
 
-    async def expiring_run(events, watermark, prior_reports, run_id, model=None):
+    async def expiring_run(events, watermark, prior_reports, run):
         await _expire_then_wait(deadline)
 
     return expiring_run
@@ -12547,7 +12544,7 @@ async def test_stage3_payload_for_reify_emits_reify_root(
     stage2 = harness.stages[2]
 
     async def capture_and_return(
-        events, watermark, prior_reports, run_id, model=None, _s=stage2
+        events, watermark, prior_reports, run, _s=stage2
     ):
         payload = await assemble(_s, events, watermark, prior_reports)
         captured_payload.append(payload)
@@ -13318,7 +13315,7 @@ async def test_unresolved_after_remediation_does_not_escalate_when_persistence_b
     # Track calls to distinguish parent pass (call 1) from remediation pass (call 2)
     call_count = {'s3': 0}
 
-    async def s3_always_returns_finding(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3_always_returns_finding(events, watermark, prior_reports, run, _s=harness.stages[2]):
         call_count['s3'] += 1
         return StageReport(
             stage=_s.stage_id,
@@ -13444,7 +13441,7 @@ async def test_unresolved_after_remediation_escalates_when_persistence_meets_thr
     await event_buffer.push(_make_event())
 
     # Mock S3 to always return [actionable_finding] (both parent and remediation)
-    async def s3_always_returns_finding(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3_always_returns_finding(events, watermark, prior_reports, run, _s=harness.stages[2]):
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),
@@ -13554,7 +13551,7 @@ async def test_non_actionable_finding_from_remediation_pass_is_never_escalated_e
     # S3 call counter: call 1 = parent pass (returns [A, F]), call 2 = remediation pass (returns [F])
     call_count = {'s3': 0}
 
-    async def s3_returns_by_call(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3_returns_by_call(events, watermark, prior_reports, run, _s=harness.stages[2]):
         call_count['s3'] += 1
         # Parent pass: both actionable A and non-actionable F; remediation pass: only non-actionable F
         items = [actionable_a, non_actionable_f] if call_count['s3'] == 1 else [non_actionable_f]
@@ -15506,7 +15503,7 @@ async def test_live_workflow_gate_suppresses_escalation_when_task_is_live(
 
     await event_buffer.push(_make_event())
 
-    async def s3_returns_finding(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3_returns_finding(events, watermark, prior_reports, run, _s=harness.stages[2]):
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),
@@ -15592,7 +15589,7 @@ async def test_live_workflow_gate_allows_escalation_when_task_is_not_live(
 
     await event_buffer.push(_make_event())
 
-    async def s3_returns_finding(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3_returns_finding(events, watermark, prior_reports, run, _s=harness.stages[2]):
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),
@@ -15685,7 +15682,7 @@ async def test_live_workflow_gate_threads_task_status_for_deferred_cited_task(
 
     await event_buffer.push(_make_event())
 
-    async def s3_returns_finding(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3_returns_finding(events, watermark, prior_reports, run, _s=harness.stages[2]):
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),
@@ -15806,7 +15803,7 @@ async def test_live_workflow_gate_threads_task_kind_for_blocked_deterministic_ci
 
     await event_buffer.push(_make_event())
 
-    async def s3_returns_finding(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3_returns_finding(events, watermark, prior_reports, run, _s=harness.stages[2]):
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),
@@ -15982,7 +15979,7 @@ class TestIntegrityGateInputParityWithRenderer:
         await event_buffer.push(_make_event())
 
         async def s3_returns_finding(
-            events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2],
+            events, watermark, prior_reports, run, _s=harness.stages[2],
         ):
             return StageReport(
                 stage=_s.stage_id,
@@ -16849,7 +16846,7 @@ async def test_live_workflow_gate_drops_bare_orchestrator_signal_for_blocked_nor
 
     await event_buffer.push(_make_event())
 
-    async def s3_returns_finding(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3_returns_finding(events, watermark, prior_reports, run, _s=harness.stages[2]):
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),
@@ -16947,7 +16944,7 @@ async def test_run_full_cycle_injects_filtered_task_tree_into_integrity_check(
     for stage in harness.stages:
         if isinstance(stage, IntegrityCheck):
             async def mock_stage3_run(
-                events, watermark, prior_reports, run_id, model=None, _s=stage
+                events, watermark, prior_reports, run, _s=stage
             ):
                 captured_tree['tree'] = _s.filtered_task_tree
                 return StageReport(
@@ -16965,7 +16962,7 @@ async def test_run_full_cycle_injects_filtered_task_tree_into_integrity_check(
             original_stage = stage
 
             async def mock_run(
-                events, watermark, prior_reports, run_id, model=None, _s=original_stage
+                events, watermark, prior_reports, run, _s=original_stage
             ):
                 return StageReport(
                     stage=_s.stage_id,
@@ -19191,7 +19188,7 @@ class TestFullCycleWiringDiagnostics:
         stage1_queue_health: list = []
 
         async def fake_run(
-            self, events, watermark, prior_reports, run_id, model=None,
+            self, events, watermark, prior_reports, run,
         ):
             if isinstance(self, MemoryConsolidator):
                 stage1_queue_health.append(self.graphiti_queue_health)
@@ -19260,10 +19257,10 @@ class TestFullCycleWiringDiagnostics:
         stage1_runs: list[str] = []
 
         async def fake_run(
-            self, events, watermark, prior_reports, run_id, model=None,
+            self, events, watermark, prior_reports, run,
         ):
             if isinstance(self, MemoryConsolidator):
-                stage1_runs.append(run_id)
+                stage1_runs.append(run.run_id)
             now = datetime.now(UTC)
             return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
 
@@ -20505,8 +20502,8 @@ class TestPerRunConfigDirGCLeavesTheLoopFree:
         created_dirs: list = []
         create_config_dir = _config_dir_creator(journal, created_dirs)
 
-        async def stage_creating_config_dir(events, watermark, prior_reports, run_id, model=None):
-            create_config_dir(run_id)
+        async def stage_creating_config_dir(events, watermark, prior_reports, run):
+            create_config_dir(run.run_id)
             assert created_dirs[-1].exists()
             return StageReport(
                 stage=harness.stages[0].stage_id,
@@ -22112,7 +22109,7 @@ async def _drive_cycle(harness, journal, event_buffer, *findings, n_seed):
 
     await event_buffer.push(_make_event())
 
-    async def s3(events, watermark, prior_reports, run_id, model=None, _s=harness.stages[2]):
+    async def s3(events, watermark, prior_reports, run, _s=harness.stages[2]):
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),

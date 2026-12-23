@@ -60,6 +60,7 @@ from fused_memory.reconciliation.prompts import (
     PROJECT_ID_GUIDELINE,
 )
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
+from fused_memory.reconciliation.run_context import RunContext
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
 )
@@ -2650,8 +2651,7 @@ class TaskKnowledgeSync(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
+        run: RunContext,
     ) -> StageReport:
         """Capture run_id, run briefing-refresh hook, delegate to BaseStage.run(), then
         apply the same-run Stage 1 human_operator_required dedup post-processor.
@@ -2667,7 +2667,7 @@ class TaskKnowledgeSync(BaseStage):
         ``prior_reports`` is empty, ``prior_reports[0].stage`` is not
         ``memory_consolidator``, or Stage 1's ``items_flagged`` is empty.
         """
-        self._current_run_id = run_id
+        self._current_run_id = run.run_id
         # Reset per-run counters so cross-invocation contamination is impossible
         # (mirrors _current_run_id overwrite pattern).
         self._stale_missing_run_id_markers = 0
@@ -2683,11 +2683,9 @@ class TaskKnowledgeSync(BaseStage):
             self.taskmaster,
             self.scope,
             filtered_task_tree=self.filtered_task_tree,
-            run_id=run_id,
+            run_id=run.run_id,
         )
-        report = await super().run(
-            events, watermark, prior_reports, run_id, model=model,
-        )
+        report = await super().run(events, watermark, prior_reports, run)
 
         # --- missing-run_id marker stat (task 1257) ---
         # Explicit zero is required so downstream consumers never need
@@ -2720,7 +2718,7 @@ class TaskKnowledgeSync(BaseStage):
                 logger.info(
                     'reconciliation.stage2_suppressed_stage1_dup_flags',
                     extra={
-                        'run_id': run_id,
+                        'run_id': run.run_id,
                         'project_id': self.project_id,
                         'suppressed_count': len(suppressed),
                     },
@@ -2732,7 +2730,7 @@ class TaskKnowledgeSync(BaseStage):
                 report.stats['stage2_stage1_dups_suppressed'] = len(suppressed)
 
         # --- post-flight guards (task 1137) ---
-        await self._apply_post_flight_guards(report, run_id)
+        await self._apply_post_flight_guards(report, run.run_id)
 
         # --- deterministic per-cycle summary write (task 2229 W5-λ) ---
         # Python writes the authoritative cycle_summary ledger row directly
@@ -2779,7 +2777,7 @@ class TaskKnowledgeSync(BaseStage):
             self.memory,
             self.project_id,
             report,
-            run_id,
+            run.run_id,
             remediation=self.remediation_mode,
         )
         # Named "..._ledger_written", not "..._written" (reviewer finding
@@ -2816,7 +2814,7 @@ class TaskKnowledgeSync(BaseStage):
         # the Mem0 arm. It is fail-safe to [] (see that helper), which the
         # Mem0 sweep reads as "gate active, nothing terminal" => full KEEP.
         terminal_task_ids = await _resolve_terminal_task_ids(
-            self.taskmaster, self.scope, run_id,
+            self.taskmaster, self.scope, run.run_id,
         )
 
         # WARNING — this stat counts SQLite recon_ledger ROWS ONLY. It never
@@ -2831,7 +2829,7 @@ class TaskKnowledgeSync(BaseStage):
         # reporting green. See RCA §4.3,
         # plans/reify-flag-marker-backlog-rca-2026-07-22.md.
         report.stats['recon_markers_gc_swept'] = await _gc_recon_markers(
-            self.memory, self.taskmaster, self.scope, run_id,
+            self.memory, self.taskmaster, self.scope, run.run_id,
             terminal_task_ids=terminal_task_ids,
         )
 
@@ -2845,7 +2843,7 @@ class TaskKnowledgeSync(BaseStage):
         # cycle alongside the ledger gc() pass; explicit zero for the same
         # reason as above.
         report.stats['stale_persistence_markers_gc_swept'] = await _sweep_stale_persistence_markers(
-            self.memory, self.project_id, run_id,
+            self.memory, self.project_id, run.run_id,
         )
 
         # Legacy Mem0 stage1_flag_marker pool (task 2853): task 2406 retired
@@ -2868,7 +2866,7 @@ class TaskKnowledgeSync(BaseStage):
         # self-heals its own legacy pool; explicit zero for the same reason
         # as the two GC stats above.
         report.stats['stale_mem0_flag_markers_gc_swept'] = await _sweep_stale_mem0_flag_markers(
-            self.memory, self.project_id, run_id,
+            self.memory, self.project_id, run.run_id,
         )
 
         # Mem0-only flag_for_stage2 relay pool (task 2966): its only writer is
@@ -2885,7 +2883,7 @@ class TaskKnowledgeSync(BaseStage):
         # 4995); _sweep_stale_mem0_flag_for_stage2_markers' docstring owns the rule.
         report.stats['stale_mem0_flag_for_stage2_markers_gc_swept'] = (
             await _sweep_stale_mem0_flag_for_stage2_markers(
-                self.memory, self.project_id, run_id,
+                self.memory, self.project_id, run.run_id,
                 terminal_task_ids=terminal_task_ids,
             )
         )
@@ -2896,7 +2894,7 @@ class TaskKnowledgeSync(BaseStage):
         # decision's decision-time edge-count snapshot against the live graph and
         # expires grown rows (reason='growth'); records explicit-zero stats and,
         # on a full non-remediation cycle, evaluates the failure-streak escalation.
-        await self._run_entity_standing_decision_growth_sweep(report, run_id)
+        await self._run_entity_standing_decision_growth_sweep(report, run.run_id)
 
         return report
 

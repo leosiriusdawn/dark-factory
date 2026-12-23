@@ -8,6 +8,7 @@ import pytest
 
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.run_context import RunContext
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -173,9 +174,12 @@ async def test_run_stage_forwards_the_production_harness_call_shape():
     await run_stage(stage, [], watermark, [], run_id='r-2', model='opus')
 
     assert report.stage == StageId.memory_consolidator
-    assert stage.calls == [
-        (([], watermark, [], 'r-1'), {'model': None}),
-        (([], watermark, [], 'r-2'), {'model': 'opus'}),
+    assert [(args[:3], kwargs) for args, kwargs in stage.calls] == [(([], watermark, []), {})] * 2
+    contexts = [args[3] for args, _ in stage.calls]
+    assert all(isinstance(ctx, RunContext) for ctx in contexts)
+    assert [(ctx.run_id, ctx.model, ctx.stage) for ctx in contexts] == [
+        ('r-1', None, StageId.memory_consolidator),
+        ('r-2', 'opus', StageId.memory_consolidator),
     ]
 
 

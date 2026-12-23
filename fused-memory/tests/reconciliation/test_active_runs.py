@@ -357,7 +357,7 @@ async def test_run_full_cycle_populates_registry_per_stage_and_clears_on_return(
         snapshots: list[list[dict]] = []
 
         async def capture(
-            self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+            self, events, watermark, prior_reports, run,
         ):
             snapshots.append(harness.recon_busy_snapshot())
             return _empty_report(self.stage_id)
@@ -394,9 +394,9 @@ async def test_project_of_run_resolves_each_stages_run_id_while_the_cycle_runs(
         projects: list[str | None] = []
 
         async def capture(
-            self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+            self, events, watermark, prior_reports, run,
         ):
-            projects.append(harness.project_of_run(run_id))
+            projects.append(harness.project_of_run(run.run_id))
             return _empty_report(self.stage_id)
 
         stub_stage_runs(monkeypatch, capture)
@@ -416,7 +416,7 @@ async def test_run_full_cycle_clears_registry_when_cancelled_mid_stage(tmp_path,
         mid_run: list[list[dict]] = []
 
         async def capture_then_cancel_stage_1(
-            self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+            self, events, watermark, prior_reports, run,
         ):
             mid_run.append(harness.recon_busy_snapshot())
             if isinstance(self, MemoryConsolidator):

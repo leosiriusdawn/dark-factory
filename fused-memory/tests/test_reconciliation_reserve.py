@@ -237,9 +237,9 @@ def record_stage_runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     entered: list[str] = []
 
     async def fake_run(
-        self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+        self, events, watermark, prior_reports, run,
     ) -> StageReport:
-        entered.append(run_id)
+        entered.append(run.run_id)
         now = datetime.now(UTC)
         return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
 

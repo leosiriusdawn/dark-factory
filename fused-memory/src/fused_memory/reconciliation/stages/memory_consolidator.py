@@ -68,6 +68,7 @@ from fused_memory.reconciliation.preservation_specimen_guard import (
 )
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
+from fused_memory.reconciliation.run_context import RunContext
 from fused_memory.reconciliation.stage1_flag_chain import FlagChainContext, run_stage1_flag_chain
 from fused_memory.reconciliation.stage1_payload_format import (
     append_note,
@@ -326,8 +327,7 @@ class MemoryConsolidator(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
+        run: RunContext,
     ) -> StageReport:
         """Run Stage 1's agent, then guard, extend and post-process its report.
 
@@ -343,30 +343,28 @@ class MemoryConsolidator(BaseStage):
         rows and can fire the chain on a cycle where the agent flagged nothing.
         """
         self._live_workflow_snapshot = None
-        report = await super().run(
-            events, watermark, prior_reports, run_id, model=model,
-        )
+        report = await super().run(events, watermark, prior_reports, run)
         self._publish_always_present_stats(report)
         preservation_result = await self._apply_preservation_specimen_guard(report)
-        await self._escalate_preservation_disclosures(preservation_result, run_id)
+        await self._escalate_preservation_disclosures(preservation_result, run.run_id)
         self._apply_live_workflow_citation_guard(report)
         if self.remediation_findings is not None:
             return report
 
-        await self._append_curator_gate_sweep_flags(report, run_id)
-        await self._run_auto_consolidation(report, run_id)
-        await self._append_orphaned_recon_escalation_flags(report, run_id)
+        await self._append_curator_gate_sweep_flags(report, run.run_id)
+        await self._run_auto_consolidation(report, run.run_id)
+        await self._append_orphaned_recon_escalation_flags(report, run.run_id)
         await self._append_unlanded_path_flags(report, events)
-        standing_decision_result = await self._run_flag_chain(report, events, run_id)
-        await self._account_suppression_streaks(run_id, standing_decision_result, report)
-        self._detect_census_inconsistency(report, events, run_id)
-        self._surface_harness_health_records(report, run_id)
-        await self._escalate_human_operator_stalls(report, run_id)
-        await self._escalate_stalled_gate_backlog(report, run_id)
-        await self._run_graph_sweeps(report, run_id)
+        standing_decision_result = await self._run_flag_chain(report, events, run.run_id)
+        await self._account_suppression_streaks(run.run_id, standing_decision_result, report)
+        self._detect_census_inconsistency(report, events, run.run_id)
+        self._surface_harness_health_records(report, run.run_id)
+        await self._escalate_human_operator_stalls(report, run.run_id)
+        await self._escalate_stalled_gate_backlog(report, run.run_id)
+        await self._run_graph_sweeps(report, run.run_id)
 
         ledger_written = await write_stage1_cycle_summary(
-            self.memory, self.project_id, report, run_id,
+            self.memory, self.project_id, report, run.run_id,
         )
         report.stats['stage1_cycle_summary_ledger_written'] = 1 if ledger_written else 0
         return report

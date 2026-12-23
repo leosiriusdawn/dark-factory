@@ -5603,7 +5603,7 @@ def _stub_live_workflow_probes(
 async def _run_assembling_payload(stage: MemoryConsolidator, flags: list[dict]) -> StageReport:
     """Run Stage 1 with BaseStage.run doing what the real one does before the LLM."""
 
-    async def assemble_then_report(self, events, watermark, prior_reports, run_id, **_kwargs):
+    async def assemble_then_report(self, events, watermark, prior_reports, run, **_kwargs):
         await assemble(self, events, watermark, prior_reports)
         return StageReport(
             stage=StageId.memory_consolidator,

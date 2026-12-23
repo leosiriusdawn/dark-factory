@@ -23,6 +23,7 @@ from fused_memory.reconciliation.flag_dedup import (
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
+from fused_memory.reconciliation.run_context import RunContext
 from fused_memory.reconciliation.stage_report_format import (
     format_flagged_items,
     format_stage_report,
@@ -58,8 +59,7 @@ class IntegrityCheck(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
+        run: RunContext,
     ) -> StageReport:
         """Execute Stage 3 and post-process with task-dump spot-check.
 
@@ -84,9 +84,7 @@ class IntegrityCheck(BaseStage):
 
         Mirrors MemoryConsolidator.run() override structure (Stage 1).
         """
-        report = await super().run(
-            events, watermark, prior_reports, run_id, model=model,
-        )
+        report = await super().run(events, watermark, prior_reports, run)
 
         # Finding-side gate for false phantom-tasks_created findings
         # (task-2525): drop a finding only when a cited task is positively

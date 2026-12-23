@@ -71,7 +71,7 @@ async def test_the_harness_warns_on_a_queue_holding_only_parked_rows(tmp_path, c
     empty_project.get_statuses_fresh = AsyncMock(return_value={})
     stage1_queue_health: list[dict | None] = []
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
         if isinstance(self, MemoryConsolidator):
             stage1_queue_health.append(self.graphiti_queue_health)
         return _empty_report(self.stage_id)

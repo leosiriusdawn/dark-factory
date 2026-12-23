@@ -571,7 +571,7 @@ class TestUndatableFreshnessRecords:
             stats={},
         )
 
-        async def _fake_base_run(events, watermark, prior_reports, run_id, model=None, resume_session_id=None):
+        async def _fake_base_run(events, watermark, prior_reports, run):
             # Mirrors BaseStage.run's real ordering — call assemble_payload
             # before returning a report — without spinning up the actual
             # CLI subprocess.
@@ -770,7 +770,7 @@ class TestUnfinishedGraphitiWriteSample:
 
     @staticmethod
     async def _run(stage: MemoryConsolidator) -> StageReport:
-        async def _fake_base_run(events, watermark, prior_reports, run_id, model=None, resume_session_id=None):
+        async def _fake_base_run(events, watermark, prior_reports, run):
             await assemble(stage, events, watermark, prior_reports)
             return StageReport(
                 stage=StageId.memory_consolidator,
