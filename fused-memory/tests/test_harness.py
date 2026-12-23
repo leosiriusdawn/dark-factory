@@ -12978,12 +12978,12 @@ async def test_project_loop_pre_completion_timeout_restores_only_the_timed_out_r
 
 
 @pytest.mark.asyncio
-async def test_project_loop_full_cycle_raising_before_its_run_row_restores_its_events(
+async def test_project_loop_full_cycle_whose_run_row_fails_never_drains_its_events(
     journal, event_buffer, mock_memory_service, tmp_path,
 ):
-    """Task 6453: run_full_cycle raising after its drain but before its own
-    failure arms (journal.start_run) leaves no run row to fail; the loop's
-    bounded call still re-buffers that run's events, and only those."""
+    """Task 9757: the run row is written before the drain, so a run whose
+    journal.start_run raises leaves no row and never drains its events; they
+    stay buffered, and an earlier run's drained events are untouched (task 6453)."""
     harness, _ = _make_completing_harness(
         journal, event_buffer, mock_memory_service, tmp_path,
     )

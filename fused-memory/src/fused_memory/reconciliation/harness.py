@@ -98,7 +98,13 @@ from fused_memory.reconciliation.overreach_flags import (
 from fused_memory.reconciliation.predecessor_drain_recovery import recover_predecessor_drains
 from fused_memory.reconciliation.queue_health import summarize_graphiti_queue_health
 from fused_memory.reconciliation.reserve_step_aside import ReserveStepAside, StepAsideSite
-from fused_memory.reconciliation.run_context import TierConfig
+from fused_memory.reconciliation.run_context import (
+    EventIntake,
+    RunContext,
+    RunRequest,
+    TierConfig,
+    TreeSnapshot,
+)
 from fused_memory.reconciliation.scope_freshness import (
     ScopeFreshnessResult,
     compute_scope_signature,
@@ -590,6 +596,18 @@ class UnknownProjectError(ValueError):
     """
 
 
+@dataclasses.dataclass(frozen=True)
+class _RunPrologue:
+    """What :meth:`ReconciliationHarness._read_run_prologue` read before a run's first stage."""
+
+    prior_s3_findings: list[dict] | None
+    tree: TreeSnapshot
+    task_count_verification: dict
+    status_correction_reconciliation: dict | None
+    graphiti_queue_health: dict | None
+    index_health: dict | None
+
+
 def is_backlog_size(buffer_size: int, config) -> bool:
     """True iff ``buffer_size`` puts a project in backlog mode.
 
@@ -986,7 +1004,7 @@ class ReconciliationHarness:
         # In-flight full-cycle registry — source of the machine-readable
         # `recon_busy` signal on /health (task 2703 δ) and of the progress the
         # cycle-progress alarm ages (task 3767). Entries open only inside
-        # run_full_cycle via `with self._active_runs.track(...)`, so an entry
+        # drive via `with self._active_runs.track(...)`, so an entry
         # clears on every exit path (return / Exception / the CancelledError a
         # drain or timeout raises mid-stage), never leaking a phantom-busy run.
         self._active_runs = active_runs if active_runs is not None else ActiveRunRegistry()
@@ -3602,7 +3620,7 @@ class ReconciliationHarness:
 
         Scope (decision, task 2703 δ; widened by task 9655): an entry is live
         only for the duration of the ``with self._active_runs.track(...)``
-        block in ``run_full_cycle``, i.e. the run's pre-stage reads (reported
+        block in ``drive``, i.e. the run's pre-stage reads (reported
         with stage None), the three-stage pipeline
         (memory_consolidator → task_knowledge_sync → integrity_check) and the
         inline remediation pass. It is deliberately NOT held for the
@@ -3610,7 +3628,7 @@ class ReconciliationHarness:
         which outlives the cycle: stage reports are already durably persisted
         (``update_run_stage_reports``) BEFORE the judge fires, so the judge only
         appends an advisory verdict. A restart firing in the narrow window after
-        ``run_full_cycle`` returns may therefore cancel an in-flight judge — an
+        ``drive`` returns may therefore cancel an in-flight judge — an
         accepted trade-off, since the expensive, interruption-sensitive work a
         cycle-aware restart must protect is the stage pipeline, not the judge.
         The inline remediation pass runs inside the same ``track(...)`` block, so
@@ -3640,65 +3658,44 @@ class ReconciliationHarness:
         assembled_payload: AssembledPayload | None = None,
         run_id: str | None = None,
     ) -> ReconciliationRun:
-        """Execute the three-stage pipeline for a project.
+        """Build the :class:`RunRequest` for one pipeline run and :meth:`drive` it.
 
-        Args:
-            events: Optional pre-drained event list.  When provided, buffer.drain()
-                    is skipped and these events are used directly.  This allows
-                    BacklogIterator to pass already-drained chunk events without
-                    a double-drain.
-            assembled_payload: Optional token-budgeted payload from ContextAssembler.
-                    When provided, Stage 1 uses this instead of generic
-                    time-windowed episode/memory fetches.
-            run_id: caller-minted id for this run. The drain happens before
-                    the run row is written, so the caller must hold
-                    ``restore_on_raise(journal, buffer, project_id, run_id)``
-                    around the call: a raise or cancellation in between would
-                    otherwise strand the drained events under a run id with no
-                    row (tasks 6453, 6695). Task 9757 writes the row first.
+        ``events=None`` is a full run that drains the project's buffer.  Given
+        events make a backlog-chunk run that drains exactly their ids, and
+        whose Stage 1 reads *assembled_payload* in place of its time-windowed
+        fetches.  *run_id* defaults to a freshly minted id.
         """
+        if events is None:
+            request = RunRequest.full(project_id, trigger_reason, tier=tier, run_id=run_id)
+        else:
+            request = RunRequest.backlog_chunk(
+                project_id, trigger_reason,
+                events=events, tier=tier, assembled_payload=assembled_payload, run_id=run_id,
+            )
+        return await self.drive(request)
+
+    async def drive(self, request: RunRequest) -> ReconciliationRun:
+        """Run the S1 -> S2 -> S3 pipeline for *request*: the run row is written
+        before any event is drained under it, and every way the run ends either
+        completes the row or ends it failed with its drained events restored
+        (C1 of plans/review-all-s12-reconciliation-run-lifecycle-and-stage-interface-prd.md).
+        """
+        project_id = request.project_id
         # task 1143: pre-flight guard — raises before any side effects (no journal row,
         # no buffer drain) if project_id has no KNOWN_PROJECT_ROOTS entry.
         scope = self._known_project_scope_for(project_id)
-        project_root = scope.project_root
-
-        tier = tier or TierConfig()
-        watermark = await self.journal.get_watermark(project_id)
-
-        run_id = run_id if run_id is not None else str(uuid4())
-        if events is None:
-            events = await self.buffer.drain(project_id, run_id=run_id)
-        else:
-            await self.buffer.mark_drained_run_id(
-                project_id, [e.id for e in events], run_id
-            )
-
+        tier = request.tier
+        run_id = request.run_id
         run = ReconciliationRun(
             id=run_id,
             project_id=project_id,
-            run_type=RunType.full,
-            trigger_reason=trigger_reason,
+            run_type=request.kind.run_type,
+            trigger_reason=request.trigger_reason,
             started_at=datetime.now(UTC),
-            events_processed=len(events),
+            events_processed=len(request.events.ids),
             status=RunStatus.running,
             instance_id=self.buffer.instance_id,
         )
-        await self.journal.start_run(run)
-
-        logger.info(
-            'reconciliation.run_started',
-            extra={
-                'run_id': run_id,
-                'project_id': project_id,
-                'run_type': 'full',
-                'trigger_reason': trigger_reason,
-                'events_to_process': len(events),
-                'model': tier.model,
-            },
-        )
-
-        # project_root is already hard-bound via _known_project_scope_for at the top
-        # of this function (task 1143); no _resolve_project_root call needed here.
 
         current_stage_name: StageId | None = None
         stage_1_overreach_flags: OverreachFlagPage | None = None
@@ -3706,71 +3703,37 @@ class ReconciliationHarness:
         with self._active_runs.track(
             run_id, project_id, run.started_at.isoformat()
         ) as _active:
+            await self.journal.start_run(run)
             try:
-                # Load prior S3 findings from last completed run (backstop for normal pass)
-                prior_s3_findings = await self._get_prior_s3_findings(project_id)
-
-                # Fetch filtered task tree once for the whole cycle (ref: task 455)
-                filtered_task_tree = await self._fetch_filtered_task_tree(project_root)
-                # Task 4115: the instant every heartbeat_at in filtered_task_tree was
-                # read. Stamped HERE, immediately after the fetch returns — not later,
-                # e.g. at the _maybe_remediate call below — because the S1->S3 stage
-                # loop that follows is minutes of LLM work and the claimant heartbeat
-                # TTL is only 10 minutes (task 2964). Threaded to Stage 2's
-                # hint-attention selector (task 5093), to both stages' Live-Workflow
-                # Signals sections (task 6027), and through _maybe_remediate ->
-                # _run_remediation_pass to the live-workflow gate, so each ages a task's
-                # heartbeat against the actual read, not a fresh clock taken well after it.
-                filtered_task_tree_fetched_at = datetime.now(UTC)
-
-                # Fetch authoritative task-count census and cross-verify against tree (task 1785)
-                statuses = await self._fetch_task_count_census(project_root)
-                task_count_verification = cross_verify_task_counts(filtered_task_tree, statuses)
-
-                # Diff the cached project_status_correction memory against the same live
-                # census and supersede it on divergence (task 1938).
-                status_correction_reconciliation = await self._reconcile_status_correction(
-                    project_id, statuses
+                events = await self._take_run_events(request, run)
+                logger.info(
+                    'reconciliation.run_started',
+                    extra={
+                        'run_id': run_id,
+                        'project_id': project_id,
+                        'run_kind': str(request.kind),
+                        'run_type': str(run.run_type),
+                        'trigger_reason': request.trigger_reason,
+                        'events_to_process': len(events),
+                        'model': tier.model,
+                    },
                 )
-
-                # Read Graphiti async-queue dead-letter count — surfaces silent-drop tail (task 1785)
-                graphiti_queue_health = await self._check_graphiti_queue_health(scope.project_id)
-
-                # Check FalkorDB index provisioning and escalate on drift (task 3709 / PRD δ).
-                # This is the recon-cadence half of Q3; the startup sweep calls the SAME
-                # detector.  It runs beside the sibling diagnostics reads, inside the
-                # _active_runs.track block but before its entry names any stage, so a
-                # slow `CALL db.indexes()` read cannot be misattributed to a stage.
-                #
-                # WHY THE GUARD: `_check_index_health` deliberately lets α's fail-closed
-                # errors propagate rather than fabricate a health record —
-                # `IndexRecordShapeError` (a surprising `CALL db.indexes()` record) and
-                # `UnparsedIndexStatementError` (any graphiti-core statement-syntax
-                # change; graphiti-core is pinned open-ended `>=0.28.1`, so that is a
-                # live upgrade hazard, not a hypothetical).  Unguarded HERE, either one
-                # would fail every full cycle for every project — permanently, in the
-                # graphiti-upgrade case.  A read-only diagnostic must never be able to
-                # fail the cycle it diagnoses.  The fail-closed intent
-                # is preserved by logging loudly and yielding UNKNOWN (None), never a
-                # synthesised healthy record.  The guard belongs at THIS call site, not
-                # inside `_check_index_health` (normalisation must stay outside its try)
-                # and not inside `_detect_index_drift` (which would make the startup
-                # sweep's own per-project guard redundant and hide programming errors
-                # from the detector's unit tests).  `except Exception` lets
-                # `asyncio.CancelledError` — a `BaseException` since 3.8 — propagate on
-                # shutdown, exactly as the sibling guards rely on.
-                try:
-                    index_health = await self._detect_index_drift(
-                        scope.project_id, run_id=run_id
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f'_detect_index_drift failed for project_id={scope.project_id!r}: {e}'
-                    )
-                    index_health = None
+                watermark = await self.journal.get_watermark(project_id)
+                prologue = await self._read_run_prologue(scope, run_id)
+                snapshot = prologue.tree
 
                 cycle_start_time = datetime.now(UTC)
                 stages = self._make_stages(scope)
+                context = RunContext(
+                    run_id=run_id,
+                    kind=request.kind,
+                    scope=scope,
+                    stage=stages[0].stage_id,
+                    model=tier.model,
+                    window_start=run.started_at,
+                    cycle_fence=cycle_start_time,
+                    tree_read_at=snapshot.read_at,
+                )
                 reports = []
                 for stage in stages:
                     current_stage_name = stage.stage_id
@@ -3827,15 +3790,17 @@ class ReconciliationHarness:
                         )
                         self._configure_consolidator(
                             stage, tier,
-                            prior_s3_findings=prior_s3_findings,
+                            prior_s3_findings=prologue.prior_s3_findings,
                             cycle_fence_time=cycle_start_time,
-                            assembled_payload=assembled_payload,
-                            filtered_task_tree=filtered_task_tree,
-                            filtered_task_tree_fetched_at=filtered_task_tree_fetched_at,
-                            task_count_verification=task_count_verification,
-                            graphiti_queue_health=graphiti_queue_health,
-                            index_health=index_health,
-                            status_correction_reconciliation=status_correction_reconciliation,
+                            assembled_payload=request.assembled_payload,
+                            filtered_task_tree=snapshot.tree,
+                            filtered_task_tree_fetched_at=snapshot.read_at,
+                            task_count_verification=prologue.task_count_verification,
+                            graphiti_queue_health=prologue.graphiti_queue_health,
+                            index_health=prologue.index_health,
+                            status_correction_reconciliation=(
+                                prologue.status_correction_reconciliation
+                            ),
                             overreach_flags=stage_1_overreach_flags,
                         )
 
@@ -3843,16 +3808,17 @@ class ReconciliationHarness:
                     if isinstance(stage, TaskKnowledgeSync):
                         self._configure_task_sync(
                             stage,
-                            filtered_task_tree=filtered_task_tree,
-                            filtered_task_tree_fetched_at=filtered_task_tree_fetched_at,
+                            filtered_task_tree=snapshot.tree,
+                            filtered_task_tree_fetched_at=snapshot.read_at,
                         )
 
                     # Wire harness-fetched task tree into Stage 3 for task-dump spot-check (task 1661)
                     if isinstance(stage, IntegrityCheck):
-                        stage.filtered_task_tree = filtered_task_tree
+                        stage.filtered_task_tree = snapshot.tree
 
+                    ctx = context.for_stage(stage.stage_id)
                     report = await stage.run(
-                        events, watermark, reports, run_id, model=tier.model,
+                        events, watermark, reports, ctx.run_id, model=ctx.model,
                     )
                     reports.append(report)
                     run.stage_reports[stage.stage_id] = report
@@ -3901,10 +3867,7 @@ class ReconciliationHarness:
                     self.memory.overreach_shadow, stage_1_overreach_flags,
                 )
                 await self._finish_durably_completed_cycle(
-                    project_id, run_id, run, tier,
-                    scope=scope,
-                    filtered_task_tree=filtered_task_tree,
-                    filtered_task_tree_fetched_at=filtered_task_tree_fetched_at,
+                    project_id, run_id, run, tier, scope=scope, tree=snapshot,
                 )
 
                 logger.info(
@@ -3935,6 +3898,102 @@ class ReconciliationHarness:
                     )
                 await self._persist_stage_reports_then_gc_config_dir(run)
 
+    async def _take_run_events(
+        self, request: RunRequest, run: ReconciliationRun,
+    ) -> list[ReconciliationEvent]:
+        """Drain *request*'s events under *run*, whose row already exists, and
+        return the events its stages read.
+
+        The drain is not shielded: a cancel landing in it leaves nothing for
+        the cancellation arm's restore to race (see the task 9757 plan's design
+        decision). Only the count write after it is.
+        """
+        match request.events.intake:
+            case EventIntake.drain:
+                events = await self.buffer.drain(request.project_id, run_id=run.id)
+                run.events_processed = len(events)
+                await asyncio.shield(self.journal.set_events_processed(run.id, len(events)))
+                return events
+            case EventIntake.by_ids:
+                await self.buffer.drain_by_ids(
+                    request.project_id, list(request.events.ids), run_id=run.id,
+                )
+                return list(request.events.events)
+            case EventIntake.none:
+                return []
+
+    async def _read_run_prologue(self, scope: ProjectScope, run_id: str) -> _RunPrologue:
+        """The pre-stage reads every stage of one run shares."""
+        project_root = scope.project_root
+        # Load prior S3 findings from last completed run (backstop for normal pass)
+        prior_s3_findings = await self._get_prior_s3_findings(scope.project_id)
+
+        # Fetch filtered task tree once for the whole cycle (ref: task 455)
+        filtered_task_tree = await self._fetch_filtered_task_tree(project_root)
+        # Task 4115: the instant every heartbeat_at in filtered_task_tree was
+        # read. Stamped HERE, immediately after the fetch returns — not later,
+        # e.g. at the _maybe_remediate call — because the S1->S3 stage
+        # loop that follows is minutes of LLM work and the claimant heartbeat
+        # TTL is only 10 minutes (task 2964). Threaded to Stage 2's
+        # hint-attention selector (task 5093), to both stages' Live-Workflow
+        # Signals sections (task 6027), and through _maybe_remediate ->
+        # _run_remediation_pass to the live-workflow gate, so each ages a task's
+        # heartbeat against the actual read, not a fresh clock taken well after it.
+        tree = TreeSnapshot(tree=filtered_task_tree, read_at=datetime.now(UTC))
+
+        # Fetch authoritative task-count census and cross-verify against tree (task 1785)
+        statuses = await self._fetch_task_count_census(project_root)
+        task_count_verification = cross_verify_task_counts(filtered_task_tree, statuses)
+
+        # Diff the cached project_status_correction memory against the same live
+        # census and supersede it on divergence (task 1938).
+        status_correction_reconciliation = await self._reconcile_status_correction(
+            scope.project_id, statuses
+        )
+
+        # Read Graphiti async-queue dead-letter count — surfaces silent-drop tail (task 1785)
+        graphiti_queue_health = await self._check_graphiti_queue_health(scope.project_id)
+
+        # Check FalkorDB index provisioning and escalate on drift (task 3709 / PRD δ).
+        # This is the recon-cadence half of Q3; the startup sweep calls the SAME
+        # detector.  It runs beside the sibling diagnostics reads, inside the
+        # _active_runs.track block but before its entry names any stage, so a
+        # slow `CALL db.indexes()` read cannot be misattributed to a stage.
+        #
+        # WHY THE GUARD: `_check_index_health` deliberately lets α's fail-closed
+        # errors propagate rather than fabricate a health record —
+        # `IndexRecordShapeError` (a surprising `CALL db.indexes()` record) and
+        # `UnparsedIndexStatementError` (any graphiti-core statement-syntax
+        # change; graphiti-core is pinned open-ended `>=0.28.1`, so that is a
+        # live upgrade hazard, not a hypothetical).  Unguarded HERE, either one
+        # would fail every full cycle for every project — permanently, in the
+        # graphiti-upgrade case.  A read-only diagnostic must never be able to
+        # fail the cycle it diagnoses.  The fail-closed intent
+        # is preserved by logging loudly and yielding UNKNOWN (None), never a
+        # synthesised healthy record.  The guard belongs at THIS call site, not
+        # inside `_check_index_health` (normalisation must stay outside its try)
+        # and not inside `_detect_index_drift` (which would make the startup
+        # sweep's own per-project guard redundant and hide programming errors
+        # from the detector's unit tests).  `except Exception` lets
+        # `asyncio.CancelledError` — a `BaseException` since 3.8 — propagate on
+        # shutdown, exactly as the sibling guards rely on.
+        try:
+            index_health = await self._detect_index_drift(scope.project_id, run_id=run_id)
+        except Exception as e:
+            logger.warning(
+                f'_detect_index_drift failed for project_id={scope.project_id!r}: {e}'
+            )
+            index_health = None
+
+        return _RunPrologue(
+            prior_s3_findings=prior_s3_findings,
+            tree=tree,
+            task_count_verification=task_count_verification,
+            status_correction_reconciliation=status_correction_reconciliation,
+            graphiti_queue_health=graphiti_queue_health,
+            index_health=index_health,
+        )
+
     async def _record_cancelled_run(
         self,
         run: ReconciliationRun,
@@ -3942,7 +4001,7 @@ class ReconciliationHarness:
         current_stage_name: StageId | None,
         exc: asyncio.CancelledError,
     ) -> None:
-        """Journal a ``run_full_cycle`` cancelled before durable completion:
+        """Journal a ``drive`` run cancelled before durable completion:
         failed, with its drained events restored for a later cycle. The caller
         re-raises, so asyncio cancellation semantics hold (the cycle deadline
         cancels via CancelledError, which is not an Exception, so without this
@@ -3980,7 +4039,7 @@ class ReconciliationHarness:
         current_stage_name: StageId | None,
         journal_end: Callable[[], Awaitable[None]],
     ) -> bool:
-        """The one guard every ``run_full_cycle`` failure arm ends *run*
+        """The one guard every ``drive`` failure arm ends *run*
         through: await *journal_end* unless the journal records *run* completed.
 
         Durable completion is final. For a completed run nothing is written, the
@@ -4036,7 +4095,7 @@ class ReconciliationHarness:
         current_stage_name: StageId | None,
         exc: AllAccountsCappedException,
     ) -> None:
-        """Journal a ``run_full_cycle`` deferred because every account is capped:
+        """Journal a ``drive`` run deferred because every account is capped:
         failed, with its drained events restored for a later cycle. The caller
         returns the run rather than raising."""
         run.status = RunStatus.failed
@@ -4058,7 +4117,7 @@ class ReconciliationHarness:
         current_stage_name: StageId | None,
         exc: Exception,
     ) -> None:
-        """Journal a ``run_full_cycle`` ended by *exc* before durable completion
+        """Journal a ``drive`` run ended by *exc* before durable completion
         and file recon_failure; the caller re-raises *exc*."""
         run_id = run.id
         error = RunError.from_exception(exc, failed_stage=current_stage_name)
@@ -4104,8 +4163,7 @@ class ReconciliationHarness:
         tier: TierConfig,
         *,
         scope: ProjectScope,
-        filtered_task_tree: FilteredTaskTree,
-        filtered_task_tree_fetched_at: datetime,
+        tree: TreeSnapshot,
     ) -> None:
         """The stats/judge/remediation tail of a run that ``complete_run(run_id,
         'completed')`` has already made durable.
@@ -4141,14 +4199,14 @@ class ReconciliationHarness:
             if self.judge:
                 await self._spawn_judge(run_id, project_id)
 
-            # Remediation pass: thread scope resolved by run_full_cycle (task 1163) and pass
+            # Remediation pass: thread scope resolved by drive (task 1163) and pass
             # pre-fetched tree to avoid a redundant fetch (ref: task 478), plus
             # the instant it was read so the live-workflow gate ages heartbeats
             # against that read, not a fresh clock (task 4115).
             await self._maybe_remediate(project_id, run_id, run, tier,
                                         scope=scope,
-                                        filtered_task_tree=filtered_task_tree,
-                                        filtered_task_tree_fetched_at=filtered_task_tree_fetched_at)
+                                        filtered_task_tree=tree.tree,
+                                        filtered_task_tree_fetched_at=tree.read_at)
         except Exception as e:
             logger.warning(
                 'reconciliation.post_completion_tail_failed: %r (%s)',
@@ -4323,7 +4381,7 @@ class ReconciliationHarness:
         """Fire both cycle-summary backstop arms for *run_id*, Stage 1 first.
 
         Single-sourced call pair for the FOUR sites that need it — each of the
-        two S1→S2→S3 drivers (:meth:`run_full_cycle` and
+        two S1→S2→S3 drivers (:meth:`drive` and
         :meth:`_run_remediation_pass`) calls it twice:
 
         - as task 4186's **pre-Stage-3 flush**, at the top of the Stage-3
@@ -4363,7 +4421,7 @@ class ReconciliationHarness:
     ) -> None:
         """Persist *run*'s stage_reports under ``asyncio.shield``, then GC its
         per-run CLI config dir: the shared ``finally`` tail of
-        :meth:`run_full_cycle` and :meth:`_run_remediation_pass`, called after
+        :meth:`drive` and :meth:`_run_remediation_pass`, called after
         :meth:`_flush_cycle_summaries` so the persisted copy carries its markers.
 
         The GC runs on its own thread through ``run_to_completion_in_thread``,
@@ -4400,7 +4458,7 @@ class ReconciliationHarness:
         """Done-callback for the ``update_run_stage_reports`` write once
         ``asyncio.shield`` has detached it into its own Task, attached by
         :meth:`_persist_stage_reports_then_gc_config_dir` — the shared
-        ``finally`` tail of both :meth:`run_full_cycle` and
+        ``finally`` tail of both :meth:`drive` and
         :meth:`_run_remediation_pass` (task 4431). Once detached, a second
         cancellation leaves nothing else awaiting that Task again.
         ``asyncio.shield`` itself retrieves the inner Task's exception once
@@ -4432,7 +4490,7 @@ class ReconciliationHarness:
 
         Structural backstop with two independent arms, both firing through
         :meth:`_flush_cycle_summaries` — which the harness's two S1→S2→S3
-        drivers (:meth:`run_full_cycle` and :meth:`_run_remediation_pass`)
+        drivers (:meth:`drive` and :meth:`_run_remediation_pass`)
         call from their ``finally`` blocks, so this runs on every exit path of
         either, and again as task 4186's pre-Stage-3 flush:
 
@@ -6149,7 +6207,7 @@ class ReconciliationHarness:
             )
 
         finally:
-            # TERMINAL backstop, mirroring run_full_cycle's: task 4186 hoisted a
+            # TERMINAL backstop, mirroring drive's: task 4186 hoisted a
             # copy of this call to the top of the Stage-3 iteration above (the
             # pre-Stage-3 flush). This stays as the last resort for the paths
             # that flush cannot reach — a stage that raised before Stage 3 — and
