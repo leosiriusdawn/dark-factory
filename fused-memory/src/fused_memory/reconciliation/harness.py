@@ -3819,11 +3819,10 @@ class ReconciliationHarness:
                         )
 
                     # Apply tier limits, prior S3 or remediation findings, cycle
-                    # fence, and task tree to Stage 1. Overreach flags are shown
-                    # only to a run that advances the watermark, the one that
-                    # acknowledges them once durably completed.
+                    # fence, and task tree to Stage 1, and the overreach flags
+                    # its kind's policy row shows it.
                     if isinstance(stage, MemoryConsolidator):
-                        if policy.advances_watermark:
+                        if policy.shows_overreach_flags:
                             stage_1_overreach_flags = await fetch_overreach_flags(
                                 self.memory.overreach_shadow, scope.project_id,
                             )

@@ -46,15 +46,19 @@ from fused_memory.reconciliation.run_context import (
     TreeSnapshot,
 )
 from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.overreach_shadow import OverreachFlagPage
 from reconciliation._cycle_progress_fixtures import FakeClock
 from reconciliation.blocked_calls import block_first_call, wait_until_entered
 from reconciliation.consolidator_fixtures import make_scope
 from reconciliation.harness_fixtures import (
     make_harness,
     make_harness_config,
+    make_memory_service,
     open_event_buffer,
     open_harness,
     open_journal,
@@ -87,6 +91,7 @@ async def _open_driver_harness(
     *,
     known_projects: dict[str, str] | None = None,
     active_runs: ActiveRunRegistry | None = None,
+    memory_service: MemoryService | None = None,
     **config_overrides: Any,
 ) -> AsyncIterator[ReconciliationHarness]:
     async with open_harness(
@@ -96,6 +101,7 @@ async def _open_driver_harness(
         known_projects=known_projects or {PROJECT_ID: TEST_PROJECT_ROOT},
         escalation_queue=escalation_queue,
         active_runs=active_runs,
+        memory_service=memory_service,
     ) as h:
         yield h
 
@@ -562,6 +568,44 @@ async def test_a_completed_remediation_pass_records_its_parent_and_drains_nothin
         assert getattr(record, 'parent_run_id', None) == PARENT_RUN_ID
     assert stage_1_findings == [list(request.findings)]
     assert stage_2_remediation_mode == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_remediation_pass_shows_stage_1_no_overreach_flags_and_stage_3_no_tree(
+    tmp_path, escalation_queue, monkeypatch,
+):
+    """A remediation pass's Stage 1 payload renders no overreach flags, so the
+    pass neither fetches a page nor acknowledges one; its Stage 3 does no
+    task-dump spot-check (task 1661), so it is handed no tree."""
+    memory_service = make_memory_service()
+    shadow = AsyncMock()
+    shadow.overreach_flag_page = AsyncMock(
+        return_value=OverreachFlagPage(graph=PROJECT_ID, flags=(), omitted=0),
+    )
+    memory_service.overreach_shadow = shadow
+    async with _open_driver_harness(
+        tmp_path, escalation_queue, memory_service=memory_service,
+    ) as harness:
+        request = remediation_request()
+        stage_1_flags: list[OverreachFlagPage | None] = []
+        stage_3_trees: list[FilteredTaskTree | None] = []
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            if isinstance(self, MemoryConsolidator):
+                stage_1_flags.append(self.overreach_flags)
+            if isinstance(self, IntegrityCheck):
+                stage_3_trees.append(self.filtered_task_tree)
+            return _report(self.stage_id)
+
+        stub_stage_runs(monkeypatch, fake_run)
+
+        run = await harness.drive(request)
+
+    assert run.status == RunStatus.completed
+    assert stage_1_flags == [None]
+    assert stage_3_trees == [None]
+    shadow.overreach_flag_page.assert_not_awaited()
+    shadow.acknowledge.assert_not_awaited()
 
 
 @pytest.mark.asyncio

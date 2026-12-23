@@ -106,6 +106,7 @@ def test_remediation_policy_row():
     assert policy.preparation is RunPreparation.scope_freshness
     assert policy.remediation_mode is True
     assert policy.advances_watermark is False
+    assert policy.shows_overreach_flags is False
     assert policy.failure_category == 'recon_integrity_issue'
     assert policy.tail is RunTail.escalate_persistent_findings
 
@@ -122,6 +123,7 @@ def test_pipeline_policy_rows(kind, intake):
     assert policy.preparation is RunPreparation.prologue
     assert policy.remediation_mode is False
     assert policy.advances_watermark is True
+    assert policy.shows_overreach_flags is True
     assert policy.failure_category == 'recon_failure'
     assert policy.tail is RunTail.remediate
 

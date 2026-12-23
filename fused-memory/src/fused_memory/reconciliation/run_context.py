@@ -104,8 +104,10 @@ class RunTail(StrEnum):
 class RunPolicy:
     """One kind's row of the run policy table (D1 of the S12 PRD).
 
-    ``advances_watermark`` also decides whether Stage 1 is handed overreach
-    flags, which only a watermark-advancing run acknowledges.
+    ``shows_overreach_flags`` hands Stage 1 the project's next page of
+    overreach flags, which the run acknowledges once durably completed. A
+    remediation pass's Stage 1 payload does not render them, so showing it a
+    page would acknowledge flags no stage ever saw.
     """
 
     run_type: RunType
@@ -113,6 +115,7 @@ class RunPolicy:
     preparation: RunPreparation
     remediation_mode: bool
     advances_watermark: bool
+    shows_overreach_flags: bool
     failure_category: str
     tail: RunTail
 
@@ -136,6 +139,7 @@ _POLICY_BY_KIND = MappingProxyType({
         preparation=RunPreparation.prologue,
         remediation_mode=False,
         advances_watermark=True,
+        shows_overreach_flags=True,
         failure_category=_PIPELINE_FAILURE_CATEGORY,
         tail=RunTail.remediate,
     ),
@@ -145,6 +149,7 @@ _POLICY_BY_KIND = MappingProxyType({
         preparation=RunPreparation.prologue,
         remediation_mode=False,
         advances_watermark=True,
+        shows_overreach_flags=True,
         failure_category=_PIPELINE_FAILURE_CATEGORY,
         tail=RunTail.remediate,
     ),
@@ -154,6 +159,7 @@ _POLICY_BY_KIND = MappingProxyType({
         preparation=RunPreparation.scope_freshness,
         remediation_mode=True,
         advances_watermark=False,
+        shows_overreach_flags=False,
         failure_category=RECON_INTEGRITY_ISSUE_CATEGORY,
         tail=RunTail.escalate_persistent_findings,
     ),
