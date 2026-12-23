@@ -84,6 +84,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
@@ -219,8 +220,9 @@ def lane_scene_pins() -> dict[str, Any]:
     """The ``OrchestratorConfig`` fields every lane scene holds at their code defaults.
 
     The suite reads the operational ``dark-factory-orchestrator.yaml``, which
-    switches these knobs on: culprit scans (``merge_evidence``) and the
-    rotating merge test schedule in mode log (``merge_test_schedule``). A
+    switches these knobs on: culprit scans (``merge_evidence``), the
+    rotating merge test schedule in mode log (``merge_test_schedule``) and
+    the known-red path in mode log (``merge_known_red``). A
     scene that builds ``OrchestratorConfig`` itself splats these in, so the
     next knob that yaml switches on gets its pin here, once. Each call returns
     fresh config objects.
@@ -228,6 +230,7 @@ def lane_scene_pins() -> dict[str, Any]:
     return {
         'merge_evidence': MergeEvidenceConfig(),
         'merge_test_schedule': MergeTestScheduleConfig(),
+        'merge_known_red': MergeKnownRedConfig(),
     }
 
 
