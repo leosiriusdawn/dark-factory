@@ -14,11 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Unpack
 
 import pytest
 from _close_refusal_http import STALE, level_and_status, promote_l2, resolve
-from _escalation_http import WATCHER_CAPABILITY
+from _escalation_http import WATCHER_CAPABILITY, CapabilityKwargs, escalation_http_call
 from _escalation_seed import seed_escalation
 
 from escalation.authority import EXECUTOR_IDENTITY, ClassSwitch
@@ -30,6 +30,8 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _SUBJECT = '604'
 _DONE_TEXT = f'get_task {_SUBJECT} -> status: done'
+_CITED = '9001'
+_CITED_TEXT = f'get_task {_CITED} -> status: done'
 
 
 class _Store:
@@ -54,6 +56,8 @@ _STORES: dict[str, Callable[[], _Store | None]] = {
     'raises': lambda: _Store({}, raises=True),
     'unwired': lambda: None,
     'member_on_open_task': lambda: _Store({_SUBJECT: 'done', '701': 'pending'}),
+    'cited_done_subject_pending': lambda: _Store({_SUBJECT: 'pending', _CITED: 'done'}),
+    'cited_and_subject_done': lambda: _Store({_SUBJECT: 'done', _CITED: 'done'}),
 }
 
 
@@ -182,3 +186,52 @@ async def test_an_uncorroborable_class_closes_on_its_evidence_without_reading_th
     assert 'error' not in result, result
     _assert_dismissed_close_only(queue, record.id)
     assert store.asked == []
+
+
+async def _resolve_citing(
+    base_url: str, escalation_id: str, **capability: Unpack[CapabilityKwargs],
+) -> dict[str, Any]:
+    """A stale close quoting task 9001's done read and naming it as ``cited_task_id``."""
+    return await escalation_http_call(
+        base_url, 'resolve_issue', **capability,
+        escalation_id=escalation_id, action='close_only', resolution=_CITED_TEXT,
+        resolution_class='benign', cited_task_id=_CITED,
+    )
+
+
+@pytest.mark.parametrize('store', ['cited_done_subject_pending'], indirect=True)
+async def test_a_cited_terminal_task_does_not_authorise_the_watchers_close(served, store):
+    """cited_task_id is an audit annotation: the store is asked the record's own task."""
+    base_url, queue = served
+    record = _seed_l2(queue)
+
+    result = await _resolve_citing(base_url, record.id, **WATCHER_CAPABILITY)
+
+    assert result.get('code') == 'level_forbidden', result
+    assert level_and_status(queue, record.id) == (2, 'pending')
+    assert store.asked == [_SUBJECT]
+
+
+@pytest.mark.parametrize('store', ['cited_done_subject_pending'], indirect=True)
+async def test_a_cited_terminal_task_does_not_authorise_the_executors_close(served, store):
+    base_url, queue = served
+    record = _seed_l2(queue)
+    _claim_for_the_executor(queue, record.id)
+
+    result = await _resolve_citing(base_url, record.id, identity=EXECUTOR_IDENTITY)
+
+    assert result.get('code') == 'level_forbidden', result
+    assert result.get('policy_refusal') == 'not_corroborated', result
+    assert level_and_status(queue, record.id) == (2, 'pending')
+    assert store.asked == [_SUBJECT]
+
+
+@pytest.mark.parametrize('store', ['cited_and_subject_done'], indirect=True)
+async def test_cited_task_id_is_accepted_beside_a_close_the_store_authorises(served):
+    base_url, queue = served
+    record = _seed_l2(queue)
+
+    result = await _resolve_citing(base_url, record.id, **WATCHER_CAPABILITY)
+
+    assert 'error' not in result, result
+    _assert_dismissed_close_only(queue, record.id)
