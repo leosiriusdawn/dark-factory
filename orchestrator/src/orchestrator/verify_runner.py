@@ -103,6 +103,7 @@ from orchestrator.merge_test_schedule import wire as schedule_wire
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
 from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
+from orchestrator.narrow_gate_evidence import worktree_miss
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.remote_gate import (
@@ -831,6 +832,9 @@ async def run_merge_verify_on_worktree(
     # invariant or reconstruct module_configs from spec.unscoped_typecheck instead.
     module_configs = [_module_config_from_command(vc, spec) for vc in spec.verify_commands]
     task_files = tuple(spec.task_files) if spec.task_files is not None else None
+    # Task 14033: a narrow spec's registry is the wire's, which supplies the modules its plan runs.
+    narrow = spec.narrow_gate
+    registry = module_configs if narrow is None else [_module_config_from_command(vc, spec) for vc in narrow.modules]
 
     # Fix (a), task 2822 — the merge-deciding profile rides the spec, so the
     # host's own --config can no longer narrow it; task 6127 — nor skip the
@@ -840,11 +844,13 @@ async def run_merge_verify_on_worktree(
         config,
         verify_env=spec.verify_env,
         global_verify_command=spec.global_verify_command,
-        module_configs=module_configs,
+        module_configs=registry,
         field_overrides=_spec_field_overrides(spec, config),
         git_field_overrides=_spec_git_field_overrides(spec),
         verify_cold_preprovision_command=spec.verify_cold_preprovision_command,
     )
+    if narrow is not None and (miss := await worktree_miss(merge_wt, merge_sha, narrow.plan)) is not None:
+        return _narrow_evidence_absent(miss)
 
     runner = LocalRunner(
         merge_wt,
@@ -858,6 +864,7 @@ async def run_merge_verify_on_worktree(
         # dispatcher shipped, and reports its units for the dispatcher to record (A5).
         verify_cache=await CacheAccess.on_runner(spec.verify_cache),
         test_selection=spec.test_selection,
+        narrow_gate=None if narrow is None else narrow.decision(),
     )
     result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
     # The reports live in merge_wt, which the CLI reaps after this returns.
@@ -865,6 +872,15 @@ async def run_merge_verify_on_worktree(
         result,
         case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports),
         leg_outcomes=await asyncio.to_thread(leg_outcomes_of, result.junit_reports, worktree=merge_wt),
+    )
+
+
+def _narrow_evidence_absent(miss: str) -> VerifyResult:
+    """The verdict of a narrow spec whose checkout lacks the plan's evidence: nothing ran, and it
+    carries no narrow gate, so the dispatcher's plan-identity check refuses it (task 14033)."""
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='',
+        summary=f'Failures: narrow gate evidence absent on {verify.this_verify_host()}: {miss}',
     )
 
 
