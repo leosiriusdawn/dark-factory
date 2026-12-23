@@ -193,7 +193,7 @@ Usage
 
 Fidelity notes (all load-bearing — a naive probe gets a wrong answer)
 --------------------------------------------------------------------
-* Every run goes through ``shared.cli_invoke.invoke_claude_agent`` — the call
+* Every run goes through ``shared.claude_runner.invoke_claude_agent`` — the call
   production's ``invoke_with_cap_retry`` makes.  argv, env handling, the
   default ``max_budget_usd`` and the ``AgentResult`` verdict (``success``,
   ``schema_salvaged``, ``schema_tool_denied``) are production's own.
@@ -253,14 +253,12 @@ for _p in (_FM_SRC, _SHARED_SRC):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from shared.cli_invoke import (  # noqa: E402
-    AgentFailureKind,
-    AgentResult,
-    classify_agent_failure,
-    claude_binary_spec,
-    invoke_claude_agent,
-    invoke_with_cap_retry,
-    resolve_claude_binary,
+from shared.agent_failure import AgentFailureKind, classify_agent_failure  # noqa: E402
+from shared.claude_argv import claude_binary_spec, resolve_claude_binary  # noqa: E402
+from shared.claude_runner import invoke_claude_agent  # noqa: E402
+from shared.cli_invoke import invoke_with_cap_retry  # noqa: E402
+from shared.cli_result import AgentResult, CliSubtype  # noqa: E402
+from shared.transcript import (  # noqa: E402
     transcript_evidence_for_session,
     transcript_model_id_for_session,
 )
@@ -304,7 +302,7 @@ _CREDIT_FAILURE_MARKERS = (
 )
 
 _OUTCOME_OK = 'ok'
-_OUTCOME_MAX_TURNS = 'error_max_turns'
+_OUTCOME_MAX_TURNS = CliSubtype.ERROR_MAX_TURNS
 _OUTCOME_TIMEOUT = 'timed_out'
 _OUTCOME_AUTH = 'auth_failure'
 _OUTCOME_CREDIT = 'credit_exhausted'
@@ -709,7 +707,7 @@ def _classify(result: AgentResult, has_payload: bool, timeout: float) -> tuple[s
             return _OUTCOME_OTHER, 'StructuredOutput was DENIED — a config break, not a turn-cap failure.'
         if result.timed_out:
             return _OUTCOME_TIMEOUT, f'Killed at the production timeout ({timeout:.0f}s).'
-        if result.subtype == 'error_max_turns':
+        if result.subtype == CliSubtype.ERROR_MAX_TURNS:
             return _OUTCOME_MAX_TURNS, ''
         return _OUTCOME_OTHER, (result.output or result.stderr)[:300].replace('\n', ' ')
     if not has_payload:
@@ -866,7 +864,7 @@ def main() -> int:
               f'model_id={",".join(models) or "-"}')
         if counts[_OUTCOME_CREDIT]:
             exhausted = True
-    hit_cap = [o for obs in results.values() for o in obs if o.subtype == 'error_max_turns']
+    hit_cap = [o for obs in results.values() for o in obs if o.subtype == CliSubtype.ERROR_MAX_TURNS]
     salvaged = sum(1 for o in hit_cap if o.schema_salvaged)
     print(f'\n  error_max_turns on {len(hit_cap)} run(s); schema salvage rescued {salvaged}.')
     print(
