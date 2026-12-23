@@ -1,0 +1,303 @@
+"""The known-red cover at dispatch, and the tail of a pass over a known red (task 12439).
+
+Contract: plans/rotating-merge-test-schedule-prd.md §6.7 and §6.13 (K2, K5), §7 rows 34 and 43.
+In mode on, one cover per call goes to the local runner, the remote spec and the cross-check
+trust anchor alike. A pass over a known red reaches ``on_result``, is cross-checked, seeds no
+baseline and is never withheld. Driven on a real git merge worktree through
+``merge_lane/post_merge_verify.py::run_post_merge_verify``, with the verify scripted by a
+``FakeVerifier`` and the book built by ``_known_red_fakes.make_book``.
+"""
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from _git_fixtures import seed_repo
+from _known_red_fakes import evidence, make_book
+from _merge_lane_fakes import FakeRemoteRunner, FakeVerifier, VerifyScript, lane_scene_pins, passes
+from _scene_git import commit, git
+from shared.merge_evidence import Check, CheckKind
+
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.git_ops import GitOps
+from orchestrator.known_red_wire import CoveredCheck, WireCover
+from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
+from orchestrator.merge_lane.known_red import ArmSource, KnownRedBook
+from orchestrator.merge_lane.known_red_ancestry import GitAncestry
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles, LogControls
+from orchestrator.merge_lane.post_merge_verify import (
+    TRIVIAL_PASS_MAIN_RED_REASON_PREFIX,
+    run_post_merge_verify,
+)
+from orchestrator.merge_lane.root_control import FileCheck
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_test_schedule.record import ScheduleTree
+from orchestrator.narrow_gate_class import MergeGateResolution
+from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids, seed_main_baseline
+from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_runner import MergeVerifySpec
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
+
+TASK_ID = 'kr-77'
+FIX_TASK = '1001'
+MODULE = 'pkg'
+T_ID = 'tests/test_probe.py::test_t'
+U_ID = 'tests/test_probe.py::test_u'
+T_FILE = 'pkg/tests/test_probe.py'
+T = FileCheck(Check(CheckKind.TEST, None, T_ID), T_FILE)
+T_COVERED = CoveredCheck(module=MODULE, test_id=T_ID, file=T_FILE)
+NEWER = '5' * 40
+
+
+def _git_config() -> GitConfig:
+    return GitConfig(
+        main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
+        push_after_advance=False,
+    )
+
+
+def _red(*test_ids: str) -> VerifyResult:
+    """A complete test-failure red of module ``pkg`` on *test_ids*: what K4 lets a cover subtract from."""
+    return VerifyResult(
+        passed=False, test_output=''.join(f'FAILED {test_id}\n' for test_id in test_ids), lint_output='',
+        type_output='', summary='red', category='test_failure',
+        failing_test_ids=list(test_ids), failing_test_ids_by_module={MODULE: list(test_ids)},
+        failing_leg_categories=['test_failure'], incomplete_causes=[],
+        units=(VerifyUnit(module_leg_name(MODULE, Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+    )
+
+
+def _pass_over_t() -> VerifyResult:
+    """A remote's pass over T: it subtracted T from a red that failed only T."""
+    return VerifyResult(
+        passed=True, test_output='', lint_output='', type_output='', summary='green over T',
+        failing_test_ids=[], failing_test_ids_by_module={MODULE: []}, over_known_red=(T_COVERED,),
+        units=(VerifyUnit(module_leg_name(MODULE, Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+    )
+
+
+def _narrow_pass() -> VerifyResult:
+    return VerifyResult(
+        passed=True, test_output='', lint_output='', type_output='', summary='docs gate green',
+        narrow_gate=MergeGateResolution.DOCS,
+    )
+
+
+class _RecordingRemote(FakeRemoteRunner):
+    """A remote verify host that answers *result*, recording each spec it is sent."""
+
+    def __init__(self, result: VerifyResult) -> None:
+        super().__init__('laptop')
+        self.result = result
+        self.specs: list[MergeVerifySpec] = []
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        self.calls.append(merge_sha)
+        self.specs.append(spec)
+        return self.result
+
+
+class _Scene:
+    """A real repo with one task branch merged into a fresh merge worktree, and a book in mode on."""
+
+    def __init__(self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, merge_sha: str, book: KnownRedBook) -> None:
+        self.git_ops = git_ops
+        self.req = req
+        self.merge_wt = merge_wt
+        self.merge_sha = merge_sha
+        self.book = book
+        self.results: list[VerifyResult] = []
+        self.halts: list[str] = []
+
+    @property
+    def root(self) -> str:
+        """The tested tree's root: the main commit the merge was built on."""
+        return git(self.git_ops.project_root, 'rev-parse', 'main')
+
+    def handles(self) -> KnownRedHandles:
+        return KnownRedHandles(self.book, LogControls(set()))
+
+    def tree(self, *, built_on_task: str | None = None) -> ScheduleTree:
+        own = TreeMember(request_id=f'req-{TASK_ID}', task_id=TASK_ID, merge_commit=self.merge_sha, tip=None, own=True)
+        built_on = () if built_on_task is None else (
+            TreeMember(
+                request_id=f'req-{built_on_task}', task_id=built_on_task, merge_commit=self.root, tip=None, own=False,
+            ),
+        )
+        return ScheduleTree(
+            tree=TestedTree(base_commit=self.root, root_commit=self.root, members=(*built_on, own)),
+            in_flight_below=0,
+        )
+
+    async def verify(self, verifier: FakeVerifier, **options: Any) -> MergeOutcome | None:
+        kwargs: dict[str, Any] = {
+            'timeouts': {}, 'enospc_retries': {}, 'max_timeouts': 3, 'max_enospc': 1,
+            'on_result': self.results.append, 'halt_hook': self.halts.append,
+            'known_red': self.handles(), 'schedule_tree': self.tree(),
+        }
+        kwargs.update(options)
+        return await run_post_merge_verify(
+            self.git_ops, self.req, self.merge_wt, merge_sha=self.merge_sha, verifier=verifier, **kwargs,
+        )
+
+
+async def _scene(tmp_path: Path, mode: KnownRedMode, *, first_red: str | None = None) -> _Scene:
+    repo = seed_repo(tmp_path / 'repo')
+    config = OrchestratorConfig(
+        project_root=repo, git=_git_config(), escalate_preexisting_main_break=False,
+        verify_cross_check_remote_green=True,
+        **{**lane_scene_pins(), 'merge_known_red': MergeKnownRedConfig(mode=mode)},
+    )
+    git_ops = GitOps(_git_config(), repo)
+    worktree = (await git_ops.create_worktree(TASK_ID)).path
+    (worktree / 'feature.txt').write_text('feature\n')
+    await git_ops.commit(worktree, 'Add feature')
+    merged = await git_ops.merge_to_main(worktree, f'task/{TASK_ID}')
+    assert merged.success and merged.merge_worktree is not None and merged.merge_commit is not None, merged
+    req = MergeRequest(
+        task_id=TASK_ID, branch=QueuedBranch.parse(f'task/{TASK_ID}', config.git.branch_prefix),
+        worktree=worktree, pre_rebased=False, task_files=None, module_configs=[], config=config,
+        result=asyncio.get_running_loop().create_future(),
+    )
+    book_scene = await make_book(tmp_path / 'book', mode=mode.value)
+    root = git(repo, 'rev-parse', 'main')
+    sha = root if first_red is None else first_red
+    await book_scene.book.arm(
+        [T], first_red_sha=sha, source=ArmSource.ROOT_CONTROL, evidence=evidence([T], sha), fix_task_id=FIX_TASK,
+    )
+    if first_red is not None:
+        book_scene.ancestry.known[(first_red, root)] = False
+    return _Scene(git_ops, req, merged.merge_worktree, merged.merge_commit, book_scene.book)
+
+
+@pytest_asyncio.fixture
+async def on(tmp_path: Path) -> _Scene:
+    return await _scene(tmp_path, KnownRedMode.ON)
+
+
+class TestTheCoverAtDispatch:
+    async def test_the_local_runner_passes_over_the_covered_check(self, on: _Scene) -> None:
+        outcome = await on.verify(FakeVerifier(VerifyScript(result=_red(T_ID))))
+
+        assert outcome is None
+        [result] = on.results
+        assert result.over_known_red == (T_COVERED,)
+
+    async def test_the_remote_spec_carries_the_cover(self, on: _Scene) -> None:
+        remote = _RecordingRemote(passes().result)
+
+        await on.verify(FakeVerifier(passes()), runner=remote)
+
+        [spec] = remote.specs
+        assert spec.known_red == WireCover(on.root, (T_COVERED,))
+
+    async def test_the_trust_anchor_subtracts_the_same_cover(self, on: _Scene) -> None:
+        anchor = FakeVerifier(VerifyScript(result=_red(T_ID)))
+
+        outcome = await on.verify(anchor, runner=_RecordingRemote(_pass_over_t()))
+
+        assert outcome is None
+        assert anchor.verified == [TASK_ID], 'the remote pass over T was not cross-checked'
+        assert on.halts == []
+
+    async def test_k2_a_tree_holding_the_owner_is_not_covered(self, on: _Scene) -> None:
+        remote = _RecordingRemote(passes().result)
+
+        await on.verify(FakeVerifier(passes()), runner=remote, schedule_tree=on.tree(built_on_task=FIX_TASK))
+
+        [spec] = remote.specs
+        assert spec.known_red == WireCover(on.root, ())
+
+    async def test_k2_a_red_on_the_owners_check_stays_red(self, on: _Scene) -> None:
+        outcome = await on.verify(
+            FakeVerifier(VerifyScript(result=_red(T_ID))), schedule_tree=on.tree(built_on_task=FIX_TASK),
+        )
+
+        assert outcome is not None and outcome.status == 'blocked'
+
+    async def test_scenario_34_a_root_older_than_the_first_red_is_not_covered(self, tmp_path: Path) -> None:
+        scene = await _scene(tmp_path, KnownRedMode.ON, first_red=NEWER)
+
+        outcome = await scene.verify(FakeVerifier(VerifyScript(result=_red(T_ID))))
+
+        assert outcome is not None and outcome.status == 'blocked'
+
+    @pytest.mark.parametrize('case', ['off', 'log', 'no_handles', 'no_tree'])
+    async def test_no_cover_outside_mode_on_or_without_a_root(self, tmp_path: Path, case: str) -> None:
+        mode = {'off': KnownRedMode.OFF, 'log': KnownRedMode.LOG}.get(case, KnownRedMode.ON)
+        scene = await _scene(tmp_path, mode)
+        remote = _RecordingRemote(passes().result)
+        options: dict[str, Any] = {
+            'no_handles': {'known_red': None}, 'no_tree': {'schedule_tree': None},
+        }.get(case, {})
+
+        await scene.verify(FakeVerifier(passes()), runner=remote, **options)
+
+        [spec] = remote.specs
+        assert spec.known_red is None
+
+
+class TestGitAncestry:
+    async def test_prefetch_answers_from_git_off_the_loop_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        a = git(repo, 'rev-parse', 'main')
+        b = commit(repo, 'next', {'b.txt': 'b\n'})
+        threads: list[int] = []
+        real_run = subprocess.run
+
+        def recording_run(*args: Any, **kwargs: Any) -> Any:
+            threads.append(threading.get_ident())
+            return real_run(*args, **kwargs)
+
+        monkeypatch.setattr(subprocess, 'run', recording_run)
+        ancestry = GitAncestry(repo)
+
+        await ancestry.prefetch([(a, b), (b, a)])
+
+        assert ancestry(a, b) is True
+        assert ancestry(b, a) is False
+        assert ancestry(a, 'f' * 40) is None
+        assert ancestry(a, a) is True
+        assert threads and threading.get_ident() not in threads
+
+
+class TestThePassTail:
+    async def test_a_remote_pass_over_t_reaches_on_result(self, on: _Scene) -> None:
+        await on.verify(FakeVerifier(VerifyScript(result=_red(T_ID))), runner=_RecordingRemote(_pass_over_t()))
+
+        assert [result.over_known_red for result in on.results] == [(T_COVERED,)]
+
+    async def test_k5_a_pass_over_t_seeds_no_baseline(self, on: _Scene) -> None:
+        assert await on.verify(FakeVerifier(VerifyScript(result=_red(T_ID)))) is None
+
+        assert cached_main_baseline_failing_ids(on.merge_sha) is None
+
+    async def test_a_pass_over_t_is_never_withheld_by_a_known_red_main(self, on: _Scene) -> None:
+        seed_main_baseline(await on.git_ops.get_main_sha(), frozenset({f'{MODULE}/{T_ID}'}))
+
+        assert await on.verify(FakeVerifier(VerifyScript(result=_red(T_ID)))) is None
+
+    async def test_scenario_43_a_narrow_pass_over_a_red_the_book_owns_is_not_withheld(self, on: _Scene) -> None:
+        seed_main_baseline(await on.git_ops.get_main_sha(), frozenset({f'{MODULE}/{T_ID}'}))
+
+        assert await on.verify(FakeVerifier(VerifyScript(result=_narrow_pass()))) is None
+
+    async def test_scenario_43_a_narrow_pass_over_a_red_the_book_does_not_own_is_withheld(self, on: _Scene) -> None:
+        unowned = f'{MODULE}/{U_ID}'
+        seed_main_baseline(await on.git_ops.get_main_sha(), frozenset({f'{MODULE}/{T_ID}', unowned}))
+
+        outcome = await on.verify(FakeVerifier(VerifyScript(result=_narrow_pass())))
+
+        assert outcome is not None and outcome.status == 'blocked'
+        assert outcome.reason.startswith(TRIVIAL_PASS_MAIN_RED_REASON_PREFIX), outcome.reason
+        assert unowned in outcome.reason
+        assert f'{MODULE}/{T_ID}' not in outcome.reason
