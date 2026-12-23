@@ -2408,6 +2408,7 @@ def create_server(
         acknowledged_pins: tuple[str, ...],
         children: dict[str, Any] | None,
         superseded_by: list[int] | None,
+        duplicate_of: str | None,
     ) -> ResolveGateInput | dict[str, Any]:
         """Parse and read everything the resolve gates judge, or the parse refusal that stops first.
 
@@ -2462,6 +2463,8 @@ def create_server(
             class_states=read_class_states(queue.queue_dir),
             queue_kind=queue_kind,
             now=datetime.now(UTC),
+            duplicate_of=duplicate_of,
+            survivor=queue.get(duplicate_of) if duplicate_of is not None else None,
         )
 
     def _park_issue(
@@ -2520,6 +2523,7 @@ def create_server(
                 ruled_by_human=ctx.ruled_by_human,
                 children=ctx.dispositions.children_json(),
                 superseded_by=ctx.dispositions.superseded_by_json(),
+                duplicate_of=ctx.duplicate_of,
             )
         except ResolutionClassRequired as exc:
             return {'error': str(exc), 'code': exc.code}
@@ -2555,6 +2559,7 @@ def create_server(
         project_root: str | None = None,
         children: dict[str, Any] | None = None,
         superseded_by: list[int] | None = None,
+        duplicate_of: str | None = None,
     ) -> dict[str, Any]:
         """Resolve or dismiss an escalation.
 
@@ -2679,6 +2684,13 @@ def create_server(
         the harness cancels from them. With no orchestrator attached an abandon
         cancels nothing, and the response says so with ``task_status_effect:
         'none_no_orchestrator'``.
+
+        ``duplicate_of`` (S2 PRD C5) names the record this one duplicates, the
+        survivor: legal on an ARCHIVE_DISMISSED row only (``close_only``,
+        ``abandon``), naming a record of any status in this store other than the
+        target. Anything else is refused ``invalid_duplicate_of``
+        (``ladder_gates.py::duplicate_of_survivor``) with no record change. It is
+        stamped on the applied path only and is not inherited by cascade members.
 
         ``resolution_class`` optionally stamps an explicit
         ``'benign'``/``'actionable'`` classification
@@ -2899,7 +2911,7 @@ def create_server(
             escalation_id, action=action, resolution=resolution,
             resolution_class=resolution_class, ruled_by_human=ruled_by_human,
             acknowledged_pins=tuple(acknowledge_declared_pins or ()),
-            children=children, superseded_by=superseded_by,
+            children=children, superseded_by=superseded_by, duplicate_of=duplicate_of,
         )
         if isinstance(ctx, dict):
             return ctx

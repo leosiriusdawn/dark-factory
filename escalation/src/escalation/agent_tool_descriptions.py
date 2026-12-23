@@ -63,6 +63,7 @@ Args:
 - resolution_class: one of {', '.join(sorted(RESOLUTION_CLASSES))}. A level-2 close needs one unless the resolver has a default ({RESOLUTION_CLASS_REQUIRED_CODE}). {NOTE_TO_FILE_CLASS} goes on a note_to_file record and nothing else, and a note_to_file record takes no other class.
 - granted_files: resume only. File-level, project-relative paths that widen the task's scope.
 - acknowledge_declared_pins: see declared_pin_refused.
+- duplicate_of: close_only or abandon only; the id of the record this one duplicates (any status, not itself). Stored on the dismissed record; members do not inherit it.
 - escalate_model: resume or restart only; the next dispatch runs one model rung stronger.
 - ruled_by_human: assert True only when a human ruled on this record and resolution cites that ruling.
 - project_root: optional; when given it must name the project root this store serves, else an error and nothing changes.
@@ -71,6 +72,7 @@ Args:
 Refusals. Each changes nothing; fix the call and resend:
 - illegal_transition: action is not one of the five above.
 - recut_requires_restart: recut=True needs action='restart'.
+- invalid_duplicate_of: duplicate_of on another action, naming no record, or naming this one.
 - invalid_resolution_class: the class is not listed, or conflicts with the record's note_to_file flag.
 - {', '.join(_ABANDON_PREFLIGHT_CODES)}: the abandon pre-flight; the payload names the children to fix.
 - bad_capability_header, {LEVEL_FORBIDDEN_CODE}, claimed_by_executor, ruled_by_human_forbidden, policy_state_unreadable: identity gates. The policy executor must hold a fresh claim_policy_class claim and pass resolution_class; the refusal names what is missing.

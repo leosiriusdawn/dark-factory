@@ -24,7 +24,7 @@ from escalation.authority import (
     l2_auto_close_class,
 )
 from escalation.declared_pins import blocking_pin_declarations, format_refusal
-from escalation.models import Escalation
+from escalation.models import Escalation, duplicate_of_conflict
 from escalation.pins import classify_pins
 from escalation.policy_gate import automated_seat_close_refusal, identity_resolve_refusal
 from escalation.policy_state import PolicyStateUnreadable
@@ -102,6 +102,8 @@ class ResolveGateInput:
     ``class_states`` is the policy-state file as read, or the PolicyStateUnreadable it raised.
     :attr:`record_disposition` is the row's record column, so the write a resolve makes is
     read from ``effect`` and never from the action name.
+    ``survivor`` is the record ``duplicate_of`` names, as read from either tier; None when
+    no duplicate_of was given or it names no record.
     """
 
     action: str
@@ -119,6 +121,8 @@ class ResolveGateInput:
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable
     queue_kind: QueueKind
     now: datetime
+    duplicate_of: str | None
+    survivor: Escalation | None
 
     @property
     def record_disposition(self) -> RecordDisposition | None:
@@ -248,6 +252,35 @@ def action_preconditions(ctx: ResolveGateInput) -> Refusal | None:
     return None
 
 
+def duplicate_of_survivor(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse a ``duplicate_of`` the row cannot carry, or one naming no record (S2 PRD C5).
+
+    The structural rule is ``models.py::duplicate_of_conflict``, the one
+    ``EscalationQueue.resolve`` enforces too: only an ARCHIVE_DISMISSED row names a
+    survivor, and never the record itself. The survivor may have any status.
+    """
+    if ctx.duplicate_of is None or ctx.effect is None:
+        return None
+    rec = ctx.rec
+    disposition = ctx.effect.record_disposition
+    dismisses = disposition is RecordDisposition.ARCHIVE_DISMISSED
+    if (conflict := duplicate_of_conflict(rec.id, ctx.duplicate_of, dismiss=dismisses)) is not None:
+        error = conflict if dismisses else f'{conflict}; action {ctx.action!r} is {disposition}'
+    elif ctx.survivor is None:
+        error = (
+            f'duplicate_of={ctx.duplicate_of!r} on escalation {rec.id} names no record '
+            'in this store, pending or archived'
+        )
+    else:
+        return None
+    return Refusal(gate='duplicate_of_survivor', code='invalid_duplicate_of', facts={
+        'error': error,
+        'escalation_id': rec.id,
+        'duplicate_of': ctx.duplicate_of,
+        'action': ctx.action,
+    })
+
+
 def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse archiving a pending candidate whose pin is declared and not acknowledged (task 4377)."""
     if ctx.record_disposition is None or not ctx.record_disposition.archives:
@@ -282,6 +315,7 @@ RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
     table_b,
     sentinel_subject,
     action_preconditions,
+    duplicate_of_survivor,
     declared_pin,
     automated_seat_close,
 )
