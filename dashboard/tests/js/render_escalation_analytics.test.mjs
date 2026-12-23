@@ -30,6 +30,7 @@ import {
   openPage,
   openTab,
   openWindow,
+  own,
   railButton,
   statTile,
   storedValue,
@@ -87,10 +88,6 @@ function lastOf(list, pick, what) {
   assert.ok(found.length > 0, `no ${what} was drawn`);
   return found.at(-1);
 }
-
-// A list the window built has the window's Array prototype, which
-// deepStrictEqual refuses to equate with node's: compare a node copy.
-const own = list => [...list];
 
 const isDateLabelled = props => (props.labels || []).every(label => /^\d{4}-\d{2}-\d{2}$/.test(label));
 const originChart = seen => lastOf(seen.StackedAreaChart, isDateLabelled, 'Origin chart');
@@ -329,9 +326,18 @@ test('the analytics caption states the age of the open-in-history walk at the br
 // generated_at moves forward one day.
 const EDGE = '2026-09-16';
 
+// A project's views as redux_api.py::shape_escalation_analytics wires them,
+// at `asOf`. The server re-wires them at served_at on every poll, so they move
+// although nothing a panel draws did.
+const projectViewsAt = asOf => ({
+  queue_pending: wireDatum(1, { as_of: asOf }),
+  open_in_history: wireDatum(3, { as_of: asOf }),
+});
+
 function fullAnalyticsPayload(options = {}) {
   return escalationAnalytics([{
     project: PA,
+    views: projectViewsAt('2026-10-14T10:00:00+00:00'),
     origin: {
       daily_by_source: {
         [D_OLD]: { implementer: 4 },
@@ -367,11 +373,12 @@ function fullAnalyticsPayload(options = {}) {
   }], { regimeMarkers: [{ date: D28, label: 'R1', tasks: ['1'] }], ...options });
 }
 
+// The receipt is stamped at the WINDOW's clock, as data.js stamps it, so a
+// served Datum's displayed age counts on from it when that clock moves.
 function seedPayload(window, payload) {
-  seedDashboardData(window, {
-    ESCALATION_ANALYTICS: payload,
-    __receipt: receiptsFor(window.DF_DATA_LOADER, ['ESCALATION_ANALYTICS']),
-  });
+  const receipt = receiptsFor(window.DF_DATA_LOADER, ['ESCALATION_ANALYTICS']);
+  for (const entry of Object.values(receipt)) entry.receivedAt = window.Date.now();
+  seedDashboardData(window, { ESCALATION_ANALYTICS: payload, __receipt: receipt });
 }
 
 // wire_fixtures.mjs's WIRE_AS_OF, every fixture payload's default generated_at.
@@ -398,11 +405,16 @@ test('the fixture draws every memoised panel part', t => {
   assert.ok(container.textContent.includes('of 7 terminal'), container.textContent);
 });
 
-for (const [name, options] of [
-  ['an equal-content poll', {}],
-  ['a poll whose generated_at moves within the same day', { generatedAt: '2026-10-14T11:00:00+00:00' }],
+// Each case changes the poll in a way no panel body reads. `markup` says
+// whether the drawn text may still move: a project's re-wired views feed the
+// clock-reading corpus-age caption, which sits outside every body.
+for (const [name, change, markup = 'unchanged'] of [
+  ['an equal-content poll', () => {}],
+  ['a poll whose generated_at moves within the same day', payload => { payload.generated_at = '2026-10-14T11:00:00+00:00'; }],
+  ["a poll re-wiring only the project's views at a later served_at",
+    (payload, p) => { p.views = projectViewsAt('2026-10-14T10:03:00+00:00'); }, 'fresh'],
 ]) {
-  test(`${name} redraws no analytics chart and leaves the markup unchanged`, t => {
+  test(`${name} redraws no analytics chart and leaves the markup ${markup === 'fresh' ? 'as a fresh mount draws it' : 'unchanged'}`, t => {
     const { harness, seen } = openPinnedAnalytics(t);
     const { window } = harness;
     const counter = countAggregateFlow(window);
@@ -412,11 +424,19 @@ for (const [name, options] of [
     const counts = renderCounts(seen);
     const calls = counter.calls;
 
-    seedPayload(window, fullAnalyticsPayload(options));
+    const payload = fullAnalyticsPayload();
+    change(payload, payload.per_project[0]);
+    seedPayload(window, payload);
     handle.rerender(ANALYTICS_PROPS);
     assert.deepEqual(renderCounts(seen), counts, 'a chart was redrawn');
     assert.equal(counter.calls, calls, 'aggregateFlow ran again');
-    assert.equal(handle.container.innerHTML, before);
+    if (markup === 'unchanged') {
+      assert.equal(handle.container.innerHTML, before);
+    } else {
+      const after = handle.container.innerHTML;
+      const fresh = harness.mount(window.DF_TABS.EscalationAnalyticsTab, ANALYTICS_PROPS);
+      assert.equal(after, fresh.container.innerHTML, 'the re-rendered tab is stale after the views moved');
+    }
   });
 }
 
@@ -433,9 +453,14 @@ const STALENESS_CASES = [
   ['workflow.flow_daily', (payload, p) => { p.workflow.flow_daily[0].n = 8; }],
   ['terminal', (payload, p) => { p.terminal = 9; }],
   ['generated_at past a window edge', payload => { payload.generated_at = '2026-10-15T10:00:00+00:00'; }],
+  // Same content, and the clock moved hours on AFTER the poll landed (a seed
+  // stamps its receipt at the clock, from which every served age counts): every
+  // clock reader (the StatTiles, the corpus-age caption) must move, and none
+  // may be frozen inside a memo body.
+  ['nothing but the browser clock, hours on', () => {}, 3 * 3600000],
 ];
 
-for (const [input, change] of STALENESS_CASES) {
+for (const [input, change, clockMovesMs = 0] of STALENESS_CASES) {
   test(`a poll changing ${input} redraws the tab exactly as a fresh mount draws it`, t => {
     const { harness, seen } = openPinnedAnalytics(t);
     const { window } = harness;
@@ -447,6 +472,10 @@ for (const [input, change] of STALENESS_CASES) {
     const payload = fullAnalyticsPayload();
     change(payload, payload.per_project[0]);
     seedPayload(window, payload);
+    if (clockMovesMs) {
+      const later = window.Date.now() + clockMovesMs;
+      window.Date.now = () => later;
+    }
     handle.rerender(ANALYTICS_PROPS);
     const after = handle.container.innerHTML;
     assert.notEqual(after, before, `changing ${input} changed nothing drawn`);

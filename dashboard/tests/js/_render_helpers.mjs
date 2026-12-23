@@ -163,6 +163,10 @@ export function chartRecorder(names) {
   return { seen, beforeScripts };
 }
 
+// A list the window built has the window's Array prototype, which
+// deepStrictEqual refuses to equate with node's: compare a node copy.
+export const own = list => [...list];
+
 export function oneByTestId(root, testId) {
   const found = root.querySelectorAll(`[data-testid="${testId}"]`);
   assert.equal(found.length, 1, `expected exactly one [data-testid="${testId}"], found ${found.length}`);

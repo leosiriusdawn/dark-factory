@@ -137,6 +137,31 @@ test('useValueMemo: changed content derives with the new arguments', () => {
   assert.equal(second.first, changed);
 });
 
+test('useValueMemo: the same argument references build no new content key; a new reference builds exactly one', () => {
+  // A hover or toggle re-renders with the same references, and must not
+  // re-serialise a large payload; a poll's new references must serialise once.
+  const serialised = { count: 0 };
+  const payload = () => ({
+    rows: clone(NESTED.rows),
+    toJSON() {
+      serialised.count += 1;
+      return { rows: this.rows };
+    },
+  });
+  const { react, useValueMemo } = memoHarness();
+  const { derive, calls } = countingDerive();
+  const held = payload();
+  const first = react.render(() => useValueMemo(derive, held, 5));
+  assert.equal(serialised.count, 1, 'the first render builds the key once');
+  for (let i = 0; i < 2; i += 1) react.render(() => useValueMemo(derive, held, 5));
+  assert.equal(serialised.count, 1, 'renders over the same references serialised again');
+
+  const second = react.render(() => useValueMemo(derive, payload(), 5));
+  assert.equal(serialised.count, 2, 'a content-equal new reference serialises exactly once');
+  assert.equal(calls.length, 1, 'and its equal key derives nothing');
+  assert.equal(second, first);
+});
+
 test('useValueMemo: a different derive with content-equal arguments derives (derive is part of the key)', () => {
   const { react, useValueMemo } = memoHarness();
   let inlineCalls = 0;
