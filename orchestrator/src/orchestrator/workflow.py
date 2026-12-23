@@ -14417,9 +14417,7 @@ class TaskWorkflow:
             # already present before re-adding it makes the derivation
             # correct for a prefixed caller too, instead of silently
             # producing `task/task/<id>`.
-            canonical_branch = (
-                f'{self.config.git.branch_prefix}{branch_name.split("/")[-1]}'
-            )
+            canonical_branch = self._full_branch_name(branch_name)
             if rc == 0 and branch_head.strip():
                 own_base = await self._own_work_base()
                 check = await merge_gates._check_plan_files_touched_in_branch(
@@ -14629,8 +14627,7 @@ class TaskWorkflow:
         # The branch tip, read once after the rebind (task 10465): it is the
         # request's snapshot_tip (journaled, and reported on merge_queued and
         # merge_finalized) and the coalesce gate's new tip below.
-        rc_tip, tip_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
-        submit_tip = tip_out.strip() if rc_tip == 0 and tip_out.strip() else None
+        submit_tip = await self._submit_tip_or_none()
 
         future: asyncio.Future[MergeOutcome] = asyncio.get_event_loop().create_future()
         from orchestrator.merge_lane.worker import QueuedBranch, lane_for_task_metadata
@@ -15250,19 +15247,11 @@ class TaskWorkflow:
             f'Task {self.task_id}: merge conflicts detected, '
             f'resolving outside queue'
         )
-        # Rebase onto current main so MERGER works on up-to-date state
-        if not await self._whole_branch_rebase_withheld('the conflict resolution'):
-            head_before = (
-                await self._head_commit_or_none('merger skip check') if may_skip_merger else None
-            )
-            if await self.git_ops.rebase_onto_main(self.worktree):
-                await self._restamp_branch_base_if_no_own_commits()
-                if head_before is not None:
-                    skipped = await self._skip_merger_if_rebase_moved(
-                        branch_name, head_before, merge_phase=merge_phase,
-                    )
-                    if skipped is not None:
-                        return skipped
+        skipped = await self._rebase_before_merger(
+            branch_name, may_skip_merger=may_skip_merger, merge_phase=merge_phase,
+        )
+        if skipped is not None:
+            return skipped
         merger_result, verdict = await self._invoke_merger(
             partial(self.briefing.build_merger_prompt, conflict_details),
         )
@@ -15290,6 +15279,50 @@ class TaskWorkflow:
             branch_name, pre_rebased=False, merge_phase=merge_phase,
         )
 
+    async def _submit_tip_or_none(self) -> str | None:
+        """The worktree HEAD a merge request carries as its snapshot_tip, or None when unread or unreadable.
+
+        Read only when an in-flight registry is wired: the readers that act on
+        the tip (restart recovery acquiring a slot with it, and the coalesce
+        gate classifying against a slot) work through that registry. Every
+        harness-built workflow carries one (``Harness`` builds it
+        unconditionally); a workflow built without one, as unit tests build
+        it, spawns no git here, as before task 10465.
+        """
+        if self.merge_inflight_registry is None or self.worktree is None:
+            return None
+        rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
+        tip = out.strip()
+        return tip if rc == 0 and tip else None
+
+    async def _rebase_before_merger(
+        self, branch_name: str, *, may_skip_merger: bool, merge_phase: bool,
+    ) -> WorkflowOutcome | None:
+        """Rebase onto current main so MERGER works on up-to-date state; None means run the merger.
+
+        A rebase the settle withholds, a conflicting rebase, and a rebase
+        with *may_skip_merger* False all return None.  A clean rebase that
+        moved HEAD resubmits with no merger run and returns that outcome.
+        """
+        assert self.worktree is not None
+        if await self._whole_branch_rebase_withheld('the conflict resolution'):
+            return None
+        head_before = (
+            await self._head_commit_or_none('merger skip check') if may_skip_merger else None
+        )
+        if not await self.git_ops.rebase_onto_main(self.worktree):
+            return None
+        await self._restamp_branch_base_if_no_own_commits()
+        if head_before is None:
+            return None
+        return await self._skip_merger_if_rebase_moved(
+            branch_name, head_before, merge_phase=merge_phase,
+        )
+
+    def _full_branch_name(self, branch_name: str) -> str:
+        """The prefixed branch for *branch_name*, bare (``7``) or already prefixed (``task/7``)."""
+        return f'{self.config.git.branch_prefix}{branch_name.split("/")[-1]}'
+
     async def _skip_merger_if_rebase_moved(
         self, branch_name: str, head_before: str, *, merge_phase: bool,
     ) -> WorkflowOutcome | None:
@@ -15311,7 +15344,7 @@ class TaskWorkflow:
                 EventType.merger_skipped_after_rebase,
                 task_id=self.task_id,
                 data={
-                    'branch': f'{self.git_ops.config.branch_prefix}{branch_name.split("/")[-1]}',
+                    'branch': self._full_branch_name(branch_name),
                     'pre_rebase_head': head_before,
                     'rebased_head': head_after,
                 },
