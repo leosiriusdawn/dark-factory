@@ -4,8 +4,8 @@
 // and dashboard/src/dashboard/data/escalation_analytics.py (the class split).
 // tab_escalations.jsx and tab_escalation_analytics.jsx read through this
 // module, so the decisions it makes are asserted here, where node can execute
-// them; their WIRING is pinned structurally in Python
-// (test_tab_escalations.py, test_tab_escalation_analytics.py).
+// them; their wiring is rendered in render_escalation_tabs.test.mjs and
+// render_escalation_analytics.test.mjs.
 //
 // Run via `node --test` (dashboard/tests/test_graph_layout_js.py's
 // `**/*.test.mjs` glob auto-discovers this file).

@@ -71,11 +71,10 @@ function decodedBy(decode, spec = PLAIN) {
 // Endpoint → {DF_DATA key: spec} map, parameterised on the active window chip.
 // Only the four windowed endpoints append ?window=; the rest stay static.
 //
-// THE KEY NAMES ARE QUOTED, and must stay quoted. Four Python structural tests
-// — test_tab_curator.py, test_tab_escalations.py,
-// test_tab_escalation_analytics.py and test_tab_memory_evals.py — assert their
-// endpoint is registered here by searching this shipped source for `'KEY'` or
-// `"KEY"`. Unquoting them is silent: the registry still works and those four
+// THE KEY NAMES ARE QUOTED, and must stay quoted. Two Python structural tests
+// — test_tab_curator.py and test_tab_memory_evals.py — assert their endpoint
+// is registered here by searching this shipped source for `'KEY'` or
+// `"KEY"`. Unquoting them is silent: the registry still works and those two
 // tests fail with "add it as the mapped key", naming a key that is in fact
 // already present.
 function endpointsFor(win) {
