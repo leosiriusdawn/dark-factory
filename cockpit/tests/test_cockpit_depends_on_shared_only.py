@@ -21,6 +21,7 @@ from collections import deque
 from pathlib import Path
 
 import pytest
+from _cockpit_orchestrator_block import OrchestratorBlocker, must_block_orchestrator
 
 import cockpit
 
@@ -60,6 +61,32 @@ def test_every_cockpit_module_imports_without_orchestrator() -> None:
     assert names
     for name in names:
         importlib.import_module(name)
+
+
+def test_a_root_bound_session_holding_orchestrator_blocks_nothing() -> None:
+    assert must_block_orchestrator(_COCKPIT_DIR.parent, {'orchestrator'}) is False
+
+
+@pytest.mark.parametrize('rootpath', [_COCKPIT_DIR, _COCKPIT_DIR / 'tests' / '..'])
+def test_a_cockpit_rooted_session_blocks_orchestrator(rootpath: Path) -> None:
+    assert must_block_orchestrator(rootpath, set()) is True
+
+
+def test_a_cockpit_rooted_session_already_holding_orchestrator_is_a_usage_error() -> None:
+    with pytest.raises(pytest.UsageError, match='B8'):
+        must_block_orchestrator(_COCKPIT_DIR, {'orchestrator'})
+
+
+@pytest.mark.parametrize('fullname', ['orchestrator', 'orchestrator.session_registry'])
+def test_the_blocker_refuses_orchestrator_naming_the_contract(fullname: str) -> None:
+    with pytest.raises(ImportError, match='cockpit depends on shared only') as excinfo:
+        OrchestratorBlocker().find_spec(fullname)
+    assert excinfo.value.name == fullname
+
+
+@pytest.mark.parametrize('fullname', ['orchestrator_extras', 'shared.session'])
+def test_the_blocker_passes_every_other_name(fullname: str) -> None:
+    assert OrchestratorBlocker().find_spec(fullname) is None
 
 
 def _locked_closure(root: str) -> set[str]:
