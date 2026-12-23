@@ -10722,13 +10722,15 @@ class SpeculativeMergeWorker:
         finally:
             # Cancel any still-live loop tasks (terminal-halt path has healthy sibling).
             # On the exception path the except block already cleaned them up.
-            for t in (self._merger_task, self._verifier_task):
-                if t and not t.done():
-                    t.cancel()
-                    await asyncio.gather(t, return_exceptions=True)
-            await self._end_inflight_verifies()
-            await asyncio.shield(self._drain_lane_loops())
-            await self._scan_queue.stop()
+            try:
+                for t in (self._merger_task, self._verifier_task):
+                    if t and not t.done():
+                        t.cancel()
+                        await asyncio.gather(t, return_exceptions=True)
+                await self._end_inflight_verifies()
+                await asyncio.shield(self._drain_lane_loops())
+            finally:
+                await self._scan_queue.stop()
 
     async def _end_inflight_verifies(self) -> None:
         """End every in-flight entry's still-running verify, the way stop()'s
