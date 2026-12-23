@@ -10,6 +10,9 @@ import path from 'node:path';
 
 import { REDUX_DIR, babelScriptSrcs, loadVendoredBabel, readIndexHtml } from './_served_bundle.mjs';
 
+// Loaded once: loadVendoredBabel re-hashes the vendored copy on every call.
+const babel = loadVendoredBabel();
+
 function isWindowDfCharts(node) {
   return (
     node?.type === 'MemberExpression' &&
@@ -21,30 +24,28 @@ function isWindowDfCharts(node) {
   );
 }
 
-// Every local name `source` binds by a top-level `const { ... } =
-// window.DF_CHARTS`, and those its scope never references. Only that
-// destructure shape is examined: a namespace binding (`const C =
-// window.DF_CHARTS`) is used by name, and its member reads are not a list.
+// Every local name `source` binds by a `const { ... } = window.DF_CHARTS`, at
+// any depth, and those its own scope never references: a destructure inside a
+// component body is checked against that body, not against a same-named
+// top-level binding. Only that destructure shape is examined: a namespace
+// binding (`const C = window.DF_CHARTS`) is used by name, and its member reads
+// are not a list. The parse needs only Babel's JSX syntax plugin, not the react
+// preset: its scope tracker already counts a JSX element name as a reference.
 function chartBindings(source, filename) {
   const bound = [];
   const dead = [];
   const detector = () => ({
     visitor: {
-      Program(program) {
-        for (const statement of program.get('body')) {
-          if (!statement.isVariableDeclaration()) continue;
-          for (const declarator of statement.get('declarations')) {
-            if (!declarator.get('id').isObjectPattern() || !isWindowDfCharts(declarator.node.init)) continue;
-            for (const name of Object.keys(declarator.get('id').getBindingIdentifiers())) {
-              bound.push(name);
-              if (!program.scope.getBinding(name).referenced) dead.push(name);
-            }
-          }
+      VariableDeclarator(declarator) {
+        if (!declarator.get('id').isObjectPattern() || !isWindowDfCharts(declarator.node.init)) return;
+        for (const name of Object.keys(declarator.get('id').getBindingIdentifiers())) {
+          bound.push(name);
+          if (!declarator.scope.getBinding(name).referenced) dead.push(name);
         }
       },
     },
   });
-  loadVendoredBabel().transform(source, { filename, presets: ['react'], plugins: [detector], code: false });
+  babel.transform(source, { filename, parserOpts: { plugins: ['jsx'] }, plugins: [detector], code: false });
   return { bound, dead };
 }
 
@@ -52,13 +53,19 @@ function deadChartBindings(source, filename) {
   return chartBindings(source, filename).dead;
 }
 
-function servedJsx() {
-  return babelScriptSrcs(readIndexHtml()).map(file => ({ file, source: fs.readFileSync(path.join(REDUX_DIR, file), 'utf8') }));
+// Each served .jsx's DF_CHARTS bindings, computed once on first use, so the two
+// served-file checks below share one parse of every file.
+let servedCensus;
+function servedJsxBindings() {
+  servedCensus ??= babelScriptSrcs(readIndexHtml()).map(file => ({
+    file,
+    ...chartBindings(fs.readFileSync(path.join(REDUX_DIR, file), 'utf8'), file),
+  }));
+  return servedCensus;
 }
 
 test('no served .jsx binds a window.DF_CHARTS name it never references', () => {
-  const offenders = servedJsx()
-    .map(({ file, source }) => ({ file, dead: deadChartBindings(source, file) }))
+  const offenders = servedJsxBindings()
     .filter(({ dead }) => dead.length > 0)
     .map(({ file, dead }) => `${file}: ${dead.join(', ')}`);
 
@@ -72,8 +79,8 @@ test('no served .jsx binds a window.DF_CHARTS name it never references', () => {
 
 test('the census of window.DF_CHARTS destructure bindings is not vacuous', () => {
   const census = Object.fromEntries(
-    servedJsx()
-      .map(({ file, source }) => [file, chartBindings(source, file).bound.length])
+    servedJsxBindings()
+      .map(({ file, bound }) => [file, bound.length])
       .filter(([, count]) => count > 0),
   );
   const total = Object.values(census).reduce((sum, count) => sum + count, 0);
@@ -157,6 +164,29 @@ function draw(Donut) {
 }
 `;
   assert.deepEqual(deadChartBindings(source, 'probe.jsx'), ['Donut']);
+});
+
+test('a destructure inside a component body is examined, against that body', () => {
+  const source = `const { Donut } = window.DF_CHARTS;
+function CostsPanel() {
+  const { Donut, Sparkline } = window.DF_CHARTS;
+  return <Sparkline values={[]} />;
+}
+const QualityPanel = () => {
+  if (true) {
+    const { HistBar, BarChart } = window.DF_CHARTS;
+    return <HistBar values={[]} />;
+  }
+  return null;
+};
+const drawn = <Donut data={[]} />;
+`;
+  // The top-level Donut is drawn; CostsPanel's own Donut, which shadows it, is
+  // not, and neither is the block-scoped BarChart.
+  assert.deepEqual(chartBindings(source, 'probe.jsx'), {
+    bound: ['Donut', 'Donut', 'Sparkline', 'HistBar', 'BarChart'],
+    dead: ['Donut', 'BarChart'],
+  });
 });
 
 test('a namespace binding of window.DF_CHARTS is not examined', () => {
