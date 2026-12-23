@@ -181,7 +181,6 @@ function OverviewTab({ paused }) {
   const orchRunning = D.ORCHESTRATORS.filter(o => o.running).length;
   const fleetCensus = censusOver(D, null);
   const runningTile = TASK_CENSUS_TILES.find(t => t.key === 'running');
-  const memTotal = Object.values(D.MEMORY_STATUS.projects).reduce((s, p) => s + p.graphiti_nodes + p.mem0_memories, 0);
   const queue = writeQueue(D);
   // Real recon-latency sparkline: most-recent N run durations, oldest first.
   const reconRuns = D.RECON_STATE.runs || [];

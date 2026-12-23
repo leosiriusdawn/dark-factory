@@ -38,12 +38,14 @@ import {
   storedKeys,
   styledColor,
   taskDetailOf,
+  view,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
   burndownBlock,
   burndownProjectBlock,
   escalationAnalytics,
+  memoryStatus,
   openEscalationItem,
   orchestratorRow,
   performanceEntry,
@@ -1269,3 +1271,72 @@ for (const { name, task: buildTask, recorded } of FILED_CASES) {
     }
   });
 }
+
+// ── Decision 13: the store totals (memory_readings.js::graphitiNodes / mem0Memories) ──
+// MemoryTab's Graphiti and Mem0 tiles each render their served total through
+// its reader: a hole reads as a dash titled with the server's reason, a lower
+// bound as a floor, and neither tile carries a hint nothing measures.
+
+// MEMORY_STATUS with an unmeasured Graphiti total and a partial Mem0 total.
+function storeTotalsStatus() {
+  return memoryStatus({
+    graphiti: {
+      connected: false,
+      error: 'falkordb down',
+      node_count: wireDatum(null, { as_of: null, state: 'unknown', reason: 'graphiti not connected: falkordb down' }),
+    },
+    mem0: {
+      connected: true,
+      memory_count: wireDatum(7, {
+        state: 'lower_bound',
+        reason: 'the total excludes the projects whose mem0_memories failed: reify',
+      }),
+    },
+  });
+}
+
+function mountStoreTotals(t) {
+  const harness = openWindow(t);
+  seedDashboardData(harness.window, {
+    MEMORY_STATUS: storeTotalsStatus(),
+    __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MEMORY_STATUS']),
+  });
+  const { container } = harness.mount(harness.window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} });
+  return { window: harness.window, container };
+}
+
+// What the tab's count formatter makes of `reader`'s Datum over the seeded data.
+function storeTotalReading(window, reader) {
+  return view(window, window.DF_MEMORY_READINGS[reader](window.DF_DATA), n => n.toLocaleString());
+}
+
+// The `label` tile reads exactly `reading`, titled with its reason, with no
+// hint beside its label.
+function assertStoreTotalTile(container, label, reading) {
+  const tile = statTile(container, label);
+  const value = tile.querySelector('.val');
+  assert.equal(value.textContent, reading.text, `the ${label} tile reads ${value.textContent}, not ${reading.text}`);
+  assert.equal(value.title, reading.title || '', `the ${label} tile is not titled with the served reason`);
+  assert.equal(tile.querySelector('.lbl').textContent, label, `the ${label} tile carries a hint nothing measures`);
+}
+
+test("tabs.jsx::MemoryTab's 'Graphiti nodes' tile renders graphitiNodes: an unmeasured total is a titled dash", t => {
+  const { window, container } = mountStoreTotals(t);
+  const reading = storeTotalReading(window, 'graphitiNodes');
+  assert.equal(reading.text, window.DF_DATUM.EM_DASH, 'precondition: the fixture makes the Graphiti total a hole');
+  assert.ok(reading.title, 'precondition: the hole carries the served reason');
+
+  assertStoreTotalTile(container, 'Graphiti nodes', reading);
+});
+
+test("tabs.jsx::MemoryTab's 'Mem0 memories' tile renders mem0Memories: a partial total is a floor", t => {
+  const { window, container } = mountStoreTotals(t);
+  const reading = storeTotalReading(window, 'mem0Memories');
+  assert.ok(
+    reading.text.startsWith(window.DF_DATUM.LOWER_BOUND_PREFIX),
+    'precondition: the fixture makes the Mem0 total a floor',
+  );
+  assert.ok(reading.title, 'precondition: the floor carries the served reason');
+
+  assertStoreTotalTile(container, 'Mem0 memories', reading);
+});
