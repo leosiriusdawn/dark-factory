@@ -16214,7 +16214,7 @@ class SpeculativeMergeWorker:
             task=asyncio.create_task(
                 _gate_rebased_tip(
                     self, req, candidate.merge_wt, opened.span,
-                    verify=self._verify_dispatch.gate_inline_verify,
+                    verify=functools.partial(self._verify_dispatch.gate_inline_verify, lease=entry.lease),
                     dispatch_reverify=True,
                     # The live ledger, not a copy: dispatch keeps registering
                     # worktrees while this gate runs, and a disk-pressure prune
