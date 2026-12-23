@@ -52,7 +52,7 @@ _CAPABILITY_HEADER_NAMES = frozenset({LEVELS_HEADER, IDENTITY_HEADER})
 # deployed MCP configs and archived ``resolved_by`` values spell them, so a
 # rename must fail loudly there rather than follow the constant. Any other
 # module reads the names from ``escalation.models``.
-_EXEMPT_MODULES = frozenset({'test_caller_headers.py'})
+_EXEMPT_MODULES = frozenset({'test_caller_identity.py'})
 
 # ---------------------------------------------------------------------------
 # Pure seam: capability_headers
@@ -411,5 +411,5 @@ def test_no_module_spells_a_title_case_capability_header_name() -> None:
         f'{sites}.\n'
         'Import LEVELS_HEADER / IDENTITY_HEADER from escalation.models instead. '
         'The one independent pin of the wire values lives in '
-        'test_caller_headers.py (the _EXEMPT_MODULES entry).'
+        'test_caller_identity.py (the _EXEMPT_MODULES entry).'
     )
