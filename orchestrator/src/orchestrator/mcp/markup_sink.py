@@ -240,7 +240,11 @@ def resolve_project_root(worktree: Path) -> Path | None:
     eval worktree root instead, so every markup channel (the direct sink, the
     fact journal and the outbox relays, all of which resolve through here)
     keeps an eval cell's records out of production stores; the rule is
-    ``shared/src/shared/project_layout.py::worktree_store_root``.
+    ``shared/src/shared/project_layout.py::worktree_store_root``. The rule
+    sees the RESOLVED worktree, as the sandbox grant
+    (``orchestrator/src/orchestrator/agents/write_set.py::_derive_write_set``)
+    does, so a relative or symlinked spelling of an eval worktree cannot send
+    the writer to the production checkout while the grant names the eval root.
 
     Never raises: a git failure degrades to a logged ``None``, which costs the
     operator a queued record rather than turning a decided refusal into an
@@ -273,7 +277,7 @@ def resolve_project_root(worktree: Path) -> Path | None:
         # A plain checkout answers with the relative ``.git``; a linked
         # worktree answers with the main checkout's absolute path.
         git_dir = (worktree / git_dir).resolve()
-    return worktree_store_root(worktree, git_dir.parent)
+    return worktree_store_root(worktree.resolve(), git_dir.parent)
 
 
 def resolve_subject(

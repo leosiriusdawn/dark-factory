@@ -95,6 +95,21 @@ class TestTheResolverAnswersTheStoreRoot:
     def test_a_task_worktree_still_resolves_to_the_main_checkout(self, cell):
         assert markup_sink.resolve_project_root(cell.task_lane) == cell.checkout
 
+    # write_set.py row 9b applies the rule to the RESOLVED worktree, so the
+    # writer must too, or a caller's spelling of the path splits them.
+    def test_a_relative_path_into_an_eval_worktree_resolves_to_its_eval_worktree_root(
+        self, cell, monkeypatch,
+    ):
+        monkeypatch.chdir(cell.worktree)
+
+        assert markup_sink.resolve_project_root(Path('.')) == cell.eval_root
+
+    def test_a_symlink_to_an_eval_worktree_resolves_to_its_eval_worktree_root(self, cell, tmp_path):
+        alias = tmp_path / 'alias'
+        alias.symlink_to(cell.worktree, target_is_directory=True)
+
+        assert markup_sink.resolve_project_root(alias) == cell.eval_root
+
 
 class TestTheDirectChannelsStayInTheEvalRoot:
     @pytest.mark.asyncio
