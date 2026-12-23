@@ -30,7 +30,6 @@ _LISTED: tuple[str, ...] = (
     'test_charts_axis_labels.py',
     'test_charts_consumer_bindings.py',
     'test_charts_null_samples.py',
-    'test_tab_burndown.py',
     # task 9885 (π4 memory)
     'test_tab_memory.py',
     'test_tab_memory_evals.py',
@@ -73,7 +72,6 @@ SOURCE_TEXT_EXEMPTIONS = governed_exceptions(
         'test_charts_axis_labels.py': Debt(TaskRef(9884)),
         'test_charts_consumer_bindings.py': Debt(TaskRef(9884)),
         'test_charts_null_samples.py': Debt(TaskRef(9884)),
-        'test_tab_burndown.py': Debt(TaskRef(9884)),
         'test_tab_memory.py': Debt(TaskRef(9885)),
         'test_tab_memory_evals.py': Debt(TaskRef(9885)),
         'test_boundary_js.py': Debt(TaskRef(9887)),
