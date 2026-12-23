@@ -645,7 +645,7 @@ class TestUnrepairableResidueIsPreserved:
         not: the fact must still fire on the outcome nothing else records
         per-event.
 
-        The resolver passed to ``create_server`` steers the escalation sink to
+        The channels passed to ``create_server`` steer the escalation sink to
         ``tmp_path`` as well, so this row's residue filing opens a real
         ``EscalationQueue`` under the temp tree. That is hermetic, and it is
         what makes this the ONE outcome where BOTH channels fire — so it is
@@ -1373,7 +1373,7 @@ class TestTheVerdictFactReachesADurableJournal:
     It is also the cleanest rig: because the repaired path never touches the
     escalation channel, these rows need no fake queue and no clock.
 
-    Every row passes a project-root resolver to ``create_server``. Without it
+    Every row passes channels rooted at ``tmp_path`` to ``create_server``. Without them
     the journal would run a real ``git rev-parse`` against a bare
     ``tmp_path``, resolve nothing, and write no line whether or not the wiring
     landed.
@@ -1547,7 +1547,7 @@ class TestCreateServerTakesTheMarkupChannels:
     async def test_the_default_resolver_files_into_the_main_checkout(
         self, tmp_path: Path
     ):
-        """With no resolver passed, a lane's journal line reaches its MAIN
+        """With the production channels, a lane's journal line reaches its MAIN
         checkout — never the lane, which dies at ``git worktree remove``."""
         checkout, lane = main_checkout_with_lane(tmp_path)
         lane_artifacts = TaskArtifacts(lane)
