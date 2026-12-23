@@ -5,6 +5,7 @@ stores is a recording fake the returned :class:`BookScene` exposes.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -19,7 +20,7 @@ from shared.merge_evidence import Check, CheckKind
 from orchestrator.event_store import EventStore
 from orchestrator.main_health_fix_owner import FixOwner, MainBreak
 from orchestrator.merge_known_red_config import MergeKnownRedConfig
-from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeRun
+from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem, TreeRun
 from orchestrator.merge_lane.known_red import ArmEvidence, ClearReason, KnownRed, KnownRedBook
 from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.root_control import FileCheck
@@ -47,6 +48,27 @@ def failed_run(failing: Sequence[FileCheck], passing: Sequence[FileCheck] = ()) 
 def evidence(checks: Sequence[FileCheck], sha: str = ROOT) -> ArmEvidence:
     """The control evidence that *checks* failed twice on *sha*."""
     return ArmEvidence.of_control(failed_run(checks), checks, sha)
+
+
+class GatedRunner:
+    """A ControlRunner that sets :attr:`entered`, waits on :attr:`release`, then fails every check twice (or has *problem*)."""
+
+    def __init__(self, problem: TreeProblem | None = None) -> None:
+        self.release = asyncio.Event()
+        self.entered = asyncio.Event()
+        self.calls: list[tuple[str, tuple[FileCheck, ...], float]] = []
+        self.problem = problem
+
+    async def __call__(
+        self, git_ops: Any, config: Any, module_configs: Any, sha: str, checks: Any, *, budget_secs: float,
+    ) -> TreeRun:
+        self.calls.append((sha, tuple(checks), budget_secs))
+        self.entered.set()
+        await self.release.wait()
+        if self.problem is not None:
+            return TreeRun(tree='root', statuses={}, confirm={}, failure=None, secs=9.0, problem=self.problem)
+        statuses = {check.run_check: CheckStatus.FAIL for check in checks}
+        return TreeRun(tree='root', statuses=statuses, confirm=statuses, failure=None, secs=2.0, problem=None)
 
 
 class FakeFiler:

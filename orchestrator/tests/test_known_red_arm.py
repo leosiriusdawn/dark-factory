@@ -6,7 +6,7 @@ import json
 import sqlite3
 
 import pytest
-from _known_red_fakes import ROOT, make_book
+from _known_red_fakes import ROOT, GatedRunner, make_book
 from shared.merge_evidence import (
     Check,
     CheckKind,
@@ -19,7 +19,7 @@ from shared.merge_evidence import (
 
 from orchestrator.event_store import EventStore
 from orchestrator.merge_known_red_config import KnownRedMode
-from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem, TreeRun
+from orchestrator.merge_lane.culprit_scan import TreeProblem
 from orchestrator.merge_lane.known_red_arm import (
     ArmCandidate,
     ArmDecision,
@@ -93,23 +93,6 @@ class TestArmDecision:
         decision = arm_decision(_candidate(stale_files=frozenset({FC.file})))
 
         assert decision.checks == (FC,)
-
-
-class GatedRunner:
-    """A ControlRunner that waits on :attr:`release` and returns :attr:`result`."""
-
-    def __init__(self, problem: TreeProblem | None = None) -> None:
-        self.release = asyncio.Event()
-        self.calls: list[tuple[str, tuple[FileCheck, ...], float]] = []
-        self.problem = problem
-
-    async def __call__(self, git_ops, config, module_configs, sha, checks, *, budget_secs) -> TreeRun:
-        self.calls.append((sha, tuple(checks), budget_secs))
-        await self.release.wait()
-        if self.problem is not None:
-            return TreeRun(tree='root', statuses={}, confirm={}, failure=None, secs=9.0, problem=self.problem)
-        statuses = {check.run_check: CheckStatus.FAIL for check in checks}
-        return TreeRun(tree='root', statuses=statuses, confirm=statuses, failure=None, secs=2.0, problem=None)
 
 
 def _rows(db) -> list[tuple[str | None, dict]]:
