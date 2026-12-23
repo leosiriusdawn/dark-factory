@@ -99,9 +99,9 @@ from fused_memory.reconciliation.predecessor_drain_recovery import recover_prede
 from fused_memory.reconciliation.queue_health import summarize_graphiti_queue_health
 from fused_memory.reconciliation.reserve_step_aside import ReserveStepAside, StepAsideSite
 from fused_memory.reconciliation.run_context import (
+    RECON_INTEGRITY_ISSUE_CATEGORY,
     EventIntake,
     RunContext,
-    RunKind,
     RunPreparation,
     RunRequest,
     RunTail,
@@ -180,13 +180,6 @@ supersedes. A STORED spelling, also read by E4 to attribute this writer's
 reaped ``supersedes`` edges
 (``fused-memory/scripts/memory_eval_staleness_sweep.py::by_design_reaper``)."""
 
-_RECON_INTEGRITY_ISSUE_CATEGORY = RunKind.REMEDIATION.policy.failure_category
-"""The recon-queue category of a Stage-3 integrity finding, and the category
-that keys the finding's persistence identity (:func:`_recon_finding_fingerprint`).
-The routed orchestrator record carries that identity, so the recon filing, the
-persistence count, the pending check and the routed filer must all read this
-one spelling: a drifted literal would silently stop folding."""
-
 # Recon-wide dedup config: covers all four recon escalation categories.
 # Wider than DedupeConfig.for_recon() (which only covers recon_integrity_issue)
 # because A7b also folds non-finding categories so each DISTINCT recurring message
@@ -220,7 +213,7 @@ _RECON_DEDUP_CONFIG = (
     dataclasses.replace(
         DedupeConfig.for_recon(),  # type: ignore[possibly-undefined]
         infra_dedupe_categories=(
-            _RECON_INTEGRITY_ISSUE_CATEGORY,
+            RECON_INTEGRITY_ISSUE_CATEGORY,
             'recon_failure',
             'recon_stale_run',
             'recon_backlog_overflow',
@@ -2768,7 +2761,7 @@ class ReconciliationHarness:
                 task_id=f'recon-{run_id[:8]}',
                 agent_role='reconciliation-harness',
                 severity='info' if category in (
-                    'recon_stale_run', _RECON_INTEGRITY_ISSUE_CATEGORY,
+                    'recon_stale_run', RECON_INTEGRITY_ISSUE_CATEGORY,
                 ) else 'blocking',
                 category=category,
                 summary=summary,
@@ -2959,7 +2952,7 @@ class ReconciliationHarness:
             queue = EscalationQueue(  # type: ignore[possibly-undefined]
                 escalation_queue_dir(project_root)
             )
-            fingerprint = _recon_finding_fingerprint(_RECON_INTEGRITY_ISSUE_CATEGORY, finding)
+            fingerprint = _recon_finding_fingerprint(RECON_INTEGRITY_ISSUE_CATEGORY, finding)
             # Cross-cycle dedupe: the fold policy is
             # `finding_task_escalation.py::routed_record_covers_finding`. The
             # scan reads PENDING records only.  Once the record is closed, an
@@ -5034,7 +5027,7 @@ class ReconciliationHarness:
         if not HAS_ESCALATION:
             return 0
         try:
-            target_fp = _recon_finding_fingerprint(_RECON_INTEGRITY_ISSUE_CATEGORY, finding)
+            target_fp = _recon_finding_fingerprint(RECON_INTEGRITY_ISSUE_CATEGORY, finding)
         except Exception as exc:
             logger.warning(
                 'reconciliation.persistence_fingerprint_failed',
@@ -5061,7 +5054,7 @@ class ReconciliationHarness:
                     try:
                         if _finding_is_superseded(item):
                             continue
-                        fp = _recon_finding_fingerprint(_RECON_INTEGRITY_ISSUE_CATEGORY, item)
+                        fp = _recon_finding_fingerprint(RECON_INTEGRITY_ISSUE_CATEGORY, item)
                     except Exception:
                         any_item_fp_failed = True
                         continue
@@ -5132,12 +5125,12 @@ class ReconciliationHarness:
         """Return True iff an OPEN pending escalation already covers this finding.
 
         Uses the same _recon_finding_fingerprint key as _escalate and
-        _finding_persistence_count (category _RECON_INTEGRITY_ISSUE_CATEGORY)
+        _finding_persistence_count (category RECON_INTEGRITY_ISSUE_CATEGORY)
         to guarantee suppression is consistent with what _escalate would fold
         via submit_or_dedupe.
 
         pending_fps: pre-fetched set of dedupe_fingerprints for
-        _RECON_INTEGRITY_ISSUE_CATEGORY pending escalations.  When supplied (built once
+        RECON_INTEGRITY_ISSUE_CATEGORY pending escalations.  When supplied (built once
         by _findings_to_remediate), the check is an O(1) set membership test — no
         extra disk scan.  Pass None to fall back to a full get_pending() scan
         per-finding (direct / unit-test use).
@@ -5151,13 +5144,13 @@ class ReconciliationHarness:
         if not HAS_ESCALATION or self._escalation_queue is None:
             return False
         try:
-            target_fp = _recon_finding_fingerprint(_RECON_INTEGRITY_ISSUE_CATEGORY, finding)
+            target_fp = _recon_finding_fingerprint(RECON_INTEGRITY_ISSUE_CATEGORY, finding)
             if pending_fps is not None:
                 return target_fp in pending_fps
             # Fallback: per-finding scan (no pre-fetched set supplied).
             for e in self._escalation_queue.get_pending():
                 if (
-                    e.category == _RECON_INTEGRITY_ISSUE_CATEGORY
+                    e.category == RECON_INTEGRITY_ISSUE_CATEGORY
                     and e.dedupe_fingerprint == target_fp
                 ):
                     return True
@@ -5286,7 +5279,7 @@ class ReconciliationHarness:
         except Exception as e:
             logger.error(f'Remediation check failed for run {parent_run_id}: {e}')
             await self._escalate_off_loop(
-                _RECON_INTEGRITY_ISSUE_CATEGORY,
+                RECON_INTEGRITY_ISSUE_CATEGORY,
                 parent_run_id,
                 f'Remediation orchestration failed: {e}',
             )
@@ -5493,7 +5486,7 @@ class ReconciliationHarness:
                 pending_fps = {
                     e.dedupe_fingerprint
                     for e in self._escalation_queue.get_pending()
-                    if e.category == _RECON_INTEGRITY_ISSUE_CATEGORY
+                    if e.category == RECON_INTEGRITY_ISSUE_CATEGORY
                     and e.dedupe_fingerprint is not None
                 }
             except Exception as _fps_err:
@@ -5910,7 +5903,7 @@ class ReconciliationHarness:
                                 },
                             )
                         await self._escalate_off_loop(
-                            _RECON_INTEGRITY_ISSUE_CATEGORY,
+                            RECON_INTEGRITY_ISSUE_CATEGORY,
                             run_id,
                             f'Persistently unresolved after remediation '
                             f'({persistence} cycles): {finding.get("description", "?")}',

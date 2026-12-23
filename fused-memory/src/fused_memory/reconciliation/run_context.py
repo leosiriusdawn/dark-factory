@@ -119,6 +119,16 @@ class RunPolicy:
 
 _PIPELINE_FAILURE_CATEGORY = 'recon_failure'
 
+RECON_INTEGRITY_ISSUE_CATEGORY = 'recon_integrity_issue'
+"""The recon-queue category of a Stage-3 integrity finding, and the category
+that keys the finding's persistence identity
+(``fused_memory/reconciliation/harness.py::_recon_finding_fingerprint``).
+The routed orchestrator record carries that identity, so the recon filing, the
+persistence count, the pending check and the routed filer must all read this
+one spelling: a drifted literal would silently stop folding. A remediation
+pass's own failure is filed under it too (the REMEDIATION row below), and
+changing that row's category must not move this one."""
+
 _POLICY_BY_KIND = MappingProxyType({
     RunKind.FULL: RunPolicy(
         run_type=RunType.full,
@@ -144,7 +154,7 @@ _POLICY_BY_KIND = MappingProxyType({
         preparation=RunPreparation.scope_freshness,
         remediation_mode=True,
         advances_watermark=False,
-        failure_category='recon_integrity_issue',
+        failure_category=RECON_INTEGRITY_ISSUE_CATEGORY,
         tail=RunTail.escalate_persistent_findings,
     ),
 })
