@@ -5,7 +5,9 @@ Every test drives :class:`PackLedger` through its public methods over a db under
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,6 +39,8 @@ from fused_memory.middleware.pack_ledger import (
 PROJECT = 'proj-a'
 OTHER_PROJECT = 'proj-b'
 T0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+#: RewrittenTask's files field was named this before task 9307; ledger rows written then carry it.
+PRE_9307_FILES_KEY = 'files_to_modify'
 
 
 @pytest.fixture
@@ -398,6 +402,66 @@ class TestApplicable:
 
         assert [row.proposal_id for row in ledger.applicable(PROJECT, limit=10)] == [first, group, last]
         assert [row.proposal_id for row in ledger.applicable(PROJECT, limit=2)] == [first, group]
+
+
+def _store_as_pre_9307(path: Path, proposal_id: int) -> None:
+    """Rewrite one stored proposal's ``rewrite_json`` as a pre-9307 ledger wrote it."""
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        (text,) = conn.execute(
+            'SELECT rewrite_json FROM proposals WHERE proposal_id = ?', (proposal_id,),
+        ).fetchone()
+        rewrite = json.loads(text)
+        rewrite[PRE_9307_FILES_KEY] = rewrite.pop('files')
+        conn.execute(
+            'UPDATE proposals SET rewrite_json = ? WHERE proposal_id = ?',
+            (json.dumps(rewrite), proposal_id),
+        )
+        conn.commit()
+
+
+def _stored_rewrite_text(path: Path, proposal_id: int) -> str:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        (text,) = conn.execute(
+            'SELECT rewrite_json FROM proposals WHERE proposal_id = ?', (proposal_id,),
+        ).fetchone()
+    return text
+
+
+def _ledger_with_a_pre_9307_pack(path: Path) -> tuple[int, list[LedgeredProposal]]:
+    ledger = PackLedger(path)
+    run = ledger.start_run(PROJECT, 'observe', started_at=T0)
+    (pack_id,) = ledger.record_judgement(_proposal(run, (11, 12)), at=T0)
+    ledger.record_judgement(_proposal(run, (13, 14), verdict='reject'), at=T0)
+    recorded = ledger.proposals(PROJECT)
+    _store_as_pre_9307(path, pack_id)
+    return pack_id, recorded
+
+
+class TestRewritesStoredBeforeTheFilesRename:
+    @pytest.mark.defect('review:9307:59d76d8a685d')
+    def test_a_rewrite_stored_before_the_rename_reads_back_after_reopening(
+        self, tmp_path: Path,
+    ) -> None:
+        path = tmp_path / LEDGER_FILENAME
+        pack_id, recorded = _ledger_with_a_pre_9307_pack(path)
+
+        reopened = PackLedger(path)
+
+        assert reopened.proposals(PROJECT) == recorded
+        assert [row.proposal_id for row in reopened.applicable(PROJECT, 5)] == [pack_id]
+
+    def test_reopening_renames_the_key_in_the_stored_row(self, tmp_path: Path) -> None:
+        path = tmp_path / LEDGER_FILENAME
+        pack_id, _recorded = _ledger_with_a_pre_9307_pack(path)
+
+        PackLedger(path)
+        renamed = _stored_rewrite_text(path, pack_id)
+        PackLedger(path)
+
+        stored = json.loads(renamed)
+        assert 'files' in stored
+        assert PRE_9307_FILES_KEY not in stored
+        assert _stored_rewrite_text(path, pack_id) == renamed
 
 
 class TestUndoTarget:
