@@ -25,6 +25,7 @@ import {
   fillStorageToQuota,
   graphNode,
   listFlat,
+  moduleLocksSection,
   mountInsideBoundary,
   noticeLines,
   openContainingWindow,
@@ -1006,13 +1007,6 @@ function seedTaskWithScheduler(window, task, scheduler) {
   seedDashboardData(window, { SCHEDULER: scheduler, __receipt: receiptsFor(window.DF_DATA_LOADER, ['SCHEDULER']) });
 }
 
-// The "Module locks" label and the element it heads, or null when the pane
-// draws no such section.
-function moduleLocksSection(detail) {
-  const label = [...detail.querySelectorAll('.section-lbl')].find(lbl => lbl.textContent.startsWith('Module locks'));
-  return label ? { label, body: label.nextElementSibling } : null;
-}
-
 // What the section is asked to draw, as the helpers it calls answer it.
 function expectedLocksCell(window, task) {
   const D = window.DF_DATA;
@@ -1089,6 +1083,11 @@ test('tab_tasks.jsx::TaskDetail draws each lock chip in the class lockChipStateF
 
 // An inline classifier answers as lockChipStateFor does until the two drift, so
 // the public seam is swapped for a sentinel: a chip it did not classify shows.
+// The swap happens after the build, so it reaches ModuleLocksSection only
+// because the section reads window.DF_SCHED_UTILS at render time. If
+// tab_tasks.jsx bound lockChipStateFor when it loads, that hoist would defeat
+// the swap, not the classifier, and this case would fail without any
+// classifier having been bypassed.
 test('tab_tasks.jsx::TaskDetail classifies every lock chip through window.DF_SCHED_UTILS.lockChipStateFor, with no classifier of its own', t => {
   const harness = openWindow(t);
   const { window } = harness;
@@ -1105,7 +1104,8 @@ test('tab_tasks.jsx::TaskDetail classifies every lock chip through window.DF_SCH
   assert.equal(chips.length, lockSet.length, 'the section must draw one chip per locked path');
   for (const chip of chips) {
     assert.deepEqual([...chip.classList].filter(cls => cls.startsWith('lock-')), ['lock-probe'],
-      `the ${chip.title} chip was not classified by window.DF_SCHED_UTILS.lockChipStateFor`);
+      `the ${chip.title} chip was not classified by window.DF_SCHED_UTILS.lockChipStateFor, or the section ` +
+      'binds lockChipStateFor at load, so the post-build swap could not reach it');
   }
 });
 

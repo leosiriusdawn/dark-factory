@@ -10,13 +10,14 @@
 // render_tasks_tab.test.mjs):
 // opening a dashboard window that must stay console.error-free, or one whose
 // contained throws the test checks itself; clicking, switching the page's tab
-// from its rail, and finding a task's graph node, its Orchestrators-table row
-// and its Tasks-tab detail pane; finding the one element carrying a
-// data-testid, the one StatTile with a label and its spark line, the one
-// panel with a title, the one button reading a text, the spans carrying a
-// badge descriptor, a ProjectGroup by its label and its census pips, and a
-// toolbar filter by its label; mounting the whole page on a seeded window; reading a colour back as
-// the window's CSSOM serialises it; mounting a child inside a
+// from its rail, and finding a task's graph node, its Orchestrators-table row,
+// its Tasks-tab detail pane and that pane's Module locks section; finding the
+// one element carrying a data-testid, the one StatTile with a label and its
+// spark line, the one panel with a title, the one button reading a text, the
+// spans carrying a badge descriptor, a ProjectGroup by its label and its
+// census pips, and a toolbar filter by its label; mounting the whole page on a
+// seeded window; reading a colour back as the window's CSSOM serialises it;
+// mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
 // async act() run; answering on-demand fetches by url; checking that a script
 // loaded at build time refuses to load without a global it reads; recording
@@ -325,6 +326,13 @@ export function taskDetailOf(harness, task, tabProps) {
   const detail = container.querySelector('.task-detail');
   const idText = harness.window.DF_SHELL.taskId(task.id);
   return detail?.querySelector('.sub')?.textContent.includes(idText) ? detail : undefined;
+}
+
+// The "Module locks" label and the element it heads in a Task-detail pane, or
+// null when the pane draws no such section.
+export function moduleLocksSection(detail) {
+  const label = [...detail.querySelectorAll('.section-lbl')].find(lbl => lbl.textContent.startsWith('Module locks'));
+  return label ? { label, body: label.nextElementSibling } : null;
 }
 
 export const UNIT_NOTICE_TESTID = 'unit-render-failure-banner';

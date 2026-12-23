@@ -17,6 +17,7 @@ import {
   click,
   graphNode,
   group,
+  moduleLocksSection,
   oneByTestId,
   openWindow,
   settle,
@@ -30,6 +31,9 @@ import {
   orchestratorRow,
   projectRow,
   receiptsFor,
+  schedulerLockRow,
+  schedulerModule,
+  schedulerSnapshot,
   taskCensus,
   taskProseBody,
   taskRow,
@@ -1085,4 +1089,115 @@ test("tab_tasks.jsx::TaskDetail ignores a row's own description and shows only t
   const detail = container.querySelector('.task-detail');
   assert.ok(detail.textContent.includes('the fetched description'));
   assert.ok(!detail.textContent.includes('the row carried this'), "the row's own description reached the pane");
+});
+
+// ── Module locks: the section asks task_row_cells.js whether anything is known ──
+// tab_tasks.jsx binds locksCellState and schedulerLocksDatum when it loads, so
+// a swap after the build cannot reach them. These cases install their
+// sentinels through a beforeScripts accessor on window.DF_TASK_ROW_CELLS.
+
+// A beforeScripts that traps the assignment of window.DF_TASK_ROW_CELLS and
+// replaces the named functions with wrap[name](real), keeping the rest.
+function rowCellsTrap(wrap) {
+  return window => {
+    let cells;
+    Object.defineProperty(window, 'DF_TASK_ROW_CELLS', {
+      configurable: true,
+      enumerable: true,
+      get: () => cells,
+      set(assigned) {
+        const replaced = { ...assigned };
+        for (const [name, wrapper] of Object.entries(wrap)) {
+          assert.equal(typeof assigned[name], 'function', `DF_TASK_ROW_CELLS has no function ${name}`);
+          replaced[name] = wrapper(assigned[name]);
+        }
+        cells = replaced;
+      },
+    });
+  };
+}
+
+// A task locking two paths in project p, which the scheduler measured unless
+// `offlineProjects` lists it.
+function seedLockedTask(window, { offlineProjects = [] } = {}) {
+  const task = taskRow({ project: P, title: 'holds locks' });
+  seedTasks(window, { [P]: [task] });
+  const scheduler = schedulerSnapshot({
+    offlineProjects,
+    rows: [schedulerLockRow({ project: P, taskId: task.id, lockSet: ['src/a', 'src/b'] })],
+    modules: [schedulerModule({ project: P, path: 'src/a', holder: task.id, holderProject: P })],
+  });
+  seedDashboardData(window, { SCHEDULER: scheduler, __receipt: receiptsFor(window.DF_DATA_LOADER, ['SCHEDULER']) });
+  return task;
+}
+
+const lockChipsIn = root =>
+  [...root.querySelectorAll('.chip')].filter(chip => [...chip.classList].some(cls => cls.startsWith('lock-')));
+
+test("tab_tasks.jsx::TaskDetail draws the Module locks placeholder locksCellState answers, not one of its own", t => {
+  const probe = { placeholder: 'probe-placeholder', title: 'probe-title' };
+  const harness = openWindow(t, { beforeScripts: rowCellsTrap({ locksCellState: () => () => probe }) });
+  const task = seedLockedTask(harness.window);
+  const detail = taskDetailOf(harness, task, TAB_PROPS);
+  assert.ok(detail, 'the detail pane never opened on the task');
+
+  const section = moduleLocksSection(detail);
+  assert.ok(section, 'the pane draws no Module locks section');
+  assert.ok(section.body?.matches('span.chip-empty'), 'the section must draw the placeholder locksCellState answered');
+  assert.equal(section.body.textContent, probe.placeholder);
+  assert.equal(section.body.title, probe.title);
+  assert.deepEqual(lockChipsIn(detail), [], 'a measured project holding locks drew chips past locksCellState');
+});
+
+test('tab_tasks.jsx::TaskDetail hands locksCellState the datum schedulerLocksDatum builds, and builds none of its own', t => {
+  const SENTINEL = Object.freeze({ sentinel: true });
+  const asked = [];
+  const received = [];
+  let realDatum;
+  const harness = openWindow(t, {
+    beforeScripts: rowCellsTrap({
+      schedulerLocksDatum: real => (...args) => {
+        asked.push(args);
+        realDatum = real(...args);
+        return SENTINEL;
+      },
+      locksCellState: real => (datum, lockInfo) => {
+        received.push(datum);
+        return real(realDatum, lockInfo);
+      },
+    }),
+  });
+  const { window } = harness;
+  const task = seedLockedTask(window);
+  const detail = taskDetailOf(harness, task, TAB_PROPS);
+  assert.ok(detail, 'the detail pane never opened on the task');
+
+  assert.ok(asked.length > 0, 'the section never asked schedulerLocksDatum');
+  for (const [scheduler, project, receipts] of asked) {
+    assert.equal(scheduler, window.DF_DATA.SCHEDULER);
+    assert.equal(project, task.project);
+    assert.equal(receipts, window.DF_DATA.__receipt);
+  }
+  assert.ok(received.length > 0, 'the section never asked locksCellState');
+  for (const datum of received) assert.equal(datum, SENTINEL, 'locksCellState was handed a datum the section built itself');
+  assert.ok(lockChipsIn(detail).length > 0, 'precondition: the measured datum drew chips');
+});
+
+test("tab_tasks.jsx::TaskDetail leaves offline_projects to schedulerLocksDatum", t => {
+  const harness = openWindow(t, {
+    beforeScripts: rowCellsTrap({
+      // The datum the helper builds for the same snapshot with nothing offline.
+      schedulerLocksDatum: real => (scheduler, project, receipts) =>
+        real({ ...scheduler, offline: false, offline_projects: [] }, project, receipts),
+    }),
+  });
+  const task = seedLockedTask(harness.window, { offlineProjects: [P] });
+  assert.ok(harness.window.DF_DATA.SCHEDULER.offline_projects.includes(P), 'precondition: the scheduler lists p offline');
+  const detail = taskDetailOf(harness, task, TAB_PROPS);
+  assert.ok(detail, 'the detail pane never opened on the task');
+
+  const section = moduleLocksSection(detail);
+  assert.ok(section, 'the pane draws no Module locks section');
+  assert.ok(!section.body.matches('.chip-empty'), 'the section read offline_projects itself and drew the em-dash');
+  assert.ok(lockChipsIn(section.body).length > 0, 'the section draws the chips the helper said were known');
 });
