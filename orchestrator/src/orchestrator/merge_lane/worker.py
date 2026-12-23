@@ -175,9 +175,11 @@ from orchestrator.merge_lane.intake_buffers import (
 )
 from orchestrator.merge_lane.known_red import KnownRedBook
 from orchestrator.merge_lane.known_red_arm import (
+    AncestryPrefetch,
     ControlRunner,
     KnownRedHandles,
     known_red_handles,
+    no_prefetch,
 )
 from orchestrator.merge_lane.known_red_arm import (
     known_red_status as known_red_block,
@@ -5194,6 +5196,7 @@ class SpeculativeMergeWorker:
         scan_runner: ScanRunner | None = None,
         known_red_book: KnownRedBook | None = None,
         root_control_run: ControlRunner = run_control,
+        known_red_prefetch: AncestryPrefetch = no_prefetch,
         merge_pool: MergePoolConfig | None = None,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
         timing: LaneTimingBudgets | None = None,
@@ -5224,6 +5227,7 @@ class SpeculativeMergeWorker:
         # The known-red book (task 12435): its detached controls run in the worker's background set.
         self._known_red: KnownRedHandles | None = known_red_handles(
             known_red_book, self._background_tasks, run=root_control_run,
+            prefetch=known_red_prefetch, scanning=lambda: self._scan_queue.scanning,
         )
         self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(

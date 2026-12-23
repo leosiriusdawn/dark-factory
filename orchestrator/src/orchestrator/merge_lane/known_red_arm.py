@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Collection, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -246,19 +246,40 @@ class LogControls:
             await asyncio.to_thread(event_store.emit, EventType.control_run, task_id=task_id, data=data)
 
 
+#: Learns the ancestry of ``(ancestor, descendant)`` pairs before the book is asked them synchronously.
+AncestryPrefetch = Callable[[Iterable[tuple[str, str]]], Awaitable[None]]
+
+
+async def no_prefetch(pairs: Iterable[tuple[str, str]]) -> None:
+    """The prefetch of an Ancestry that answers without one, such as a test's fake."""
+
+
+def never_scanning() -> bool:
+    return False
+
+
 @dataclass(frozen=True)
 class KnownRedHandles:
-    """The book and the worker's control spawner, carried together into a red verify's context."""
+    """The book, the worker's control spawner, the book's ancestry prefetch and whether red batches are scanned."""
 
     book: KnownRedBook
     controls: LogControls
+    prefetch: AncestryPrefetch = no_prefetch
+    scanning: Callable[[], bool] = never_scanning
 
 
 def known_red_handles(
-    book: KnownRedBook | None, background_tasks: set[asyncio.Task[Any]], run: ControlRunner = run_control,
+    book: KnownRedBook | None,
+    background_tasks: set[asyncio.Task[Any]],
+    run: ControlRunner = run_control,
+    *,
+    prefetch: AncestryPrefetch = no_prefetch,
+    scanning: Callable[[], bool] = never_scanning,
 ) -> KnownRedHandles | None:
     """The merge worker's bundle over its *background_tasks*; None without a book."""
-    return None if book is None else KnownRedHandles(book, LogControls(background_tasks, run=run))
+    if book is None:
+        return None
+    return KnownRedHandles(book, LogControls(background_tasks, run=run), prefetch=prefetch, scanning=scanning)
 
 
 def known_red_status(handles: KnownRedHandles | None, now: datetime) -> dict[str, Any] | None:

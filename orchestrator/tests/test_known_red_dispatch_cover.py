@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import threading
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
+from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeRun
 from orchestrator.merge_lane.known_red import ArmSource, KnownRedBook
 from orchestrator.merge_lane.known_red_ancestry import GitAncestry
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles, LogControls
@@ -35,7 +37,8 @@ from orchestrator.merge_lane.post_merge_verify import (
     run_post_merge_verify,
 )
 from orchestrator.merge_lane.root_control import FileCheck
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
+from orchestrator.merge_lane.tested_tree import TestedTree as BuiltTree
+from orchestrator.merge_lane.tested_tree import TreeMember
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_test_schedule.record import ScheduleTree
 from orchestrator.narrow_gate_class import MergeGateResolution
@@ -104,6 +107,14 @@ class _RecordingRemote(FakeRemoteRunner):
         return self.result
 
 
+async def _passing_control(
+    git_ops: Any, config: Any, module_configs: Any, sha: str, checks: Any, *, budget_secs: float,
+) -> TreeRun:
+    """A root control in which every check passed: main does not fail them."""
+    statuses = {check.run_check: CheckStatus.PASS for check in checks}
+    return TreeRun(tree='root', statuses=statuses, confirm={}, failure=None, secs=1.0, problem=None)
+
+
 class _Scene:
     """A real repo with one task branch merged into a fresh merge worktree, and a book in mode on."""
 
@@ -115,6 +126,7 @@ class _Scene:
         self.book = book
         self.results: list[VerifyResult] = []
         self.halts: list[str] = []
+        self.tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def root(self) -> str:
@@ -122,7 +134,11 @@ class _Scene:
         return git(self.git_ops.project_root, 'rev-parse', 'main')
 
     def handles(self) -> KnownRedHandles:
-        return KnownRedHandles(self.book, LogControls(set()))
+        return KnownRedHandles(self.book, LogControls(self.tasks, run=_passing_control))
+
+    async def close(self) -> None:
+        """Await every control the red path started."""
+        await asyncio.gather(*self.tasks, return_exceptions=True)
 
     def tree(self, *, built_on_task: str | None = None) -> ScheduleTree:
         own = TreeMember(request_id=f'req-{TASK_ID}', task_id=TASK_ID, merge_commit=self.merge_sha, tip=None, own=True)
@@ -132,7 +148,7 @@ class _Scene:
             ),
         )
         return ScheduleTree(
-            tree=TestedTree(base_commit=self.root, root_commit=self.root, members=(*built_on, own)),
+            tree=BuiltTree(base_commit=self.root, root_commit=self.root, members=(*built_on, own)),
             in_flight_below=0,
         )
 
@@ -177,9 +193,26 @@ async def _scene(tmp_path: Path, mode: KnownRedMode, *, first_red: str | None = 
     return _Scene(git_ops, req, merged.merge_worktree, merged.merge_commit, book_scene.book)
 
 
+SceneFactory = Callable[..., Awaitable[_Scene]]
+
+
 @pytest_asyncio.fixture
-async def on(tmp_path: Path) -> _Scene:
-    return await _scene(tmp_path, KnownRedMode.ON)
+async def scenes(tmp_path: Path) -> AsyncIterator[SceneFactory]:
+    built: list[_Scene] = []
+
+    async def build(mode: KnownRedMode = KnownRedMode.ON, *, first_red: str | None = None) -> _Scene:
+        scene = await _scene(tmp_path / f'scene-{len(built)}', mode, first_red=first_red)
+        built.append(scene)
+        return scene
+
+    yield build
+    for scene in built:
+        await scene.close()
+
+
+@pytest_asyncio.fixture
+async def on(scenes: SceneFactory) -> _Scene:
+    return await scenes()
 
 
 class TestTheCoverAtDispatch:
@@ -222,17 +255,17 @@ class TestTheCoverAtDispatch:
 
         assert outcome is not None and outcome.status == 'blocked'
 
-    async def test_scenario_34_a_root_older_than_the_first_red_is_not_covered(self, tmp_path: Path) -> None:
-        scene = await _scene(tmp_path, KnownRedMode.ON, first_red=NEWER)
+    async def test_scenario_34_a_root_older_than_the_first_red_is_not_covered(self, scenes: SceneFactory) -> None:
+        scene = await scenes(first_red=NEWER)
 
         outcome = await scene.verify(FakeVerifier(VerifyScript(result=_red(T_ID))))
 
         assert outcome is not None and outcome.status == 'blocked'
 
     @pytest.mark.parametrize('case', ['off', 'log', 'no_handles', 'no_tree'])
-    async def test_no_cover_outside_mode_on_or_without_a_root(self, tmp_path: Path, case: str) -> None:
+    async def test_no_cover_outside_mode_on_or_without_a_root(self, scenes: SceneFactory, case: str) -> None:
         mode = {'off': KnownRedMode.OFF, 'log': KnownRedMode.LOG}.get(case, KnownRedMode.ON)
-        scene = await _scene(tmp_path, mode)
+        scene = await scenes(mode)
         remote = _RecordingRemote(passes().result)
         options: dict[str, Any] = {
             'no_handles': {'known_red': None}, 'no_tree': {'schedule_tree': None},

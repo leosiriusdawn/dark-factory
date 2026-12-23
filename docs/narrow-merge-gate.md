@@ -324,6 +324,11 @@ for a narrow one. Every pass-tail consumer reads that one predicate:
 - **The shadow's warm map** (`on_result`). A narrow land stays map-less, so it
   remains in the population whose cold leg
   (`orchestrator/src/orchestrator/merge_lane/shadow.py`) runs the complete suite.
+- **Amended 2026-12-23 (task 12439).** A pass over a known-red main is not
+  withheld for a red the known-red book owns, and a pass over a known red or a
+  subset pass is never withheld. `verify.py::VerifyResult.ran_a_suite` is what
+  `on_result` and the cross-check read; `is_whole_tree_evidence` now gates only
+  baseline seeding.
 
 ## Trains and queue order
 

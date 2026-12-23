@@ -32,9 +32,12 @@ from orchestrator import chronic_flake
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_recorder import record_merge_flake_suppression
 from orchestrator.git_ops import GitOps
+from orchestrator.known_red_wire import WireCover
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.history_leg import HistoryLegRunner
+from orchestrator.merge_lane.known_red import Cover
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
+from orchestrator.merge_lane.known_red_pass import dispatch_cover, unowned_ids, wire_cover
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.observation import VerdictSink, verdict_facts
 from orchestrator.merge_lane.ports import VerifyPort
@@ -103,8 +106,9 @@ main tip whose cached failing-id baseline is known-red (task 2823, gate-hole
 
 A trivial pass ran NO test suite, so it is no evidence the red cleared; letting
 it CAS-advance main would persist the red. The gate keys on
-``VerifyResult.is_whole_tree_evidence``, so a narrow gate's pass (task 5411) is
-withheld the same way and its reason names the resolution after this prefix. A
+``VerifyResult.partial_evidence_label``, so a narrow gate's pass (task 5411) is
+withheld the same way and its reason names the resolution after this prefix; a
+failing id the known-red book holds open withholds nothing (task 12439). A
 pass of the full merge suite on the merged tree legitimately heals a red main
 and is never blocked.
 It is a CACHE-ONLY peek (:func:`verify.known_failing_ids_on_main`) that
@@ -443,6 +447,7 @@ class _PostMergeVerify:
     known_red: KnownRedHandles | None = None
     gate_decision: NarrowGateDecision | None = None
     schedule: ScheduledDispatch | None = None
+    cover: Cover | None = None
 
     def __post_init__(self) -> None:
         if self.decided_gate is None:
@@ -508,7 +513,8 @@ class _PostMergeVerify:
         return dataclasses.replace(self, gate_decision=decision)
 
     async def _verify(self) -> MergeOutcome | None:
-        return await dataclasses.replace(self, schedule=await self._plan_schedule())._verify_planned()
+        planned = dataclasses.replace(self, schedule=await self._plan_schedule(), cover=await self._plan_cover())
+        return await planned._verify_planned()
 
     async def _plan_schedule(self) -> ScheduledDispatch | None:
         """The schedule's one plan for this call (S5): None in mode off, and for a narrow gate or a history leg."""
@@ -517,6 +523,26 @@ class _PostMergeVerify:
         return await plan_dispatch(
             self.req.config, self.effective_module_configs, self.schedule_tree, now=datetime.now(UTC),
         )
+
+    async def _plan_cover(self) -> Cover | None:
+        """The known-red cover for this call (PRD §6.7, K2): None outside mode on or without a root."""
+        return await dispatch_cover(
+            self.known_red, mode=self.req.config.merge_known_red.mode,
+            root=None if self.schedule_tree is None else self.schedule_tree.tree.root_commit,
+            member_task_ids=self._member_task_ids,
+        )
+
+    @property
+    def _member_task_ids(self) -> frozenset[str]:
+        """Every task in the tested tree: its members when known, else the request and its chain links."""
+        if self.schedule_tree is not None:
+            return frozenset(member.task_id for member in self.schedule_tree.tree.members)
+        members = None if self.dispatch_facts is None else self.dispatch_facts.members
+        return frozenset((self.task_id, *(() if members is None else members.task_ids)))
+
+    @property
+    def _wire_cover(self) -> WireCover | None:
+        return None if self.cover is None else wire_cover(self.cover)
 
     @property
     def _test_selection(self) -> WireSelection | None:
@@ -552,8 +578,8 @@ class _PostMergeVerify:
         await self._record_observations(attempts)
         # Called with the FINAL VerifyResult (after any retry) so the warm
         # per-test results are always the last-observed verify for this commit.
-        # A verdict that is no whole-tree evidence leaves the shadow map-less (INV-5).
-        if self.on_result is not None and verify.is_whole_tree_evidence:
+        # A verdict that ran no suite (narrow or trivial) leaves the shadow map-less (INV-5).
+        if self.on_result is not None and verify.ran_a_suite:
             self.on_result(verify)
         remote = self._cross_check_remote(verify)
         if remote is not None:
@@ -575,9 +601,9 @@ class _PostMergeVerify:
         return await self._pass_outcome(verify)
 
     def _remote_spec(self, spec: MergeVerifySpec) -> MergeVerifySpec:
-        """*spec* with what only a remote reads off it: the schedule's selection and the narrow plan.
+        """*spec* with what only a remote reads off it: the schedule's selection, the narrow plan and the known-red cover.
 
-        The local runners get both by constructor. A narrow plan rides with the registry
+        The local runners get all three by constructor. A narrow plan rides with the registry
         verify.py::run_scoped_verification hands _run_narrow_gate locally (task 14033).
         """
         narrow = _narrow(self.gate_decision)
@@ -589,6 +615,7 @@ class _PostMergeVerify:
             narrow_gate=None if narrow is None else NarrowGateWire.of(
                 narrow, list(self.req.config.module_configs_or_empty.values()),
             ),
+            known_red=self._wire_cover,
         )
 
     async def _task_files(self) -> tuple[str, ...] | None:
@@ -674,6 +701,7 @@ class _PostMergeVerify:
             chain_task_ids=None if members is None else members.task_ids,
             dispatch_reason=dispatch_reason,
             test_selection=self._test_selection,
+            known_red=self._wire_cover,
         )
 
     def _holds_merge_lane_lease(self) -> bool:
@@ -884,14 +912,15 @@ class _PostMergeVerify:
         """The remote whose green the local trust anchor must re-verify before it lands, if any.
 
         A REMOTE dispatch's REAL-suite green, with
-        verify_cross_check_remote_green on.  A verdict that is no whole-tree
-        evidence (a trivial config-only pass, or a narrow gate's) has no full
-        suite to cross-check; it is left to the known-red gate.
+        verify_cross_check_remote_green on; a pass over a known red counts, and
+        the trust anchor subtracts the same cover.  A verdict that ran no suite
+        (a trivial config-only pass, or a narrow gate's) has nothing to
+        cross-check; it is left to the known-red gate.
         """
         if (
             self.runner is not None
             and verify.passed
-            and verify.is_whole_tree_evidence
+            and verify.ran_a_suite
             and self.req.config.verify_cross_check_remote_green
         ):
             return self.runner
@@ -1006,7 +1035,9 @@ class _PostMergeVerify:
             _pass_main_sha = await self.git_ops.get_main_sha()
         except Exception:
             _pass_main_sha = ''
-        _known_red_ids = known_failing_ids_on_main(_pass_main_sha) if _pass_main_sha else frozenset()
+        _known_red_ids = unowned_ids(
+            self.known_red, known_failing_ids_on_main(_pass_main_sha) if _pass_main_sha else frozenset(),
+        )
         if not _known_red_ids:
             return None
         # A distinct WITHHELD warning, not the ordinary main-red-churn line, so
