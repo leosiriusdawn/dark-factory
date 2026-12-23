@@ -236,6 +236,10 @@ _REVIEWED_STAGE_SAFE = {
     'mcp__escalation__merge_request',
     'mcp__escalation__merge_status',
     'mcp__escalation__promote_to_l2',
+    # release_policy_class (task 8477) is claim_policy_class's inverse: it
+    # refuses every identity except the escalation executor, so a recon stage
+    # can only ever be refused; it reads no per-task state.
+    'mcp__escalation__release_policy_class',
     'mcp__escalation__resolve_issue',
     'mcp__escalation__stamp_triage',
 }

@@ -233,7 +233,10 @@ AUTHORITY_BEARING: frozenset[tuple[str, str | None]] = frozenset(
     {('resolve_issue', str(action)) for action in RESOLVE_ACTIONS}
     | {
         (tool, None)
-        for tool in ('promote_to_l2', 'stamp_triage', 'amend_escalation', 'claim_policy_class', 'declare_pin')
+        for tool in (
+            'promote_to_l2', 'stamp_triage', 'amend_escalation', 'claim_policy_class',
+            'release_policy_class', 'declare_pin',
+        )
     }
 )
 
@@ -1141,6 +1144,21 @@ def coordinator_denied(record: Escalation, state: Mapping[str, ClassSwitch], *, 
         return False
     row = policy_row(record.policy_class)
     return row is not None and _switch_of(row, state) == ClassSwitch.LIVE
+
+
+def release_refusal(record: Escalation, *, now: datetime) -> PolicyRefusal | None:
+    """Why the executor may not release the claim on *record*, or ``None``.
+
+    Only a fresh executor claim is releasable. An expired claim is already void
+    for both gates, so there is nothing to release.
+    """
+    if _claim_is_fresh(record, now):
+        return None
+    return PolicyRefusal(
+        RefusalCode.NO_FRESH_CLAIM,
+        f'no executor claim younger than {CLAIM_TTL} to release: '
+        f'claimed_by={record.claimed_by!r}, claimed_at={record.claimed_at!r}',
+    )
 
 
 # The only moves a class switch may make (PRD §5.1): off -> shadow -> live ->

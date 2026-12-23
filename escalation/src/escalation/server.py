@@ -154,6 +154,7 @@ from escalation.pins import classify_pins
 from escalation.policy_gate import (
     cascade_candidates,
     perform_claim,
+    perform_release,
     queue_kind_of,
     read_class_states,
     with_identity_warning,
@@ -1187,6 +1188,7 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'merge_request',
     'merge_status',
     'promote_to_l2',
+    'release_policy_class',
     'resolve_escalation_shas',
     'resolve_issue',
     'stamp_triage',
@@ -3413,7 +3415,8 @@ def create_server(
         *clean* is the executor's report that ``project_root`` has no
         uncommitted changes.  A record on the executor's deny list gets
         ``level_forbidden``.  A claim expires ``authority.CLAIM_TTL`` after
-        ``claimed_at``.  ``stamp_triage`` stays ungated.
+        ``claimed_at``; ``release_policy_class`` drops it sooner.
+        ``stamp_triage`` stays ungated.
 
         A record that is, or whose L2 cascade reaches, a pending cancel-children
         residue record is refused with
@@ -3439,6 +3442,32 @@ def create_server(
         )
         return with_identity_warning(
             answer, caller, tool='claim_policy_class', action=None, level=answer.get('level'),
+        )
+
+    @mcp.tool()
+    def release_policy_class(escalation_id: str) -> dict[str, Any]:
+        """Drop the executor's own fresh policy-class claim on a pending escalation.
+
+        EXECUTOR-ONLY (task 8477): any other identity, header-less ones
+        included, gets ``level_forbidden``.  Clears ``policy_class``,
+        ``claimed_at`` and ``claimed_by`` and returns the full record, which is
+        then claimable again and no longer holds the coordinator off.  Refused
+        with ``release_refused`` / ``policy_refusal: no_fresh_claim`` when the
+        record carries no fresh executor claim.  A claim is never overwritten:
+        release it, then claim again.
+        """
+        caller = _caller_or_refusal()
+        if not isinstance(caller, CallerIdentity):
+            return caller
+        identity = caller.identity
+        answer = _level_forbidden_audit.observe(
+            perform_release(
+                queue, identity=identity, escalation_id=escalation_id, now=datetime.now(UTC),
+            ),
+            tool='release_policy_class', identity=identity, escalation_id=escalation_id,
+        )
+        return with_identity_warning(
+            answer, caller, tool='release_policy_class', action=None, level=answer.get('level'),
         )
 
     @mcp.tool()

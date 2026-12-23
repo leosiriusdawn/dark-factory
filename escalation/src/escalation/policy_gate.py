@@ -9,9 +9,10 @@ the residue verdict of :func:`~escalation.authority.residue_close_blockers` (tas
 12940) and the merge-halt verdict of :func:`~escalation.authority.halt_close_blockers`
 (task 14655) included, each a :class:`SeatClosePolicy` row walked by
 :func:`automated_seat_close_refusal`.
-:func:`perform_claim` is the one function here that writes: it stamps the
-claim through ``EscalationQueue.claim_policy_class``. The rest read the state
-file at most.
+:func:`perform_claim` and :func:`perform_release` are the two functions here
+that write: one stamps the claim through ``EscalationQueue.claim_policy_class``,
+the other clears it through ``EscalationQueue.release_policy_class`` (task 8477).
+The rest read the state file at most.
 
 This module also shapes the identity warning (S2 PRD ε, row 18a):
 :func:`with_identity_warning` adds ``identity_warning`` to a successful
@@ -40,6 +41,7 @@ from escalation.authority import (
     executor_refusal,
     halt_close_blockers,
     identity_required_refusal,
+    release_refusal,
     residue_close_blockers,
 )
 from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, CallerIdentity, Escalation
@@ -329,6 +331,40 @@ def perform_claim(
     result = queue.claim_policy_class(
         escalation_id, policy_class=policy_class, claimed_by=EXECUTOR_IDENTITY, refuse=refuse,
     )
+    if result.refusal is not None:
+        return result.refusal
+    if result.record is None:
+        return {'error': f'Escalation {escalation_id} not found or not pending'}
+    return result.record.to_dict()
+
+
+def perform_release(
+    queue: EscalationQueue,
+    *,
+    identity: str | None,
+    escalation_id: str,
+    now: datetime,
+) -> dict[str, Any]:
+    """Clear the executor's fresh claim on the record, then answer ``release_policy_class``.
+
+    The answer is the released record, or why the release was refused and
+    nothing was written. Only the executor may release, and only a fresh
+    executor claim (:func:`~escalation.authority.release_refusal`).
+    """
+    if identity != EXECUTOR_IDENTITY:
+        return _level_forbidden(f'only {EXECUTOR_IDENTITY} may release a policy-class claim')
+
+    def refuse(record: Escalation) -> dict[str, Any] | None:
+        refusal = release_refusal(record, now=now)
+        if refusal is None:
+            return None
+        return {
+            'error': refusal.detail,
+            'code': 'release_refused',
+            'policy_refusal': str(refusal.code),
+        }
+
+    result = queue.release_policy_class(escalation_id, refuse=refuse)
     if result.refusal is not None:
         return result.refusal
     if result.record is None:
