@@ -1127,8 +1127,9 @@ class TestReadLeaks:
             episode_id='e', file=F, leak_class='SCHEDULE', cause_sha=None, cause_task_id=None, detected_by=None,
             move_seq=None, members_exposed=None,
         )
+        field = 'file'
         with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(row, 'file', G)
+            setattr(row, field, G)
 
     async def test_an_empty_table_is_no_rows(self, repo, git, store):
         await _move(store, git, repo.head(), 'k1')
