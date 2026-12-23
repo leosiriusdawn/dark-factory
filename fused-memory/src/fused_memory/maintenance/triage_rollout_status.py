@@ -56,10 +56,13 @@ PRODUCER_JOURNAL_ADDS: Final = 'journal_adds'
 
 
 class RendererVerdict(StrEnum):
-    """One unit's renderer witness, as the watchdog's mirror of
-    ``orchestrator/src/orchestrator/fleet_heartbeat.py::RendererWitnessVerdict`` reads it.
+    """One unit's renderer verdict, in the vocabulary of
+    ``orchestrator/src/orchestrator/fleet_heartbeat.py::RendererWitnessVerdict``.
 
-    Only CURRENT lets a PROMOTE proceed (:func:`blocked_renderers`).
+    The watchdog sends each unit's raw witness, a version or one of
+    :data:`UNVERSIONED_WITNESSES`, and fused-memory judges a version against
+    ``triage_audit.renderer_version`` (:func:`renderer_verdict_of`). Only
+    CURRENT lets a PROMOTE proceed (:func:`blocked_renderers`).
     """
 
     CURRENT = 'current'
@@ -69,9 +72,30 @@ class RendererVerdict(StrEnum):
     MALFORMED = 'malformed'
 
 
-#: The RENDERERS beat's detail key: ``{unit: renderer verdict}``.
+#: The witnesses that carry no version, so no required version changes them.
+UNVERSIONED_WITNESSES: Final = frozenset({
+    RendererVerdict.ABSENT, RendererVerdict.UNREFRESHED, RendererVerdict.MALFORMED,
+})
+
+#: The RENDERERS beat's detail keys: ``{unit: renderer verdict}``, and the version they were judged against.
 RENDERER_UNITS: Final = 'units'
+RENDERER_REQUIRED: Final = 'required_version'
 RENDERER_CURRENT: Final = RendererVerdict.CURRENT.value
+
+
+def renderer_verdict_of(witness: int | RendererVerdict, required_version: int) -> RendererVerdict:
+    """The verdict on one unit's *witness*: a version at or above *required_version* is CURRENT, below it OUTDATED.
+
+    An unversioned witness passes through unchanged. This is fused-memory's
+    one home of the comparison, the last two branches of
+    ``orchestrator/src/orchestrator/fleet_heartbeat.py::renderer_verdict``. A
+    judged verdict (CURRENT, OUTDATED) is not a witness: ValueError.
+    """
+    if isinstance(witness, RendererVerdict):
+        if witness not in UNVERSIONED_WITNESSES:
+            raise ValueError(f'{witness.value!r} is a verdict, not a witness')
+        return witness
+    return RendererVerdict.OUTDATED if witness < required_version else RendererVerdict.CURRENT
 
 #: How many audit runs and transitions one status reads.
 _RUNS_READ: Final = 8

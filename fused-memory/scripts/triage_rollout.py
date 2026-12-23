@@ -15,8 +15,10 @@ wrote nothing, and 3 when a store could not be read:
   BASELINE epoch from a release never consumed, only when E is the latest epoch
   and STOPPED, and writes its freeze. It never reopens E.
 * ``remediation <report_id> [--limit N]``: the restricted op ids a stop kept.
-* ``watch [--renderer UNIT=VERDICT ...]``: the watchdog's pass. It records the
-  renderer witness and a release's first sighting, raises one alert per
+* ``watch [--renderer UNIT=VERSION|absent|unrefreshed|malformed ...]``: the
+  watchdog's pass. It judges each unit's raw renderer witness against
+  ``triage_audit.renderer_version`` and records the verdicts, records a
+  release's first sighting, raises one alert per
   incident of each alert-class finding and attempts delivery once. It never
   transitions an epoch or touches an override.
 
@@ -39,6 +41,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import re
 import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -57,11 +60,13 @@ from fused_memory.maintenance.triage_audit_ledger import (
     ledger_path,
 )
 from fused_memory.maintenance.triage_rollout_status import (
+    RENDERER_REQUIRED,
     RENDERER_UNITS,
     STATUS_VERSION,
     STORE_AUDIT,
     STORE_CONTROL,
     STORE_EVIDENCE,
+    UNVERSIONED_WITNESSES,
     Finding,
     RendererVerdict,
     RolloutStatus,
@@ -69,6 +74,7 @@ from fused_memory.maintenance.triage_rollout_status import (
     WatchFinding,
     audit_due,
     read_status,
+    renderer_verdict_of,
     watch_findings,
 )
 from fused_memory.server.triage_alerts import (
@@ -419,10 +425,12 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
     # A control store that cannot answer is reported by the status below, never raised.
     with contextlib.suppress(TriageControlUnavailable):
         await _note_release(deps, now)
+    required = deps.config.triage_audit.renderer_version
     if args.renderer:
+        units = {unit: renderer_verdict_of(witness, required) for unit, witness in args.renderer}
         with contextlib.suppress(TriageControlUnavailable):
             await deps.control.beat(
-                Pulse.RENDERERS, at=now, detail={RENDERER_UNITS: {unit: verdict for unit, verdict in args.renderer}},
+                Pulse.RENDERERS, at=now, detail={RENDERER_UNITS: units, RENDERER_REQUIRED: required},
             )
     reading = await deps.status(now)
     raised = _Raised()
@@ -445,6 +453,7 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
         'findings': [finding.as_record() for finding in watch_findings(reading)],
         'audit_due': audit_due(reading),
         'audit_deadline_seconds': reading.audit_deadline_seconds,
+        'required_renderer_version': required,
         'unavailable': list(reading.unavailable),
         'alerts': {'enqueued': raised.enqueued, 'resolved': raised.resolved},
         'delivery': dataclasses.asdict(delivery),
@@ -476,17 +485,30 @@ def _page_limit(text: str) -> int:
     return limit
 
 
-def _renderer(text: str) -> tuple[str, RendererVerdict]:
-    """``UNIT=VERDICT`` as a unit name and its verdict; the unit must be an id, never text."""
+_VERSION = re.compile(r'[0-9]+')
+
+
+def _witness(value: str) -> int | RendererVerdict:
+    """A renderer version (an integer >= 0) or an unversioned witness; a judged verdict is refused with ValueError."""
+    if _VERSION.fullmatch(value):
+        return int(value)
+    witness = RendererVerdict(value)
+    if witness not in UNVERSIONED_WITNESSES:
+        raise ValueError(f'{value!r} is a verdict; watch judges the version itself')
+    return witness
+
+
+def _renderer(text: str) -> tuple[str, int | RendererVerdict]:
+    """``UNIT=VERSION|absent|unrefreshed|malformed`` as a unit name and its raw witness; the unit must be an id, never text."""
     unit, sep, value = text.partition('=')
     if not sep or not unit:
-        raise argparse.ArgumentTypeError(f'expected UNIT=VERDICT, got {text!r}')
+        raise argparse.ArgumentTypeError(f'expected UNIT=VERSION|absent|unrefreshed|malformed, got {text!r}')
     try:
-        verdict = RendererVerdict(value)
-        require_text_free({unit: verdict})
+        witness = _witness(value)
+        require_text_free({unit: witness})
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None
-    return unit, verdict
+    return unit, witness
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -511,7 +533,8 @@ def build_parser() -> argparse.ArgumentParser:
     remediating.add_argument('report_id')
     remediating.add_argument('--limit', type=_page_limit, default=REMEDIATION_PAGE)
     command('watch', "the watchdog's pass").add_argument(
-        '--renderer', type=_renderer, action='append', default=[], metavar='UNIT=VERDICT',
+        '--renderer', type=_renderer, action='append', default=[],
+        metavar='UNIT=VERSION|absent|unrefreshed|malformed',
     )
     return parser
 

@@ -1,11 +1,14 @@
 """The orchestrator watchdog's write-triage rollout tier and its --report row (PRD write-triage-shadow η).
 
 triage_watchdog_pass() runs on the watchdog's timer path, LAST, behind a clock
-of its own. It reads each fleet heartbeat's renderer witness with a stdlib
-mirror of orchestrator/src/orchestrator/fleet_heartbeat.py::renderer_verdict,
-hands the verdicts to ``scripts/fused-memory-triage.sh watch`` (a bounded
-subprocess), logs every finding it prints, and, when that status says the
-audit is due, registers the bounded fm-triage-audit.service transient unit.
+of its own. It reads each fleet heartbeat's raw renderer witness with a stdlib
+mirror of orchestrator/src/orchestrator/fleet_heartbeat.py::renderer_verdict
+minus the version comparison, hands the witnesses to
+``scripts/fused-memory-triage.sh watch`` (a bounded subprocess), logs every
+finding it prints, and, when that status says the audit is due, registers the
+bounded fm-triage-audit.service transient unit. The verdict is fused-memory's:
+``watch`` judges each version against ``triage_audit.renderer_version``, the
+one copy of the required version.
 It never restarts, resets or stamps a deploy clock, so it cannot influence a
 restart decision. Operations: ``OPERATIONS.md`` §"Write-triage rollout
 controller (PRD write-triage-shadow η)".
@@ -69,13 +72,9 @@ AUDIT_UNIT = "fm-triage-audit.service"
 AUDIT_RUNTIME_MARGIN_SECS = 300
 REGISTRATION_TIMEOUT_SECS = 10
 
-# The renderer the witness must show, and its version: orchestrator.agents.related_notes's
-# RELATED_NOTES_KEY at fused-memory's triage_audit.renderer_version (pinned by the tests).
+# The renderer the witness must show: orchestrator.agents.related_notes's RELATED_NOTES_KEY
+# (pinned by the tests). Its required version is fused-memory's triage_audit.renderer_version.
 RELATED_NOTES_RENDERER = "related_notes"
-try:
-    REQUIRED_RENDERER_VERSION = int(os.environ["ORCH_TRIAGE_RENDERER_VERSION"])
-except (KeyError, ValueError):
-    REQUIRED_RENDERER_VERSION = 1
 RENDERER_WITNESS_FIELD = "renderer_witness"
 # A heartbeat not rewritten within this is UNREFRESHED, which holds promotion:
 # a stale file of a decommissioned unit holds it until the file is removed.
@@ -90,38 +89,40 @@ _DRAIN_SUFFIX = ".drain.json"
 _IN_FLIGHT_STATES = frozenset({"active", "activating", "deactivating", "reloading"})
 
 
-class RendererVerdict(enum.StrEnum):
-    """The stdlib mirror of orchestrator.fleet_heartbeat.RendererWitnessVerdict; only CURRENT lets promotion proceed."""
+class UnversionedWitness(enum.StrEnum):
+    """A witness that carries no version: fused-memory's UNVERSIONED_WITNESSES, by value (pinned by the tests)."""
 
-    CURRENT = "current"
     ABSENT = "absent"
-    OUTDATED = "outdated"
     UNREFRESHED = "unrefreshed"
     MALFORMED = "malformed"
 
 
-def renderer_verdict(
-    payload: Mapping[str, Any], *, renderer: str, required_version: int, refreshed_after: float,
-) -> RendererVerdict:
-    """The producer's rule, mirrored: whether *payload*, written at or after *refreshed_after*, runs *renderer*."""
+def renderer_witness(
+    payload: Mapping[str, Any], *, renderer: str, refreshed_after: float,
+) -> int | UnversionedWitness:
+    """The version of *renderer* that *payload*, written at or after *refreshed_after*, names, or why it names none.
+
+    The producer's rule minus its version comparison, which is fused-memory's.
+    A negative version, which ``watch`` refuses at its boundary, is MALFORMED
+    here (the producer calls it OUTDATED): either blocks promotion, and the
+    watch still runs for every other unit.
+    """
     ts_epoch = payload.get("ts_epoch")
     if isinstance(ts_epoch, bool) or not isinstance(ts_epoch, int | float):
-        return RendererVerdict.MALFORMED
+        return UnversionedWitness.MALFORMED
     if ts_epoch < refreshed_after:
-        return RendererVerdict.UNREFRESHED
+        return UnversionedWitness.UNREFRESHED
     witness = payload.get(RENDERER_WITNESS_FIELD)
     if witness is None:
-        return RendererVerdict.ABSENT
+        return UnversionedWitness.ABSENT
     if not isinstance(witness, Mapping):
-        return RendererVerdict.MALFORMED
+        return UnversionedWitness.MALFORMED
     if renderer not in witness:
-        return RendererVerdict.ABSENT
+        return UnversionedWitness.ABSENT
     version = witness[renderer]
-    if isinstance(version, bool) or not isinstance(version, int):
-        return RendererVerdict.MALFORMED
-    if version < required_version:
-        return RendererVerdict.OUTDATED
-    return RendererVerdict.CURRENT
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        return UnversionedWitness.MALFORMED
+    return version
 
 
 def triage_watch_clock_path(repo_dir: str) -> str:
@@ -129,15 +130,15 @@ def triage_watch_clock_path(repo_dir: str) -> str:
     return os.environ.get("ORCH_TRIAGE_WATCH_CLOCK", os.path.join(repo_dir, TRIAGE_WATCH_CLOCK_RELPATH))
 
 
-def fleet_renderer_verdicts(fleet_dir: Path, now: float, log: LogSink) -> dict[str, RendererVerdict] | None:
-    """Each fleet unit's renderer verdict, by unit; None when a unit's name cannot be handed to ``watch``.
+def fleet_renderer_witnesses(fleet_dir: Path, now: float, log: LogSink) -> dict[str, int | UnversionedWitness] | None:
+    """Each fleet unit's raw renderer witness, by unit; None when a unit's name cannot be handed to ``watch``.
 
     None fails closed: no witness is sent, so the stored one goes stale and
     holds promotion. An unreadable heartbeat is MALFORMED.
     """
-    verdicts: dict[str, RendererVerdict] = {}
+    witnesses: dict[str, int | UnversionedWitness] = {}
     if not fleet_dir.is_dir():
-        return verdicts
+        return witnesses
     for path in sorted(fleet_dir.glob("*.json")):
         if path.name.endswith(_DRAIN_SUFFIX):
             continue
@@ -150,13 +151,12 @@ def fleet_renderer_verdicts(fleet_dir: Path, now: float, log: LogSink) -> dict[s
         except (OSError, ValueError):
             payload = None
         if not isinstance(payload, dict):
-            verdicts[unit] = RendererVerdict.MALFORMED
+            witnesses[unit] = UnversionedWitness.MALFORMED
             continue
-        verdicts[unit] = renderer_verdict(
-            payload, renderer=RELATED_NOTES_RENDERER, required_version=REQUIRED_RENDERER_VERSION,
-            refreshed_after=now - FLEET_HEARTBEAT_MAX_AGE_SECS,
+        witnesses[unit] = renderer_witness(
+            payload, renderer=RELATED_NOTES_RENDERER, refreshed_after=now - FLEET_HEARTBEAT_MAX_AGE_SECS,
         )
-    return verdicts
+    return witnesses
 
 
 def _launcher_env(repo_dir: str, uv_bin: str) -> dict[str, str]:
@@ -221,15 +221,15 @@ def register_audit_unit(repo_dir: str, log: LogSink, *, uv_bin: str, deadline_se
 
 
 def _watch(repo_dir: str, log: LogSink, uv_bin: str) -> dict[str, Any] | None:
-    """Run the launcher's ``watch`` with the fleet's renderer verdicts; its JSON record, or None after one log line."""
+    """Run the launcher's ``watch`` with the fleet's renderer witnesses; its JSON record, or None after one log line."""
     launcher = os.path.join(repo_dir, TRIAGE_LAUNCHER_RELPATH)
     if not os.access(launcher, os.X_OK):
         log(f"write-triage watch: launcher {TRIAGE_LAUNCHER_RELPATH} is missing or not executable under {repo_dir}")
         return None
-    verdicts = fleet_renderer_verdicts(resolve_fleet_dir(), time.time(), log)
+    witnesses = fleet_renderer_witnesses(resolve_fleet_dir(), time.time(), log)
     argv = [launcher, "watch"]
-    for unit, verdict in sorted((verdicts or {}).items()):
-        argv += ["--renderer", f"{unit}={verdict.value}"]
+    for unit, witness in sorted((witnesses or {}).items()):
+        argv += ["--renderer", f"{unit}={witness if isinstance(witness, int) else witness.value}"]
     try:
         result = subprocess.run(
             argv, capture_output=True, text=True, check=False, timeout=TRIAGE_WATCH_TIMEOUT_SECS,
