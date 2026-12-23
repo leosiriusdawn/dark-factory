@@ -107,6 +107,7 @@ from fused_memory.services.write_journal import WriteJournal
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'ACLOSE_BUDGET_SECONDS',
     'AUTHORITY_PHASES',
     'OverrideGrant',
     'OverrideRefusal',
@@ -121,6 +122,10 @@ AUTHORITY_PHASES: Final = frozenset({Phase.CANARY, Phase.FULL})
 TARGET_EVIDENCE: Final = 'write_triage'
 TARGET_AUDIT: Final = 'write_triage_audit'
 TARGET_CONTROL: Final = 'write_triage_control'
+#: The bound of :meth:`TriageController.aclose`. run_server awaits it before the
+#: force-exit watchdog is armed, so tests/test_server_shutdown.py counts it in
+#: the shutdown budget under systemd's TimeoutStopSec.
+ACLOSE_BUDGET_SECONDS: Final = 3.0
 
 _UNAVAILABLE = (TriageStoreUnavailable, TriageControlUnavailable)
 
@@ -590,11 +595,21 @@ class TriageController:
     async def aclose(self) -> None:
         """Cancel and join the worker and any evaluation, close the observer, then the stores; a second close is a no-op.
 
-        The observer closes before the stores, so the writes it still owns are recorded.
+        The observer closes before the stores, so the writes it still owns are
+        recorded. The whole close is bounded by :data:`ACLOSE_BUDGET_SECONDS`;
+        a close that overruns it is logged and abandoned, as the process is
+        exiting.
         """
         if self._closed:
             return
         self._closed = True
+        try:
+            async with asyncio.timeout(ACLOSE_BUDGET_SECONDS):
+                await self._close()
+        except TimeoutError:
+            logger.warning('triage controller: close cut by its %.0f s budget', ACLOSE_BUDGET_SECONDS)
+
+    async def _close(self) -> None:
         tasks = [task for task in (self._worker, self._evaluation) if task is not None]
         self._worker = self._evaluation = None
         for task in tasks:
