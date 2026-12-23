@@ -18,7 +18,8 @@ the detector means any future silent transcript-loss regression is caught in
 
 Natural home: ``scripts/legibility/`` alongside ``check_trickle_liveness.sh``
 / ``inventory.py`` / ``nightly.py``, whose conventions this module mirrors —
-a ``__main__`` sys.path self-bootstrap, dependency-injection seams, and a
+a direct-run bind of ``scripts/`` and then of this checkout through
+``_checkout``, dependency-injection seams, and a
 ``main() -> exit-code`` CLI a systemd/watcher probe can surface.
 
 Registry enumeration composes existing public ``session_records`` helpers
@@ -38,22 +39,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-# Self-bootstrap for standalone `python scripts/legibility/check_transcript_persistence.py`
-# runs (and any systemd ExecStart invoking this file directly) -- must run
-# BEFORE the orchestrator/legibility imports below, since a direct script
-# invocation puts only scripts/legibility/ (not scripts/ or orchestrator/src)
-# on sys.path. Skipped under pytest/normal package import: __name__ is
-# 'legibility.check_transcript_persistence', and the repo-root conftest
-# already provides orchestrator/src. Mirrors nightly.py's identical guard,
-# extended to also add orchestrator/src for `from orchestrator import ...`.
-if __name__ == '__main__':
-    _HERE = Path(__file__).resolve()
-    sys.path.insert(0, str(_HERE.parent.parent))  # scripts/
-    sys.path.insert(0, str(_HERE.parents[2] / 'orchestrator' / 'src'))  # <repo>/orchestrator/src
-
-from legibility import alarm, config, detectors, inventory  # noqa: E402  # debt: task 6760
-
-from orchestrator import session_reaper, session_records
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from legibility import alarm, config, detectors, inventory
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
 logger = logging.getLogger('legibility.check_transcript_persistence')
 
@@ -289,7 +279,7 @@ def find_matching_transcript(
     """Find the transcript file under *projects_root* that belongs to *record*, or None.
 
     The expected dir is ``projects_root/<encoded-cwd>`` (via
-    ``inventory.encode_cwd`` — the same lossy ``/``/``.``/``_`` -> ``-``
+    ``shared.session.records.encode_cwd`` — the same lossy ``/``/``.``/``_`` -> ``-``
     encoding Claude Code itself uses). Missing dir -> ``None``.
 
     THIS IS THE ONE CONSUMER THAT USES ``encode_cwd`` AS A DIRECT LOOKUP KEY.
@@ -321,7 +311,7 @@ def find_matching_transcript(
       - WEAK (unbound, prompt too short/empty): :func:`_match_mtime_window`,
         never reached for a usable prompt.
     """
-    session_dir = Path(projects_root) / inventory.encode_cwd(record.cwd)
+    session_dir = Path(projects_root) / session_records.encode_cwd(record.cwd)
     bound_ids = _bound_session_ids(record)
     if bound_ids:
         return _bound_transcript(session_dir, bound_ids)
@@ -483,7 +473,7 @@ def find_missing_transcripts(
                 prompt_prefix=record.prompt.strip()[:PREFIX_LEN],
                 start_ts=record.start_ts,
                 exit_code=record.exit_code,
-                expected_dir=projects_root / inventory.encode_cwd(record.cwd),
+                expected_dir=projects_root / session_records.encode_cwd(record.cwd),
                 claude_session_id=record.claude_session_id,
                 claude_launch_session_id=record.claude_launch_session_id,
             )

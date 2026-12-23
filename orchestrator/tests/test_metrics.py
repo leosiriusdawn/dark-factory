@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from shared.cli_result import AgentResult
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
 
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
 from orchestrator.config import ModelsConfig
@@ -692,15 +693,18 @@ class TestBlendComposite:
 
 _SEATED_SONNET = ModelsConfig(implementer='sonnet', judge='sonnet')
 _CAPACITY_EXHAUSTED = 'config:model-capacity-exhausted'
+_SONNET_CAPACITY_EXHAUSTED = RouteRejection(
+    RejectionLayer.CONFIG, RejectionReason.CAPACITY_EXHAUSTED, 'sonnet',
+)
 
 
 def _dispatched(
     role: str, model: str, source_layer: str, rule_id: str | None, served: str | None,
-    *, rejected: tuple[str, ...] = (),
+    *, rejections: tuple[RouteRejection, ...] = (),
 ) -> DispatchedRoute:
     decision = RoutingDecision(
         model=model, effort='high', budget_usd=5.0, max_turns=80,
-        source_layer=source_layer, rule_id=rule_id, rejected=rejected,
+        source_layer=source_layer, rule_id=rule_id, rejections=rejections,
     )
     return DispatchedRoute(role, decision, served)
 
@@ -745,7 +749,10 @@ class TestDispatchedModels:
 
     def test_a_decision_rejection_persists_as_a_list(self):
         routes = [
-            _dispatched('implementer', 'opus', 'role_default', None, None, rejected=(_CAPACITY_EXHAUSTED,)),
+            _dispatched(
+                'implementer', 'opus', 'role_default', None, None,
+                rejections=(_SONNET_CAPACITY_EXHAUSTED,),
+            ),
         ]
 
         [record] = dispatched_models(routes, _SEATED_SONNET)['implementer']

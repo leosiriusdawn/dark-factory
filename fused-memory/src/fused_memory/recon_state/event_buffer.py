@@ -872,9 +872,9 @@ class EventBuffer:
         runs, so it is provably safe to fold into a *specific* run's recovery
         without reintroducing the concurrent-run clobber the run scoping was
         added to prevent (task 2711 amendment, reviewer finding).
-        Callers that need the exact-match-only contract (e.g. one caller's
-        ``mark_drained_run_id`` attribution racing another's) must keep the
-        default ``False``.
+        Callers that need the exact-match-only contract (a live run's own
+        cancellation or failure restore, which must leave every other run's
+        rows drained) must keep the default ``False``.
 
         A restored row loses both drain stamps, so a stamp only ever names the
         drain a row is currently in (task 9655).
@@ -916,34 +916,6 @@ class EventBuffer:
             )
             for row in rows
         ]
-
-    async def mark_drained_run_id(
-        self, project_id: str, event_ids: list[str], run_id: str,
-    ) -> int:
-        """Attribute already-drained rows to the run about to process them.
-
-        ``run_full_cycle``'s attribution for caller-supplied ``events``, so a
-        later run-scoped ``restore_drained`` can restore exactly that run's
-        events (task 2711 / E7). BacklogIterator already stamps each chunk's
-        run_id at ``drain_by_ids`` (task 6453), which makes this an idempotent
-        re-stamp on that path.
-
-        Only rows currently ``status = 'drained'`` are touched; ids that don't
-        exist, aren't currently drained, or are empty are silently ignored (no
-        error). Returns the number of rows updated.
-        """
-        if not event_ids:
-            return 0
-        placeholders = ','.join('?' for _ in event_ids)
-        async with self._require_access().write() as db:
-            cursor = await db.execute(
-                f"""UPDATE event_buffer SET drained_by_run_id = ?
-                    WHERE project_id = ? AND status = 'drained'
-                      AND id IN ({placeholders})""",
-                [run_id, project_id, *event_ids],
-            )
-            rowcount = cursor.rowcount
-        return rowcount
 
     async def mark_project_dead_letter(self, project_id: str) -> int:
         """Flip all 'buffered' rows for project_id to 'dead_letter'. Returns row count.

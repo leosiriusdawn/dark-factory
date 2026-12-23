@@ -22,9 +22,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from shared.cli_invoke import CliRunner, no_mcp_servers_config, run_cli_subprocess
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import invoke_agent
 
-from .chatgpt_login import chatgpt_login_runner, init_empty_repo
 from .elo import (
     MAX_UNMEASURED_PER_PAIR,
     PAIRWISE_RESULT,
@@ -34,6 +34,7 @@ from .elo import (
     next_matchup,
     record_match,
 )
+from .empty_repo import init_empty_repo
 from .measurement import (
     MeasurementStage,
     Scored,
@@ -289,7 +290,7 @@ class CodexJudge:
         self._timeout_seconds = timeout_seconds
         self._invoke = invoke
         self._usage_gate = usage_gate
-        self._runner = chatgpt_login_runner(cli_runner)
+        self._runner = cli_runner
 
     async def answer(
         self, prompt: str, system_prompt: str, *, label: str,
@@ -319,6 +320,7 @@ class CodexJudge:
                 timeout_seconds=self._timeout_seconds,
                 allowed_tools=list(CODEX_JUDGE_TOOLS),
                 runner=self._runner,
+                codex_auth=CodexAuth.CHATGPT_LOGIN,
             )
 
 
@@ -669,6 +671,8 @@ async def judge_plan_quality(
     reference_diff: str,
     task: dict,
     rubric: dict[str, Any] = PLAN_QUALITY_RUBRIC,
+    *,
+    usage_gate: UsageGate | None = None,
 ) -> Scored[PlanQualityVerdict] | Unmeasured:
     """LLM plan judge: score a produced *plan* against the real landed diff.
 
@@ -678,7 +682,9 @@ async def judge_plan_quality(
     (stage ``judge``) when the judge's call was refused or its answer was
     unparseable, null or non-finite; a finite out-of-range answer is clamped
     with a WARNING. ``cost_usd`` is the judge invocation's own spend on every
-    path that reached it. Rationale: docs/plan-scoring-and-judge.md.
+    path that reached it. A handed *usage_gate* gives the judge account
+    failover; a cap is waited out either way (:func:`measured_call`'s
+    contract). Rationale: docs/plan-scoring-and-judge.md.
     """
     # Name WHICH cell to go look at, whichever key the caller populated.
     cell = task.get('id') or task.get('name') or 'unknown'
@@ -709,6 +715,7 @@ async def judge_plan_quality(
         functools.partial(_parse_plan_verdict, cell=cell),
         stage=MeasurementStage.JUDGE,
         backend='claude',
+        usage_gate=usage_gate,
         label=f'Plan judge for {cell}',
         prompt=_plan_judge_prompt(plan, reference_diff, task, rubric),
         system_prompt=(

@@ -1,11 +1,24 @@
 """Models for the sleep mode reconciliation system."""
 
+import traceback as _traceback
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Final
+from types import MappingProxyType
+from typing import Annotated, Final, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    field_validator,
+    model_validator,
+)
+
+from fused_memory.utils.sqlite_classification import sqlite_classification
 
 
 class EventType(StrEnum):
@@ -176,6 +189,68 @@ class RunStatus(StrEnum):
     circuit_breaker = 'circuit_breaker'
 
 
+RUN_ERROR_KEY: Final = '_error'
+"""The ``runs.stage_reports`` key ``ReconciliationRun.error`` is stored under,
+flat beside the reports stored under their StageId values."""
+
+_RESERVED_STORED_KEYS: Final = frozenset({RUN_ERROR_KEY, *(stage.value for stage in StageId)})
+
+
+def _read_only(mapping: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(dict(mapping))
+
+
+_ReadOnlyMap = Annotated[Mapping[str, object], AfterValidator(_read_only), PlainSerializer(dict)]
+"""A mapping field held as a read-only copy of its input, and dumped as a dict."""
+
+
+class RunError(BaseModel):
+    """Why a reconciliation run ended without completing: the record the arm
+    that ended it wrote. ``fused_memory/recon_state/journal.py::_row_to_run``
+    decodes it from, and the journal encodes it back to, the stored
+    :data:`RUN_ERROR_KEY` entry."""
+
+    model_config = ConfigDict(frozen=True)
+
+    error_type: str
+    error_message: str
+    failed_stage: StageId | None
+    traceback: str = ''
+    deferred: bool = False
+    """True when the run stood down for a usage cap rather than failing."""
+    sqlite: _ReadOnlyMap = Field(default_factory=dict, validate_default=True)
+    """``utils/sqlite_classification.py::sqlite_classification``'s keys
+    verbatim; empty for an error recorded without an exception."""
+    diagnostics: _ReadOnlyMap = Field(default_factory=dict, validate_default=True)
+    """Every other key recorded beside the error, for operators; no reader
+    branches on it. Read-only: :meth:`with_diagnostic` is the one way to add a
+    key."""
+
+    @classmethod
+    def from_exception(
+        cls,
+        exc: BaseException,
+        *,
+        failed_stage: StageId | None,
+        message: str | None = None,
+        deferred: bool = False,
+    ) -> Self:
+        """The record of a run *exc* ended while *failed_stage* was running;
+        *message* replaces ``str(exc)`` as the error text."""
+        return cls(
+            error_type=type(exc).__name__,
+            error_message=str(exc) if message is None else message,
+            failed_stage=failed_stage,
+            traceback=''.join(_traceback.format_exception(exc)),
+            deferred=deferred,
+            sqlite=dict(sqlite_classification(exc)),
+        )
+
+    def with_diagnostic(self, key: str, value: object) -> Self:
+        """A new record: this one with *key* set to *value* in its diagnostics."""
+        return self.model_validate({**dict(self), 'diagnostics': {**self.diagnostics, key: value}})
+
+
 class ReconciliationRun(BaseModel):
     """Metadata for a reconciliation run."""
 
@@ -186,7 +261,13 @@ class ReconciliationRun(BaseModel):
     started_at: datetime
     completed_at: datetime | None = None
     events_processed: int = 0
-    stage_reports: dict[str, StageReport | dict] = Field(default_factory=dict)
+    stage_reports: dict[StageId, StageReport] = Field(default_factory=dict)
+    error: RunError | None = None
+    legacy_meta: Mapping[str, object] = Field(default_factory=dict)
+    """Every stored stage-reports key that is neither a StageId value nor
+    :data:`RUN_ERROR_KEY`, verbatim (``_resume`` and the like); the journal
+    writes them back unchanged. :meth:`check_legacy_meta_keys` holds it to
+    those keys."""
     status: RunStatus = RunStatus.running
     triggered_by: str | None = None  # parent run_id for remediation runs
     instance_id: str | None = None  # EventBuffer.instance_id of the harness that started the run
@@ -201,6 +282,26 @@ class ReconciliationRun(BaseModel):
     @classmethod
     def normalize_project_id(cls, v):
         return _normalize_project_id(v)
+
+    def check_legacy_meta_keys(self) -> None:
+        """Raise ``ValueError`` for a ``legacy_meta`` key that is a StageId value
+        or :data:`RUN_ERROR_KEY`, naming the run and every such key.
+
+        The journal stores ``legacy_meta`` flat beside the stage reports and the
+        error, so such a key would overwrite one of them and leave a row its
+        decoder refuses. Runs at construction; the journal's encoder calls it
+        again before each write, since a field assignment is not validated."""
+        reserved = sorted(key for key in self.legacy_meta if key in _RESERVED_STORED_KEYS)
+        if reserved:
+            raise ValueError(
+                f'run {self.id}: legacy_meta keys {reserved} are reserved for the '
+                f'stage reports and the run error'
+            )
+
+    @model_validator(mode='after')
+    def _legacy_meta_keys_are_unreserved(self) -> Self:
+        self.check_legacy_meta_keys()
+        return self
 
 
 class MemoryHints(BaseModel):

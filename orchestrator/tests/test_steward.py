@@ -11,17 +11,18 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
+from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
-from escalation import archive
 from escalation.queue import EscalationQueue
+from shared import escalation_layout
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 from shared.cli_invoke import AgentResult
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import AccountLease, InvokeSlot
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.steward_digest import EarlierAttempts
 from orchestrator.event_store import EventType
 from orchestrator.steward import (
@@ -324,7 +325,7 @@ class TestStewardResumeDeliversContinuationPrompt:
 @pytest.mark.asyncio
 class TestStewardInvokeWithCapRetryWiring:
     """_invoke_with_session must delegate the main session to the shared
-    ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``rebuild_prompt``
+    ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``build_prompt``
     and ``max_cap_retries`` hooks and doing ONLY session-id bookkeeping itself.
 
     These tests patch ``invoke_with_cap_retry`` directly so the wiring contract
@@ -375,8 +376,8 @@ class TestStewardInvokeWithCapRetryWiring:
         assert kwargs['max_cap_retries'] == _MAX_CAP_RETRIES
         assert kwargs['backend'] == mock_config.backends.steward
         assert kwargs['config_dir'] == steward._config_dir
-        assert callable(kwargs['rebuild_prompt'])
-        assert asyncio.iscoroutinefunction(kwargs['rebuild_prompt'])
+        assert callable(kwargs['build_prompt'])
+        assert asyncio.iscoroutinefunction(kwargs['build_prompt'])
         assert kwargs['prompt'] == 'handle this escalation'
         assert kwargs['system_prompt'] == STEWARD.system_prompt
         assert kwargs['cwd'] == worktree
@@ -430,10 +431,10 @@ class TestStewardInvokeWithCapRetryWiring:
 
         assert steward._session_id == 'sess-x'
 
-    async def test_rebuild_prompt_hook_regathers_pending_and_rebuilds_initial(
+    async def test_build_prompt_hook_regathers_pending_and_rebuilds_initial(
         self, steward, worktree, mock_mcp, mock_briefing,
     ):
-        """The rebuild_prompt closure re-reads the live record, re-queries pending
+        """The build_prompt closure re-reads the live record, re-queries pending
         escalations and calls build_steward_initial_prompt with both."""
         live = _make_escalation(detail='as filed')
         esc = dataclasses.replace(live, detail='handled copy', summary='handled summary')
@@ -454,8 +455,8 @@ class TestStewardInvokeWithCapRetryWiring:
                 escalation=esc,
             )
 
-        rebuild_prompt = mock_iwcr.call_args.kwargs['rebuild_prompt']
-        result = await rebuild_prompt()
+        build_prompt = mock_iwcr.call_args.kwargs['build_prompt']
+        result = await build_prompt()
 
         steward.escalation_queue.get.assert_called_with(esc.id)
         steward.escalation_queue.get_by_task.assert_called_with(
@@ -588,7 +589,7 @@ class TestStewardWedgeGuardInheritance:
         second_call = mock_invoke.call_args_list[1]
         assert 'resume_session_id' not in second_call.kwargs
         # The fresh retry must rebuild full context via the steward's
-        # rebuild_prompt closure — NOT reuse the stale continuation prompt
+        # build_prompt closure — NOT reuse the stale continuation prompt
         # ('handle this escalation') that is only valid inside the wedged
         # session (reviewer_comprehensive: robustness_context_loss).
         assert second_call.kwargs.get('prompt') == 'REBUILT-INITIAL'
@@ -855,7 +856,7 @@ class TestStewardCapHitBackoff:
             await steward._handle_escalation(esc)
 
             # Called twice: once in _handle_escalation (initial prompt, _session_id=None)
-            # and once in the rebuild_prompt hook (cap hit rebuild, no session to resume)
+            # and once in the build_prompt hook (cap hit rebuild, no session to resume)
             assert mock_briefing.build_steward_initial_prompt.call_count == 2
             # Second invoke call should NOT have resume_session_id
             second_call = mock_invoke.call_args_list[1]
@@ -2932,7 +2933,7 @@ class TestPatchResolutionMetadataDefect2:
         assert not (queue.queue_dir / 'esc-42-7.json').exists(), (
             'queue root must be empty after resolve() archives the file'
         )
-        archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(archive_files) == 1, 'exactly one archive copy must exist after resolve()'
         archived_data = json.loads(archive_files[0].read_text())
         assert archived_data['resolved_by'] is None, (
@@ -2949,7 +2950,7 @@ class TestPatchResolutionMetadataDefect2:
             'into the queue root (should have updated the archive copy in place)'
         )
         # Post-condition (b): archive still has exactly one copy (no duplication).
-        post_archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        post_archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(post_archive_files) == 1, 'archive must still have exactly one copy'
         # Post-condition (c): archive copy carries the patched fields.
         patched = json.loads(post_archive_files[0].read_text())
@@ -3603,9 +3604,13 @@ class TestStewardDispatchArgv:
                 escalation=_make_escalation(),
             )
 
-        argv = claude_argv(mock_iwcr.call_args.kwargs)
+        argv = await invoke_agent_argv(mock_iwcr.call_args.kwargs)
         assert_uncalled_builtins_denied(argv, 'steward')
         assert ('--strict-mcp-config' in argv) is strict
+        # Its tool surface (task 14137): curation tools hidden, its own levers kept.
+        denied = flag_values(argv, '--disallowed-tools')
+        assert 'mcp__fused-memory__delete_memory' in denied
+        assert 'mcp__escalation__resolve_issue' not in denied
 
 
 @pytest.mark.asyncio
@@ -3628,6 +3633,26 @@ async def test_steward_session_forwards_the_claude_md_switch(make_steward, liste
         )
 
     assert mock_iwcr.call_args.kwargs['claude_md_in_system_prompt'] is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('codex_auth', list(CodexAuth), ids=[auth.value for auth in CodexAuth])
+async def test_steward_session_forwards_the_configs_codex_auth(make_steward, codex_auth):
+    """The steward forwards its codex_auth decision (task 14423)."""
+    steward = make_steward(config_overrides={'codex_auth': codex_auth})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['codex_auth'] is codex_auth
 
 
 

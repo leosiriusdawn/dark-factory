@@ -11,17 +11,14 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from pydantic import ValidationError
-from shared.cli_invoke import (
+from shared.agent_failure import (
     AgentFailureKind,
-    AgentResult,
-    AllAccountsCappedException,
     build_failure_message,
     classify_agent_failure,
-    classify_cap_kill,
-    invoke_with_cap_retry,
-    no_mcp_servers_config,
-    transcript_evidence_for_session,
 )
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult, classify_cap_kill
 from shared.config_dir import ambient_config_dir
 from shared.cost_store import CapReason, CostStore
 from shared.phantom_verdict import (
@@ -31,6 +28,7 @@ from shared.phantom_verdict import (
     is_phantom_verdict_row,
 )
 from shared.streak import KeyedStreaks
+from shared.transcript import transcript_evidence_for_session
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.invocation_ledger import (
@@ -41,7 +39,7 @@ from fused_memory.models.invocation_ledger import (
 from fused_memory.models.reconciliation import (
     JudgeInvocation,
     JudgeVerdict,
-    StageReport,
+    ReconciliationRun,
     VerdictAction,
     VerdictSeverity,
 )
@@ -632,7 +630,7 @@ class Judge:
             )
         return NoVerdict(run_id, reason, detail)
 
-    def _build_review_prompt(self, run, recent_verdicts,
+    def _build_review_prompt(self, run: ReconciliationRun, recent_verdicts,
                              combined_actions: list[dict] | None = None) -> str:
         # recent_verdicts is intentionally NOT fed into the LLM prompt.
         # _check_error_trends handles systemic-pattern detection in code; exposing the
@@ -640,18 +638,19 @@ class Judge:
         # findings whenever prior verdicts were non-ok, keeping the streak alive.
         del recent_verdicts
 
-        stage_reports = {}
-        for stage_id, report in run.stage_reports.items():
-            if isinstance(report, StageReport):
-                stage_reports[stage_id] = {
-                    'items_flagged': len(report.items_flagged),
-                    'stats': report.stats,
-                    'llm_calls': report.llm_calls,
-                    'tokens_used': report.tokens_used,
-                }
-            else:
-                # Plain dict entries (e.g. _error injected by harness on failure)
-                stage_reports[stage_id] = report
+        stage_reports = {
+            str(stage_id): {
+                'items_flagged': len(report.items_flagged),
+                'stats': report.stats,
+                'llm_calls': report.llm_calls,
+                'tokens_used': report.tokens_used,
+            }
+            for stage_id, report in run.stage_reports.items()
+        }
+        run_error = (
+            json.dumps(run.error.model_dump(mode='json'), indent=2)
+            if run.error is not None else 'none'
+        )
 
         # Summarize MCP actions
         actions = combined_actions or []
@@ -677,6 +676,9 @@ class Judge:
 
 ### Stage Reports
 {json.dumps(stage_reports, indent=2, default=str)}
+
+### Run Error
+{run_error}
 
 ### MCP Actions ({len(action_summaries)} total)
 {json.dumps(action_summaries, indent=2, default=str)}

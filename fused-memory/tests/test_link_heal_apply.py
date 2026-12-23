@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -26,6 +27,7 @@ from _link_heal_harness import (
     DF,
     PARENT,
     PARENT_TEXT,
+    PROJECTS,
     REIFY,
     WITHOUT_LINK_HEAL_PREFIX,
     LinkHealHarness,
@@ -52,6 +54,7 @@ from fused_memory.maintenance.link_heal_executor import (
     plan_sha256,
     render_plan_document,
     run_apply,
+    run_undo,
 )
 from fused_memory.maintenance.link_heal_ledger import (
     ActionRow,
@@ -59,13 +62,10 @@ from fused_memory.maintenance.link_heal_ledger import (
     LinkHealLedger,
     RunSource,
 )
+from fused_memory.maintenance.link_heal_store import LinkHealStore, ToolCaller
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.middleware import _folded_escalation
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 OTHER_PARENT = '33333333-3333-4333-8333-333333333333'
 GRANDCHILD = '55555555-5555-4555-8555-555555555555'
@@ -818,3 +818,169 @@ class TestTheDrainScope:
             )
 
         assert ledger.recent_runs(10) == runs_before
+
+
+LOST_REPLY = 'the reply timed out after the write landed'
+
+
+def _losing_write_replies(
+    harness: LinkHealHarness, *, after_write: Callable[[], None] = lambda: None,
+) -> ToolCaller:
+    """The harness's tool caller, whose ``update_memory`` lands the write and then
+    loses the reply, as a client timeout does under load. *after_write* runs once
+    the write has landed."""
+    inner = harness.tool_caller()
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        reply = await inner(tool, arguments)
+        if tool == 'update_memory':
+            after_write()
+            raise TimeoutError(LOST_REPLY)
+        return reply
+
+    return call
+
+
+def _late_landing_writes(harness: LinkHealHarness) -> ToolCaller:
+    """The harness's tool caller, whose ``update_memory`` loses its reply and lands
+    only after the next call, the verification read, has been served: the server
+    finishing a write after the client gave up on it."""
+    inner = harness.tool_caller()
+    held: list[dict[str, Any]] = []
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        if tool == 'update_memory':
+            held.append(arguments)
+            raise TimeoutError(LOST_REPLY)
+        reply = await inner(tool, arguments)
+        while held:
+            await inner('update_memory', held.pop())
+        return reply
+
+    return call
+
+
+async def _apply_losing_replies(
+    harness: LinkHealHarness,
+    ledger: LinkHealLedger,
+    limits: RunLimits = DEFAULT_LIMITS,
+    *,
+    caller: ToolCaller | None = None,
+) -> RunReport:
+    return await run_apply(
+        store=LinkHealStore(caller or _losing_write_replies(harness)),
+        ledger=ledger,
+        limits=limits,
+        filer=RecordingFiler(),
+        source=RunSource.CORPUS,
+        projects=PROJECTS,
+    )
+
+
+class TestAWriteWhoseReplyWasLost:
+    """A write that landed but whose reply never came is settled by the verification
+    read (task 9602): the ledger says applied, so undo can take it back."""
+
+    @pytest.mark.asyncio
+    async def test_a_landed_write_whose_reply_was_lost_is_applied(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link()
+        await run_corpus_plan(harness, ledger, tmp_path / 'plan.json', (corpus_basis('RELATED'),))
+
+        report = await _apply_losing_replies(harness, ledger)
+
+        row = only_outcome(ledger, report)
+        assert row.state is ActionState.APPLIED
+        assert row.detail is not None
+        assert row.detail['reply_lost']['error_type'] == 'TimeoutError'
+        assert row.detail['reply_lost']['error'] == LOST_REPLY
+        assert [r.action_id for r in ledger.applied_actions(report.run_id)] == [row.action_id]
+        assert (report.counts.applied, report.counts.failed) == (1, 0)
+        assert PARENT_ID_KEY not in harness.mem0.payload(DF, CHILD)
+
+    @pytest.mark.asyncio
+    async def test_lost_replies_on_landed_writes_do_not_stop_the_run(
+        self, harness, ledger, tmp_path,
+    ):
+        bases = seed_sightings(harness, 3)
+        await run_corpus_plan(harness, ledger, tmp_path / 'plan.json', bases, STREAK_LIMITS)
+
+        report = await _apply_losing_replies(harness, ledger, STREAK_LIMITS)
+
+        rows = executed_rows(ledger, report)
+        assert len(rows) == 3
+        assert {row.state for row in rows} == {ActionState.APPLIED}
+        assert report.counts.stopped_by is None
+        assert report.counts.applied == 3
+
+    @pytest.mark.asyncio
+    async def test_a_lost_reply_whose_verification_read_fails_keeps_both_failures(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link()
+        await run_corpus_plan(harness, ledger, tmp_path / 'plan.json', (corpus_basis('RELATED'),))
+        caller = _losing_write_replies(
+            harness, after_write=lambda: harness.mem0.read_failures.add(CHILD),
+        )
+
+        report = await _apply_losing_replies(harness, ledger, caller=caller)
+        harness.mem0.read_failures.discard(CHILD)
+
+        row = only_outcome(ledger, report)
+        assert row.state is ActionState.FAILED
+        assert row.detail is not None
+        assert (row.detail['failure'], row.detail['error_type']) == ('write', 'TimeoutError')
+        assert row.detail['error'] == LOST_REPLY
+        assert row.detail['verify_read']['failure'] == 'verify'
+        assert row.detail['verify_read']['memory_id'] == CHILD
+        assert row.detail['verify_read']['tool'] == 'get_memory_by_id'
+        assert ledger.applied_actions(report.run_id) == []
+
+    @pytest.mark.asyncio
+    async def test_a_write_landing_after_its_verification_read_is_ledgered_failed(
+        self, harness, ledger, tmp_path,
+    ):
+        """The residual OPERATIONS.md names: the verification read is served before
+        the late write lands, so the row says failed though the store is healed."""
+        harness.seed_link()
+        await run_corpus_plan(harness, ledger, tmp_path / 'plan.json', (corpus_basis('RELATED'),))
+
+        report = await _apply_losing_replies(
+            harness, ledger, caller=_late_landing_writes(harness),
+        )
+
+        row = only_outcome(ledger, report)
+        assert row.state is ActionState.FAILED
+        assert row.detail == {'failure': 'write', 'error_type': 'TimeoutError', 'error': LOST_REPLY}
+        assert ledger.applied_actions(report.run_id) == []
+        assert PARENT_ID_KEY not in harness.mem0.payload(DF, CHILD)
+
+    @pytest.mark.asyncio
+    async def test_an_undo_whose_replies_are_lost_still_marks_the_heal_undone(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link()
+        plan = await run_corpus_plan(
+            harness, ledger, tmp_path / 'plan.json', (corpus_basis('RELATED'),),
+        )
+        applied = await run_corpus_apply(harness, ledger)
+        (heal,) = ledger.applied_actions(applied.run_id)
+
+        undone = await run_undo(
+            ledger.undo_target(ledger.resolve_run(applied.run_id)),
+            store=LinkHealStore(_losing_write_replies(harness)),
+            ledger=ledger, limits=DEFAULT_LIMITS,
+        )
+
+        steps = ledger.undo_steps(undone.run_id)
+        assert steps
+        for step in steps:
+            assert step.state is ActionState.APPLIED
+            assert step.detail is not None
+            assert step.detail['reply_lost']['error_type'] == 'TimeoutError'
+        (row,) = ledger.run_actions(plan.run_id)
+        assert row.action_id == heal.action_id
+        assert row.state is ActionState.UNDONE
+        assert (undone.counts.applied, undone.counts.failed) == (1, 0)
+        assert harness.mem0.payload(DF, CHILD)[PARENT_ID_KEY] == PARENT

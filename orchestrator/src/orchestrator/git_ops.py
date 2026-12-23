@@ -149,6 +149,7 @@ from orchestrator.lane_lifecycle import (
     AcquireRoute,
     LaneLifecycle,
     LaneLiveness,
+    LaneRecord,
     LaneState,
 )
 from orchestrator.lane_task_dir import archive_root_for, evict_previous_occupant
@@ -165,6 +166,7 @@ from orchestrator.spec_lane_seed_lock_wait import (
     SpecLaneSeedLockWait,
 )
 from orchestrator.staged_gitlinks import unstage_new_gitlinks
+from orchestrator.streaks import StreakCounter
 from orchestrator.teardown import complete_despite_cancellation, path_confirmed_absent
 from orchestrator.tree_removal import remove_tree
 from orchestrator.verify_cancel import (
@@ -989,6 +991,7 @@ class WorktreeKind(Enum):
     DRIFT_CHECK = '_driftcheck-'
     MERGE_SCREEN = '_mergescreen-'
     CULPRIT_SCAN = '_culpritscan-'
+    SUBSET_REPLAY = '_subsetreplay-'
 
 
 #: The kinds :meth:`GitOps.ephemeral_worktree` may warm-seed, and the site each
@@ -1067,6 +1070,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
     ScreenLane.CHAIN.value: 'merge-screen-lane',
     WorktreeKind.MERGE_SCREEN.value: 'merge-screen-fallback',
     WorktreeKind.CULPRIT_SCAN.value: 'merge-culprit-scan',
+    WorktreeKind.SUBSET_REPLAY.value: 'merge-schedule-replay',
 }
 
 
@@ -1405,7 +1409,7 @@ class WarmLaneUnavailable(Enum):
       :class:`WarmLaneStealFailed`), never a per-task fault: nothing about the
       requeued task caused it.  Deliberately NOT ``EXHAUSTED`` — reusing that
       sentinel would corrupt both the :class:`WarmLanePoolCensus` line an
-      operator reads and the ``_consecutive_exhausted`` counter that fires the
+      operator reads and the ``GitOps._exhaustion_streak`` counter that fires the
       structural-exhaustion escalation, mislabelling a hostile-lane event as
       structural exhaustion.
     * ``LANE_LOCK_CONTENDED`` — another live consumer holds
@@ -3413,9 +3417,9 @@ class GitOps:
         # byte-identical to today — e.g. cli/recover/evals call sites.
         self._on_pool_storage_absent: Callable[..., Any] | None = None
         # Structural-exhaustion (PRD ε pole-2) loudness callback (task 2988).
-        # A pool-GLOBAL consecutive-EXHAUSTED counter: incremented at the single
-        # EXHAUSTED return in _acquire_warm_lane_impl (via
-        # _note_structural_exhaustion), reset to 0 on any successful FRESH lane
+        # A pool-GLOBAL consecutive-EXHAUSTED streak, keyed None: bumped at the
+        # single EXHAUSTED return in _acquire_warm_lane_impl (via
+        # _note_structural_exhaustion), cleared on any successful FRESH lane
         # allocation (acquire_for reused=False) or safety-valve reclaim.  Once it
         # reaches config.warm_lane_structural_exhaustion_l2_threshold and the
         # callback is installed, fires _on_structural_exhaustion(count, census)
@@ -3424,8 +3428,9 @@ class GitOps:
         # requeue).  Declared here (default None), installed by Harness.__init__
         # when a pool exists — same declare-on-callee / install-in-harness
         # pattern as _on_pool_storage_absent above (None = byte-identical when
-        # unwired: cli/recover/evals, knob-off, pool-less).
-        self._consecutive_exhausted: int = 0
+        # unwired: cli/recover/evals, knob-off, pool-less).  The threshold is
+        # caller-owned: read from config per call, so a reload applies.
+        self._exhaustion_streak = StreakCounter()
         self._on_structural_exhaustion: (
             Callable[[int, WarmLanePoolCensus], None] | None
         ) = None
@@ -3848,7 +3853,9 @@ class GitOps:
             )
         if seed_rc == 0:
             return None
-        return WarmShortfall(ShortfallReason.SEED_FAILED, f'warm seed failed (rc={seed_rc})')
+        return WarmShortfall(
+            ShortfallReason.SEED_FAILED, f'warm seed failed (rc={seed_rc})', exit_code=seed_rc,
+        )
 
     async def _warm_seed_fail_soft(self, path: Path, kind: WorktreeKind, sha: str) -> None:
         """:meth:`_attempt_warm_seed`, logging an unseeded *path* as a COLD fallback.
@@ -7439,7 +7446,9 @@ class GitOps:
         if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
             return await _spec_lane_lock_timeout(lane, lock_wait_secs)
         if rc != 0:
-            return WarmShortfall(ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})')
+            return WarmShortfall(
+                ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})', exit_code=rc,
+            )
         return None
 
     async def _spec_lane_registered(self, lane: Path) -> bool:
@@ -7700,6 +7709,17 @@ class GitOps:
         )
         return lane
 
+    def warm_lane_census(self) -> WarmLanePoolCensus:
+        """Public seam onto :meth:`_assemble_warm_lane_census`, the one census source."""
+        return self._assemble_warm_lane_census()
+
+    def lane_records(self) -> dict[str, LaneRecord]:
+        """Every durable ``.lane-state`` record, keyed by lane name.
+
+        May raise ``OSError`` when a record file cannot be read.
+        """
+        return self._lane_lifecycle.all_records()
+
     def _assemble_warm_lane_census(self) -> WarmLanePoolCensus:
         """Assemble the typed warm-lane pool census (PRD α / W2a).
 
@@ -7739,7 +7759,7 @@ class GitOps:
             )
         except OSError:
             logger.warning(
-                'acquire_warm_lane: census could not scan durable lane '
+                'warm-lane census: could not scan durable lane '
                 'records for QUARANTINED count — reporting n_quarantined=0',
                 exc_info=True,
             )
@@ -7795,7 +7815,7 @@ class GitOps:
         """Count consecutive pool EXHAUSTED; fire the loudness callback at
         threshold (task 2988, PRD ε pole-2 — the silent-infinite-requeue pole).
 
-        Increments the pool-GLOBAL ``_consecutive_exhausted`` counter (reset to 0
+        Bumps the pool-GLOBAL ``_exhaustion_streak`` counter (cleared
         on any successful FRESH allocation or safety-valve reclaim in
         :meth:`_acquire_warm_lane_impl`).  Once the counter reaches
         ``config.warm_lane_structural_exhaustion_l2_threshold`` and a
@@ -7821,8 +7841,7 @@ class GitOps:
         asyncio loop despite concurrent acquires — the same property the pool
         drift-counter relies on.
         """
-        self._consecutive_exhausted += 1
-        count = self._consecutive_exhausted
+        count = self._exhaustion_streak.bump(None)
         threshold = self.config.warm_lane_structural_exhaustion_l2_threshold
         # Fire on the crossing (count == threshold → (count - threshold) == 0)
         # and every _STRUCTURAL_EXHAUSTION_L2_REFIRE_EVERY-th trip after it —
@@ -8514,7 +8533,7 @@ class GitOps:
                 on_steal(reclaimed)
             # Pole-2 (task 2988): a successful safety-valve reclaim proves the
             # pool served a NEW lane — reset the consecutive-EXHAUSTED counter.
-            self._consecutive_exhausted = 0
+            self._exhaustion_streak.clear(None)
         else:
             lane, reused = acq
             if not reused:
@@ -8522,7 +8541,7 @@ class GitOps:
                 # free capacity — reset the consecutive-EXHAUSTED counter.  A
                 # reuse does NOT reset: it is not evidence of a free lane, only
                 # of the same branch being re-handed its existing mapping.
-                self._consecutive_exhausted = 0
+                self._exhaustion_streak.clear(None)
 
         lock_path = lane_lock_path(lane)
         try:

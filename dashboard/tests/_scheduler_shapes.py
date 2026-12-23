@@ -29,6 +29,7 @@ def scheduler_row(
         'reserve_now': False,
         'boost_tier': None,
         'ttl_until': None,
+        'pin_order': None,
         'project': project,
         'project_root': project_root,
         **fields,

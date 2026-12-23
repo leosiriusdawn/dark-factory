@@ -30,7 +30,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry, no_mcp_servers_config
+from shared.account_reserve import WorkClass, WorkKind
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.streak import KeyedStreaks
 
@@ -48,6 +51,8 @@ from fused_memory.models.invocation_ledger import InvocationLedger, ledger_invok
 from fused_memory.utils.referent_resolution import Relation
 
 if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
     from fused_memory.config.schema import OvertakenClaimsConfig
 
 BRIEF_PATH = Path(__file__).resolve().parents[3] / 'calibration' / 'overtaken_claims_brief.md'
@@ -380,6 +385,9 @@ _SHARD_MAX_BUDGET_USD = 5.0
 #: An operator-run script waits out a usage cap for at most this long per shard.
 _CAP_WAIT_SANITY_SECONDS = 3600.0
 _FAILED_OUTPUT_CHARS = 200
+#: The call site's class for the allowance reserve: background work, kept off the
+#: reserve account unless the roster's ``reserve.admit_background_roles`` lists the role.
+WORK_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='overtaken_claim_adjudicator')
 
 Invoke: TypeAlias = Callable[..., Awaitable[AgentResult]]
 
@@ -387,7 +395,8 @@ Invoke: TypeAlias = Callable[..., Awaitable[AgentResult]]
 class ClaudeClaimAsker:
     """Asks one shard of the Claude CLI with the brief as its instructions, in
     ``link_adjudicator.ClaudeShardAsker``'s call shape. Each shard's call
-    writes one row to *ledger*; None writes none."""
+    writes one row to *ledger*; None writes none. The call runs on *usage_gate*,
+    the account pool; None dispatches with no token of its own."""
 
     def __init__(
         self,
@@ -396,11 +405,13 @@ class ClaudeClaimAsker:
         brief_path: Path = BRIEF_PATH,
         invoke: Invoke = invoke_with_cap_retry,
         ledger: InvocationLedger | None = None,
+        usage_gate: UsageGate | None = None,
     ) -> None:
         self._brief_text = brief_text
         self._brief_path = brief_path
         self._invoke = invoke
         self._ledger = ledger
+        self._usage_gate = usage_gate
 
     async def __call__(self, shard: ClaimShard) -> ShardReply:
         try:
@@ -408,7 +419,7 @@ class ClaudeClaimAsker:
             if brief is None:
                 brief = await asyncio.to_thread(self._brief_path.read_text, encoding='utf-8')
             result = await self._invoke(
-                usage_gate=None,
+                usage_gate=self._usage_gate,
                 label=f'overtaken-claim-adjudicator[{shard.model}]',
                 prompt=render_user_prompt(shard),
                 system_prompt=render_system_prompt(brief),
@@ -423,6 +434,7 @@ class ClaudeClaimAsker:
                 permission_mode='bypassPermissions',
                 timeout_seconds=_SHARD_TIMEOUT_SECONDS,
                 cap_wait_sanity_secs=_CAP_WAIT_SANITY_SECONDS,
+                work_class=WORK_CLASS,
                 **ledger_invoke_kwargs(self._ledger),
             )
         except Exception as exc:  # a failed call is a failed shard
@@ -491,16 +503,19 @@ def configured_claim_adjudicator(
     brief_path: Path = BRIEF_PATH,
     invoke: Invoke = invoke_with_cap_retry,
     ledger: InvocationLedger | None = None,
+    usage_gate: UsageGate | None = None,
 ) -> ConfiguredClaimAdjudicator:
     """The ``overtaken_claims`` leaves and the brief, both read now, bound for a run.
 
     *ask* defaults to a :class:`ClaudeClaimAsker` over the same brief text,
-    calling the CLI through *invoke* and writing each call's row to *ledger*
-    (*ledger* is unused with *ask*).
+    calling the CLI through *invoke* on *usage_gate* and writing each call's row
+    to *ledger* (*ledger* and *usage_gate* are unused with *ask*).
     """
     brief = brief_path.read_text(encoding='utf-8') if brief_text is None else brief_text
     if ask is None:
-        ask = ClaudeClaimAsker(brief_text=brief, invoke=invoke, ledger=ledger)
+        ask = ClaudeClaimAsker(
+            brief_text=brief, invoke=invoke, ledger=ledger, usage_gate=usage_gate,
+        )
         invocation_run_id = None if ledger is None else ledger.run_id
     else:
         invocation_run_id = None

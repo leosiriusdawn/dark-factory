@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     )
     from orchestrator.merge_lane.inflight_verify import resolve_dispatch_time_merge_base
     from orchestrator.merge_lane.intake import (
-        coalesce_or_enqueue_merge_request,
+        dedupe_merge_request,
         enqueue_merge_request,
     )
     from orchestrator.merge_lane.landing_evidence import (
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from orchestrator.merge_lane.post_merge_verify import (
         TRIVIAL_PASS_MAIN_RED_REASON_PREFIX,
     )
-    from orchestrator.merge_lane.queue_store import (
+    from orchestrator.merge_lane.suspension import (
         MERGE_WORKER_SHUTDOWN_REASON,
         is_merge_worker_shutdown,
     )
@@ -68,11 +68,15 @@ if TYPE_CHECKING:
         DiskGuardOutcome,
         EscalationRecord,
         GroupMergeRequest,
+        HeldElsewhere,
         InFlightMergeRegistry,
+        IntakeHold,
         MergeCancelRefusal,
         MergeCancelVerdict,
+        MergeHold,
         MergeOutcome,
         MergeRequest,
+        MergeRoute,
         OperatorMergeCancel,
         QueuedBranch,
         WaiterRecord,
@@ -104,7 +108,7 @@ _MEMBER_REDRIVE = 'orchestrator.merge_lane.member_redrive'
 _OUTCOME_FACTS = 'orchestrator.merge_lane.outcome_facts'
 _PORTS = 'orchestrator.merge_lane.ports'
 _POST_MERGE_VERIFY = 'orchestrator.merge_lane.post_merge_verify'
-_QUEUE_STORE = 'orchestrator.merge_lane.queue_store'
+_SUSPENSION = 'orchestrator.merge_lane.suspension'
 _TYPES = 'orchestrator.merge_lane.types'
 _VERIFY_FAILURE_OUTCOME = 'orchestrator.merge_lane.verify_failure_outcome'
 
@@ -123,13 +127,14 @@ class _ExportTable(dict[str, tuple[str, str]]):
 
 _EXPORTS = _ExportTable({
     'MergeLane': (_WORKER, 'SpeculativeMergeWorker'),
-    'coalesce_or_enqueue_merge_request': (_INTAKE, 'coalesce_or_enqueue_merge_request'),
+    'dedupe_merge_request': (_INTAKE, 'dedupe_merge_request'),
     'enqueue_merge_request': (_INTAKE, 'enqueue_merge_request'),
     'retire_cancelled_merge_request': (_WORKER, 'retire_cancelled_merge_request'),
     'resolve_dispatch_time_merge_base': (_INFLIGHT_VERIFY, 'resolve_dispatch_time_merge_base'),
     'patch_content_contained': (_LANDING_EVIDENCE, 'patch_content_contained'),
     'MemberRedriveOutcome': (_MEMBER_REDRIVE, 'MemberRedriveOutcome'),
     'MergeRequest': (_TYPES, 'MergeRequest'),
+    'MergeRoute': (_TYPES, 'MergeRoute'),
     'GroupMergeRequest': (_TYPES, 'GroupMergeRequest'),
     'MergeOutcome': (_TYPES, 'MergeOutcome'),
     'MergeBlockCategory': (_OUTCOME_FACTS, 'MergeBlockCategory'),
@@ -139,13 +144,16 @@ _EXPORTS = _ExportTable({
     'QueuedBranch': (_TYPES, 'QueuedBranch'),
     'WaiterRecord': (_TYPES, 'WaiterRecord'),
     'InFlightMergeRegistry': (_TYPES, 'InFlightMergeRegistry'),
+    'HeldElsewhere': (_TYPES, 'HeldElsewhere'),
+    'IntakeHold': (_TYPES, 'IntakeHold'),
+    'MergeHold': (_TYPES, 'MergeHold'),
     'ABANDONED_REASON_PREFIX': (_WORKER, 'ABANDONED_REASON_PREFIX'),
     'ALREADY_LANDED_REASON_PREFIX': (_GATES, 'ALREADY_LANDED_REASON_PREFIX'),
     'CROSS_REPO_DELIVERABLE_REASON_PREFIX': (_GATES, 'CROSS_REPO_DELIVERABLE_REASON_PREFIX'),
     'DROPPED_PLAN_TARGETS_REASON_PREFIX': (_GATES, 'DROPPED_PLAN_TARGETS_REASON_PREFIX'),
     'MAIN_HEALTH_RED_REASON_PREFIX': (_MAIN_HEALTH_PROBE, 'MAIN_HEALTH_RED_REASON_PREFIX'),
-    'MERGE_WORKER_SHUTDOWN_REASON': (_QUEUE_STORE, 'MERGE_WORKER_SHUTDOWN_REASON'),
-    'is_merge_worker_shutdown': (_QUEUE_STORE, 'is_merge_worker_shutdown'),
+    'MERGE_WORKER_SHUTDOWN_REASON': (_SUSPENSION, 'MERGE_WORKER_SHUTDOWN_REASON'),
+    'is_merge_worker_shutdown': (_SUSPENSION, 'is_merge_worker_shutdown'),
     'NEEDS_REBASE_REASON_PREFIX': (_WORKER, 'NEEDS_REBASE_REASON_PREFIX'),
     'PLAN_FILES_NOT_TOUCHED_REASON_PREFIX': (_GATES, 'PLAN_FILES_NOT_TOUCHED_REASON_PREFIX'),
     'POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX': (
@@ -188,16 +196,20 @@ __all__ = [
     'EscalationPort',
     'EscalationRecord',
     'GroupMergeRequest',
+    'HeldElsewhere',
     'InFlightMergeRegistry',
+    'IntakeHold',
     'MAIN_HEALTH_RED_REASON_PREFIX',
     'MERGE_WORKER_SHUTDOWN_REASON',
     'MemberRedriveOutcome',
     'MergeBlockCategory',
     'MergeCancelRefusal',
     'MergeCancelVerdict',
+    'MergeHold',
     'MergeLane',
     'MergeOutcome',
     'MergeRequest',
+    'MergeRoute',
     'NEEDS_REBASE_REASON_PREFIX',
     'OperatorMergeCancel',
     'PLAN_FILES_NOT_TOUCHED_REASON_PREFIX',
@@ -219,7 +231,7 @@ __all__ = [
     'VerifyPort',
     'WORKTREE_MISSING_REASON_PREFIX',
     'WaiterRecord',
-    'coalesce_or_enqueue_merge_request',
+    'dedupe_merge_request',
     'enqueue_merge_request',
     'is_merge_worker_shutdown',
     'patch_content_contained',

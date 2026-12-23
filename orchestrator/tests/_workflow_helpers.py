@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _defect_records_fake import FakeDefectRecords
 from _git_fixtures import RepoSeed, seed_repo
+from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -37,9 +38,10 @@ from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import IterationEntry, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.git_ops import GitOps, _run
@@ -517,6 +519,19 @@ def start_session(iwcr_kwargs: dict[str, Any]) -> str:
     return session_id
 
 
+async def built_prompt(iwcr_kwargs: Mapping[str, Any]) -> str:
+    """The first dispatch's prompt, built the way ``invoke_with_cap_retry`` builds it.
+
+    ``TaskWorkflow._invoke`` hands its prompt builder down as the call's only
+    prompt source (task 6657); the real loop awaits it inside the acquired slot.
+    The one way a test double of ``invoke_with_cap_retry`` reads the prompt the
+    agent would get.
+    """
+    prompt = await iwcr_kwargs['build_prompt']()
+    assert prompt is not None, 'the prompt builder declined the first dispatch'
+    return prompt
+
+
 def _invoke_gate_attrs() -> dict[str, Any]:
     """What ``TaskWorkflow._invoke`` reads off its usage gate beyond ``make_gate_mock``'s defaults."""
     return {'scope_capacity_snapshot': MagicMock(return_value={})}
@@ -613,7 +628,7 @@ class FakeBriefing:
     async def build_completion_judge_prompt(
         self,
         plan: dict,
-        iteration_log: list,
+        iteration_log: Sequence[IterationEntry],
         diff: str,
         task_id: str | None = None,
         context: str | None = None,
@@ -1195,6 +1210,7 @@ class AgentStub:
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
         canon_root: str = '',
+        codex_auth: CodexAuth = CodexAuth.ANY,
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)
@@ -1411,7 +1427,7 @@ def _build_workflow(
     """Wire up a TaskWorkflow with all fakes injected."""
     scheduler = FakeScheduler()
     merge_queue: asyncio.Queue = asyncio.Queue()
-    worker = MergeLane(git_ops, merge_queue)
+    worker = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
     # Start merge worker — cleaned up when event loop tears down after test
     asyncio.create_task(worker.run(), name='test-merge-worker')
     workflow = TaskWorkflow(
@@ -1453,7 +1469,7 @@ def _build_workflow_with_escalation(
     queue = queue if queue is not None else EscalationQueue(tmp_path / 'escalation_queue')
     merge_queue: asyncio.Queue = asyncio.Queue()
     if spawn_merge_worker:
-        worker = MergeLane(git_ops, merge_queue)
+        worker = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
         asyncio.create_task(worker.run(), name='test-merge-worker')
     else:
         worker = None

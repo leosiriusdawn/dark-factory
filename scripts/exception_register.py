@@ -48,9 +48,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TypeVar
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shared' / 'src'))
-
 try:
+    import _checkout as _checkout
     import source_measures
     import yaml
     from shared.governed_exceptions import (

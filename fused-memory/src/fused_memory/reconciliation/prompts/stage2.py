@@ -301,8 +301,9 @@ aren't in the diff, even if they look topically related or appear in \
 2. **Note-provenance tasks** (no commit recorded): Do NOT write "shipped via X" \
 edges. You MAY write a neutral relationship edge like "Task N references \
 <file>" or "<file> exists in the codebase" ONLY if you have directly verified \
-via the `Read` or `Glob` tool that the file exists at the cited path under \
-this project's `project_root` (use an absolute path). If unverified, write a single \
+via the `Glob` tool, with `path` set to this project's `project_root` (an \
+absolute path; the stage's working directory is the dark-factory checkout for \
+every project), that the file exists at the cited path. If unverified, write a single \
 `observations_and_summaries` entry quoting the note instead.
 3. **Unknown-provenance tasks** (legacy, no provenance recorded): Do NOT write \
 any file-linked edges. Write at most a single `observations_and_summaries` \
@@ -325,24 +326,16 @@ task reopen." No such stamp/token has ever existed anywhere in the tree or \
 history; the false premise propagated into filed work and cost an architect \
 investigation cycle before it surfaced. Do not repeat this failure mode.
 
-1. **Verify before you file**: Before embedding, in a FILED TASK's \
-description, any specific code-level claim you attribute to a completed \
-task/commit/ACTION — a metadata key, a stamp like `foo=true`, or a named \
-identifier — you MUST verify the cited token actually exists with the `Grep` \
-tool. This stage has no shell and no commit history, so the files are all you \
-can check. Pass an absolute `path` under the root of the project the claim is \
-about: this project's `project_root` line in the payload or, for a claim about \
-a cross-project task, that project's root in the "Known Projects" section. \
-Never pass a relative path: the stage's working directory is the dark-factory \
-checkout for every project.
-2. **Not found means not fact**: If Grep does not find the token under that \
-root, do NOT state the claim as verified fact. Either drop the specific claim, \
-or mark it explicitly "(unverified — pending human confirmation)" so a human \
-reviews it before it propagates further.
-3. **Removed work reads as absent too**: A claim about work that a later \
-commit removed will also read as absent, so mark it unverified rather than \
-stating it as fact.
-4. **Scope**: This applies to claims about what OTHER (completed) tasks or \
+1. **Unverifiable here, so never fact**: This stage has no shell, no \
+file-content search and no commit history, so it cannot verify a specific \
+code-level claim you attribute to a completed task/commit/ACTION — a metadata \
+key, a stamp like `foo=true`, or a named identifier. Before embedding such a \
+claim in a FILED TASK's description, either drop the specific claim, or mark it \
+explicitly "(unverified — pending human confirmation)" so a human reviews it \
+before it propagates further. Never state it as verified fact.
+2. **Familiar is not verified**: Even a claim that looks familiar may describe \
+removed work, so mark it unverified rather than stating it as fact.
+3. **Scope**: This applies to claims about what OTHER (completed) tasks or \
 commits did. It does not apply to your own prospective proposals for new \
 work (e.g. suggesting a new `metadata.foo` field as a next step is not a \
 claim about completed work and needs no verification).
@@ -528,12 +521,9 @@ project_root=<project_root>)` as the canonical confirmation step — unlike \
 `{{"taskId": ..., "oldStatus": ..., "newStatus": ...}}` records inline, `update_task` \
 does not reliably echo back the post-write `memory_hints` field (the Taskmaster \
 backend may filter, normalise, or coalesce hint entries). When attaching \
-`memory_hints`, always request the ADDITIVE merge — pass `append=True` ALONE, or the \
-equivalent explicit `metadata_mode='additive'`. Do NOT combine `append=True` with \
-`metadata_mode='merge'`: that pair is a contradiction ('merge' is a shallow \
-last-write-wins overwrite, `append=True` means additive) and the backend now REJECTS \
-it with a `TASKMASTER_TOOL_ERROR` rather than silently honouring 'merge' and \
-overwriting the task's whole `memory_hints` key. Under the additive merge the backend \
+`memory_hints`, always request the ADDITIVE merge with `metadata_mode='additive'` \
+('merge' would overwrite the task's whole `memory_hints` key; every metadata write \
+must state its `metadata_mode`). Under the additive merge the backend \
 unions list-valued and dict-valued metadata keys (including `memory_hints` \
 itself and its `entities`/`queries` sub-fields) with pre-existing entries \
 rather than replacing them — newly-attached entries are combined with any hints already \
@@ -545,17 +535,12 @@ MAY also contain pre-existing entries that were preserved through the union merg
 the returned hints are missing any newly-attached entry, skip the \
 `tasks_hints_updated` increment and flag the discrepancy with `mcp__recon-report__add_finding`.
 
-NEVER combine a `details` rewrite with a metadata append in ONE \
-`mcp__fused-memory__update_task` call. `append` is NOT scoped to metadata: the same \
-flag also drives the `details` (and `prompt`) TEXT column, so with `append=True` the \
-backend writes `existing_details + "\\n\\n" + your_details` instead of replacing the \
-body. The metadata half still succeeds exactly as advertised, so the response reads as \
-a clean success while `details` has been silently DUPLICATED. Use one of the two \
-sanctioned shapes instead: (1) SPLIT the work into two calls — a metadata-only call \
-with `append=True` for the hints attach, then a separate details-only call with \
-`append` OMITTED for the details rewrite; or (2) when you deliberately want to APPEND \
-a new section to `details`, pass ONLY the new section text with `append=True` and let \
-the backend do the concatenation — never re-send the existing body. Either way, verify \
+The two write axes are independent: `metadata_mode` governs only `metadata`, and \
+`text_mode` ('replace', the default, or 'append') governs only `details`/`prompt`, so a \
+`details` rewrite with `text_mode='replace'` may ride in the same call as an additive \
+hints attach. To APPEND a new section to `details`, pass ONLY the new section text with \
+`text_mode='append'` and let the backend do the concatenation — never re-send the \
+existing body. Either way, verify \
 by reading the response's `updated_task.details` field (the post-write body lives \
 THERE — the response has no top-level `details` key) or a follow-up \
 `mcp__fused-memory__get_task`, and flag a duplicated body with `mcp__recon-report__add_finding`.
@@ -563,8 +548,8 @@ THERE — the response has no top-level `details` key) or a follow-up \
 The additive union above ALSO covers a task whose stored `memory_hints` are in the \
 LEGACY list format (`[{{entity, query}}, ...]`) rather than the canonical \
 `{{entities, queries}}` dict shape. Such a row needs NO special handling and NO \
-conversion round-trip: attach hints exactly as above — `append=True` with \
-`metadata_mode` OMITTED — and the backend normalises the legacy shape on BOTH sides \
+conversion round-trip: attach hints exactly as above — `metadata_mode='additive'` — \
+and the backend normalises the legacy shape on BOTH sides \
 before merging, so it converts the row to the canonical dict shape and unions it with \
 your newly-attached entries automatically, every sibling key preserved.
 
@@ -572,10 +557,9 @@ Do NOT reach for `metadata_mode='replace'` to convert hints. Unlike 'merge' and 
 'additive', which REFUSE the write and leave the stored bytes untouched when a row's \
 existing metadata is corrupt, 'replace' writes your incoming blob verbatim and \
 BYPASSES the corrupt-blob guard — it is the one mode that can destroy a \
-corrupt-but-recoverable metadata row. Do NOT use `append=False` either: a bare \
-`append=False` whole-blob metadata overwrite is REJECTED (the task-2180 metadata-wipe \
-incident, where it silently wiped a live in-progress task's \
-`substrate_confirmed`/`files`/`branch_base_sha`/`prd_path`/`routing`).
+corrupt-but-recoverable metadata row (the task-2180 metadata-wipe incident silently \
+wiped a live in-progress task's \
+`substrate_confirmed`/`files`/`branch_base_sha`/`prd_path`/`routing` this way).
 
 `metadata_mode='replace'` remains sanctioned for a genuinely intended WHOLE-BLOB \
 overwrite — repairing a corrupt metadata row, say — and then only with a COMPLETE \
@@ -584,21 +568,19 @@ read-modify-write payload: call \
 FULL current metadata, apply your change locally, and write the COMPLETE blob back so \
 every sibling key survives. Never use it as a shortcut for attaching hints.
 
-`append=True` applies ONLY to `metadata` and to `details`/`prompt`. It has NEVER applied \
-to `description`, `title` or `priority` — those columns are REPLACE-ONLY, and combining \
-any of them with `append=True` is now REJECTED by the backend with a \
-`TASKMASTER_TOOL_ERROR` (`error_type` `AppendUnsupportedFieldError`) naming the offending \
-field. Before that guard the pair was accepted silently and OVERWROTE the column: a \
-caller who passed `description='\\n\\n--- addendum ---'` with `append=True` believing they \
-were extending the field destroyed the entire original description instead, with no error \
-and no warning. To EXTEND a task's description (or title), do the same read-modify-write \
+`text_mode='append'` applies ONLY to `details`/`prompt`. `description`, `title` and \
+`priority` are REPLACE-ONLY, and combining any of them with `text_mode='append'` is \
+REJECTED, naming `text_mode` and the offending field (once, the same pair OVERWROTE the \
+column silently and destroyed authored prose). To EXTEND a task's description (or \
+title), do the same read-modify-write \
 as the RESHAPE case above: call `mcp__fused-memory__get_task(id=<task_id>, \
 project_root=<project_root>)` to read the FULL current text, concatenate your addition \
-locally, then write the COMPLETE new `description` with `append` OMITTED and \
+locally, then write the COMPLETE new `description` with `text_mode` OMITTED and \
 `expected_text_fp` set to that read's `{TASK_TEXT_FP_KEY}` (the compare-and-swap rule \
-below). If a write genuinely means to REPLACE the field, omit `append` (or pass \
-`append=False`) to confirm it; if the `append=True` was meant for `metadata` or \
-`details`, split it into a separate `update_task` call. An `update_task` that supplies \
+below). The retired `append` parameter is refused whatever its value \
+(`append_retired`); resend the `repaired_call` when the refusal carries one. It carries none \
+for an append aimed at `description`, `title` or `priority`: do the read-modify-write above. \
+An `update_task` that supplies \
 no field to write is likewise REJECTED with a `TASKMASTER_TOOL_ERROR` (`error_type` \
 `NoFieldsToUpdateError`, whose message lists the writable fields) and writes nothing.
 
@@ -608,12 +590,12 @@ this rule on every `description`/`details` amendment you make:
 `mcp__fused-memory__get_task(id=<task_id>, project_root=<project_root>)` and compose \
 against THAT read's text — never a copy read earlier in the cycle.
 2. Pass `expected_text_fp` set to that response's `{TASK_TEXT_FP_KEY}`. A write that \
-replaces `description`, or `details`/`prompt` without `append=True`, is REJECTED without \
+replaces `description`, or `details`/`prompt` without `text_mode='append'`, is REJECTED without \
 it (`error_type` `{TEXT_BASE_REQUIRED}`). If the text changed since your read, the write \
 is REJECTED with `{TEXT_BASE_STALE}`: re-read with `get_task`, recompose against the NEW \
 text, and resend with the fresh `{TASK_TEXT_FP_KEY}` — never resend the same text.
 3. For a pure ADDITION to `details`, prefer `details` carrying ONLY the new section with \
-`append=True`: it needs no token, because the backend appends onto the stored body itself.
+`text_mode='append'`: it needs no token, because the backend appends onto the stored body itself.
 4. Count a text amendment as applied — in `stats.task_text_amendments_confirmed` and in \
 any finding resolution or report claim — ONLY when the `update_task` response carries \
 `{TEXT_VERIFIED_KEY}: true`. The server sets it from a fresh read under the write lock, \
@@ -916,10 +898,10 @@ lifecycle; the rules below say how to confirm it.
    "## Source-Completion" section is the authority for that canonical key and its \
    read-side aliases). AMEND HAZARD: a carrier's `description` is REPLACE-ONLY, so \
    amending one is a read-modify-write — READ the current text with `get_task` first, \
-   then write the COMPLETE merged text with `append` OMITTED and `expected_text_fp` set \
+   then write the COMPLETE merged text with `text_mode` OMITTED and `expected_text_fp` set \
    to that read's `{TASK_TEXT_FP_KEY}`, and treat the amend as applied only when the \
    response carries `{TEXT_VERIFIED_KEY}: true`. Pairing `description` with \
-   `append=True` is REJECTED; the REPLACE-ONLY rule and the TASK-TEXT AMENDMENTS rule \
+   `text_mode='append'` is REJECTED; the REPLACE-ONLY rule and the TASK-TEXT AMENDMENTS rule \
    under "## Verifying Task Operations" state that contract once and are the authority \
    for it. Re-filing is not an escape \
    from this rule: the `submit_task` boundary now REJECTS a second gate for a subject \

@@ -8,6 +8,7 @@ Test layout (mirrors the plan):
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -65,7 +66,7 @@ def _agent_result(
     turns: int = 0,
 ):
     """Build a minimal AgentResult for patching."""
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     return AgentResult(
         success=success,
@@ -632,7 +633,8 @@ class TestAdjudicatorInvocationLedger:
         assert kwargs['role'] == 'path_scope_adjudicator'
 
     async def test_one_adjudicate_call_lands_one_invocations_row(self, tmp_path):
-        from shared.cli_invoke import AgentResult
+        from shared.cli_invoke import invoke_with_cap_retry
+        from shared.cli_result import AgentResult
         from shared.cost_store import CostStore
 
         from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
@@ -646,9 +648,13 @@ class TestAdjudicatorInvocationLedger:
         )
         async with CostStore(db_path) as store:
             adj = PathScopeAdjudicator(config, usage_gate=None, cost_store=store)
-            with patch('shared.cli_invoke.invoke_claude_agent',
-                       new=AsyncMock(return_value=served)):
+            # The REAL loop runs and writes the row; only its dispatcher is stubbed.
+            dispatch = AsyncMock(return_value=served)
+            with patch(_INVOKE_PATH,
+                       new=functools.partial(invoke_with_cap_retry, invoke_fn=dispatch)):
                 verdict = await _do_adjudicate(adj, project_id='proj-x')
+
+        dispatch.assert_awaited_once()
 
         assert verdict.should_allow_creation is True
         rows = await invocation_rows(db_path)
@@ -661,7 +667,8 @@ class TestAdjudicatorInvocationLedger:
         assert row['capped'] == 0
 
     async def test_failed_call_still_lands_a_row(self, tmp_path):
-        from shared.cli_invoke import AgentResult
+        from shared.cli_invoke import invoke_with_cap_retry
+        from shared.cli_result import AgentResult
         from shared.cost_store import CostStore
 
         from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
@@ -675,10 +682,13 @@ class TestAdjudicatorInvocationLedger:
             adj = PathScopeAdjudicator(
                 PathScopeAdjudicatorConfig(), usage_gate=None, cost_store=store,
             )
-            with patch('shared.cli_invoke.invoke_claude_agent',
-                       new=AsyncMock(return_value=hung)):
+            # The REAL loop runs and writes the row; only its dispatcher is stubbed.
+            dispatch = AsyncMock(return_value=hung)
+            with patch(_INVOKE_PATH,
+                       new=functools.partial(invoke_with_cap_retry, invoke_fn=dispatch)):
                 verdict = await _do_adjudicate(adj)
 
+        dispatch.assert_awaited_once()
         assert verdict.failed is True
         assert verdict.should_allow_creation is False
         rows = await invocation_rows(db_path)

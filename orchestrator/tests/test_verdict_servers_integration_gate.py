@@ -65,13 +65,10 @@ from _workflow_helpers import (
     _init_repo,
     agent_side_artifacts,
 )
-from shared.cli_invoke import (
-    _SCHEMA_OUTPUT_TOOL,
-    AgentFailureKind,
-    AgentResult,
-    SubprocessResult,
-    invoke_claude_agent,
-)
+from shared.agent_failure import AgentFailureKind
+from shared.cli_invoke import invoke_claude_agent
+from shared.cli_result import AgentResult, SubprocessResult
+from shared.transcript import SCHEMA_OUTPUT_TOOL
 
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.artifacts import TaskArtifacts
@@ -890,7 +887,7 @@ class TestSharedMachineryIntact:
         assert argv[argv.index('--tools') + 1] == ''
         assert '--disallowed-tools' not in argv
         assert '*' not in argv
-        assert _SCHEMA_OUTPUT_TOOL not in argv
+        assert SCHEMA_OUTPUT_TOOL not in argv
 
         assert isinstance(result, AgentResult)
         assert result.structured_output == {'summary': 'ok', 'findings': ['a', 'b']}

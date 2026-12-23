@@ -53,7 +53,7 @@ An error payload means step 1 did not run — never read it as "no match". The t
 
 `search_tasks(project_root=…, query=<paraphrase of the statement naming the anchor>, score_threshold=0.6)`. Its corpus excludes `deferred` tasks, which is why step 1 ran first. Read each plausible match with `get_task` before deciding: the same cost at the same anchor → `filed:<id>` (and stamp the key onto that task, below); a near miss → file.
 
-Stamping a key onto an existing task: `update_task(id=<id>, project_root=…, metadata={"x_finding_key": [<existing keys…>, <key>]})` — a list write replaces, so carry the keys already there.
+Stamping a key onto an existing task: `update_task(id=<id>, project_root=…, metadata={"x_finding_key": [<existing keys…>, <key>]}, metadata_mode="merge")` — a list write replaces, so carry the keys already there.
 
 ### §8 step 3 — the curator
 

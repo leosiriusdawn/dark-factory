@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import deliver
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _harness_mock_rig import make_harness_with_mocks as _make_harness_with_mocks
 from _harness_mock_rig import query_events as _query_events
@@ -101,7 +102,7 @@ class TestHarnessPauseScheduler:
         """Every pause class records the EWA — it is evidence, not a trip flag.
 
         The restore-time decision keys on the pause class, never on the
-        presence of a value.  So a watcher-guard pause records the EWA too: it is forensic context for the
+        presence of a value.  So a cost-ceiling pause records the EWA too: it is forensic context for the
         operator reading the row, and recording it uniformly is what makes the
         evidence-vs-halt split structural to pause_scheduler rather than
         EWA-specific.
@@ -109,7 +110,7 @@ class TestHarnessPauseScheduler:
         harness, mock_run_store, _ = _make_harness_with_mocks(tmp_path)
         harness._ewa_value = 4.2
 
-        await harness.pause_scheduler('watcher_crashloop: 5 restarts', PauseClass.WATCHER_GUARD)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
 
         mock_run_store.save_scheduler_pause.assert_called_once()
         recorded = mock_run_store.save_scheduler_pause.call_args.kwargs.get('ewa_value')
@@ -289,17 +290,26 @@ class TestHarnessRestartPersistence:
         return cls._harness_over(tmp_path, seeder, threshold), seeder
 
     @pytest.mark.asyncio
-    async def test_a_legacy_park_stop_hold_is_declined_and_cleared_on_restart(
-        self, tmp_path: Path,
+    @pytest.mark.parametrize(
+        ('pause_class', 'reason'),
+        [
+            pytest.param(PauseClass.PARK_STOP, 'park-stop: 5 blocked', id='park_stop'),
+            pytest.param(
+                PauseClass.WATCHER_GUARD, 'watcher_crashloop: 5 exits in 600s', id='watcher_guard',
+            ),
+        ],
+    )
+    async def test_a_legacy_non_halting_hold_is_declined_and_cleared_on_restart(
+        self, tmp_path: Path, pause_class: PauseClass, reason: str,
     ) -> None:
-        """A park_stop row written before the halt was retired is retired on restart.
+        """A row written before its class's halt was retired is retired on restart.
 
-        The real policy refuses a park-stop halt (task 4688), so the restore
-        declines the row and clears it instead of re-asserting it forever.
+        The real policy refuses a park-stop halt (task 4688) and a watcher-guard
+        halt (task 6473), so the restore declines the row and clears it instead
+        of re-asserting it forever.
         """
         harness, seeder, _ = self._seed_and_load(
-            tmp_path, reason='park-stop: 5 blocked', ewa_value=9.0,
-            pause_class=PauseClass.PARK_STOP,
+            tmp_path, reason=reason, ewa_value=9.0, pause_class=pause_class,
         )
 
         await harness._load_persisted_scheduler_pause()
@@ -311,12 +321,12 @@ class TestHarnessRestartPersistence:
         [restored] = _query_events(harness.event_store, 'scheduler_pause_restored')
         payload = json.loads(restored['data'])
         assert payload['reasserted'] is False
-        assert payload['pause_class'] == 'park_stop'
+        assert payload['pause_class'] == pause_class.value
         assert 'may not halt' in payload['disposition']
 
     @pytest.mark.asyncio
     async def test_non_ewa_pause_does_not_seed_live_ewa_value(self, tmp_path: Path) -> None:
-        """A watcher-guard restore keeps the stored EWA as forensics, not live state.
+        """A cost-ceiling restore keeps the stored EWA as forensics, not live state.
 
         The stored scalar is pause-time evidence for every class (task 4687);
         seeding it into ``_ewa_value`` would turn a restart into a head start
@@ -325,8 +335,8 @@ class TestHarnessRestartPersistence:
         event payload.
         """
         harness, _, _ = self._seed_and_load(
-            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=22.0,
-            pause_class=PauseClass.WATCHER_GUARD, threshold=24.6,
+            tmp_path, reason='cost_ceiling_orch_exceeded', ewa_value=22.0,
+            pause_class=PauseClass.COST_CEILING, threshold=24.6,
         )
 
         await harness._load_persisted_scheduler_pause()
@@ -337,9 +347,9 @@ class TestHarnessRestartPersistence:
         )
         # The blind halt restore is unchanged for this pause class.
         assert harness.scheduler.is_paused is True, (
-            'A watcher-guard halt must still be restored blind'
+            'A cost-ceiling halt must still be restored blind'
         )
-        assert harness._restored_pause_reason == 'watcher_guard: watcher_crashloop: 5 restarts'
+        assert harness._restored_pause_reason == 'cost_ceiling: cost_ceiling_orch_exceeded'
         # ...and the forensics survive where the operator actually reads them.
         assert harness.event_store is not None, 'The helper wires a real EventStore'
         events = _query_events(harness.event_store, 'scheduler_pause_restored')
@@ -356,7 +366,7 @@ class TestHarnessRestartPersistence:
     async def test_resume_after_non_ewa_restore_leaves_ewa_at_zero(
         self, tmp_path: Path,
     ) -> None:
-        """The end-to-end carryover: a watcher-guard restore + resume leaves EWA at 0.
+        """The end-to-end carryover: a cost-ceiling restore + resume leaves EWA at 0.
 
         ``resume_scheduler`` never touches ``_ewa_value`` (task 4687), so a
         value seeded from a stored row would survive an operator resume as a
@@ -364,12 +374,12 @@ class TestHarnessRestartPersistence:
         to never seed it.
         """
         harness, _, _ = self._seed_and_load(
-            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=22.0,
-            pause_class=PauseClass.WATCHER_GUARD, threshold=24.6,
+            tmp_path, reason='cost_ceiling_orch_exceeded', ewa_value=22.0,
+            pause_class=PauseClass.COST_CEILING, threshold=24.6,
         )
 
         await harness._load_persisted_scheduler_pause()
-        await harness.resume_scheduler(PauseClass.WATCHER_GUARD)
+        await harness.resume_scheduler(PauseClass.COST_CEILING)
 
         assert harness.scheduler.is_paused is False, 'The operator resume must take effect'
         assert harness._ewa_value == pytest.approx(0.0), (
@@ -389,8 +399,8 @@ class TestHarnessRestartPersistence:
         on every restart.
         """
         harness, seeder, _ = self._seed_and_load(
-            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=None,
-            pause_class=PauseClass.WATCHER_GUARD,
+            tmp_path, reason='cost_ceiling_orch_exceeded', ewa_value=None,
+            pause_class=PauseClass.COST_CEILING,
         )
         harness.scheduler = Scheduler(
             harness.config, pause_policy_lookup=_refusing_every_halt,
@@ -409,7 +419,7 @@ class TestHarnessRestartPersistence:
         [event] = _query_events(harness.event_store, 'scheduler_pause_restored')
         payload = json.loads(event['data'])
         assert payload['reasserted'] is False
-        assert payload['pause_class'] == 'watcher_guard'
+        assert payload['pause_class'] == 'cost_ceiling'
         assert 'may not halt' in payload['disposition']
 
     @pytest.mark.asyncio
@@ -426,10 +436,10 @@ class TestHarnessRestartPersistence:
         seeder = RunStore(db_path)
         seeder.save_scheduler_pause(
             project_id=project_id_for_root(tmp_path),
-            reason='pre-restart watcher guard',
+            reason='pre-restart cost ceiling',
             pause_at_iso='2026-05-13T22:00:00+00:00',
             set_by_run_id='prior-run-id',
-            pause_class=PauseClass.WATCHER_GUARD,
+            pause_class=PauseClass.COST_CEILING,
         )
 
         # Build a fresh Harness (without calling run()) and inject the real RunStore.
@@ -445,10 +455,10 @@ class TestHarnessRestartPersistence:
         assert harness.scheduler.is_paused is True, (
             'Scheduler must be paused after loading persisted pause state'
         )
-        assert harness.scheduler.pause_reason == 'pre-restart watcher guard', (
-            f'Expected pause_reason "pre-restart watcher guard"; got {harness.scheduler.pause_reason!r}'
+        assert harness.scheduler.pause_reason == 'pre-restart cost ceiling', (
+            f'Expected pause_reason "pre-restart cost ceiling"; got {harness.scheduler.pause_reason!r}'
         )
-        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
 
         # Assert the persisted row was NOT re-written on restart: re-load from
         # disk and check every field still matches the seed values.  This is
@@ -456,12 +466,12 @@ class TestHarnessRestartPersistence:
         # would pass vacuously because the load path never invokes save.
         [reloaded] = RunStore(db_path).load_scheduler_pauses(project_id_for_root(tmp_path))
         assert reloaded == {
-            'reason': 'pre-restart watcher guard',
+            'reason': 'pre-restart cost ceiling',
             'pause_at': '2026-05-13T22:00:00+00:00',
             'set_by_run_id': 'prior-run-id',
             # Task 4559: the seed above omits ewa_value, so it reads back NULL.
             'ewa_value': None,
-            'pause_class': PauseClass.WATCHER_GUARD,
+            'pause_class': PauseClass.COST_CEILING,
             'hold_owner': None,
             'expires_at': None,
         }, (
@@ -486,10 +496,10 @@ class TestHarnessRestartPersistence:
         seeder = RunStore(db_path)
         seeder.save_scheduler_pause(
             project_id=project_id_for_root(tmp_path),
-            reason='pre-restart watcher guard',
+            reason='pre-restart cost ceiling',
             pause_at_iso='2026-05-13T22:00:00+00:00',
             set_by_run_id='prior-run-007',
-            pause_class=PauseClass.WATCHER_GUARD,
+            pause_class=PauseClass.COST_CEILING,
         )
 
         # Build a Harness with a real EventStore so we can query emitted events.
@@ -513,8 +523,8 @@ class TestHarnessRestartPersistence:
         )
         import json
         data = json.loads(rows[0]['data'])
-        assert data['reason'] == 'pre-restart watcher guard', (
-            f'Expected reason "pre-restart watcher guard"; got {data["reason"]!r}'
+        assert data['reason'] == 'pre-restart cost ceiling', (
+            f'Expected reason "pre-restart cost ceiling"; got {data["reason"]!r}'
         )
         assert data['pause_at'] == '2026-05-13T22:00:00+00:00', (
             f'Expected pause_at to match; got {data["pause_at"]!r}'
@@ -522,7 +532,7 @@ class TestHarnessRestartPersistence:
         assert data['restored_from_run_id'] == 'prior-run-007', (
             f'Expected restored_from_run_id "prior-run-007"; got {data["restored_from_run_id"]!r}'
         )
-        assert data['pause_class'] == 'watcher_guard'
+        assert data['pause_class'] == 'cost_ceiling'
 
     @pytest.mark.asyncio
     async def test_legacy_null_class_row_reasserts_as_operator(self, tmp_path: Path) -> None:
@@ -557,7 +567,7 @@ class TestHarnessRestartPersistence:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'pause_class', [PauseClass.COST_CEILING, PauseClass.WATCHER_GUARD],
+        'pause_class', [PauseClass.COST_CEILING, PauseClass.NO_LANDINGS],
     )
     async def test_reassert_classes_restore_blind_with_their_own_class(
         self, tmp_path: Path, pause_class: PauseClass,
@@ -592,7 +602,7 @@ class TestHarnessRestartPersistence:
     ) -> None:
         seeder, _ = self._seeder(tmp_path)
         self._seed_hold(
-            tmp_path, seeder, PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior',
+            tmp_path, seeder, PauseClass.COST_CEILING, 'cost_ceiling_orch_exceeded: prior',
             '2026-05-13T22:00:00+00:00',
         )
         self._seed_hold(tmp_path, seeder, PauseClass.OPERATOR, 'quiesce', '2026-05-13T23:00:00+00:00')
@@ -605,10 +615,10 @@ class TestHarnessRestartPersistence:
             (hold.pause_class, hold.reason, hold.held_since.isoformat())
             for hold in harness.scheduler.active_holds
         ] == [
-            (PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior', '2026-05-13T22:00:00+00:00'),
+            (PauseClass.COST_CEILING, 'cost_ceiling_orch_exceeded: prior', '2026-05-13T22:00:00+00:00'),
             (PauseClass.OPERATOR, 'quiesce', '2026-05-13T23:00:00+00:00'),
         ]
-        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
         assert seeder.load_scheduler_pauses(project_id_for_root(tmp_path)) == rows_before
         assert harness.event_store is not None
         restored = [
@@ -616,7 +626,7 @@ class TestHarnessRestartPersistence:
             for row in _query_events(harness.event_store, 'scheduler_pause_restored')
         ]
         assert [(e['pause_class'], e['reasserted']) for e in restored] == [
-            ('watcher_guard', True), ('operator', True),
+            ('cost_ceiling', True), ('operator', True),
         ]
 
     @pytest.mark.asyncio
@@ -628,16 +638,16 @@ class TestHarnessRestartPersistence:
             tmp_path, seeder, PauseClass.PARK_STOP, 'park-stop: 5 blocked', '2026-05-13T21:00:00+00:00',
         )
         self._seed_hold(
-            tmp_path, seeder, PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior',
+            tmp_path, seeder, PauseClass.COST_CEILING, 'cost_ceiling_orch_exceeded: prior',
             '2026-05-13T22:00:00+00:00',
         )
         harness = self._harness_over(tmp_path, seeder, 24.6)
 
         await harness._load_persisted_scheduler_pause()
 
-        assert harness.scheduler.active_holds.classes() == (PauseClass.WATCHER_GUARD,)
+        assert harness.scheduler.active_holds.classes() == (PauseClass.COST_CEILING,)
         assert [row['pause_class'] for row in seeder.load_scheduler_pauses(project_id_for_root(tmp_path))] == [
-            PauseClass.WATCHER_GUARD,
+            PauseClass.COST_CEILING,
         ]
         assert harness.event_store is not None
         events = _query_events(harness.event_store, 'scheduler_pause_restored')
@@ -647,15 +657,15 @@ class TestHarnessRestartPersistence:
             'The last restore event must leave the pause held for its readers'
         )
         assert harness._restored_pause_reason is not None
-        assert 'watcher_crashloop: prior' in harness._restored_pause_reason
+        assert 'cost_ceiling_orch_exceeded: prior' in harness._restored_pause_reason
         assert 'park-stop' not in harness._restored_pause_reason
 
     @pytest.mark.parametrize(
         ('seeded', 'repend_survives'),
         [
-            pytest.param((PauseClass.WATCHER_GUARD,), True, id='every-row-reasserted'),
+            pytest.param((PauseClass.COST_CEILING,), True, id='every-row-reasserted'),
             pytest.param(
-                (PauseClass.PARK_STOP, PauseClass.WATCHER_GUARD), False,
+                (PauseClass.PARK_STOP, PauseClass.COST_CEILING), False,
                 id='a-declined-row-beside-a-surviving-hold',
             ),
         ],
@@ -688,7 +698,7 @@ class TestHarnessRestartPersistence:
 
         await harness._load_persisted_scheduler_pause()
 
-        assert harness.scheduler.active_holds.classes() == (PauseClass.WATCHER_GUARD,)
+        assert harness.scheduler.active_holds.classes() == (PauseClass.COST_CEILING,)
         repended = digest.repended_during_current_pause(tmp_path / 'events.db')
         assert [r.task_id for r in repended] == (['42'] if repend_survives else [])
 
@@ -699,7 +709,7 @@ class TestHarnessRestartPersistence:
         """One bad row never fails the restore open; its hold is kept from now."""
         seeder, _ = self._seeder(tmp_path)
         self._seed_hold(tmp_path, seeder, PauseClass.OPERATOR, 'quiesce', '2026-05-13T23:00:00+00:00')
-        self._seed_hold(tmp_path, seeder, PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior', 'garbled')
+        self._seed_hold(tmp_path, seeder, PauseClass.COST_CEILING, 'cost_ceiling_orch_exceeded: prior', 'garbled')
         harness = self._harness_over(tmp_path, seeder, 24.6)
         before = datetime.now(UTC)
 
@@ -707,7 +717,7 @@ class TestHarnessRestartPersistence:
 
         after = datetime.now(UTC)
         operator = harness.scheduler.active_holds.get(PauseClass.OPERATOR)
-        guard = harness.scheduler.active_holds.get(PauseClass.WATCHER_GUARD)
+        guard = harness.scheduler.active_holds.get(PauseClass.COST_CEILING)
         assert operator is not None
         assert operator.held_since.isoformat() == '2026-05-13T23:00:00+00:00'
         assert guard is not None
@@ -731,8 +741,8 @@ class TestSchedulerPauseEscalation:
         harness._escalation_queue = queue
 
         await harness.pause_scheduler(
-            'watcher_crashloop: 5 restarts in 1h',
-            PauseClass.WATCHER_GUARD,
+            'cost_ceiling_orch_exceeded',
+            PauseClass.COST_CEILING,
         )
 
         sentinel = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
@@ -770,7 +780,7 @@ class TestSchedulerPauseEscalation:
 
         esc = await self._filed_pause_l1(tmp_path, 'cost ceiling reached')
 
-        assert '(cost_ceiling, watcher_guard)' in esc.detail
+        assert '(cost_ceiling)' in esc.detail
 
     @pytest.mark.asyncio
     async def test_pause_l1_summary_keeps_a_long_reason_whole(self, tmp_path: Path) -> None:
@@ -825,10 +835,10 @@ class TestSchedulerPauseEscalation:
         seeder = RunStore(db_dir / 'runs.db')
         seeder.save_scheduler_pause(
             project_id=project_id_for_root(tmp_path),
-            reason='watcher_crashloop: 5 restarts in 1h',
+            reason='cost_ceiling_orch_exceeded',
             pause_at_iso='2026-05-27T09:00:00+00:00',
             set_by_run_id='prior-run-xyz',
-            pause_class=PauseClass.WATCHER_GUARD,
+            pause_class=PauseClass.COST_CEILING,
         )
 
         harness, _, _ = _make_harness_with_mocks(tmp_path)
@@ -855,10 +865,10 @@ class TestSchedulerPauseEscalation:
         seeder = RunStore(db_dir / 'runs.db')
         seeder.save_scheduler_pause(
             project_id=project_id_for_root(tmp_path),
-            reason='watcher_crashloop: prior',
+            reason='cost_ceiling_orch_exceeded: prior',
             pause_at_iso='2026-05-27T09:00:00+00:00',
             set_by_run_id='prior-run-xyz',
-            pause_class=PauseClass.WATCHER_GUARD,
+            pause_class=PauseClass.COST_CEILING,
         )
 
         harness, _, _ = _make_harness_with_mocks(tmp_path)
@@ -897,7 +907,7 @@ class TestSchedulerPauseEscalation:
         db_dir.mkdir(parents=True)
         seeder = RunStore(db_dir / 'runs.db')
         for pause_class, reason, pause_at in (
-            (PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior', '2026-05-27T09:00:00+00:00'),
+            (PauseClass.COST_CEILING, 'cost_ceiling_orch_exceeded: prior', '2026-05-27T09:00:00+00:00'),
             (PauseClass.OPERATOR, 'quiesce', '2026-05-27T10:00:00+00:00'),
         ):
             seeder.save_scheduler_pause(
@@ -916,7 +926,7 @@ class TestSchedulerPauseEscalation:
         harness._file_restored_pause_escalation()
 
         [sentinel] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
-        assert 'watcher_guard: watcher_crashloop: prior' in sentinel.detail
+        assert 'cost_ceiling: cost_ceiling_orch_exceeded: prior' in sentinel.detail
         assert 'operator: quiesce' in sentinel.detail
 
     @staticmethod
@@ -963,7 +973,7 @@ class TestSchedulerPauseEscalation:
         assert record.status == 'dismissed'
         assert harness.scheduler.is_paused is False
 
-        await harness.pause_scheduler('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: t', PauseClass.COST_CEILING)
 
         [announced] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
         assert announced.id != stale.id
@@ -976,7 +986,7 @@ class TestSchedulerPauseEscalation:
         harness, queue, stale = self._restart_over_a_park_stop_hold(tmp_path)
 
         await harness._load_persisted_scheduler_pause()
-        harness.scheduler.pause('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+        harness.scheduler.pause('cost_ceiling_orch_exceeded: t', PauseClass.COST_CEILING)
         harness._file_restored_pause_escalation()
 
         assert [e.id for e in queue.get_pending() if e.task_id == '__scheduler__'] == [stale.id]
@@ -1039,7 +1049,7 @@ class TestHarnessIdleWhilePaused:
         harness.scheduler.seed_first_eligible = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
-        harness._enforce_cost_ceilings = AsyncMock()
+        harness._enforce_orch_cost_ceiling = AsyncMock()
 
         # Real scheduler: empty tree, never dispatches, starts paused.
         harness.scheduler.acquire_next = AsyncMock(return_value=None)
@@ -1132,7 +1142,7 @@ class TestHarnessRunForever:
         harness.scheduler.seed_first_eligible = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
-        harness._enforce_cost_ceilings = AsyncMock()
+        harness._enforce_orch_cost_ceiling = AsyncMock()
 
     @pytest.mark.asyncio
     async def test_run_forever_idles_on_empty_tree(
@@ -1262,9 +1272,12 @@ class TestHarnessRunForever:
 
 
 class TestHarnessCostCeiling:
-    """Tests for cost-ceiling config fields and _enforce_cost_ceilings.
+    """Tests for cost-ceiling config fields and _enforce_orch_cost_ceiling.
 
     Task 1323 — AFK hardening: Daily cost ceiling with watcher + orch-wide budgets.
+    Task 14413 (Leo ruling on gate 14412): the dispatch-tick check enforces only
+    the orch-wide ceiling; the watcher ceiling suspends the watcher supervisor's
+    rotations and never pauses dispatch.
     """
 
     # ------------------------------------------------------------------
@@ -1279,8 +1292,8 @@ class TestHarnessCostCeiling:
         # really isolates is pinned by
         # orchestrator/tests/test_code_default_hatch_guard.py::TestHatchEfficacy.
         config = OrchestratorConfig(project_root=tmp_path)
-        assert config.watcher_daily_cost_ceiling_usd == 150.0, (
-            f'Expected 150.0; got {config.watcher_daily_cost_ceiling_usd!r}'
+        assert config.watcher_daily_cost_ceiling_usd == 500.0, (
+            f'Expected 500.0; got {config.watcher_daily_cost_ceiling_usd!r}'
         )
         assert config.orch_daily_cost_ceiling_usd == 10000.0, (
             f'Expected 10000.0; got {config.orch_daily_cost_ceiling_usd!r}'
@@ -1429,28 +1442,32 @@ class TestHarnessCostCeiling:
         )
 
     # ------------------------------------------------------------------
-    # Step 7 — _enforce_cost_ceilings: watcher ceiling trip
+    # Watcher spend never pauses dispatch (task 14413, gate 14412)
     # ------------------------------------------------------------------
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_watcher_trip(
+    async def test_watcher_spend_over_its_ceiling_never_pauses_dispatch(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """Watcher cost exceeding watcher_daily_cost_ceiling_usd pauses the scheduler.
+        """Watcher spend over watcher_daily_cost_ceiling_usd leaves dispatch running.
 
-        Watcher sum > watcher ceiling; total still under orch ceiling.
-        Expects: is_paused=True, reason='cost_ceiling_watcher_exceeded',
-        RunStore.save_scheduler_pause called with that reason.
+        Watcher sum (11.0) > watcher ceiling (10.0); total still under the orch
+        ceiling.  The dispatch-tick check enforces only the orch-wide ceiling:
+        no pause, no hold, no persisted pause row, and no escalation (neither
+        the scheduler-pause L1 nor the watcher_supervisor_down L2, which only
+        the supervisor loop files for watcher spend).
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
-            watcher_daily_cost_ceiling_usd=10.0,   # will be exceeded
-            orch_daily_cost_ceiling_usd=1000.0,    # will NOT be exceeded
+            watcher_daily_cost_ceiling_usd=10.0,   # exceeded by watcher spend
+            orch_daily_cost_ceiling_usd=1000.0,    # NOT exceeded
         )
         harness = Harness(config)
         mock_run_store = MagicMock(spec=RunStore)
         harness._run_store = mock_run_store
         harness._run_id = 'run-test-ceil-0001'
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
         store = await _cost_store_factory()
         harness.cost_store = store
 
@@ -1466,34 +1483,22 @@ class TestHarnessCostCeiling:
                 completed_at=_iso(timedelta(hours=-(i + 1))),
             )
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
-        assert harness.scheduler.is_paused is True, (
-            'Scheduler must be paused when watcher cost exceeds ceiling'
+        assert harness.scheduler.is_paused is False, (
+            'Watcher spend over its ceiling must never pause dispatch'
         )
-        assert harness.scheduler.pause_reason == 'cost_ceiling_watcher_exceeded', (
-            f'Expected cost_ceiling_watcher_exceeded; got {harness.scheduler.pause_reason!r}'
-        )
-        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
-        mock_run_store.save_scheduler_pause.assert_called_once()
-        call_args = mock_run_store.save_scheduler_pause.call_args
-        kwargs = {**call_args.kwargs}
-        args = call_args.args or ()
-        all_args = dict(zip(
-            ['project_id', 'reason', 'pause_at_iso', 'set_by_run_id'],
-            args, strict=False,
-        ))
-        all_args.update(kwargs)
-        assert all_args.get('reason') == 'cost_ceiling_watcher_exceeded', (
-            f'Expected reason=cost_ceiling_watcher_exceeded in RunStore call; got {all_args!r}'
-        )
+        assert not harness.scheduler.active_holds.classes()
+        mock_run_store.save_scheduler_pause.assert_not_called()
+        assert queue.find_pending_l2_by_root_cause(harness._WATCHER_OUTAGE_ROOT_CAUSE) is None
+        assert queue.get_pending() == [], queue.get_pending()
 
     # ------------------------------------------------------------------
-    # Step 9 — _enforce_cost_ceilings: orch-wide, ordering, idempotency
+    # Step 9 — _enforce_orch_cost_ceiling: orch-wide, ordering, idempotency
     # ------------------------------------------------------------------
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_orch_wide_trip(
+    async def test_enforce_orch_cost_ceiling_orch_wide_trip(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
         """Orch-wide cost exceeding orch ceiling pauses with 'cost_ceiling_orch_exceeded'.
@@ -1523,7 +1528,7 @@ class TestHarnessCostCeiling:
             completed_at=_iso(timedelta(hours=-1)),
         )
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
         assert harness.scheduler.is_paused is True
         assert harness.scheduler.pause_reason == 'cost_ceiling_orch_exceeded', (
@@ -1532,7 +1537,7 @@ class TestHarnessCostCeiling:
         assert harness.scheduler.pause_class is PauseClass.COST_CEILING
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_both_under_no_pause(
+    async def test_enforce_orch_cost_ceiling_both_under_no_pause(
         self, tmp_path: Path, _cost_store_factory, forbid_live_mcp
     ) -> None:
         """When both ceilings are NOT exceeded, scheduler is not paused."""
@@ -1560,7 +1565,7 @@ class TestHarnessCostCeiling:
             completed_at=_iso(timedelta(hours=-1)),
         )
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
         assert harness.scheduler.is_paused is False, (
             'Scheduler must NOT be paused when both costs are under ceilings'
@@ -1577,10 +1582,10 @@ class TestHarnessCostCeiling:
         )
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_both_exceed_watcher_reason_wins(
+    async def test_both_over_pauses_with_the_orch_reason(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """When BOTH ceilings would be exceeded, watcher reason wins (checked first)."""
+        """When BOTH ceilings are exceeded, dispatch pauses for the orch-wide ceiling only."""
         config = OrchestratorConfig(
             project_root=tmp_path,
             watcher_daily_cost_ceiling_usd=5.0,   # WILL be exceeded
@@ -1615,20 +1620,20 @@ class TestHarnessCostCeiling:
         )
         # Total = 13.0 > orch ceiling 10.0; watcher = 8.0 > watcher ceiling 5.0
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
-        assert harness.scheduler.pause_reason == 'cost_ceiling_watcher_exceeded', (
-            f'Watcher reason must win when both ceilings trip; '
+        assert harness.scheduler.pause_reason == 'cost_ceiling_orch_exceeded', (
+            f'Only the orch-wide ceiling pauses dispatch; '
             f'got {harness.scheduler.pause_reason!r}'
         )
-        # save_scheduler_pause called exactly once (watcher branch returns early)
+        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
         mock_run_store.save_scheduler_pause.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_already_paused_no_extra_call(
+    async def test_enforce_orch_cost_ceiling_already_paused_no_extra_call(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """When scheduler is already paused, _enforce_cost_ceilings() returns immediately.
+        """When scheduler is already paused, _enforce_orch_cost_ceiling() returns immediately.
 
         No additional RunStore.save_scheduler_pause call is made.
         """
@@ -1651,7 +1656,7 @@ class TestHarnessCostCeiling:
             completed_at=_iso(timedelta(hours=-1)),
         )
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
         mock_run_store.save_scheduler_pause.assert_not_called()
         # Original pause reason must be preserved
@@ -1665,7 +1670,7 @@ class TestHarnessCostCeiling:
     async def test_cost_ceiling_trip_acquire_next_returns_none(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """After _enforce_cost_ceilings trips, acquire_next() returns None.
+        """After _enforce_orch_cost_ceiling trips, acquire_next() returns None.
 
         Proves the trip→pause→no-dispatch chain end-to-end via the task-1322
         machinery (scheduler.is_paused short-circuits acquire_next()), without
@@ -1673,8 +1678,8 @@ class TestHarnessCostCeiling:
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
-            watcher_daily_cost_ceiling_usd=5.0,   # will be exceeded
-            orch_daily_cost_ceiling_usd=1000.0,
+            watcher_daily_cost_ceiling_usd=1000.0,
+            orch_daily_cost_ceiling_usd=5.0,      # will be exceeded
         )
         harness = Harness(config)
         harness.scheduler.finish_startup()
@@ -1684,10 +1689,10 @@ class TestHarnessCostCeiling:
         store = await _cost_store_factory()
         harness.cost_store = store
 
-        # Seed watcher row exceeding ceiling.
+        # Seed a non-watcher row exceeding the orch-wide ceiling.
         await store.save_invocation(
             run_id='r1', task_id='t1', project_id='dark_factory',
-            account_name='acct', model='opus', role='escalation-watcher-auto',
+            account_name='acct', model='sonnet', role='orchestrator',
             cost_usd=10.0, input_tokens=None, output_tokens=None,
             cache_read_tokens=None, cache_create_tokens=None,
             duration_ms=100, capped=False,
@@ -1696,9 +1701,9 @@ class TestHarnessCostCeiling:
         )
 
         # Trip the ceiling.
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
         assert harness.scheduler.is_paused is True
-        assert harness.scheduler.pause_reason == 'cost_ceiling_watcher_exceeded'
+        assert harness.scheduler.pause_reason == 'cost_ceiling_orch_exceeded'
 
         # The task-1322 machinery: acquire_next() must return None when paused.
         result = await harness.scheduler.acquire_next()
@@ -1707,20 +1712,20 @@ class TestHarnessCostCeiling:
         )
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_query_exception_no_pause(
+    async def test_enforce_orch_cost_ceiling_query_exception_no_pause(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """DB query failure in _enforce_cost_ceilings does not pause the scheduler.
+        """DB query failure in _enforce_orch_cost_ceiling does not pause the scheduler.
 
-        The watcher ceiling (10.0) would be exceeded by the seeded cost (15.0)
+        The orch-wide ceiling (10.0) would be exceeded by the seeded cost (15.0)
         if the query succeeded, but closing the DB connection before the call
         forces a query failure.  Fail-open is the intentional contract: a
         transient DB error must never stop dispatch.  Task 1323.
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
-            watcher_daily_cost_ceiling_usd=10.0,
-            orch_daily_cost_ceiling_usd=100.0,
+            watcher_daily_cost_ceiling_usd=1000.0,
+            orch_daily_cost_ceiling_usd=10.0,
         )
         harness = Harness(config)
         mock_run_store = MagicMock(spec=RunStore)
@@ -1729,10 +1734,10 @@ class TestHarnessCostCeiling:
         store = await _cost_store_factory()
         harness.cost_store = store
 
-        # Seed watcher cost that would exceed the ceiling …
+        # Seed a cost that would exceed the orch-wide ceiling …
         await store.save_invocation(
             run_id='r1', task_id='t1', project_id='dark_factory',
-            account_name='acct', model='opus', role='escalation-watcher-auto',
+            account_name='acct', model='sonnet', role='orchestrator',
             cost_usd=15.0, input_tokens=None, output_tokens=None,
             cache_read_tokens=None, cache_create_tokens=None,
             duration_ms=100, capped=False,
@@ -1744,7 +1749,7 @@ class TestHarnessCostCeiling:
         # The fixture teardown calls close() again, which is idempotent.
         await store.close()
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
         assert harness.scheduler.is_paused is False, (
             'Scheduler must NOT be paused when cost query fails (fail-open)'
@@ -1752,22 +1757,22 @@ class TestHarnessCostCeiling:
         mock_run_store.save_scheduler_pause.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_delegates_to_cost_totals_in_window(
+    async def test_enforce_orch_cost_ceiling_delegates_to_cost_totals_in_window(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """_enforce_cost_ceilings delegates to cost_store.cost_totals_in_window.
+        """_enforce_orch_cost_ceiling delegates to cost_store.cost_totals_in_window.
 
         Monkeypatches cost_totals_in_window to a stub returning (total, watcher)
-        values that trip the watcher ceiling.  Asserts:
+        values that trip the orch-wide ceiling.  Asserts:
         - stub called exactly once
         - start ≈ now-24h (within 10s) and end ≈ now (within 10s),
           regardless of whether passed positionally or as keyword args
-        - scheduler was paused with cost_ceiling_watcher_exceeded
+        - scheduler was paused with cost_ceiling_orch_exceeded
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
-            watcher_daily_cost_ceiling_usd=5.0,
-            orch_daily_cost_ceiling_usd=1000.0,
+            watcher_daily_cost_ceiling_usd=1000.0,
+            orch_daily_cost_ceiling_usd=5.0,
         )
         harness = Harness(config)
         mock_run_store = MagicMock(spec=RunStore)
@@ -1776,12 +1781,12 @@ class TestHarnessCostCeiling:
         store = await _cost_store_factory()
         harness.cost_store = store
 
-        # Stub returns (total, watcher) that trips the watcher ceiling.
-        stub = AsyncMock(return_value=(20.0, 10.0))  # watcher=10.0 > ceiling=5.0
+        # Stub returns (total, watcher) that trips the orch-wide ceiling.
+        stub = AsyncMock(return_value=(20.0, 0.0))  # total=20.0 > ceiling=5.0
         store.cost_totals_in_window = stub
 
         before = datetime.now(UTC)
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
         after = datetime.now(UTC)
 
         # Exactly one call was made.
@@ -1806,9 +1811,9 @@ class TestHarnessCostCeiling:
             f'now_dt {now_dt} not within 10s of now'
         )
 
-        # Watcher ceiling was tripped.
+        # Orch-wide ceiling was tripped.
         assert harness.scheduler.is_paused is True
-        assert harness.scheduler.pause_reason == 'cost_ceiling_watcher_exceeded'
+        assert harness.scheduler.pause_reason == 'cost_ceiling_orch_exceeded'
 
 
 class TestDigestConfig:
@@ -1876,9 +1881,12 @@ class TestDigestConfig:
 # ---------------------------------------------------------------------------
 
 
-def _make_fake_escalation(task_id: str = 't1') -> object:
-    """Build a minimal Escalation instance for callback tests."""
-    from escalation.models import Escalation
+def _make_fake_escalation(task_id: str = 't1') -> Escalation:
+    """Build a minimal Escalation instance for callback tests.
+
+    It is resolved, so the queue could deliver it to the resolve callback too
+    (``_on_escalation`` takes any record).
+    """
     return Escalation(
         id=f'esc-{task_id}-1',
         task_id=task_id,
@@ -1886,6 +1894,7 @@ def _make_fake_escalation(task_id: str = 't1') -> object:
         severity='info',
         category='infra_issue',
         summary='s',
+        status='resolved',
     )
 
 
@@ -1923,8 +1932,8 @@ class TestHarnessEscalationEventCounter:
         harness._on_escalation(esc)
         harness._on_escalation(esc)
         harness._on_escalation(esc)
-        harness._on_escalation_resolved(esc)
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
+        deliver(harness, esc)
 
         assert harness._escalation_event_count == 5, (
             f'Expected 5 (3 submit + 2 resolve); got {harness._escalation_event_count}'
@@ -1978,8 +1987,8 @@ class TestHarnessEscalationEventCounter:
         harness._on_escalation(esc)
         harness._on_escalation(esc)
         harness._on_escalation(esc)
-        harness._on_escalation_resolved(esc)
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
+        deliver(harness, esc)
 
         assert harness._escalation_event_count == 5, (
             f'Expected 5 lifecycle events (3 submit + 2 resolve); '
@@ -2644,19 +2653,19 @@ class TestForceHaltScheduler:
         """The operator hold joins the held one; the scalar still reports the oldest."""
         harness, _, _ = _make_harness_with_mocks(tmp_path)
         await harness.pause_scheduler(
-            'watcher_crashloop: 5 exits in 600s', PauseClass.WATCHER_GUARD,
+            'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING,
         )
 
         result = await harness.force_halt_scheduler('operator halt: belt and braces')
 
-        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
         assert set(harness.scheduler.active_holds.classes()) == {
-            PauseClass.WATCHER_GUARD, PauseClass.OPERATOR,
+            PauseClass.COST_CEILING, PauseClass.OPERATOR,
         }
         assert result['was_paused'] is True
-        assert result['prior_pause_class'] == 'watcher_guard'
+        assert result['prior_pause_class'] == 'cost_ceiling'
         assert result['requested_pause_class'] == 'operator'
-        assert result['active_holds'] == ['watcher_guard', 'operator']
+        assert result['active_holds'] == ['cost_ceiling', 'operator']
         assert 'pause_class' not in result
 
     @pytest.mark.asyncio

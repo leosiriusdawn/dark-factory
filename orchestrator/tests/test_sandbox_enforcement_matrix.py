@@ -65,7 +65,7 @@ from orchestrator.mcp import markup_journal, plan_tools
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
 from orchestrator.stale_pick_markers import clear_stale_pick_markers
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
 
 # subprocess timeout for each sandboxed inner command — comfortably under
 # this suite's 60s per-test pytest-timeout even accounting for scaffold

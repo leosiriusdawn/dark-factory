@@ -52,6 +52,7 @@ class RosterProject(_Frozen):
     task_slots: int | None = Field(default=None, ge=0)
     trust: Trust = 'probation'
     disk_footprint_gib: int | None = Field(default=None, ge=0)
+    min_free_disk_gib: int = Field(default=0, ge=0)
     host_config: dict[str, Any] = {}
 
 
@@ -100,6 +101,7 @@ class RosterRunner:
     trust: Trust
     watchdog_heartbeat_timeout_secs: float | None = None
     project_checkout_path: str | None = None
+    min_free_disk_gib: int = 0
 
 
 class Roster(_Frozen):
@@ -144,6 +146,7 @@ def _runner(name: str, host: RosterHost, project: RosterProject) -> RosterRunner
         trust=project.trust,
         watchdog_heartbeat_timeout_secs=host.watchdog_heartbeat_timeout_secs,
         project_checkout_path=project.host_config.get(_HOST_PROJECT_ROOT_KEY),
+        min_free_disk_gib=project.min_free_disk_gib,
     )
 
 

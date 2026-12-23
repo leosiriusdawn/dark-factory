@@ -247,7 +247,7 @@ async def validate_done_provenance(
     1. THE CALLER BAR (:func:`_provenance_caller_refusal`), on the CLAIMED
        kind. The ``deterministic-*`` family (PRD C5 / D11, task 5241) asserts
        a MACHINE observation whose only live producer is DeterministicRunner:
-       a ``recon-stage-`` caller is refused unconditionally (config-free,
+       a recon-stage caller (either spelling) is refused unconditionally (config-free,
        incident 5156), and any other caller must match a prefix in
        ``reconciliation.deterministic_provenance_allowed_agent_prefixes``
        (deny-on-missing; see ``middleware/done_provenance_authz.py``). Both
@@ -288,8 +288,8 @@ async def validate_done_provenance(
 
     ``is_recon_stage`` mirrors
     ``middleware/task_interceptor.py::TaskInterceptor._apply_status_transition``'s
-    ``is_recon_stage_write`` classification (``agent_id.startswith(
-    'recon-stage-')``). It is passed SEPARATELY from ``agent_id`` rather than
+    ``is_recon_stage_write`` classification
+    (``shared/agent_identity.py::AgentIdentity.is_recon_stage``). It is passed SEPARATELY from ``agent_id`` rather than
     re-derived here so this function and the transition gate can never
     disagree about who is a recon stage. ``agent_id`` and ``config`` default
     to the denying value, so a caller that forgets to thread them refuses
@@ -565,8 +565,8 @@ def _done_evidence_stale_error(
 
     Structured fields only, no prose — MCP callers (scheduler, steward)
     branch on ``error`` uniformly, matching the flat refusal shape of the
-    interceptor's other done-write gates
-    (``middleware/task_interceptor.py::_terminal_exit_error``,
+    other done-write refusals
+    (``backends/task_backend_errors.py::IllegalTransitionError.to_error_dict``,
     ``middleware/task_interceptor.py::_done_gate_error``).
     """
     return {

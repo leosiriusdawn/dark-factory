@@ -52,17 +52,15 @@ from fused_memory.maintenance.link_heal_store import (
     text_sha256,
 )
 from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
     ORCHESTRATOR_COMPLETION_SOURCE,
+    PARENT_ID_KEY,
     TRIAGE_CONTESTED_METADATA_KEY,
 )
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.models.scope import Scope
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.memory_service import MemoryService

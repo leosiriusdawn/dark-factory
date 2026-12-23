@@ -34,6 +34,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Generic, Literal, TypeVar
 
+import _checkout as _checkout
 import orchestrator_projects
 from _task_db_scan import (
     runs_db_path,
@@ -43,16 +44,16 @@ from escalation.authority import HOST_FILER_ROLES
 from escalation.models import Escalation
 from escalation.scan import iter_all_escalation_paths
 from escalation.shadow_ruling import AgreementReport, ClassAgreement, agreement_report
-from orchestrator.decision_registry import (
+from orchestrator.digest import ModelRoleRow, query_landings_in_window, query_model_role_rollup
+from shared.project_id import fold_project_token
+from shared.quality_series import UnrecognisedTrainEvent
+from shared.quality_series.git_lines import GitObjectMissing, GitTimeout, GitUnavailable
+from shared.session.decisions import (
     DecisionRecord,
     DecisionState,
     decisions_dir,
     normalize_escalations_dir,
 )
-from orchestrator.digest import ModelRoleRow, query_landings_in_window, query_model_role_rollup
-from shared.project_id import fold_project_token
-from shared.quality_series import UnrecognisedTrainEvent
-from shared.quality_series.git_lines import GitObjectMissing, GitTimeout, GitUnavailable
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable, connect_ro
 from sitting import inventory, payloads
 from sitting.inventory import QUEUE_SUBDIRS, PendingRecords, Shortfall
@@ -396,7 +397,7 @@ def autonomous_closes(decisions_root: Path | str, window: Window, *, now: dateti
     """Closed decisions carrying ``closing_evidence``, quoted verbatim, windowed on ``closed_at``.
 
     ``closed_at`` is the close instant
-    ``orchestrator/src/orchestrator/decision_registry.py::close_decision_with_evidence``
+    ``shared/src/shared/session/decisions.py::close_decision_with_evidence``
     stamps; ``filed_at`` would miss a close of a gate filed before the window.
     A close with no parsable ``closed_at`` is ``undated``: shown, never dropped.
     """

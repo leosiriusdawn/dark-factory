@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _agent_result_fakes import make_agent_result as _make_agent_result
+from _dispatch_argv import assert_uncalled_builtins_denied
 from _orch_helpers import (
     pydantic_spec,
     skip_role_config_layer,
@@ -27,15 +28,13 @@ from _orch_helpers import (
 )
 from _packaged_defaults import load_packaged_defaults
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
-from shared.cli_invoke import (
-    AgentFailureKind,
-    AgentResult,
-    AllAccountsCappedException,
-    SubprocessResult,
-    classify_agent_failure,
-)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CapHit
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_elision import ends_in_elided
@@ -44,6 +43,7 @@ from shared.usage_gate import AccountVerdict, Decision
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
+from orchestrator.agents.tool_surface import named_surfaces
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
@@ -276,9 +276,13 @@ class TestHappyPath:
         assert 'mcp__fused-memory__update_task' in disallowed
 
 
-class TestDryRunSkillDenied:
+class TestDryRunSkillNotGranted:
+    """Skill is never pre-granted; its deny rides on the spawn argv
+    (TestInvestigationPermissionEnvelope), since invoke_agent denies the
+    uncalled built-ins for every spawn (task 14135)."""
+
     @pytest.mark.asyncio
-    async def test_dry_run_invocation_denies_skill_tool(self, tmp_path):
+    async def test_dry_run_invocation_never_grants_skill_tool(self, tmp_path):
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
         agent_result = _make_agent_result(structured_output={
@@ -302,7 +306,6 @@ class TestDryRunSkillDenied:
             )
 
         invoke_kwargs = mock_invoke.call_args.kwargs
-        assert 'Skill' in invoke_kwargs['disallowed_tools']
         granted = [
             t for t in invoke_kwargs['allowed_tools']
             if t == 'Skill' or t.startswith('Skill(')
@@ -1935,7 +1938,7 @@ class TestDryRunConfigDirPreserve:
 # ---------------------------------------------------------------------------
 
 class _ForcedCapSlot:
-    """Fake ``invoke_slot()`` context manager that reports a cap hit every time."""
+    """Fake ``invoke_slot()`` context manager whose observe gives every attempt a CAPPED verdict."""
 
     account_name = 'forced-cap-account'
     token = 'tok'
@@ -1945,15 +1948,6 @@ class _ForcedCapSlot:
 
     async def __aexit__(self, exc_type, exc, tb):
         return False
-
-    def detect_cap_hit(self, stderr, output, backend=None):
-        return True
-
-    def settle(self):
-        pass
-
-    def confirm(self, cost_usd):
-        pass
 
     def observe(self, result):
         return Decision(
@@ -1981,7 +1975,7 @@ class _ForcedCapUsageGate:
     def __init__(self) -> None:
         self.work_classes: list = []
 
-    def invoke_slot(self, *, work_class=None, **_kw):
+    def invoke_slot(self, *, model, backend, leases_account, park, max_wait_secs, work_class=None):
         self.work_classes.append(work_class)
         return _ForcedCapSlot()
 
@@ -2129,21 +2123,21 @@ class TestFrozenPoolInvestigationIsBounded:
         from datetime import UTC, datetime, timedelta
 
         from _orch_helpers import build_usage_gate
+        from shared.account_state import AccountPhase
         from shared.config_models import AccountConfig
-        from shared.invocation_outcome import AuthFailed, CapHit
+        from shared.testing import drive_to
 
         from orchestrator import dry_run_unblock
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
-        outcome = {
-            'cap': CapHit(resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap'),
-            'auth': AuthFailed(status=401),
-        }[freezing_outcome]
         gate = build_usage_gate(
             [AccountConfig(name='only', oauth_token_env='TEST_TOKEN_ONLY')], ['tok-only'],
         )
-        async with gate.invoke_slot() as slot:
-            slot.report(outcome)
+        if freezing_outcome == 'cap':
+            resets_at = (datetime.now(UTC) + timedelta(hours=5)).replace(second=0, microsecond=0)
+            drive_to(gate, 'only', AccountPhase.CAPPED, resets_at=resets_at)
+        else:
+            drive_to(gate, 'only', AccountPhase.AUTH_FAILED)
         assert gate.is_paused, 'fixture must freeze the pool before the investigation starts'
         monkeypatch.setattr(dry_run_unblock, '_DRY_RUN_CAP_WAIT_SANITY_SECS', 0.2)
         scheduler = MagicMock()
@@ -2188,7 +2182,7 @@ class TestCapHitRetriesFresh:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
         scheduler = MagicMock(
@@ -2212,7 +2206,7 @@ class TestCapHitRetriesFresh:
                     '\n'.join(_json.dumps(r) for r in records) + '\n',
                 )
                 return AgentResult(
-                    success=False, output='usage limit', cost_usd=0.5,
+                    success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.5,
                     session_id=kwargs['session_id'],
                 )
             return AgentResult(
@@ -2467,7 +2461,7 @@ def _archive_enc_of(path: Path, archive_root: Path):
     installed nowhere and is not on orchestrator's pytest pythonpath, so reuse
     the guarded sys.path insertion idiom of the other cross-package consumers
     (shared/tests/toolcall_markup_corpus_extract.py:86-94). No layering cycle:
-    inventory.py is stdlib-only and imports nothing first-party.
+    inventory.py imports only the stdlib and stdlib-only shared leaves.
     """
     import sys
 
@@ -3476,6 +3470,35 @@ class TestInvestigationPermissionEnvelope:
         argv, _ = await _capture_investigation_spawn(tmp_path)
 
         assert argv[argv.index('--permission-mode') + 1] == 'dontAsk', argv
+
+    @pytest.mark.asyncio
+    async def test_the_uncalled_builtins_are_denied_but_glob_is_granted(self, tmp_path):
+        """PRD plans/tool-surface-slimming-prd.md §5 'Investigator spawn': the
+        six uncalled built-ins are denied together, and Glob stays usable
+        (83 of 305 investigator sessions called it)."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+
+        assert_uncalled_builtins_denied(argv, 'unblock_auto')
+        assert 'Glob' not in _flag_values(argv, '--disallowed-tools')
+        assert 'Glob' in _flag_values(argv, '--allowed-tools')
+
+    @pytest.mark.asyncio
+    async def test_every_catalogue_tool_outside_the_allow_list_is_denied(self, tmp_path):
+        """Task 14137: the investigator's allow list is its visible set."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+        denied = set(_flag_values(argv, '--disallowed-tools'))
+
+        visible = named_surfaces()['investigator']
+        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in visible}
+        missing = sorted(expected - denied)
+        assert not missing, f'investigator spawn does not deny {missing}'
+        assert 'mcp__fused-memory__list_tickets' in denied
+        assert 'mcp__escalation__resolve_issue' in denied
+        for kept in (
+            'mcp__fused-memory__search', 'mcp__fused-memory__get_task',
+            'mcp__fused-memory__get_tasks', 'Glob',
+        ):
+            assert kept not in denied, kept
 
     @pytest.mark.asyncio
     async def test_every_builtin_file_writing_tool_is_denied(self, tmp_path):

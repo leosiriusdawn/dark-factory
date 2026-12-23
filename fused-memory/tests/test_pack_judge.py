@@ -16,12 +16,13 @@ from unittest.mock import AsyncMock
 import pytest
 from _curator_helpers import agent_result, make_config
 from pydantic import BaseModel, ValidationError
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.account_state import PoolFrozen
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.followup_items import observed_item
 from shared.prompt_artifact import ArtifactProvenance, PromptArtifactStore, compose_prompt
 from shared.task_statuses import TaskStatus
-from shared.usage_gate import PoolFrozen
 
 from fused_memory.middleware.curator_types import CuratorFailureError, clip_for_prompt
 from fused_memory.middleware.followup_packing import CandidatePack, PackMember

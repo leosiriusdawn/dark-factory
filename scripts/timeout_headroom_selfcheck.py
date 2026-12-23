@@ -19,7 +19,8 @@ Two checks, each judged from the durable verify archive alone:
   min_leg_budget_for_ceiling(W, ceiling)``, the ceiling being the longest one
   they spell (``shared.testing_ceiling_anchors.longest_spelled_ceiling``) and W
   the leg's longest green ``test`` command in the archive, of any role and any
-  command.  The recorded W lives in
+  command, except the runs a registered leg-run retirement
+  (:func:`registered_leg_retirements`) covers.  The recorded W lives in
   ``tests/scripts/test_module_verify_budgets.py`` and is cited, never read.
 
 Each breach is one :class:`Finding`, filed as an ``escalate_info`` in the
@@ -37,18 +38,21 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
+import _checkout as _checkout
 import mcp_servers
+from _report_stats import parse_instant
 from junit_case_marks import CaseMarks, Unresolved
 from mcp_servers import ToolCall
 from orchestrator.config import load_config
 from orchestrator.verify_plan import FileKind, classify_file
 from shared.junit_cases import CaseOutcome, JunitCase
+from shared.mcp_session import McpCallError, tool_records
 from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
 from shared.testing_ceiling_anchors import (
@@ -63,7 +67,7 @@ from shared.testing_ceiling_anchors import (
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import TimeoutSite
-from verify_budget_census import Corpus, load_records, sanitise_prefix
+from verify_budget_census import Corpus, Record, load_records, sanitise_prefix
 from verify_log_junits import JunitCorpus, JunitRun, TreeSource, read_runs
 
 __all__ = [
@@ -78,20 +82,23 @@ __all__ = [
     'LegEvidence',
     'LegFacts',
     'LegReport',
+    'LegRuns',
     'LegStatus',
     'Observation',
     'Ports',
     'Report',
+    'RetiredLegRuns',
     'RunConfig',
     'RunResult',
     'WorstRow',
+    'green_leg_runs',
     'judge_anchors',
     'judge_legs',
     'leg_ceilings',
     'main',
     'registered_leg_budgets',
+    'registered_leg_retirements',
     'run',
-    'worst_green_legs',
 ]
 
 RECORDED_LEG_WORST_HOME = 'tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS'
@@ -173,6 +180,41 @@ class GreenRun:
     role: str | None
     # The remote runner that ran the leg (scripts/verify_budget_census.py::RecordPath.runner), None for this host.
     runner: str | None
+
+
+def _require_leg_retirement(holds: bool, invariant: str, field: str, value: object) -> None:
+    if not holds:
+        raise ValueError(f'a leg-run retirement {invariant}; got {field}={value!r}')
+
+
+@dataclass(frozen=True)
+class RetiredLegRuns:
+    """The green runs of one verify leg started before ``before``, which measured the leg before its definition changed.
+
+    ``leg`` is the verify leg prefix (``orchestrator``, ``tests/scripts``);
+    ``replaced_by`` a citation of the change, for display only: a leg report
+    carries it, and the cut, for each retirement that covered one of its runs.
+    """
+
+    leg: str
+    before: datetime
+    replaced_by: str
+
+    def __post_init__(self) -> None:
+        _require_leg_retirement(bool(self.leg), 'names its verify leg', 'leg', self.leg)
+        _require_leg_retirement(self.before.tzinfo is not None, 'is cut at an aware instant', 'before', self.before)
+        _require_leg_retirement(bool(self.replaced_by), 'cites what changed the leg', 'replaced_by', self.replaced_by)
+
+    def covers(self, infix: str, started_at: datetime | None) -> bool:
+        """True iff a run of the leg archived under *infix*, started at *started_at*, measured the leg before it changed.
+
+        A run of unknown age is never retired.
+        """
+        return infix == sanitise_prefix(self.leg) and started_at is not None and started_at < self.before
+
+    def record(self) -> dict[str, Any]:
+        """The retirement as JSON-ready data."""
+        return {'leg': self.leg, 'before': self.before.isoformat(), 'replaced_by': self.replaced_by}
 
 
 @dataclass(frozen=True)
@@ -337,12 +379,19 @@ class AnchorReport:
 
 @dataclass(frozen=True)
 class LegReport:
-    """One registered leg's night."""
+    """One registered leg's night, and how many green runs it was judged on and how many a leg retirement covers.
+
+    ``retired_by`` names each retirement that covered at least one run. A leg
+    whose every green run is retired has no worst run, so it is NO_RUN, never OK.
+    """
 
     prefix: str
     budget_secs: int
     held_ceiling: CeilingAnchor | None
     worst_run: GreenRun | None
+    judged_runs: int
+    retired_runs: int
+    retired_by: tuple[RetiredLegRuns, ...]
     required_budget_secs: int | None
     status: LegStatus
     finding: Finding | None
@@ -356,6 +405,9 @@ class LegReport:
             if self.held_ceiling is None
             else {'anchor_id': self.held_ceiling.anchor_id, 'ceiling_secs': self.held_ceiling.ceiling_secs},
             'worst_run': None if self.worst_run is None else asdict(self.worst_run),
+            'judged_runs': self.judged_runs,
+            'retired_runs': self.retired_runs,
+            'retired_by': [retirement.record() for retirement in self.retired_by],
             'required_budget_secs': self.required_budget_secs,
             'status': self.status.value,
             'slot': None if self.finding is None else self.finding.slot(),
@@ -451,54 +503,107 @@ def _is_green_test(command: object) -> bool:
     )
 
 
-def worst_green_legs(corpus: Corpus, infixes: Iterable[str]) -> dict[str, GreenRun]:
-    """Per wanted infix, the longest green ``test`` command of any record, any role, any runner and any command."""
+@dataclass(frozen=True)
+class LegRuns:
+    """One leg's green ``test`` commands in the summary corpus: how many were judged, how many a leg retirement covers, and the longest judged one.
+
+    ``retired_by`` holds each retirement that covered at least one of them.
+    """
+
+    judged: int
+    retired: int
+    worst: GreenRun | None
+    retired_by: tuple[RetiredLegRuns, ...] = ()
+
+
+@dataclass
+class _LegTally:
+    judged: int = 0
+    retired: int = 0
+    worst: GreenRun | None = None
+    retired_by: list[RetiredLegRuns] = field(default_factory=list)
+
+
+def green_leg_runs(
+    corpus: Corpus, infixes: Iterable[str], retirements: Iterable[RetiredLegRuns]
+) -> dict[str, LegRuns]:
+    """Per wanted infix with a green ``test`` command, of any record, role, runner and command, its :class:`LegRuns`.
+
+    A command a retirement in *retirements* covers, judged by its own
+    ``started_at``, is counted retired and never competes for the worst.
+    """
     wanted = frozenset(infixes)
-    worst: dict[str, GreenRun] = {}
+    retired_by = tuple(retirements)
+    tallies: dict[str, _LegTally] = {}
     for record in corpus.records:
         infix = record.where.module_prefix
         commands = record.payload.get('commands')
         if infix not in wanted or not isinstance(commands, list):
             continue
-        for command in commands:
-            if not _is_green_test(command):
+        for command in filter(_is_green_test, commands):
+            tally = tallies.setdefault(infix, _LegTally())
+            covering = next((r for r in retired_by if r.covers(infix, _started_at(command))), None)
+            if covering is not None:
+                tally.retired += 1
+                if covering not in tally.retired_by:
+                    tally.retired_by.append(covering)
                 continue
-            seconds = float(command['duration_secs'])
-            if infix in worst and worst[infix].seconds >= seconds:
-                continue
-            worst[infix] = GreenRun(
-                infix=infix,
-                seconds=seconds,
-                task_id=record.where.task_id,
-                attempt=record.where.attempt,
-                summary_path=str(record.where.path),
-                cmd=str(command.get('cmd', '')),
-                role=record.role,
-                runner=record.where.runner,
-            )
-    return worst
+            tally.judged += 1
+            run = _green_run(infix, record, command)
+            if tally.worst is None or run.seconds > tally.worst.seconds:
+                tally.worst = run
+    return {infix: LegRuns(t.judged, t.retired, t.worst, tuple(t.retired_by)) for infix, t in tallies.items()}
+
+
+def _started_at(command: Mapping[str, Any]) -> datetime | None:
+    stamp = command.get('started_at')
+    return parse_instant(stamp) if isinstance(stamp, str) else None
+
+
+def _green_run(infix: str, record: Record, command: Mapping[str, Any]) -> GreenRun:
+    return GreenRun(
+        infix=infix,
+        seconds=float(command['duration_secs']),
+        task_id=record.where.task_id,
+        attempt=record.where.attempt,
+        summary_path=str(record.where.path),
+        cmd=str(command.get('cmd', '')),
+        role=record.role,
+        runner=record.where.runner,
+    )
 
 
 def judge_legs(
     budgets: Mapping[str, int],
     ceilings: Mapping[str, CeilingAnchor | None],
-    worst_green: Mapping[str, GreenRun],
+    runs: Mapping[str, LegRuns],
 ) -> tuple[LegReport, ...]:
-    """Judge every registered leg's budget against the longest anchored ceiling it holds; *worst_green* is keyed by the leg's sanitised infix."""
+    """Judge every registered leg's budget against the longest anchored ceiling it holds; *runs* is keyed by the leg's sanitised infix."""
     return tuple(
-        _judge_leg(prefix, budgets[prefix], ceilings.get(prefix), worst_green.get(sanitise_prefix(prefix)))
+        _judge_leg(prefix, budgets[prefix], ceilings.get(prefix), runs.get(sanitise_prefix(prefix)))
         for prefix in sorted(budgets)
     )
 
 
-def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, worst_run: GreenRun | None) -> LegReport:
+_NO_RUNS = LegRuns(judged=0, retired=0, worst=None)
+
+
+def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, runs: LegRuns | None) -> LegReport:
+    runs = _NO_RUNS if runs is None else runs
+    worst_run = runs.worst
+
+    def report(required: int | None, status: LegStatus, finding: Finding | None) -> LegReport:
+        return LegReport(
+            prefix, budget, held, worst_run, runs.judged, runs.retired, runs.retired_by, required, status, finding
+        )
+
     if held is None:
-        return LegReport(prefix, budget, None, worst_run, None, LegStatus.NO_ANCHORED_CEILING, None)
+        return report(None, LegStatus.NO_ANCHORED_CEILING, None)
     if worst_run is None:
-        return LegReport(prefix, budget, held, None, None, LegStatus.NO_RUN, None)
+        return report(None, LegStatus.NO_RUN, None)
     required = min_leg_budget_for_ceiling(worst_run.seconds, held.ceiling_secs)
     if budget >= required:
-        return LegReport(prefix, budget, held, worst_run, required, LegStatus.OK, None)
+        return report(required, LegStatus.OK, None)
     finding = Finding(
         LegEvidence(
             prefix=prefix,
@@ -511,7 +616,7 @@ def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, worst_run: 
             worst_run=worst_run,
         )
     )
-    return LegReport(prefix, budget, held, worst_run, required, LegStatus.BREACH, finding)
+    return report(required, LegStatus.BREACH, finding)
 
 
 # ---------------------------------------------------------------------------
@@ -581,10 +686,11 @@ class Ports:
 
 @dataclass(frozen=True)
 class LegFacts:
-    """Every registered verify leg's budget, and the longest anchored ceiling each leg's tests hold."""
+    """Every registered verify leg's budget, the longest anchored ceiling each leg's tests hold, and the registered retirements of its runs."""
 
     budgets: Mapping[str, int]
     ceilings: Mapping[str, CeilingAnchor | None]
+    retirements: tuple[RetiredLegRuns, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -702,9 +808,13 @@ def _anchor_line(report: AnchorReport) -> str:
 
 def _leg_line(report: LegReport) -> str:
     run = report.worst_run
+    retired = f'{report.retired_runs} retired' + ''.join(
+        f' before {retirement.before.isoformat()} ({retirement.replaced_by})' for retirement in report.retired_by
+    )
     worst = (
-        'no green run' if run is None
-        else f'W {run.seconds:.2f}s ({_LOCAL_RUNNER_LABEL if run.runner is None else run.runner})'
+        f'no green run ({report.judged_runs} judged, {retired})' if run is None
+        else f'W {run.seconds:.2f}s ({_LOCAL_RUNNER_LABEL if run.runner is None else run.runner}) '
+        f'of {report.judged_runs} judged green runs, {retired}'
     )
     held = report.held_ceiling
     holds = 'no anchored ceiling' if held is None else f'holds {held.anchor_id} {held.ceiling_secs:g}s'
@@ -761,10 +871,10 @@ def measure(config: RunConfig, legs: LegFacts) -> Report:
             observations, unresolved = _observe(corpus, marks, prefixes)
     except OSError as exc:
         raise SelfcheckFailure(FailureStage.ARCHIVE, f'{type(exc).__name__}: {exc}') from exc
-    worst_green = worst_green_legs(load_records([config.project_root]), prefixes)
+    leg_runs = green_leg_runs(load_records([config.project_root]), prefixes, legs.retirements)
     return Report(
         anchors=judge_anchors(anchors, observations, registered_retirements()),
-        legs=judge_legs(legs.budgets, legs.ceilings, worst_green),
+        legs=judge_legs(legs.budgets, legs.ceilings, leg_runs),
         corpus=_tally(corpus, floor, unresolved),
     )
 
@@ -811,22 +921,30 @@ def _git(root: Path, *args: str) -> str:
     return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True).stdout
 
 
-def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+def _answer(port: ToolCall, tool: str, args: dict[str, object]) -> object:
     try:
-        answer = port(tool, args)
+        return port(tool, args)
     except Exception as exc:
         raise SelfcheckFailure(FailureStage.ESCALATION, f'{tool} failed: {type(exc).__name__}: {exc}') from exc
+
+
+def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+    answer = _answer(port, tool, args)
     if not isinstance(answer, Mapping) or 'error' in answer:
         raise SelfcheckFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}')
     return answer
 
 
+def _records(port: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
+    """A list-annotated tool's record list; ``shared.mcp_session.tool_records``'s refusal is a :class:`SelfcheckFailure`."""
+    try:
+        return tool_records(tool, _answer(port, tool, args))
+    except McpCallError as exc:
+        raise SelfcheckFailure(FailureStage.ESCALATION, str(exc)) from exc
+
+
 def _slot_has_history(escalation: ToolCall, slot: str) -> bool:
-    answer = _call(escalation, 'get_task_escalations', {'task_id': slot, 'compact': True})
-    records = answer.get('result')
-    if not isinstance(records, list):
-        raise SelfcheckFailure(FailureStage.ESCALATION, f'get_task_escalations answered {answer!r}')
-    return bool(records)
+    return bool(_records(escalation, 'get_task_escalations', {'task_id': slot, 'compact': True}))
 
 
 @dataclass(frozen=True)
@@ -937,11 +1055,24 @@ def _source_or_none(path: Path) -> str | None:
         return None
 
 
+# The landing of the last orchestrator-suite trim task (281752502f, 'Merge task/13883 into main'); rationale in OPERATIONS.md §'Timeout headroom self-check'.
+_TASK_13883_MERGED = datetime(2026, 12, 14, 23, 11, 58, tzinfo=UTC)
+
+
+def registered_leg_retirements() -> tuple[RetiredLegRuns, ...]:
+    """Every registered leg-run retirement, one per leg: a later redefinition of a leg moves its ``before``."""
+    return (
+        RetiredLegRuns(
+            'orchestrator', _TASK_13883_MERGED, 'tasks 13878-13883 (orchestrator-suite trim programme), registered by 13848'
+        ),
+    )
+
+
 def read_leg_facts(project_root: Path) -> LegFacts:
-    """:func:`registered_leg_budgets` and :func:`leg_ceilings`, or a CONFIG failure."""
+    """:func:`registered_leg_budgets`, :func:`leg_ceilings` and :func:`registered_leg_retirements`, or a CONFIG failure."""
     try:
         budgets = registered_leg_budgets(project_root)
-        return LegFacts(budgets, leg_ceilings(project_root, budgets))
+        return LegFacts(budgets, leg_ceilings(project_root, budgets), registered_leg_retirements())
     except Exception as exc:
         raise SelfcheckFailure(FailureStage.CONFIG, f'{type(exc).__name__}: {exc}') from exc
 

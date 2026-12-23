@@ -20,7 +20,9 @@ the archive's recursive walk already does, and each is its own session
 
 Task β of the confusion-reduction PRD (plans/confusion-reduction-prd.md
 §5.2, contract §7.4). Self-contained — does not import task α's
-``digest.py``.
+``digest.py``. It imports only the stdlib and stdlib-only ``shared`` leaves:
+the cwd encoding is ``shared.session.records.encode_cwd``, bound through
+``scripts/_checkout.py``.
 """
 from __future__ import annotations
 
@@ -34,33 +36,11 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from shared.session.records import encode_cwd
+
 logger = logging.getLogger('legibility.inventory')
-
-
-def encode_cwd(cwd: str) -> str:
-    """Mirror ``session_records.encode_cwd``'s encoding of Claude Code's dir naming.
-
-    ``/``, ``.`` AND ``_`` all map to ``-``; ``-`` passes through and CASE
-    IS PRESERVED (the encoder does not lowercase). Validated against 738
-    real (encoded-dir, decoded-cwd) pairs sampled from a live
-    ``~/.claude/projects`` tree, over which the only non-alphanumeric
-    characters appearing in any cwd were ``- . / _`` — so the rule is
-    complete over the observed domain, and unverified outside it.
-
-    This is a hand-written mirror of the canonical implementation,
-    ``orchestrator.session_records.encode_cwd`` (named, not line-cited, so
-    this docstring doesn't drift as that file evolves). It is duplicated
-    rather than imported because this module is deliberately self-contained
-    — its ``__main__`` bootstrap puts only ``scripts/`` on ``sys.path``, so
-    a module-scope orchestrator import would break the standalone nightly
-    invocation. The "kept in lockstep" claim is therefore not left to
-    goodwill: ``scripts/tests/test_legibility_inventory.py``'s
-    ``TestEncoderLockstep`` mechanically asserts this function, the
-    canonical, and every other in-repo copy agree row-for-row with real
-    on-disk dir names. Task 3272 added it after the ``_`` rule was found
-    missing from all four copies at once.
-    """
-    return cwd.replace('/', '-').replace('.', '-').replace('_', '-')
 
 
 def iter_project_dirs(projects_root: Path | str, cwd_prefixes: Sequence[str]) -> Iterator[Path]:
@@ -750,5 +730,4 @@ def main(argv: Sequence[str]) -> int:
 
 
 if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     sys.exit(main(sys.argv[1:]))

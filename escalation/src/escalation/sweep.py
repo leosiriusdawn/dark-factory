@@ -1,5 +1,14 @@
 """Sweep tool: relocate resolved/dismissed escalations from queue root to archive.
 
+``run_startup_sweep`` also runs the backfill pass (:func:`backfill_record_facts`),
+which gives legacy records the ``cascade_parent_id`` and ``filing_site`` their
+shape implies, and,
+first of all, pass 0 (:func:`backfill_landing_index`), which gives every record
+on disk with a task_id a line in the queue's landing index, so the archive tier
+of ``EscalationQueue.get_by_task`` can find records written by index-unaware
+code.  Pass 0 takes no per-id lock, so it leaves no sidecars; a duplicate line
+from a race with ``submit`` is absorbed by the index reader's dedup by id.
+
 ``run_startup_sweep`` runs each time an escalation server is constructed
 (``escalation/src/escalation/server.py::create_server``), before that server
 binds — but other processes may be writing the same queue directory the whole
@@ -8,10 +17,15 @@ other orchestrator components, another startup sweep, a manual run of this
 CLI.  So each per-record pass (1, 2 and 4) takes ``escalation_id_lock`` on
 every id it moves or unlinks, re-checks under that lock, and treats ENOENT on
 the source as work a concurrent actor already did, not as a fault; a missing
-destination dated subdir is re-raised (see ``_source_vanished``).  Pass 3
+destination dated subdir is re-raised (see ``_source_vanished``).  The backfill
+pass locks each id it writes through the queue's own writers,
+``EscalationQueue.mark_held_by_parent``,
+``EscalationQueue.mark_closed_by_cascade`` and
+``EscalationQueue.mark_filing_site``, which re-read under the lock.  Pass 3
 (``escalation/src/escalation/archive.py::prune_archive``) removes whole dated
-subdirectories past retention and takes no per-id lock; a subdir a concurrent
-prune removed first counts as already pruned, not as a fault.
+subdirectories past retention, tombstoning each record in the landing index
+first, and takes no per-id lock; a subdir a concurrent prune removed first
+counts as already pruned, not as a fault.
 
 Usage:
   python -m escalation.sweep --queue-dir <path>          # dry-run (default)
@@ -23,37 +37,39 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import json
 import logging
 import os
 import shutil
 import sys
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TypeVar
+
+from shared import escalation_layout
 
 from escalation import archive
-from escalation.models import Escalation
-from escalation.queue import SEQ_COUNTER_SUFFIX, escalation_id_lock
-from escalation.scan import read_escalation_for_scan
+from escalation.categories import EscalationCategory
+from escalation.classify import DONE_STEP_COMMIT_SUGGESTED_ACTION, HARNESS_ROLE
+from escalation.landing_index import IndexEntry
+from escalation.models import TERMINAL_STATUSES, Escalation, FilingSite, ResolveAction
+from escalation.queue import (
+    SEQ_COUNTER_SUFFIX,
+    EscalationQueue,
+    MutationResult,
+    escalation_id_lock,
+    landing_index_for,
+)
+from escalation.scan import (
+    TOLERANT_PARSE_ERRORS,
+    iter_all_escalation_paths,
+    read_escalation_for_scan,
+)
 
 logger = logging.getLogger(__name__)
 
-#: Parse-failure exceptions caught by ``sweep.py``'s two scan sites, passed to
-#: ``read_escalation_for_scan``.  Deliberately WIDER than the default tuple in
-#: ``scan.py::read_escalation_for_scan``: the bare ``ValueError`` is what makes a sweep
-#: tolerate a validation failure from ``Escalation.from_json`` — and, since
-#: ``UnicodeDecodeError`` subclasses ``ValueError``, an undecodable file too —
-#: by skipping that one record instead of aborting the whole pass.  Named once
-#: rather than spelled out at each call site: the two modules' tuples must stay
-#: independently controllable, which is the entire reason ``parse_errors`` is a
-#: parameter, and a literal repeated at both sites invites a future widening
-#: applied to one and not the other — splitting sweep()'s behaviour from
-#: reap_loose_archive_files()' silently, the exact drift the parameter exists
-#: to prevent.
-_SWEEP_PARSE_ERRORS: tuple[type[BaseException], ...] = (
-    json.JSONDecodeError, KeyError, TypeError, ValueError,
-)
+_Fact = TypeVar('_Fact', bound=str)
 
 
 @dataclass
@@ -208,7 +224,7 @@ def _relocate_terminal(
         it actually performed.  See :func:`_source_vanished`.
     """
     assert esc.resolved_at is not None  # pre-condition: caller ensures terminal status
-    target_dir = archive.archive_dir_for_date(queue_dir, esc.resolved_at)
+    target_dir = escalation_layout.archive_dir_for_date(queue_dir, esc.resolved_at)
     target_path = target_dir / path.name
 
     if apply:
@@ -261,7 +277,7 @@ def sweep(queue_dir: Path, *, apply: bool = False) -> SweepReport:
     root_files = sorted(queue_dir.glob('esc-*.json'))
     report.root_before = len(root_files)
 
-    archive_root = queue_dir / archive.ARCHIVE_SUBDIR
+    archive_root = queue_dir / escalation_layout.ARCHIVE_SUBDIR
     archive_index = _build_archive_index(archive_root)
 
     for path in root_files:
@@ -272,7 +288,7 @@ def sweep(queue_dir: Path, *, apply: bool = False) -> SweepReport:
         # parse_errors preserves sweep's own (wider) tuple exactly: it catches
         # bare ValueError where queue.py deliberately does not.
         esc, reason = read_escalation_for_scan(
-            path, context='sweep', parse_errors=_SWEEP_PARSE_ERRORS,
+            path, context='sweep', parse_errors=TOLERANT_PARSE_ERRORS,
         )
         if reason == 'vanished':
             report.skipped_vanished += 1
@@ -310,7 +326,7 @@ def sweep(queue_dir: Path, *, apply: bool = False) -> SweepReport:
                 # rather than the root one.
                 archive_esc, archive_reason = read_escalation_for_scan(
                     existing_archive, context='sweep.archive_copy',
-                    parse_errors=_SWEEP_PARSE_ERRORS,
+                    parse_errors=TOLERANT_PARSE_ERRORS,
                 )
                 if archive_reason == 'vanished':
                     # No archive copy after all — treat exactly as absent and
@@ -398,15 +414,170 @@ def sweep(queue_dir: Path, *, apply: bool = False) -> SweepReport:
     return report
 
 
+@dataclass(frozen=True)
+class BackfillCounts:
+    """What one :func:`backfill_record_facts` pass changed, and what it failed to."""
+
+    # Terminal records given the parent their ``l2-cascade:`` attribution names.
+    attributed: int = 0
+    # Pending members of a parked L2 given that L2.
+    held: int = 0
+    # Pending legacy records given the filing_site their shape implies.
+    sited: int = 0
+    # Writes that raised or met an unparseable record; each is logged by id.
+    failed: int = 0
+
+
+# The retired cascade attribution: until S2 β2 a cascade closed each member with
+# resolved_by=f'l2-cascade:{parent}'. _legacy_cascade_parent is its only reader.
+_LEGACY_CASCADE_PREFIX = 'l2-cascade:'
+
+
+def _legacy_cascade_parent(resolved_by: object) -> str | None:
+    """The parent L2 id a legacy ``l2-cascade:<id>`` resolver names; None for anything else or an empty id."""
+    if not isinstance(resolved_by, str) or not resolved_by.startswith(_LEGACY_CASCADE_PREFIX):
+        return None
+    return resolved_by.removeprefix(_LEGACY_CASCADE_PREFIX) or None
+
+
+def _legacy_filing_site(record: Escalation) -> FilingSite | None:
+    """The filing site a legacy record's shape implies, else None.
+
+    Only the done-step-commit orphan shape is read: no named consumer reads
+    filing_site on a legacy scope-divergence record.  The shape is composed
+    here from classify's constants rather than by calling
+    ``classify.py::is_done_step_commit_orphan``, which will read filing_site
+    itself, so this stays the one reader of the legacy discriminator.
+    """
+    if (
+        record.agent_role == HARNESS_ROLE
+        and record.category == EscalationCategory.INFRA_ISSUE
+        and record.suggested_action == DONE_STEP_COMMIT_SUGGESTED_ACTION
+    ):
+        return FilingSite.DONE_STEP_COMMIT_ORPHAN
+    return None
+
+
+def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
+    """Give legacy records the ``cascade_parent_id`` and ``filing_site`` their shape implies (S2 β1, γ).
+
+    One unlocked pass over root and archive reads three legacy shapes: a
+    terminal record whose ``resolved_by`` is an ``l2-cascade:<id>``
+    attribution, a pending parked L2 whose members were held only in
+    memory, and a pending done-step-commit orphan record (see
+    :func:`_legacy_filing_site`) with no ``filing_site``.  Each write goes
+    through the queue's tier-gated, set-if-unset writers, so the pass is
+    idempotent and a record closed since the scan is refused rather than
+    mis-stamped.  A record a not-yet-restarted writer leaves in the legacy
+    format is picked up at the next start.
+    """
+    attributed = held = sited = failed = 0
+
+    def write(
+        esc_id: str, fact: str, value: _Fact, writer: Callable[[str, _Fact], MutationResult],
+    ) -> bool:
+        nonlocal failed
+        try:
+            result = writer(esc_id, value)
+        except Exception as exc:
+            failed += 1
+            logger.warning(
+                'backfill_record_facts: could not record %s %s on %s: %s', fact, value, esc_id, exc,
+            )
+            return False
+        if result.outcome == 'unparseable':
+            failed += 1
+            logger.warning(
+                'backfill_record_facts: could not record %s %s on %s: record is unparseable',
+                fact, value, esc_id,
+            )
+        return result.outcome == 'mutated'
+
+    for path in iter_all_escalation_paths(queue.queue_dir):
+        record, reason = read_escalation_for_scan(
+            path, context='backfill_record_facts', parse_errors=TOLERANT_PARSE_ERRORS,
+        )
+        if record is None or reason != 'ok':
+            continue
+        if record.status in TERMINAL_STATUSES:
+            parent = _legacy_cascade_parent(record.resolved_by)
+            if record.cascade_parent_id is None and parent is not None:
+                attributed += write(record.id, 'parent', parent, queue.mark_closed_by_cascade)
+            continue
+        site = _legacy_filing_site(record)
+        if record.filing_site is None and site is not None:
+            sited += write(record.id, 'filing_site', site, queue.mark_filing_site)
+        if (
+            record.resolution_action is ResolveAction.PARK
+            and record.resolution is not None
+            and record.members
+        ):
+            for member_id in record.members:
+                held += write(member_id, 'parent', record.id, queue.mark_held_by_parent)
+    return BackfillCounts(attributed=attributed, held=held, sited=sited, failed=failed)
+
+
+def backfill_landing_index(queue_dir: Path) -> int:
+    """Pass 0: append a filed line for every record on disk whose id the landing index lacks.
+
+    Enumerates the root and the archive (``scan.py::iter_all_escalation_paths``)
+    and parses only records whose filename stem is not already an indexed id,
+    so a steady-state run reads the index files and parses nothing.  A record
+    with no task_id is never indexed, nor is one whose fields an index line
+    cannot hold (a WARNING per run).  Idempotent by id; takes no lock.  An
+    unreadable index, or a failed append, is a WARNING that ends the pass:
+    the next startup retries it.  Returns the number of lines appended.
+    """
+    index = landing_index_for(queue_dir)
+    try:
+        known = set(index.indexed_ids())
+    except OSError as exc:
+        logger.warning('backfill_landing_index: cannot read the landing index: %s; skipping', exc)
+        return 0
+    appended = 0
+    for path in iter_all_escalation_paths(queue_dir):
+        if path.stem in known:
+            continue
+        esc, reason = read_escalation_for_scan(
+            path, context='backfill_landing_index', parse_errors=TOLERANT_PARSE_ERRORS,
+        )
+        if reason != 'ok' or esc is None or esc.id in known:
+            continue
+        try:
+            entry = IndexEntry.of(esc)
+        except ValueError as exc:
+            logger.warning('backfill_landing_index: %s cannot be indexed: %s; skipping', path, exc)
+            continue
+        if entry is None:
+            continue
+        try:
+            index.append_entry(entry)
+        except OSError as exc:
+            logger.warning(
+                'backfill_landing_index: failed to index %s: %s; stopping after %d line(s), '
+                'the next startup sweep retries', entry.id, exc, appended,
+            )
+            return appended
+        known.add(entry.id)
+        appended += 1
+    return appended
+
+
 @dataclass
 class StartupSweepReport:
     """Aggregated report from a single run_startup_sweep call."""
     sweep: SweepReport
+    # Landing-index lines appended by pass 0; zero under apply=False.
+    index_backfilled: int = 0
     loose_reaped: int = 0
     pruned_dirs: int = 0
+    # Records in the pruned dirs that did not parse, each tombstoned by id only.
+    pruned_unparseable: int = 0
     # Sidecar locks unlinked by pass 4.  Under apply=False this is a LOWER
     # BOUND rather than a projection; see run_startup_sweep's ``apply`` arg.
     orphan_locks_reaped: int = 0
+    # The backfill pass (cascade parent on legacy records); zero under apply=False.
+    backfill: BackfillCounts = field(default_factory=BackfillCounts)
 
 
 def run_startup_sweep(
@@ -416,14 +587,26 @@ def run_startup_sweep(
     apply: bool = True,
     now: datetime | None = None,
 ) -> StartupSweepReport:
-    """Orchestrate sweep + loose-reap + prune + lock-reap at escalation server start.
+    """Orchestrate index backfill + sweep + loose-reap + prune + lock-reap at escalation server start.
 
-    Runs four passes in sequence:
+    Runs six passes, in this order:
+      0. backfill_landing_index(…)           — index every record with no
+                                               landing-index line (apply only)
       1. sweep(queue_dir, apply=apply)       — root→archive relocation
       2. reap_loose_archive_files(…)         — archive top-level→dated subdir
-      3. archive.prune_archive(…)            — drop subdirs beyond retention
+      3. archive.prune_archive(…)            — drop subdirs beyond retention,
+                                               tombstoning every record first
+      -  backfill_record_facts(…)            — the backfill pass: legacy records
+                                               gain their cascade parent
+                                               (apply only)
       4. reap_orphan_locks(…)                — unlink sidecar locks whose record
                                                is not in the queue root
+
+    Pass 0 runs first, so a record about to be pruned by pass 3 is indexed
+    and then tombstoned in the same run, and a history read can report it.
+
+    The backfill pass runs before pass 4: its per-id locks leave a sidecar for
+    every archived record it stamps, and pass 4 reaps those in the same run.
 
     Pass 4 runs after pass 1 on purpose: records this run relocates out of the
     root have their sidecars collected in the SAME run rather than lingering
@@ -436,7 +619,8 @@ def run_startup_sweep(
     Args:
         queue_dir: Root queue directory.
         retention_days: Retention threshold forwarded to prune_archive.
-        apply: If False, dry-run all four passes (no disk mutations).
+        apply: If False, dry-run passes 1, 2 and 4 (no disk mutations);
+            passes 0 and 3 and the backfill pass are skipped.
             CAVEAT — in dry-run ``orphan_locks_reaped`` is a LOWER BOUND, not a
             projection.  A dry-run pass 1 leaves the terminal records it would
             have relocated in the queue root, so when pass 4 looks their
@@ -448,37 +632,58 @@ def run_startup_sweep(
         now: Reference datetime for prune_archive cutoff (defaults to live UTC).
 
     Returns:
-        StartupSweepReport with nested SweepReport plus loose_reaped, pruned_dirs
-        and orphan_locks_reaped.
+        StartupSweepReport with nested SweepReport plus index_backfilled,
+        loose_reaped, pruned_dirs, pruned_unparseable and orphan_locks_reaped.
     """
     queue_dir = Path(queue_dir)
+    # Only over an existing directory, like the backfill pass: a sweep creates nothing.
+    index_backfilled = backfill_landing_index(queue_dir) if apply and queue_dir.is_dir() else 0
     sweep_report = sweep(queue_dir, apply=apply)
     loose_reaped = reap_loose_archive_files(queue_dir, apply=apply)
-    pruned_dirs = archive.prune_archive(queue_dir, retention_days, now=now) if apply else 0
+    prune = (
+        archive.prune_archive(queue_dir, retention_days, now=now) if apply else archive.PruneReport()
+    )
+    # BEFORE reap_orphan_locks: the sidecars the backfill's per-id locks leave
+    # for archived ids are reaped in this same run.  Only over an existing
+    # directory: constructing the queue creates its directory, and a sweep
+    # creates nothing.
+    backfill = (
+        backfill_record_facts(EscalationQueue(queue_dir))
+        if apply and queue_dir.is_dir() else BackfillCounts()
+    )
     # AFTER sweep(): a record relocated out of the root just above loses its
     # sidecar in this run, not one restart later.
     orphan_locks_reaped = reap_orphan_locks(queue_dir, apply=apply)
 
     report = StartupSweepReport(
         sweep=sweep_report,
+        index_backfilled=index_backfilled,
         loose_reaped=loose_reaped,
-        pruned_dirs=pruned_dirs,
+        pruned_dirs=prune.dirs_removed,
+        pruned_unparseable=prune.unparseable,
         orphan_locks_reaped=orphan_locks_reaped,
+        backfill=backfill,
     )
     logger.info(
-        'Startup sweep %s: archived=%d reconciled(root=%d archive=%d) '
-        'loose_reaped=%d pruned_dirs=%d orphan_locks=%d pending=%d skipped=%d '
-        'vanished=%d; root: %d → %d',
+        'Startup sweep %s: index_backfilled=%d archived=%d reconciled(root=%d archive=%d) '
+        'loose_reaped=%d pruned_dirs=%d pruned_unparseable=%d orphan_locks=%d pending=%d skipped=%d '
+        'vanished=%d backfill(attributed=%d held=%d sited=%d failed=%d); root: %d → %d',
         'APPLIED' if apply else 'DRY-RUN',
+        index_backfilled,
         sweep_report.archived,
         sweep_report.reconciled_root_wins,
         sweep_report.reconciled_archive_wins,
         loose_reaped,
-        pruned_dirs,
+        prune.dirs_removed,
+        prune.unparseable,
         orphan_locks_reaped,
         sweep_report.untouched_pending,
         sweep_report.skipped_unparsable,
         sweep_report.skipped_vanished,
+        backfill.attributed,
+        backfill.held,
+        backfill.sited,
+        backfill.failed,
         sweep_report.root_before,
         sweep_report.root_after,
     )
@@ -512,7 +717,7 @@ def reap_loose_archive_files(queue_dir: Path, *, apply: bool = True) -> int:
           (never overwrite / lose data)
     """
     queue_dir = Path(queue_dir)
-    archive_root = queue_dir / archive.ARCHIVE_SUBDIR
+    archive_root = queue_dir / escalation_layout.ARCHIVE_SUBDIR
     if not archive_root.exists():
         return 0
 
@@ -530,7 +735,7 @@ def reap_loose_archive_files(queue_dir: Path, *, apply: bool = True) -> int:
         # relocations THIS pass performed, and one already done by someone else
         # simply is not among them, so the tally stays truthful as-is.
         esc, reason = read_escalation_for_scan(
-            path, context='reap_loose', parse_errors=_SWEEP_PARSE_ERRORS,
+            path, context='reap_loose', parse_errors=TOLERANT_PARSE_ERRORS,
         )
         if reason != 'ok' or esc is None:
             continue

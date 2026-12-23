@@ -35,6 +35,7 @@ from _merge_lane_fakes import (
     passes,
     raises,
 )
+from _narrow_remote_host import DOCS_CHANGE, seeded_decision
 from _orch_helpers import wait_responsive
 from shared.merge_evidence import Evidence, MergeEvidenceViolation
 
@@ -64,6 +65,7 @@ from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.observation import skipped_facts
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
+from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.speculation_controller import PermitLedger
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
@@ -95,7 +97,7 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
-from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
+from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
@@ -425,7 +427,7 @@ class _Scene:
                 ),
                 event_store=lambda: event_store,
                 escalation_queue=lambda: self.escalations,
-                quarantine_divergent=lambda name: ports.record('quarantine_divergent', name),
+                quarantine_divergent=lambda name, _reason: ports.record('quarantine_divergent', name),
                 halt_hook=self.halts.append,
                 dry_run_handles=lambda: DryRunInvestigationHandles(
                     scheduler=None, background_tasks=background,
@@ -668,6 +670,125 @@ class TestPostMergeVerify:
 
         assert outcome is None
         assert verifier.verified == ['vd-1']
+
+
+class _SpecRecordingRemote(FakeRemoteRunner):
+    """A remote verify host recording each spec it is sent."""
+
+    def __init__(self, name: str = 'laptop', *, unreachable: bool = False) -> None:
+        super().__init__(name, unreachable=unreachable)
+        self.specs: list[Any] = []
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> Any:
+        self.specs.append(spec)
+        return await super().run_merge_verify(merge_sha, spec)
+
+
+async def _docs_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DecidedGate:
+    """A real docs-class decided gate, decided over a repo of its own beside the scene's."""
+    root = tmp_path / 'decided'
+    root.mkdir()
+    seeded = await seeded_decision(root, monkeypatch, DOCS_CHANGE)
+    return DecidedGate(seeded.decision, seeded.base_sha)
+
+
+_GATE_KWARGS: dict[str, Any] = {'timeouts': {}, 'enospc_retries': {}, 'max_timeouts': 3, 'max_enospc': 1}
+
+
+@pytest.mark.asyncio
+class TestTheGateInlineVerifyHost:
+    """Task 14033: a decided docs gate runs on the head's held remote; every other gate inline verify runs local."""
+
+    async def test_a_decided_gate_on_a_remote_lease_runs_on_that_remote(
+        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        verifier = FakeVerifier(passes())
+        dispatcher = scene.dispatcher(verifier)
+        calls = _recorded_per_call(dispatcher, monkeypatch)
+        item = await scene.merged_item()
+        gate = await _docs_gate(tmp_path, monkeypatch)
+        remote = _SpecRecordingRemote()
+
+        outcome = await dispatcher.gate_inline_verify(
+            scene.git_ops, item.request, item.merge_wt, **_GATE_KWARGS,
+            merge_sha=item.merge_result.merge_commit,
+            lease=HostLease(name='laptop', runner=cast(Any, remote), is_local=False), decided_gate=gate,
+        )
+
+        assert outcome is None
+        assert verifier.verified == []
+        [spec] = remote.specs
+        assert spec.narrow_gate is not None and spec.narrow_gate.decision() == gate.decision
+        [call] = calls
+        assert call['runner'] is remote
+        assert call['dispatch_facts'].runner_reason is RunnerReason.GATE_ON_HEAD_HOST
+
+    @pytest.mark.parametrize('lease', ['local', 'none'])
+    async def test_a_decided_gate_on_a_local_or_absent_lease_runs_local(
+        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lease: str,
+    ) -> None:
+        verifier = FakeVerifier(passes())
+        dispatcher = scene.dispatcher(verifier)
+        calls = _recorded_per_call(dispatcher, monkeypatch)
+        item = await scene.merged_item()
+        gate = await _docs_gate(tmp_path, monkeypatch)
+
+        outcome = await dispatcher.gate_inline_verify(
+            scene.git_ops, item.request, item.merge_wt, **_GATE_KWARGS,
+            merge_sha=item.merge_result.merge_commit,
+            lease=_local_lease() if lease == 'local' else None, decided_gate=gate,
+        )
+
+        assert outcome is None
+        assert verifier.verified == ['vd-1']
+        [call] = calls
+        assert call.get('runner') is None
+        assert call['dispatch_facts'].runner_reason is RunnerReason.LOCAL_ONLY_RULE
+
+    async def test_a_history_leg_on_a_remote_lease_runs_local(
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        calls = _recorded_per_call(dispatcher, monkeypatch)
+        item = await scene.merged_item()
+        remote = _SpecRecordingRemote()
+
+        await dispatcher.gate_inline_verify(
+            scene.git_ops, item.request, item.merge_wt, **_GATE_KWARGS,
+            merge_sha=item.merge_result.merge_commit,
+            lease=HostLease(name='laptop', runner=cast(Any, remote), is_local=False),
+            history_leg_command='true',
+        )
+
+        assert remote.specs == []
+        [call] = calls
+        assert call.get('runner') is None
+        assert call['dispatch_facts'].runner_reason is RunnerReason.LOCAL_ONLY_RULE
+
+    async def test_an_unavailable_remote_is_benched_and_the_docs_check_re_runs_local(
+        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        verifier = FakeVerifier(passes())
+        dispatcher = scene.dispatcher(verifier)
+        calls = _recorded_per_call(dispatcher, monkeypatch)
+        item = await scene.merged_item()
+        gate = await _docs_gate(tmp_path, monkeypatch)
+        remote = _SpecRecordingRemote(unreachable=True)
+
+        outcome = await dispatcher.gate_inline_verify(
+            scene.git_ops, item.request, item.merge_wt, **_GATE_KWARGS,
+            merge_sha=item.merge_result.merge_commit,
+            lease=HostLease(name='laptop', runner=cast(Any, remote), is_local=False), decided_gate=gate,
+        )
+
+        assert outcome is None
+        assert ('bench_unavailable_runner', 'laptop') in scene.ports.calls
+        assert verifier.verified == ['vd-1']
+        assert [call.get('runner') for call in calls] == [remote, None]
+        assert [call['dispatch_facts'].runner_reason for call in calls] == [
+            RunnerReason.GATE_ON_HEAD_HOST, RunnerReason.LOCAL_ONLY_RULE,
+        ]
+        assert all(call['decided_gate'] == gate for call in calls)
 
 
 def _recorded_per_call(dispatcher: VerifyDispatcher, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:

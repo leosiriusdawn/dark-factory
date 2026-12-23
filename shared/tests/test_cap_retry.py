@@ -746,7 +746,7 @@ class TestCapRetryTranscriptReachability:
         fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'lbl', config_dir=config_dir,
-            prompt='do stuff', rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            prompt='do stuff', build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
 
         second = mock_inv.call_args_list[1]
@@ -759,7 +759,7 @@ class TestCapRetryTranscriptReachability:
         assert second.kwargs.get('prompt') == 'FRESH REBUILT PROMPT'
 
     async def test_unreachable_transcript_without_rebuild_uses_original_prompt(self, tmp_path):
-        """No rebuild_prompt hook -> fresh retry replays the ORIGINAL prompt."""
+        """No build_prompt hook -> fresh retry replays the ORIGINAL prompt."""
         gate = _mock_gate(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
@@ -801,7 +801,7 @@ class TestCapRetryTranscriptReachability:
         fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'lbl', config_dir=config_dir,
-            prompt='do stuff', rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            prompt='do stuff', build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
 
         second = mock_inv.call_args_list[1]
@@ -972,7 +972,7 @@ class TestCapRetryResumableProgress:
         fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'lbl', config_dir=config_dir,
-            prompt='do stuff', rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            prompt='do stuff', build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
 
         second = mock_inv.call_args_list[1]
@@ -989,7 +989,7 @@ class TestCapRetryResumableProgress:
         assert second.kwargs.get('prompt') == 'FRESH REBUILT PROMPT'
 
     async def test_text_only_transcript_without_rebuild_uses_original_prompt(self, tmp_path):
-        """No rebuild_prompt hook -> fresh retry replays the ORIGINAL prompt."""
+        """No build_prompt hook -> fresh retry replays the ORIGINAL prompt."""
         gate = _mock_gate(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
@@ -1034,7 +1034,7 @@ class TestCapRetryResumableProgress:
         fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
             gate, 'lbl', config_dir=config_dir,
-            prompt='do stuff', rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            prompt='do stuff', build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
 
         second = mock_inv.call_args_list[1]
@@ -1061,7 +1061,7 @@ class TestCapRetryResumableProgress:
         mock_inv = AsyncMock(side_effect=[make_cap_result(session_id='sess-42'), make_result()])
         fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
-            gate, 'lbl', prompt='do stuff', rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            gate, 'lbl', prompt='do stuff', build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
 
         second = mock_inv.call_args_list[1]
@@ -2308,13 +2308,15 @@ class TestCancelledErrorReleaseProbeSlot:
 
 @pytest.mark.asyncio
 class TestCapRetryUnattributedCapHit:
-    """D4: an exact cap whose token resolves to no account is returned, not retried.
+    """An exact cap whose token resolves to no account is waited out, then re-dispatched.
 
-    Rewritten for S20 η.  These tests drove the deleted heuristic net with
-    ``lease_is_current`` forced False.  The slot now classifies the attempt
-    once; an exact cap it cannot attribute is UNATTRIBUTED_CAP, decide's row
-    10 returns it after one dispatch with no sleep, and its row still records
-    the account cap.  Its cost joins the session tally like every verdict's.
+    The slot classifies the attempt once; an exact cap it cannot attribute is
+    UNATTRIBUTED_CAP. Leo's rule (2026-12-20: an invocation never ends on a
+    cap) supersedes S20 D4, which returned it: decide's row 6 cools down a
+    pool cycle (the next lease can fail over) and the loop re-dispatches.
+    The capped attempt's row still
+    records the account cap, and its cost joins the session tally like every
+    verdict's.
     """
 
     @staticmethod
@@ -2323,7 +2325,7 @@ class TestCapRetryUnattributedCapHit:
         lease = AccountLease(name='gone', token='fake-token-gone', generation=0)
         return gate, AsyncMock(return_value=lease)
 
-    async def test_an_unattributed_cap_is_returned_after_one_dispatch(self):
+    async def test_an_unattributed_cap_is_waited_out_then_redispatched(self):
         gate, forged = self._gate_with_unresolvable_lease()
         cost_store = MagicMock()
         cost_store.save_invocation = AsyncMock()
@@ -2337,16 +2339,15 @@ class TestCapRetryUnattributedCapHit:
         finally:
             await gate.shutdown()
 
-        assert got.success is False
-        assert len(cli.calls) == 1
-        assert fake.sleeps == ()
-        assert gate.cumulative_cost == pytest.approx(0.25)
+        assert got.success is True
+        assert len(cli.calls) == 2
+        assert len(fake.sleeps) == 1
         assert {a.name: a.phase for a in gate._accounts} == {
             'a': AccountPhase.AVAILABLE, 'b': AccountPhase.AVAILABLE,
         }
-        cost_store.save_invocation.assert_awaited_once()
-        kw = cost_store.save_invocation.call_args.kwargs
-        assert (kw['capped'], kw['capped_reason'], kw['returned']) == (True, 'account', True)
+        capped, served = (c.kwargs for c in cost_store.save_invocation.await_args_list)
+        assert (capped['capped'], capped['capped_reason'], capped['returned']) == (True, 'account', False)
+        assert (served['capped'], served['returned']) == (False, True)
 
     async def test_account_reason_outranks_a_ceiling_reason(self):
         """An unattributed usage cap ends the run before any ceiling could be
@@ -2355,7 +2356,9 @@ class TestCapRetryUnattributedCapHit:
         gate, forged = self._gate_with_unresolvable_lease()
         cost_store = MagicMock()
         cost_store.save_invocation = AsyncMock()
-        cli = scripted_invoke(make_cap_result(cost_usd=0.25, agentic_turns=1))
+        cli = scripted_invoke(
+            make_cap_result(cost_usd=0.25, agentic_turns=1), make_result(output='complete'),
+        )
         try:
             fake, clock = fake_retry_clock()
             with patch.object(gate, 'before_invoke', forged):
@@ -2366,7 +2369,7 @@ class TestCapRetryUnattributedCapHit:
         finally:
             await gate.shutdown()
 
-        kw = cost_store.save_invocation.call_args.kwargs
+        kw = cost_store.save_invocation.await_args_list[0].kwargs
         assert kw['capped'] is True
         assert kw['capped_reason'] == 'account'
 
@@ -3478,17 +3481,17 @@ class TestCapRetryMaxCapRetries:
 
 @pytest.mark.asyncio
 class TestCapRetryRebuildPrompt:
-    """rebuild_prompt: optional no-arg builder consulted before every retry.
+    """build_prompt: optional no-arg builder consulted before every retry.
 
     A FRESH cap retry sends what it builds, so the caller can rebuild its
-    prompt (e.g. with fresh pending escalations) instead of reusing the stale
-    original_prompt. The resumable path (session_id present) still consults
+    prompt (e.g. with fresh pending escalations) instead of reusing the
+    loop's stale fresh prompt. The resumable path (session_id present) still consults
     it but keeps CAP_HIT_RESUME_PROMPT. The full contract is pinned in
     test_cap_retry_prompt_builder.py.
     """
 
-    async def test_rebuild_prompt_invoked_on_unresumable_cap(self):
-        """On a cap hit with no session_id, rebuild_prompt() replaces the prompt."""
+    async def test_build_prompt_invoked_on_unresumable_cap(self):
+        """On a cap hit with no session_id, build_prompt() replaces the prompt."""
         gate = _mock_gate(
             account_count=1,
             before_invoke=AsyncMock(side_effect=['tok', 'tok']),
@@ -3501,14 +3504,14 @@ class TestCapRetryRebuildPrompt:
         mock_inv = AsyncMock(side_effect=[capped, ok])
         fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
-            gate, 'lbl', prompt='original', rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            gate, 'lbl', prompt='original', build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
         rebuild.assert_awaited_once_with()
         second = mock_inv.call_args_list[1]
         assert second.kwargs.get('prompt') == 'FRESH ESCALATIONS PROMPT'
         assert 'resume_session_id' not in second.kwargs
 
-    async def test_rebuild_prompt_consulted_but_discarded_on_resumable_cap(self):
+    async def test_build_prompt_consulted_but_discarded_on_resumable_cap(self):
         """On a cap hit WITH a session_id, the builder is consulted but the resume keeps its prompt."""
         gate = _mock_gate(
             account_count=1,
@@ -3522,15 +3525,15 @@ class TestCapRetryRebuildPrompt:
         mock_inv = AsyncMock(side_effect=[capped, ok])
         fake, clock = fake_retry_clock()
         await invoke_with_cap_retry(
-            gate, 'lbl', prompt='original', rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            gate, 'lbl', prompt='original', build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
         rebuild.assert_awaited_once_with()
         second = mock_inv.call_args_list[1]
         assert second.kwargs.get('resume_session_id') == 'sess-1'
         assert second.kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
 
-    async def test_rebuild_prompt_failure_falls_back_to_original_prompt(self):
-        """A rebuild_prompt hook that raises degrades gracefully.
+    async def test_build_prompt_failure_falls_back_to_original_prompt(self):
+        """A build_prompt hook that raises degrades gracefully.
 
         The retry loop must not die from a transient hook failure (e.g. an
         I/O/MCP error while re-gathering pending escalations) — it should log
@@ -3550,7 +3553,7 @@ class TestCapRetryRebuildPrompt:
         mock_inv = AsyncMock(side_effect=[capped, ok])
         fake, clock = fake_retry_clock()
         got = await invoke_with_cap_retry(
-            gate, 'lbl', prompt='original', rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            gate, 'lbl', prompt='original', build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
         rebuild.assert_awaited_once_with()
         assert got.success is True
@@ -3710,10 +3713,10 @@ class TestCapRetryResumePrompt:
 class TestCapRetryResumeFailureRebuildsPrompt:
     """When the CLI rejects a live-continuation resume
     (resume_delivers_prompt=True), the fresh-fallback retry must rebuild
-    context via the caller's rebuild_prompt hook rather than reusing the
-    stale continuation original_prompt.
+    context via the caller's build_prompt hook rather than reusing the
+    caller's stale continuation prompt.
 
-    With resume_delivers_prompt=True, original_prompt IS the continuation
+    With resume_delivers_prompt=True, the caller's prompt IS the continuation
     prompt (valid only inside the resumed session) — handing it back
     unchanged to a brand-new session is context-less. This mirrors the two
     existing fresh-fallback rebuild call sites (TestCapRetryRebuildPrompt)
@@ -3737,7 +3740,7 @@ class TestCapRetryResumeFailureRebuildsPrompt:
             prompt='continuation',
             resume_session_id='sess-1',
             resume_delivers_prompt=True,
-            rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
         rebuild.assert_awaited_once_with()
         second = mock_inv.call_args_list[1]
@@ -3754,10 +3757,10 @@ class TestCapRetryResumeFailureRebuildsPrompt:
 class TestCapRetryWedgeAndAuthRebuildPrompt:
     """The two remaining reset-to-fresh branches — zero-output-wedge
     (cli_invoke.py ~961) and auth-failure (~923) — must ALSO rebuild context
-    via the caller's ``rebuild_prompt`` hook, mirroring the fix step-7 applied
+    via the caller's ``build_prompt`` hook, mirroring the fix step-7 applied
     to the resume-rejection branch (``TestCapRetryResumeFailureRebuildsPrompt``).
 
-    With ``resume_delivers_prompt=True`` (the steward), ``original_prompt`` IS
+    With ``resume_delivers_prompt=True`` (the steward), the caller's prompt IS
     the per-escalation continuation prompt — valid only inside the resumed
     session. A live-continuation resume that wedges or auth-fails must not
     hand that context-less prompt to the fresh retry.
@@ -3784,7 +3787,7 @@ class TestCapRetryWedgeAndAuthRebuildPrompt:
             prompt='continuation',
             resume_session_id='sess-1',
             resume_delivers_prompt=True,
-            rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
         rebuild.assert_awaited_once_with()
         second = mock_inv.call_args_list[1]
@@ -3810,7 +3813,7 @@ class TestCapRetryWedgeAndAuthRebuildPrompt:
             prompt='continuation',
             resume_session_id='sess-1',
             resume_delivers_prompt=True,
-            rebuild_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
+            build_prompt=rebuild, invoke_fn=mock_inv, clock=clock,
         )
         rebuild.assert_awaited_once_with()
         second = mock_inv.call_args_list[1]

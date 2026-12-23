@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
+from shared.chain_telemetry import ChainTelemetry
 from shared.timestamps import parse_timestamp_or_warn
 
 from dashboard.data import census
@@ -39,7 +40,7 @@ from dashboard.data.datum import (
 from dashboard.data.escalation_corpus import EscalationView
 from dashboard.data.label_spans import label_spans
 from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
-from dashboard.data.outcome_colors import assign_outcome_colors
+from dashboard.data.outcome_colors import assign_outcome_colors, served_family
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
 from dashboard.data.scheduler_wire import CompactionMemo
@@ -532,11 +533,19 @@ def _wire_views(
 
 
 def _shape_outcomes(chart: ChartData) -> dict[str, Any]:
-    """An outcome chart's ``{labels, values}`` plus a parallel ``colors`` list.
+    """An outcome chart's ``{labels, values}`` plus parallel ``colors`` and ``families`` lists.
 
     The colors come from :func:`~dashboard.data.outcome_colors.assign_outcome_colors`.
+    Each label's family is its
+    :func:`~dashboard.data.outcome_colors.served_family`, which the Outcomes
+    legend marks when it is the retired family.
     """
-    return {**chart, 'colors': assign_outcome_colors(chart['labels'])}
+    labels = chart['labels']
+    return {
+        **chart,
+        'colors': assign_outcome_colors(labels),
+        'families': [served_family(label) for label in labels],
+    }
 
 
 def _shape_attempts(attempts: MergeAttempts) -> dict[str, Any]:
@@ -565,6 +574,28 @@ def _shape_landing_rate(series: LandingRateSeries) -> dict[str, Any]:
     }
 
 
+def _shape_chains(telemetry: ChainTelemetry) -> dict[str, Any]:
+    """Serve one window's chain telemetry, its histogram a list in ascending chain length.
+
+    A list, not a dict: JSON would turn the int ``chain_items`` keys into
+    strings for the client to re-parse. The six scalars, the deep threshold
+    behind them included, are shared/src/shared/chain_telemetry.py's, served
+    as they are.
+    """
+    return {
+        'histogram': [
+            {'chain_items': chain_items, 'passed': bucket.passed, 'total': bucket.total}
+            for chain_items, bucket in sorted(telemetry.chain_items_histogram.items())
+        ],
+        'deep_verifies': telemetry.deep_verifies,
+        'deep_failures': telemetry.deep_failures,
+        'deep_fail_rate': telemetry.deep_fail_rate,
+        'items_landed_via_chain': telemetry.items_landed_via_chain,
+        'items_landed_per_deep_verify': telemetry.items_landed_per_deep_verify,
+        'excluded_legacy_depth': telemetry.excluded_legacy_depth,
+    }
+
+
 def shape_merge_queue(
     per_project: Mapping[str, Mapping[str, Any]],
     *,
@@ -580,23 +611,30 @@ def shape_merge_queue(
     (``dashboard/project_labels.py::ProjectLabels``) so the React side can
     match against ``PROJECTS[].name``.  Per project: ``depth`` (renamed from
     ``depth_timeseries``, its value shaped by :func:`_shape_depth`),
-    ``attempts`` (one value ``{outcomes, latency}``, whose latency's
-    ``with_duration`` and ``without_duration`` sum to the outcomes total),
+    ``attempts`` (one value ``{outcomes, latency}``, its outcomes shaped by
+    :func:`_shape_outcomes` with parallel ``colors`` and ``families``, and
+    whose latency's ``with_duration`` and ``without_duration`` sum to the
+    outcomes total),
     ``recent``, ``recent_total`` (how many merges the window holds;
-    ``recent`` is capped), ``speculative``, ``active`` (the live probe's
+    ``recent`` is capped), ``active`` (the live probe's
     entries), ``in_queue``, ``live_probe_configured`` (false keeps the
     project out of the client's multi-project in-queue totals),
     ``runs_db_present`` (false keeps the project out of the client's runs.db
     totals), ``active_spark``, ``halt``, ``train_events``,
     ``train_throughput``, ``landing_rate`` (landings per day, its value
-    shaped by :func:`_shape_landing_rate`). ``depth``, ``attempts``,
-    ``in_queue``, ``speculative``, ``recent_total``, ``train_throughput``,
-    ``landing_rate``, ``live_probe_configured`` and ``runs_db_present`` are
-    required: the route resolves them for every project.
+    shaped by :func:`_shape_landing_rate`), ``chains`` (the window's deep
+    merge-ahead chains, its value shaped by :func:`_shape_chains`),
+    ``verifying_now`` (the live probe's "Verifying now" reading,
+    ``dashboard/src/dashboard/data/merge_chains.py::project_verifying_now``,
+    rendered by its own ``to_wire``). ``depth``,
+    ``attempts``, ``in_queue``, ``recent_total``,
+    ``train_throughput``, ``landing_rate``, ``chains``, ``verifying_now``,
+    ``live_probe_configured`` and ``runs_db_present`` are required: the route
+    resolves them for every project.
 
-    ``depth``, ``attempts``, ``in_queue``, ``speculative``, ``recent_total``,
-    ``train_throughput``, ``landing_rate`` and every ``recent``/``active``
-    row's ``title`` are Datums the route resolved, each aged to *served_at*, validated against it
+    ``depth``, ``attempts``, ``in_queue``, ``recent_total``,
+    ``train_throughput``, ``landing_rate``, ``chains``, ``verifying_now`` and every
+    ``recent``/``active`` row's ``title`` are Datums the route resolved, each aged to *served_at*, validated against it
     and rendered to the wire. A field that is not a Datum, or a Datum that
     breaks its contract there, is a wiring or shaper bug, and the
     :class:`~dashboard.data.datum.DatumContractError` propagates.
@@ -631,7 +669,6 @@ def shape_merge_queue(
             'attempts': _served(data.get('attempts'), f'{label}.attempts', project=_shape_attempts),
             'recent': _titled(data.get('recent'), f'{label}.recent'),
             'recent_total': _served(data.get('recent_total'), f'{label}.recent_total'),
-            'speculative': _served(data.get('speculative'), f'{label}.speculative'),
             'active': _titled(data.get('active'), f'{label}.active'),
             'in_queue': _served(data.get('in_queue'), f'{label}.in_queue'),
             'live_probe_configured': bool(data['live_probe_configured']),
@@ -648,6 +685,8 @@ def shape_merge_queue(
             'landing_rate': _served(
                 data.get('landing_rate'), f'{label}.landing_rate', project=_shape_landing_rate,
             ),
+            'chains': _served(data.get('chains'), f'{label}.chains', project=_shape_chains),
+            'verifying_now': _served(data.get('verifying_now'), f'{label}.verifying_now'),
             # ι=1894: live retries-per-landing + drift-at-detection metrics
             'metrics': dict(data.get('live_metrics') or {}),
         }

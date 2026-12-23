@@ -15,9 +15,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 from escalation.queue import EscalationQueue
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import _CONTINUE, Scheduler, SchedulerCallbacks, TickContext
 
 FIXED_DT = datetime(2026, 7, 10, 12, 0, 0, tzinfo=UTC)

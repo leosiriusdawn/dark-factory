@@ -14,6 +14,9 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
+
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.evals.paths import main_checkout
 
@@ -94,7 +97,7 @@ async def propose_heuristics_edit(
     *,
     max_edits: int,
     optimizer_model: str,
-    invoke_fn: Callable[..., Awaitable[Any]] = invoke_agent,
+    invoke_fn: Callable[..., Awaitable[AgentResult]] = invoke_agent,
     cwd: Path | None = None,
 ) -> str:
     """Reflect over *scored_minibatch* + *rejected_buffer* and propose a bounded heuristics edit.
@@ -104,7 +107,9 @@ async def propose_heuristics_edit(
     (default :func:`orchestrator.agents.invoke.invoke_agent`, injectable for
     hermetic tests) with ``model=optimizer_model`` — the frontier optimizer,
     distinct from the executor model that runs rollouts. A *cwd* that is
-    not given means the main checkout.
+    not given means the main checkout. The call goes through
+    ``invoke_with_cap_retry``, so a cap is waited out and retried fresh: a
+    reflection step is a stateless one-shot.
 
     Returns the proposed heuristics block: prefers
     ``result.structured_output['heuristics']`` when present, else
@@ -113,7 +118,10 @@ async def propose_heuristics_edit(
     prompt = _build_reflection_prompt(
         current_heuristics, scored_minibatch, rejected_buffer, max_edits,
     )
-    result = await invoke_fn(
+    result = await invoke_with_cap_retry(
+        None, 'Prompt-opt optimizer',
+        invoke_fn=invoke_fn,
+        resume_on_cap_hit=False,
         prompt=prompt,
         system_prompt=_OPTIMIZER_SYSTEM_PROMPT,
         cwd=cwd if cwd is not None else main_checkout(),

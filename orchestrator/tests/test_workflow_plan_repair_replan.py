@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_elision import ends_in_elided
 
 from orchestrator.artifacts import TaskArtifacts

@@ -86,6 +86,7 @@ class ShadowSkipReason(StrEnum):
     PAUSED = 'paused'
     UNKNOWN_CANDIDATE = 'unknown_candidate'
     NO_BASE_SHA = 'no_base_sha'
+    ROLE_NOT_ADMITTED = 'role_not_admitted'
 
 
 _MERGE_FINALIZED_ROWS = f"event_type = '{EventType.merge_finalized.value}'"
@@ -609,8 +610,52 @@ class EventStore:
             logger.warning('event_store.fetch_recent_events_by_type failed', exc_info=True)
             return []
 
+    def fetch_events_since(
+        self,
+        event_type: EventType,
+        since: datetime,
+        *,
+        exclude_task_id: str | None = None,
+        fire_safe: bool = True,
+    ) -> list[dict]:
+        """Return every *event_type* row timestamped at or after *since*, across ALL runs, oldest first.
+
+        Rows are shaped as :meth:`fetch_events_by_type_all_runs` returns them.
+        *since* is compared in UTC, the zone every row's timestamp is written
+        in.  *exclude_task_id* drops that task's rows in SQL, before any row's
+        data is parsed; rows with no task are kept.  Fire-safe: any failure, a
+        store whose ``__init__`` never ran included, logs a WARNING and returns
+        [].  ``fire_safe=False`` re-raises instead, so a caller can tell a
+        failed read from no rows.
+        """
+        try:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    'SELECT id, timestamp, run_id, task_id, event_type, phase, role, '
+                    '       data, cost_usd, duration_ms '
+                    'FROM events '
+                    'WHERE event_type = ? AND timestamp >= ? '
+                    '  AND (? IS NULL OR task_id IS NULL OR task_id != ?) '
+                    'ORDER BY id',
+                    (event_type.value, since.astimezone(UTC).isoformat(), exclude_task_id, exclude_task_id),
+                ).fetchall()
+            finally:
+                conn.close()
+            return [_event_row_dict(row) for row in rows]
+        except Exception:
+            if not fire_safe:
+                raise
+            logger.warning('event_store.fetch_events_since failed', exc_info=True)
+            return []
+
     def fetch_events_by_type_all_runs(
-        self, event_type: str | EventType, *, task_id: str | None = None, fire_safe: bool = True,
+        self,
+        event_type: str | EventType,
+        *,
+        task_id: str | None = None,
+        after_id: int = 0,
+        fire_safe: bool = True,
     ) -> list[dict]:
         """Return all events of *event_type* across ALL runs, ordered by id.
 
@@ -623,7 +668,9 @@ class EventStore:
 
         When *task_id* is given, an additional ``task_id = ?`` predicate bounds
         the result set to that one task's rows (a handful, not the whole
-        cross-run history).  The ``data`` column of every returned row is
+        cross-run history).  *after_id* keeps only rows whose events-table id
+        is greater than it, so a caller holding a durable watermark reads just
+        what came after.  The ``data`` column of every returned row is
         parsed from JSON back to a dict.  Returns an empty list when no rows
         match.  Errors are logged and return [] (read path is fire-safe);
         ``fire_safe=False`` re-raises instead, so a caller can tell a failed
@@ -641,6 +688,9 @@ class EventStore:
             if task_id is not None:
                 sql += ' AND task_id = ?'
                 params.append(task_id)
+            if after_id:
+                sql += ' AND id > ?'
+                params.append(after_id)
             sql += ' ORDER BY id'
             conn = self._connect()
             try:

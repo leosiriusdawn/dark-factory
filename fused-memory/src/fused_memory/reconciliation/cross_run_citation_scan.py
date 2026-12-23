@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-from fused_memory.models.reconciliation import StageReport
+from fused_memory.models.reconciliation import ReconciliationRun
 from fused_memory.recon_state.journal import (
     REPAIRABLE_RUN_STATUS_VALUES,
     flagged_findings_by_id,
@@ -142,11 +142,9 @@ async def _settled_runs(journal: Any, project_id: str, lookback: int) -> list[An
     ]
 
 
-def _mem0_citations(run: Any) -> Iterator[_Citation]:
+def _mem0_citations(run: ReconciliationRun) -> Iterator[_Citation]:
     seen: set[tuple[str, str]] = set()
     for report in run.stage_reports.values():
-        if not isinstance(report, StageReport):
-            continue
         for finding_id, finding in flagged_findings_by_id(report.items_flagged).items():
             for memory_id in _concrete_mem0_ids(finding):
                 key = (finding_id, memory_id.lower())

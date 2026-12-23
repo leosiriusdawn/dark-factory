@@ -62,6 +62,7 @@ try:
         owner_from_record,
         owner_record,
     )
+    from shared.mcp_session import McpCallError, tool_records
     from shared.project_layout import default_project_root
     from shared.safe_io import atomic_write_text
     from shared.task_statuses import OwnerLiveness
@@ -397,12 +398,17 @@ class Ports:
     escalation: ToolCall
 
 
-def _call(port: ToolCall, stage: FailureStage, tool: str, args: dict[str, object]) -> Mapping[str, object]:
-    """The one MCP boundary: a transport fault or an error answer is a :class:`SweepFailure`."""
+def _answer(port: ToolCall, stage: FailureStage, tool: str, args: dict[str, object]) -> object:
+    """The one MCP boundary: a transport fault is a :class:`SweepFailure`; the payload is narrowed by its reader."""
     try:
-        result = port(tool, args)
+        return port(tool, args)
     except Exception as exc:
         raise SweepFailure(stage, f'{tool} failed: {type(exc).__name__}: {exc}') from exc
+
+
+def _call(port: ToolCall, stage: FailureStage, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+    """An object-valued tool's reply; an error answer, or any non-object, is a :class:`SweepFailure`."""
+    result = _answer(port, stage, tool, args)
     if not isinstance(result, Mapping) or 'error' in result:
         raise SweepFailure(stage, f'{tool} answered {result!r}')
     return result
@@ -452,24 +458,29 @@ def _carriers(ports: Ports, field: str) -> tuple[liveness.TaskRow, ...]:
     return _from_store(ports.db, lambda: liveness.read_tasks_carrying(ports.db, field))
 
 
+def _records(escalation: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
+    """An escalation list read's record list; ``shared.mcp_session.tool_records``'s refusal is a :class:`SweepFailure`."""
+    try:
+        return tool_records(tool, _answer(escalation, FailureStage.ESCALATION, tool, args))
+    except McpCallError as exc:
+        raise SweepFailure(FailureStage.ESCALATION, str(exc)) from exc
+
+
 def _result_strings(
-    answer: Mapping[str, object], tool: str, field: str, *, nullable: bool = False
+    records: list[object], tool: str, field: str, *, nullable: bool = False
 ) -> frozenset[str]:
-    """Every record's str *field* in an escalation read's ``{'result': [...]}`` answer.
+    """Every record's str *field* in an escalation list read's *records*.
 
     A record lacking *field*, or holding a non-str value there, means the
     server's compact projection changed shape; dropping it would read as an
     empty queue or history, so it is a failure.  Under *nullable*, a record
     whose *field* is null is skipped.
     """
-    records = answer.get('result')
-    if not isinstance(records, list):
-        raise SweepFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}, not a result list')
     expected = 'str or null' if nullable else 'str'
     values = []
     for record in records:
         present = isinstance(record, dict) and field in record
-        value = record[field] if present else None
+        value = record.get(field) if isinstance(record, dict) else None
         if present and value is None and nullable:
             continue
         if not isinstance(value, str):
@@ -488,8 +499,8 @@ def pending_escalation_ids(escalation: ToolCall) -> frozenset[str]:
     finding's slot.
     """
     tool = 'get_pending_escalations'
-    answer = _call(escalation, FailureStage.ESCALATION, tool, {'compact': True})
-    return _result_strings(answer, tool, 'task_id', nullable=True)
+    records = _records(escalation, tool, {'compact': True})
+    return _result_strings(records, tool, 'task_id', nullable=True)
 
 
 def escalation_ids_filed_under(escalation: ToolCall, key: FindingKey) -> frozenset[str]:
@@ -499,7 +510,7 @@ def escalation_ids_filed_under(escalation: ToolCall, key: FindingKey) -> frozens
     """
     tool = 'get_task_escalations'
     args: dict[str, object] = {'task_id': key.escalation_task_id(), 'compact': True}
-    return _result_strings(_call(escalation, FailureStage.ESCALATION, tool, args), tool, 'id')
+    return _result_strings(_records(escalation, tool, args), tool, 'id')
 
 
 # ---------------------------------------------------------------------------

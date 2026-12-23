@@ -10,6 +10,9 @@ import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fm_helpers import install_identity_mocks
+from _injected_backends import injected_backends
+from _mem0_record_shapes import mem0_record
 
 
 def _make_memory_result(metadata: dict) -> MagicMock:
@@ -369,46 +372,69 @@ async def test_find_prior_memories_search_failure_returns_empty_list_and_warns(c
 # Task 3129 (leaf δ) — the child-suppression filter must NOT leak into
 # MemoryService.search (task detail item 4 / docs/prds/memory-metadata-vocabulary.md).
 #
-# find_prior_memories post-filters RAW service results on task_id + kind.  If
-# grouped_read's suppression ever moved down into the service layer, amendment
-# and sighting rows would vanish before that loop ran — hiding duplicates from
-# the recon dedup detector and candidates from the near-duplicate write guard.
+# find_prior_memories post-filters what MemoryService.search returns on
+# task_id + kind.  If grouped_read's suppression ever moved down into the
+# service layer, amendment and sighting rows would vanish before that loop ran,
+# hiding duplicates from the recon dedup detector and candidates from the
+# near-duplicate write guard.  So the guard drives the REAL service search over
+# a mocked Mem0 backend, never a mocked search.
 # ---------------------------------------------------------------------------
+
+_PARENT_ID = '11111111-1111-4111-8111-111111111111'
+_AMENDMENT_ID = '22222222-2222-4222-8222-222222222221'
+_SIGHTING_ID = '33333333-3333-4333-8333-333333333331'
+
+
+def _child_search_item(memory_id: str, kind: str, score: float) -> dict:
+    """A mem0 search item for a stored child payload of *kind*, written by task 42."""
+    payload = {
+        'data': f'a {kind} of the parent',
+        'hash': f'hash-{kind}',
+        'user_id': 'dark_factory',
+        'created_at': '2026-08-01T00:00:00+00:00',
+        'category': 'observations_and_summaries',
+        'task_id': '42',
+        'kind': kind,
+        'parent_id': _PARENT_ID,
+    }
+    return {**mem0_record(payload, memory_id=memory_id), 'score': score}
 
 
 @pytest.mark.asyncio
-async def test_child_records_survive_to_the_per_record_post_filter():
+async def test_child_records_survive_to_the_per_record_post_filter(
+    mock_config, build_memory_service
+):
     """Amendment/sighting rows must reach find_prior_memories' task_id/kind filter."""
     from fused_memory.reconciliation.mem0_dedup import find_prior_memories
 
-    amendment = _make_memory_result(
-        {'task_id': '42', 'kind': 'amendment', 'parent_id': '11111111-1111-4111-8111-111111111111'}
-    )
-    sighting = _make_memory_result(
-        {'task_id': '42', 'kind': 'sighting', 'parent_id': '11111111-1111-4111-8111-111111111111'}
-    )
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
+    backends = injected_backends(svc)
+    backends.graphiti.search = AsyncMock(return_value=[])
+    backends.graphiti.search_nodes = AsyncMock(return_value=[])
+    install_identity_mocks(backends.graphiti)
+    backends.mem0.search = AsyncMock(return_value={'results': [
+        _child_search_item(_AMENDMENT_ID, 'amendment', 0.9),
+        _child_search_item(_SIGHTING_ID, 'sighting', 0.8),
+    ]})
 
-    memory_service = MagicMock()
-    memory_service.search = AsyncMock(return_value=[amendment, sighting])
+    found = {
+        kind: await find_prior_memories(
+            svc,
+            project_id='dark_factory',
+            task_id='42',
+            kind={'kind': kind},
+            query='q',
+            categories=['observations_and_summaries'],
+        )
+        for kind in ('amendment', 'sighting')
+    }
 
-    amendments = await find_prior_memories(
-        memory_service,
-        project_id='p',
-        task_id='42',
-        kind={'kind': 'amendment'},
-        query='q',
+    assert backends.mem0.search.await_count == 2, (
+        f'PRECONDITION: both lookups must reach Mem0, got {backends.mem0.search.await_args_list!r}'
     )
-    sightings = await find_prior_memories(
-        memory_service,
-        project_id='p',
-        task_id='42',
-        kind={'kind': 'sighting'},
-        query='q',
+    assert [r.id for r in found['amendment']] == [_AMENDMENT_ID], (
+        f'A child record must survive to the per-record post-filter, got {found["amendment"]!r}'
     )
-
-    assert amendments == [amendment], (
-        f'A child record must survive to the per-record post-filter, got {amendments!r}'
-    )
-    assert sightings == [sighting], (
-        f'A child record must survive to the per-record post-filter, got {sightings!r}'
+    assert [r.id for r in found['sighting']] == [_SIGHTING_ID], (
+        f'A child record must survive to the per-record post-filter, got {found["sighting"]!r}'
     )

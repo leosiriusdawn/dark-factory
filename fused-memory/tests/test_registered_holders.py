@@ -231,7 +231,7 @@ async def _arrange_registered(stack: Stack) -> tuple[str, list[str]]:
     dropped = await stack.seed('Retire the shim', {})
     for task_id in (*held, dropped):
         await _depend_on(stack, task_id, holder)
-    cancelled = await stack.call('set_task_status', id=dropped, status='cancelled')
+    cancelled = await stack.call('set_task_status', id=dropped, status='cancelled', cancel_reason={'kind': 'moot'})
     assert 'error' not in cancelled, cancelled
     return holder, held
 
@@ -285,12 +285,12 @@ async def test_a_registered_holders_cancel_meets_the_cancel_children_gate_first(
 ) -> None:
     holder, held = await _arrange_registered(stack)
 
-    bare = await stack.call('set_task_status', id=holder, status='cancelled')
+    bare = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'})
 
     assert bare.get('error') == 'cancel_children_undispositioned', bare
     assert sorted(bare['undispositioned']) == sorted(held)
 
-    mapped = await stack.call('set_task_status', id=holder, status='cancelled', children=_keep(held))
+    mapped = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, children=_keep(held))
 
     _assert_holder_refused(mapped, holder, protection='protected_status', attempted_status='cancelled')
     assert (await stack.row(holder))['status'] == 'pending'
@@ -309,7 +309,7 @@ async def test_an_update_that_would_ungate_a_registered_holder_is_refused_in_the
 ) -> None:
     holder, _held = await _arrange_registered(stack)
     stored = await stack.metadata(holder)
-    mode_args = {} if mode is None else {'metadata_mode': mode}
+    mode_args = {'metadata_mode': 'merge' if mode is None else mode}
 
     answer = await stack.call('update_task', id=holder, metadata=metadata, **mode_args)
 
@@ -323,7 +323,7 @@ async def test_an_update_that_keeps_a_registered_holder_gated_is_written(
 ) -> None:
     holder, _held = await _arrange_registered(stack)
 
-    answer = await stack.call('update_task', id=holder, metadata={'x_note': 'kept'})
+    answer = await stack.call('update_task', id=holder, metadata={'x_note': 'kept'}, metadata_mode='merge')
 
     assert 'error' not in answer, answer
     assert (await stack.metadata(holder))['x_note'] == 'kept'
@@ -336,7 +336,7 @@ async def test_a_released_registered_holder_settles_its_edges_without_promotion(
     holder, held = await _arrange_registered(stack)
 
     answer = await stack.call(
-        'set_task_status', id=holder, status='cancelled', release_holder=True, children=_keep(held),
+        'set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True, children=_keep(held),
     )
 
     assert 'error' not in answer, answer
@@ -419,7 +419,7 @@ async def test_a_released_registered_holders_edge_may_be_dropped_by_a_machine(
 ) -> None:
     holder, held = await _arrange_registered(stack)
     released = await stack.call(
-        'set_task_status', id=holder, status='cancelled', release_holder=True, children=_keep(held),
+        'set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True, children=_keep(held),
     )
     assert 'error' not in released, released
 

@@ -49,6 +49,13 @@ from dashboard.api import prds
 from dashboard.data import escalation_corpus, served_read, task_lineage
 from dashboard.data.census import build_census
 from dashboard.data.prd_view import Segment
+from dashboard.data.ttl_cache import (
+    LINEAGE_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    caches,
+    install_caches,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -168,7 +175,7 @@ def test_done_tasks_are_counted_from_the_lineage_read(client, tmp_path):
 def test_a_task_closed_inside_the_lineage_ttl_is_confirmed_by_one_ids_read(client, tmp_path):
     tree = prd_tree()
     later = T0 + timedelta(seconds=20)
-    assert (later - T0).total_seconds() < task_lineage.LINEAGE_TTL_SECONDS
+    assert (later - T0).total_seconds() < LINEAGE_POLICY.ttl_seconds
     with canned_prd_roots(client, tmp_path, {ROOT: tree}) as render:
         render_prds_settled(client, T0)
         before = len(_ids_reads(tree))
@@ -399,12 +406,20 @@ def test_a_held_corpus_walk_degrades_only_the_view_when_the_run_ledger_opens_col
 
 
 def test_a_failed_corpus_walk_after_a_good_one_serves_the_last_good_walk(
-    client, tmp_path, monkeypatch,
+    client, tmp_path, monkeypatch, fake_clock,
 ):
-    monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+    corpus_ttl = 60.0
     with canned_prd_roots(client, tmp_path, {ROOT: prd_tree()}) as render:
+        # After canned_prd_roots installed its registry, keeping its unit policy.
+        policy = CachePolicy(ttl_seconds=corpus_ttl, clock=fake_clock)
+        install_caches(CacheRegistry.build({
+            'task_snapshot': caches().task_snapshot.policy,
+            'escalation_corpus': policy,
+            'analytics': policy,
+        }))
         first = render(T0)['PRD_VIEW'][ROOT]
         monkeypatch.setattr(escalation_corpus, 'walk_corpus', _unreadable_walk)
+        fake_clock.advance(corpus_ttl)
         second = render(T0 + timedelta(seconds=1))['PRD_VIEW'][ROOT]
 
     assert first['state'] == 'fresh', first['reason']
@@ -437,7 +452,7 @@ def test_a_run_ledger_walk_that_raises_after_its_wait_is_still_logged_as_a_bug(
         await asyncio.to_thread(answered.wait, _SETTLE_DEADLINE)
         raise _LatePoolBug('pool bug')
 
-    monkeypatch.setattr(prds, '_project_scoped_dbs_labeled', _raises_after_the_response)
+    monkeypatch.setattr(prds, 'project_scoped_dbs_labeled', _raises_after_the_response)
     with (
         canned_prd_roots(client, tmp_path, {ROOT: prd_tree()}) as render,
         caplog.at_level(logging.WARNING, logger=served_read.__name__),
@@ -456,11 +471,11 @@ def test_a_run_ledger_walk_that_raises_after_its_wait_is_still_logged_as_a_bug(
 def test_a_run_ledger_walk_that_raises_degrades_the_activity_input_not_the_response(
     client, tmp_path, monkeypatch,
 ):
-    """project_dbs.py's docstring declares its helpers' underscore vestigial, so this patches a public name."""
+    """Patches the public run-ledger walk where api.prds binds it."""
     async def _raises(config, pool, relative):
         raise RuntimeError('pool bug')
 
-    monkeypatch.setattr(prds, '_project_scoped_dbs_labeled', _raises)
+    monkeypatch.setattr(prds, 'project_scoped_dbs_labeled', _raises)
     with canned_prd_roots(client, tmp_path, {ROOT: prd_tree()}) as render:
         body = render(T0)
     for datum in (body['PRD_VIEW'][ROOT], body['PRD_CONTENTION'][ROOT]):
@@ -580,7 +595,7 @@ def test_a_cold_run_ledger_walk_past_its_wait_never_shapes_a_lanes_family_body(
     """Every walk waits for one shared warm-up the first walk starts, so a render issued before
     that walk is joined still finds the pool cold."""
     monkeypatch.setattr(prds, 'REQUEST_READS_WAIT_SECONDS', _REQUEST_READS_WAIT)
-    walk = prds._project_scoped_dbs_labeled
+    walk = prds.project_scoped_dbs_labeled
     warm_up: list[asyncio.Future[None]] = []
 
     async def _walk_once_the_pool_is_warm(config, pool, relative):
@@ -589,7 +604,7 @@ def test_a_cold_run_ledger_walk_past_its_wait_never_shapes_a_lanes_family_body(
         await asyncio.shield(warm_up[0])
         return await walk(config, pool, relative)
 
-    monkeypatch.setattr(prds, '_project_scoped_dbs_labeled', _walk_once_the_pool_is_warm)
+    monkeypatch.setattr(prds, 'project_scoped_dbs_labeled', _walk_once_the_pool_is_warm)
     family = prd_lanes_family(client, tmp_path)
 
     view = family['prd_lanes']['PRD_VIEW'][LANES_ROOT]

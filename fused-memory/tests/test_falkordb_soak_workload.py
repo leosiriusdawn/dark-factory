@@ -9,46 +9,34 @@ the recorder the way RecordingGraph does, and graph doubles answer the
 sample's paged reads and EXPLAIN.
 """
 
+import ast
 import asyncio
 import json
 import random
 import re
 import uuid
 from collections import Counter
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _falkordb_soak_fixtures import GRAPH, sampled_backend_module
+from _falkordb_soak_fixtures import sample as _sample
+from _falkordb_soak_fixtures import vector as _vector
 from _fm_helpers import load_script_module
 from falkordb.execution_plan import ExecutionPlan
 from graphiti_core.edges import EntityEdge, EpisodicEdge
 from graphiti_core.nodes import EntityNode, EpisodicNode
 from redis.exceptions import ResponseError
 
+# whole_tree_guard: the op-table tests read each op's production caller file
+# from the repo root, which no import reaches.
+pytestmark = pytest.mark.whole_tree_guard
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_workload.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_workload')
 
-GRAPH = 'soak_graph'
-
-
-def _vector(seed: int) -> tuple[float, ...]:
-    return tuple(float(seed * 10 + k) for k in range(4))
-
-
-def _sample(entities: int = 4, edges: int = 4) -> Any:
-    return _mod.Sample(
-        graph=GRAPH,
-        seed=7,
-        entities=tuple(
-            _mod.SampledEntity(uuid=f'ent-{n}', name=f'entity name {n}', name_embedding=_vector(n))
-            for n in range(entities)
-        ),
-        edges=tuple(
-            _mod.SampledEdge(uuid=f'edge-{n}', fact=f'fact number {n}', fact_embedding=_vector(100 + n),
-                             source_uuid=f'ent-{n}', target_uuid=f'ent-{(n + 1) % entities}')
-            for n in range(edges)
-        ),
-    )
 
 
 class FakeClock:
@@ -146,38 +134,6 @@ class TestSelectSample:
         assert sorted(row['uuid'] for row in choice.edges) == ['r000', 'r001']
 
 
-class TestRefusingDoubles:
-    @pytest.mark.asyncio
-    async def test_the_embedder_returns_the_sampled_vector_for_a_sampled_text(self) -> None:
-        embedder = _mod.SampledVectorEmbedder(_sample())
-
-        assert await embedder.create('fact number 2') == list(_vector(102))
-        assert await embedder.create(['entity name 1']) == list(_vector(1))
-        assert await embedder.create_batch(['entity name 0', 'fact number 3']) == [
-            list(_vector(0)), list(_vector(103))]
-
-    @pytest.mark.asyncio
-    async def test_the_embedder_refuses_an_unsampled_text_naming_it(self) -> None:
-        embedder = _mod.SampledVectorEmbedder(_sample())
-
-        with pytest.raises(_mod.UnsampledText, match='an invented query'):
-            await embedder.create('an invented query')
-
-    @pytest.mark.asyncio
-    async def test_the_llm_double_refuses_every_generate_call(self) -> None:
-        from graphiti_core.prompts.models import Message
-
-        llm = _mod.RefusingLLMClient()
-
-        with pytest.raises(_mod.LLMCallRefused):
-            await llm.generate_response([Message(role='user', content='extract entities')])
-
-    @pytest.mark.asyncio
-    async def test_the_cross_encoder_double_refuses_ranking(self) -> None:
-        with pytest.raises(_mod.LLMCallRefused):
-            await _mod.RefusingCrossEncoder().rank('query', ['passage'])
-
-
 class TestEpisodeWriteBatch:
     def test_the_batch_has_one_episode_three_entities_two_edges_and_their_mentions(self) -> None:
         batch = _mod.episode_write_batch(_sample(), 1, 0)
@@ -253,7 +209,7 @@ class TestRunSequential:
         assert [(op, cypher) for op, cypher, _ in recorder.captured] == [
             ('a', 'MATCH (a) RETURN 0'), ('w', 'MATCH (w) RETURN 0')]
         assert calls == [('a', i) for i in range(5)] + [('w', i) for i in range(3)]
-        assert (record['a']['summary']['n'], record['w']['summary']['n']) == (4, 2)
+        assert (record['a']['wall']['n'], record['w']['wall']['n']) == (4, 2)
         assert recorder.op is None
 
     @pytest.mark.asyncio
@@ -272,14 +228,98 @@ class TestRunSequential:
         recorder, clock = _mod.CypherRecorder(), FakeClock()
 
         async def refused(i: int) -> None:
-            raise _mod.UnsampledText('no sampled vector for text')
+            raise sampled_backend_module.UnsampledText('no sampled vector for text')
 
         record = await _mod.run_sequential([_mod.Op('search_nodes', _mod.OpKind.READ, refused)], SHAPE,
                                            recorder, clock)
 
         assert record['search_nodes']['warm_up_errors'] == {
             'UnsampledText': {'count': 1, 'first_message': 'no sampled vector for text'}}
-        assert record['search_nodes']['summary'] is None
+        assert record['search_nodes']['wall'] is None
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MEMORY_READS = 'fused-memory/src/fused_memory/services/memory_reads.py'
+GRAPHITI_CLIENT = 'fused-memory/src/fused_memory/backends/graphiti_client.py'
+EXPECTED_CALLERS = {
+    'search_edges': (MEMORY_READS, 'MemoryReads._search_graphiti'),
+    'search_nodes': (MEMORY_READS, 'MemoryReads.get_entity'),
+    'retrieve_episodes': (MEMORY_READS, 'MemoryReads.get_episodes'),
+    'valid_edges_for_node': (MEMORY_READS, 'MemoryReads.valid_edges_for_node'),
+    'connected_entities': (GRAPHITI_CLIENT, 'GraphitiBackend.delete_entity'),
+    'episode_write': (GRAPHITI_CLIENT, 'GraphitiBackend.add_episode'),
+    # No fused-memory production code calls EntityNode.get_by_uuid or EntityEdge.get_by_node_uuid.
+    'entity_by_uuid': None,
+    'edges_by_node': None,
+    # Non-production by the re-soak PRD's Background.
+    'search_centered': None,
+    'edge_bfs_d1': None,
+    'edge_bfs_d2': None,
+    'edge_bfs_d3': None,
+}
+
+
+class Unreachable:
+    """The client build_ops' closures would query; building them must not touch it."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f'building the ops reached the client ({name})')
+
+
+def _built_ops() -> dict[str, Any]:
+    backend, graphiti = sampled_backend_module.sampled_backend(Unreachable(), _sample())
+    return {op.name: op for op in _mod.build_ops(backend, graphiti, _sample(), 1)}
+
+
+def _defines(path: str, symbol: str) -> bool:
+    """Whether *path* defines the dotted *symbol*: a top-level function, or a class then its method."""
+    body = ast.parse((REPO_ROOT / path).read_text()).body
+    *classes, name = symbol.split('.')
+    for class_name in classes:
+        found = [node for node in body if isinstance(node, ast.ClassDef) and node.name == class_name]
+        if not found:
+            return False
+        body = found[0].body
+    return any(isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name for node in body)
+
+
+class TestProductionCallers:
+    def test_the_op_table_names_each_ops_production_caller(self) -> None:
+        ops = _built_ops()
+
+        declared = {name: None if op.production_caller is None else
+                    (op.production_caller.path, op.production_caller.symbol) for name, op in ops.items()}
+
+        assert declared == EXPECTED_CALLERS
+
+    def test_production_is_true_exactly_for_ops_with_a_caller(self) -> None:
+        for name, op in _built_ops().items():
+            assert op.production is (EXPECTED_CALLERS[name] is not None), name
+
+    @pytest.mark.parametrize('op_name', sorted(name for name, caller in EXPECTED_CALLERS.items() if caller))
+    def test_each_named_caller_is_defined_where_the_table_says(self, op_name: str) -> None:
+        caller = _built_ops()[op_name].production_caller
+
+        assert _defines(caller.path, caller.symbol), f'{caller.path} does not define {caller.symbol}'
+
+    def test_a_caller_is_frozen(self) -> None:
+        caller = _built_ops()['search_edges'].production_caller
+
+        with pytest.raises(AttributeError):
+            caller.path = 'elsewhere.py'
+
+    @pytest.mark.asyncio
+    async def test_the_sequential_record_carries_production_and_its_caller(self) -> None:
+        recorder, clock, calls = _mod.CypherRecorder(), FakeClock(), []
+        caller = _mod.ProductionCaller(MEMORY_READS, 'MemoryReads.get_entity')
+        production = _recording_op('p', recorder, clock, calls)
+        ops = [_mod.Op('p', _mod.OpKind.READ, production.call, caller), _recording_op('n', recorder, clock, calls)]
+
+        record = await _mod.run_sequential(ops, SHAPE, recorder, clock)
+
+        assert (record['p']['production'], record['p']['production_caller']) == (
+            True, {'path': MEMORY_READS, 'symbol': 'MemoryReads.get_entity'})
+        assert (record['n']['production'], record['n']['production_caller']) == (False, None)
 
 
 class TestRunConcurrent:
@@ -318,6 +358,147 @@ class TestRunConcurrent:
         assert len(set(concurrent_indices)) == SHAPE.concurrent_ops
         write_indices = [i for name, i in calls if name == 'w']
         assert len(write_indices) == len(set(write_indices))
+
+
+def _metered_op(name: str, meter: Any, clock: FakeClock, statement_ms: tuple[float, ...], *,
+                log: list[tuple[str, float]] | None = None, fail_on: Collection[int] = ()) -> Any:
+    """An op whose call issues one statement per entry of *statement_ms*, noting each on *meter* the way
+    RecordingGraph does, awaiting between statements so concurrent calls really interleave."""
+
+    async def call(i: int) -> None:
+        clock.now += 0.004
+        for ms in statement_ms:
+            meter.note(ms)
+            if log is not None:
+                log.append((name, ms))
+            await asyncio.sleep(0)
+        if i in fail_on:
+            raise ResponseError('Query timed out')
+
+    return _mod.Op(name, _mod.OpKind.READ, call)
+
+
+class TestServerTime:
+    @pytest.mark.asyncio
+    async def test_a_call_records_wall_and_the_sum_of_its_statements_server_time(self) -> None:
+        meter, clock = _mod.ServerTimeMeter(), FakeClock()
+        op = _metered_op('search_edges', meter, clock, (1.5, 2.0, 0.5), fail_on={1})
+
+        run = await _mod.run_op_iterations(op, 3, clock, meter=meter)
+
+        assert run.samples_ms == pytest.approx((4.0, 4.0))
+        assert run.server_ms == pytest.approx((4.0, 4.0))
+        assert [call.statements for call in run.calls] == [3, 3]
+        assert [call.wall_ms for call in run.calls] == pytest.approx([4.0, 4.0])
+        assert run.errors == {'ResponseError': {'count': 1, 'first_message': 'Query timed out'}}
+
+    @pytest.mark.asyncio
+    async def test_statements_from_gathered_child_tasks_belong_to_the_call(self) -> None:
+        meter, clock = _mod.ServerTimeMeter(), FakeClock()
+
+        async def child(ms: float) -> None:
+            await asyncio.sleep(0)
+            meter.note(ms)
+
+        async def call(i: int) -> None:
+            meter.note(1.0)
+            await asyncio.gather(child(2.0), child(3.0), asyncio.ensure_future(child(4.0)))
+            clock.now += 0.001
+
+        run = await _mod.run_op_iterations(_mod.Op('episode_write', _mod.OpKind.WRITE, call), 2, clock,
+                                           meter=meter)
+
+        assert run.server_ms == pytest.approx((10.0, 10.0))
+        assert [call.statements for call in run.calls] == [4, 4]
+
+    def test_a_note_outside_any_call_is_dropped(self) -> None:
+        meter = _mod.ServerTimeMeter()
+
+        meter.note(9.0)
+        with meter.call() as statements:
+            meter.note(1.0)
+        meter.note(9.0)
+
+        assert statements == [1.0]
+
+    @pytest.mark.asyncio
+    async def test_interleaved_concurrent_calls_each_get_only_their_own_statements(self) -> None:
+        meter, clock, log = _mod.ServerTimeMeter(), FakeClock(), []
+        ops = [_metered_op('x', meter, clock, (1.0, 2.0), log=log),
+               _metered_op('y', meter, clock, (10.0, 20.0), log=log)]
+        shape = _mod.WorkloadShape(read_iterations=1, write_iterations=1, concurrency=2, concurrent_ops=12)
+
+        record = await _mod.run_concurrent(ops, shape, '7:1', clock, meter=meter)
+
+        assert any(first == third and first != second
+                   for (first, _), (second, _), (third, _) in zip(log, log[1:], log[2:], strict=False)), \
+            'the two workers never interleaved'
+        x, y = record['ops']['x'], record['ops']['y']
+        assert (x['server']['p50_ms'], x['server']['max_ms']) == (3.0, 3.0)
+        assert (y['server']['p50_ms'], y['server']['max_ms']) == (30.0, 30.0)
+        assert x['server']['n'] + y['server']['n'] == 12
+        assert x['statements'] == 2 * x['server']['n']
+
+    @pytest.mark.asyncio
+    async def test_sequential_records_wall_server_and_statements_per_op(self) -> None:
+        meter, recorder, clock, calls = _mod.ServerTimeMeter(), _mod.CypherRecorder(), FakeClock(), []
+        metered = _metered_op('m', meter, clock, (2.0, 5.0))
+
+        async def recorded_and_metered(i: int) -> None:
+            recorder.note('MATCH (m) RETURN 1', None)
+            await metered.call(i)
+
+        ops = [_mod.Op('m', _mod.OpKind.READ, recorded_and_metered), _recording_op('quiet', recorder, clock, calls)]
+
+        record = await _mod.run_sequential(ops, SHAPE, recorder, clock, meter=meter)
+
+        assert record['m']['wall'] == pytest.approx({'n': 4, 'p50_ms': 4.0, 'p95_ms': 4.0, 'max_ms': 4.0})
+        assert record['m']['server'] == pytest.approx({'n': 4, 'p50_ms': 7.0, 'p95_ms': 7.0, 'max_ms': 7.0})
+        assert record['m']['statements'] == 8
+        assert record['quiet']['wall']['n'] == 4
+        assert (record['quiet']['server'], record['quiet']['statements']) == (None, 0)
+
+    @pytest.mark.asyncio
+    async def test_the_concurrent_record_carries_the_same_blocks(self) -> None:
+        meter, clock = _mod.ServerTimeMeter(), FakeClock()
+        ops = [_metered_op('x', meter, clock, (1.0,), fail_on=set(range(100)))]
+        shape = _mod.WorkloadShape(read_iterations=1, write_iterations=1, concurrency=2, concurrent_ops=3)
+
+        record = await _mod.run_concurrent(ops, shape, '7:1', clock, meter=meter)
+
+        assert {key: record['ops']['x'][key] for key in ('wall', 'server', 'statements')} == {
+            'wall': None, 'server': None, 'statements': 0}
+        assert record['ops']['x']['errors']['ResponseError']['count'] == 3
+
+
+class StubClient:
+    """A falkordb client whose every command answers a statistics-only GRAPH.QUERY reply, as the server sends it."""
+
+    def __init__(self, run_time_ms: float) -> None:
+        self.stats = ['Cached execution: 0', f'Query internal execution time: {run_time_ms} milliseconds']
+        self.commands: list[tuple[Any, ...]] = []
+
+    async def execute_command(self, *args: Any) -> list[list[str]]:
+        self.commands.append(args)
+        return [list(self.stats)]
+
+
+class TestRecordingGraphServerTime:
+    @pytest.mark.asyncio
+    async def test_the_servers_reported_execution_time_is_noted_only_inside_a_call(self) -> None:
+        client = StubClient(2.25)
+        meter, recorder = _mod.ServerTimeMeter(), _mod.CypherRecorder()
+        graph = _mod.RecordingGraph(client, GRAPH, recorder, meter)
+
+        outside = await graph.query('RETURN 0')
+        with meter.call() as statements:
+            inside = await graph.ro_query('RETURN 1')
+        await graph.query('RETURN 2')
+
+        assert (outside.run_time_ms, inside.run_time_ms) == (2.25, 2.25)
+        assert [(command[0], command[2]) for command in client.commands] == [
+            ('GRAPH.QUERY', 'RETURN 0'), ('GRAPH.RO_QUERY', 'RETURN 1'), ('GRAPH.QUERY', 'RETURN 2')]
+        assert statements == [2.25]
 
 
 class ExplainingGraph:
@@ -433,7 +614,7 @@ class Reached(Exception):
     pass
 
 
-def _reach(endpoint: Any, recorder: Any) -> Any:
+def _reach(endpoint: Any, recorder: Any, meter: Any) -> Any:
     raise Reached(endpoint)
 
 
@@ -450,14 +631,16 @@ class TestEndpointGuard:
                     '--concurrent-ops', '4'],
         }
 
+    @pytest.mark.parametrize('port', ['6379', '6380'])
     @pytest.mark.parametrize('command', ['sample', 'run'])
-    def test_production_is_refused_before_connecting(self, command: str, commands: dict[str, list[str]],
-                                                     tmp_path: Path) -> None:
+    def test_production_and_shared_scratch_are_refused_before_connecting(
+            self, command: str, port: str, commands: dict[str, list[str]], tmp_path: Path) -> None:
         connected = []
         argv = commands[command]
 
-        rc = _mod.main([argv[0], '--host', '127.0.0.1', '--port', '6379', *argv[1:], '--out',
-                        str(tmp_path / 'r.json')], connect=lambda endpoint, recorder: connected.append(endpoint))
+        rc = _mod.main([argv[0], '--host', '127.0.0.1', '--port', port, *argv[1:], '--out',
+                        str(tmp_path / 'r.json')],
+                       connect=lambda endpoint, recorder, meter: connected.append(endpoint))
 
         assert rc != 0
         assert connected == []
@@ -474,3 +657,189 @@ class TestEndpointGuard:
                        str(tmp_path / 'r.json')], connect=_reach)
 
         assert reached.value.args[0].port == 32801
+
+
+JUDGED_OPS = ('search_edges', 'episode_write')
+UNJUDGED_OP = 'edge_bfs_d1'
+SUMMARY_SHAPE = {'read_iterations': 20, 'write_iterations': 5, 'concurrency': 4, 'concurrent_ops': 40}
+
+
+def _latency(p95: float | None) -> dict[str, Any] | None:
+    return None if p95 is None else {'n': 20, 'p50_ms': p95 / 2, 'p95_ms': p95, 'max_ms': p95 * 2}
+
+
+def _op_block(server_p95: float | None, production: bool) -> dict[str, Any]:
+    return {'kind': 'read', 'production': production, 'production_caller': None, 'warm_up_errors': {},
+            'wall': _latency(None if server_p95 is None else server_p95 * 3), 'server': _latency(server_p95),
+            'statements': 0 if server_p95 is None else 20, 'errors': {}}
+
+
+def _run_record(round_no: int, minute: int, server_p95: Mapping[str, float | None],
+                **overrides: Any) -> dict[str, Any]:
+    production = overrides.pop('production', {})
+    ops = {op: _op_block(p95, production.get(op, op != UNJUDGED_OP)) for op, p95 in server_p95.items()}
+    record = {'label': f'r{round_no}', 'round': round_no, 'graph': GRAPH, 'seed': 7, 'shape': dict(SUMMARY_SHAPE),
+              'started_at': f'2026-12-18T10:{minute:02d}:00+00:00',
+              'sequential': ops,
+              'concurrent': {'wall_s': 1.0, 'ops_per_s': 40.0,
+                             'ops': {op: _op_block(None if p95 is None else p95 * 4, block['production'])
+                                     for (op, p95), block in zip(server_p95.items(), ops.values(), strict=True)}}}
+    record.update(overrides)
+    return record
+
+
+BASE_P95 = {'search_edges': 10.0, 'episode_write': 20.0, UNJUDGED_OP: 5.0}
+
+
+def _scaled(factors: dict[str, float]) -> dict[str, float]:
+    return {op: p95 * factors.get(op, 1.0) for op, p95 in BASE_P95.items()}
+
+
+class TestSummarize:
+    @staticmethod
+    def _summarize(tmp_path: Path, control: list[dict], candidate: list[dict]) -> tuple[int, Any]:
+        def written(side: str, records: list[dict]) -> list[str]:
+            paths = []
+            for n, record in enumerate(records):
+                path = tmp_path / f'{side}-{n}.json'
+                path.write_text(json.dumps(record))
+                paths.append(str(path))
+            return paths
+
+        out = tmp_path / 'k5.json'
+        rc = _mod.main(['summarize', '--control', *written('control', control),
+                        '--candidate', *written('candidate', candidate), '--out', str(out)], connect=_reach)
+        return rc, json.loads(out.read_text()) if out.exists() else None
+
+    @staticmethod
+    def _rounds(factors_by_round: list[dict[str, float]], *, candidate_overrides: dict | None = None,
+                control_overrides: dict | None = None) -> tuple[list[dict], list[dict]]:
+        control = [_run_record(r, 10 * r, dict(BASE_P95), **dict(control_overrides or {}))
+                   for r in range(1, len(factors_by_round) + 1)]
+        candidate = [_run_record(r, 10 * r + 5, _scaled(f), **dict(candidate_overrides or {}))
+                     for r, f in enumerate(factors_by_round, start=1)]
+        return control, candidate
+
+    def test_an_op_over_the_bound_in_every_one_of_three_rounds_fails_k5(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 1.6}] * 3)
+
+        rc, out = self._summarize(tmp_path, control, candidate)
+
+        assert rc == 0
+        assert out['verdict'] == 'fail'
+        assert out['ops']['search_edges']['verdict'] == 'fail'
+        assert [r['server_p95_ratio'] for r in out['ops']['search_edges']['rounds']] == pytest.approx([1.6] * 3)
+        assert out['ops']['episode_write']['verdict'] == 'pass'
+        assert out['rounds'] == [1, 2, 3]
+
+    def test_one_round_under_the_bound_passes(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 1.6}, {'search_edges': 1.4}, {'search_edges': 1.6}])
+
+        rc, out = self._summarize(tmp_path, control, candidate)
+
+        assert rc == 0
+        assert out['ops']['search_edges']['verdict'] == 'pass'
+        assert out['verdict'] == 'pass'
+
+    def test_fewer_than_three_rounds_is_not_measured_naming_the_count(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 1.6}] * 2)
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'not measured'
+        assert '2' in out['reason']
+
+    def test_a_duplicate_round_is_not_measured(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{}] * 3)
+        control.append(_run_record(3, 40, dict(BASE_P95)))
+        candidate.append(_run_record(4, 45, dict(BASE_P95)))
+        control.append(_run_record(4, 50, dict(BASE_P95)))
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'not measured'
+        assert 'duplicate' in out['reason']
+
+    def test_a_round_on_one_side_only_is_not_measured(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{}] * 3)
+        control.append(_run_record(4, 40, dict(BASE_P95)))
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'not measured'
+        assert '4' in out['reason']
+
+    def test_a_production_op_with_no_server_samples_in_a_round_is_not_measured(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{}] * 3)
+        unsampled = {**BASE_P95, 'episode_write': None}
+        control[1] = _run_record(2, 20, unsampled)
+        candidate[1] = _run_record(2, 25, unsampled)
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['ops']['episode_write']['verdict'] == 'not measured'
+        assert out['ops']['search_edges']['verdict'] == 'pass'
+        assert out['verdict'] == 'not measured'
+
+    def test_rounds_that_do_not_alternate_sides_are_not_measured(self, tmp_path: Path) -> None:
+        control = [_run_record(r, r, dict(BASE_P95)) for r in (1, 2, 3)]
+        candidate = [_run_record(r, 10 + r, dict(BASE_P95)) for r in (1, 2, 3)]
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'not measured'
+        assert 'interleaved' in out['reason']
+
+    @pytest.mark.parametrize('field, value', [('graph', 'other_graph'), ('seed', 8),
+                                              ('shape', {**SUMMARY_SHAPE, 'concurrency': 8})])
+    def test_records_of_a_different_graph_seed_or_shape_are_refused(self, tmp_path: Path, field: str,
+                                                                    value: Any) -> None:
+        control, candidate = self._rounds([{}] * 3, candidate_overrides={field: value})
+
+        rc, out = self._summarize(tmp_path, control, candidate)
+
+        assert rc != 0
+        assert out is None
+
+    def test_a_failing_op_outranks_an_unmeasured_one(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 2.0}] * 3)
+        for side, minute in ((control, 20), (candidate, 25)):
+            side[1] = _run_record(2, minute, {**(_scaled({'search_edges': 2.0}) if side is candidate else BASE_P95),
+                                              'episode_write': None})
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['ops']['episode_write']['verdict'] == 'not measured'
+        assert out['ops']['search_edges']['verdict'] == 'fail'
+        assert out['verdict'] == 'fail'
+
+    def test_non_production_ops_are_reported_but_never_judged(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{UNJUDGED_OP: 3.0}] * 3)
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        assert out['verdict'] == 'pass'
+        assert UNJUDGED_OP not in out['ops']
+        assert [r['server_p95_ratio'] for r in out['not_judged'][UNJUDGED_OP]['rounds']] == pytest.approx([3.0] * 3)
+        assert 'verdict' not in out['not_judged'][UNJUDGED_OP]
+
+    def test_a_production_flag_that_differs_between_sides_is_refused(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{}] * 3, candidate_overrides={'production': {UNJUDGED_OP: True}})
+
+        rc, out = self._summarize(tmp_path, control, candidate)
+
+        assert rc != 0
+        assert out is None
+
+    def test_wall_and_concurrent_server_ratios_are_reported_as_context(self, tmp_path: Path) -> None:
+        control, candidate = self._rounds([{'search_edges': 1.2}] * 3)
+
+        _, out = self._summarize(tmp_path, control, candidate)
+
+        first = out['ops']['search_edges']['rounds'][0]
+        assert first['round'] == 1
+        assert (first['wall_p95_ratio'], first['concurrent_server_p95_ratio']) == pytest.approx((1.2, 1.2))
+
+    def test_the_verdict_vocabulary_is_a_str_enum(self) -> None:
+        assert {str(v) for v in _mod.Verdict} == {'pass', 'fail', 'not measured'}
+        assert (_mod.K5_RATIO_BOUND, _mod.K5_MIN_ROUNDS) == (1.5, 3)

@@ -24,7 +24,8 @@ sampler-vocabulary-one-table invariant (task 6773); INV-15 fixtures were
 added 2026-11-21 with the scheduling-state-survives-restart invariant
 (task 11060; `plans/merge-pool-batches-prd.md` L7); INV-16 fixtures were
 added 2026-12-15 with the lane-budgets-exceed-verify-timeouts invariant
-(task 9140; `fk-4b76c9695674`).
+(task 9140; `fk-4b76c9695674`); INV-17 fixtures were added 2026-12-22 with
+the metadata-slices-one-table invariant (task 9242; `fk-f528087f44c7`).
 
 **Two fixture shapes.** Each invariant below carries exactly two seeded
 violations — both expressions of the SAME underlying violation, so the two
@@ -86,8 +87,9 @@ holds 10 rows (INV-1..5); the 2026-08-02 addendum adds 4 (INV-6..7), the
 2026-08-06 addendum adds 2 (INV-8), the 2026-08-24 addendum adds 2
 (INV-9), the 2026-08-30 addendum adds 2 (INV-10), the INV-11 addendum
 adds 2, the INV-12 addendum adds 2, the INV-13 addendum adds 2, the
-INV-14 addendum adds 2, the INV-15 addendum adds 2, and the INV-16
-addendum adds 2 — 32 rows cumulative, all `Y`.
+INV-14 addendum adds 2, the INV-15 addendum adds 2, the INV-16
+addendum adds 2, and the INV-17 addendum adds 2 — 34 rows cumulative, all
+`Y`.
 
 ## INV-1 `contracts-machine-checked`
 
@@ -724,6 +726,56 @@ class SilenceWatch:
 {"anchor": "orchestrator/src/orchestrator/merge_lane/silence_watch.py::SilenceWatch", "tags": ["inv-16"], "severity": "medium", "statement": "VERIFY_SILENCE_ABORT_SECS bounds a merge verify but is a 3600 s constant, below the 7200-10800 s per-command timeouts the merge cascade authorises; it is not derived through LaneTimingBudgets.derive, so a healthy silent verify is aborted and nothing refuses the ordering at load or worker start"}
 ```
 
+## INV-17 `metadata-slices-one-table`
+
+### PRD-leaf-shaped (`INV-17-PRD`)
+
+> Hold a task out of review while its reviewer is reassigned: a new
+> `shared/src/shared/review_hold.py` declares a `ReviewHold` model and, at
+> the bottom of the module, rebinds `shared.task_metadata.SLICES` with one
+> more row so `metadata.review_hold` is a typed slice. The review step
+> imports the module. Signal: a test imports `shared.review_hold` and
+> asserts `registered_slices()` lists `review_hold`.
+
+**Expected disposition**: `flag: metadata-slices-one-table`
+
+**Redesign that clears it**: Make `review_hold` a row of
+`shared.task_metadata.SLICES`, `SliceSpec('review_hold', ReviewHold,
+'dict')`, with `ReviewHold` imported downward from a leaf
+`shared/src/shared/review_hold.py` that does not import
+`shared.task_metadata`. Every process then validates the hold whatever it
+imported first. The parity fixture's fresh-interpreter children cover the
+new row with no edit, and the signal test asserts that `parse_metadata`
+refuses a malformed hold without importing the leaf first.
+
+### Code-snippet-shaped (`INV-17-CODE`)
+
+File `shared/src/shared/review_hold.py` (new, the violation — illustrative,
+not a real file in this repo):
+
+```python
+from pydantic import BaseModel
+
+import shared.task_metadata as task_metadata
+
+
+class ReviewHold(BaseModel):
+    reviewer: str
+    until: str
+
+
+task_metadata.SLICES = task_metadata.slice_table(
+    *task_metadata.SLICES.values(),
+    task_metadata.SliceSpec('review_hold', ReviewHold, 'dict'),
+)
+```
+
+**Expected `findings` entry**:
+
+```json
+{"anchor": "shared/src/shared/review_hold.py::ReviewHold", "tags": ["inv-17"], "severity": "high", "statement": "review_hold.py registers a slice by rebinding shared.task_metadata.SLICES at import, so only a process that imported it lists review_hold in registered_slices(); parse_metadata's slices=SLICES default is bound at definition, so even the importing process never validates metadata.review_hold"}
+```
+
 ## Rehearsal verdict table
 
 Walked 2026-07-14 against `skills/prd/references/gates.md` §"G7 — Design
@@ -1119,6 +1171,55 @@ verify, not scheduling state a restart must keep (not INV-15
 `scheduling-state-survives-restart`); and the abort is visible as a
 requeue, not a fallback a caller cannot tell from success (not INV-11
 `no-silent-fail-soft`).
+
+### Addendum — INV-17 walk (2026-12-22)
+
+Walked against the as-landed G7 §"G7 — Design invariants pass" text in
+`skills/prd/references/gates.md` and the Step 5.5 audit text in
+`skills/review/references/phase2-architecture.md`, both re-read from the
+working tree at the commit that adds INV-17 (task 9242) rather than from
+the drafting context. Both G7 paths were walked, as in the INV-16
+addendum: the normative path (which Reads the doc at run time and
+auto-extended to INV-17 with no edit) and the no-invariants-file fallback
+path (the trigger-shape list, which does NOT auto-extend and gained an
+INV-17 entry in the same commit). Step 5.5 is unchanged since the INV-16
+walk: it records a finding whose lens is `inv-<n>`.
+
+The same snapshot caveat applies: the Verdict column transcribes phrasing
+as it read on 2026-12-22, not a live pin.
+
+| Fixture ID | Shape | Invariant | Expected slug | Verdict (as-landed text yields) | Match |
+|---|---|---|---|---|---|
+| `INV-17-PRD` | PRD | INV-17 metadata-slices-one-table | `metadata-slices-one-table` | Normative path: G7's walk of the checkable question ("Does this feature add a typed metadata slice", "Is it a row of `SLICES` with its model in a module that does not import `shared.task_metadata`, or a registration somewhere a process may or may not import?") fires — the row adds the `review_hold` slice by rebinding `SLICES` in a module only the review step imports, and its signal imports that module before asserting. Fallback path: the new trigger-shape entry ("a typed metadata slice registered, or a slice model imported for its registration side effect, anywhere but `shared.task_metadata.SLICES`") fires on the same row → `flag: metadata-slices-one-table` | Y |
+| `INV-17-CODE` | CODE | INV-17 metadata-slices-one-table | `metadata-slices-one-table` | Step 5.5 ("audit the Phase 2 file set against each invariant's checkable question" — Reads the doc generically) applies INV-17's question to `shared/src/shared/review_hold.py`: the module imports `shared.task_metadata` and registers its slice at import by rebinding `SLICES`, so the set a process validates depends on whether it imported the module → a finding with lens `inv-17` (the quality doc names no heuristic for INV-17, so none follows), which the normative heading resolves to `metadata-slices-one-table`, `severity="high"` | Y |
+
+**Addendum result: 2/2 match** (cumulative 34/34). Both fixtures flagged
+on the first walk, so INV-17's checkable question was not reworded and
+there is no reconciliation to record. No wording change to G7's walk
+instruction or to Step 5.5 was needed either. The gate-text edits this
+change did require (G7's trigger-shape entry and the Calibration pointer)
+are not rehearsal misses: neither enumeration auto-extends, which is why
+`tests/repo_guards/test_design_invariants_consistency.py` fails the moment a
+heading lands without the trigger-shape entry. G7's family-inventory row
+needed no edit: it is a pointer to the normative doc, not a list, and
+`test_gates_family_row_does_not_restate_the_invariant_family` pins it as an
+absence, so adding the new invariant there would fail that guard.
+
+Isolation re-checked while walking. The fixtures register one slice in
+one place; nothing is copied, so INV-5 `no-lockstep-duplication` does not
+fire. The slice table is a code table, not a world-fact written into a
+record (not INV-9 `one-fact-one-home`). The fixtures spell no vocabulary
+across modules: the defect is a row declared outside the one table, so
+the set depends on import order, not a name spelled twice (not INV-14
+`sampler-vocabulary-one-table`). Those three are the distinctions the
+normative doc's INV-17 Family boundary paragraph draws. The nearest other
+trigger shape is INV-11 `no-silent-fail-soft`: a process without the row
+accepts an unvalidated hold as if it were valid. The walk records that as
+the symptom INV-17's rule removes, not a second flag: the remedy is where
+the row is declared, not a louder failure, so the fixtures expect the one
+slug. The table is rebuilt identically at each import of its module, not
+scheduling state a restart must keep (not INV-15
+`scheduling-state-survives-restart`).
 
 ## Reconciliation — 2026-07-14 base walk
 

@@ -17,12 +17,9 @@ discarding it is the defect this module exists to fix — ``lane='higgh'`` must
 not quietly downgrade a main-health hotfix.
 
 Every other surface carrying this behaviour — ``escalation/src/escalation/
-server.py::merge_request``'s docstring, ``docs/task-authoring.md`` §8, the
-``'merge_lane'`` entry in ``shared/src/shared/task_metadata.py``, and both
-test modules — states the CONTRACT and cites this paragraph rather than
-restating the reason, on the same one-place rule that frozenset entry already
-applies to its carrier census.  Eight copies of an argument drift; one does
-not.
+server.py::merge_request``'s docstring, ``docs/task-authoring.md`` §8, and
+both test modules — states the CONTRACT and cites this paragraph rather than
+restating the reason.  Eight copies of an argument drift; one does not.
 
 Both halves key on the SAME vocabulary.  ``SUBMITTER_LANES``, ``MERGE_LANES``
 and ``lane_for_task_metadata`` are imported from ``orchestrator.merge_lane.intake``

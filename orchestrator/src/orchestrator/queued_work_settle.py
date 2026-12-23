@@ -2,8 +2,9 @@
 
 A task whose stack-base ledger record names an edge settles in its merge phase
 before it may submit: it asks of each edge where that work is, waits,
-re-stacks or cuts as the answers say, replays its own commits onto main once
-nothing it was built on is live, and verifies once more.  This module holds
+re-stacks or cuts as the answers say, moves its own work onto main (replay, or
+a carry for a branch that merged main) once nothing it was built on is live,
+and verifies once more.  This module holds
 that logic; ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow`` and
 the harness only call into it.
 
@@ -53,11 +54,17 @@ from orchestrator.landed_question import (
     answer_landed_question,
 )
 from orchestrator.lock_table import Edge
+from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.own_work_replay import (
+    CarryEvidence,
+    CarryEvidenceKind,
+    CarryOutcome,
     OwnWorkReplay,
     ReplayOutcome,
     abort_own_work_replay,
+    carry_resolved_tree_onto_main,
     continue_own_work_replay,
+    read_carry_evidence,
     replay_own_work_onto_main,
 )
 from orchestrator.queued_work_launch import first_enqueued_at
@@ -83,6 +90,9 @@ logger = logging.getLogger(__name__)
 __all__ = [
     'EdgeAnswer',
     'EdgeState',
+    'HaltedLanePort',
+    'HaltedLaneRequest',
+    'HaltedLanes',
     'SETTLE_AGENT_ROLE',
     'SETTLE_BLOCK_REASON_PREFIX',
     'UNKNOWN_CATEGORY',
@@ -102,6 +112,7 @@ __all__ = [
     'built_on_start',
     'classify_settle_entry',
     'close_settle_alarms',
+    'halted_lane_port_for',
     'read_settle_entry',
     'recorded_landings',
     'wait_for_change_or_timeout',
@@ -238,13 +249,19 @@ class EdgeState(StrEnum):
 
 @dataclass(frozen=True)
 class EdgeAnswer:
-    """*edge*'s answer; *attempt* is the built-on attempt when the lock table names one, *tip* the branch's current tip for LIVE_RESUBMITTED."""
+    """*edge*'s answer; *attempt* is the built-on attempt when the lock table names one, *tip* the branch's current tip for LIVE_RESUBMITTED.
+
+    *landing* is the commit the edge task's recorded landing names, for a
+    landed answer whose row names one: the carry needs it for an edge whose
+    task landed rebased (task 14988).
+    """
 
     edge: BaseEdge
     state: EdgeState
     attempt: AttemptId | None = None
     tip: str | None = None
     detail: str = ''
+    landing: str | None = None
 
     def __post_init__(self) -> None:
         if (self.state is EdgeState.LIVE_RESUBMITTED) != (self.tip is not None):
@@ -300,10 +317,11 @@ async def _answer_one(
     except Exception as exc:
         return EdgeAnswer(edge, EdgeState.UNKNOWN, detail=f'the landings of task {edge.task} are unreadable: {exc}')
     verdict = await answer_landed_question(git_ops, tip=edge.tip, start=start, landings=recorded)
+    landing = next((landed.commit for landed in recorded if landed.commit is not None), None)
     if verdict.answer is LandedAnswer.LANDED_AS_BUILT_ON:
-        return EdgeAnswer(edge, EdgeState.LANDED_AS_BUILT_ON)
+        return EdgeAnswer(edge, EdgeState.LANDED_AS_BUILT_ON, landing=landing)
     if verdict.answer is LandedAnswer.LANDED_CHANGED:
-        return EdgeAnswer(edge, EdgeState.LANDED_CHANGED, detail=verdict.detail)
+        return EdgeAnswer(edge, EdgeState.LANDED_CHANGED, detail=verdict.detail, landing=landing)
     if verdict.answer is LandedAnswer.UNKNOWN:
         return EdgeAnswer(edge, EdgeState.UNKNOWN, detail=verdict.detail)
     attempt = attempts.get(edge.task)
@@ -406,6 +424,34 @@ MergerPort = Callable[[OwnWorkReplay], Awaitable[MergerDisposition]]
 WaitPort = Callable[[Awaitable[int], float], Awaitable[bool]]
 
 
+class HaltedLaneRequest(Protocol):
+    """A merge request waiting undecided in a halted lane: what the alarm names.  ``merge_lane/types.py::MergeRequest`` is one."""
+
+    @property
+    def request_id(self) -> str: ...
+
+    @property
+    def lane(self) -> str: ...
+
+
+class HaltedLanes(Protocol):
+    """The merge lanes' halted-lane read; ``merge_lane/worker.py::SpeculativeMergeWorker`` is one."""
+
+    def halted_lane_waiter(self, task_id: str) -> HaltedLaneRequest | None: ...
+
+
+#: The undecided request of a task waiting in a halted lane's buffer, or None
+#: (``orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.halted_lane_waiter``).
+HaltedLanePort = Callable[[str], HaltedLaneRequest | None]
+
+
+def halted_lane_port_for(task: Mapping[str, Any], lanes: HaltedLanes | None) -> HaltedLanePort | None:
+    """The lanes' read for a main-health fix only: a lane its heal halted is unhalted only when the fix lands (docs/main-health-fix-run-slot-reserve.md section 6)."""
+    if lanes is None or not is_main_health_fix(task):
+        return None
+    return lanes.halted_lane_waiter
+
+
 async def wait_for_change_or_timeout(change: Awaitable[int], timeout: float) -> bool:
     """The production wait port: the register's change notification, bounded by *timeout* seconds."""
     try:
@@ -467,13 +513,19 @@ SETTLE_BLOCK_REASON_PREFIX = 'The settle at merge entry stopped'
 
 @dataclass(frozen=True)
 class Settled:
-    """The task's own commits are on main and its record is dropped: the merge phase runs from its top."""
+    """The task's own work is on main and its record is dropped: the merge phase runs from its top.
+
+    *carried_from* is the tip a branch that merged main was carried from as
+    one commit of its resolved tree (task 14699); None when its own commits
+    were replayed.
+    """
 
     edges: tuple[EdgeAnswer, ...]
     restacks: int
     waited_secs: float
     conflict_resolved: bool
     verify_rerun: bool
+    carried_from: str | None = None
 
     def event_data(self) -> dict[str, Any]:
         return {
@@ -485,6 +537,8 @@ class Settled:
             'waited_secs': self.waited_secs,
             'conflict_resolved': self.conflict_resolved,
             'verify_rerun': self.verify_rerun,
+            'own_work': 'carried' if self.carried_from else 'replayed',
+            'carried_from': self.carried_from,
         }
 
 
@@ -577,14 +631,21 @@ def _needs_restack(answers: tuple[EdgeAnswer, ...]) -> bool:
 _WAITING = frozenset({EdgeState.LIVE_WORKING, EdgeState.LIVE_IN_ORDER, EdgeState.LIVE_RESUBMITTED, EdgeState.UNKNOWN})
 
 
+def _name_live_edge(answer: EdgeAnswer) -> str:
+    """How the wait alarms name a live edge they wait on."""
+    serial = answer.attempt.serial if answer.attempt is not None else 'unknown'
+    return f'task {answer.edge.task} attempt {serial} ({answer.state.value})'
+
+
 @dataclass
 class _SettleRun:
     """What one run() of the settle carries, from its first ask to its verdict: one wait at merge entry.
 
     A settle can run more than once (the workflow's way back after a
     VerifyRed calls run() again on the same settle), and each run is its own
-    wait: it leaves the pre-enqueue window, announces its wait, counts its
-    unknown streak, and files and closes its alarms.
+    wait: it leaves the pre-enqueue window at its first wait or verify
+    (:meth:`QueuedWorkSettle._leave_window_once`), announces its wait, counts
+    its unknown streak, and files and closes its alarms.
     """
 
     #: This run's wait, which the wait alarm reads.
@@ -594,6 +655,8 @@ class _SettleRun:
     unknown_streak: int = 0
     filed_unknown: bool = False
     filed_wait: bool = False
+    #: A halted-lane read raised this run; later failures are not logged again.
+    logged_lane_read_failure: bool = False
     alarm_ids: list[str] = field(default_factory=list)
 
 
@@ -619,6 +682,7 @@ class QueuedWorkSettle:
         leave_pre_enqueue_window: Callable[[], Awaitable[None]],
         monotonic: Callable[[], float],
         wall_clock: Callable[[], float] = time.time,
+        halted_lane_waiter: HaltedLanePort | None = None,
     ) -> None:
         self._task_id = task_id
         self._entry = entry
@@ -644,6 +708,8 @@ class QueuedWorkSettle:
         #: The register moment the task was last built on its edges (a re-stack); None for its claim.
         self._built_at: int | None = None
         self._wall_clock = wall_clock
+        #: A main-health fix's read of the merge requests waiting in a halted lane (halted_lane_port_for); None otherwise.
+        self._halted_lane_waiter = halted_lane_waiter
 
     @property
     def _full_branch(self) -> str:
@@ -709,9 +775,9 @@ class QueuedWorkSettle:
                 return self._return(dropped_dependency)
             self._note_round(this_run, answers)
             if not any(answer.state in _WAITING for answer in answers):
-                return await self._onto_main(attempt, answers)
+                return await self._onto_main(this_run, attempt, answers)
             if _needs_restack(answers):
-                restacked = await self._restack(attempt, answers)
+                restacked = await self._restack(this_run, attempt, answers)
                 if isinstance(restacked, int):
                     built_at = restacked
                     continue
@@ -725,6 +791,8 @@ class QueuedWorkSettle:
                 if quiet:
                     # Only the settle's own move changed the register since it asked: that is no news.
                     moment = self._register.moment
+            # Synchronous with _hold: the alarm exists once early_start_waiting does.
+            self._check_halted_lane_alarm(this_run, answers)
             await self._wait_once(this_run, moment)
             self._check_wait_alarm(this_run, answers)
 
@@ -752,20 +820,77 @@ class QueuedWorkSettle:
             this_run.alarm_ids.append(filed)
 
     def _check_wait_alarm(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> None:
-        """This run's wait past ``early_start.merge_entry_alert_secs`` (read live): one escalation naming the live attempts waited on."""
+        """The wait alarm's time arm: this run's wait past ``early_start.merge_entry_alert_secs`` (read live), one escalation naming the live attempts waited on.
+
+        Its other arm, :meth:`_check_halted_lane_alarm`, shares ``filed_wait``, so a run files one wait alarm.
+        """
         if this_run.filed_wait or this_run.waited_secs < self._config.early_start.merge_entry_alert_secs:
             return
         this_run.filed_wait = True
-        owners = [
-            f'task {answer.edge.task} attempt {answer.attempt.serial} ({answer.state.value})'
-            for answer in answers if answer.state in _LIVE and answer.attempt is not None
-        ]
+        owners = [_name_live_edge(answer) for answer in answers if answer.state in _LIVE]
         filed = self._file_alarm(
             WAIT_CATEGORY,
             f'Task {self._task_id} has waited {this_run.waited_secs / 3600:.1f}h at merge entry',
             f'Task {self._task_id} has waited {this_run.waited_secs:.0f}s at merge entry on the work it is '
             f'built on: {"; ".join(owners) or "no live attempt"}. The wait holds its slot and files and '
             'stays; it ends when that work lands, is submitted again or drops out.',
+        )
+        if filed is not None:
+            this_run.alarm_ids.append(filed)
+
+    def _halted_lane_waiters(
+        self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...],
+    ) -> list[tuple[EdgeAnswer, HaltedLaneRequest]]:
+        """Each live edge whose task has an undecided merge request in a halted lane.
+
+        A read that raises counts as none, and is logged once per run: the
+        time arm stays the backstop.
+        """
+        if self._halted_lane_waiter is None:
+            return []
+        waiters = []
+        for answer in answers:
+            if answer.state not in _LIVE:
+                continue
+            try:
+                request = self._halted_lane_waiter(answer.edge.task)
+            except Exception:
+                if not this_run.logged_lane_read_failure:
+                    this_run.logged_lane_read_failure = True
+                    logger.warning(
+                        'Task %s: could not read whether task %s waits in a halted merge lane '
+                        '(logged once per wait at merge entry)',
+                        self._task_id, answer.edge.task, exc_info=True,
+                    )
+                continue
+            if request is not None:
+                waiters.append((answer, request))
+        return waiters
+
+    def _check_halted_lane_alarm(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> None:
+        """The wait alarm's halted-lane arm: filed at once when a main-health fix waits on a request in a halted lane (task 14732)."""
+        if this_run.filed_wait:
+            return
+        waiters = self._halted_lane_waiters(this_run, answers)
+        if not waiters:
+            return
+        this_run.filed_wait = True
+        named = [
+            f'{_name_live_edge(answer)}, a {answer.edge.kind.value} edge: merge request {request.request_id} '
+            f'in the halted {request.lane} lane'
+            for answer, request in waiters
+        ]
+        filed = self._file_alarm(
+            WAIT_CATEGORY,
+            f'Main-health fix {self._task_id} waits at merge entry on a merge request in a halted merge lane',
+            f'Main-health fix {self._task_id} waits at merge entry on work whose merge request waits undecided '
+            f'in a halted merge lane: {"; ".join(named)}. If that lane was halted for this fix\'s heal, it is '
+            'unhalted only when this fix lands, and the wait cannot end on its own; if it was halted for another '
+            'reason, the wait lasts until that lane resumes and the request is decided. Cancel or requeue the '
+            'named merge request: its attempt then drops '
+            'out, and the fix cuts that lock edge and replays onto main (plans/start-on-queued-work-prd.md '
+            '5.6 step 2), or returns to pending on a dependency edge. Nothing preempts the held lock of the '
+            'task it waits on.',
         )
         if filed is not None:
             this_run.alarm_ids.append(filed)
@@ -805,7 +930,7 @@ class QueuedWorkSettle:
             _resolve_alarm(self._escalations, esc_id, f'The settle of task {self._task_id} at merge entry ended.')
 
     async def _restack(
-        self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...],
+        self, this_run: _SettleRun, attempt: AttemptId, answers: tuple[EdgeAnswer, ...],
     ) -> int | SettleVerdict | None:
         """PRD 5.6 step 2: build a fresh base from main and every live edge's current tip, replay the own commits onto it, verify.
 
@@ -845,7 +970,7 @@ class QueuedWorkSettle:
         self._entry = SettleEntry(SettleEntryState.STACKED, built.commit, built.edges)
         self._scheduler.keep_edges(self._task_id, [answer.attempt for answer in live if answer.attempt is not None])
         built_at = self._built_at = self._register.moment
-        if not await self._verify():
+        if not await self._verify_outside_window(this_run):
             return VerifyRed(restacked_onto=built.commit)
         return built_at
 
@@ -901,15 +1026,28 @@ class QueuedWorkSettle:
             ],
         })
 
-    async def _wait_once(self, this_run: _SettleRun, moment: int) -> None:
-        """Until the register changes after *moment*, or ``early_start.settle_poll_secs`` (read live) pass.
+    async def _leave_window_once(self, this_run: _SettleRun) -> None:
+        """Leave the pre-enqueue window at this run's first wait or verify (task 15057).
 
-        A run's first wait leaves the pre-enqueue window: each merge entry
-        (a later one after the way back included) wrote its stamps again.
+        Once per run: each merge entry (a later one after the way back
+        included) wrote its stamps again.  The strand sweep's threshold
+        excludes a wait and a task-role verify, so neither may run inside the
+        window it times (OPERATIONS.md § 'A merge phase stranded before
+        enqueue (`merge_phase_stranded`, task 4589)').  A run with neither
+        stays inside it, so the sweep still times that quick path.
         """
         if not this_run.left_window:
             this_run.left_window = True
             await self._leave_pre_enqueue_window()
+
+    async def _verify_outside_window(self, this_run: _SettleRun) -> bool:
+        """The settle's verify, run outside the pre-enqueue window; the only caller of the verify port."""
+        await self._leave_window_once(this_run)
+        return await self._verify()
+
+    async def _wait_once(self, this_run: _SettleRun, moment: int) -> None:
+        """Until the register changes after *moment*, or ``early_start.settle_poll_secs`` (read live) pass, outside the pre-enqueue window."""
+        await self._leave_window_once(this_run)
         began = self._monotonic()
         try:
             await self._wait(self._register.wait_for_change(moment), self._config.early_start.settle_poll_secs)
@@ -918,10 +1056,39 @@ class QueuedWorkSettle:
             this_run.waited_secs += waited
             self._waited_secs += waited
 
-    async def _onto_main(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
-        """PRD 5.6 steps 3 and 4: commit what is uncommitted, replay the own commits onto main, verify once more unless nothing changed."""
+    async def _onto_main(self, this_run: _SettleRun, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
+        """PRD 5.6 steps 3 and 4: commit what is uncommitted, move the own work onto main, verify once more unless nothing changed.
+
+        A branch that merged main above its base is carried onto that main
+        with its resolved tree; any other is replayed (task 14699).  A branch
+        whose merge of main cannot be read is blocked, not replayed.
+        """
         self._register.work(attempt)
         await self._git_ops.commit(self._worktree, f'WIP of task {self._task_id} before its settle onto main')
+        evidence = await read_carry_evidence(
+            self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
+            main_ref=self._git_ops.config.main_branch,
+            edge_landings={answer.edge.task: answer.landing for answer in answers if answer.landing is not None},
+        )
+        match evidence.kind:
+            case CarryEvidenceKind.NO_MAIN_MERGE:
+                return await self._replay_onto_main(this_run, answers)
+            case CarryEvidenceKind.REJECTED:
+                return Blocked(
+                    f'{SETTLE_BLOCK_REASON_PREFIX}: {self._full_branch} merged main, and its resolved tree '
+                    f'cannot be carried onto main: {evidence.detail}',
+                )
+            case CarryEvidenceKind.UNDETERMINED:
+                return Blocked(
+                    f'{SETTLE_BLOCK_REASON_PREFIX}: the own work of {self._full_branch} above its recorded '
+                    f'base could not be read, so it was neither replayed nor carried onto main: '
+                    f'{evidence.detail}',
+                )
+            case CarryEvidenceKind.CARRIABLE | CarryEvidenceKind.CARRIED:
+                return await self._carry_onto_main(this_run, evidence, answers)
+
+    async def _replay_onto_main(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
+        """Replay the own commits onto main, handing each pause to the merger."""
         replay = await replay_own_work_onto_main(
             self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
             main_ref=self._git_ops.config.main_branch,
@@ -942,14 +1109,48 @@ class QueuedWorkSettle:
                 f'{SETTLE_BLOCK_REASON_PREFIX}: the replay of {self._full_branch} onto main ended '
                 f'{replay.outcome.value}: {replay.detail or ", ".join(replay.conflicted_paths)}',
             )
+        return await self._settled(this_run, answers, conflict_resolved=conflict_resolved)
+
+    async def _carry_onto_main(
+        self, this_run: _SettleRun, evidence: CarryEvidence, answers: tuple[EdgeAnswer, ...],
+    ) -> SettleVerdict:
+        """Carry the resolved tree of a branch that merged main onto that main.
+
+        Every edge of this round must have landed as built on, though the git
+        evidence already holds every edge's work on that main: the landing rows
+        and git are two sources, and either refuses alone (heuristic 10).
+        """
+        unlanded = [answer for answer in answers if answer.state is not EdgeState.LANDED_AS_BUILT_ON]
+        if unlanded:
+            return Blocked(
+                f'{SETTLE_BLOCK_REASON_PREFIX}: {self._full_branch} merged main, and not every edge it is '
+                f'built on landed as built on: '
+                + ', '.join(f'task {answer.edge.task} {answer.state.value}' for answer in unlanded),
+            )
+        carry = await carry_resolved_tree_onto_main(
+            self._run, evidence, ledger=self._ledger, main_ref=self._git_ops.config.main_branch,
+        )
+        if carry.outcome is not CarryOutcome.COMPLETED:
+            return Blocked(
+                f'{SETTLE_BLOCK_REASON_PREFIX}: the carry of {self._full_branch} onto main ended '
+                f'{carry.outcome.value}: {carry.detail}',
+            )
+        carried_from = evidence.old_tip if evidence.kind is CarryEvidenceKind.CARRIABLE else evidence.carried_from
+        return await self._settled(this_run, answers, conflict_resolved=False, carried_from=carried_from)
+
+    async def _settled(
+        self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...], *,
+        conflict_resolved: bool, carried_from: str | None = None,
+    ) -> SettleVerdict:
+        """The own work is on main: keep no edge, record the settle, and verify unless nothing changed (PRD 5.6 step 4)."""
         self._scheduler.keep_edges(self._task_id, ())
         edges = (*self._left_out_by_restacks, *answers)
         verify_rerun = conflict_resolved or not all(answer.state is EdgeState.LANDED_AS_BUILT_ON for answer in edges)
         settled = Settled(
             edges=edges, restacks=self._restacks, waited_secs=self._waited_secs,
-            conflict_resolved=conflict_resolved, verify_rerun=verify_rerun,
+            conflict_resolved=conflict_resolved, verify_rerun=verify_rerun, carried_from=carried_from,
         )
         self._events.emit(EventType.early_start_settled, task_id=self._task_id, data=settled.event_data())
-        if verify_rerun and not await self._verify():
+        if verify_rerun and not await self._verify_outside_window(this_run):
             return VerifyRed(restacked_onto=None)
         return settled

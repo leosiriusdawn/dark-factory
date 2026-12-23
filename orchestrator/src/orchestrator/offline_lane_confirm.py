@@ -7,7 +7,8 @@ to the detection's failing tests in one of two ways: a command declaring
 ``confirm_appends_ids`` is run with those tests' ids appended as arguments, and a
 structured pytest command is narrowed by the lane and run serially.  Any other
 command is re-run whole and the two runs intersected.  The numeric leg's outcome
-comes from its confirm alone.
+comes from its confirm alone: the ids it prints, and the tests reify's outcome
+record says it cleared or left inconclusive.
 
 A generic command's failing ids must keep their bracket pairs balanced.  When
 the lane narrows a pytest command itself they must also survive narrowing and
@@ -19,6 +20,7 @@ bracket can still balance after the output parse truncates it.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import shlex
@@ -37,11 +39,16 @@ from orchestrator.offline_lane_records import (
     ProbeResult,
     RunRecord,
 )
+from orchestrator.offline_lane_reify_confirm import (
+    NUMERIC_CONFIRM_IDS_EXIT,
+    NUMERIC_CONFIRM_REFUSED_EXIT,
+)
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
     RUN_ALL_INFRA_SCRIPT,
     RUN_OFFLINE_DEEP_SCRIPT,
     ConfirmRunner,
+    Launched,
     OutputFormat,
     command_cwd,
     junit_failing_node_ids,
@@ -61,13 +68,20 @@ if TYPE_CHECKING:
     from orchestrator.config import LaneCommand
 
 CONFIRM_TEST_TIMEOUT_SECS = 300
-NUMERIC_CONFIRM_IDS_EXIT = 100
+# reify's outcome record of a numeric confirm that exited 0 or 100, relative to
+# the worktree: the default of reify's REIFY_VERIFY_CONFIRM_OUTCOME knob (reify
+# scripts/reify_verify/confirm.py module docstring, reify task 12226).
+NUMERIC_CONFIRM_OUTCOME_RECORD = 'target/reify-confirm-failed-outcome.json'
 
 # Markers of reify verify.sh's usage()/error text (task 5308): a whole line that
 # is exactly ``Usage:`` or ``Options:``, or a ``verify.sh: ERROR`` banner.
 # run-offline-deep.sh merges stderr into stdout, so a malformed invocation
 # floods the numeric confirm's id list with this text.
 _VERIFY_USAGE_MARKER_RE = re.compile(r'^\s*(?:Usage|Options):\s*$|^\s*verify\.sh:\s*ERROR\b')
+# reify's refusal of a numeric confirm (reify scripts/reify_verify/confirm.py
+# module docstring, reify task 12226).  verify.sh's usage errors also exit 64,
+# so this line, not the exit, identifies a refusal.
+_REIFY_CONFIRM_REFUSED_RE = re.compile(r'^\s*verify\.sh: ERROR — confirm refused: (?P<reason>.*?)\s*$')
 # An import failure's exception line (task 14066): at column 0 as Python's
 # top-level traceback prints it, or behind pytest's ``E   `` prefix as a
 # conftest that cannot load prints it (rc=4, with no FAILED or ERROR line).
@@ -96,6 +110,7 @@ class UnconfirmableReason(StrEnum):
     CONFIRM_EXITED_NONZERO_NAMING_NO_TEST = 'confirm_exited_nonzero_naming_no_test'
     NUMERIC_EXIT = 'numeric_exit'
     USAGE_TEXT = 'usage_text'
+    CONFIRM_REFUSED = 'confirm_refused'
 
 
 _UNFINISHED_DETECT: Mapping[str, UnconfirmableReason] = {
@@ -112,7 +127,8 @@ _UNFINISHED_CONFIRM: Mapping[str, UnconfirmableReason] = {
 class Confirmed:
     """``reproduced``, ``cleared`` and ``inconclusive`` partition the detection's failing nodes, in detection order.
 
-    LEG_NATIVE is the exception: ``reproduced`` is what the confirm printed, and the other two are empty.
+    LEG_NATIVE is the exception: ``reproduced`` is what the confirm printed; ``cleared`` and
+    ``inconclusive`` are what reify's outcome record names, empty without one.
     """
 
     mode: ConfirmMode
@@ -157,17 +173,17 @@ def outcome_to_json(outcome: PassOutcome) -> dict[str, Any]:
             return {'arm': 'outage', 'probe': asdict(outcome.probe)}
 
 
-def _field(payload: Mapping[str, Any], key: str, expected: type[_T]) -> _T:
+def _field(payload: Mapping[str, Any], key: str, expected: type[_T], subject: str = 'pass outcome') -> _T:
     value = payload.get(key)
     if not isinstance(value, expected):
-        raise ValueError(f'pass outcome {key!r} must be {expected.__name__}, got {value!r}')
+        raise ValueError(f'{subject} {key!r} must be {expected.__name__}, got {value!r}')
     return value
 
 
-def _nodes(payload: Mapping[str, Any], key: str) -> tuple[str, ...]:
-    nodes = _field(payload, key, list)
+def _nodes(payload: Mapping[str, Any], key: str, subject: str = 'pass outcome') -> tuple[str, ...]:
+    nodes = _field(payload, key, list, subject)
     if not all(isinstance(node, str) for node in nodes):
-        raise ValueError(f'pass outcome {key!r} must list strings')
+        raise ValueError(f'{subject} {key!r} must list strings')
     return tuple(nodes)
 
 
@@ -456,30 +472,95 @@ def _usage_marker(text: str) -> str | None:
     )
 
 
-def _printed_ids(text: str) -> tuple[str, ...]:
-    return tuple(line.strip() for line in text.splitlines() if line.strip())
+def _refusal_reason(text: str) -> str | None:
+    """What reify's first ``confirm refused:`` line in *text* says it refused, capped; ``None`` without one."""
+    for line in text.splitlines():
+        match = _REIFY_CONFIRM_REFUSED_RE.search(line)
+        if match is not None:
+            return match.group('reason')[:FIRST_LINE_MAX_CHARS]
+    return None
 
 
-async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed | Unconfirmable:
-    launched = await runner(
-        [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'],
-        cwd=worktree,
-        output_format=OutputFormat.OPAQUE,
-        junit_path=None,
-        nice=nice_prefix('background'),
-    )
+@dataclass(frozen=True)
+class _RecordNamed:
+    """The tests reify's outcome record says a numeric confirm cleared and left inconclusive."""
+
+    cleared: tuple[str, ...] = ()
+    inconclusive: tuple[str, ...] = ()
+
+
+def _emptied_record_slot(path: Path) -> bool:
+    """Remove a record an earlier confirm left at *path*; whether the slot is now empty.
+
+    Without this an older reify, which writes no record, would be credited with a newer one's.
+    """
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        logger.warning(
+            'offline-lane: numeric confirm: could not remove the stale outcome record %s, so none is read: %s',
+            path, exc,
+        )
+        return False
+    return True
+
+
+def _read_record(path: Path) -> _RecordNamed:
+    """What reify's outcome record at *path* names; empty when there is none or it is malformed.
+
+    An older reify writes no record, so ``cleared`` and ``inconclusive`` stay empty and the
+    outcome is exactly what it was before the record existed; the ledger then records the
+    unnamed clear as before (``offline_lane_ledger.py::_confirmed``).
+    """
+    subject = 'reify outcome record'
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict):
+            raise ValueError(f'{subject} must be a JSON object, got {type(payload).__name__}')
+        return _RecordNamed(_nodes(payload, 'cleared', subject), _nodes(payload, 'inconclusive', subject))
+    except FileNotFoundError:
+        return _RecordNamed()
+    except (OSError, ValueError) as exc:
+        logger.warning('offline-lane: numeric confirm: ignoring the outcome record %s: %s', path, exc)
+        return _RecordNamed()
+
+
+def _numeric_unconfirmable(launched: Launched) -> Unconfirmable | None:
+    """Why the numeric confirm *launched* confirms nothing; ``None`` when the confirm ended by exit 0 or NUMERIC_CONFIRM_IDS_EXIT with no refusal or usage text."""
     record = launched.record
     unfinished = _unfinished(record, _UNFINISHED_CONFIRM)
     if unfinished is not None:
         return unfinished
+    refused = _refusal_reason(launched.text) if record.returncode == NUMERIC_CONFIRM_REFUSED_EXIT else None
+    if refused is not None:
+        return Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, refused)
     marker = _usage_marker(launched.text)
     if marker is not None:
         return Unconfirmable(UnconfirmableReason.USAGE_TEXT, marker)
-    if record.returncode == NUMERIC_CONFIRM_IDS_EXIT:
-        return Confirmed(ConfirmMode.LEG_NATIVE, _printed_ids(launched.text), (), ())
-    if record.returncode == 0:
-        return Confirmed(ConfirmMode.LEG_NATIVE, (), (), ())
+    if record.returncode in (0, NUMERIC_CONFIRM_IDS_EXIT):
+        return None
     return Unconfirmable(UnconfirmableReason.NUMERIC_EXIT, str(record.returncode))
+
+
+async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed | Unconfirmable:
+    record_path = worktree / NUMERIC_CONFIRM_OUTCOME_RECORD
+    slot_empty = await asyncio.to_thread(_emptied_record_slot, record_path)
+    launched = await runner(
+        [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'],
+        cwd=worktree,
+        output_format=OutputFormat.PRINTED_IDS,
+        junit_path=None,
+        nice=nice_prefix('background'),
+    )
+    unconfirmable = _numeric_unconfirmable(launched)
+    if unconfirmable is not None:
+        return unconfirmable
+    named = await asyncio.to_thread(_read_record, record_path) if slot_empty else _RecordNamed()
+    # The record already holds the printed ids, read under the confirm's own exit gate.
+    printed = tuple(failure.node for failure in launched.record.failures)
+    return Confirmed(ConfirmMode.LEG_NATIVE, printed, named.cleared, named.inconclusive)
 
 
 async def _confirm_infra(

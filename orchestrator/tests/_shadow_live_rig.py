@@ -64,7 +64,7 @@ from orchestrator import shadow_wiring
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS, BriefingAssembler
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.token_pricing import TokenUsage
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import IterationEntry, TaskArtifacts
 from orchestrator.config import (
     GitConfig,
     OrchestratorConfig,
@@ -435,7 +435,9 @@ class LiveAgents(AgentStub):
             return result
         return dataclasses.replace(result, **dataclasses.asdict(tokens))
 
-    async def judge_plan(self, _plan: dict, _reference_diff: str, _task: dict) -> Scored[PlanQualityVerdict]:
+    async def judge_plan(
+        self, _plan: dict, _reference_diff: str, _task: dict, *, usage_gate: UsageGate | None,
+    ) -> Scored[PlanQualityVerdict]:
         return Scored(PlanQualityVerdict(plan_quality=0.8, per_criterion={}, reasoning='rig'), cost_usd=0.25)
 
     def invocations_under(self, root: Path, role: str) -> list[Invocation]:
@@ -652,7 +654,7 @@ class LiveShadow:
         self._wired: list[WiredRun] = []
         self.agents = LiveAgents(rig_plan(plan_steps))
         self.usage_gate: UsageGate | None = None
-        self.released_logs: dict[Path, list[dict]] = {}
+        self.released_logs: dict[Path, list[IterationEntry]] = {}
         self._baseline: Production | None = None
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', self.agents.invoke_agent)
         monkeypatch.setattr(shadow_wiring, 'ImplementerShadowRunner', _gated_runner)
@@ -664,7 +666,7 @@ class LiveShadow:
         )
 
     async def _read_log_then_cleanup(self, project_root: Path, worktree: Path) -> None:
-        entries, corrupted = agent_side_artifacts(worktree).read_iteration_log()
+        entries, corrupted = agent_side_artifacts(worktree).read_iteration_entries()
         assert corrupted == []
         self.released_logs[worktree] = entries
         await cleanup_eval_worktree(project_root, worktree)

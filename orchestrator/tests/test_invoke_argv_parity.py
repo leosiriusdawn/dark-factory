@@ -22,7 +22,8 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from shared.cli_invoke import SubprocessResult, invoke_claude_agent
+from shared.cli_invoke import invoke_claude_agent
+from shared.cli_result import SubprocessResult
 
 from orchestrator.agents.invoke import _invoke_claude_with_sandbox
 

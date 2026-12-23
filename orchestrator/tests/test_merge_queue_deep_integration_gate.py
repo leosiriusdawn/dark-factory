@@ -139,11 +139,12 @@ checked against GIT rather than against its own arithmetic.
 
 RESIDUAL GAP — the remote-green cross-check is OFF on every deep round here
 ----------------------------------------------------------------------------
-``config.verify_cross_check_remote_green`` (default True) is pinned False on
-every ``remote=True`` scene in this file — rows 1, 4 and 7 and the capstone,
-which between them are every deep round the gate drives (the capstone re-pins
-it after ``reload_cap``, whose comparison config carries stock defaults and
-turns it back on).  The reason is determinism, not scope: the cross-check runs
+``config.verify_cross_check_remote_green`` (opt-in, default False since task
+5291) is pinned False on every ``remote=True`` scene in this file — rows 1, 4
+and 7 and the capstone, which between them are every deep round the gate
+drives (the capstone re-pins it after ``reload_cap``, whose comparison config
+carries stock defaults; those now leave it off, so the explicit False pins stay
+as deliberate determinism pins).  The reason is determinism, not scope: the cross-check runs
 a full LOCAL trust-anchor suite over the merge worktree and, MEASURED, emits
 ``verdict_parity_ok`` on one run of the same fixture scene and nothing on the
 next, so leaving it on would make every golden and every event-stream
@@ -193,12 +194,11 @@ elsewhere, or original to this file:
   _capture_verify_timeouts       | the ``_run_cmd`` recorder is the shape of
                                  |   test_verify.py::
                                  |   TestRunVerificationColdFirstUse::
-                                 |   _make_success_mock.  The second patch it
-                                 |   installs (restoring the REAL
-                                 |   run_scoped_verification over conftest's
-                                 |   autouse stub) is ORIGINAL here — no
+                                 |   _make_success_mock.  The REAL scoped
+                                 |   leg it relies on (_scene_verifier's
+                                 |   real_local= arm) is ORIGINAL here — no
                                  |   merge-queue test had needed to reach
-                                 |   BELOW that stub before.
+                                 |   BELOW the scoped verify before.
   _timed_out_verify_result       | ORIGINAL; the timed_out=True verdict shape
                                  |   is test_merge_queue.py::
                                  |   _mock_verify_timeout's, narrowed to a
@@ -208,9 +208,9 @@ elsewhere, or original to this file:
                                  |   POSITIONAL pass/fail script, which is
                                  |   blind to which items were in the tree and
                                  |   therefore cannot state Row 3's isolation
-                                 |   claim.  Installed over the same public
-                                 |   `run_scoped_verification` name conftest's
-                                 |   autouse stub uses.
+                                 |   claim.  Supplied as the scene port's
+                                 |   scoped leg, the slot production's
+                                 |   `run_scoped_verification` fills.
   -------------------------------+-------------------------------------------
   _conflicting_branch_content,   | ORIGINAL.  Every follower in both upstream
   _make_gate_scene(              |   deep modules edits a DISJOINT file, so no
@@ -406,8 +406,8 @@ def _verifier_with_scoped(scoped) -> ProductionVerifier:
     ``ProductionVerifier`` holds one zero-argument RESOLVER per leg, so
     replacing ``scoped`` states a scene's verdict through the port the worker
     already takes — rather than rebinding
-    ``orchestrator.merge_lane.worker.run_scoped_verification`` out from under
-    conftest's autouse stub — and leaves the other six legs (unscoped
+    ``orchestrator.merge_lane.worker.run_scoped_verification`` by dotted
+    path — and leaves the other six legs (unscoped
     typechecks, the disk guard, post-merge pyright and equivalence, cold
     shadow, dry-run) genuinely production.
     """
@@ -500,11 +500,10 @@ def _verdict_from_tree(bad_file: str):
         the item's OWN merge commit, so the file is present iff the culprit is
         the dispatching item itself.
 
-    SEAM.  ``orchestrator.merge_lane.worker.run_scoped_verification`` — the same name
-    conftest's autouse ``_mock_merge_queue_verification`` replaces with a
-    ``passed=True`` stub, so this is a documented, public patch point and not a
-    ``merge_queue.<private>`` reach-back (which
-    test_merge_queue_reachback_patch_guard.py freezes).  Patching HERE rather
+    SEAM.  The SCOPED leg of the scene's ``VerifyPort`` (:func:`_scene_verifier`'s
+    ``verdict=`` arm, through :func:`_verifier_with_scoped`), the slot that
+    ``orchestrator.merge_lane.worker.run_scoped_verification`` fills on the
+    production port, so no lane module is patched.  Supplying it HERE rather
     than replacing ``run_post_merge_verify`` is what keeps the row honest:
     the real ``run_post_merge_verify`` still runs, so a red on the ordinary
     arm is rendered into a genuine blocked :class:`MergeOutcome` by production
@@ -570,13 +569,11 @@ def _capture_verify_timeouts(monkeypatch) -> list[float]:
         test_verify.py::TestRunVerificationColdFirstUse.
       * the scene's injected ``VerifyPort``, whose SCOPED leg is the REAL
         ``verify.run_scoped_verification`` — wired by ``real_local=True``
-        (:func:`_scene_verifier`), not here.  The conftest autouse
-        ``_mock_merge_queue_verification`` replaces the module-level name with
-        a passed=True stub for every test in the suite, and that stub sits
-        ABOVE ``run_verification`` — i.e. above ``verify_budget.resolve_verify_timeout``.
-        Without the injection the recorder is never called at all and the
-        assertion passes on an empty list.  (Hence the ``assert captured``
-        vacuity guard every caller carries.)
+        (:func:`_scene_verifier`), not here.  A scene scripted with
+        ``verdict=`` instead answers ABOVE ``run_verification`` — i.e. above
+        ``verify_budget.resolve_verify_timeout`` — so on that arm the recorder
+        is never called at all and the assertion passes on an empty list.
+        (Hence the ``assert captured`` vacuity guard every caller carries.)
 
     Returns the live list, appended to as commands dispatch.
     """
@@ -1998,9 +1995,9 @@ def _scene_verifier(verdict, real_local: bool, log: list[dict]) -> VerifyPort:
     ``verify_budget.resolve_verify_timeout``, which is the only reason that arm
     exists — genuinely runs.
 
-    Every other seam leaves the production port in place, which is what keeps
-    conftest's autouse ``_mock_merge_queue_verification`` stub in charge of the
-    rounds that state no verdict of their own.
+    Every other seam leaves the production port in place, whose scoped leg runs
+    the REAL ``run_scoped_verification``: a round that states no verdict of its
+    own and reaches that leg runs a real verify.
     """
     if verdict is not None:
         async def _recording_verdict(worktree, *args, **kwargs):
@@ -2428,9 +2425,9 @@ class TestRow11TimeoutMargin:
 
         This runs the REAL ``run_post_merge_verify`` → ``LocalRunner`` →
         ``run_scoped_verification`` → ``run_verification`` stack, with only the
-        subprocess launcher stubbed.  Nothing else reaches the resolver: the
-        conftest autouse ``_mock_merge_queue_verification`` short-circuits at
-        ``run_scoped_verification``, which is above it.
+        subprocess launcher stubbed.  A ``verdict=`` scene never reaches the
+        resolver: its verdict answers in place of ``run_scoped_verification``,
+        which is above it.
         """
         captured = _capture_verify_timeouts(monkeypatch)
         scene = await _make_gate_scene(
@@ -2460,8 +2457,8 @@ class TestRow11TimeoutMargin:
 
         assert captured, (
             'no verify command was dispatched at all — the capture is vacuous '
-            '(the autouse run_scoped_verification stub was probably still in '
-            'place, short-circuiting above the resolver)'
+            '(the scene\'s scoped leg was probably a verdict answering above '
+            'the resolver, not the real run_scoped_verification)'
         )
         assert set(captured) == {merge_budget}, (
             f'every command in a merge verify is handed the merge-verify cold '
@@ -3646,8 +3643,8 @@ def _gate_sequence_transcript(scene: _GateScene) -> list[dict]:
 # is what proves the cap=0 transcript is a kill switch and not a broken fixture.
 #
 # One deliberate scene choice, and it is NOT about the deep path: the remote
-# cross-check of a remote green (``verify_cross_check_remote_green``, default
-# True) runs a full LOCAL trust-anchor suite on the merge worktree, and whether
+# cross-check of a remote green (``verify_cross_check_remote_green``, opt-in
+# since task 5291) runs a full LOCAL trust-anchor suite on the merge worktree, and whether
 # that produces ``verdict_parity_ok``, ``verify_cross_check_inconclusive`` or
 # nothing at all varies run to run in a fixture repo.  Measured: the same
 # scene emitted ``verdict_parity_ok`` on one run and not on the next.  That
@@ -4974,7 +4971,8 @@ class TestDeepGateCapstone:
         )
         # Off for the reason Row 1 documents (run-to-run nondeterminism in a
         # fixture repo).  Re-pinned after the reload below, which rebuilds the
-        # comparison config from defaults and therefore turns it back on.
+        # comparison config from defaults; those leave it off since task 5291,
+        # so the pin is a deliberate determinism pin.
         scene.config.verify_cross_check_remote_green = False
         worker = scene.worker
         permits_before = _permit_census(worker)

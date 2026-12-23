@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _architect_plan_shapes import create_plan_stub, stub_with_steps, well_formed_plan
-from _eval_refusal import REFUSAL_TEXT, refused_agent_result
+from _eval_refusal import SERVER_REFUSAL_REASON, answered, server_refused_agent_result
+from shared.testing import make_gate_mock
 
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import (
@@ -318,14 +319,15 @@ class TestJudgePlanQuality:
         _assert_judge_unparseable(outcome)
         assert any('df_task_2605' in w for w in _measurement_warnings(caplog))
 
-    async def test_cap_refused_judge_invoke_is_a_cap_hit(self):
-        # The judge's OWN invoke can 429 — historically indistinguishable from
-        # an unparseable answer. The typed cause makes the infra cause legible.
+    async def test_a_refused_judge_invoke_is_a_transport_refusal(self):
+        # The judge's OWN invoke can be refused — historically indistinguishable
+        # from an unparseable answer. The typed cause makes the infra cause
+        # legible. (A cap is no longer a refusal: the retry loop waits it out.)
         from orchestrator.evals.judge import judge_plan_quality
 
         with patch(
             'orchestrator.evals.judge.invoke_agent',
-            AsyncMock(return_value=refused_agent_result(cost_usd=0.0)),
+            AsyncMock(return_value=server_refused_agent_result(cost_usd=0.0)),
         ):
             outcome = await judge_plan_quality(
                 well_formed_plan(), 'diff', _judge_task(),
@@ -333,7 +335,8 @@ class TestJudgePlanQuality:
 
         assert isinstance(outcome, Unmeasured)
         assert outcome.stage is MeasurementStage.JUDGE
-        assert outcome.cause is UnmeasuredCause.CAP_HIT
+        assert outcome.cause is UnmeasuredCause.SERVER_ERROR
+        assert outcome.reason == SERVER_REFUSAL_REASON
 
     async def test_unparseable_but_successful_judge_output_is_not_a_refusal(self):
         # The CONTRAST: a judge that really answered and simply produced
@@ -634,12 +637,12 @@ class TestPlanJudgeOutcomeCarriesItsSpend:
 
         refused = AgentResult(
             success=False,
-            output=REFUSAL_TEXT,
+            output='',
             cost_usd=0.07,
             duration_ms=1200,
             turns=0,
             subtype='error',
-            api_error_status=429,
+            api_error_status=529,
         )
         with patch(
             'orchestrator.evals.judge.invoke_agent',
@@ -650,7 +653,7 @@ class TestPlanJudgeOutcomeCarriesItsSpend:
             )
 
         assert isinstance(outcome, Unmeasured)
-        assert outcome.cause is UnmeasuredCause.CAP_HIT
+        assert outcome.cause is UnmeasuredCause.SERVER_ERROR
         assert outcome.cost_usd == pytest.approx(0.07)
 
     @pytest.mark.asyncio
@@ -892,3 +895,35 @@ class TestJudgePlanQualityRefusesAnUnjudgeableArtifact:
         assert len(warnings) == 1
         assert 'the widget task' in warnings[0]
         assert 'unknown' not in warnings[0]
+
+
+# ---------------------------------------------------------------------------
+# The plan judge rides a usage gate it is handed (task 14765)
+#
+# The architect cell hands the judge its own gate so a capped judge fails over
+# on the cell's cap state, as ClaudeJudge/CodexJudge already do. The failover
+# itself is pinned at the cell level (test_eval_architect_usage_gate.py),
+# where the cap cooldown is virtualised; here only the ride is pinned.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+class TestPlanJudgeRidesTheGateItIsHanded:
+    async def test_a_handed_gate_leases_the_judges_invoke(self):
+        from orchestrator.evals.judge import judge_plan_quality
+
+        gate = make_gate_mock()
+        payload = {'plan_quality': 0.6, 'per_criterion': {}, 'reasoning': 'ok'}
+        with patch(
+            'orchestrator.evals.judge.invoke_agent',
+            AsyncMock(return_value=answered(payload, cost_usd=0.5)),
+        ) as mock_invoke:
+            outcome = await judge_plan_quality(
+                well_formed_plan(), 'diff', _judge_task(), usage_gate=gate,
+            )
+
+        assert isinstance(outcome, Scored), outcome
+        assert outcome.value.plan_quality == 0.6
+        assert outcome.cost_usd == pytest.approx(0.5)
+        gate.before_invoke.assert_awaited()
+        mock_invoke.assert_awaited_once()
+        assert mock_invoke.call_args.kwargs['oauth_token'] == 'tok'

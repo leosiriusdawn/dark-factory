@@ -245,7 +245,7 @@ def test_manual_kind_capability_is_skipped_entirely(tmp_path, make_tasks_db):
     """A manual check is never copied to metadata, so it can never drift.
 
     manifest_stamping.py step 5 copies only
-    ``shared.capability_manifest.MECHANICAL_CHECK_KINDS``, of which manual is
+    ``shared.delivered_check.MECHANICAL_CHECK_KINDS``, of which manual is
     never one, so comparing a manual capability would report a permanent false
     positive on every manual-checked capability in the corpus.
     """
@@ -520,7 +520,7 @@ def test_an_unconvertible_sidecar_descriptor_degrades_to_coverage(
 
     FAULT-INJECTED on purpose: today the conversion cannot fail, because a
     validated sidecar grep/script DeliveredCheck shares
-    _check_kind_conditional_fields with DeliveredCheckMeta. The guard exists
+    check_kind_conditional_fields with DeliveredCheckMeta. The guard exists
     because that coupling is IMPLICIT — if the two models ever diverge, an
     unguarded raise escapes audit_project into _task_db_scan.sweep_project_roots,
     which catches only UNREADABLE_STORE_ERRORS, aborting every remaining
@@ -678,6 +678,41 @@ def test_a_self_bound_external_block_is_NAMED_not_merely_counted(
     assert "plans/a-prd.capability-manifest.yaml" in detail
     assert "η" in detail
     assert "home_proj:5613" in detail
+
+
+def test_uncomparable_details_follow_the_sidecar_walk_order_whatever_their_class(
+        tmp_path, make_tasks_db):
+    """Details are emitted block by block in sidecar order, and within a block
+    the capability details come before the orphans, whatever class each is,
+    because the JSON and text reports carry them in that order."""
+    blocks = [
+        manifest_doc(100, label="α")["tasks"][0],
+        manifest_doc(None, label="η", external_task_id="home_proj:5613")["tasks"][0],
+        manifest_doc(101, label="β")["tasks"][0],
+    ]
+    root = make_project(
+        tmp_path, make_tasks_db, name="home-proj",
+        tasks=[
+            task_row(100, [check_entry("gate", GREP_CHECK),
+                           check_entry("orphan", GREP_CHECK)]),
+            task_row(101, [{"name": "gate", "kind": "grep", "pattern": "p"},  # no expect
+                           check_entry("stale", GREP_CHECK)]),
+        ],
+        manifests=[("plans/a-prd.capability-manifest.yaml",
+                    {"prd": "plans/a-prd.md", "schema_version": 1, "tasks": blocks})],
+    )
+
+    details = audit_project(str(root)).coverage.uncomparable_details
+
+    expected_starts = [
+        "task 100 capability 'orphan': task-record entry with no same-named mechanical capability",
+        "plans/a-prd.capability-manifest.yaml label 'η': external_task_id",
+        "task 101 capability 'gate': unvalidatable task-record entry",
+        "task 101 capability 'stale': task-record entry with no same-named mechanical capability",
+    ]
+    assert len(details) == len(expected_starts), details
+    for detail, start in zip(details, expected_starts, strict=True):
+        assert detail.startswith(start), (detail, start)
 
 
 def test_a_foreign_block_whose_number_collides_with_a_local_row_stays_foreign(

@@ -52,7 +52,7 @@ def _single_row(store: EventStore, event_type: EventType) -> dict:
 
 
 def _stub_result():
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
     return AgentResult(
         success=True,
         output='done',
@@ -68,7 +68,7 @@ def _fake_decision(*, model='sonnet', effort='low', budget_usd=1.23, max_turns=1
                    source_layer='config') -> RoutingDecision:
     return RoutingDecision(
         model=model, effort=effort, budget_usd=budget_usd, max_turns=max_turns,
-        source_layer=source_layer, rule_id=None, rejected=(),
+        source_layer=source_layer, rule_id=None,
     )
 
 

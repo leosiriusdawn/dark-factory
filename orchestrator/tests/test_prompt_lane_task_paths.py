@@ -19,7 +19,12 @@ from orchestrator.agents.lane_task_guidance import (
     UNLINKED_TASK_STATE_GUIDANCE,
 )
 from orchestrator.agents.roles import ROLES, AgentRole
-from orchestrator.artifacts import ARTIFACT_ROOTS, LANE_SYMLINKED_ARTIFACTS, TaskArtifacts
+from orchestrator.artifacts import (
+    ARTIFACT_ROOTS,
+    LANE_SYMLINKED_ARTIFACTS,
+    ImplementerIteration,
+    TaskArtifacts,
+)
 
 _LANE_PATH = re.compile(r'\.task/[A-Za-z0-9_.-]*[A-Za-z0-9_]')
 _LINKED_PATHS = tuple(f'.task/{name}' for name in LANE_SYMLINKED_ARTIFACTS)
@@ -34,7 +39,7 @@ def build_dual_root_lane(tmp_path: Path) -> tuple[Path, TaskArtifacts]:
     arts.init('3160', 'T', 'D')
     arts.ensure_lane_symlinks()
     arts.write_plan({'steps': []})
-    arts.append_iteration_log({'iteration': 1, 'agent': 'implementer', 'summary': 'S'})
+    arts.append_iteration_entry(ImplementerIteration(iteration=1, summary='S'))
     return wt, arts
 
 

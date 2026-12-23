@@ -19,6 +19,7 @@ widen the merge-time scoped-test selection to the whole owning package).
 from __future__ import annotations
 
 import pytest
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
 from shared.routing_split import split_bucket
 
 from orchestrator.config import (
@@ -41,6 +42,7 @@ from orchestrator.routing import (
     RouteInputs,
     RoutingDecision,
     configured_model,
+    model_rejection_reason,
     resolve_route,
 )
 
@@ -1070,3 +1072,143 @@ class TestConfiguredModel:
         """agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR is dispatched through
         TaskWorkflow._invoke but ModelsConfig has no field for it."""
         assert configured_model('resettled_adjudicator', ModelsConfig()) is None
+
+
+class TestRejectionsNameTheRefusedModel:
+    """S25 λ (plans/review-all-s25-scripts-instruments-prd.md C4/D7): each
+    rejection is a ``RouteRejection`` naming the layer, the reason and the
+    refused candidate model; a ladder miss forms no candidate, so it names
+    none. ``rejected`` is rendered from those values, one entry each, in
+    resolver order."""
+
+    @staticmethod
+    def _route_inputs(
+        *,
+        task_metadata: dict | None = None,
+        spend_by_model: dict | None = None,
+    ) -> RouteInputs:
+        return RouteInputs(
+            role_name='implementer',
+            task_id='1',
+            task_metadata={} if task_metadata is None else task_metadata,
+            plan_shape=None,
+            routing_tier=0,
+            dispatch_count=0,
+            role_defaults=_role_defaults(model='haiku'),
+            spend_by_model={} if spend_by_model is None else spend_by_model,
+        )
+
+    @staticmethod
+    def _ceilinged_sonnet_cfg() -> OrchestratorConfig:
+        return OrchestratorConfig(
+            models=ModelsConfig(implementer='sonnet'),
+            routing=RoutingConfig(per_model_daily_ceiling_usd={'sonnet': 10.0}),
+        )
+
+    def test_config_layer_rejection_names_the_seated_model(self):
+        decision = resolve_route(
+            self._route_inputs(spend_by_model={'sonnet': 10.0}), self._ceilinged_sonnet_cfg(),
+        )
+
+        assert decision.model == 'haiku'
+        assert decision.rejections == (
+            RouteRejection(RejectionLayer.CONFIG, RejectionReason.CEILING_EXHAUSTED, 'sonnet'),
+        )
+        assert decision.rejected == ('config:model-ceiling-exhausted',)
+
+    def test_policy_rule_rejection_names_the_rule_model(self):
+        rule = RoutingRule(
+            id='r', match=RuleMatch(role=['implementer']), set=RuleSet(model='gpt-9'),
+        )
+        cfg = OrchestratorConfig(
+            models=ModelsConfig(implementer='sonnet'), routing=RoutingConfig(rules=[rule]),
+        )
+
+        decision = resolve_route(self._route_inputs(), cfg)
+
+        assert decision.model == 'sonnet'
+        assert decision.rejections == (
+            RouteRejection(RejectionLayer.POLICY_RULE, RejectionReason.NOT_IN_ALLOWLIST, 'gpt-9'),
+        )
+
+    def test_ladder_miss_names_no_model(self):
+        rule = RoutingRule(id='r', match=RuleMatch(role=['implementer']), set=RuleSet(model='+1'))
+        cfg = OrchestratorConfig(
+            models=ModelsConfig(implementer='claude-fable-5'),
+            routing=RoutingConfig(
+                allowed_models=[*DEFAULT_ALLOWED_MODELS, 'claude-fable-5'],
+                rules=[rule],
+            ),
+        )
+
+        decision = resolve_route(self._route_inputs(), cfg)
+
+        assert decision.rejections == (
+            RouteRejection(RejectionLayer.POLICY_RULE, RejectionReason.NOT_IN_LADDER, None),
+        )
+
+    def test_metadata_override_rejection_names_the_override_model(self):
+        cfg = OrchestratorConfig(models=ModelsConfig(implementer='sonnet'))
+
+        decision = resolve_route(
+            self._route_inputs(task_metadata={'model_overrides': {'implementer': 'gpt-9'}}), cfg,
+        )
+
+        assert decision.model == 'sonnet'
+        assert decision.rejections == (
+            RouteRejection(
+                RejectionLayer.METADATA_OVERRIDE, RejectionReason.NOT_IN_ALLOWLIST, 'gpt-9',
+            ),
+        )
+
+    def test_rejections_keep_resolver_order_and_rejected_renders_them_in_it(self):
+        decision = resolve_route(
+            self._route_inputs(
+                task_metadata={'model_overrides': {'implementer': 'gpt-9'}},
+                spend_by_model={'sonnet': 10.0},
+            ),
+            self._ceilinged_sonnet_cfg(),
+        )
+
+        assert decision.model == 'haiku'
+        assert decision.rejections == (
+            RouteRejection(RejectionLayer.CONFIG, RejectionReason.CEILING_EXHAUSTED, 'sonnet'),
+            RouteRejection(
+                RejectionLayer.METADATA_OVERRIDE, RejectionReason.NOT_IN_ALLOWLIST, 'gpt-9',
+            ),
+        )
+        assert decision.rejected == (
+            'config:model-ceiling-exhausted',
+            'metadata_override:model-not-in-allowlist',
+        )
+
+    def test_a_malformed_candidate_is_refused_naming_no_model_rather_than_raising(self):
+        """Invariant 1: the resolver never raises. A hand-edited rule or
+        override can carry an empty or non-str model; it is refused like any
+        model outside the allowlist, and since it names no model the value
+        carries None."""
+        rule = RoutingRule(id='r', match=RuleMatch(role=['implementer']), set=RuleSet(model=''))
+        cfg = OrchestratorConfig(
+            models=ModelsConfig(implementer='sonnet'), routing=RoutingConfig(rules=[rule]),
+        )
+
+        decision = resolve_route(
+            self._route_inputs(task_metadata={'model_overrides': {'implementer': 42}}), cfg,
+        )
+
+        assert decision.model == 'sonnet'
+        assert decision.rejections == (
+            RouteRejection(RejectionLayer.POLICY_RULE, RejectionReason.NOT_IN_ALLOWLIST, None),
+            RouteRejection(
+                RejectionLayer.METADATA_OVERRIDE, RejectionReason.NOT_IN_ALLOWLIST, None,
+            ),
+        )
+
+    def test_model_rejection_reason_returns_the_enum_member(self):
+        cfg = OrchestratorConfig()
+
+        assert (
+            model_rejection_reason('opus', cfg, {}, {'opus': False})
+            is RejectionReason.CAPACITY_EXHAUSTED
+        )
+        assert model_rejection_reason('opus', cfg, {}, {'opus': True}) is None

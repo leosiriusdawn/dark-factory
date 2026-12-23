@@ -52,6 +52,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -166,6 +167,7 @@ def pytest_configure(config):
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
@@ -176,7 +178,7 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def _isolate_verify_host_roster(monkeypatch):
-    """Escalation tests drive the real load_config (test_reload_config_integration.py); none may read the operator's roster file.
+    """Any escalation test that reaches orchestrator.config.load_config must not read the operator's roster file.
 
     The name is orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV,
     spelled out because this conftest must collect without orchestrator installed.
@@ -393,8 +395,10 @@ def _serve_escalation_mcp_impl():
     Builds ``EscalationQueue(queue_dir)`` + ``create_server(queue,
     startup_sweep=False, dedupe_config=...)``, passing an optional
     ``store_identity=`` through (``None``, the default, keeps today's
-    identity-less server), as it does ``prefix_resolver=`` and
-    ``per_call_projects=``, and serves its ``http_app()``
+    identity-less server), as it does ``prefix_resolver=``,
+    ``per_call_projects=``, ``task_status_lookup=``,
+    ``task_claimant_lookup=`` and ``resolve_gates=`` (default
+    ``ladder_gates.RESOLVE_GATES``), and serves its ``http_app()``
     through ``uvicorn.Server`` -- production's shape -- on a localhost listener
     the fixture binds and holds from allocation onward
     (``_bind_escalation_listener``), inside a daemon thread running its own
@@ -444,6 +448,7 @@ def _serve_escalation_mcp_impl():
     import uvicorn
 
     from escalation.dedupe import DedupeConfig
+    from escalation.ladder_gates import RESOLVE_GATES
     from escalation.queue import EscalationQueue
     from escalation.server import create_server
     from escalation.store_identity import StoreIdentity
@@ -454,6 +459,8 @@ def _serve_escalation_mcp_impl():
         queue_dir, *, dedupe_config=None, startup_sweep=False,
         store_identity: StoreIdentity | None = None,
         prefix_resolver=None, per_call_projects=(),
+        task_status_lookup=None, task_claimant_lookup=None,
+        resolve_gates=RESOLVE_GATES,
     ):
         queue = EscalationQueue(queue_dir)
         if dedupe_config is None:
@@ -462,6 +469,8 @@ def _serve_escalation_mcp_impl():
             queue, startup_sweep=startup_sweep, dedupe_config=dedupe_config,
             store_identity=store_identity, prefix_resolver=prefix_resolver,
             per_call_projects=per_call_projects,
+            task_status_lookup=task_status_lookup, task_claimant_lookup=task_claimant_lookup,
+            resolve_gates=resolve_gates,
         )
         listener = _bind_escalation_listener()
         port = listener.getsockname()[1]

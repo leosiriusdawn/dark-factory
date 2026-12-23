@@ -92,13 +92,14 @@ FLAG_DEDUP_CEILING_CATEGORIES = governed_exceptions(
     default_covers=2,
 )
 
-INTERNAL_WRITER_PREFIXES = governed_exceptions(
-    'fused_memory.reconciliation.internal_writers.INTERNAL_WRITER_AGENT_ID_PREFIXES',
-    'An agent_id prefix that identifies a memory write as house-operated, so a '
-    'possible-injection or fabricated-content flag citing that write is dropped.',
-    sorted(internal_writers.INTERNAL_WRITER_AGENT_ID_PREFIXES),
+INTERNAL_WRITER_KINDS = governed_exceptions(
+    'fused_memory.reconciliation.internal_writers.INTERNAL_WRITER_KINDS',
+    'An agent kind (shared.agent_identity.AgentKind) that identifies a memory write as '
+    'house-operated, so a possible-injection or fabricated-content flag citing that '
+    'write is dropped.',
+    sorted(k.value for k in internal_writers.INTERNAL_WRITER_KINDS),
     default=Policy('inv12-internal-writer-agent-id-prefixes'),
-    default_covers=5,
+    default_covers=4,
 )
 
 MEM0_TOMBSTONE_PROTECTED_AUDIT_KINDS = governed_exceptions(

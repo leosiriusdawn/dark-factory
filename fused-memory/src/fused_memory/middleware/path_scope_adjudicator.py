@@ -44,7 +44,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from shared.account_reserve import WorkClass, WorkKind
-from shared.cli_invoke import invoke_with_cap_retry, no_mcp_servers_config
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_result import (
     AgentResult,  # (re-exported for tests)
     CliSubtype,

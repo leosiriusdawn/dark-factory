@@ -1,10 +1,11 @@
 """A green stacked verify lands every in-flight entry its tree contains (task 10995).
 
 Any passing verify, chained or not, adopts the undelivered entries ahead of it
-whose successor bases its tested tree holds, while main is still the stack's
-root or a landed stack member: their verifies are cancelled (cause
-``tip_adopted``) and they land on its verdict, in deque order.  An earlier
-build, a moved main, or a delivered outcome in the run adopts nothing.
+whose successor bases its tested tree holds, while that run rests on main (no
+stack member below it left the lane unlanded, task 12922): their verifies are
+cancelled (cause ``tip_adopted``) and they land on its verdict, in deque
+order.  An earlier build, a moved main, or a delivered outcome in the run
+adopts nothing.
 
 Each scene puts real merge commits on a lane's deque through
 ``_merge_deep_scene.StackedFrontier`` and runs the tip's real verify through
@@ -45,7 +46,7 @@ from _merge_deep_scene import (
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_fakes import FakeVerifier, VerifyScript, VerifyTasks, fails, hangs_until, passes
 from _merge_lane_fakes import verifies as verifies
-from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT
+from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT, wait_responsive
 from _poll_responsive import poll_responsive
 
 from orchestrator.config import OrchestratorConfig
@@ -644,6 +645,52 @@ class TestAGreenAdoptsNothingItCannotProve:
         assert not b_verify.done()
         assert _cancel_causes(s) == []
         assert _outcome(a) is delivered
+
+    async def test_a_green_arriving_while_a_red_head_finalizes_adopts_nothing(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
+    ) -> None:
+        """Task 12922: H's red is decided in finalize's FAIL arm, which then
+        releases H's warm lane; that release is held.  T's green, arriving in
+        the hold, adopts neither H, whose red is final, nor X, which sits on
+        H's unlanded commit.  The head-failure cascade then tears X and T down."""
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        h = await _merged(s, '421')
+        x = await _merged(s, '422', onto=_commit(h))
+        t = await _merged(s, '423', onto=_commit(x))
+        h_lane = tmp_path / '_spec-421'
+        h_verify = await verifies.finished(InflightVerifyResult(
+            outcome=MergeOutcome('blocked', reason='own verify red'),
+            merge_wt=h_lane, spec_warm=True,
+        ))
+        entered, release_open = asyncio.Event(), asyncio.Event()
+        release_spec_lane = s.git_ops.release_spec_lane
+
+        async def _held_release(lane: Path, *, warm: bool) -> None:
+            if lane != h_lane:
+                await release_spec_lane(lane, warm=warm)
+                return
+            entered.set()
+            await release_open.wait()
+
+        monkeypatch.setattr(s.git_ops, 'release_spec_lane', _held_release)
+        h_entry = s.frontier.append(h, verify_task=h_verify, lease=_local_lease()).entry
+        assert h_entry is not None
+        x_verify = verifies.held(asyncio.Event(), _green(x))
+        s.frontier.append(x, verify_task=x_verify, lease=_local_lease())
+        t_slot = s.frontier.append(t)
+        in_order = asyncio.ensure_future(s.frontier.finalize_in_order())
+        await wait_responsive(entered.wait(), label="H's red finalize releasing its lane")
+
+        await _run_green_tip(s, t_slot)
+
+        assert not x_verify.done(), "X sits on H's unlanded commit, so its verify runs on"
+        assert _cancel_causes(s) == []
+        assert not h_entry.lands_on_vouch, "H's red is final once finalize decides it"
+        release_open.set()
+        assert await in_order == [False]
+        assert _outcome(h).status == 'blocked'
+        assert s.adv == []
+        assert 'tip_adopted' not in {cause for _, cause in _cancel_causes(s)}
 
 
 @pytest.mark.asyncio

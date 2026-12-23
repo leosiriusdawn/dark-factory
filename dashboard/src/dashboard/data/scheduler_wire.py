@@ -19,6 +19,7 @@ ROW_DEFAULTS: Mapping[str, Any] = MappingProxyType({
     'reserve_now': False,
     'boost_tier': None,
     'ttl_until': None,
+    'pin_order': None,
 })
 
 MODULE_DEFAULTS: Mapping[str, Any] = MappingProxyType({

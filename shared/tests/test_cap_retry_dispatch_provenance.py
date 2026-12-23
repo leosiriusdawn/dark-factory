@@ -125,7 +125,7 @@ async def test_loop_armed_cap_hit_resume_is_recorded_on_its_row_and_the_result()
 async def test_rearmed_resume_the_builder_declines_is_never_recorded():
     result, cost_store, invoke_fn = await _run(
         _capped('sess-capped'), _succeeded(), verdicts=[CAPPED, SERVED],
-        rebuild_prompt=AsyncMock(return_value=None),
+        build_prompt=AsyncMock(return_value=None),
     )
 
     assert invoke_fn.await_count == 1

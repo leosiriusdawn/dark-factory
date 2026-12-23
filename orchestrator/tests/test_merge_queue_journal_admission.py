@@ -10,32 +10,35 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import types
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_config
+from _merge_settle_cases import SETTLE_CASES, SettleFuture
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.intake import (
+    dedupe_merge_request,
+    enqueue_merge_request,
+    register_and_enqueue_merge_request,
+)
 from orchestrator.merge_lane.queue_store import (
-    MERGE_WORKER_SHUTDOWN_REASON,
     JournaledMergeQueue,
     MergeQueueStore,
     recover_pending_merges,
-    resolved_with_shutdown,
     survives_restart,
 )
+from orchestrator.merge_lane.suspension import MERGE_WORKER_SHUTDOWN_REASON
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
+    InFlightMergeRegistry,
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
-    OperatorMergeCancel,
     QueuedBranch,
 )
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
@@ -46,9 +49,6 @@ GIT = GitConfig(
     main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
     push_after_advance=False,
 )
-
-SettleFuture = Callable[[asyncio.Future[MergeOutcome]], object]
-
 
 @pytest.fixture
 def store(tmp_path: Path) -> MergeQueueStore:
@@ -109,6 +109,7 @@ async def test_an_admitted_request_is_journaled_with_its_lane_and_tip(
         id='other-blocked',
     ),
     pytest.param(lambda fut: fut.set_exception(RuntimeError('merger error')), id='exception'),
+    pytest.param(lambda fut: fut.cancel(), id='bare-cancel'),
 ])
 async def test_a_final_terminal_removes_the_admitted_record(
     tmp_path: Path, store: MergeQueueStore, settle: SettleFuture,
@@ -121,17 +122,13 @@ async def test_a_final_terminal_removes_the_admitted_record(
     assert journaled(store) == {}
 
 
-@pytest.mark.parametrize('settle', [
-    pytest.param(shut_down, id='shutdown-outcome'),
-    pytest.param(lambda fut: fut.cancel(), id='bare-cancel'),
-])
-async def test_a_terminal_that_survives_a_restart_keeps_the_admitted_record(
-    tmp_path: Path, store: MergeQueueStore, settle: SettleFuture,
+async def test_the_shutdown_outcome_keeps_the_admitted_record(
+    tmp_path: Path, store: MergeQueueStore,
 ) -> None:
     req = make_request(tmp_path, '103')
     store.admit(req)
 
-    await settle_and_yield(req, settle)
+    await settle_and_yield(req, shut_down)
 
     assert list(journaled(store)) == [req.request_id]
 
@@ -414,7 +411,7 @@ async def test_an_operator_merge_cancel_of_an_mcp_submitted_request_abandons_the
     assert report['recovered'] == 0, report
 
 
-async def test_a_shutdown_cancel_before_buffering_keeps_the_request_for_recovery(
+async def test_a_cancel_before_buffering_drops_the_request(
     tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
 ) -> None:
     store_path = tmp_path / 'data' / 'merge_queue.json'
@@ -424,9 +421,74 @@ async def test_a_shutdown_cancel_before_buffering_keeps_the_request_for_recovery
 
     await settle_and_yield(req, lambda fut: fut.cancel())
 
-    assert [record.request_id for record in store.load()] == [req.request_id]
+    assert store.load() == []
     report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
-    assert report['recovered'] == 1, report
+    assert report['recovered'] == 0, report
+
+
+async def test_a_request_replaced_by_a_newer_tip_leaves_the_journal(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+) -> None:
+    """The C3 REPLACE arm drops the queued request it replaces, for good.
+
+    Once the replacement settles through a deterministic terminal, the next
+    boot must not re-verify the old tip.
+    """
+    store_path = tmp_path / 'data' / 'merge_queue.json'
+    store = MergeQueueStore(store_path)
+    queue = JournaledMergeQueue(store)
+    registry = InFlightMergeRegistry()
+    first = await branch_merge_request(git_ops, lane_config, '301', filename='301.txt')
+    first.snapshot_tip = await git_ops.resolve_branch_sha(first.branch.full_name)
+    assert registry.acquire(
+        first.branch.bare_id, first.task_id, first.result,
+        request_id=first.request_id, snapshot_tip=first.snapshot_tip,
+    )
+    await enqueue_merge_request(queue, first, None)
+    (first.worktree / '301-more.txt').write_text('# 301 more\n')
+    await git_ops.commit(first.worktree, 'Add 301-more.txt')
+    second = dataclasses.replace(
+        first,
+        result=asyncio.get_running_loop().create_future(),
+        request_id='mr-301-newer',
+        snapshot_tip=await git_ops.resolve_branch_sha(first.branch.full_name),
+    )
+
+    result = await dedupe_merge_request(
+        queue, second, None, registry, classifier_git_ops=git_ops,
+    )
+    await asyncio.sleep(0)
+
+    assert result.dispatched, result
+    assert first.result.cancelled()
+    assert [record.request_id for record in store.load()] == [second.request_id]
+
+    await settle_and_yield(
+        second, lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
+    )
+
+    report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
+    assert report['recovered'] == 0, report
+
+
+async def test_the_last_waiter_detaching_leaves_the_journal(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+) -> None:
+    """A workflow's soft cancel detaches its waiter, abandoning the merge."""
+    store_path = tmp_path / 'data' / 'merge_queue.json'
+    store = MergeQueueStore(store_path)
+    queue = JournaledMergeQueue(store)
+    registry = InFlightMergeRegistry()
+    req = await branch_merge_request(git_ops, lane_config, '302', filename='302.txt')
+    await register_and_enqueue_merge_request(queue, req, None, registry)
+
+    assert registry.detach(req.branch.bare_id, req.request_id) == 0
+    await asyncio.sleep(0)
+
+    assert req.result.cancelled()
+    assert store.load() == []
+    report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
+    assert report['recovered'] == 0, report
 
 
 def put_shutdown_sentinel(queue: asyncio.Queue[Any]) -> None:
@@ -449,34 +511,12 @@ async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
-    pytest.param(lambda fut: None, False, False, id='still-pending'),
-    pytest.param(lambda fut: fut.cancel(), False, True, id='bare-cancel'),
-    pytest.param(
-        lambda fut: fut.cancel(OperatorMergeCancel('mr-x')), False, False,
-        id='operator-cancelled',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)),
-        True, True, id='shutdown-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
-        False, False, id='other-blocked-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('done')), False, False, id='done-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_exception(RuntimeError('merger error')), False, False,
-        id='exception-set',
-    ),
-])
-async def test_only_a_bare_cancel_or_a_shutdown_survives_a_restart(
-    settle: SettleFuture, shut_down: bool, survives: bool,
+@pytest.mark.parametrize(('settle', 'survives'), SETTLE_CASES)
+async def test_only_a_shutdown_survives_a_restart(
+    settle: SettleFuture, survives: bool,
 ) -> None:
+    """The shutdown outcome is the one terminal that survives (task 6267)."""
     result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
     settle(result)
 
-    assert resolved_with_shutdown(result) is shut_down
     assert survives_restart(result) is survives

@@ -512,7 +512,7 @@ class TestAddMemory:
         assert SourceStore.mem0 not in result.stores_written
         assert 'empty_result' not in result.message
         mock_journal.resolve_mem0_intent.assert_awaited_once_with(
-            ANY, Mem0IntentStatus.COMPLETED
+            ANY, Mem0IntentStatus.COMPLETED, memory_ids=()
         )
 
         warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -6800,11 +6800,13 @@ class TestCycleSummaryRunIdBackfillToolsBoundary:
         that synthetic value is (mis)backfilled into run_id with no
         warning. See class docstring for why this is a tracked gap rather
         than intended behavior."""
+        from shared.agent_identity import parse_agent_identity
+
         from fused_memory.server.tools import _extract_causation
 
         causation_id, _source, cleaned_meta = _extract_causation(
             {'kind': 'cycle_summary', 'stage': 'memory_consolidator'},
-            'recon-stage-memory_consolidator',
+            parse_agent_identity('recon-stage-memory_consolidator'),
         )
         assert cleaned_meta is not None
         assert '_causation_id' not in cleaned_meta, (

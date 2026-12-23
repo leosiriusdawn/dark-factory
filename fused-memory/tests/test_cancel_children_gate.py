@@ -45,6 +45,7 @@ from shared.cancel_dispositions import (
     parse_entries,
 )
 from shared.task_metadata import parse_metadata
+from shared.task_transitions import ActorClass
 
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import FusedMemoryConfig
@@ -557,7 +558,7 @@ async def test_a_refusal_is_not_recorded_for_idempotent_replay(build_stack: Stac
 
     refused = await _cancel(stack, family.parent, client_op_id='op-refused-once')
     for child in (family.spawned, family.dependent):
-        await stack.backend.set_task_status(child, 'done', stack.root)
+        await stack.backend.set_task_status(child, 'done', stack.root, actor=ActorClass.HUMAN)
     retried = await _cancel(stack, family.parent, client_op_id='op-refused-once')
 
     assert refused['error'] == 'cancel_children_undispositioned'
@@ -1073,7 +1074,7 @@ async def _late_family(stack: Stack) -> LateFamily:
         superseder=await stack.seed('pending', 'S'),
         unrelated=await stack.seed('pending', 'X'),
     )
-    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root, actor=ActorClass.HUMAN)
     return family
 
 
@@ -1472,13 +1473,13 @@ async def test_a_reload_carrying_a_retired_cancel_children_setting_leaves_the_ga
     tmp_path: Path,
     leave_the_retired_setting: Callable[[pytest.MonkeyPatch, Path], None],
 ) -> None:
-    stack = await build_stack()
+    stack = await build_stack(reason_enforce=FusedMemoryConfig().cancel_reason.enforce)
     parent = await stack.seed('pending', 'P')
     dependent = await stack.seed('pending', 'C2', dependencies=[parent])
     leave_the_retired_setting(monkeypatch, tmp_path)
 
     report = apply_reload(stack.config, FusedMemoryConfig())
-    result = await _cancel(stack, parent)
+    result = await _cancel(stack, parent, cancel_reason={'kind': 'moot'})
 
     assert (report['reloaded'], report['error']) == (True, None), report
     assert (report['applied'], report['restart_required']) == ({}, {}), report

@@ -434,11 +434,15 @@ def fit_model(file_runs, flaky_reds, class_exposure, catches, start, prior_catch
 
 - Run time is the mean of a file's summed seconds over its local runs in the last 14 days. Flake rate is
   flake-ledger rows with verdict `passes_in_isolation` over executions; while task 12332's store has no
-  executions it is `None` and shown as absent, never as zero.
+  executions it is `None` and shown as absent, never as zero. 2026-12-22, leaf A3: the ledger writes one row
+  per flaky test, so a file counts at most one flaky red per run (one merge commit, or without one one task
+  and moment), over its distinct local merge runs; both windows start at 00:00 UTC on the same first day.
 - A class hazard is `(prior + catches) / (prior / start + exposure)` over 90 days: with no rows it equals the
   start value. `exposure` is file-members examined: for each merge verify that reached a test verdict, each
   request in its tree that had not landed, times each file of the class it ran. A request verified twice counts
-  twice.
+  twice. 2026-12-22, leaf A3: a verify that replayed any module's test leg from the verify cache counts no
+  exposure at all, because its block's classes do not say which module a file is in; the fit's source counts
+  record how many were left out (`exposure_rows_with_replays`).
 - A *catch* is a merge verify red on a test of the file that the flake gate did not suppress and that neither
   the control nor the main probe classed as main's. A later such red joins an earlier catch, and is not
   counted, when it is within 7 days, on the same file, and shares a request or a task with it. A leak row of
@@ -564,7 +568,12 @@ subtracted and the file holds none of them.
 | A remote host that returns no junit | Yes: the leg's outcome, its failing ids and the shipped selection are enough |
 
 The dispatcher passes `in_flight_below` as the number of live entries whose verified commit is among the tree's
-built-on merge commits. Coverage is the tested commit, compared by git ancestry, so the tree need not land.
+built-on merge commits. Moves are counted on the first-parent history of the tree's newest commit main already
+holds: its last landed built-on member, else its root. A stacked tree keeps the root of the bottom of its stack
+(`TestedTree.root_commit`), so entries it was built on that have since landed are `main_move` rows on that
+history, not live entries, and `new_members` counts only the members main does not yet hold (2026-12-23, task
+15124: the first S2 breach, 38 files, was this undercount). Coverage is the tested commit, compared by git
+ancestry, so the tree need not land.
 Every advance of main writes one `main_move` row with the mode in force; the advances of one landing walk share
 their verdict's run key and count as one move. In `log` mode coverage is what the schedule would have run,
 which is always a subset of what really ran, so `log` to `on` needs no reset. `history_cap_commits`: a covered
@@ -604,7 +613,9 @@ the row's files really left out. It plans nothing, advances no cursor and writes
 `replay_runs_per_day` times and only while the effective mode is `log`. Its record carries the row's run key,
 the replay's test-leg wall seconds and those of the lane's nearest full audit pass on the same host; the merge
 verify's own wall time is recorded beside them and not compared, because it ran on another host with other
-legs. A test that fails in the replay reaches the lane's existing red path. Price: two runs a day at about a
+legs. A test that fails in the replay reaches the lane's existing red path. A replay that does not run, or runs
+no test, gives the lane no verdict (offline-lane PRD D5, amended by task 15015), so a capped or gated replay never
+clears a held red. Price: two runs a day at about a
 fifth of a full run each, about 1.5 CPU-hours a day, for as long as record-only lasts.
 
 ### 6.5 What every merge verify records
@@ -614,9 +625,12 @@ The `merge_verify` row gains one bounded block, in `log` and `on` alike:
 ```
 schedule: {mode, status, fit_id, prices, bound, cursor, new_members, root_input_changed, helper_changed,
   enumeration_digest, excluded_bits, by_reason: {reason: {files, seconds}},
-  by_class: {cls: {files_run, file_members}}, bound_deficit_seconds, remote_report,
+  by_class: {cls: {files, files_run, file_members}}, bound_deficit_seconds, remote_report,
   failing: [{path, cls, uncovered_members, value, would_exclude}], failing_overflow}
 ```
+
+2026-12-22, leaf A3: `files` counts the enumerated files of the class; it is the log-mode exposure the daily
+fit reads, because every file runs under `log`.
 
 **Would-leaks.** In `log` mode a merge verify that ends red and that the flake gate did not suppress writes one
 `would_leak` row for each failing file, when the schedule would have left all of them out. `settled` is false
@@ -1006,6 +1020,7 @@ lane and the runner, the schedule against the book. Fakes answer by tree; no row
 | 46 | The fix task inside a batch | A batch of three contains fix task X; the armed test T still fails | The cover does not list T; the tree is red; X is blocked for T; the other members take the red-batch path they would for any member's failure |
 | 47 | Helpers and root inputs | (a) A request changes module A's `conftest.py`. (b) A request changes the lock file. (c) A direct commit changes the lock file | (a) and (b) force nothing; the block records `helper_changed` and `root_input_changed`. (c) is recorded on the next tree's block and forces nothing |
 | 48 | Controls in record-only | `merge_known_red.mode: log`; a red verify the arm would take | A detached control runs and writes a `control_run` row; nothing is armed, covered or released; no verify host is held |
+| 49 | A stack whose lower entries landed | T is built on entries E1..E3, which land, and on a live batch B; its root predates E1 | T's plan counts E1..E3 as moves and B as one; a file bound-due at plan time runs as `BOUND`; B landing member by member, then T, reports no breach (`orchestrator/tests/test_merge_test_schedule_state.py::TestStackedOnLandedEntries`) |
 
 ## 8. Decomposition plan
 

@@ -1988,6 +1988,148 @@ class TestPhaseBackfillTerminalDepRecords:
             for r in caplog.records if r.levelno == logging.WARNING
         )
 
+    # --- (o) checks-carrying records are re-validated once per interval ----
+    # Task 6656: re-fetching every checks-carrying record on every tick was
+    # ~75% of the fleet's get_task reads.
+
+    @staticmethod
+    def _clocked_scheduler(
+        schedulers: Schedulers, clock: _FakeMonotonicClock, *, interval: float
+    ) -> Scheduler:
+        config = _gate_on_config(max_per_module=1)
+        config.delivered_checks.record_revalidate_interval_secs = interval
+        scheduler = schedulers.own(Scheduler(config, time_source=clock))
+        scheduler.finish_startup()
+        return scheduler
+
+    def _one_dep_ctx(self) -> TickContext:
+        dependent = self._dependent()
+        return TickContext(
+            tasks=[dependent], status_map={'20': 'done'}, tasks_by_id={'10': dependent}
+        )
+
+    @staticmethod
+    def _checks_record(dep_id: str, pattern: str) -> dict:
+        return {
+            'id': dep_id,
+            'status': 'done',
+            'metadata': {
+                'delivered_checks': [{'kind': 'grep', 'name': 'c', 'pattern': pattern}]
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_checks_carrying_record_fetched_within_the_interval_is_served_without_a_refetch(
+        self, schedulers: Schedulers
+    ):
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=900.0)
+        record = self._checks_record('20', 'PATTERN')
+        scheduler.get_task = AsyncMock(return_value=record)
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+        scheduler.get_task.assert_awaited_once_with('20')
+
+        clock.now += 900.0 - 1
+        ctx2 = self._one_dep_ctx()
+        result = await scheduler._phase_backfill_terminal_dep_records(ctx2)
+
+        assert result is _CONTINUE
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx2.terminal_dep_records['20'] == record
+
+    @pytest.mark.asyncio
+    async def test_checks_carrying_record_is_refetched_once_its_fetch_is_interval_old(
+        self, schedulers: Schedulers
+    ):
+        """Task 2977's guarantee, bounded by the interval: an in-place
+        correction of a DONE dep's check descriptor is observed."""
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=900.0)
+        scheduler.get_task = AsyncMock(return_value=self._checks_record('20', 'OLD_BAD'))
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+
+        clock.now += 900.0
+        corrected = self._checks_record('20', 'FIXED')
+        scheduler.get_task = AsyncMock(return_value=corrected)
+        ctx2 = self._one_dep_ctx()
+        await scheduler._phase_backfill_terminal_dep_records(ctx2)
+
+        scheduler.get_task.assert_awaited_once_with('20')
+        assert ctx2.terminal_dep_records['20'] == corrected
+
+    @pytest.mark.asyncio
+    async def test_zero_interval_refetches_every_tick(self, schedulers: Schedulers):
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=0.0)
+        scheduler.get_task = AsyncMock(return_value=self._checks_record('20', 'PATTERN'))
+
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+
+        assert scheduler.get_task.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_held_scheduled_deploy_record_is_refetched_every_tick_whatever_the_interval(
+        self, schedulers: Schedulers
+    ):
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=900.0)
+        scheduler.get_task = AsyncMock(
+            return_value=self._scheduled_deploy_record('20', 'scheduled')
+        )
+
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+        await scheduler._phase_backfill_terminal_dep_records(self._one_dep_ctx())
+
+        assert scheduler.get_task.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_checks_carrying_deps_beyond_the_fetch_budget_are_all_served_once_fetched(
+        self, schedulers: Schedulers
+    ):
+        """Re-validating every checks-carrying dep on every tick left the
+        ones past the budget's prefix unserved on every tick, so their gate
+        failed open.  Fetched at most one per tick, they come due at most one
+        per tick, and in between every one is served."""
+        clock = _FakeMonotonicClock()
+        scheduler = self._clocked_scheduler(schedulers, clock, interval=900.0)
+        scheduler.config.delivered_checks.max_record_fetches_per_tick = 1
+        records = {dep_id: self._checks_record(dep_id, 'P') for dep_id in ('20', '21')}
+        scheduler.get_task = AsyncMock(side_effect=records.__getitem__)
+
+        def _ctx() -> TickContext:
+            dependents = [
+                self._dependent(task_id='10', dep_id='20'),
+                self._dependent(task_id='11', dep_id='21'),
+            ]
+            return TickContext(
+                tasks=dependents,
+                status_map={'20': 'done', '21': 'done'},
+                tasks_by_id={str(t['id']): t for t in dependents},
+            )
+
+        await scheduler._phase_backfill_terminal_dep_records(_ctx())
+        clock.now += 10.0
+        await scheduler._phase_backfill_terminal_dep_records(_ctx())
+        assert {c.args[0] for c in scheduler.get_task.await_args_list} == {'20', '21'}
+
+        clock.now += 10.0
+        ctx3 = _ctx()
+        await scheduler._phase_backfill_terminal_dep_records(ctx3)
+
+        assert scheduler.get_task.await_count == 2
+        assert ctx3.terminal_dep_records == records
+
+
+class _FakeMonotonicClock:
+    """A settable stand-in for the scheduler's injected monotonic clock."""
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
 
 # ---------------------------------------------------------------------------
 # TestSchedulerCallbacksOnDeliveredCheckBlock (task 2583 — step-3 RED / step-4 GREEN)
@@ -2053,6 +2195,25 @@ class TestDeliveredChecksConfig:
 
     def test_max_record_fetches_per_tick_is_hot_reloadable(self):
         assert 'delivered_checks.max_record_fetches_per_tick' in RELOADABLE_FIELDS
+
+    # --- task 6656: re-validation interval for checks-carrying dep records ---
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_default_record_revalidate_interval_secs_is_900(self):
+        config = OrchestratorConfig()
+        assert config.delivered_checks.record_revalidate_interval_secs == 900.0
+
+    def test_record_revalidate_interval_secs_rejects_negative(self):
+        with pytest.raises(ValidationError):
+            DeliveredChecksConfig(record_revalidate_interval_secs=-1)
+
+    def test_record_revalidate_interval_secs_accepts_zero(self):
+        """0 means re-validate every checks-carrying record on every tick."""
+        config = DeliveredChecksConfig(record_revalidate_interval_secs=0)
+        assert config.record_revalidate_interval_secs == 0
+
+    def test_record_revalidate_interval_secs_is_hot_reloadable(self):
+        assert 'delivered_checks.record_revalidate_interval_secs' in RELOADABLE_FIELDS
 
     # --- task 2583 (epsilon) knobs: enabled / grace_cycles / check_timeout_secs -
 
@@ -2686,7 +2847,7 @@ class TestComputeDeliveredCheckCache:
         assert result == {}
         assert not any(k[0] == '20' for k in scheduler._delivered_check_cache)
         assert self._held_events(scheduler) == []
-        assert scheduler._delivered_check_error_streak.get('20') == 1
+        assert scheduler._streak_delivered_check_error.value('20') == 1
 
     @pytest.mark.asyncio
     async def test_unreadable_entry_beside_a_delivered_check_is_errored(
@@ -2722,6 +2883,74 @@ class TestComputeDeliveredCheckCache:
 
         assert result == {'20': False}
         assert len(self._held_events(scheduler)) == 1
+
+    @pytest.mark.asyncio
+    async def test_errored_dep_warns_once_per_run_and_rearms_after_resolving(
+        self, scheduler: Scheduler, monkeypatch, caplog
+    ):
+        from orchestrator.scheduler import _DELIVERED_CHECK_ERROR_LOG_THRESHOLD as THRESH
+
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, _calls = self._fake_runner({'cap-one': DeliveredCheckResult.DELIVERED})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        unreadable = self._dep()
+        unreadable['metadata'] = {'delivered_checks': ['garbage']}
+        readable = self._dep()
+        status_map = {'20': 'done'}
+
+        async def sweep(dep: dict) -> None:
+            await scheduler._compute_delivered_check_cache(
+                [task], status_map, {'20': dep, '10': task},
+            )
+
+        def warnings_so_far() -> int:
+            return sum(
+                1
+                for r in caplog.records
+                if r.levelno == logging.WARNING
+                and 'at least one check has ERRORED' in r.getMessage()
+            )
+
+        async def warnings_after_each_errored_sweep() -> list[int]:
+            seen = []
+            for _ in range(THRESH + 3):
+                await sweep(unreadable)
+                seen.append(warnings_so_far())
+            return seen
+
+        one_warning_at_the_threshold = [0] * (THRESH - 1) + [1] * 4
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.scheduler'):
+            assert await warnings_after_each_errored_sweep() == one_warning_at_the_threshold
+
+            await sweep(readable)
+            assert scheduler._streak_delivered_check_error.value('20') == 0
+            caplog.clear()
+
+            assert await warnings_after_each_errored_sweep() == one_warning_at_the_threshold
+
+    @pytest.mark.asyncio
+    async def test_streak_gc_naming_the_terminal_dep_keeps_its_error_run(
+        self, scheduler: Scheduler, monkeypatch
+    ):
+        # The error streak is keyed by dep id and a dep is terminal by
+        # construction, so the per-tick GC (which sweeps terminal task ids)
+        # must never end its run: only a definitive resolve does.
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, _calls = self._fake_runner({})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        dep = self._dep()
+        dep['metadata'] = {'delivered_checks': ['garbage']}
+        tasks_by_id = {'20': dep, '10': task}
+
+        await scheduler._compute_delivered_check_cache([task], {'20': 'done'}, tasks_by_id)
+        await scheduler._streak_registry.gc({'20'}, overrides={
+            name: {'20'} for name in scheduler._streak_registry.tracked()
+        })
+        await scheduler._compute_delivered_check_cache([task], {'20': 'done'}, tasks_by_id)
+
+        assert scheduler._streak_delivered_check_error.value('20') == 2
 
     @pytest.mark.parametrize(
         'corrupted',

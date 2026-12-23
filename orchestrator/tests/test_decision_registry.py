@@ -1,4 +1,4 @@
-"""Tests for orchestrator.decision_registry, the fleet-global DecisionRecord registry.
+"""Tests for shared.session.decisions, the fleet-global DecisionRecord registry.
 
 Covers the record schema and its round-trips, decision paths and
 project-qualified ids, the store and its fail-soft setters, the per-id lock,
@@ -33,8 +33,7 @@ from _decision_fixtures import (
     seed_mixed_spellings,
 )
 from shared.project_id import PROJECT_ID_ALIASES, fold_project_token
-
-from orchestrator import decision_registry as dr
+from shared.session import decisions as dr
 
 
 def _identity_of(record: dr.DecisionRecord) -> dict[str, str]:
@@ -1055,6 +1054,54 @@ def test_read_escalation_status_corrupt_body_returns_none(tmp_path: Path) -> Non
     (escalations_dir / 'esc-bad.json').write_text('{not valid json')
 
     assert dr.read_escalation_status(escalations_dir, 'esc-bad') is None
+
+
+@pytest.mark.parametrize(
+    ('dismiss', 'expected'), [(False, 'resolved'), (True, 'dismissed')],
+)
+def test_read_escalation_status_reads_a_record_a_real_queue_archived(
+    tmp_path: Path, dismiss: bool, expected: str,
+) -> None:
+    """Consumer side of boundary B10: whatever path a real EscalationQueue
+    archives a resolved or dismissed record to, the reaper reads it back.
+    """
+    from escalation.models import Escalation
+    from escalation.queue import EscalationQueue
+
+    queue = EscalationQueue(tmp_path / 'escalations')
+    esc = Escalation(
+        id=queue.make_id('42'), task_id='42', agent_role='implementer',
+        severity='blocking', category='scope_violation', level=0,
+        summary='archived by a real queue',
+    )
+    queue.submit(esc)
+    queue.resolve(esc.id, 'done', dismiss=dismiss)
+    assert not (queue.queue_dir / f'{esc.id}.json').exists()
+
+    assert dr.read_escalation_status(queue.queue_dir, esc.id) == expected
+
+
+@pytest.mark.parametrize(
+    'relative', ['archive/stray', 'archive/2026-07-16/sub'],
+)
+def test_read_escalation_status_ignores_non_dated_archive_children(
+    tmp_path: Path, relative: str,
+) -> None:
+    """Only the layout's dated dirs, archive/<YYYY-MM-DD>/, hold archived records."""
+    escalations_dir = tmp_path / 'escalations'
+    stray = escalations_dir / relative
+    stray.mkdir(parents=True)
+    (stray / 'esc-2303-2.json').write_text(json.dumps({'status': 'resolved'}))
+
+    assert dr.read_escalation_status(escalations_dir, 'esc-2303-2') is None
+
+
+def test_decision_close_map_keys_are_the_terminal_status_names() -> None:
+    from shared import escalation_layout
+
+    assert set(dr.DECISION_CLOSE_MAP) == escalation_layout.TERMINAL_STATUS_NAMES
+    assert dr.DECISION_CLOSE_MAP[escalation_layout.RESOLVED] == dr.DecisionState.ANSWERED
+    assert dr.DECISION_CLOSE_MAP[escalation_layout.DISMISSED] == dr.DecisionState.DROPPED
 
 
 def test_reap_answered_decisions_matrix(tmp_path: Path) -> None:

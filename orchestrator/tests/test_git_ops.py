@@ -52,7 +52,7 @@ from shared.git_async import MAX_CONCURRENT_SPAWNS, GitResult
 from shared.merge_subject import format_merge_subject
 
 from orchestrator import git_ops as git_ops_module
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import (
     _EFFECT_SURVIVAL_AGGREGATE_THRESHOLD,
@@ -2381,7 +2381,7 @@ class TestStructuralContamination:
         ta = TaskArtifacts(lane, meta)
         ta.init('sc-1', 'Structural Contamination', 'test')
         ta.write_plan({'task_id': 'sc-1', 'title': 'Structural Contamination', 'steps': []})
-        ta.append_iteration_log({'k': 1})
+        ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='k'))
 
         # Metadata lives OUTSIDE the worktree: TaskArtifacts was pointed at
         # the sibling `meta` root, never at `lane/.task`.  Nothing writes

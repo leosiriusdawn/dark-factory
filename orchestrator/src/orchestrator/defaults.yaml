@@ -27,6 +27,10 @@ max_amendment_rounds: 1
 # re-flagging of suggestions already settled in a prior amendment round.
 # Opt-out; default on.
 suppress_resettled_review_suggestions: true
+# Blocker severity check (task 12182): one claude-fable-5-2 call per review
+# with a blocking finding demotes needless blockers to suggestions. Off by
+# default: only a project that admits the model should turn it on.
+review_blocker_severity_check: false
 
 # Merge conflict reduction
 max_advance_attempts: 3
@@ -155,14 +159,14 @@ scope_cargo: true
 verify_cold_preprovision_command: ""
 
 # Per-model USD price per 1M tokens, for backends without native cost
-# reporting (codex, gemini). Migrated from invoke.py's former hardcoded
+# reporting (codex, and agy on backend 'gemini'). Migrated from invoke.py's former hardcoded
 # _MODEL_COSTS (task 2459); seeds OrchestratorConfig.prices (config.py's
 # _DEFAULT_PRICES mirrors this block as a safety-net default — the two are
 # kept in lockstep by test_config.py's
 # test_default_price_table_matches_defaults_yaml). Green-tier hot-reloadable.
 # Threaded into every task-workflow role invocation via the shared
 # TaskWorkflow._invoke chokepoint (task 2462) — retuning a rate here (and
-# reloading) takes effect on the very next codex/gemini/pi invocation for
+# reloading) takes effect on the very next codex/agy/pi invocation for
 # any task-workflow role. steward.py's and cli.py's eval-flow invoke_agent()
 # call sites do not yet pass prices=config.prices — see OrchestratorConfig.
 # prices' docstring in config.py.
@@ -179,19 +183,14 @@ prices:
     output_per_1m: 10.00
     cached_input_per_1m: 0.10
     cache_write_per_1m: 2.50
-  gpt-6.1-terra:
-    input_per_1m: 1.00
-    output_per_1m: 5.00
-    cached_input_per_1m: 0.05
+  gpt-6.3-astra:
+    input_per_1m: 8.00
+    output_per_1m: 40.00
+    cached_input_per_1m: 0.40
+    cache_write_per_1m: 10.00
   o4-mini:
     input_per_1m: 1.10
     output_per_1m: 4.40
-  gemini-3.1-pro-preview:
-    input_per_1m: 1.25
-    output_per_1m: 5.00
-  gemini-3-flash:
-    input_per_1m: 0.075
-    output_per_1m: 0.30
 
 # Steward lifecycle
 steward_lifetime_budget: 12.0
@@ -227,6 +226,7 @@ timeouts:
   steward: 1800
   judge: 300
   resettled_adjudicator: 1200
+  blocker_severity_checker: 1200
   # Dedicated per-role knob, deliberately decoupled from invocation_timeout
   # above (see that field's comment) — byte-equivalent at stock config.
   simple_task: 7200.0
@@ -557,6 +557,10 @@ config_key_census:
 #                    idle_only_secs keeps its name as this gate's age floor.
 #   - park_blocked — the task's live park has a module held by another task
 #                    for park_blocked_age_secs.  Takes precedence; never pins.
+#   - heal_blocked_by_merge_waiter — a main-health fix's live park waits on a
+#                    task whose merge request waits in a halted merge lane, for
+#                    heal_blocked_by_merge_waiter_age_secs (default 0: at once;
+#                    task 12013).  Precedes park_blocked; never pins.
 # The age is measured from a DURABLE anchor stamped at first dispatch
 # candidacy (data/orchestrator/scheduler_eligibility.db).  It survives
 # restarts and transient candidacy gaps, so a restart no longer stamps the
@@ -600,6 +604,7 @@ starvation_watchdog:
   idle_secs: 259200.0
   idle_only_secs: 259200.0
   park_blocked_age_secs: 14400.0
+  heal_blocked_by_merge_waiter_age_secs: 0.0
   auto_pin_max_concurrent: 3
   auto_pin_ttl_secs: 86400.0
 
@@ -950,8 +955,8 @@ backfill_max_park_age_secs: 3600.0
 # then the supervisor restarts it immediately (clean → no backoff).
 # Unclean exits (crash or timeout-kill) use exponential backoff.
 # When ≥watcher_max_crashloop_restarts unclean exits occur within
-# watcher_crashloop_window_secs the supervisor calls pause_scheduler
-# with reason='watcher_crashloop' and stops.
+# watcher_crashloop_window_secs (reason 'watcher_crashloop') the supervisor
+# stops and files the watcher_supervisor_down L2; dispatch continues (task 6473).
 #
 # watcher_supervisor_enabled: set false to disable entirely (default true).
 # watcher_subprocess_restart_backoff_secs: base backoff (s) on first unclean
@@ -973,13 +978,11 @@ backfill_max_park_age_secs: 3600.0
 #
 # Invocation knobs (per rotation):
 # watcher_model: LLM backend model (default 'sonnet', task 2629). The
-#   top-level rotation is cheap mechanical triage/orchestration; hard or
-#   investigation-class items are delegated to an opus subagent via the Task
-#   tool instead of running the whole rotation on opus (see SKILL.md).
+#   top-level rotation is cheap mechanical triage/orchestration; a hard or
+#   investigation-class item it cannot confirm is promoted to L2 with what it
+#   has (see SKILL.md).
 # watcher_rotation_budget_usd: per-rotation budget ($); retained at its
-#   opus-era sizing — sonnet/high is ~5x cheaper, so the ceiling now doubles
-#   as headroom for opus subagents spawned within a rotation. Must be sized
-#   for a full rotation — invoke_agent default $5 would exhaust within
+#   opus-era sizing. Must be sized for a full rotation — invoke_agent default $5 would exhaust within
 #   minutes of a 4h rotation and falsely trip the crashloop guard (default 40.0).
 # watcher_max_turns: max agent turns per rotation (default 400).
 # watcher_effort: effort level for the agent (default 'high').
@@ -992,11 +995,18 @@ watcher_max_crashloop_restarts: 5
 watcher_crashloop_window_secs: 600
 watcher_empty_queue_poll_secs: 60.0
 # Cost-runaway guard: a clean rotation shorter than watcher_misconfigured_min_rotation_secs
-# seconds is classified as degenerate (empty queue, SKILL.md drift, misconfigured env).
-# After watcher_max_misconfigured_clean_exits such exits within watcher_crashloop_window_secs,
-# the supervisor trips pause_scheduler('watcher_misconfigured') and stops.
+# seconds is classified as degenerate (empty queue, SKILL.md drift, misconfigured env),
+# unless the supervisor honours its exit_reason=drained: that takes its own
+# arm, feeds no guard, and has its own rate alarm below (task 4000).
+# After watcher_max_misconfigured_clean_exits such exits within watcher_crashloop_window_secs
+# (reason 'watcher_misconfigured'), the supervisor stops and files the
+# watcher_supervisor_down L2; dispatch continues.
 watcher_misconfigured_min_rotation_secs: 120
 watcher_max_misconfigured_clean_exits: 5
+# Drained-exit rate alarm: this many honoured drained exits within the window files
+# a watcher_drained_exit_storm born-at-L2.  Never a trip; the supervisor keeps running.
+watcher_drained_exit_alarm_threshold: 20
+watcher_drained_exit_alarm_window_secs: 3600
 watcher_model: sonnet
 watcher_rotation_budget_usd: 40.0
 watcher_max_turns: 400
@@ -1005,24 +1015,29 @@ watcher_backend: claude
 
 # Daily cost ceilings (AFK hardening, task 1323)
 #
-# Two trailing-24h cost sums from the invocations table that trip the
-# scheduler-pause mechanism when exceeded.  Both checks run every
-# Harness.run() loop tick, immediately before scheduler.acquire_next().
-# Resume is human-driven (same as park-and-stop — no auto-resume).
+# Two trailing-24h cost sums from the invocations table.
 #
 # watcher_daily_cost_ceiling_usd: ceiling for escalation-watcher invocations
-#   only (role LIKE '%watcher%').  This is the early-warning trip — runaway
-#   watcher dispatch is the most likely cost source during AFK windows.
-#   Trip reason: cost_ceiling_watcher_exceeded (default 150.0).
+#   only (role LIKE '%watcher%').  Caps a runaway watcher: on breach the
+#   watcher supervisor launches no rotation and files the
+#   watcher_supervisor_down L2 (reason cost_ceiling_watcher_exceeded); it
+#   never pauses dispatch, and rotations resume by themselves once the spend
+#   falls under the ceiling (task 14413, Leo ruling on gate 14412).  Checked
+#   every supervisor poll and read live: hot-reloadable (green tier), so
+#   raising it and reloading resumes rotations at the next poll.  Default
+#   500.0: ~34x the worst 60-day trailing-24h watcher spend measured on
+#   2026-12-19 ($14.74) and ~8.7x the all-time worst ($57.63).
 #
 # orch_daily_cost_ceiling_usd: ceiling for ALL orchestrator invocations
-#   (entire invocations table, trailing 24h).  Final safety net.
-#   Trip reason: cost_ceiling_orch_exceeded (default 10000.0).
+#   (entire invocations table, trailing 24h).  Final safety net, checked
+#   every Harness.run() loop tick before scheduler.acquire_next(): on breach
+#   it pauses the scheduler (reason cost_ceiling_orch_exceeded), and resume
+#   is human-driven.  Restart-tier.  Default 10000.0.
 #
 # Disable a ceiling by setting it to a very high value.  The orch-wide
 # default is effectively off: it stays as an opt-in tripwire (task 8262;
 # ruling in plans/cross-project-weights-study-2026-11-12/rulings.md).
-watcher_daily_cost_ceiling_usd: 150.0
+watcher_daily_cost_ceiling_usd: 500.0
 orch_daily_cost_ceiling_usd: 10000.0
 
 # Merge-queue train coalescing (tasks 1717-1722)
@@ -1092,6 +1107,11 @@ merge_verify_breadth: full
 #   600 s (10 min) is the default — calibrated to close the 1.5-day-silent
 #   incident that motivated this task.
 #
+# verify_host_low_disk_escalate_after_secs: file one verify_host_low_disk L1
+#   once a host benched below its disk floor (the roster's min_free_disk_gib)
+#   has stayed below it this long, evaluated on the reprobe cadence; resolved
+#   when the host is readmitted.  0 = never alarm (task 7038).
+#
 # verify_host_reprobe_interval_s: the _reprobe_loop checks quarantined remote
 #   hosts for reachability (ssh BatchMode health probe) every this many
 #   seconds.  On recovery the host is immediately cleared back into the live
@@ -1111,6 +1131,7 @@ merge_verify_breadth: full
 #   guard — set that cadence deliberately before flipping this knob.
 verify_host_unreachable_escalate_after_n: 3
 verify_host_unreachable_escalate_after_secs: 600.0
+verify_host_low_disk_escalate_after_secs: 1800.0
 verify_host_policy: prefer_local
 verify_host_reprobe_interval_s: 120.0
 

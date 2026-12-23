@@ -16,7 +16,7 @@ and must be stated once (INV-5).  ``TestGateClosureRidesTheBoundaryNote`` pins
 that composition and the negative that motivated it.
 
 ``TestReconStageEscalationServerIdentity`` pins the second wiring fact the
-guidance depends on: the ``escalation`` MCP server a recon stage holds is backed
+guidance depends on: the escalation MCP server Stage 2 holds is backed
 by the RECONCILIATION queue, not the orchestrator's, so no ``mcp__escalation__*``
 result available to a stage can establish that a gate record was never written.
 
@@ -49,7 +49,7 @@ from fused_memory.reconciliation.prompts.stage2 import (
     build_stage2_system_prompt,
 )
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -60,11 +60,11 @@ pytestmark = [pytest.mark.whole_tree_guard]
 _ORCHESTRATOR_CONFIG_FILENAME = 'dark-factory-orchestrator.yaml'
 
 
-def _make_consolidator(recon_report_port: int = 8003) -> MemoryConsolidator:
-    """Build a MemoryConsolidator with mocked deps for _build_mcp_config tests.
+def _make_task_knowledge_sync(recon_report_port: int = 8003) -> TaskKnowledgeSync:
+    """Build a TaskKnowledgeSync, the one stage connecting the escalation server, with mocked deps.
 
     Replicates the ~12-line constructor from
-    tests/reconciliation/test_base_stage_cutover.py:56-76 rather than importing
+    tests/reconciliation/test_base_stage_cutover.py rather than importing
     that module's private helper across test modules.
     """
     config = ReconciliationConfig()
@@ -74,7 +74,7 @@ def _make_consolidator(recon_report_port: int = 8003) -> MemoryConsolidator:
     memory_mock.get_status = AsyncMock(return_value={})
 
     return build_stage(
-        MemoryConsolidator,
+        TaskKnowledgeSync,
         memory_service=memory_mock,
         taskmaster=AsyncMock(),
         journal=AsyncMock(),
@@ -251,7 +251,7 @@ class TestReconStageEscalationServerIdentity:
 
     def test_stage_escalation_server_is_the_reconciliation_queue(self):
         """_build_mcp_config wires `escalation` to the recon escalation URL only."""
-        stage = _make_consolidator()
+        stage = _make_task_knowledge_sync()
         cfg = ReconciliationConfig()
 
         # Exactly how harness._start_escalation_server builds it (harness.py:2034).

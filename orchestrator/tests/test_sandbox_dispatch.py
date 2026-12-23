@@ -25,6 +25,8 @@ from orchestrator.agents.sandbox_dispatch import Backend
 from orchestrator.build_canon import session_bind_prefix
 from orchestrator.config import SandboxConfig
 
+pytestmark = pytest.mark.security_invariant
+
 
 @pytest.fixture(autouse=True)
 def _restore_backend():

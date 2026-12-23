@@ -33,14 +33,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import fixed_prompt
-from shared.cli_invoke import (
-    TranscriptWatch,
-    count_transcript_turns,
-    is_timed_out_with_progress,
-    is_zero_output_timeout,
-    run_cli_subprocess,
-)
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import is_timed_out_with_progress, is_zero_output_timeout
 from shared.config_dir import TaskConfigDir
+from shared.transcript import count_transcript_turns
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
@@ -232,8 +228,8 @@ def _stub_iteration_helpers(wf: TaskWorkflow, invoke_result: AgentResult) -> Asy
             'steps': [{'id': 'step-1', 'status': 'pending'}],
         },
     )
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))  # type: ignore[method-assign]
-    wf.artifacts.append_iteration_log = MagicMock()  # type: ignore[method-assign]
+    assert wf.artifacts is not None
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.stamp_plan_provenance = MagicMock()  # type: ignore[method-assign]
 
     mock_invoke = AsyncMock(return_value=invoke_result)

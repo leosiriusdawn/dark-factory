@@ -52,6 +52,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from shared.mcp_envelope import error_envelope
+
 from fused_memory.memory_metadata import (
     EXPERIMENTAL_KEY_PREFIX,
     SUPERSEDED_BY_METADATA_KEY,
@@ -200,7 +202,7 @@ async def patch_memory_metadata(
         # `Exception`, not `BaseException`: a process going away
         # (CancelledError/KeyboardInterrupt/SystemExit) must never be
         # recorded as a per-id disposition.
-        return {'error': str(exc), 'error_type': type(exc).__name__}
+        return error_envelope(exc)
     if isinstance(outcome, dict) and outcome.get('error_type'):
         return {
             'error': outcome.get('error'),

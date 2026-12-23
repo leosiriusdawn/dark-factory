@@ -11,8 +11,7 @@ import pytest
 from _orch_helpers import pydantic_spec
 from _plan_model_helpers import read_model
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
-from shared.cli_invoke import AgentResult
-from shared.cli_result import CliSubtype
+from shared.cli_result import AgentResult, CliSubtype
 from shared.execution_path import ExecutionPath
 from shared.task_text_fingerprint import task_text_fingerprint
 

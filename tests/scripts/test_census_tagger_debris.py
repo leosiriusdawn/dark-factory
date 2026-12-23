@@ -36,17 +36,15 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from _task_db_scan import (
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-)
-from audit_wiped_metadata_files import (
-    _EVENT_PLAN_SOURCES,
-    CONFIRMED_NULL_SHA_DONE_PATH,
-    EVENT_LOG_UNREAD,
+from _plan_scope import (
+    EVENT_PLAN_SOURCES,
     FIDELITY_FILE_LEVEL,
     FIDELITY_LOCK_LEVEL,
+)
+from _task_db_scan import AuditExit
+from audit_wiped_metadata_files import (
+    CONFIRMED_NULL_SHA_DONE_PATH,
+    EVENT_LOG_UNREAD,
     NO_MERGE_EVENT,
 )
 from census_tagger_debris import (
@@ -80,6 +78,7 @@ from census_tagger_debris import (
     write_artifacts,
 )
 from shared.project_id import project_id_for_root
+from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 from tasks_db_schema import columns_outside, introspect, introspect_ddl
@@ -161,9 +160,18 @@ def test_classification_vocabulary_constants_have_exact_string_values():
 
 @pytest.mark.parametrize("status", ["done", "cancelled"])
 def test_terminal_statuses_classify_terminal(status):
-    """(b) The terminal axis is the repair's own allowlist, not a re-spelling."""
+    """(b) The terminal axis is shared.task_statuses.TERMINAL, not a re-spelling."""
     result = classify_record(_STAMP, status, [], metadata_files=())
     assert result.status_class == STATUS_TERMINAL
+
+
+@pytest.mark.parametrize("status", list(TaskStatus), ids=str)
+def test_every_shared_status_classifies_by_the_shared_terminal_partition(status):
+    """(b) Over the WHOLE shared vocabulary, not a hand-picked list: a status is
+    terminal here exactly when shared.task_statuses.TERMINAL says it is."""
+    result = classify_record(_STAMP, str(status), [], metadata_files=())
+    expected = STATUS_TERMINAL if status in TERMINAL else STATUS_NON_TERMINAL
+    assert result.status_class == expected
 
 
 @pytest.mark.parametrize(
@@ -819,7 +827,7 @@ def test_load_stamped_records_returns_only_rows_carrying_the_stamp(tmp_path):
 def test_load_stamped_records_skips_unusable_rows_without_raising(tmp_path, label, metadata):
     """One corrupt row must never abort a 12,000-row sweep. Each of these is
     reported as "not stamped" rather than as a crash — the same defensive
-    posture audit_wiped_metadata_files._decode_files takes."""
+    posture _plan_scope.decode_files takes."""
     db_path = _make_tasks_db(tmp_path, [{"id": 1, "metadata": metadata}])
 
     assert load_stamped_records(str(db_path)) == {}, label
@@ -857,7 +865,7 @@ def test_load_stamped_records_carries_the_records_current_scope(tmp_path):
 def test_stamped_record_scope_degrades_to_empty_never_raises(tmp_path, label, files):
     """A stamped record whose ``files`` is empty or wrong-typed still appears —
     it is exactly the population under census. Coercion goes through the
-    audit's own ``_coerce_file_list`` so all three scripts agree byte-for-byte
+    shared ``_plan_scope.coerce_file_list`` so all three scripts agree byte-for-byte
     about what "this record's current scope" means."""
     metadata = {"files_tagged_at": _STAMP}
     if files is not None:
@@ -908,25 +916,26 @@ def test_the_censuss_own_opener_cannot_write(tmp_path):
 # record and never selects ``timestamp``, and every census classification is a
 # comparison against that timestamp. The LENS DEFINITION — which event types
 # carry a scope, under which payload key, at what fidelity — nonetheless stays
-# single-sourced in the audit; only the query differs. The first test below is
-# what holds that line.
+# single-sourced in _plan_scope.EVENT_PLAN_SOURCES (the table the audit also
+# reads); only the query differs. The first test below is what holds that line.
 # ---------------------------------------------------------------------------
 
 
-def test_scope_event_sources_are_derived_from_the_audits_table_not_re_spelled():
+def test_scope_event_sources_are_derived_from_the_plan_scope_table_not_re_spelled():
     """INV-5: the census must expose no SECOND COPY of the event lens.
 
     Checked by OBJECT IDENTITY on each shared entry, not by equality: a
     re-spelled ``("plan_files", "phase_skipped_event", FIDELITY_FILE_LEVEL)``
     literal in this module would build a distinct tuple at import time and fail
     here, while a table derived from the imported one shares the very objects.
-    So a future edit to the audit's lens is inherited automatically, and a
-    contributor who copies the two entries instead fails CI.
+    So a future edit to ``_plan_scope.EVENT_PLAN_SOURCES``, the lens the audit
+    also reads, is inherited automatically, and a contributor who copies the
+    two entries instead fails CI.
     """
-    for event_type, entry in _EVENT_PLAN_SOURCES.items():
+    for event_type, entry in EVENT_PLAN_SOURCES.items():
         assert SCOPE_EVENT_SOURCES[event_type] is entry, event_type
 
-    assert set(SCOPE_EVENT_SOURCES) == set(_EVENT_PLAN_SOURCES) | {"lock_acquired"}
+    assert set(SCOPE_EVENT_SOURCES) == set(EVENT_PLAN_SOURCES) | {"lock_acquired"}
 
 
 def test_set_to_plan_and_phase_skipped_carry_their_audit_fidelities(tmp_path):
@@ -1787,7 +1796,8 @@ def test_default_output_paths_are_the_tasks_user_observable_signal():
 #
 # Driven by SUBPROCESS, never `python -m`: a directly-executed script places
 # its own directory at sys.path[0], which is the only reason the child resolves
-# `import audit_wiped_metadata_files` and `import _task_db_scan`. That is the
+# `import audit_wiped_metadata_files`, `import _plan_scope` and
+# `import _task_db_scan`. That is the
 # flat-sibling import contract in the "IMPORT-RESOLUTION CONTRACT" section of
 # scripts/_task_db_scan.py's module docstring, and `python -m` would break every
 # test below at once.
@@ -2028,9 +2038,9 @@ def test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder():
     agreeing is exactly what has to be frozen. Renumbering deliberately is
     allowed; it must edit this test rather than drift past it unnoticed.
     """
-    assert EXIT_OK == AUDIT_EXIT_OK
-    assert EXIT_NO_ROOT == AUDIT_EXIT_NO_ROOT
-    assert EXIT_NOTHING_SCANNED == AUDIT_EXIT_NOTHING_AUDITED
+    assert int(AuditExit.OK) == EXIT_OK
+    assert int(AuditExit.NO_ROOT) == EXIT_NO_ROOT
+    assert int(AuditExit.NOTHING_AUDITED) == EXIT_NOTHING_SCANNED
     assert EXIT_STALE == 1
 
 

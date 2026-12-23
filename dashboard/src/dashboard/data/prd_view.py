@@ -30,6 +30,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from shared.capability_manifest import CapabilityManifestDoc, ManifestTask
+from shared.gate_declaration import gate_declaration
 from shared.process_identity import Liveness
 from shared.task_deferral import (
     CALLER_KINDS,
@@ -338,11 +339,6 @@ _LISTED_IDS_CAP = 5
 V = TypeVar('V')
 
 
-def is_human_gate(metadata: Mapping[str, Any]) -> bool:
-    """A deterministic task that always escalates: it waits on a human, never a dispatch."""
-    return metadata.get('task_kind') == 'deterministic' and metadata.get('always_escalates') is True
-
-
 def is_ready(
     task_id: int,
     row: Mapping[str, Any] | None,
@@ -364,7 +360,7 @@ def is_ready(
     return (
         _dependencies_met(row, status_map)
         and milestone_status(metadata, now) not in _UNDISPATCHABLE_MILESTONES
-        and not is_human_gate(metadata)
+        and not gate_declaration(metadata).is_human_gate
     )
 
 
@@ -1324,7 +1320,7 @@ def _ruling_refs(open_members: Sequence[_Member], context: _RowContext) -> tuple
 def _actionable_gate(member: _Member, context: _RowContext) -> bool:
     """A human gate that can be ruled on now: no milestone to wait for, blocked or deps met."""
     metadata = _metadata_of(member.row)
-    if member.row is None or not is_human_gate(metadata):
+    if member.row is None or not gate_declaration(metadata).is_human_gate:
         return False
     if milestone_status(metadata, context.now) in _UNDISPATCHABLE_MILESTONES:
         return False

@@ -8,9 +8,9 @@ in-suite live reify guards it replaces are retired (task 11623).  Operations:
 
 WHY THIS IS A SCRIPT AND NOT A TEST.  The lock-charter predicate is mirrored
 across two repositories: reify's ``scripts/lock-charter-guard.sh`` (the α copy,
-bash) and dark-factory's ``shared.locking`` / ``fused_memory.middleware.
-lock_charter_guard`` (the γ copies, Python).  Keeping them in agreement is real
-and necessary work.  Doing it from INSIDE dark-factory's pytest suite is what
+bash) and dark-factory's ``shared.locking`` (the γ copy, Python, which
+``fused_memory.middleware.lock_charter_guard`` reads).  Keeping them in
+agreement is real and necessary work.  Doing it from INSIDE dark-factory's pytest suite is what
 caused the 2026-07-29 incident:
 
   * reify widened its allowlist 36 -> 58 extensions in a single commit;
@@ -40,15 +40,12 @@ because a scheduled reconciliation job whose sibling checkout has silently gone
 missing is the case where a green is most dangerous: it reads as "the mirrors
 agree" forever, while nothing is being compared.
 
-WHERE THE γ VECTOR COMES FROM, and why it is not the obvious import.  The
-vectors are read from ``shared.locking``, NOT from
-``fused_memory.middleware.lock_charter_guard``.  Both carry the same canonical
-allowlist and ``shared/tests/test_locking.py::TestFileExtensionsDriftGuard``
-pins that copy independently, so the two cannot disagree about what
-dark-factory declares — but only ``shared`` is importable from this script's
-gate lane (``uv run --project shared``; ``shared/pyproject.toml`` declares no
-fused-memory dependency).  Importing the fused-memory copy would make this file
-uncollectable in the lane that lints and type-checks it.
+WHERE THE γ VECTOR COMES FROM.  The vectors are read from ``shared.locking``,
+their one Python home: ``fused_memory.middleware.lock_charter_guard``
+holds no copy of them (task 9204).  Only ``shared`` is importable from
+this script's gate lane (``uv run --project shared``; ``shared/pyproject.toml``
+declares no fused-memory dependency), so importing them through fused-memory
+would make this file uncollectable in the lane that lints and type-checks it.
 
 NOTHING AT MODULE SCOPE RESOLVES A REAL CHECKOUT.  Reify discovery happens
 inside `resolve`, per call.  Module-level resolution is what made the retired
@@ -69,6 +66,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import _checkout as _checkout
 import shared.reify_checkout as reify_checkout
 from shared.locking import EXTENSIONLESS_FILENAMES, FILE_EXTENSIONS, is_file_path
 

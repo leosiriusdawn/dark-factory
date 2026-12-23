@@ -47,10 +47,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
+from _codex_login_fixture import exported_codex_home
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.roles import RoleName
 
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.roles import (
@@ -180,7 +182,7 @@ class TestInvokeResolvesSimpleTaskBySubmodelField:
     """
 
     async def test_simple_task_resolves_own_submodel_fields(
-        self, git_repo, git_ops, task_assignment,
+        self, git_repo, git_ops, task_assignment, tmp_path, monkeypatch,
     ):
         config = OrchestratorConfig(
             **_base_config_kwargs(git_repo),
@@ -191,6 +193,7 @@ class TestInvokeResolvesSimpleTaskBySubmodelField:
             timeouts=TimeoutsConfig(simple_task=123.0),
             backends=BackendsConfig(simple_task='codex'),
         )
+        exported_codex_home(tmp_path, monkeypatch)
 
         call_kwargs, _workflow = await _invoke_probe(
             SIMPLE_TASK, config, git_ops, task_assignment,
@@ -278,6 +281,41 @@ class TestInvokeForwardsServerErrorStartupGrace:
         )
 
         assert call_kwargs.get('server_error_startup_grace_secs') == 654.0, call_kwargs
+
+
+@pytest.mark.asyncio
+class TestInvokeBlockerSeverityCheckerTimeout:
+    """The ``BLOCKER_SEVERITY_CHECKER`` role (task 12182) resolves its per-role
+    ceiling from its own ``timeouts.blocker_severity_checker`` field rather
+    than inheriting the ``invocation_timeout`` fallback.
+    """
+
+    async def test_checker_resolves_own_timeouts_field(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo),
+            timeouts=TimeoutsConfig(blocker_severity_checker=432.0),
+        )
+
+        call_kwargs, _workflow = await _invoke_probe(
+            BLOCKER_SEVERITY_CHECKER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('timeout_seconds') == 432.0
+
+    @pytest.mark.usefixtures('code_default_config')
+    async def test_stock_config_bounds_checker_at_shipped_ceiling(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(**_base_config_kwargs(git_repo))
+
+        call_kwargs, _workflow = await _invoke_probe(
+            BLOCKER_SEVERITY_CHECKER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('timeout_seconds') == 1200.0
+        assert TimeoutsConfig().blocker_severity_checker == 1200.0
 
 
 @pytest.mark.asyncio
@@ -420,6 +458,7 @@ _OUT_OF_BAND_ROLE_NAMES = frozenset({'steward', 'deep_reviewer'})
 _INVOKE_DISPATCHED_ROLES = [
     *(role for name, role in ROLES.items() if name not in _OUT_OF_BAND_ROLE_NAMES),
     RESETTLED_ADJUDICATOR,
+    BLOCKER_SEVERITY_CHECKER,
 ]
 
 

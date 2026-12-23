@@ -20,17 +20,17 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.escalation_layout import archive_dir_for_date
 from shared.task_tags import DEFAULT_TAG
+from shared.testing_fake_clock import FakeClock
 
 import dashboard.data.escalation_corpus as escalation_corpus
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum, validate_datum
 from dashboard.data.escalation_corpus import (
     CORPUS_FRESHNESS_BOUND_SECONDS,
-    CORPUS_TTL_SECONDS,
     HUMAN_LEVEL,
     EscalationCorpus,
     EscalationView,
@@ -50,6 +50,22 @@ from dashboard.data.escalation_corpus import (
     views_over,
     walk_corpus,
 )
+from dashboard.data.ttl_cache import (
+    ESCALATION_CORPUS_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    install_caches,
+)
+
+_CORPUS_TTL = 60.0
+"""The corpus walk's TTL in the policies these tests install on their fake clock."""
+
+
+def _corpus_on(clock: FakeClock, ttl: float = _CORPUS_TTL) -> None:
+    """Install a registry whose corpus cache and analytics memo are *ttl* long on *clock*."""
+    policy = CachePolicy(ttl_seconds=ttl, clock=clock)
+    install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
+
 
 NOW = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
 """The one injected instant every corpus datum here is stamped against."""
@@ -540,7 +556,7 @@ class TestAcquireCorpus:
         assert corpus_datum.as_of == NOW
         assert corpus_datum.state is DatumState.FRESH
         assert corpus_datum.reason is None
-        assert corpus_datum.freshness_bound_seconds == 2 * CORPUS_TTL_SECONDS
+        assert corpus_datum.freshness_bound_seconds == 2 * ESCALATION_CORPUS_POLICY.ttl_seconds
         validate_datum(corpus_datum, NOW)
 
     async def test_a_partial_walk_is_a_lower_bound_naming_the_queue(self, tmp_path):
@@ -567,16 +583,17 @@ class TestAcquireCorpus:
         assert _counts(second, queue) == (2, 5)
 
     async def test_a_record_written_before_the_ttl_expires_is_seen_after(
-        self, tmp_path, monkeypatch,
+        self, tmp_path, fake_clock,
     ):
         queue_dir = tmp_path / 'escalations'
         _sketch_10(queue_dir)
         queue = _queue(queue_dir)
         later = NOW + timedelta(seconds=1)
+        _corpus_on(fake_clock)
 
         await acquire_corpus((queue,), now=NOW)
         _write(queue_dir, _record('esc-1-7'))
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+        fake_clock.advance(_CORPUS_TTL)
         refreshed = await acquire_corpus((queue,), now=later)
 
         assert refreshed.as_of == later
@@ -609,13 +626,12 @@ class TestAcquireCorpus:
         assert _corpus(second).scan(missing.id).reached is False
 
     @pytest.mark.parametrize('ttl_seconds', [0.001, 3600.0])
-    async def test_sketch_10_counts_do_not_depend_on_the_ttl(
-        self, tmp_path, monkeypatch, ttl_seconds,
-    ):
+    async def test_sketch_10_counts_do_not_depend_on_the_ttl(self, tmp_path, ttl_seconds):
         queue_dir = tmp_path / 'escalations'
         _sketch_10(queue_dir)
         queue = _queue(queue_dir)
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', ttl_seconds)
+        policy = CachePolicy(ttl_seconds=ttl_seconds)
+        install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
 
         corpus_datum = await acquire_corpus((queue,), now=NOW)
 
@@ -632,6 +648,26 @@ class TestAcquireCorpus:
         )
 
         assert first is second
+
+    async def test_the_corpus_is_walked_once_per_installed_ttl(
+        self, tmp_path, monkeypatch, fake_clock,
+    ):
+        queue_dir = tmp_path / 'escalations'
+        _sketch_10(queue_dir)
+        queue = _queue(queue_dir)
+        walk = _CountedWalk()
+        monkeypatch.setattr(escalation_corpus, 'walk_corpus', walk)
+        ttl = 7.0
+        _corpus_on(fake_clock, ttl)
+
+        await acquire_corpus((queue,), now=NOW)
+        fake_clock.advance(ttl - 1)
+        await acquire_corpus((queue,), now=NOW)
+        assert walk.calls == 1, 'inside the installed TTL the walk must be served from cache'
+
+        fake_clock.advance(1)
+        await acquire_corpus((queue,), now=NOW + timedelta(seconds=ttl))
+        assert walk.calls == 2, "past the installed TTL, on its own clock, the queues are walked again"
 
 
 class _CountedWalk:
@@ -677,11 +713,12 @@ class TestServeCorpus:
         assert served.freshness_bound_seconds == CORPUS_FRESHNESS_BOUND_SECONDS
 
     async def test_a_walk_that_raises_after_a_good_one_serves_the_last_good_walk(
-        self, queue, monkeypatch,
+        self, queue, monkeypatch, fake_clock,
     ):
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+        _corpus_on(fake_clock)
         good = await serve_corpus((queue,), now=NOW, wait_seconds=None)
         monkeypatch.setattr(escalation_corpus, 'walk_corpus', _unreadable_walk())
+        fake_clock.advance(_CORPUS_TTL)
 
         served = await serve_corpus((queue,), now=NOW + timedelta(seconds=1), wait_seconds=None)
 

@@ -44,6 +44,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 
+from escalation.action_effects import RESOLVE_ACTIONS
 from escalation.authority import (
     L2_AUTO_CLOSE_DENY_CATEGORIES,
     L2_AUTO_CLOSE_DENY_ROLES,
@@ -163,13 +164,8 @@ _MILESTONE_CATEGORIES: frozenset[str] = frozenset({
 #: report also needs the observed side to be present, and counts both absences
 #: in the same ``not_comparable`` bucket.
 #:
-#: Must equal ``REVERSIBLE_ACTIONS & set(escalation.server.RESOLVE_ACTIONS)``,
-#: and is pinned in lockstep by a cross-module TEST import rather than derived
-#: by a production one — importing the MCP server here would invert the layer
-#: direction and pull fastmcp into every reader of the archive. This mirrors the
-#: convention ``escalation/src/escalation/authority.py`` already uses for the
-#: watcher identity string and ``action_effects.py`` for its target statuses.
-COMPARABLE_ACTIONS: frozenset[str] = frozenset({'close_only', 'resume'})
+#: Derived from ``escalation/src/escalation/action_effects.py::RESOLVE_ACTIONS``.
+COMPARABLE_ACTIONS: frozenset[str] = frozenset(str(a) for a in RESOLVE_ACTIONS if a in REVERSIBLE_ACTIONS)
 
 #: The C1 ``resolution_action`` a proposal is scored against when it is not
 #: itself a C1 value but ends in one. A ``done_flip`` marks the task done and
@@ -598,7 +594,7 @@ def agreement_report(
 
     ``self_resolved`` — ``triaged_by is not None and triaged_by ==
     resolved_by`` — is the bucket task 5361 made necessary.
-    ``escalation/src/escalation/classify.py::_HUMAN_RESOLVERS`` contains
+    ``escalation/src/escalation/authority.py::HUMAN_IDENTITIES`` contains
     ``escalation-watcher``, so a watcher that stamps a proposal and then closes
     the record itself under that standing rule would otherwise be read back as
     a human agreeing with itself, inflating the very ``design_concern`` class

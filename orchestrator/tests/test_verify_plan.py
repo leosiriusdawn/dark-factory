@@ -54,6 +54,7 @@ from _verify_config_corpus import (
 
 from orchestrator import verify_plan as verify_plan_module
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.pytest_markers import LocatedPytestConfig, NoPytestConfig
 from orchestrator.verify import (
     _FALLBACK_UV_PROJECT,
     _executed_fallback_plan,
@@ -335,17 +336,18 @@ class TestDerivedPredicates:
 
 
 class TestScopeKind:
-    """ScopeKind is a StrEnum with exactly the four scope outcomes."""
+    """ScopeKind is a StrEnum with exactly the five scope outcomes."""
 
     def test_members_present(self):
         names = {member.name for member in ScopeKind}
-        assert names == {'FULL_SUITE', 'FILE_SCOPED', 'SKIPPED', 'TRIVIAL'}
+        assert names == {'FULL_SUITE', 'FILE_SCOPED', 'SKIPPED', 'TRIVIAL', 'SCHEDULED'}
 
     def test_serialises_to_lowercase_str_value(self):
         assert str(ScopeKind.FULL_SUITE) == 'full_suite'
         assert str(ScopeKind.FILE_SCOPED) == 'file_scoped'
         assert str(ScopeKind.SKIPPED) == 'skipped'
         assert str(ScopeKind.TRIVIAL) == 'trivial'
+        assert str(ScopeKind.SCHEDULED) == 'scheduled'
 
 
 class TestPlannedRun:
@@ -3559,6 +3561,22 @@ class _RecordingTreeReader:
         return self.contents.get(path)
 
 
+#: Commands whose config lookup is refused before any read: one copy, shared by
+#: the path projection's and the structured lookup's tests.
+_REFUSED_CONFIG_COMMANDS = [
+    pytest.param('', id='empty'),
+    pytest.param('cargo test --workspace', id='cargo'),
+    pytest.param('npm test', id='npm'),
+    pytest.param('cd orchestrator && pytest tests/ && cd ../cockpit && pytest tests/', id='raw-chain'),
+    pytest.param('pytest -c x.ini tests/', id='dash-c'),
+    pytest.param('pytest --config-file x.ini tests/', id='config-file'),
+    pytest.param('pytest --config-file=x.ini tests/', id='config-file-attached'),
+    pytest.param('pytest /abs/tests/', id='absolute-target'),
+    pytest.param('pytest ../x/tests/', id='escaping-target'),
+    pytest.param('cd orchestrator && pytest ../../x/', id='escaping-under-cd'),
+]
+
+
 class TestPytestConfigPathForCommand:
     """``pytest_config_path_for_command(cmd, worktree_reader)``.
 
@@ -3634,25 +3652,62 @@ class TestPytestConfigPathForCommand:
         }
         assert self._resolve(f'pytest {target}', contents)[0] == 'pkg/tests/v1.2/pyproject.toml'
 
-    @pytest.mark.parametrize(
-        'command',
-        [
-            pytest.param('', id='empty'),
-            pytest.param('cargo test --workspace', id='cargo'),
-            pytest.param('npm test', id='npm'),
-            pytest.param('cd orchestrator && pytest tests/ && cd ../cockpit && pytest tests/', id='raw-chain'),
-            pytest.param('pytest -c x.ini tests/', id='dash-c'),
-            pytest.param('pytest --config-file x.ini tests/', id='config-file'),
-            pytest.param('pytest --config-file=x.ini tests/', id='config-file-attached'),
-            pytest.param('pytest /abs/tests/', id='absolute-target'),
-            pytest.param('pytest ../x/tests/', id='escaping-target'),
-            pytest.param('cd orchestrator && pytest ../../x/', id='escaping-under-cd'),
-        ],
-    )
+    @pytest.mark.parametrize('command', _REFUSED_CONFIG_COMMANDS)
     def test_refused_commands_resolve_to_none_without_a_read(self, command):
         path, reader = self._resolve(command)
         assert path is None
         assert reader.paths == []
+
+
+class TestPytestConfigLookupForCommand:
+    """``pytest_config_lookup_for_command(cmd, worktree_reader)``: the structured lookup.
+
+    ``pytest_config_path_for_command`` is its path projection (pinned by
+    :class:`TestPytestConfigPathForCommand`); this tells apart the absences the
+    projection's None conflates (task 10240 review fix).
+    """
+
+    @staticmethod
+    def _resolve(command: str, contents: dict[str, str] = _CONFIG_TREE):
+        reader = _RecordingTreeReader(contents)
+        return verify_plan_module.pytest_config_lookup_for_command(parse_config_command(command), reader), reader
+
+    @pytest.mark.parametrize('command', _REFUSED_CONFIG_COMMANDS)
+    def test_refused_commands_are_refused_without_a_read(self, command):
+        lookup, reader = self._resolve(command)
+        assert lookup is NoPytestConfig.REFUSED
+        assert reader.paths == []
+
+    @pytest.mark.parametrize(
+        ('command', 'expected_path'),
+        [
+            pytest.param(
+                'uv run --directory orchestrator pytest tests/ --tb=short -q --timeout=300',
+                'orchestrator/pyproject.toml',
+                id='module-directory',
+            ),
+            pytest.param(
+                'uv run --project orchestrator pytest '
+                'orchestrator/tests/test_x.py::TestA::test_b --tb=short -q',
+                'orchestrator/pyproject.toml',
+                id='scoped-cwd-stripped',
+            ),
+        ],
+    )
+    def test_a_found_config_carries_its_path_and_text(self, command, expected_path):
+        lookup, _ = self._resolve(command)
+        assert lookup == LocatedPytestConfig(path=expected_path, text=_CONFIG_TREE[expected_path])
+
+    def test_no_declaring_config_in_the_tree_is_none_in_tree(self):
+        lookup, _ = self._resolve('pytest tests/', {'pyproject.toml': '[tool.ruff]\n'})
+        assert lookup is NoPytestConfig.NONE_IN_TREE
+
+    def test_a_malformed_governing_pyproject_is_malformed(self):
+        lookup, _ = self._resolve(
+            'uv run --directory orchestrator pytest tests/',
+            {**_CONFIG_TREE, 'orchestrator/pyproject.toml': '[tool.pytest.ini_options\naddopts = '},
+        )
+        assert lookup is NoPytestConfig.MALFORMED
 
 
 class TestGoverningAddopts:

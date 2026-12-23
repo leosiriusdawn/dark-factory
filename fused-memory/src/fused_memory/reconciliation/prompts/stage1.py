@@ -3,7 +3,11 @@
 import json
 
 from fused_memory.content_amend_contract import PARENT_CONTENT_AMEND_REFUSED
-from fused_memory.memory_metadata import render_metadata_vocabulary_guidance
+from fused_memory.memory_metadata import (
+    CHILD_KINDS,
+    PARENT_ID_KEY,
+    render_metadata_vocabulary_guidance,
+)
 from fused_memory.models.reconciliation import FindingSeverity
 from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_KIND,
@@ -53,7 +57,6 @@ from fused_memory.reconciliation.stage1_stall_detector import (
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS,
 )
 from fused_memory.reconciliation.task_filter import ACTIVE_TASK_TREE_HEADER
-from fused_memory.server.grouped_read import CHILD_KINDS, PARENT_ID_KEY
 
 _STAGE1_GATE_STALL_THRESHOLD_HOURS = int(
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS // 3600
@@ -92,7 +95,7 @@ STAGE2_SUMMARY_PRECHECK_HEADING = f'## {STAGE2_SUMMARY_PRECHECK_TITLE}'
 _CHILD_KIND_NAMES = ' or '.join(f'`{kind}`' for kind in sorted(CHILD_KINDS))
 
 #: The Authority-Model carve-out for child memories (task 6193), exported so
-#: tests mirror ``server/grouped_read.py::CHILD_KINDS`` against it.
+#: tests mirror ``memory_metadata.py::CHILD_KINDS`` against it.
 CHILD_MEMORY_AUTHORITY_RULE = (
     f'- A Mem0 memory whose metadata carries `{PARENT_ID_KEY}` with a `kind` of '
     f'{_CHILD_KIND_NAMES} is a CHILD of the memory that `{PARENT_ID_KEY}` names, not a '

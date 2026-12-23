@@ -232,6 +232,38 @@ Six workstreams, each owning the files it touches:
   history (obsolete once α lands), `_task_db_scan`'s task-3817 narrative, and `verify_budget_census`'s
   false "COPIED, not imported" header. Nothing load-bearing is deleted without a home.
 
+### D12 record — why repair_wiped_metadata_files.py stays out of Tier 3 (task 3817)
+
+`scripts/repair_wiped_metadata_files.py`, the WRITE counterpart of
+`scripts/audit_wiped_metadata_files.py`, keeps its own exit ladder (`RepairExit`) and its own
+per-root skip loop inside `main_async` instead of adopting `_task_db_scan.run_audit_cli`. From
+`_task_db_scan` it takes only `discover_project_roots`, `UNREADABLE_STORE_ERRORS` and
+`discover_or_report_no_default_root`. Task 3817 asked whether it should adopt Tier 3, measured
+four blockers in the source, and closed the question (done, merge d3de7eb401). The record moved
+here from `_task_db_scan.py`'s module docstring in task 6762.
+
+1. **Async against sync.** `main_async` is `async` and awaits `repair_project`, while
+   `run_audit_cli` and `sweep_project_roots` are synchronous. Adoption would mean an async twin of
+   the whole tier inside the shared module, growing it to shrink one caller.
+2. **A client bracketing the roots loop.** On `--apply` an MCP client entered through
+   `contextlib.AsyncExitStack` brackets the whole roots loop, and can short-circuit with a fifth
+   code, `RepairExit.SERVER_UNREACHABLE`, between root resolution and the sweep. The only hook in
+   that window, `on_roots`, returns None, so it can neither supply that resource, nor abort with a
+   caller-chosen code, nor tear it down afterwards.
+3. **Exit 1 means something else.** `AuditExit.FINDINGS` means "the read-only sweep found
+   something dirty"; `RepairExit.WRITE_FAILED` means "a write was attempted and REJECTED". The
+   predicate's shape fits; the meaning does not. `scripts/census_tagger_debris.py` hits the same
+   collision from the other direction: it always finds records, so routing through
+   `run_audit_cli` would make its "re-run reproduces the counts (exit 0)" signal unreachable.
+4. **Unconditional output.** `run_audit_cli` prints its rendered report unconditionally, while the
+   repair suppresses it on a non-JSON empty run, and the repair's exit-2/exit-3 stderr lines carry
+   write-flavoured suffixes ("NOTHING was examined" / "examined or written") the tier's do not.
+
+The duplication is watched, not merely tolerated: `RepairExit`'s 0-3 stay in numeric lockstep
+with `AuditExit`, enforced by
+`tests/scripts/test_repair_wiped_metadata_files.py::test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder`.
+Because the write script stays out, `_task_db_scan` remains plumbing for READ-ONLY sweeps.
+
 ### D5 policy rows
 
 The rows live in `scripts/systemd_unit_parity.py::ENV_POLICY`. Each column has one reader. The

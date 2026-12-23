@@ -37,7 +37,7 @@ import pytest
 from polarity_fixture_repo import commit_all, init_git_repo, run_git
 from pydantic import ValidationError
 
-from shared.capability_manifest import MECHANICAL_CHECK_KINDS, DeliveredCheckMeta
+from shared.delivered_check import MECHANICAL_CHECK_KINDS, DeliveredCheckMeta
 from shared.delivered_check_polarity import (
     GATE_REF,
     CheckFinding,
@@ -1222,7 +1222,7 @@ class TestEveryPolarityKindIsLinted:
     2x2 — a new one added to the schema must be wired here, not skipped.
 
     The kind vocabulary is read from
-    :data:`shared.capability_manifest.MECHANICAL_CHECK_KINDS`, its single
+    :data:`shared.delivered_check.MECHANICAL_CHECK_KINDS`, its single
     home; the only kind exempted is one the schema itself forbids an
     ``expect`` on, which the last test measures rather than asserts.
     """

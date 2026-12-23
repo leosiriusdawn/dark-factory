@@ -67,9 +67,9 @@ from typing import Any
 
 import pytest
 import verify_command_invariants as vci
-from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
+from verify_budget_policy import min_budget
 
 from orchestrator import verify_budget, verify_cmd, verify_plan
 
@@ -1836,7 +1836,7 @@ MEASURED_SUITE_WORST_SECS = 1757.7066225456074
 # tests/scripts/test_module_verify_budgets.py — so that a re-measurement over
 # there does not have to be chased into this comment, which is the lockstep
 # duplication that table's own comment exists to refuse. Importing
-# module_budget_family.min_budget imports an EXPRESSION, not a MEASUREMENT: this
+# verify_budget_policy.min_budget imports an EXPRESSION, not a MEASUREMENT: this
 # module's worst-run figure above stays this module's own, and the sibling's
 # stays the sibling's.
 #

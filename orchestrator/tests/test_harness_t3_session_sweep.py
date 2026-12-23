@@ -17,8 +17,10 @@ from pathlib import Path
 import pytest
 from _fake_t3_server import ENVIRONMENT_ID, FakeT3Server, ToolFailure, ToolSuccess
 from _t3_host_isolation import path_without_t3, write_server_runtime
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
-from orchestrator import session_reaper, session_records, spawn_t3_lane
+from orchestrator import spawn_t3_lane
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
 

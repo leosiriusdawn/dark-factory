@@ -21,7 +21,7 @@ import asyncio
 import contextlib
 import functools
 import logging
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -53,6 +53,7 @@ from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
     build_warm_shadow_results,
 )
+from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     ChainPlan,
@@ -70,6 +71,7 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 from orchestrator.merge_pool_facts import with_chain_members
+from orchestrator.merge_test_schedule.record import ScheduledDispatch, ScheduleTree
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import VerifyResult
@@ -194,6 +196,8 @@ class InflightVerifyLane:
     escalation_queue: Callable[[], Any]
     retry_budgets: Callable[[], VerifyRetryBudgets]
     post_merge_verify: Callable[..., Coroutine[Any, Any, MergeOutcome | None]]
+    #: Every in-flight entry's published tree, for the schedule's count of the entries below a tree (task 12427).
+    live_trees: Callable[[], Iterable[TestedTree]] = lambda: ()
 
 
 @dataclass(frozen=True)
@@ -260,6 +264,11 @@ class _VerifyTarget:
     chain_items: int
     chain_build_ms: int | None
     is_warm_path: bool
+
+
+def _narrow_gate_base(item: RealMergeItem) -> str | None:
+    """A docs-lane request in the pipeline rides the full gate (task 14035, docs/narrow-merge-gate.md)."""
+    return None if item.request.lane == 'docs' else item.base_sha
 
 
 def _requeued() -> InflightVerifyResult:
@@ -459,8 +468,20 @@ class InflightVerifyRun:
             merge_base_sha=verify_base.merge_base_sha,
             main_sha=verify_base.main_sha,
             dispatch_facts=self._dispatch_facts,
-            narrow_gate_base=self._item.base_sha,
+            narrow_gate_base=_narrow_gate_base(self._item),
+            schedule_tree=self._schedule_tree(),
         )
+
+    def _schedule_tree(self) -> ScheduleTree | None:
+        """The tree this verify runs, published on its entry before launch, with the live entries below it."""
+        entry = self._slot.entry if self._slot is not None else None
+        tree = entry.tree if entry is not None else None
+        return None if tree is None else ScheduleTree.of(tree, self._lane.live_trees())
+
+    def _schedule_dispatch(self) -> ScheduledDispatch | None:
+        """The schedule's plan of the delivered verdict, for the landing to record as one move."""
+        delivered = self._verdicts.delivered
+        return None if delivered is None else delivered[1].schedule_dispatch
 
     def _capture_result(self, result: VerifyResult, *, warm: bool) -> None:
         """Keep the verify's final whole-tree result; on the warm path it is also the shadow baseline."""
@@ -1029,6 +1050,7 @@ class InflightVerifyRun:
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._item.merge_wt, spec_warm=False,
                 tip_vouch=vouch.verdict, typecheck_coverage=vouch.coverage,
+                schedule_dispatch=self._schedule_dispatch(),
             )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
@@ -1049,7 +1071,7 @@ class InflightVerifyRun:
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._merge_wt,
                 warm_results=self._warm_shadow_results(), spec_warm=self._spec_warm,
-                typecheck_coverage=vouch.coverage,
+                typecheck_coverage=vouch.coverage, schedule_dispatch=self._schedule_dispatch(),
             )
         if out.verify_skipped:
             logger.info(f'Task {task_id}: verify skipped: low disk (merge={merge})')

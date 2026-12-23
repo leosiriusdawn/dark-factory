@@ -4,4 +4,6 @@
 # The contract (flags, window, legs, stdout, exit codes) lives in the module
 # docstring of scripts/merge_deep_canary_predicate.py, which this execs.
 set -euo pipefail
-exec python3 -I "$(dirname "${BASH_SOURCE[0]}")/merge_deep_canary_predicate.py" "$@"
+# -I is -E -P -s, and -P drops scripts/ from sys.path, so `import _checkout`
+# (the binding to shared) could not resolve; -E -s keep the env/user-site isolation.
+exec python3 -E -s "$(dirname "${BASH_SOURCE[0]}")/merge_deep_canary_predicate.py" "$@"

@@ -1,6 +1,7 @@
 """The remediation tail must not wedge the event loop (task 5550).
 
-``ReconciliationHarness._run_remediation_pass`` ends in a tail that does real
+A remediation pass driven through ``ReconciliationHarness.drive`` ends in a
+tail (``ReconciliationHarness._escalate_persistent_findings``) that does real
 blocking I/O: an unbounded scan of the escalation queue + dated archive to build
 ``resolved_fps``, and up to three 10-second ``git`` subprocesses per cited task
 in the live-workflow gate.  Run inline on the loop, that tail stops every other

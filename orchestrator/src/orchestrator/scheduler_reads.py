@@ -12,8 +12,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from shared.mcp_envelope import resolver_failed
+from shared.scheduler_overrides import OverrideRow, OverrideSource
 
-from orchestrator.overrides import OverrideRow, OverrideSource
+from orchestrator.pinned_tier import PinReach
 
 
 @dataclass(frozen=True)
@@ -149,8 +150,11 @@ class OverrideRead:
 
 @dataclass(frozen=True)
 class PriorityRead:
+    """The tick's base tiers (pins ignored), CPM counts, and which tasks a pin reaches."""
+
     effective_priorities: Mapping[str, str]
     transitive_counts: Mapping[str, int]
+    pin_reach: PinReach
 
 
 def is_unpending_watchdog_pin(row: OverrideRow, status: str | None) -> bool:

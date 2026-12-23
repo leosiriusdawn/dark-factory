@@ -74,7 +74,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from fused_memory.models.reconciliation import StageReport
+from fused_memory.models.reconciliation import ReconciliationRun, StageId, StageReport
 from fused_memory.recon_state.journal import (
     CITATION_REPAIRS_KEY,
     REPAIRABLE_RUN_STATUS_VALUES,
@@ -421,18 +421,15 @@ def _journal_error(phase: str, target_run_id: str, exc: BaseException) -> dict[s
 
 
 def _find_finding(
-    run: Any, finding_id: str
-) -> tuple[str, Any, dict[str, Any]] | None:
+    run: ReconciliationRun, finding_id: str
+) -> tuple[StageId, StageReport, dict[str, Any]] | None:
     """Locate ``finding_id`` across EVERY stage's ``items_flagged``.
 
     Cross-stage because the caller knows the finding id, not which stage filed
-    it. Any ``stage_reports`` value that is not a ``StageReport`` — the raw
-    ``_error`` / ``_resume`` entries ``journal.get_run`` deliberately keeps
-    as-is — is inert here rather than a crash.
+    it. The run's error and legacy keys live outside ``run.stage_reports``, so
+    every value scanned here is a stage report.
     """
     for stage_name, report in run.stage_reports.items():
-        if not isinstance(report, StageReport):
-            continue
         finding = flagged_findings_by_id(report.items_flagged).get(finding_id)
         if finding is not None:
             return stage_name, report, finding
@@ -440,7 +437,7 @@ def _find_finding(
 
 
 def _repair_is_persisted(
-    run: Any,
+    run: ReconciliationRun,
     finding_id: str,
     memory_id: str,
     replacement_memory_id: str | None,
@@ -950,7 +947,7 @@ async def repair_memory_citation(
     # column text that same read returned.
     try:
         applied = await journal.compare_and_set_run_stage_reports(
-            target_run_id, run.stage_reports, expected_text=pre_write_text
+            run, expected_text=pre_write_text
         )
     except Exception as exc:
         return _journal_error('write', target_run_id, exc)

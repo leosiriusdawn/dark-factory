@@ -13,7 +13,7 @@ import logging
 import stat
 from typing import cast
 
-from orchestrator import fleet_files
+from shared.session import fleet_files
 
 
 class TestLoadUiConfig:

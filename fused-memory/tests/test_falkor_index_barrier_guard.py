@@ -29,7 +29,8 @@ barrier and this guard fails on the next run, with no edit here required.
 
 Selection criterion (the intersection the task verified by hand):
   1. contains a **string constant** matching ``CREATE INDEX`` /
-     ``createNodeIndex`` — i.e. it creates an index; and
+     ``CREATE FULLTEXT INDEX`` / ``createNodeIndex`` — i.e. it creates an
+     index; and
   2. contains a real **call** to ``select_graph(...)``, or to
      ``_falkor_index_live.scratch_graphs(...)``, which calls ``select_graph`` on
      the module's behalf — i.e. it drives a live FalkorDB graph rather than a
@@ -90,10 +91,11 @@ BARRIER = 'await_index_operational'
 # The pre-extraction private spelling (task 3334) must not come back either.
 LOCAL_FORKS = {BARRIER, f'_{BARRIER}'}
 
-# Criterion (1): the module issues an index-creating statement. Matches both
-# the range form (`CREATE INDEX FOR (n:Entity) ON (n.name)`) and the fulltext
+# Criterion (1): the module issues an index-creating statement. Matches the
+# range form (`CREATE INDEX FOR (n:Entity) ON (n.name)`), the fulltext DDL
+# (`CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name)`) and the fulltext
 # procedure (`CALL db.idx.fulltext.createNodeIndex(...)`).
-_INDEX_CREATION = re.compile(r'CREATE\s+INDEX|createNodeIndex', re.IGNORECASE)
+_INDEX_CREATION = re.compile(r'CREATE\s+(?:FULLTEXT\s+)?INDEX|createNodeIndex', re.IGNORECASE)
 # Criterion (2): the module drives a live FalkorDB graph, directly or through
 # the shared scratch-graph helper. Also the text prefilter — see the module
 # docstring for why that is safe.
@@ -186,6 +188,20 @@ class TestDiscoveryItself:
         )
         assert [p.name for p in _discover_live_index_modules(tmp_path)] == [
             'test_helper_route.py'
+        ]
+
+    def test_a_fulltext_ddl_literal_puts_a_module_in_scope(self, tmp_path):
+        (tmp_path / 'test_fulltext_ddl.py').write_text(
+            'from _falkor_index_live import scratch_graphs\n'
+            '\n'
+            '\n'
+            'async def build():\n'
+            "    async with scratch_graphs('x') as make:\n"
+            "        name, graph = make('y')\n"
+            "        await graph.query('CREATE FULLTEXT INDEX FOR (n:E) ON (n.f)')\n"
+        )
+        assert [p.name for p in _discover_live_index_modules(tmp_path)] == [
+            'test_fulltext_ddl.py'
         ]
 
     def test_a_module_only_mentioning_the_scratch_helper_is_not_discovered(self, tmp_path):

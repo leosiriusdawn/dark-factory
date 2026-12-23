@@ -9,7 +9,8 @@ lacks the needed media types with a 406. ``tools/call`` can be scripted to fail
 in each way a client must not mistake for success (:class:`StubAnswer`), and
 its first *unavailable_tool_calls* requests can be answered 503, as a gateway
 answers while the server behind it restarts. A *tools* handler can answer each
-OK ``tools/call`` by tool name and arguments, so a fake backend is served over
+OK ``tools/call`` by tool name and arguments with a payload of any JSON type,
+a non-object one wrapped as fastmcp wraps it, so a fake backend is served over
 the socket, and ``tools/list`` names the *listed_tools*, none by default.
 :func:`tool_reply_body` is that OK answer's JSON-RPC body, for a
 client-side fault injector whose one good reply cannot come from a socket.
@@ -35,7 +36,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import MappingProxyType, TracebackType
 from typing import Any
 
-__all__ = ['RecordedRequest', 'StubAnswer', 'StubMcpServer', 'ToolHandler', 'tool_reply_body']
+__all__ = [
+    'RecordedRequest',
+    'StubAnswer',
+    'StubMcpServer',
+    'ToolHandler',
+    'tool_reply_body',
+    'wrapped_tool_reply_body',
+]
 
 _ENDPOINT = '/mcp'
 _INVALID_REQUEST = -32600
@@ -94,6 +102,20 @@ def _tool_ok(payload_text: str) -> dict:
     }
 
 
+def _tool_wrapped(value: Any) -> dict:
+    """A tool result as fastmcp serves a value whose return annotation is not a plain object.
+
+    fastmcp wraps it as ``structuredContent {'result': value}`` flagged
+    ``_meta.fastmcp.wrap_result``; an empty list carries no content block.
+    """
+    return {
+        '_meta': {'fastmcp': {'wrap_result': True}},
+        'content': [] if value == [] else [{'type': 'text', 'text': json.dumps(value)}],
+        'structuredContent': {'result': value},
+        'isError': False,
+    }
+
+
 def _tool_error(text: str) -> dict:
     return {'content': [{'type': 'text', 'text': text}], 'isError': True}
 
@@ -103,8 +125,23 @@ def tool_reply_body(payload: Mapping[str, Any], *, request_id: Any = 1) -> dict:
     return _rpc_body(request_id, result=_tool_ok(json.dumps(dict(payload))))
 
 
-ToolHandler = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
-"""``handler(name, arguments)`` answers one ``tools/call`` with its payload."""
+def wrapped_tool_reply_body(value: Any, *, request_id: Any = 1) -> dict:
+    """The JSON-RPC body fastmcp answers an OK ``tools/call`` with when a non-object-annotated tool returns *value*.
+
+    The one writer of the ``wrap_result`` shape in tests: the stub serves it
+    for a handler's non-object answer, and a test needing the body by hand
+    builds it here rather than restating it.
+    """
+    return _rpc_body(request_id, result=_tool_wrapped(value))
+
+
+ToolHandler = Callable[[str, Mapping[str, Any]], object]
+"""``handler(name, arguments)`` answers one ``tools/call`` with its payload, of any JSON type.
+
+A mapping is served as an object payload. Any other value, a list say, is
+served as fastmcp serves a tool whose return annotation is not a plain object:
+``structuredContent {'result': value}`` flagged ``_meta.fastmcp.wrap_result``.
+"""
 
 
 def _accepted_media(accept: str) -> tuple[bool, bool]:
@@ -346,7 +383,9 @@ class StubMcpServer:
         name = params.get('name', '')
         try:
             answer = self._tools(name, params.get('arguments', {}))
-            return _tool_ok(json.dumps(dict(answer)))
+            if isinstance(answer, Mapping):
+                return _tool_ok(json.dumps(dict(answer)))
+            return _tool_wrapped(answer)
         except Exception as exc:
             return _tool_error(f'Error calling tool {name!r}: {type(exc).__name__}: {exc}')
 

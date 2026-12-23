@@ -52,7 +52,14 @@ from orchestrator.agents.steward_digest import (
     render_earlier_attempts,
     render_handled_digest,
 )
-from orchestrator.artifacts import format_issue_section
+from orchestrator.artifacts import (
+    AgentAuthored,
+    DebuggerAttempt,
+    IterationEntry,
+    OrchestratorEntry,
+    StaleBaseReverify,
+    format_issue_section,
+)
 from orchestrator.base_staleness import BaseStaleness
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_rulings import (
@@ -357,11 +364,11 @@ _DELIVERED_CHECK_FIELDS_BY_KIND = {
     'script': ('script', 'args', 'timeout_secs'),
 }
 """Descriptor fields to render per ``kind``, mirroring
-``shared.capability_manifest.DeliveredCheckMeta``'s mutually exclusive
+``shared.delivered_check.DeliveredCheckMeta``'s mutually exclusive
 grep/script slices. Single source for BOTH the recognised-kind bullet and the
 unrecognised-kind fallback (which renders whichever of the union is present),
 so the two paths cannot drift. ``test_briefing.py`` pins the union against the
-live model's ``model_fields``, so a field added to ``_CheckFieldsBase`` and not
+live model's ``model_fields``, so a field added to ``CheckFieldsBase`` and not
 added here fails there rather than vanishing silently from every prompt.
 ``premise`` is the one cross-kind field, rendered by :func:`_delivered_check_premise`.
 """
@@ -380,7 +387,7 @@ def _format_delivered_checks(declared: DeclaredChecks) -> str:
     omit the whole section on the common path (most tasks declare no capability).
 
     One bullet per descriptor, field-labelled so the rendered text names every
-    field of :class:`shared.capability_manifest.DeliveredCheckMeta` — a field
+    field of :class:`shared.delivered_check.DeliveredCheckMeta` — a field
     added to that model must not vanish silently from the prompt, which
     ``test_briefing.py::TestFormatDeliveredChecks`` pins against the live
     schema. Output is capped at ``DELIVERED_CHECK_BULLET_LIMIT`` with a visible
@@ -617,6 +624,16 @@ def _format_verify_attempt(ctx: VerifyAttemptContext) -> str:
             'not work — find a different root cause instead of repeating it.'
         )
     return '# Verify Attempt\n\n' + '\n'.join(lines) + '\n\n'
+
+
+def _judge_iteration_line(entry: OrchestratorEntry) -> str:
+    """One orchestrator iterations.jsonl entry as a completion-judge bullet."""
+    match entry:
+        case DebuggerAttempt(verify_attempt=attempt) | StaleBaseReverify(verify_attempt=attempt):
+            ordinal = f'verify attempt {attempt}'
+        case _:
+            ordinal = f'iter {entry.iteration}'
+    return f'- {ordinal} [{entry.kind}]: {entry.summary}'
 
 
 def _format_scope_drift(report: ScopeDriftReport | None) -> str:
@@ -1668,12 +1685,17 @@ This task holds locks for the following modules:
     async def build_completion_judge_prompt(
         self,
         plan: dict,
-        iteration_log: list[dict],
+        iteration_log: Sequence[IterationEntry],
         diff: str,
         task_id: str | None = None,
         context: str | None = None,
     ) -> str:
-        """Build prompt for the completion judge agent."""
+        """Build prompt for the completion judge agent.
+
+        The judge sees only entries the orchestrator wrote: agents append to
+        iterations.jsonl by hand (task 5726), so ``AgentAuthored`` entries are
+        left out, and the prompt states how many were.
+        """
         scope = _plan_scope(plan, task_id)
         if context is None:
             context = await self._get_memory_context(scope, 'judge', landed_paths=scope.files)
@@ -1684,16 +1706,19 @@ This task holds locks for the following modules:
         if len(diff) > 50000:
             diff = diff[:50000] + '\n\n... [diff truncated] ...'
 
-        # Last 5 iteration log entries (reviewer uses 3; judge benefits from
+        # Last 5 orchestrator entries (reviewer uses 3; judge benefits from
         # seeing more of the arc of work)
         log_section = ''
         if iteration_log:
-            recent = iteration_log[-5:]
-            lines = [
-                f"- iter {e.get('iteration', '?')} [{e.get('agent', '?')}]: "
-                f"{e.get('summary', 'N/A')}"
-                for e in recent
-            ]
+            written = [e for e in iteration_log if not isinstance(e, AgentAuthored)]
+            lines = [_judge_iteration_line(e) for e in written[-5:]]
+            if excluded := len(iteration_log) - len(written):
+                lines.append(
+                    f'{excluded} agent-written iterations.jsonl '
+                    f'{"entry was" if excluded == 1 else "entries were"} excluded: '
+                    'the orchestrator did not write '
+                    f'{"it" if excluded == 1 else "them"}.'
+                )
             log_section = "## Recent Iterations\n\n" + '\n'.join(lines)
 
         # Serialize only the plan fields the judge needs

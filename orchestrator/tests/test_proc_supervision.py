@@ -9,6 +9,7 @@ Shared proc_supervision test scaffolding lives in _proc_supervision_doubles.
 
 from __future__ import annotations
 
+import logging
 import shlex
 from pathlib import Path
 
@@ -24,6 +25,8 @@ from _proc_supervision_doubles import (
     write_env_probe,
 )
 from _proc_supervision_doubles import tmp_queue_dir as tmp_queue_dir
+from _submit_callers import record_submit_callers
+from escalation.filing import EscalationFiler, FilingPolicy
 from escalation.queue import EscalationQueue
 
 pytestmark = pytest.mark.medium
@@ -1101,9 +1104,11 @@ class TestEscalatedReflectsActualFiling:
             summary='Cannot verify own unit before blocking restart',
         )
         # Pre-file a pending escalation for the same task_id+agent_role, as
-        # if an earlier RestartPlan.execute() call already filed it.
-        queue = EscalationQueue(tmp_queue_dir)
-        queue.submit(spec.to_escalation(queue))
+        # if an earlier RestartPlan.execute() call already filed it, through
+        # the same door and draft the plan files.
+        await EscalationFiler(EscalationQueue(tmp_queue_dir)).file(
+            spec.to_draft(), FilingPolicy.none(),
+        )
 
         plan = RestartPlan(
             script=Path('/proj/scripts/deploy.sh'),
@@ -1150,8 +1155,9 @@ class TestEscalatedReflectsActualFiling:
             task_id='task-dedup-2',
             summary='Cross-unit deploy verify failed',
         )
-        queue = EscalationQueue(tmp_queue_dir)
-        queue.submit(spec.to_escalation(queue))
+        await EscalationFiler(EscalationQueue(tmp_queue_dir)).file(
+            spec.to_draft(), FilingPolicy.none(),
+        )
 
         plan = RestartPlan(
             script=Path('/proj/scripts/deploy.sh'),
@@ -1181,6 +1187,144 @@ class TestEscalatedReflectsActualFiling:
             tmp_queue_dir, 'task-dedup-2', agent_role='orchestrator-deterministic',
         )
         assert len(escalations) == 1
+
+
+def _rp1_refuse_plan(spec):
+    """A blocking restart with an unknown own_unit: RP-1 refuses and files *spec*."""
+    from orchestrator.proc_supervision import FreshPidVerify, RestartPlan
+
+    return RestartPlan(
+        script=Path('/proj/scripts/deploy.sh'),
+        args=[],
+        cwd=Path('/proj'),
+        target_unit='some-target.service',
+        own_unit=None,
+        on_failure_escalation=spec,
+        verify=FreshPidVerify(
+            baseline_active_enter_monotonic=1000,
+            baseline_main_pid=42,
+            inspect_timeout_secs=10.0,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+class TestInProcessFilingGoesThroughTheDoor:
+    """PRD boundary row 20: every in-process restart escalation is written by
+    ``escalation.filing``, and the door's severity gate decides its level."""
+
+    async def test_an_rp1_refuse_is_filed_by_the_door_born_at_l2(
+        self, tmp_queue_dir: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from orchestrator.proc_supervision import EscalationSpec, RestartDisposition
+
+        spec = EscalationSpec(
+            queue_dir=str(tmp_queue_dir),
+            task_id='task-door-1',
+            summary='Cannot verify own unit before blocking restart ' + 'x' * 300,
+        )
+        callers = record_submit_callers(monkeypatch)
+
+        outcome = await _rp1_refuse_plan(spec).execute(
+            runner=FakeRunner(), inspector=make_fake_inspector({}),
+        )
+
+        assert outcome.disposition == RestartDisposition.REFUSED
+        assert outcome.escalated is True
+        assert callers == ['escalation.filing']
+        [esc] = read_escalations(tmp_queue_dir, 'task-door-1', status='pending')
+        assert esc.level == 2
+        assert esc.severity == 'critical'
+        assert esc.agent_role == 'orchestrator-deterministic'
+        assert esc.summary == spec.summary[:200]
+
+    async def test_the_verify_fail_override_lands_on_the_filed_record(
+        self, tmp_queue_dir: Path,
+    ) -> None:
+        from orchestrator.proc_supervision import EscalationSpec, RestartDisposition
+
+        spec = EscalationSpec(
+            queue_dir=str(tmp_queue_dir),
+            task_id='task-door-2',
+            summary='spec summary, overridden at execute() time',
+            detail='spec detail, overridden at execute() time',
+        )
+        plan = _build_cross_unit_verify_plan(on_failure_escalation=spec)
+
+        outcome = await plan.execute(
+            runner=FakeRunner(returncode=0),
+            inspector=make_fake_inspector({
+                'MainPID': 0,  # stale sentinel: not a fresh process
+                'ActiveState': 'active',
+                'ActiveEnterTimestampMonotonic': 2000,
+            }),
+        )
+
+        assert outcome.disposition == RestartDisposition.VERIFY_FAILED
+        assert outcome.escalated is True
+        [esc] = read_escalations(tmp_queue_dir, 'task-door-2', status='pending')
+        assert esc.summary == 'Restart verify failed: fused-memory.service'
+        assert esc.detail == outcome.detail
+        assert 'new MainPID=0' in esc.detail
+
+    async def test_a_non_sentinel_role_cannot_file_born_at_l2(
+        self, tmp_queue_dir: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from orchestrator.proc_supervision import EscalationSpec
+
+        spec = EscalationSpec(
+            queue_dir=str(tmp_queue_dir),
+            task_id='task-door-3',
+            summary='an agent-role spec asking for a page',
+            severity='critical',
+            agent_role='implementer',
+        )
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.proc_supervision'):
+            outcome = await _rp1_refuse_plan(spec).execute(
+                runner=FakeRunner(), inspector=make_fake_inspector({}),
+            )
+
+        assert outcome.escalated is True
+        [esc] = read_escalations(tmp_queue_dir, 'task-door-3', status='pending')
+        assert esc.level == 1
+        assert esc.severity == 'blocking'
+        assert esc.summary == 'an agent-role spec asking for a page'
+        assert esc.original_severity == 'critical'
+        filed = [r.getMessage() for r in caplog.records if 'filed L' in r.getMessage()]
+        assert filed == [f'proc_supervision: filed L1 infra_issue escalation {esc.id} for task task-door-3']
+
+    async def test_a_filing_the_door_cannot_confirm_is_not_reported_escalated(
+        self, tmp_queue_dir: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from orchestrator.proc_supervision import EscalationSpec
+
+        spec = EscalationSpec(
+            queue_dir=str(tmp_queue_dir),
+            task_id='task-door-4',
+            summary='a refuse whose record the re-read cannot see',
+        )
+        real_get = EscalationQueue.get
+
+        def blind_get(self, escalation_id):
+            found = real_get(self, escalation_id)
+            if found is not None and found.task_id == 'task-door-4':
+                return None
+            return found
+
+        monkeypatch.setattr(EscalationQueue, 'get', blind_get)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.proc_supervision'):
+            outcome = await _rp1_refuse_plan(spec).execute(
+                runner=FakeRunner(), inspector=make_fake_inspector({}),
+            )
+
+        assert outcome.escalated is False
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            'task-door-4' in m and 'did not confirm a new record' in m and 'Unpersisted' in m
+            for m in warnings
+        )
 
 
 # ---------------------------------------------------------------------------

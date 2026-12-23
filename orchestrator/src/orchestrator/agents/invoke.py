@@ -1,4 +1,6 @@
-"""Multi-backend agent invocation: Claude Code, Codex, Gemini, pi, ZCode and MiMo Code CLIs.
+"""Multi-backend agent invocation: the Claude Code, Codex, Antigravity (agy), pi, ZCode and MiMo Code CLIs.
+
+Backend ``gemini`` drives Google's Gemini models through the Antigravity CLI, ``agy``.
 
 Claude-specific invocation is delegated to ``shared.cli_invoke`` so that
 other subsystems (e.g. fused-memory reconciliation) can reuse it without
@@ -17,6 +19,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from shared.backends import AGENT_CLI_BACKENDS, Backend
 from shared.claude_md_system_prompt import claude_md_dispatch
 from shared.cli_invoke import (
     AgentResult,
@@ -31,12 +34,36 @@ from shared.cli_invoke import (
     require_non_blank_prompt,
     run_cli_subprocess,
 )
+from shared.cli_result import CliSubtype
 from shared.process_cost import ProcessCostBasis
 from shared.secret_env import agent_subprocess_env
 from shared.sysprompt_digest import sysprompt_sha
+from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
 from orchestrator.agents.agent_run_home import require_operator_home
+from orchestrator.agents.agy_backend import (
+    AGY_SHUTDOWN_GRACE_SECS,
+    USAGE_READ_TIMEOUT_SECS,
+    agy_agent_result,
+    agy_argv,
+    agy_run_home,
+    agy_signin,
+    agy_spawn_env,
+    agy_stdin,
+    agy_usage_argv,
+    parse_agy_usage,
+    read_agy_run,
+    refuse_workspace_mcp,
+)
+from orchestrator.agents.codex_login import (
+    CodexAuth,
+    chatgpt_login_present,
+    codex_child_credentials,
+    codex_home,
+)
+from orchestrator.agents.codex_sandbox_env import codex_sandbox_env
 from orchestrator.agents.mimo_backend import (
+    SESSION_READ_TIMEOUT_SECS,
     MimoEndpoint,
     mimo_config_document,
     mimo_permission_rules,
@@ -50,7 +77,7 @@ from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
 from orchestrator.agents.zcode_backend import (
     ZCodeEndpoint,
-    parse_zcode_output,
+    run_zcode_with_mcp,
     zcode_argv,
     zcode_run_home,
     zcode_spawn_env,
@@ -62,6 +89,23 @@ from orchestrator.mcp_connect_limit import apply_mcp_startup_env
 logger = logging.getLogger(__name__)
 
 
+WALL_CLOCK_ONLY_BACKENDS: frozenset[Backend] = AGENT_CLI_BACKENDS - {Backend.CLAUDE}
+"""The agent CLIs that enforce neither max_turns nor max_budget_usd, so timeout_seconds is their only ceiling.
+
+Every agent CLI but claude's, so a new one is handed a wall clock until it is shown to need none.
+"""
+
+WALL_CLOCK_WIND_DOWN_SECS: float = max(
+    AGY_SHUTDOWN_GRACE_SECS + USAGE_READ_TIMEOUT_SECS, 2 * SESSION_READ_TIMEOUT_SECS,
+) + 60
+"""How long past timeout_seconds a wall-clock-only backend may take to return what it spent.
+
+agy's shutdown grace and quota read, or mimo's session list and one export,
+plus a minute for the runner's SIGTERM-then-SIGKILL. A caller bounding such
+a call with its own clock adds this, so the backend's watchdog fires first.
+"""
+
+
 def _estimate_cost(
     model: str,
     input_tokens: int,
@@ -71,7 +115,7 @@ def _estimate_cost(
     cached_input_tokens: int = 0,
 ) -> float:
     """Estimate USD cost for *model* from token counts (backends without
-    native cost reporting: codex, gemini).
+    native cost reporting: codex, gemini (agy), pi, zcode, mimo).
 
     *prices*, when provided, is a config-shaped map (e.g. ``config.prices``,
     or a plain dict of dicts) consulted first. When None, resolves to the
@@ -99,6 +143,22 @@ def _estimate_cost(
         cache_read_tokens=cached_input_tokens,
     )
     return price_tokens(entry, usage).cost_usd
+
+
+def _deny_uncalled_builtins(disallowed_tools: list[str] | None, backend: str) -> list[str]:
+    """*disallowed_tools* in order, then each uncalled built-in it lacks.
+
+    On the claude backend a list holding '*' is returned unchanged: there the
+    wildcard already denies every built-in (alone it empties the registry; with
+    an output schema ``shared.claude_argv.build_claude_argv`` renders
+    ``--tools ''``). No other backend reads '*' as a deny of each built-in (zcode
+    and mimo drop it as an inexpressible spec, codex reads it only as read-only
+    confinement), so there the six are appended to a '*' list too.
+    """
+    tools = list(disallowed_tools or ())
+    if backend == 'claude' and '*' in tools:
+        return tools
+    return [*tools, *(tool for tool in UNCALLED_BUILTIN_TOOLS if tool not in tools)]
 
 
 async def invoke_agent(
@@ -137,10 +197,12 @@ async def invoke_agent(
     required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner = run_cli_subprocess,
     canon_root: str = '',
+    codex_auth: CodexAuth = CodexAuth.ANY,
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
 
-    Dispatches to the appropriate backend (claude, codex, gemini, pi, zcode, mimo).
+    Dispatches to the appropriate backend (claude, codex, gemini through agy, pi,
+    zcode, mimo).
     *strict_mcp_config* (claude backend ONLY): when True, ``--strict-mcp-config``
     is emitted alongside ``--mcp-config`` so the invocation is scoped to only
     the servers in *mcp_config*, ignoring the ambient project ``.mcp.json``
@@ -183,12 +245,21 @@ async def invoke_agent(
     packaged default price table; see ``_estimate_cost``.
     The codex backend maps *allowed_tools* / *disallowed_tools* onto its
     sandbox (see ``codex_exec_argv``).
+    *codex_auth* (codex backend ONLY): ``CodexAuth.CHATGPT_LOGIN`` removes the
+    API-key variables from the child and refuses to spawn without the ChatGPT
+    login (``agents/codex_login.py``); the default ``ANY`` keeps them.
     *runner* spawns every backend's CLI; tests inject one in place of
     ``run_cli_subprocess``.
     *canon_root*, when set, is the canonical build path a sandboxed session
     sees its worktree at (``build_canon.root``, PRD C8); an unsandboxed
     launch ignores it.
+    Every backend that takes *disallowed_tools* (all but gemini, which is
+    never passed it) receives it with the uncalled built-ins
+    (``shared/src/shared/uncalled_builtins.py::UNCALLED_BUILTIN_TOOLS``)
+    appended once here, so no caller has to list them; see
+    ``_deny_uncalled_builtins`` for the claude-only '*' passthrough.
     """
+    disallowed_tools = _deny_uncalled_builtins(disallowed_tools, backend)
     if backend == 'claude':
         return await _invoke_claude_with_sandbox(
             prompt=prompt, system_prompt=system_prompt, cwd=cwd, model=model,
@@ -227,13 +298,15 @@ async def invoke_agent(
             allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
             runner=runner,
             canon_root=canon_root,
+            codex_auth=codex_auth,
         )
     elif backend == 'gemini':
-        return await _invoke_gemini(
+        return await _invoke_agy(
             prompt=prompt, system_prompt=system_prompt, cwd=cwd, model=model,
-            max_budget_usd=max_budget_usd, mcp_config=mcp_config,
-            sandbox_modules=sandbox_modules, sandbox_extras=sandbox_extras,
-            effort=effort,
+            max_turns=max_turns, max_budget_usd=max_budget_usd,
+            allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
+            mcp_config=mcp_config, sandbox_modules=sandbox_modules,
+            sandbox_extras=sandbox_extras, effort=effort,
             timeout_seconds=timeout_seconds, prices=prices,
             runner=runner,
             canon_root=canon_root,
@@ -506,10 +579,6 @@ async def _invoke_claude_with_sandbox(
 # Codex backend
 # ---------------------------------------------------------------------------
 
-# codex-cli's auth env vars (0.167.0 binary: "provide an API key through a supported auth env var");
-# its ChatGPT login lives in ~/.codex and needs none.
-CODEX_CREDENTIAL_VARS = frozenset({'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'})
-
 _CODEX_WRITE_TOOLS = frozenset({'Edit', 'Write'})
 
 
@@ -533,10 +602,8 @@ def _codex_sandbox_mode(
 
 _CODEX_HONOURED_TOOLS = _CODEX_WRITE_TOOLS | {'Read', 'Glob', 'Grep'}
 
-# Claude Code built-ins with no codex counterpart, so a deny of one already holds on codex.
-_CODEX_ABSENT_BUILTINS = frozenset({
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
-})
+# Every uncalled Claude built-in is one codex lacks, so invoke_agent's deny of it already holds on codex.
+_CODEX_ABSENT_BUILTINS = frozenset(UNCALLED_BUILTIN_TOOLS)
 
 
 def _codex_inexpressible_tool_specs(
@@ -635,6 +702,7 @@ async def _invoke_codex(
     *,
     runner: CliRunner,
     canon_root: str = '',
+    codex_auth: CodexAuth = CodexAuth.ANY,
 ) -> AgentResult:
     """Invoke OpenAI Codex CLI.
 
@@ -652,7 +720,15 @@ async def _invoke_codex(
     (git_ops.py:5320) — can ever pick it up. MCP servers likewise arrive as
     ``-c`` overrides (see ``codex_exec_argv``), so nothing at all is
     written into *cwd*. CODEX_HOME is deliberately left alone: a temp home
-    silently drops the ChatGPT login for OPENAI_API_KEY.
+    silently drops the ChatGPT login for OPENAI_API_KEY. A sandboxed run
+    relocates only codex's sqlite state and temp files, into the worktree's
+    ``.task`` dir, because those DBs live in the codex-home root that no
+    enumerated grant can cover (``plans/os-sandbox-codex-home-writer-audit.md``).
+
+    *codex_auth* picks the credential variables the child keeps
+    (``agents/codex_login.py``). Under ``CHATGPT_LOGIN`` the child keeps none,
+    and without the ChatGPT login in codex's home nothing is spawned: an
+    API-key login there would otherwise still bill the key.
 
     *max_turns* and *max_budget_usd* are accepted for dispatcher-signature
     uniformity/observability only: codex-cli (verified 0.143.0, full `codex
@@ -673,6 +749,16 @@ async def _invoke_codex(
         'the wall-clock watchdog (timeout_seconds=%r) is enforced',
         max_turns, max_budget_usd, timeout_seconds,
     )
+    if codex_auth is CodexAuth.CHATGPT_LOGIN and not chatgpt_login_present(os.environ):
+        return AgentResult(
+            success=False,
+            output=(
+                f'codex ChatGPT login absent at {codex_home(os.environ) / "auth.json"}; '
+                'an eval codex child runs on no other credential'
+            ),
+            subtype=CliSubtype.ERROR_CHATGPT_LOGIN_ABSENT,
+            timed_out=False,
+        )
     cmd = codex_exec_argv(
         model, effort=effort, mcp_config=mcp_config,
         allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
@@ -680,9 +766,11 @@ async def _invoke_codex(
     codex_input = f'{system_prompt}\n\n{prompt}'.encode()
 
     cmd, env = _sandbox_spawn(
-        cmd, agent_subprocess_env(os.environ, credentials=CODEX_CREDENTIAL_VARS),
+        cmd, agent_subprocess_env(os.environ, credentials=codex_child_credentials(codex_auth)),
         cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
     )
+    if sandbox_modules is not None:
+        env.update(codex_sandbox_env(cwd))
 
     result = await runner(
         cmd, cwd, env, backend='codex', model=model, timeout_seconds=timeout_seconds,
@@ -865,148 +953,6 @@ def _parse_codex_output(
     )
 
 
-# ---------------------------------------------------------------------------
-# Gemini backend
-# ---------------------------------------------------------------------------
-
-# The two API-key variables the gemini CLI reads (task 7311, measured).
-GEMINI_CREDENTIAL_VARS = frozenset({'GEMINI_API_KEY', 'GOOGLE_API_KEY'})
-
-async def _invoke_gemini(
-    prompt: str,
-    system_prompt: str,
-    cwd: Path,
-    model: str,
-    max_budget_usd: float,
-    mcp_config: dict | None,
-    sandbox_modules: list[str] | None,
-    effort: str | None,
-    sandbox_extras: list[str] | None = None,
-    timeout_seconds: float | None = None,
-    prices: dict[str, Any] | None = None,
-    *,
-    runner: CliRunner,
-    canon_root: str = '',
-) -> AgentResult:
-    """Invoke Google Gemini CLI."""
-    temp_files: list[Path] = []
-    try:
-        # Write system prompt as GEMINI.md
-        gemini_md = cwd / 'GEMINI.md'
-        _write_temp_instruction_file(gemini_md, system_prompt)
-        temp_files.append(gemini_md)
-
-        # Write .gemini/settings.json (MCP config + thinking level)
-        gemini_dir = cwd / '.gemini'
-        gemini_dir.mkdir(exist_ok=True)
-        settings_path = gemini_dir / 'settings.json'
-        _write_gemini_settings(settings_path, mcp_config, effort)
-        temp_files.append(settings_path)
-
-        cmd = ['gemini', '-p', prompt, '-m', model, '-o', 'json', '--yolo']
-
-        cmd, env = _sandbox_spawn(
-            cmd, agent_subprocess_env(os.environ, credentials=GEMINI_CREDENTIAL_VARS),
-            cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
-        )
-
-        result = await runner(
-            cmd, cwd, env, backend='gemini', model=model, timeout_seconds=timeout_seconds,
-            transcript=None,
-        )
-        return _parse_gemini_output(result, model, prices)
-
-    finally:
-        for f in temp_files:
-            f.unlink(missing_ok=True)
-
-
-def _parse_gemini_output(
-    result: SubprocessResult,
-    model: str,
-    prices: dict[str, Any] | None = None,
-) -> AgentResult:
-    """Parse Gemini JSON output into AgentResult.
-
-    timed_out is propagated directly from result.timed_out on every return path.
-    *prices*, when provided, is forwarded to _estimate_cost (see there for the
-    resolution order when None).
-    """
-    if not result.stdout.strip():
-        return AgentResult(
-            success=False,
-            output='Agent produced no output',
-            subtype='error_empty_output',
-            stderr=result.stderr,
-            timed_out=result.timed_out,
-        )
-
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return AgentResult(
-            success=result.returncode == 0,
-            output=result.stdout,
-            subtype='text_output',
-            stderr=result.stderr,
-            timed_out=result.timed_out,
-        )
-
-    # Gemini output: {"response": "...", "stats": {"input_tokens": N, "output_tokens": N}}
-    output_text = data.get('response', data.get('result', ''))
-    stats = data.get('stats') or {}
-    input_tokens = stats.get('input_tokens') or 0
-    output_tokens = stats.get('output_tokens') or 0
-
-    cost = _estimate_cost(model, input_tokens, output_tokens, prices)
-
-    return AgentResult(
-        success=result.returncode == 0,
-        output=output_text,
-        cost_usd=cost,
-        cost_basis=ProcessCostBasis.USAGE_ESTIMATE,
-        duration_ms=result.duration_ms,
-        turns=stats.get('turns', 0),
-        session_id=data.get('session_id', ''),
-        structured_output=data.get('structured_output'),
-        subtype='success' if result.returncode == 0 else 'error',
-        stderr=result.stderr,
-        timed_out=result.timed_out,
-    )
-
-
-def _write_gemini_settings(
-    settings_path: Path,
-    mcp_config: dict | None,
-    effort: str | None,
-) -> None:
-    """Write .gemini/settings.json with MCP servers and thinking level."""
-    settings: dict[str, Any] = {}
-
-    # Map effort to Gemini thinking levels
-    if effort:
-        thinking_map = {
-            'low': 'low',
-            'medium': 'medium',
-            'high': 'high',
-            'max': 'max',
-        }
-        settings['thinkingLevel'] = thinking_map.get(effort, 'high')
-
-    # Convert MCP config to Gemini format
-    if mcp_config:
-        mcp_servers = {}
-        for name, cfg in mcp_config.get('mcpServers', {}).items():
-            mcp_servers[name] = {
-                'command': cfg.get('command', ''),
-                'args': cfg.get('args', []),
-            }
-            if 'env' in cfg:
-                mcp_servers[name]['env'] = cfg['env']
-        if mcp_servers:
-            settings['mcpServers'] = mcp_servers
-
-    settings_path.write_text(json.dumps(settings, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -1069,8 +1015,7 @@ def _pi_thinking(effort: str | None) -> str | None:
     recognized effort passes through unchanged. An unset/empty effort
     returns None (caller omits ``--thinking`` entirely); an unrecognized
     non-empty effort string falls back to pi's 'high' level rather than
-    being silently dropped, mirroring _write_gemini_settings'
-    ``thinking_map.get(effort, 'high')`` pattern.
+    being silently dropped.
     """
     if not effort:
         return None
@@ -1095,7 +1040,7 @@ def _parse_pi_output(
     content[type=="text"].text of the *terminal* (last) assistant message.
 
     timed_out/duration_ms are propagated from *result* unchanged, exactly
-    like _parse_codex_output / _parse_gemini_output.
+    like _parse_codex_output.
     """
     if not result.stdout.strip():
         return AgentResult(
@@ -1506,21 +1451,22 @@ async def _invoke_zcode(
         system_prompt=system_prompt, model=model, endpoint=endpoint, mcp_config=mcp_config,
         operator_home=operator_home, worktree=cwd,
     ) as home:
-        cmd, env = _sandbox_spawn(
-            zcode_argv(prompt, home, disallowed_tools),
-            zcode_spawn_env(base_env, home),
-            cwd, sandbox_modules, [*(sandbox_extras or []), str(home.root)], canon_root=canon_root,
+        extras = [*(sandbox_extras or []), str(home.root)]
+        return await run_zcode_with_mcp(
+            home, zcode_argv(prompt, home, disallowed_tools), zcode_spawn_env(base_env, home),
+            mcp_config=mcp_config,
+            wrap=lambda argv, env: _sandbox_spawn(
+                argv, env, cwd, sandbox_modules, extras, canon_root=canon_root,
+            ),
+            run=lambda cmd, env, timeout: runner(
+                cmd, cwd, env, backend='zcode', model=model, timeout_seconds=timeout,
+                transcript=None,
+            ),
+            cost_of=lambda uncached, output, cached: _estimate_cost(
+                model, uncached + cached, output, prices, cached_input_tokens=cached,
+            ),
+            timeout_seconds=timeout_seconds,
         )
-        result = await runner(
-            cmd, cwd, env, backend='zcode', model=model, timeout_seconds=timeout_seconds,
-            transcript=None,
-        )
-    return parse_zcode_output(
-        result,
-        cost_of=lambda uncached, output, cached: _estimate_cost(
-            model, uncached + cached, output, prices, cached_input_tokens=cached,
-        ),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1586,6 +1532,80 @@ async def _invoke_mimo(
             model, uncached + cached, output, prices, cached_input_tokens=cached,
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Gemini backend — Google's Antigravity CLI (agy); its translation layer is
+# orchestrator.agents.agy_backend
+# ---------------------------------------------------------------------------
+
+async def _invoke_agy(
+    prompt: str,
+    system_prompt: str,
+    cwd: Path,
+    model: str,
+    max_turns: int,
+    max_budget_usd: float,
+    allowed_tools: list[str] | None,
+    disallowed_tools: list[str] | None,
+    mcp_config: dict | None,
+    sandbox_modules: list[str] | None,
+    sandbox_extras: list[str] | None,
+    effort: str | None,
+    timeout_seconds: float | None,
+    prices: dict[str, Any] | None,
+    *,
+    runner: CliRunner,
+    canon_root: str = '',
+) -> AgentResult:
+    """Run one agy turn in a private run home on the Antigravity plan sign-in; after a failure, read the plan's quota in that home."""
+    if timeout_seconds is None:
+        raise ValueError(
+            'the gemini backend needs timeout_seconds: agy has no turn or cost bound, so its '
+            '--print-timeout and the wall-clock watchdog behind it are its only ceiling '
+            '(plans/antigravity-harness-probe-2026-12.md)',
+        )
+    logger.debug(
+        'gemini backend: max_turns=%r max_budget_usd=%r allowed_tools=%r disallowed_tools=%r '
+        'are not enforced by agy; only the wall clock (timeout_seconds=%r) bounds it',
+        max_turns, max_budget_usd, allowed_tools, disallowed_tools, timeout_seconds,
+    )
+    base_env = dict(os.environ)
+    operator_home = require_operator_home(base_env, backend='gemini')
+    refuse_workspace_mcp(cwd)
+
+    def cost_of(uncached: int, output: int, cached: int) -> float:
+        return _estimate_cost(model, uncached + cached, output, prices, cached_input_tokens=cached)
+
+    with agy_run_home(
+        system_prompt=system_prompt, mcp_config=mcp_config,
+        signin=agy_signin(base_env), operator_home=operator_home,
+    ) as home:
+        env = agy_spawn_env(base_env, home)
+        extras = [*(sandbox_extras or []), str(home.root)]
+
+        async def spawn(argv: list[str], timeout: float, stdin: bytes) -> SubprocessResult:
+            cmd, wrapped_env = _sandbox_spawn(argv, env, cwd, sandbox_modules, extras, canon_root=canon_root)
+            return await runner(
+                cmd, cwd, wrapped_env, backend='gemini', model=model, timeout_seconds=timeout,
+                stdin_data=stdin, transcript=None,
+            )
+
+        run = read_agy_run(await spawn(
+            agy_argv(model, effort, timeout_seconds), timeout_seconds + AGY_SHUTDOWN_GRACE_SECS,
+            agy_stdin(prompt).encode(),
+        ))
+        if not run.needs_quota_read:
+            return agy_agent_result(run, cost_of=cost_of, quota=None)
+        usage = await spawn(agy_usage_argv(), USAGE_READ_TIMEOUT_SECS, b'')
+    quota = parse_agy_usage(usage.stdout) if usage.returncode == 0 else None
+    if quota is None:
+        logger.warning(
+            'gemini backend: the quota read after a failed agy run is unusable (rc=%d), so a '
+            'plan-quota refusal is told only by its text: %.200r',
+            usage.returncode, usage.stdout or usage.stderr,
+        )
+    return agy_agent_result(run, cost_of=cost_of, quota=quota)
 
 
 def _write_temp_instruction_file(path: Path, content: str) -> None:

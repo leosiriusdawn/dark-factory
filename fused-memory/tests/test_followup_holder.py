@@ -266,7 +266,7 @@ async def _arrange_held(stack: Stack) -> tuple[str, list[str]]:
         await _file_followup(stack, 'The cache key ignores the tenant'),
     ]
     dropped = await _file_followup(stack, 'The tenant leaks into the log')
-    dropped_answer = await stack.call('set_task_status', id=dropped, status='cancelled')
+    dropped_answer = await stack.call('set_task_status', id=dropped, status='cancelled', cancel_reason={'kind': 'moot'})
     assert 'error' not in dropped_answer, dropped_answer
     [holder] = await stack.holder_ids()
     return holder, held
@@ -287,7 +287,7 @@ async def test_cancelling_the_holder_is_refused_with_its_held_count(
 ) -> None:
     holder, _held = await _arrange_held(stack)
 
-    answer = await stack.call('set_task_status', id=holder, status='cancelled')
+    answer = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'})
 
     _assert_refused(answer, holder, protection='protected_status', attempted_status='cancelled')
     assert (await stack.row(holder))['status'] == 'pending'
@@ -320,7 +320,7 @@ async def test_a_csv_cancel_refuses_the_holder_and_applies_the_rest(
     holder, _held = await _arrange_held(stack)
     other = await _file_followup(stack, 'Rename the retry budget', priority='medium')
 
-    answer = await stack.call('set_task_status', id=f'{holder},{other}', status='cancelled')
+    answer = await stack.call('set_task_status', id=f'{holder},{other}', status='cancelled', cancel_reason={'kind': 'moot'})
 
     by_id = {entry['task_id']: entry['result'] for entry in answer['results']}
     _assert_refused(by_id[holder], holder, protection='protected_status', attempted_status='cancelled')
@@ -335,7 +335,7 @@ async def test_setting_trigger_met_on_the_holder_is_refused(
 ) -> None:
     holder, _held = await _arrange_held(stack)
 
-    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True})
+    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True}, metadata_mode='merge')
 
     _assert_refused(answer, holder, protection='trigger_met_set', attempted_status=None)
     assert 'trigger_met' not in (await stack.row(holder))['metadata']
@@ -349,7 +349,7 @@ async def test_stripping_the_holder_gate_is_refused(
     stored = (await stack.row(holder))['metadata']
     unmarked = {key: value for key, value in stored.items() if key != FOLLOWUP_HOLDER_METADATA_KEY}
 
-    unwatched = await stack.call('update_task', id=holder, metadata={'deferred_watch': None})
+    unwatched = await stack.call('update_task', id=holder, metadata={'deferred_watch': None}, metadata_mode='merge')
     replaced = await stack.call('update_task', id=holder, metadata=unmarked, metadata_mode='replace')
 
     _assert_refused(unwatched, holder, protection='deferred_watch_stripped', attempted_status=None)
@@ -363,8 +363,8 @@ async def test_updates_that_keep_the_gate_are_allowed(
 ) -> None:
     holder, held = await _arrange_held(stack)
 
-    noted = await stack.call('update_task', id=holder, metadata={'x_note': 'kept'})
-    triggered = await stack.call('update_task', id=held[0], metadata={'trigger_met': True})
+    noted = await stack.call('update_task', id=holder, metadata={'x_note': 'kept'}, metadata_mode='merge')
+    triggered = await stack.call('update_task', id=held[0], metadata={'trigger_met': True}, metadata_mode='merge')
 
     assert 'error' not in noted, noted
     assert 'error' not in triggered, triggered
@@ -378,7 +378,7 @@ async def test_an_explicit_release_cancels_the_holder_and_settles_every_held_dep
 ) -> None:
     holder, held = await _arrange_held(stack)
 
-    answer = await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True)
+    answer = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True)
 
     assert 'error' not in answer, answer
     assert (await stack.row(holder))['status'] == 'cancelled'
@@ -400,7 +400,7 @@ async def test_a_truthy_string_never_releases_the_holder(
 
     try:
         answer: dict[str, Any] | None = await stack.call(
-            'set_task_status', id=holder, status='cancelled', release_holder='true',
+            'set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder='true',
         )
     except ToolError:
         answer = None

@@ -9,8 +9,9 @@ injected runner.
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,7 @@ from _queued_work_settle_rig import (
 )
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
-from _stacked_repo import commit_files, git
+from _stacked_repo import G_FILE, G_RESOLVED, commit_files, git
 from escalation.models import Escalation
 from escalation.pins import needs_human
 
@@ -48,8 +49,13 @@ from orchestrator.branch_stack import (
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
-from orchestrator.landed_question import BuiltOnStart
+from orchestrator.landed_question import BuiltOnStart, LandedAnswer, LandedVerdict
 from orchestrator.lock_table import EdgeKind
+from orchestrator.own_work_replay import (
+    CarryOutcome,
+    carry_resolved_tree_onto_main,
+    read_carry_evidence,
+)
 from orchestrator.queued_work_settle import (
     SETTLE_AGENT_ROLE,
     SETTLE_BLOCK_REASON_PREFIX,
@@ -67,6 +73,7 @@ from orchestrator.queued_work_settle import (
     built_on_start,
     classify_settle_entry,
     close_settle_alarms,
+    halted_lane_port_for,
     read_settle_entry,
 )
 from orchestrator.requeue_cause import RequeueCause
@@ -505,6 +512,8 @@ class TestTheReplay:
             'waited_secs': 0.0,
             'conflict_resolved': False,
             'verify_rerun': False,
+            'own_work': 'replayed',
+            'carried_from': None,
         }]
         assert scene.rig.scheduler.built_on_of(N) == ()
         assert _n_state(scene) is AttemptState.WORKING
@@ -564,6 +573,240 @@ class TestTheReplay:
         assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
         assert await _own_paths_above_main(scene) == [N_FILE]
         assert len(_settled_rows(scene)) == 1
+
+
+async def _tree(scene: SettleScene, commit: str) -> str:
+    return (await git(scene.root, 'rev-parse', '--verify', f'{commit}^{{tree}}')).strip()
+
+
+async def _parents(scene: SettleScene, commit: str) -> list[str]:
+    return (await git(scene.root, 'rev-list', '--parents', '-n1', commit)).split()[1:]
+
+
+class TestACarryOfResolvedMerges:
+    """Task 14699: a branch that merged main above its base is carried onto that main with its resolved tree."""
+
+    async def test_a_branch_that_merged_main_after_its_edge_landed_is_carried_without_a_verify(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        merged_main = await scene.n_merges_main_over_a_conflict()
+        pre_carry = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        assert verdict.carried_from == pre_carry
+        carried = await scene.tip(N)
+        assert await _tree(scene, carried) == await _tree(scene, pre_carry)
+        assert (await git(scene.root, 'show', f'{carried}:{G_FILE}')) == G_RESOLVED.rstrip('\n')
+        assert await _parents(scene, carried) == [merged_main]
+        assert await scene.git_ops.is_ancestor_checked(scene.base, carried) is False
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert settling.verify.calls == 0
+        assert settling.merger.calls == []
+        [row] = _settled_rows(scene)
+        assert row['own_work'] == 'carried'
+        assert row['carried_from'] == pre_carry
+        assert row['verify_rerun'] is False
+        assert scene.rig.scheduler.built_on_of(N) == ()
+
+    async def test_a_carry_interrupted_after_the_branch_moved_settles_naming_the_preserved_tip(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        """The CARRIED arm: the row names the original tip the trailer preserved, never the carried commit."""
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await scene.n_merges_main_over_a_conflict()
+        pre_carry = await scene.tip(N)
+        evidence = await read_carry_evidence(
+            _run, scene.n_worktree, ledger=scene.ledger, branch=N_BRANCH, main_ref='main',
+            edge_landings={},
+        )
+        first = await carry_resolved_tree_onto_main(_run, evidence, ledger=scene.ledger, main_ref='main')
+        assert first.outcome is CarryOutcome.COMPLETED, first.detail
+        await scene.ledger.record(N_BRANCH, scene.base)
+        carried = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        assert verdict.carried_from == pre_carry
+        assert await scene.tip(N) == carried
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert settling.verify.calls == 0
+        [row] = _settled_rows(scene)
+        assert row['own_work'] == 'carried'
+        assert row['carried_from'] == pre_carry
+
+    async def test_main_merged_before_the_edge_landed_blocks_naming_its_tip(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.n_merges_main_over_a_conflict()
+        await scene.land_as_built_on('S')
+        n_tip = await scene.tip(N)
+        [s_edge] = scene.edges
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert 'merged main' in verdict.reason
+        assert s_edge.tip in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert settling.merger.calls == []
+        assert _settled_rows(scene) == []
+
+    async def test_an_edge_the_landing_rows_call_landed_changed_blocks_although_git_holds_its_tip(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        """Redundant on purpose (heuristic 10): the landed question and the git evidence are two sources.
+
+        The dotted-path patch below is accepted, and is the only one of its kind
+        here (task 14699, step 5 deviation): landed_question.py::answer_landed_question
+        answers LANDED_AS_BUILT_ON whenever the tip is on main, before it reads
+        any landing row, so with real git no public seam can make the two
+        sources disagree.  Do not add more patches of this kind.
+        """
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await scene.n_merges_main_over_a_conflict()
+        n_tip = await scene.tip(N)
+
+        async def landed_changed(*_args, **_kwargs):
+            return LandedVerdict(LandedAnswer.LANDED_CHANGED, 'injected: landed changed')
+
+        monkeypatch.setattr(queued_work_settle, 'answer_landed_question', landed_changed)
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert 'task S' in verdict.reason
+        assert 'landed_changed' in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert _settled_rows(scene) == []
+
+    async def test_a_merged_foreign_branch_blocks_naming_its_commit(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await scene.n_merges_main_over_a_conflict()
+        f_tip = await scene.n_merges_branch('F')
+        n_tip = await scene.tip(N)
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert f_tip in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+
+    async def test_uncommitted_tracked_work_is_committed_first_and_carried(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        merged_main = await scene.n_merges_main_over_a_conflict()
+        (scene.n_worktree / N_FILE).write_text('n, edited\n')
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        carried = await scene.tip(N)
+        assert (await git(scene.root, 'show', f'{carried}:{N_FILE}')).strip() == 'n, edited'
+        assert await _parents(scene, carried) == [merged_main]
+        assert (await git(scene.n_worktree, 'status', '--porcelain', '--untracked-files=no')).strip() == ''
+
+
+class TestACarryOverAnEdgeThatLandedRebased:
+    """Task 14988: an edge whose task landed rebased is on the merged main by its landing row plus its patch."""
+
+    async def test_a_rebased_edge_with_its_landing_row_is_carried(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(
+            schedulers, tmp_path, monkeypatch, built_on=(('S', LOCK), ('R', LOCK)),
+        )
+        await scene.land_as_built_on('S')
+        await scene.land_rebased('R')
+        merged_main = await scene.n_merges_main_over_a_conflict()
+        pre_carry = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        assert verdict.carried_from == pre_carry
+        carried = await scene.tip(N)
+        assert await _tree(scene, carried) == await _tree(scene, pre_carry)
+        assert await _parents(scene, carried) == [merged_main]
+        assert await scene.git_ops.is_ancestor_checked(scene.base, carried) is False
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert settling.verify.calls == 0
+        [row] = _settled_rows(scene)
+        assert row['own_work'] == 'carried'
+
+    async def test_a_rebased_edge_without_its_landing_row_blocks_naming_it(self, schedulers, tmp_path, monkeypatch):
+        """The rows are the second source: git alone, which the landed question reads, does not carry it."""
+        scene = await build_settle_scene(
+            schedulers, tmp_path, monkeypatch, built_on=(('S', LOCK), ('R', LOCK)),
+        )
+        await scene.land_as_built_on('S')
+        await scene.land_rebased('R', with_row=False)
+        await scene.n_merges_main_over_a_conflict()
+        n_tip = await scene.tip(N)
+        [r_edge] = [edge for edge in scene.edges if edge.task == 'R']
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert 'merged main' in verdict.reason
+        assert 'task R' in verdict.reason
+        assert r_edge.tip in verdict.reason
+        assert 'no landing of task R is recorded' in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert _settled_rows(scene) == []
+
+
+class TestAReasonClaimsAMergeOfMainOnlyWhenOneWasFound:
+    """A branch that never merged main is never blocked as one that did (review:14699:0017905ae583)."""
+
+    @pytest.mark.defect('review:14699:0017905ae583')
+    async def test_a_detached_head_keeps_the_replays_own_reason(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await git(scene.n_worktree, 'checkout', '--detach')
+        n_tip = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert f'the replay of {N_BRANCH} onto main ended refused' in verdict.reason
+        assert 'merged main' not in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert settling.merger.calls == []
+        assert _settled_rows(scene) == []
+
+    @pytest.mark.defect('review:14699:0017905ae583')
+    async def test_a_branch_rebased_off_its_base_is_blocked_as_unreadable_not_as_merged_main(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        rc, _, err = await _run(['git', 'rebase', 'main'], cwd=scene.n_worktree)
+        assert rc == 0, err
+        n_tip = await scene.tip(N)
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert scene.base in verdict.reason
+        assert 'merged main' not in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert _settled_rows(scene) == []
 
 
 class TestKeepEdges:
@@ -771,6 +1014,65 @@ class TestTheRestack:
         assert settling.verify.calls == 2, 'S1 landed changed, so the replay onto main is verified'
         assert await _own_paths_above_main(scene) == [N_FILE]
 
+
+
+class TestTheSettleLeavesThePreEnqueueWindow:
+    """A run leaves the window at its first wait OR verify (task 15057).
+
+    The strand sweep times the window, and its threshold excludes a
+    task-role verify, so no settle verify may run inside it.  A settle with
+    neither a wait nor a verify stays inside the window, so the sweep still
+    times it.
+    """
+
+    async def test_a_restack_before_any_wait_leaves_the_window_before_its_verify(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        scene.reopen('S')
+        await scene.reseal('S', new_tip=True)
+
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        assert settling.windows_left_at_verify == [1]
+        assert len(settling.windows_left) == 1, 'the wait after the verify does not leave again'
+        await settling.stop()
+
+    async def test_a_replay_onto_main_with_a_verify_leaves_the_window_before_it(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_changed('S')
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled) and verdict.verify_rerun
+        assert settling.windows_left_at_verify == [1]
+        assert len(settling.windows_left) == 1
+
+    async def test_two_verifies_in_one_run_leave_the_window_once(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        await scene.land_changed('S1')
+        scene.reopen('S2')
+        await scene.reseal('S2', new_tip=True)
+
+        settling = await _settling(scene)
+        await settling.waits(1)
+        await scene.land_as_built_on('S2')
+        scene.end('S2')
+        assert settling.task is not None
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+
+        assert isinstance(verdict, Settled) and verdict.verify_rerun
+        assert settling.windows_left_at_verify == [1, 1]
+        assert len(settling.windows_left) == 1
+
+    async def test_a_settle_with_neither_a_wait_nor_a_verify_stays_inside_the_window(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled)
+        assert settling.verify.calls == 0
+        assert settling.windows_left == []
 
 class TestARestartAfterARestack:
     """A settle that re-stacked N recorded a base no launch announced; a fresh settle still reads its start."""
@@ -1183,6 +1485,184 @@ class TestTheUnknownStreakAlarm:
         [second] = _alarms(scene, category=queued_work_settle.UNKNOWN_CATEGORY)
         assert second.id != first.id
         await settling.stop()
+        assert _alarms(scene) == []
+
+
+@dataclass(frozen=True)
+class _Request:
+    """A merge request as the halted-lane read answers it: the two fields the alarm names."""
+
+    request_id: str
+    lane: str
+
+
+@dataclass
+class _HaltedLanes:
+    """The merge lanes' halted-lane read: each task's undecided request waiting in a halted lane."""
+
+    waiting: dict[str, _Request] = field(default_factory=dict)
+
+    def halted_lane_waiter(self, task_id: str) -> _Request | None:
+        return self.waiting.get(task_id)
+
+
+_FIX = {'id': N, 'metadata': {'main_health_signature': 'sig-red-main'}}
+
+
+class TestHaltedLanePortFor:
+    async def test_a_main_health_fix_gets_the_lanes_read(self):
+        lanes = _HaltedLanes({'S': _Request('mr-S', 'normal')})
+
+        port = halted_lane_port_for(_FIX, lanes)
+
+        assert port is not None
+        assert port('S') == _Request('mr-S', 'normal')
+        assert port('T') is None
+
+    @pytest.mark.parametrize(
+        'task',
+        [{'id': N}, {'id': N, 'metadata': {}}, {'id': N, 'metadata': {'main_health_signature': '  '}}],
+        ids=['no-metadata', 'no-signature', 'blank-signature'],
+    )
+    async def test_a_task_without_the_signature_gets_none(self, task):
+        assert halted_lane_port_for(task, _HaltedLanes({'S': _Request('mr-S', 'normal')})) is None
+
+    async def test_a_fix_gets_none_without_lanes(self):
+        assert halted_lane_port_for(_FIX, None) is None
+
+
+def _halted_lane_settling(scene: SettleScene, port: Callable[[str], _Request | None]) -> Settling:
+    return Settling(scene, VirtualWait(scene.clock), halted_lane_waiter=port)
+
+
+class TestTheHaltedLaneAlarm:
+    """A main-health fix waiting on a merge request in a halted lane alarms at once (task 14732)."""
+
+    async def test_a_fix_built_on_a_request_in_a_halted_lane_alarms_at_its_first_wait_naming_it(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        lanes = _HaltedLanes({'S': _Request('mr-S', 'normal')})
+        settling = _halted_lane_settling(scene, lanes.halted_lane_waiter)
+        await settling.start()
+        await settling.waits(1)
+
+        [alarm] = _alarms(scene)
+        assert alarm.category == queued_work_settle.WAIT_CATEGORY
+        assert alarm.level == 1
+        assert alarm.severity == 'blocking'
+        assert not needs_human(alarm), 'an L1 blocking alarm that needs no human does not gate the workflow'
+        assert f'task S attempt {scene.attempt("S").serial}' in alarm.detail
+        assert 'mr-S' in alarm.detail
+        assert 'normal' in alarm.detail
+        assert scene.clock.now == 1000.0, 'filed before any poll elapsed'
+
+        for asked in (2, 3):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+        assert [esc.id for esc in _alarms(scene)] == [alarm.id], 'one wait alarm per run'
+
+        # The waiter's request was cancelled: its attempt drops out, and the fix cuts the edge.
+        scene.end('S')
+        assert settling.task is not None
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+
+        assert isinstance(verdict, Settled)
+        assert [answer.state for answer in verdict.edges] == [EdgeState.DROPPED_OUT]
+        assert _alarms(scene) == []
+        [closed] = _alarms(scene, status=None)
+        assert closed.id == alarm.id and closed.status == 'resolved'
+
+    async def test_a_lane_that_halts_while_the_fix_waits_alarms_at_the_next_round(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        lanes = _HaltedLanes()
+        settling = _halted_lane_settling(scene, lanes.halted_lane_waiter)
+        await settling.start()
+        await settling.waits(1)
+        assert _alarms(scene) == []
+        await settling.wait.elapse()
+        await settling.waits(2)
+        assert _alarms(scene) == []
+
+        lanes.waiting['S'] = _Request('mr-S', 'normal')
+        await settling.wait.elapse()
+        await settling.waits(3)
+
+        [alarm] = _alarms(scene)
+        assert 'mr-S' in alarm.detail
+        await settling.stop()
+        assert _alarms(scene) == []
+
+    async def test_a_read_that_raises_is_logged_once_and_leaves_the_wait_and_its_time_alarm(
+        self, schedulers, tmp_path, monkeypatch, caplog,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        _alerting(scene, monkeypatch, alert_secs=600.0)
+
+        def raising(task_id: str) -> _Request | None:
+            raise RuntimeError('injected lane read failure')
+
+        settling = _halted_lane_settling(scene, raising)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.queued_work_settle'):
+            await settling.start()
+            await settling.waits(1)
+            assert _alarms(scene) == []
+            assert settling.task is not None and not settling.task.done()
+
+            for asked in (2, 3):
+                await settling.wait.elapse()
+                await settling.waits(asked)
+
+        [alarm] = _alarms(scene)
+        assert 'has waited' in alarm.detail, 'the time arm stays the backstop'
+        failures = [record for record in caplog.records if 'waits in a halted merge lane' in record.getMessage()]
+        assert len(failures) == 1, 'three rounds of a failing read log once per run'
+        await settling.stop()
+
+    async def test_a_lane_that_halts_after_the_time_arm_filed_files_no_second_alarm(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        _alerting(scene, monkeypatch, alert_secs=600.0)
+        lanes = _HaltedLanes()
+        settling = _halted_lane_settling(scene, lanes.halted_lane_waiter)
+        await settling.start()
+        await settling.waits(1)
+        for asked in (2, 3):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+        [alarm] = _alarms(scene)
+        assert 'has waited' in alarm.detail
+
+        lanes.waiting['S'] = _Request('mr-S', 'normal')
+        for asked in (4, 5):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+
+        [still] = _alarms(scene)
+        assert still.id == alarm.id, 'one wait alarm per run, whichever arm files it'
+        assert 'mr-S' not in still.detail
+        await settling.stop()
+
+    async def test_a_dependency_edge_in_a_halted_lane_is_named_as_one(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('P', DEPENDENCY),))
+        p_tip = await scene.tip('P')
+        lanes = _HaltedLanes({'P': _Request('mr-P', 'normal')})
+        settling = _halted_lane_settling(scene, lanes.halted_lane_waiter)
+        await settling.start()
+        await settling.waits(1)
+
+        [alarm] = _alarms(scene)
+        serial = scene.attempt('P').serial
+        assert f'task P attempt {serial} (live_in_order), a dependency edge: merge request mr-P' in alarm.detail
+        assert 'returns to pending on a dependency edge' in alarm.detail
+
+        # The waiter's request was cancelled: the dependency dropped out, and the fix returns to pending.
+        scene.end('P')
+        assert settling.task is not None
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+
+        assert verdict == Returned(BaseEdge('P', p_tip, BaseEdgeKind.DEPENDENCY))
         assert _alarms(scene) == []
 
 

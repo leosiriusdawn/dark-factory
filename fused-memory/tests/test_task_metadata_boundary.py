@@ -245,7 +245,7 @@ async def test_retry_ledger_roundtrips_through_backend(make_backend, tmp_path):
 
     await backend.update_task(
         dto['id'], project_root=project_root,
-        metadata=json.dumps({'retry_ledger': dumped}),
+        metadata=json.dumps({'retry_ledger': dumped}), metadata_mode='merge',
     )
 
     task = await backend.get_task(dto['id'], project_root=project_root)
@@ -433,7 +433,7 @@ async def test_update_task_kind_deterministic_on_normal_task_rejected_post_merge
     with pytest.raises(ValidationError):
         await enforce_backend.update_task(
             dto['id'], project_root=enforce_root,
-            metadata=json.dumps({'task_kind': 'deterministic'}),
+            metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
         )
 
     # The rolled-back txn leaves updated_at at the insert's own clock read,
@@ -462,7 +462,7 @@ async def test_update_task_kind_deterministic_on_normal_task_rejected_post_merge
         caplog.clear()
         await warn_backend.update_task(
             dto2['id'], project_root=warn_root,
-            metadata=json.dumps({'task_kind': 'deterministic'}),
+            metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
         )
 
     census = _schema_warning_messages(caplog)
@@ -667,7 +667,7 @@ class TestCuratorGateContradictionAtWriteBoundary:
         with pytest.raises(ValidationError):
             await backend.update_task(
                 dto['id'], project_root=project_root,
-                metadata=json.dumps({'human_curator_gate': True}),
+                metadata=json.dumps({'human_curator_gate': True}), metadata_mode='merge',
             )
 
         # Rolled back — the marker never landed on the deploy task, and
@@ -1225,6 +1225,57 @@ class TestLegacyMalformedSliceStaysWritable:
         interval_secs = task['metadata']['recurrence']['interval_secs']
         assert interval_secs == seed_secs
         assert type(interval_secs) is int
+
+    @pytest.mark.asyncio
+    async def test_a_bad_incoming_field_is_refused_as_itself_not_as_the_legacy_slice(
+        self, make_backend, tmp_path, caplog,
+    ):
+        """(g) the refusal names the field the write changed; the census is warn-mode's.
+
+        The merged blob carries two fatal findings: the untouched legacy
+        ``milestone`` (an invalid registered submodel) and the delta's invalid
+        typed ``operational_mode``. Only the delta's is in scope, so it is the
+        one raised, and the census lines are exactly what warn mode logs for
+        the same write, one per finding.
+        """
+        project_root = str(tmp_path / 'legacy')
+        warn_backend = await make_backend(enforce=False)
+        dto = await warn_backend.add_task(
+            project_root=project_root, title='t',
+            metadata=json.dumps({'milestone': {'mode': 'bogus'}}),
+        )
+        task_id = dto['id']
+        enforce_backend = await make_backend(enforce=True)
+        before = await enforce_backend.get_task(task_id, project_root=project_root)
+        delta = json.dumps({'operational_mode': 'bogus'})
+
+        with caplog.at_level(
+            logging.WARNING, logger='fused_memory.backends.sqlite_task_backend'
+        ):
+            caplog.clear()
+            with pytest.raises(ValidationError) as excinfo:
+                await enforce_backend.update_task(
+                    task_id, project_root=project_root,
+                    metadata=delta, metadata_mode='merge',
+                )
+            enforce_census = _schema_warning_messages(caplog)
+
+        assert 'operational_mode' in str(excinfo.value)
+        assert 'milestone' not in str(excinfo.value).lower()
+        assert await enforce_backend.get_task(task_id, project_root=project_root) == before
+
+        with caplog.at_level(
+            logging.WARNING, logger='fused_memory.backends.sqlite_task_backend'
+        ):
+            caplog.clear()
+            await warn_backend.update_task(
+                task_id, project_root=project_root,
+                metadata=delta, metadata_mode='merge',
+            )
+            warn_census = _schema_warning_messages(caplog)
+
+        assert len(warn_census) == 2, warn_census
+        assert sorted(enforce_census) == sorted(warn_census)
 
 
 class TestFollowupItemsAtWriteBoundary:

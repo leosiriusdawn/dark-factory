@@ -23,7 +23,7 @@ by task 2511.
 
 A hand-launched session has no `CLAUDE_SPAWN_SESSION_ID`. It keys on the
 Claude Code `session_id` from the hook's stdin JSON, which reaches
-`session_records.build_session_slug` as its uniqueness token. That
+`shared.session.records.build_session_slug` as its uniqueness token. That
 `session_id` is the same
 for SessionStart, Notification and Stop within one session, so all three
 resolve to the same `record.json`. Both kinds keep their record across a
@@ -171,7 +171,7 @@ re-bind also writes a session-id pointer for the new id. A T3 thread that T3
 resumes in a new process keeps its session id.
 
 When the recorded owner is judged dead
-(`shared/src/shared/session_liveness.py::judge`), the resumed process's event
+(`shared/src/shared/session/liveness.py::judge`), the resumed process's event
 re-stamps it with the new claude. An owner on another host is never
 reclaimed. An owner recorded with the event's own pid is re-stamped only when
 its identity is judged dead: a reboot or a reused pid handed that pid back.
@@ -260,10 +260,10 @@ A hosted record's `launcher_pid` is the host's session leader, as for any
 hand-launched record, so its stale-pid reap waits on that process. A forked
 inheritor's `launcher_pid` is the host itself.
 
-Code: `orchestrator/src/orchestrator/session_identity.py::is_shared_session_host`,
+Code: `shared/src/shared/session/identity.py::is_shared_session_host`,
 `orchestrator/src/orchestrator/session_ownership_probes.py::EventProbes.owner_is_shared_host`,
 `orchestrator/src/orchestrator/session_hooks.py::_owner_pid_verdict`,
-`orchestrator/src/orchestrator/session_records.py::is_session_pointer_pid`.
+`shared/src/shared/session/records.py::is_session_pointer_pid`.
 
 ## Fail-soft direction
 
@@ -413,9 +413,9 @@ because the process tree is live state.
 
 Whether the walked claude is a shared `claude agents` host is read through the
 same tree, by its `is_shared_session_host` reader, and memoized with the walk.
-By default that reader is `session_identity.is_shared_session_host`, which
+By default that reader is `shared.session.identity.is_shared_session_host`, which
 reads `/proc/<pid>/cmdline` for the walked pid. The store's
-`session_records.is_session_pointer_pid` reads that cmdline again on its own,
+`shared.session.records.is_session_pointer_pid` reads that cmdline again on its own,
 outside the event's memo.
 
 A new record's `launcher_pid` is its liveness signal for the stale-pid
@@ -434,9 +434,9 @@ reaper:
   still being written.
 
 Like the process tree, SessionStart's display resolution reads windows
-through an injected `session_windows.WindowProbe`
+through an injected `shared.session.windows.WindowProbe`
 (`run_session_start(..., windows=)`); None reads wmctrl.
 
 Code: `orchestrator/src/orchestrator/session_ownership_probes.py::ProcessTree`,
 `::EventProbes`, `::_owning_claude_pid`,
-`orchestrator/src/orchestrator/session_windows.py::WindowProbe`.
+`shared/src/shared/session/windows.py::WindowProbe`.

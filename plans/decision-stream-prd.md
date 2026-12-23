@@ -118,12 +118,19 @@ relay within an hour reach a sitting within minutes through a criteria-triggered
    {0,1,2}, every action class-gated, deny categories `L2_AUTO_CLOSE_DENY_CATEGORIES` plus deny
    roles `orchestrator-watchdog`, `dashboard-watchdog`, `orchestrator-deterministic`; `promote`
    allowed. `interactive:coordinator`: full levels, denied only on a record carrying a fresh
-   executor claim; a member of `classify._HUMAN_RESOLVERS` so sitting closes count in the human
-   tier. Header-less connections keep full authority (the esc-2087-2 guarantee is untouched).
+   executor claim on a class that is `live` on that queue; a member of
+   `classify._HUMAN_RESOLVERS` so sitting closes count in the human tier. Header-less
+   connections keep full authority (the esc-2087-2 guarantee is untouched). Amended 2026-11-09
+   (Leo, sitting item 573, esc-8477-2): a claim on a `shadow` or `off` class no longer denies
+   the coordinator, because the executor cannot close under it, and the shadow measurement
+   scores exactly the human close such a claim would have locked out.
 4. **The class claim is a record field.** The executor writes `policy_class` and `claimed_at`
    through a new server tool `claim_policy_class` before acting; the claim expires with the
    triage-ack freshness window (6 h). This is W3 §5's missing class key, the coordinator deny's
-   input, and how class 3 (a disposition, not a category) becomes selectable.
+   input, and how class 3 (a disposition, not a category) becomes selectable. A claim is never
+   overwritten: the executor drops its own fresh claim with the server tool
+   `release_policy_class`, and only then may it claim the record again (amended 2026-11-09,
+   esc-8477-2).
 5. **Executor tool posture is the interactive posture, bounded** (Leo, Q4): Edit/Write/git
    allowed, but file-writing classes act only in a task worktree and land through the merge
    queue; the one direct-to-main write (sidecar/docs commit) goes through `git commit --only`;
@@ -210,13 +217,13 @@ class PolicyRow:
 
 POLICY_TABLE: tuple[PolicyRow, ...]
 EXECUTOR_IDENTITY = 'orchestrator-escalation-executor'   # levels {0,1,2}
-COORDINATOR_IDENTITY = 'interactive:coordinator'          # full levels; denied on a fresh claim
+COORDINATOR_IDENTITY = 'interactive:coordinator'          # full levels; denied on a fresh live-class claim
 EXECUTOR_DENY_ROLES = L2_AUTO_CLOSE_DENY_ROLES | {'orchestrator-watchdog', 'dashboard-watchdog'}
 
 def executor_policy_class(record, action, resolution, state) -> str | None
     # None => level_forbidden. Order: deny categories/roles -> claim present and fresh -> row match
     # -> row.actions contains action -> state[row.policy_class] == 'live' -> every evidence regex present.
-def coordinator_denied(record, now) -> bool   # True iff record.policy_class claimed within CLAIM_TTL
+def coordinator_denied(record, state, now) -> bool   # True iff a fresh executor claim names a class live in state
 ```
 
 Invariants: the table is the only enumeration of classes (the executor skill's class list and
@@ -231,10 +238,16 @@ pass the truth; the audit catches a lie).
 - `resolve_issue`: for `EXECUTOR_IDENTITY`, `executor_policy_class(...)` must return a class, else
   `level_forbidden`; `resolved_by` is stamped with the identity; `resolution_class` is required.
   For `COORDINATOR_IDENTITY`, `coordinator_denied(...)` → `{'code': 'claimed_by_executor',
-  'policy_class': ..., 'claimed_at': ...}`.
+  'policy_class': ..., 'claimed_at': ...}`. Both identity gates are judged on the snapshot and
+  again inside `EscalationQueue.resolve` under `escalation_id_lock`, on the record as re-read
+  there, with freshly read switches and a fresh clock, so close-path disjointness is strict: a
+  claim, release or class flip landing mid-call is honoured (amended 2026-11-09, esc-8477-2).
 - New tool `claim_policy_class(escalation_id, policy_class)`: executor-only, writes
   `policy_class`, `claimed_at`, `claimed_by`; refused if a fresh claim exists or the row's state
   is `off`. Compact drains return the claim fields.
+- New tool `release_policy_class(escalation_id)`: executor-only, clears `policy_class`,
+  `claimed_at` and `claimed_by` of a fresh executor claim; otherwise refused `release_refused`
+  with `policy_refusal` `no_fresh_claim` (amended 2026-11-09, esc-8477-2).
 - `stamp_triage` unchanged. `promote_to_l2`: `PROMOTE_ALLOWED` gains the executor identity.
 
 ### 5.3 Supervisor (`orchestrator/src/orchestrator/harness.py`)
@@ -298,7 +311,8 @@ ceiling; a breach pauses the executor supervisor, never the scheduler),
 | 1 | executor closes a live-class record | row `landing_provenance` live; record matches; evidence present; claim fresh | status dismissed; `resolved_by=orchestrator-escalation-executor`; `policy_class` set; DecisionRecord with evidence; `resolution_class` set |
 | 2 | executor acts on a shadow-class record | row state shadow | `level_forbidden`; record pending; `x_shadow_ruling` stamp accepted by the codec (class in `FIRST_TRANCHE_CLASSES`, action in `REVERSIBLE_ACTIONS`) |
 | 3 | executor acts on a deny-role record | `agent_role=orchestrator-watchdog` | `level_forbidden`; no claim possible |
-| 4 | coordinator applies to a freshly claimed record | claim 10 min old | `claimed_by_executor` error; `apply` reports the item, exit 4 |
+| 4 | coordinator applies to a freshly claimed record | claim 10 min old on a `live` class | `claimed_by_executor` error; `apply` reports the item, exit 4 |
+| 4a | coordinator applies to a record claimed on a shadow class | claim 10 min old, class shadow | ruling applied; `resolved_by=interactive:coordinator`; counted in the human tier |
 | 5 | coordinator applies to a record the executor closed a minute ago | status dismissed | `apply` refuses before resolving; nothing written; item listed |
 | 6 | coordinator applies after the claim expired | claim 7 h old, record pending | ruling applied; markers stamped; `resolved_by=interactive:coordinator`; counted in the human tier |
 | 7 | header-less client resolves anything | no headers | unchanged behaviour (full authority) |

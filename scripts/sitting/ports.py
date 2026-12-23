@@ -14,11 +14,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import _checkout as _checkout
 from dashboard.config import discover_root_escalation_url
 from escalation.store_identity import QueueKind
-from orchestrator.decision_registry import normalize_escalations_dir
 from shared.mcp_post import mcp_server_base
 from shared.project_layout import ESCALATION_QUEUE_RELPATH
+from shared.session.decisions import normalize_escalations_dir
 from sitting.inventory import QUEUE_TAGS, RECON_QUEUE_TAG, queue_project_root, queue_tag
 
 # Mirrors fused_memory.config.schema.ReconciliationConfig's escalation_host and

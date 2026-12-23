@@ -10,7 +10,6 @@ from escalation.models import (
     NOTE_TO_FILE_CLASS,
     PRE_SUBMIT_CHECK_RESOLVER,
     Escalation,
-    cascade_resolved_by,
 )
 from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 
@@ -41,6 +40,7 @@ def _esc(
     severity: str = 'blocking',
     note_to_file: bool = False,
     resolution_class: str | None = None,
+    cascade_parent_id: str | None = None,
 ) -> Escalation:
     return Escalation(
         id=esc_id,
@@ -57,6 +57,7 @@ def _esc(
         level=level,
         note_to_file=note_to_file,
         resolution_class=resolution_class,
+        cascade_parent_id=cascade_parent_id,
     )
 
 
@@ -187,14 +188,14 @@ class TestSelectRulings:
 
     def test_a_cascade_member_is_dropped_when_its_parent_is_selected(self):
         records = [
-            _esc('esc-4764-1', level=1, resolved_by=cascade_resolved_by('esc-L2-4764-1')),
+            _esc('esc-4764-1', level=1, cascade_parent_id='esc-L2-4764-1'),
             _esc('esc-L2-4764-1', level=2),
         ]
 
         assert _ids(select_rulings(records, since=None)) == ['esc-L2-4764-1']
 
     def test_a_cascade_member_is_kept_when_its_parent_is_not_selected(self):
-        records = [_esc('esc-4764-1', level=1, resolved_by=cascade_resolved_by('esc-L2-9999-1'))]
+        records = [_esc('esc-4764-1', level=1, cascade_parent_id='esc-L2-9999-1')]
 
         assert _ids(select_rulings(records, since=None)) == ['esc-4764-1']
 

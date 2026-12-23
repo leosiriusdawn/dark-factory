@@ -930,14 +930,14 @@ class TaskSteward:
         delivers that real prompt to the agent on resume, instead of its
         crash-recovery placeholder ('continue').
 
-        Before every re-dispatch the shared loop awaits ``rebuild_prompt``
+        Before every re-dispatch the shared loop awaits ``build_prompt``
         below.  It re-reads *escalation* from the queue and declines (None)
         once that record is no longer pending, so a retry never re-runs
         finished work.  Otherwise it rebuilds the full initial prompt from
         the LIVE record and freshly-gathered pending escalations; a fresh
         retry sends it, a resumed one keeps its own continuation.
         """
-        async def rebuild_prompt() -> str | None:
+        async def build_prompt() -> str | None:
             live = self.escalation_queue.get(escalation.id)
             if live is None or live.status != 'pending':
                 return None
@@ -989,6 +989,7 @@ class TaskSteward:
             mcp_config=mcp_config,
             strict_mcp_config=scope.strict_mcp_config,
             claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
+            codex_auth=scope.codex_auth,
             effort=decision.effort,
         )
         if self._session_id is not None:
@@ -1011,7 +1012,7 @@ class TaskSteward:
             config_dir=self._config_dir,
             backend=self.config.backends.steward,
             max_cap_retries=_MAX_CAP_RETRIES,
-            rebuild_prompt=rebuild_prompt,
+            build_prompt=build_prompt,
             resume_delivers_prompt=True,
             # NOTE: cost_store/run_id/task_id/project_id/role below are
             # consumed by invoke_with_cap_retry's OWN internal guarded
@@ -1399,7 +1400,8 @@ def _dismissal_was_overtaken(stored: Escalation) -> bool:
 
     BOTH terminal states count.  A winning ``resolve_issue`` lands
     ``'resolved'`` for ``resume``/``restart`` but ``'dismissed'`` for the
-    dismissing actions (``abandon`` / ``close_only``, ``server._DISMISS_ACTIONS``),
+    dismissing actions (``abandon`` / ``close_only``, the ``ARCHIVE_DISMISSED`` rows of
+    ``escalation/src/escalation/action_effects.py::ACTION_EFFECTS``),
     and the steward's own call was an atomic no-op either way — reading only
     ``'resolved'`` would report a deliberate agent abandon as a steward
     interruption and tell the workflow to resume the plan for it, the same

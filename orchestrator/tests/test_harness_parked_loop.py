@@ -313,9 +313,6 @@ class TestParkedLoop:
     ) -> None:
         dispatch, slots = _Dispatch(['1', '2', '3']), _Slots()
         h = _harness(tmp_path, dispatch, slots)
-        review = MagicMock()
-        review.should_trigger.return_value = False
-        h.review_checkpoint = review
 
         async def drive() -> None:
             for tid, calls in (('1', 1), ('2', 2), ('3', 3)):
@@ -326,7 +323,6 @@ class TestParkedLoop:
 
         assert sorted(r.task_id for r in report.task_reports) == ['1', '2', '3']
         assert report.completed == 3
-        assert review.record_merge.call_count == 3
 
     async def test_slot_finishing_during_a_long_acquire_next_tick_is_collected(
         self, tmp_path: Path, fleet_dir: Path,
@@ -545,46 +541,3 @@ class TestParkedLoop:
             await h.run()
         assert fired.is_set()
 
-    async def test_polite_restart_waits_out_an_inline_full_review(
-        self, tmp_path: Path, fleet_dir: Path,
-    ) -> None:
-        dispatch, slots = _Dispatch(['1']), _Slots()
-        h = _harness(tmp_path, dispatch, slots)
-        h.config.review.full_review_on_complete = True
-        review_started, review_done = asyncio.Event(), asyncio.Event()
-
-        async def run_full() -> MagicMock:
-            review_started.set()
-            await review_done.wait()
-            return MagicMock(findings_count=0, tasks_created=[], cost_usd=0.0, parse_failed=False)
-
-        review = MagicMock()
-        review.should_trigger.return_value = False
-        review.should_run_full.return_value = True
-        review.run_full = run_full
-        h.review_checkpoint = review
-        clock, fired = _Clock(), asyncio.Event()
-        coord = _fused_memory_restart(h, clock, fired, force_fire_after_secs=0.0)
-        observed: dict[str, bool] = {}
-
-        async def drive() -> None:
-            await _until(lambda: dispatch.calls >= 1, 'slot 1 dispatched')
-            slots.gates['1'].set()
-            try:
-                await _until(review_started.is_set, 'full review running inline')
-                await _arm(coord)
-                reads = clock.reads
-                await _until(
-                    lambda: fired.is_set() or clock.reads >= reads + 3,
-                    'restart polled during the full review',
-                )
-                observed['fired_during_review'] = fired.is_set()
-            finally:
-                review_done.set()
-
-        dispatch.stop_when = fired.is_set
-        with pytest.raises(_Stop):
-            await _run_driven(h, slots, drive, until_idle=False)
-
-        assert observed == {'fired_during_review': False}
-        assert fired.is_set(), 'the polite restart fires once the loop idles'

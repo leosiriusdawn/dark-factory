@@ -21,6 +21,7 @@ from typing import Any, Protocol
 
 from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
 from orchestrator.merge_lane.scan_lane import EntryVerdict
@@ -227,10 +228,12 @@ class LaneVerifyContext:
     retry_budgets: Callable[[], VerifyRetryBudgets]
     event_store: Callable[[], EventStore | None]
     escalation_queue: Callable[[], Any]
-    quarantine_divergent: Callable[[str], None]
+    quarantine_divergent: Callable[[str, str], None]
     halt_hook: Callable[[str], None]
     """The synchronous all-lane halt a concluded cross-check divergence fires,
     so the queue stops before any further adoption (task 2886)."""
     dry_run_handles: Callable[[], DryRunInvestigationHandles]
     main_health_probe: Callable[[], MainHealthProbeHandles]
+    known_red: Callable[[], KnownRedHandles | None] = lambda: None
+    """The known-red book and control spawner the lane's own in-flight verify carries (task 12435)."""
 

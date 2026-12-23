@@ -114,7 +114,7 @@ async def test_runner_close_drops_both_stamps_and_keeps_the_rest(stack: Stack) -
 async def test_cancel_drops_both_stamps(stack: Stack) -> None:
     task_id = await stack.seed('blocked', 'cancelled gate', _STAMPED)
 
-    result = await stack.call('set_task_status', id=task_id, status='cancelled')
+    result = await stack.call('set_task_status', id=task_id, status='cancelled', cancel_reason={'kind': 'moot'})
 
     assert 'error' not in result, result
     row = await stack.read(task_id)

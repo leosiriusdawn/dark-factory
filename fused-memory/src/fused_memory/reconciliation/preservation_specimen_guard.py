@@ -101,6 +101,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 
 from shared.task_statuses import TaskStatus
 
+from fused_memory.models.reconciliation import StageId
 from fused_memory.recon_state.standing_decision_constants import (
     MEM0_KIND_INVESTIGATION_OUTCOME,
 )
@@ -1042,22 +1043,20 @@ def _is_str_list(value: Any) -> TypeGuard[list[str]]:
 
 
 def _observation_from_stage_report(
-    report: StageReport | dict[str, Any] | None,
+    report: StageReport | None,
 ) -> _CorroborationObservation | None:
     """The observation a past Stage-1 report recorded, or ``None`` if it recorded none.
 
-    Reads ``.stats`` from a ``StageReport`` or ``['stats']`` from the plain dict
-    the journal keeps for a report it could not parse.  ``None`` unless both
-    stats are lists of ``str`` that satisfy ``unresolved ⊆ candidates`` — a
-    pre-change row, an error report or a garbled one says nothing about any
-    task.
+    ``None`` unless both stats are lists of ``str`` that satisfy
+    ``unresolved ⊆ candidates`` — a pre-change row, an error report or a
+    garbled one says nothing about any task.
 
     Total over malformed input — every value here comes off a journal row.
     Pure, sync, no I/O.
     """
     if report is None:
         return None
-    stats = report.get('stats') if isinstance(report, dict) else report.stats
+    stats = report.stats
     if not isinstance(stats, dict):
         return None
     candidates = stats.get(CANDIDATE_TASK_IDS_STAT)
@@ -1106,8 +1105,9 @@ async def _prior_observations(
             project_id, run_id, exc_info=True,
         )
         return []
+    stage_id = StageId(stage_key)
     return [
-        None if run.id == run_id else _observation_from_stage_report(run.stage_reports.get(stage_key))
+        None if run.id == run_id else _observation_from_stage_report(run.stage_reports.get(stage_id))
         for run in runs
     ]
 

@@ -37,6 +37,7 @@ from orchestrator.branch_stack import (
     ORPHANED_EDGES_GRACE_SECS,
     BaseEdge,
     BaseEdgesRead,
+    CherryRead,
     EdgeKind,
     RestackBlocked,
     RestackConflict,
@@ -51,6 +52,7 @@ from orchestrator.branch_stack import (
     StackTarget,
     base_owners,
     foreign_commit_cut,
+    read_cherry,
     rebase_own_delta,
     restack_failure,
     restack_own_delta,
@@ -58,7 +60,7 @@ from orchestrator.branch_stack import (
 )
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.ref_ledger import GitRunner
+from orchestrator.ref_ledger import GitReadError, GitRunner
 
 pytestmark = pytest.mark.medium
 
@@ -896,6 +898,77 @@ class TestForeignCommitCut:
     ) -> None:
         with pytest.raises(StackInspectionError):
             await _cut(stacked, tip='deadbeef' * 5, base=stacked.p_tip)
+
+
+# ---------------------------------------------------------------------------
+# read_cherry
+# ---------------------------------------------------------------------------
+
+
+async def _branch_with_one_commit_picked(s: Stacked) -> tuple[str, str, str]:
+    """task/X from main with x1 then x2; x1 is cherry-picked onto a moved main.
+
+    Main moves first so the pick is a new sha: picked onto x1's own parent in
+    the same second, it would reproduce x1 exactly and make x1 an ancestor.
+    Returns (x1, x2, x tip), the BRANCH-side shas.
+    """
+    x_wt = await _add_branch(s.git_ops, 'X', 'main')
+    x1 = await _commit_file(x_wt, 'x1.txt', 'x1\n')
+    x2 = await _commit_file(x_wt, 'x2.txt', 'x2\n')
+    await _commit_file(s.repo, 'moved.txt', 'main moved\n')
+    await _git(s.repo, 'cherry-pick', x1)
+    assert await _rev_parse(s.repo, 'main') != x1
+    return x1, x2, x2
+
+
+@pytest.mark.asyncio
+class TestReadCherry:
+    async def test_names_the_equivalent_and_the_missing_branch_commits(
+        self, stacked: Stacked,
+    ) -> None:
+        x1, x2, x_tip = await _branch_with_one_commit_picked(stacked)
+
+        read = await read_cherry(_run, stacked.repo, upstream='main', head=x_tip)
+
+        assert read == CherryRead(equivalent=(x1,), missing=(x2,))
+
+    async def test_a_limit_lists_only_the_commits_above_it(self, stacked: Stacked) -> None:
+        x1, x2, x_tip = await _branch_with_one_commit_picked(stacked)
+
+        read = await read_cherry(_run, stacked.repo, upstream='main', head=x_tip, limit=x1)
+
+        assert read == CherryRead(equivalent=(), missing=(x2,))
+
+    async def test_a_head_whose_only_commit_beyond_upstream_is_a_merge_lists_nothing(
+        self, stacked: Stacked,
+    ) -> None:
+        x_wt = await _add_branch(stacked.git_ops, 'X', 'main')
+        await _commit_file(stacked.repo, 'c.txt', 'main moved\n')
+        await _git(x_wt, 'merge', '--no-ff', '-m', 'merge main', 'main')
+        x_tip = await _rev_parse(x_wt, 'HEAD')
+        assert (await _git(stacked.repo, 'rev-list', x_tip, '^main')).split() == [x_tip]
+
+        read = await read_cherry(_run, stacked.repo, upstream='main', head=x_tip)
+
+        assert read == CherryRead(equivalent=(), missing=())
+
+    async def test_a_failed_read_raises(self, stacked: Stacked) -> None:
+        with pytest.raises(GitReadError):
+            await read_cherry(_run, stacked.repo, upstream='main', head='refs/heads/no-such')
+
+    @pytest.mark.parametrize('bad', [f'? {"b" * 40}', '-', f'+{"b" * 40}'])
+    async def test_a_line_it_cannot_parse_raises_naming_it(self, tmp_path: Path, bad: str) -> None:
+        """A misparse is never read as containment: one line that is not
+        ``- <sha>`` or ``+ <sha>`` refuses the whole read, even after a good one."""
+
+        async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+            assert cmd == ['git', 'cherry', 'main', 'x-tip']
+            return 0, f'- {"a" * 40}\n{bad}\n', ''
+
+        with pytest.raises(GitReadError) as raised:
+            await read_cherry(run, tmp_path, upstream='main', head='x-tip')
+
+        assert f'unexpected line {bad!r}' in str(raised.value)
 
 
 # ---------------------------------------------------------------------------

@@ -83,10 +83,13 @@ def mcp_server(memory_service, task_interceptor):
 
 _COLD_START = {
     'skip_counts': {},
+    'passed_over_counts': {},
     'parks': {},
     'park_stacks': {},
     'pin_reservations': {},
     'effective_priorities': {},
+    'pin_orders': {},
+    'base_tiers': {},
     'pin_queue': [],
     'start_first_queue': [],
     'overrides': {},

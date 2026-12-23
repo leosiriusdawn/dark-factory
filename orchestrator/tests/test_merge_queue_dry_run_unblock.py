@@ -48,6 +48,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.dry_run_unblock import investigation_task_name
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.verify_failure_outcome import (
@@ -473,8 +474,8 @@ class TestUnscopedTypecheckFailedSpawns:
             # real scoped verification in a real `_mainprobe-` worktree.
             with (
                 patch(
-                    'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                    new=AsyncMock(return_value=(True, MAIN_SHA)),
+                    'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                    new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
                 ),
             ):
                 outcome = await _drive_verify_with_handles(

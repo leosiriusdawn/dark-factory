@@ -26,16 +26,20 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
+    TestFileIndex,
     enumerate_test_files,
     enumeration_digest,
     excluded_bits,
     excluded_from_bits,
     is_bound_due,
     is_rotation_turn,
+    owning_module,
     plan_selection,
     select_or_unavailable,
     uncovered_moves,
 )
+from orchestrator.verify_cmd import parse_config_command
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 
 _NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 _PRICES = Prices(leak_full_runs=25, delay_full_runs_per_request=0.05, false_red_full_runs=0.05)
@@ -282,6 +286,42 @@ class TestSelection:
             _snapshot(_state('b.py'), _state('a.py'))
 
 
+def _decision(path: str, run: RunReason | None, seconds: float) -> FileDecision:
+    return FileDecision(path=path, cls=FileClass.REST, run=run, value=0.0, seconds=seconds)
+
+
+def _selection(*decisions: FileDecision) -> MergeTestSelection:
+    return MergeTestSelection(
+        tip_commit='c' * 40, cursor=3, fit_id=7,
+        enumeration_digest=enumeration_digest(d.path for d in decisions),
+        decisions=decisions, trimmed=0,
+    )
+
+
+class TestSelectionForThePlanner:
+    """The two members the planner and the gate read (task 12428)."""
+
+    def test_left_out_seconds_maps_exactly_the_left_out_files(self):
+        selection = _selection(
+            _decision('A/tests/test_a.py', None, 4.0),
+            _decision('A/tests/test_b.py', RunReason.CHANGED, 9.0),
+            _decision('B/tests/test_c.py', None, 0.5),
+        )
+
+        assert selection.left_out_seconds == {'A/tests/test_a.py': 4.0, 'B/tests/test_c.py': 0.5}
+
+    def test_with_trimmed_takes_the_plans_trimmed_count(self):
+        selection = _selection(_decision('A/tests/test_a.py', None, 4.0))
+        cmd = parse_config_command('pytest tests/')
+        plan = VerifyPlan(runs=(
+            PlannedRun('A', cmd, ScopeKind.SCHEDULED, 'pytest: a', trimmed_exclusions=2),
+            PlannedRun('B', cmd, ScopeKind.SCHEDULED, 'pytest: b', trimmed_exclusions=3),
+            PlannedRun('B', cmd, ScopeKind.FULL_SUITE, 'lint: b'),
+        ))
+
+        assert selection.with_trimmed(plan) == dataclasses.replace(selection, trimmed=5)
+
+
 class TestTimesAreAware:
     """A naive time beside an aware one would make plan_selection raise on the subtraction, so neither is built."""
 
@@ -376,3 +416,114 @@ def test_unavailable_reasons_are_the_seven_of_the_contract():
         'no_module_plan',
         'enumeration_mismatch',
     ]
+
+
+def _bound_cursor(path: str, *, turn: bool) -> int:
+    return next(c for c in range(10_000) if is_rotation_turn(path, c, _BOUND) is turn)
+
+
+class TestRunReasonFacts:
+    """The two VALUE facts the run-reason code carries (PRD §14): bound due and rotation turn."""
+
+    @pytest.mark.parametrize(
+        ('moves', 'turn', 'bound_due', 'rotation_turn'),
+        [
+            (_BOUND - 1, False, True, False),
+            (0, True, False, True),
+            (_BOUND - 1, True, True, True),
+            (0, False, False, False),
+        ],
+    )
+    def test_value_file_records_bound_due_and_rotation_turn(self, moves, turn, bound_due, rotation_turn):
+        state = _state(moves=moves)
+        decision = _decide(state, fit=model_fit(seconds={}), cursor=_bound_cursor(_PATH, turn=turn))
+        assert decision.run is RunReason.VALUE
+        assert (decision.bound_due, decision.rotation_turn) == (bound_due, rotation_turn)
+
+    def test_unknown_moves_value_file_is_bound_due(self):
+        decision = _decide(_state(moves=None), fit=model_fit(seconds={}), cursor=_bound_cursor(_PATH, turn=False))
+        assert (decision.run, decision.bound_due) == (RunReason.VALUE, True)
+
+    @pytest.mark.parametrize(
+        ('state', 'turn', 'reason'),
+        [
+            (_state(changed=True, moves=_BOUND - 1), True, RunReason.CHANGED),
+            (_state(moves=_BOUND - 1), True, RunReason.BOUND),
+            (_state(moves=_BOUND - 2), True, RunReason.ROTATION),
+            (_state(moves=_BOUND - 2), False, None),
+        ],
+    )
+    def test_non_value_decisions_carry_neither_fact(self, state, turn, reason):
+        decision = _decide(state, cursor=_bound_cursor(_PATH, turn=turn))
+        assert decision.run is reason
+        assert (decision.bound_due, decision.rotation_turn) == (False, False)
+
+    def test_reasons_and_excluded_are_unchanged(self):
+        snapshot, fit = _mixed_snapshot()
+        selection = plan_selection(snapshot, fit, _PARAMS)
+        assert [d.run for d in selection.decisions] == [None, RunReason.CHANGED, RunReason.VALUE, None]
+        assert selection.excluded == frozenset({'A/tests/test_a.py', 'B/tests/test_d.py'})
+
+
+class TestTreeHelperChangedModules:
+    def test_defaults_to_empty(self):
+        assert _snapshot(_state()).tree_helper_changed_modules == frozenset()
+
+    def test_forces_nothing(self):
+        snapshot = dataclasses.replace(
+            _snapshot(_state(moves=0), cursor=_bound_cursor(_PATH, turn=False)),
+            tree_helper_changed_modules=frozenset({'A'}),
+        )
+        (decision,) = plan_selection(snapshot, _FIT, _PARAMS).decisions
+        assert decision.run is not RunReason.HELPER_CHANGED
+        assert decision.run is None
+
+
+class TestOwningModule:
+    def test_deepest_prefix_wins(self):
+        assert owning_module('A/sub/tests/test_x.py', frozenset({'A', 'A/sub'})) == 'A/sub'
+
+    def test_shallower_prefix_when_no_deeper(self):
+        assert owning_module('A/other/test_x.py', frozenset({'A', 'A/sub'})) == 'A'
+
+    @pytest.mark.parametrize('root', ['.', ''])
+    def test_root_module_when_only_root_holds_it(self, root):
+        assert owning_module('C/tests/test_x.py', frozenset({'A', root})) == root
+
+    def test_none_when_nothing_holds_it(self):
+        assert owning_module('C/tests/test_x.py', frozenset({'A'})) is None
+
+    def test_needs_a_whole_path_segment(self):
+        assert owning_module('AB/tests/test_x.py', frozenset({'A'})) is None
+
+
+class TestTestFileIndex:
+    _FILES = ('A/tests/test_x.py', 'A/tests/sub/test_y.py', 'B/tests/test_x.py', 'test_root.py')
+
+    @pytest.mark.parametrize(
+        ('test_id', 'module', 'expected'),
+        [
+            ('tests.test_x::test_it', 'A', ['A/tests/test_x.py']),
+            ('tests.test_x.TestCase::test_it', 'A', ['A/tests/test_x.py']),
+            ('tests.sub.test_y::test_it', 'A/', ['A/tests/sub/test_y.py']),
+            ('tests/sub/test_y.py::TestCase::test_it', 'A', ['A/tests/sub/test_y.py']),
+            ('tests.test_x::test_it', 'B', ['B/tests/test_x.py']),
+            ('A.tests.test_x::test_it', '', ['A/tests/test_x.py']),
+            ('test_root::test_it', '.', ['test_root.py']),
+            ('tests.test_xy::test_it', 'A', []),
+            ('tests.test_missing::test_it', 'A', []),
+            ('tests.test_x::test_it', 'C', []),
+        ],
+    )
+    def test_names_each_file_an_id_names(self, test_id, module, expected):
+        assert TestFileIndex(self._FILES).files_of(test_id, module) == expected
+
+    def test_thousands_of_ids_over_a_tree_sized_enumeration(self):
+        files = tuple(sorted(f'm{i % 7}/tests/test_{i:05d}.py' for i in range(3246)))
+        index = TestFileIndex(files)
+        named = [
+            index.files_of(f"{path.split('/', 1)[1].removesuffix('.py').replace('/', '.')}::test_{n}", path.split('/')[0])
+            for path in files for n in range(2)
+        ]
+        assert [found for found in named if len(found) != 1] == []
+        assert sorted({found[0] for found in named}) == list(files)

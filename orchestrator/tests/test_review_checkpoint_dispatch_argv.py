@@ -1,5 +1,6 @@
 """The deep reviewer's dispatch argv denies the uncalled built-ins and follows
-config.strict_mcp_config (task 10451) and config.claude_md_in_system_prompt (task 10454)."""
+config.strict_mcp_config (task 10451), config.claude_md_in_system_prompt (task 10454)
+and config.codex_auth (task 14423)."""
 
 from __future__ import annotations
 
@@ -7,12 +8,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
+from _dispatch_argv import assert_uncalled_builtins_denied, invoke_agent_argv
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
 from _review_checkpoint_root import review_scratch_root
 from shared.cli_result import AgentResult
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.verify import VerifyResult
@@ -23,6 +25,7 @@ pytestmark = pytest.mark.medium
 def _make_checkpoint(
     *, strict_mcp_config: bool, project_root: Path,
     claude_md_in_system_prompt: list[str] | None = None,
+    codex_auth: CodexAuth = CodexAuth.ANY,
 ) -> ReviewCheckpoint:
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.project_root = project_root
@@ -37,6 +40,7 @@ def _make_checkpoint(
     config.escalation.port = 9999
     config.strict_mcp_config = strict_mcp_config
     config.claude_md_in_system_prompt = claude_md_in_system_prompt or []
+    config.codex_auth = codex_auth
     stamp_stock_routing_config(config)
 
     mcp = MagicMock()
@@ -70,7 +74,7 @@ async def test_deep_reviewer_dispatch_argv(monkeypatch, strict):
     with review_scratch_root('review-dispatch-argv-') as project_root:
         await _make_checkpoint(strict_mcp_config=strict, project_root=project_root).run_focused()
 
-    argv = claude_argv(mock_invoke.call_args.kwargs)
+    argv = await invoke_agent_argv(mock_invoke.call_args.kwargs)
     assert_uncalled_builtins_denied(argv, 'deep_reviewer')
     assert ('--strict-mcp-config' in argv) is strict
 
@@ -89,3 +93,16 @@ async def test_deep_reviewer_dispatch_forwards_the_claude_md_switch(monkeypatch,
         ).run_focused()
 
     assert mock_invoke.call_args.kwargs['claude_md_in_system_prompt'] is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('codex_auth', list(CodexAuth), ids=[auth.value for auth in CodexAuth])
+async def test_deep_reviewer_dispatch_forwards_the_configs_codex_auth(monkeypatch, codex_auth):
+    mock_invoke = _patch_dispatch(monkeypatch)
+
+    with review_scratch_root('review-dispatch-argv-') as project_root:
+        await _make_checkpoint(
+            strict_mcp_config=False, project_root=project_root, codex_auth=codex_auth,
+        ).run_focused()
+
+    assert mock_invoke.call_args.kwargs['codex_auth'] is codex_auth

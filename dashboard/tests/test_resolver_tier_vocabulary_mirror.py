@@ -1,50 +1,61 @@
-"""The frontend resolver-tier whitelists mirror escalation.classify.RESOLVER_TIERS.
+"""The frontend's resolver-tier handling mirrors escalation.classify.RESOLVER_TIERS.
 
-INV-10 tier 2 (docs/legibility/design-invariants.md): each JS array literal is
-read out of its source file and compared with the live Python tuple. A tier
-missing from a whitelist would fold into 'other-auto'
-(tab_escalation_analytics.jsx::resolverTierKey) and render as the wrong signal.
+INV-10 tier 2 (docs/legibility/design-invariants.md): the live Python tuple is
+compared with what the frontend DOES with the tiers, read through
+dashboard/tests/js/_resolver_tier_probe.mjs, which renders the real scripts
+in the jsdom harness. A tier missing from the analytics tab's whitelist would
+fold into 'other-auto' (tab_escalation_analytics.jsx::resolverTierKey) and
+render as the wrong signal; a tier the flow layout does not know is placed out
+of canonical order (esc_flow_layout.js::TIER_ORDER).
+
+Not caught: a stale EXTRA entry in esc_flow_layout.js's TIER_ORDER (it has no
+rendered effect), and a stale colour key for 'unknown' itself.
 """
 
 from __future__ import annotations
 
-import ast
-import re
+import json
 from pathlib import Path
 
 import pytest
+from _dashboard_helpers import node_path
 from escalation.classify import RESOLVER_TIERS
+from shared.testing_own_time import run_on_own_time
 
-_REDUX = Path(__file__).resolve().parents[1] / 'src' / 'dashboard' / 'static' / 'redux'
-_ANALYTICS_TAB = _REDUX / 'tab_escalation_analytics.jsx'
-_FLOW_LAYOUT = _REDUX / 'esc_flow_layout.js'
-_OBJECT_KEY = re.compile(r"^\s*(?:'([^']+)'|([A-Za-z_$][\w$]*))\s*:", re.M)
+pytestmark = pytest.mark.large
 
+_PROBE = Path(__file__).parent / 'js' / '_resolver_tier_probe.mjs'
 
-def _declaration(path: Path, name: str, opener: str, closer: str) -> str:
-    """The text between *name*'s opener and closer, failing unless declared exactly once."""
-    pattern = re.compile(rf'^const {re.escape(name)} = {re.escape(opener)}(.*?){re.escape(closer)};', re.M | re.S)
-    found = pattern.findall(path.read_text())
-    assert len(found) == 1, f'{path.name}: expected one `const {name} = {opener}...{closer};`, found {len(found)}'
-    return found[0]
+# Node's own time to build the jsdom window and render the probe; a loaded host
+# stretches only the wall clock, which run_on_own_time does not count.
+_PROBE_OWN_TIME_BUDGET_S = 120.0
 
 
-def _array_literal(path: Path, name: str) -> list[str]:
-    values = ast.literal_eval(f'[{_declaration(path, name, "[", "]")}]')
-    assert values and all(isinstance(v, str) for v in values), f'{path.name}: {name} is not a list of strings'
-    return values
+@pytest.fixture(scope='module')
+def frontend() -> dict:
+    """The probe's report for the live tiers: ``{flow: [...], stacks: [{key, color}, ...]}``."""
+    result = run_on_own_time(
+        [node_path(), str(_PROBE), json.dumps(list(RESOLVER_TIERS))],
+        budget=_PROBE_OWN_TIME_BUDGET_S,
+    )
+    assert result.returncode == 0, (
+        f'{_PROBE.name} exited {result.returncode}\n'
+        f'stdout: {result.stdout}\nstderr: {result.stderr}'
+    )
+    return json.loads(result.stdout)
 
 
-@pytest.mark.parametrize(
-    ('path', 'name'), [(_ANALYTICS_TAB, '_RESOLVER_TIERS'), (_FLOW_LAYOUT, 'TIER_ORDER')],
-    ids=['analytics-tab', 'flow-layout'],
-)
-def test_the_whitelist_is_the_record_tier_vocabulary_in_order(path: Path, name: str):
-    assert _array_literal(path, name) == list(RESOLVER_TIERS)
+def test_the_flow_layout_orders_the_record_tiers_canonically(frontend: dict):
+    """Handed the tiers in reverse, the flow diagram's tier column lists them as RESOLVER_TIERS does."""
+    assert frontend['flow'] == list(RESOLVER_TIERS)
 
 
-def test_every_tier_colour_names_a_record_tier():
-    body = _declaration(_ANALYTICS_TAB, '_TIER_COLORS', '{', '}')
-    keys = [quoted or bare for quoted, bare in _OBJECT_KEY.findall(body)]
-    assert keys, '_TIER_COLORS has no keys'
-    assert set(keys) <= set(RESOLVER_TIERS), sorted(set(keys) - set(RESOLVER_TIERS))
+def test_the_tier_absorption_chart_stacks_exactly_the_record_vocabulary(frontend: dict):
+    """No record tier folds into 'other-auto', and the chart stacks no tier the records lack."""
+    assert [stack['key'] for stack in frontend['stacks']] == list(RESOLVER_TIERS)
+
+
+def test_every_record_tier_draws_in_a_colour_of_its_own(frontend: dict):
+    """A tier whose colour entry no longer names it falls back to the neutral colour 'unknown' uses."""
+    colours = [stack['color'] for stack in frontend['stacks']]
+    assert len(set(colours)) == len(RESOLVER_TIERS), colours

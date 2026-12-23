@@ -19,6 +19,7 @@ from _scheduler_owner import schedulers as schedulers
 from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
 from shared.mcp_envelope import resolver_failed
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import HoldRecord
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
 from shared.task_metadata_wire import coerce_task_metadata
@@ -37,7 +38,6 @@ from orchestrator.event_store import EventType
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.lock_table import ModuleLockTable
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideStore
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
@@ -51,7 +51,7 @@ from orchestrator.scheduler import (
     files_to_modules,
     normalize_lock,
 )
-from orchestrator.streaks import StreakCounter, StreakRegistry
+from orchestrator.streaks import StreakCounter
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
 
 
@@ -5995,7 +5995,7 @@ class TestReserveNowShortCircuit:
         otherwise be cleared when A dispatches successfully as top candidate).
         B uses different modules and IS dispatched.
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6066,7 +6066,7 @@ class TestReserveNowShortCircuit:
         """
         import logging as _logging
 
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6135,7 +6135,7 @@ class TestReserveNowShortCircuit:
         """
         import logging as _logging
 
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6208,7 +6208,7 @@ class TestSchedulerOverrideStoreInjection:
 
     def test_init_accepts_explicit_override_store(self, tmp_path):
         """Scheduler(config, override_store=...) stores the instance."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'overrides.db')
@@ -6219,7 +6219,7 @@ class TestSchedulerOverrideStoreInjection:
     @pytest.mark.asyncio
     async def test_acquire_next_queries_override_store_when_present(self, tmp_path):
         """acquire_next() runs without error when an override_store is wired in."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'overrides.db')
@@ -6259,8 +6259,9 @@ class TestSchedulerOverrideRestartSemantics:
         fresh user actions.  Emitting them would spam downstream consumers and
         confuse them into treating a restart as a batch of new user commands.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6326,7 +6327,7 @@ class TestPinDispatch:
         Without pin: B (critical) would score higher and be dispatched first.
         With pin on A: A must dispatch even though B has a far higher score.
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6369,10 +6370,14 @@ class TestPinDispatch:
 
         A is pinned pin_order=1 but its module (compiler/src) is already held by 'seed'.
         B is pinned pin_order=2 with a free module (eval/src).
-        Result: B is dispatched.  A accumulates NO skip bookkeeping.
+        Result: B is dispatched.  A, the score-top (equal score, smaller id),
+        accrues exactly one skip: a pin changes nobody's fairness, so the
+        best-scored candidate accrues a skip on a tick where a pinned-tier
+        candidate dispatches (plans/priority-at-later-gates-prd.md D6, task 9939).
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6413,15 +6418,14 @@ class TestPinDispatch:
         assert result is not None
         assert result.task_id == 'B'
 
-        # A must have accumulated NO skip bookkeeping.
-        assert scheduler._skip_count.get('A', 0) == 0
+        # A, the passed-over score-top, accrues one skip (D6).
+        assert dict(scheduler.get_state_snapshot().skip_counts) == {'A': 1}
 
-        # No task_skipped event must have been emitted for A.
         skipped_for_a = [
-            e for e in event_store.events
+            e[1]['data']['skip_count'] for e in event_store.events
             if e[0] == EventType.task_skipped.value and e[1].get('task_id') == 'A'
         ]
-        assert skipped_for_a == [], f'Unexpected task_skipped events for A: {skipped_for_a}'
+        assert skipped_for_a == [1]
 
 
 class TestOverrideGCIntegration:
@@ -6437,7 +6441,7 @@ class TestOverrideGCIntegration:
         B = done    (override must be removed by GC).
         C = cancelled (override must be removed by GC).
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6493,7 +6497,7 @@ class TestOverrideGCIntegration:
         """
         from datetime import datetime, timedelta
 
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         now_dt = datetime.now(UTC)
 
@@ -6546,8 +6550,9 @@ class TestOverrideEventEmission:
         Tick 2: boost='high' set on A → priority_override_set emitted.
         Tick 3: boost cleared → priority_override_cleared emitted.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6618,8 +6623,9 @@ class TestOverrideEventEmission:
         Tick 3: reorder [B, A] → pin_queue_reordered with new_order=['B','A'].
         Tick 4: unpin A → task_unpinned for A.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6702,8 +6708,9 @@ class TestOverrideEventEmission:
         fully described by task_pinned; emitting pin_queue_reordered on top
         would be redundant noise for downstream consumers.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6763,8 +6770,9 @@ class TestOverrideEventEmission:
         implicitly shift), but the change is already described by task_unpinned.
         Consumers that need the updated order can re-query get_pin_queue.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6830,8 +6838,9 @@ class TestOverrideEventEmission:
         Net-new coverage: existing tests assert pin events individually but
         never the recomposition-equals-snapshot invariant.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -8188,13 +8197,13 @@ class TestSchedulerPause:
         return scheduler
 
     def test_pause_sets_is_paused_and_reason(self, scheduler: Scheduler):
-        scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
+        scheduler.pause('cost-ceiling', PauseClass.COST_CEILING)
         assert scheduler.is_paused is True
-        assert scheduler.pause_reason == 'watcher-crashloop'
+        assert scheduler.pause_reason == 'cost-ceiling'
 
     def test_resume_clears_pause(self, scheduler: Scheduler):
-        scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
-        scheduler.resume(PauseClass.WATCHER_GUARD)
+        scheduler.pause('cost-ceiling', PauseClass.COST_CEILING)
+        scheduler.resume(PauseClass.COST_CEILING)
         assert scheduler.is_paused is False
         assert scheduler.pause_reason is None
 
@@ -8288,7 +8297,9 @@ class TestSchedulerPause:
         scheduler.resume(PauseClass.COST_CEILING)
         assert scheduler.get_state_snapshot().pause_class is None
 
-    @pytest.mark.parametrize('refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP])
+    @pytest.mark.parametrize(
+        'refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP, PauseClass.WATCHER_GUARD],
+    )
     def test_a_class_the_policy_refuses_is_never_held(self, refused: PauseClass):
         scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
 
@@ -8353,7 +8364,7 @@ class TestSchedulerPause:
         """get_state_snapshot() reflects the current pause state.
 
         - Fresh scheduler: is_paused=False, pause_reason=None.
-        - After pause('watcher_crashloop: test reason'): is_paused=True, pause_reason=='watcher_crashloop: test reason'.
+        - After pause('cost_ceiling_orch_exceeded: test reason'): is_paused=True, pause_reason=='cost_ceiling_orch_exceeded: test reason'.
         - After resume(): is_paused=False, pause_reason=None.
         """
         # Fresh scheduler — not paused.
@@ -8366,8 +8377,8 @@ class TestSchedulerPause:
         )
 
         # After pause — snapshot must reflect the paused state.
-        reason = 'watcher_crashloop: 3 restarts in 1h'
-        scheduler.pause(reason, PauseClass.WATCHER_GUARD)
+        reason = 'cost_ceiling_orch_exceeded: $5.00 spent'
+        scheduler.pause(reason, PauseClass.COST_CEILING)
         snap_paused = scheduler.get_state_snapshot()
         assert snap_paused.is_paused is True, (
             f"Expected is_paused=True after pause; got {snap_paused.is_paused!r}"
@@ -8377,7 +8388,7 @@ class TestSchedulerPause:
         )
 
         # After resume — snapshot must return to unpaused state.
-        scheduler.resume(PauseClass.WATCHER_GUARD)
+        scheduler.resume(PauseClass.COST_CEILING)
         snap_resumed = scheduler.get_state_snapshot()
         assert snap_resumed.is_paused is False, (
             f"Expected is_paused=False after resume; got {snap_resumed.is_paused!r}"
@@ -8663,13 +8674,13 @@ class TestParkStopTrip:
     @pytest.mark.asyncio
     async def test_trips_while_another_class_holds_and_leaves_the_hold_alone(self):
         scheduler, trips = _park_stop_scheduler()
-        scheduler.pause('watcher', PauseClass.WATCHER_GUARD)
+        scheduler.pause('held', PauseClass.COST_CEILING)
 
         await _block(scheduler, '1', '2', '3')
 
         assert len(trips) == 1
-        assert scheduler.pause_class is PauseClass.WATCHER_GUARD
-        assert scheduler.pause_reason == 'watcher'
+        assert scheduler.pause_class is PauseClass.COST_CEILING
+        assert scheduler.pause_reason == 'held'
 
     @pytest.mark.asyncio
     async def test_concurrent_transitions_trip_once(self):
@@ -8701,8 +8712,8 @@ class TestParkStopTrip:
         await _block(scheduler, '1', '2', '3')
         assert len(trips) == 1
 
-        scheduler.pause('watcher', PauseClass.WATCHER_GUARD)
-        scheduler.resume(PauseClass.WATCHER_GUARD)
+        scheduler.pause('held', PauseClass.COST_CEILING)
+        scheduler.resume(PauseClass.COST_CEILING)
 
         assert scheduler.parked_window_churn_count == 3
 
@@ -10038,7 +10049,7 @@ class TestApplyExternalDepPolicyCancelled:
     async def test_cancelled_dep_does_not_touch_unresolved_counter(
         self, scheduler: Scheduler
     ):
-        """Cancelled dep must NOT increment _external_unresolved_counts."""
+        """Cancelled dep must NOT increment _streak_external_unresolved."""
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_external_dep_block=AsyncMock())
 
         task = {
@@ -10053,9 +10064,9 @@ class TestApplyExternalDepPolicyCancelled:
             [task], external_cache, external_err=None
         )
 
-        assert scheduler._external_unresolved_counts == {}, (
+        assert scheduler._streak_external_unresolved.tracked() == frozenset(), (
             f'Unresolved counter must remain empty for cancelled; '
-            f'got {scheduler._external_unresolved_counts!r}'
+            f'got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     @pytest.mark.asyncio
@@ -10144,7 +10155,7 @@ class TestApplyExternalDepPolicyUnresolved:
         )
 
         callback.assert_not_called()
-        assert scheduler._external_unresolved_counts.get(('10', 'dark_factory:5'), 0) == 1
+        assert scheduler._streak_external_unresolved.value(('10', 'dark_factory:5')) == 1
 
     @pytest.mark.asyncio
     async def test_sentinel_at_threshold_fires_callback(self, scheduler: Scheduler):
@@ -10181,16 +10192,16 @@ class TestApplyExternalDepPolicyUnresolved:
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:5': 'unknown_task'}, external_err=None
         )
-        assert scheduler._external_unresolved_counts.get(('10', 'dark_factory:5')) == 1
+        assert scheduler._streak_external_unresolved.value(('10', 'dark_factory:5')) == 1
 
         # Tick 2 — dep resolves to 'pending' (real live status)
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:5': 'pending'}, external_err=None
         )
         # Counter must be gone (reset)
-        assert ('10', 'dark_factory:5') not in scheduler._external_unresolved_counts, (
+        assert ('10', 'dark_factory:5') not in scheduler._streak_external_unresolved.tracked(), (
             f'Counter should be reset; got '
-            f'{scheduler._external_unresolved_counts!r}'
+            f'{scheduler._streak_external_unresolved.tracked()!r}'
         )
         # No callback (pending → wait silently)
         callback.assert_not_called()
@@ -10208,13 +10219,13 @@ class TestApplyExternalDepPolicyUnresolved:
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:5': 'unknown_task'}, external_err=None
         )
-        assert scheduler._external_unresolved_counts.get(('10', 'dark_factory:5')) == 1
+        assert scheduler._streak_external_unresolved.value(('10', 'dark_factory:5')) == 1
 
         # Tick 2 — dep is done
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:5': 'done'}, external_err=None
         )
-        assert ('10', 'dark_factory:5') not in scheduler._external_unresolved_counts
+        assert ('10', 'dark_factory:5') not in scheduler._streak_external_unresolved.tracked()
         callback.assert_not_called()
 
 
@@ -10261,7 +10272,7 @@ class TestApplyExternalDepPolicyTransientErr:
 
     @pytest.mark.asyncio
     async def test_transient_err_no_counter_increment(self, scheduler: Scheduler):
-        """external_err set → _external_unresolved_counts stays empty (no increment)."""
+        """external_err set → _streak_external_unresolved stays empty (no increment)."""
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_external_dep_block=AsyncMock())
         task = self._pending_task()
 
@@ -10271,8 +10282,8 @@ class TestApplyExternalDepPolicyTransientErr:
             external_err=RuntimeError('registry timeout'),
         )
 
-        assert scheduler._external_unresolved_counts == {}, (
-            f'Expected empty counter dict; got {scheduler._external_unresolved_counts!r}'
+        assert scheduler._streak_external_unresolved.tracked() == frozenset(), (
+            f'Expected empty counter dict; got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     @pytest.mark.asyncio
@@ -10287,7 +10298,7 @@ class TestApplyExternalDepPolicyTransientErr:
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:99': 'unknown_task'}, external_err=None
         )
-        assert scheduler._external_unresolved_counts.get(('20', 'dark_factory:99')) == 1
+        assert scheduler._streak_external_unresolved.value(('20', 'dark_factory:99')) == 1
 
         # Tick 2 — transient err → counter must stay at 1 (no reset, no increment)
         await scheduler._apply_external_dep_policy(
@@ -10295,9 +10306,9 @@ class TestApplyExternalDepPolicyTransientErr:
             {'dark_factory:99': 'unknown_task'},
             external_err=RuntimeError('blip'),
         )
-        assert scheduler._external_unresolved_counts.get(('20', 'dark_factory:99')) == 1, (
+        assert scheduler._streak_external_unresolved.value(('20', 'dark_factory:99')) == 1, (
             f'Counter must be untouched on transient err; '
-            f'got {scheduler._external_unresolved_counts!r}'
+            f'got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     def test_deps_satisfied_external_resolver_failed_blocks(
@@ -10333,7 +10344,7 @@ class TestExternalDepGateHeld_ResolverDegraded:
     - After ``threshold`` consecutive degraded ticks, exactly ONE
       ``EventType.external_dep_gate_held`` event must be recorded with
       ``cause='resolver_degraded'``, ``task_id='T'``, and ``ticks==threshold``.
-    - ``_external_unresolved_counts`` must NOT have any entry — degraded ticks
+    - ``_streak_external_unresolved`` must NOT have any entry — degraded ticks
       must NOT bump the sentinel counter (fail-safe invariant from task 1580).
     - No exception must be raised even when ``_on_external_dep_block`` is None
       (no escalation on a degraded tick — only an event).
@@ -10398,7 +10409,7 @@ class TestExternalDepGateHeld_ResolverDegraded:
     async def test_degraded_resolver_does_not_bump_sentinel_counter(
         self, scheduler: Scheduler
     ):
-        """Degraded ticks must NOT touch _external_unresolved_counts (fail-safe invariant)."""
+        """Degraded ticks must NOT touch _streak_external_unresolved (fail-safe invariant)."""
         threshold = scheduler.config.max_external_dep_unresolved_cycles
         task = self._pending_task_with_ext()
 
@@ -10409,9 +10420,9 @@ class TestExternalDepGateHeld_ResolverDegraded:
                 ExternalResolverError('degraded'),
             )
 
-        assert scheduler._external_unresolved_counts == {}, (
+        assert scheduler._streak_external_unresolved.tracked() == frozenset(), (
             f'Degraded ticks must NOT bump sentinel counter; '
-            f'got {scheduler._external_unresolved_counts!r}'
+            f'got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     @pytest.mark.asyncio
@@ -10444,10 +10455,10 @@ class TestExternalDepGateHeld_DepsLive:
     After ``threshold`` consecutive held ticks:
     - Exactly ONE ``EventType.external_dep_gate_held`` event must be recorded with
       ``cause='deps_live'``, ``task_id='T'``, ``ticks==threshold``.
-    - ``_external_unresolved_counts`` must NOT have a ``('T','upstream_proj:1')`` entry
+    - ``_streak_external_unresolved`` must NOT have a ``('T','upstream_proj:1')`` entry
       (live statuses are NOT sentinels; the sentinel counter stays clean).
     - After the hold resolves (dep becomes 'done') the hold streak is reset:
-      NO additional gate_held event; ``_external_hold_streak`` has no 'T' entry.
+      NO additional gate_held event; ``_streak_hold`` has no 'T' entry.
 
     Fails today because the live-status else-branch does not set any ``held_live``
     flag, so ``_note_external_hold`` is never called for live-status holds.
@@ -10510,7 +10521,7 @@ class TestExternalDepGateHeld_DepsLive:
     async def test_live_deps_does_not_bump_sentinel_counter(
         self, scheduler: Scheduler
     ):
-        """Live-dep ticks must NOT touch _external_unresolved_counts (live ≠ sentinel)."""
+        """Live-dep ticks must NOT touch _streak_external_unresolved (live ≠ sentinel)."""
         threshold = scheduler.config.max_external_dep_unresolved_cycles
         task = self._pending_task_with_ext()
 
@@ -10521,9 +10532,9 @@ class TestExternalDepGateHeld_DepsLive:
                 None,
             )
 
-        assert scheduler._external_unresolved_counts == {}, (
+        assert scheduler._streak_external_unresolved.tracked() == frozenset(), (
             f'Live-dep ticks must NOT bump sentinel counter; '
-            f'got {scheduler._external_unresolved_counts!r}'
+            f'got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     @pytest.mark.asyncio
@@ -10569,9 +10580,9 @@ class TestExternalDepGateHeld_DepsLive:
         )
 
         # Streak cleared.
-        assert 'T' not in scheduler._external_hold_streak, (
-            f'After dep done: _external_hold_streak must have no "T" entry; '
-            f'got {scheduler._external_hold_streak!r}'
+        assert 'T' not in scheduler._streak_hold.tracked(), (
+            f'After dep done: _streak_hold must have no "T" entry; '
+            f'got {scheduler._streak_hold.tracked()!r}'
         )
 
 
@@ -11102,7 +11113,7 @@ class TestAcquireNextLocalBackfillFailsSafe:
     - ``get_statuses`` is fed a malformed response (non-dict 'statuses') so the
       real method returns ``({}, EnvelopeParseError)``.
     - The backfill failure must be VISIBLE: ``orchestrator.scheduler`` WARNING
-      naming the degraded dep ids, and ``_local_backfill_unresolved_counts``
+      naming the degraded dep ids, and ``_streak_local_backfill``
       bumped for ``('B', 'A')``.
     - B remains held (fail-safe-wait) — NOT dispatched.
 
@@ -11133,7 +11144,7 @@ class TestAcquireNextLocalBackfillFailsSafe:
         """Malformed get_statuses response → WARNING + counter bump + B not dispatched.
 
         Fails today: _backfill_err is ignored → no WARNING from orchestrator.scheduler,
-        no _local_backfill_unresolved_counts attribute.
+        no _streak_local_backfill bump.
         """
         import logging
 
@@ -11176,13 +11187,10 @@ class TestAcquireNextLocalBackfillFailsSafe:
             f'got records={[(r.name, r.getMessage()) for r in caplog.records]!r}'
         )
 
-        # _local_backfill_unresolved_counts must be bumped for (B, A).
-        assert hasattr(scheduler, '_local_backfill_unresolved_counts'), (
-            '_local_backfill_unresolved_counts attribute must exist after backfill failure'
-        )
-        count = scheduler._local_backfill_unresolved_counts.get(('B', 'A'), 0)
+        # _streak_local_backfill must be bumped for (B, A).
+        count = scheduler._streak_local_backfill.value(('B', 'A'))
         assert count >= 1, (
-            f'Expected _local_backfill_unresolved_counts[(B, A)] >= 1; got {count}'
+            f'Expected _streak_local_backfill[(B, A)] >= 1; got {count}'
         )
 
     @pytest.mark.asyncio
@@ -11191,10 +11199,10 @@ class TestAcquireNextLocalBackfillFailsSafe:
     ):
         """Counter must be RESET (popped) when backfill succeeds after a prior failure.
 
-        Amendment 1 (suggestion 1 from reviewer): _local_backfill_unresolved_counts
+        Amendment 1 (suggestion 1 from reviewer): _streak_local_backfill
         claims consecutive-tick semantics in its comment and warning message, but
         without a reset-on-success the count accumulates across the gap.  The fix
-        mirrors _external_unresolved_counts.pop(...) on 'done' in
+        mirrors _streak_external_unresolved.clear(...) on 'done' in
         _apply_external_dep_policy.
 
         Step 1: fail → counter bumped for (B, A).
@@ -11231,7 +11239,7 @@ class TestAcquireNextLocalBackfillFailsSafe:
         with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
             await scheduler.acquire_next()
 
-        assert scheduler._local_backfill_unresolved_counts.get(('B', 'A'), 0) >= 1, (
+        assert scheduler._streak_local_backfill.value(('B', 'A')) >= 1, (
             'Counter should be > 0 after first (failed) tick'
         )
 
@@ -11240,7 +11248,7 @@ class TestAcquireNextLocalBackfillFailsSafe:
         with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
             await scheduler.acquire_next()
 
-        remaining = scheduler._local_backfill_unresolved_counts.get(('B', 'A'), 0)
+        remaining = scheduler._streak_local_backfill.value(('B', 'A'))
         assert remaining == 0, (
             f'Expected counter reset to 0 after successful backfill; got {remaining}'
         )
@@ -11265,8 +11273,8 @@ class TestAcquireNextLocalBackfillFailsSafe:
 
         Expected:
         - orchestrator.scheduler WARNING naming A as the missing dep.
-        - _local_backfill_unresolved_counts[('B', 'A')] bumped.
-        - _local_backfill_unresolved_counts[('B', 'C')] NOT bumped (resolved).
+        - _streak_local_backfill[('B', 'A')] bumped.
+        - _streak_local_backfill[('B', 'C')] NOT bumped (resolved).
         - B NOT dispatched (A still absent from status_map → deps not satisfied).
         """
         import logging
@@ -11310,11 +11318,11 @@ class TestAcquireNextLocalBackfillFailsSafe:
         )
 
         # Counter bumped for still-missing A, not for resolved C
-        count_a = scheduler._local_backfill_unresolved_counts.get(('B', 'A'), 0)
+        count_a = scheduler._streak_local_backfill.value(('B', 'A'))
         assert count_a >= 1, (
             f'Expected counter bumped for (B, A); got {count_a}'
         )
-        count_c = scheduler._local_backfill_unresolved_counts.get(('B', 'C'), 0)
+        count_c = scheduler._streak_local_backfill.value(('B', 'C'))
         assert count_c == 0, (
             f'Expected counter 0 for resolved (B, C); got {count_c}'
         )
@@ -11803,7 +11811,7 @@ class TestExternalDepResolverDegradedEscalation:
 
     @pytest.mark.asyncio
     async def test_hold_streak_cleared_on_escalation(self, scheduler: Scheduler):
-        """Escalation must pop _external_hold_streak / _external_hold_cause.
+        """Escalation must clear _streak_hold's count and cause.
 
         After the threshold is reached and _on_external_dep_block is awaited,
         the hold streak and cause entries for the task must be absent so that no
@@ -11815,8 +11823,8 @@ class TestExternalDepResolverDegradedEscalation:
 
         # Pre-populate a hold streak to make the assertion meaningful.
         task_id = str(task['id'])
-        scheduler._external_hold_streak[task_id] = 5
-        scheduler._external_hold_cause[task_id] = 'resolver_degraded'
+        for _ in range(5):
+            scheduler._streak_hold.touch(task_id, cause='resolver_degraded')
 
         # Drive to threshold → escalation fires.
         threshold = scheduler.config.max_external_dep_unresolved_cycles
@@ -11828,13 +11836,13 @@ class TestExternalDepResolverDegradedEscalation:
             )
 
         callback.assert_called_once()
-        assert task_id not in scheduler._external_hold_streak, (
-            f'_external_hold_streak must be cleared after escalation; '
-            f'got {scheduler._external_hold_streak!r}'
+        assert scheduler._streak_hold.value(task_id) == 0, (
+            f'_streak_hold must be cleared after escalation; '
+            f'got {scheduler._streak_hold.tracked()!r}'
         )
-        assert task_id not in scheduler._external_hold_cause, (
-            f'_external_hold_cause must be cleared after escalation; '
-            f'got {scheduler._external_hold_cause!r}'
+        assert scheduler._streak_hold.cause(task_id) is None, (
+            f'_streak_hold cause must be cleared after escalation; '
+            f'got {scheduler._streak_hold.cause(task_id)!r}'
         )
 
     @pytest.mark.asyncio
@@ -11891,7 +11899,7 @@ class TestDrainParkEvictionRequests:
     """
 
     def _make_scheduler(self, tmp_path, event_store=None):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         if event_store is None:
@@ -11991,7 +11999,7 @@ class TestDrainParkEvictionGuard:
     """
 
     def _make_scheduler(self, tmp_path, event_store=None):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         if event_store is None:
@@ -12099,7 +12107,7 @@ class TestDrainCalledFromAcquireNext:
 
     @pytest.mark.asyncio
     async def test_acquire_next_drains_eviction_store_before_park_gc(self, schedulers: Schedulers, tmp_path):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
@@ -12173,7 +12181,7 @@ class TestDrainFiresWithNoActiveTasks:
     @pytest.mark.asyncio
     async def test_drain_processes_request_when_tasks_empty(self, tmp_path):
         """With get_tasks returning [], enqueued evictions are still processed."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
@@ -12225,7 +12233,7 @@ class TestAcquireNextFmReadFailureFailSafe:
     """
 
     def _make_scheduler(self, tmp_path, event_store=None):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         if event_store is None:
@@ -12265,7 +12273,7 @@ class TestAcquireNextFmReadFailureFailSafe:
         ]
         assert len(deferred) == 1
         assert deferred[0][1]['data']['consecutive_failures'] == 1
-        assert scheduler._fm_read_failure_streak == 1
+        assert scheduler._streak_fm_read_failure.value(None) == 1
         # The eviction request row was NOT consumed — still drainable.
         assert store.drain(scheduler._project_root) == ['dead_owner']
 
@@ -12276,11 +12284,11 @@ class TestAcquireNextFmReadFailureFailSafe:
 
         scheduler.get_tasks = AsyncMock(return_value=None)
         await scheduler.acquire_next()
-        assert scheduler._fm_read_failure_streak == 1
+        assert scheduler._streak_fm_read_failure.value(None) == 1
 
         scheduler.get_tasks = AsyncMock(return_value=[])
         await scheduler.acquire_next()
-        assert scheduler._fm_read_failure_streak == 0
+        assert scheduler._streak_fm_read_failure.value(None) == 0
 
     @pytest.mark.asyncio
     async def test_genuine_empty_still_drains(self, tmp_path):
@@ -12310,7 +12318,7 @@ class TestAcquireNextFmReadFailureFailSafe:
             if 'park_eviction_deferred_fm_unavailable' in e[0]
         ]
         assert deferred == []
-        assert scheduler._fm_read_failure_streak == 0
+        assert scheduler._streak_fm_read_failure.value(None) == 0
 
 
 # ---- fm-read-storm loud escalation (task 2704 step-6) ----
@@ -12431,6 +12439,46 @@ class TestFmReadFailureStormEscalation:
         )
 
     @pytest.mark.asyncio
+    async def test_fires_once_per_failure_run_and_rearms_after_a_successful_read(
+        self, tmp_path,
+    ):
+        from escalation.queue import EscalationQueue
+
+        from orchestrator.scheduler import (
+            _FM_READ_FAILURE_ESCALATION_THRESHOLD as THRESH,
+        )
+
+        scheduler = self._make_scheduler()
+        queue = EscalationQueue(tmp_path / 'escalations')
+        scheduler.escalation_queue = queue
+
+        def storm_l1s() -> list:
+            return [e for e in queue.get_pending() if e.task_id == '__fm_read_storm__']
+
+        scheduler.get_tasks = AsyncMock(return_value=None)
+        for _ in range(THRESH):
+            await scheduler.acquire_next()
+        first = storm_l1s()
+        assert len(first) == 1, f'one failure run files one L1; got {first!r}'
+
+        scheduler.get_tasks = AsyncMock(return_value=[])
+        await scheduler.acquire_next()
+        queue.resolve(first[0].id, 'fm back')
+
+        scheduler.get_tasks = AsyncMock(return_value=None)
+        for _ in range(THRESH - 1):
+            await scheduler.acquire_next()
+        assert storm_l1s() == [], (
+            'the successful read must have ended the run: an unreset count '
+            're-files at the first further failure'
+        )
+
+        await scheduler.acquire_next()
+        second = storm_l1s()
+        assert len(second) == 1, f'the new run files exactly one L1; got {second!r}'
+        assert second[0].id != first[0].id
+
+    @pytest.mark.asyncio
     async def test_bare_scheduler_no_queue_is_noop(self):
         from orchestrator.scheduler import (
             _FM_READ_FAILURE_ESCALATION_THRESHOLD as THRESH,
@@ -12456,7 +12504,7 @@ class TestDrainBuriedOwnerRestoredEvents:
     """
 
     def _make_scheduler(self, tmp_path, event_store=None):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
         config = OrchestratorConfig(max_per_module=1, lock_depth=3)
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         if event_store is None:
@@ -12532,9 +12580,8 @@ class TestDrainBuriedOwnerRestoredEvents:
 
 class TestStreakRegistryMigration:
     """Scheduler's five hand-rolled consecutive-tick counters are backed by
-    StreakCounter/StreakRegistry (orchestrator.streaks), aliased so every
-    existing test that reads/writes the legacy dict/set attributes directly
-    keeps working unchanged (parity-preserving migration, task 2124).
+    StreakCounter/StreakRegistry (orchestrator.streaks) and swept by one
+    registry GC (task 2124).
     """
 
     def _make_scheduler(self) -> tuple['Scheduler', list]:
@@ -12548,39 +12595,6 @@ class TestStreakRegistryMigration:
         scheduler = Scheduler(config, time_source=fake_clock)
         scheduler.finish_startup()
         return scheduler, t
-
-    def test_legacy_attrs_alias_counter_containers(self):
-        """Each legacy attribute IS (identity) its StreakCounter's backing
-        container, so old inline code and new counter-method call sites
-        mutate — and observe — the exact same object.
-        """
-        scheduler, _t = self._make_scheduler()
-
-        assert isinstance(scheduler._streak_registry, StreakRegistry), (
-            'Scheduler must construct a StreakRegistry at _streak_registry'
-        )
-
-        assert scheduler._external_unresolved_counts is (
-            scheduler._streak_external_unresolved.counts
-        ), '_external_unresolved_counts must alias _streak_external_unresolved.counts'
-        assert scheduler._local_backfill_unresolved_counts is (
-            scheduler._streak_local_backfill.counts
-        ), '_local_backfill_unresolved_counts must alias _streak_local_backfill.counts'
-        assert scheduler._external_hold_streak is scheduler._streak_hold.counts, (
-            '_external_hold_streak must alias _streak_hold.counts'
-        )
-        assert scheduler._external_hold_cause is scheduler._streak_hold.causes, (
-            '_external_hold_cause must alias _streak_hold.causes'
-        )
-        assert scheduler._external_resolver_degraded_counts is (
-            scheduler._streak_resolver_degraded.counts
-        ), (
-            '_external_resolver_degraded_counts must alias '
-            '_streak_resolver_degraded.counts'
-        )
-        assert scheduler._starvation_escalated is scheduler._streak_starvation.escalated, (
-            '_starvation_escalated must alias _streak_starvation.escalated'
-        )
 
     @pytest.mark.asyncio
     async def test_terminal_before_threshold_leaves_zero_entries_in_any_registered_counter(
@@ -12617,12 +12631,11 @@ class TestStreakRegistryMigration:
         scheduler._streak_registry.register('probe', probe)
 
         # Seed the five real counters sub-threshold for task 'T'.
-        scheduler._external_unresolved_counts[('T', 'proj:1')] = 1
-        scheduler._local_backfill_unresolved_counts[('T', '2')] = 1
-        scheduler._external_hold_streak['T'] = 1
-        scheduler._external_hold_cause['T'] = 'deps_live'
-        scheduler._external_resolver_degraded_counts['T'] = 1
-        scheduler._starvation_escalated.add('T')
+        scheduler._streak_external_unresolved.bump(('T', 'proj:1'))
+        scheduler._streak_local_backfill.bump(('T', '2'))
+        scheduler._streak_hold.touch('T', cause='deps_live')
+        scheduler._streak_resolver_degraded.bump('T')
+        scheduler._streak_starvation.mark_escalated('T')
 
         # Spine entry so 'T' enters _all_tracked -> _stale_ids once terminal.
         scheduler._skip_count['T'] = 0
@@ -12635,23 +12648,10 @@ class TestStreakRegistryMigration:
 
         await scheduler.acquire_next()
 
-        for name, (counter, _on_gc) in scheduler._streak_registry._counters.items():
-            assert not counter.counts, (
-                f'counter {name!r} must have no counts entries after GC; '
-                f'got {counter.counts!r}'
-            )
-            assert not counter.causes, (
-                f'counter {name!r} must have no causes entries after GC; '
-                f'got {counter.causes!r}'
-            )
-            assert not counter.first_seen, (
-                f'counter {name!r} must have no first_seen entries after GC; '
-                f'got {counter.first_seen!r}'
-            )
-            assert not counter.escalated, (
-                f'counter {name!r} must have no escalated entries after GC; '
-                f'got {counter.escalated!r}'
-            )
+        tracked = scheduler._streak_registry.tracked()
+        assert all(not keys for keys in tracked.values()), (
+            f'every registered counter must be empty after GC; got {tracked!r}'
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -13024,7 +13024,7 @@ class TestAcquireNextAlreadyLandedGate:
 
     async def test_gated_pinned_candidate_is_not_dispatched(self, tmp_path):
         """Pin-loop parity: a gated PINNED candidate must also be skipped."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')

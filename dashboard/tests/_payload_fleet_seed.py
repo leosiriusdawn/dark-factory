@@ -22,11 +22,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from _dashboard_helpers import dump_artifact
-from _runs_db_fixture import EVENTS_DDL, TASK_RESULTS_DDL
-from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
+from shared.escalation_layout import archive_dir_for_date
+from shared.runs_read.fixture import write_runs_db_fixture
 
 FLEET_RUN_ID = 'run-payload-fleet'
 """The one orchestrator run every ledger row belongs to, so invocations join their task results."""
@@ -114,6 +114,12 @@ def seed_resolved_history(queue_dir: Path, shape: EscalationShape, count: int, *
         (archive / f'{record.id}.json').write_text(record.to_json())
 
 
+def _ensure_runs_db(runs_db: Path) -> None:
+    """Create *runs_db* through the read model's fixture writer unless it exists, so its tables are the real stores'."""
+    if not runs_db.exists():
+        write_runs_db_fixture(runs_db)
+
+
 _TASK_RESULT_COLUMNS = (
     'run_id', 'task_id', 'project_id', 'title', 'outcome', 'cost_usd', 'duration_ms',
     'agent_invocations', 'execute_iterations', 'verify_attempts', 'review_cycles',
@@ -127,7 +133,7 @@ def seed_task_results(runs_db: Path, project_id: str, completed_hours: int, *, n
     Every completion lands in its own hour, so the performance histories,
     which bucket by hour, hold one bucket per completion.
     """
-    runs_db.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_runs_db(runs_db)
     rows = [
         (
             FLEET_RUN_ID, str(hour), project_id, None, 'done', 0.5,
@@ -137,7 +143,6 @@ def seed_task_results(runs_db: Path, project_id: str, completed_hours: int, *, n
         for hour in range(1, completed_hours + 1)
     ]
     with closing(sqlite3.connect(runs_db)) as conn, conn:
-        conn.executescript(TASK_RESULTS_DDL)
         conn.executemany(
             f'INSERT INTO task_results ({", ".join(_TASK_RESULT_COLUMNS)}) '
             f'VALUES ({", ".join("?" * len(_TASK_RESULT_COLUMNS))})',
@@ -156,7 +161,7 @@ def seed_merge_events(
     Each attempt names a task of *task_ids* in turn, so the recent table's
     title lookups resolve against the fleet.
     """
-    runs_db.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_runs_db(runs_db)
     span = timedelta(days=history_days)
     attempts = [
         (
@@ -179,7 +184,6 @@ def seed_merge_events(
         for n in range(trains)
     ]
     with closing(sqlite3.connect(runs_db)) as conn, conn:
-        conn.executescript(EVENTS_DDL)
         conn.executemany(
             'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data, duration_ms) '
             'VALUES (?, ?, ?, ?, ?, ?, ?)',

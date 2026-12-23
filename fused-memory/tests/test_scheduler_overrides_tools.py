@@ -19,8 +19,8 @@ Do not restore the audit, and do not substitute a Mem0-category write: the
 ruling rejects that too.  ``test_override_write_tools_emit_no_memory_write`` is
 the regression lock.
 
-All tools open ``<project_root>/data/orchestrator/scheduler_overrides.db``
-via aiosqlite; these tests use a ``tmp_path``-rooted project_root with the
+All tools read and write ``<project_root>/data/orchestrator/scheduler_overrides.db``
+through ``shared.scheduler_overrides.OverrideStore``; these tests use a ``tmp_path``-rooted project_root with the
 ``passthrough_main_checkout`` autouse fixture so the path isn't rejected by
 the git-worktree validator.
 """
@@ -33,6 +33,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 from shared.task_priorities import PRIORITY_TIERS
 
 from fused_memory.server.tools import create_mcp_server
@@ -89,7 +91,7 @@ def mcp_server(memory_service, task_interceptor):
 
 def _db_path(project_root: str | Path) -> Path:
     """Return the canonical override DB path for a project_root."""
-    return Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
+    return scheduler_overrides_db(project_root)
 
 
 def _open_db(project_root: str | Path) -> sqlite3.Connection:
@@ -232,6 +234,43 @@ async def test_set_task_priority_override_accepts_every_shared_priority_tier(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('tool_name,tool_kwargs', [
+    pytest.param(
+        'set_task_priority_override', {'task_id': 'A', 'boost_tier': 'urgent'},
+        id='bad-boost-tier',
+    ),
+    pytest.param(
+        'set_task_priority_override', {'task_id': 'A', 'pin_order': 3},
+        id='pin-order-without-pinned',
+    ),
+    pytest.param(
+        'clear_task_priority_override', {'task_id': 'A', 'field': 'bogus'},
+        id='unknown-clear-field',
+    ),
+    pytest.param(
+        'reorder_pin_queue', {'ordered_task_ids': ['P', 'P']},
+        id='reorder-duplicates',
+    ),
+])
+async def test_rejected_input_creates_no_override_db(
+    tmp_path, mcp_server, tool_name, tool_kwargs,
+):
+    """An argument the tool refuses leaves no scheduler_overrides.db behind.
+
+    Constructing the shared store creates the file, so the tool must run the
+    store's argument check before it builds one; otherwise a typo would create
+    a DB for a project that never had an override.
+    """
+    result = await mcp_server._tool_manager.call_tool(
+        tool_name, {'project_root': str(tmp_path), **tool_kwargs},
+    )
+
+    assert result.get('error_type') == 'ValidationError'
+    assert not _db_path(tmp_path).exists()
+    assert not _db_path(tmp_path).parent.exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('bad_tier', ['urgent', 'urgentish', '', 'critical-ish'])
 async def test_set_task_priority_override_rejects_unknown_boost_tier(
     tmp_path, mcp_server, memory_service, bad_tier,
@@ -251,6 +290,21 @@ async def test_set_task_priority_override_rejects_unknown_boost_tier(
     assert _row_count(tmp_path) == 0
 
     memory_service.add_memory.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_task_priority_override_refuses_pinned_boost_tier_naming_pinned_true(
+    tmp_path, mcp_server,
+):
+    """boost_tier='pinned' is refused with the text that names pinned=True; no DB is created."""
+    result = await mcp_server._tool_manager.call_tool(
+        'set_task_priority_override',
+        {'project_root': str(tmp_path), 'task_id': '5', 'boost_tier': 'pinned'},
+    )
+
+    assert result.get('error_type') == 'ValidationError'
+    assert 'set_task_priority_override(pinned=True)' in result.get('error', '')
+    assert not _db_path(tmp_path).exists()
 
 
 @pytest.mark.asyncio
@@ -395,8 +449,8 @@ async def test_set_task_priority_override_pinned_false_clears_pin_order(
     Regression for the contract-drift bug: a plain ``COALESCE(?, pin_order)``
     in the UPSERT would leave a stale pin_order alongside pinned=0, violating
     the structural invariant ``pinned=0 → pin_order IS NULL``.  The CASE WHEN
-    pattern at orchestrator/src/orchestrator/overrides.py:252-253 — which
-    this MCP tool claims to mirror — preserves the invariant.
+    in ``shared/src/shared/scheduler_overrides.py::OverrideStore.set_override``
+    preserves the invariant.
     """
     # Pin a task first (auto-assigns pin_order=1).
     r1 = await mcp_server._tool_manager.call_tool(
@@ -452,8 +506,8 @@ async def test_set_task_priority_override_concurrent_pins_no_collision(
 ):
     """Two concurrent pinning calls must serialize via BEGIN IMMEDIATE.
 
-    Without the autocommit + BEGIN IMMEDIATE pattern (mirrored from
-    orchestrator/src/orchestrator/overrides.py:188-195) two callers can both
+    Without the autocommit + BEGIN IMMEDIATE pattern of
+    ``shared/src/shared/scheduler_overrides.py::OverrideStore.set_override`` two callers can both
     read MAX(pin_order)=0 and both attempt to write pin_order=1, producing
     either a pin_order_collision error or silent duplicate pin_orders.
 
@@ -689,7 +743,6 @@ async def test_reorder_pin_queue_rejects_duplicate_ids(
     current pin set is {'A','B','C'} would otherwise pass the set-equality
     check and the UPDATE loop would run A→1, A→2, B→3, C→4 — silently
     producing pin_orders that don't match the user's request.
-    Mirrors source-of-truth at orchestrator/src/orchestrator/overrides.py:352-355.
     """
     await _populate_pins(mcp_server, tmp_path, ['A', 'B', 'C'])
     memory_service.add_memory.reset_mock()
@@ -945,7 +998,7 @@ async def test_get_pin_queue_reports_operator_source(tmp_path, mcp_server):
 async def test_get_pin_queue_shows_watchdog_pin_after_operator_pin(
     tmp_path, mcp_server,
 ):
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
 
     await mcp_server._tool_manager.call_tool(
         'set_task_priority_override',
@@ -991,7 +1044,7 @@ async def test_legacy_overrides_db_reads_as_operator_owned(tmp_path, mcp_server)
 async def test_operator_override_takes_ownership_of_watchdog_pin(
     tmp_path, mcp_server,
 ):
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
 
     store = OverrideStore(_db_path(tmp_path))
     store.create_watchdog_pin(
@@ -1006,3 +1059,164 @@ async def test_operator_override_takes_ownership_of_watchdog_pin(
     [entry] = await _pin_queue(mcp_server, tmp_path)
     assert entry['source'] == 'operator'
     assert store.release_watchdog_pin(str(tmp_path), 'wd') is False
+
+
+# ===========================================================================
+# B5: two writers, one store
+# ===========================================================================
+
+
+def _shared_store(project_root: Path) -> OverrideStore:
+    return OverrideStore(_db_path(project_root))
+
+
+async def _tool(mcp_server, name: str, **kwargs) -> dict:
+    return await mcp_server._tool_manager.call_tool(name, kwargs)
+
+
+@pytest.mark.asyncio
+async def test_b5_two_writers_allocate_distinct_pin_orders(tmp_path, mcp_server):
+    """The orchestrator's store and the MCP tool pin into one queue, one order each."""
+    root = str(tmp_path)
+    store = _shared_store(tmp_path)
+
+    store.set_override(root, 'A', pinned=True)
+    result = await _tool(
+        mcp_server, 'set_task_priority_override',
+        project_root=root, task_id='B', pinned=True,
+    )
+
+    assert result == {'success': True, 'task_id': 'B'}
+    overrides = store.get_overrides(root)
+    assert {overrides['A'].pin_order, overrides['B'].pin_order} == {1, 2}
+
+
+@pytest.mark.asyncio
+async def test_b5_both_writers_refuse_a_colliding_explicit_order(tmp_path, mcp_server):
+    """A colliding explicit pin_order is refused by both writers, and neither writes a row."""
+    from shared.scheduler_overrides import PinOrderCollision
+
+    root = str(tmp_path)
+    store = _shared_store(tmp_path)
+    store.set_override(root, 'A', pinned=True)
+    await _tool(
+        mcp_server, 'set_task_priority_override',
+        project_root=root, task_id='B', pinned=True,
+    )
+    orders = {tid: row.pin_order for tid, row in store.get_overrides(root).items()}
+
+    with pytest.raises(PinOrderCollision) as excinfo:
+        store.set_override(root, 'C', pinned=True, pin_order=orders['B'])
+    assert excinfo.value.conflicting_task_id == 'B'
+
+    result = await _tool(
+        mcp_server, 'set_task_priority_override',
+        project_root=root, task_id='D', pinned=True, pin_order=orders['A'],
+    )
+    assert result == {
+        'error': 'pin_order_collision',
+        'conflicting_task_id': 'A',
+        'pin_order': orders['A'],
+    }
+
+    assert set(store.get_overrides(root)) == {'A', 'B'}
+
+
+@pytest.mark.asyncio
+async def test_b5_both_pin_queue_reads_agree(tmp_path, mcp_server):
+    """The tool's get_pin_queue renders exactly the rows the store reads."""
+    root = str(tmp_path)
+    store = _shared_store(tmp_path)
+    store.set_override(root, 'A', pinned=True, boost_tier='high')
+    await _tool(
+        mcp_server, 'set_task_priority_override',
+        project_root=root, task_id='B', pinned=True, reserve_now=True,
+    )
+    store.create_watchdog_pin(
+        root, 'W', ttl_until=datetime.now(UTC) + timedelta(hours=1),
+    )
+
+    tool_queue = (await _tool(mcp_server, 'get_pin_queue', project_root=root))['pin_queue']
+    store_queue = store.get_pin_queue(root)
+
+    assert [
+        {
+            'task_id': tid,
+            'pin_order': row.pin_order,
+            'pinned': row.pinned,
+            'reserve_now': row.reserve_now,
+            'boost_tier': row.boost_tier,
+            'source': row.source.value,
+            'ttl_until': row.ttl_until.isoformat() if row.ttl_until else None,
+        }
+        for tid, row in store_queue
+    ] == [
+        {key: entry[key] for key in (
+            'task_id', 'pin_order', 'pinned', 'reserve_now',
+            'boost_tier', 'source', 'ttl_until',
+        )}
+        for entry in tool_queue
+    ]
+    assert [e['task_id'] for e in tool_queue] == ['A', 'B', 'W']
+    assert tool_queue[2]['ttl_until'] is not None
+
+
+def _store_bad_boost_tier(store, root):
+    store.set_override(root, 'A', boost_tier='urgent')
+
+
+def _store_pin_order_without_pinned(store, root):
+    store.set_override(root, 'A', pin_order=3)
+
+
+def _store_unknown_clear_field(store, root):
+    store.clear_override(root, 'A', field='bogus')
+
+
+def _store_reorder_duplicates(store, root):
+    store.reorder_pin_queue(root, ['P', 'P', 'Q'])
+
+
+def _store_reorder_set_mismatch(store, root):
+    store.reorder_pin_queue(root, ['P'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('store_call,tool_name,tool_kwargs', [
+    pytest.param(
+        _store_bad_boost_tier, 'set_task_priority_override',
+        {'task_id': 'A', 'boost_tier': 'urgent'}, id='bad-boost-tier',
+    ),
+    pytest.param(
+        _store_pin_order_without_pinned, 'set_task_priority_override',
+        {'task_id': 'A', 'pin_order': 3}, id='pin-order-without-pinned',
+    ),
+    pytest.param(
+        _store_unknown_clear_field, 'clear_task_priority_override',
+        {'task_id': 'A', 'field': 'bogus'}, id='unknown-clear-field',
+    ),
+    pytest.param(
+        _store_reorder_duplicates, 'reorder_pin_queue',
+        {'ordered_task_ids': ['P', 'P', 'Q']}, id='reorder-duplicates',
+    ),
+    pytest.param(
+        _store_reorder_set_mismatch, 'reorder_pin_queue',
+        {'ordered_task_ids': ['P']}, id='reorder-set-mismatch',
+    ),
+])
+async def test_b5_validation_text_is_identical_from_both_writers(
+    tmp_path, mcp_server, store_call, tool_name, tool_kwargs,
+):
+    """The tool returns the store's own OverrideValidationError text, as a ValidationError."""
+    from shared.scheduler_overrides import OverrideValidationError
+
+    root = str(tmp_path)
+    store = _shared_store(tmp_path)
+    store.set_override(root, 'P', pinned=True)
+    store.set_override(root, 'Q', pinned=True)
+
+    with pytest.raises(OverrideValidationError) as excinfo:
+        store_call(store, root)
+    result = await _tool(mcp_server, tool_name, project_root=root, **tool_kwargs)
+
+    assert result == {'error': str(excinfo.value), 'error_type': 'ValidationError'}

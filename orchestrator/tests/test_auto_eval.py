@@ -465,7 +465,10 @@ async def test_skipped_for_excluded_phase(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('block_category', ['wip_conflict', 'infra_issue', 'branch_reset'])
+@pytest.mark.parametrize(
+    'block_category',
+    ['worktree_rebase_conflict', 'wip_conflict', 'infra_issue', 'branch_reset'],
+)
 async def test_skipped_for_excluded_block_category(tmp_path: Path, block_category: str):
     """A worktree conflict at setup blocks from ``plan`` — an auto-eval phase —
     yet a full-path redo would meet the same worktree."""

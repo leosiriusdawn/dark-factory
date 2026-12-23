@@ -27,8 +27,8 @@ recon-stage-specific either.
   the canonical vocabulary) — an honest non-code declaration is not a
   mismatch to flag. The metadata is read through
   :func:`fused_memory.middleware.metadata_dict.raw_metadata_dict`.
-- ``metadata.files`` is non-empty (parsed via
-  :func:`fused_memory.middleware.lock_charter_guard.extract_files`) — a
+- ``metadata.files`` is non-empty (read via
+  :func:`shared.declared_files.declared_files`) — a
   declared code deliverable means this is not a files-less operational ask.
 - A code-change signal (``fix``/``bug``/``crash``/``implement``) is present
   anywhere across title/description/details, scanned on STAMP-STRIPPED text
@@ -103,7 +103,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from fused_memory.middleware.lock_charter_guard import extract_files
+from shared.declared_files import declared_files
+
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
 
@@ -254,7 +255,7 @@ def operational_suggestion_finding(
     if meta.get('execution_class') in _EXEMPT_EXECUTION_CLASSES:
         return None
 
-    if extract_files(meta):
+    if declared_files(meta):
         return None
 
     fields: dict[str, str] = {

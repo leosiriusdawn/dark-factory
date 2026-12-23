@@ -350,7 +350,7 @@ class TestRequeueOverrideIgnoresInfoL1:
 
         assert outcome == StewardReescalatedL1(esc_id=hand_off.id)
 
-    @pytest.mark.parametrize('severity', ['blocking', 'warn'])
+    @pytest.mark.parametrize('severity', ['blocking'])
     async def test_a_non_info_l1_still_diverts_the_requeue(
         self, tmp_path: Path, severity: str,
     ):

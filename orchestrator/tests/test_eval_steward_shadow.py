@@ -34,6 +34,7 @@ from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 from shared.testing import make_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.steward_digest import HandledL0
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals.configs import EvalConfig
@@ -201,6 +202,32 @@ class TestInvocation:
         assert kwargs['max_budget_usd'] == rig.base.budgets.steward
         assert kwargs['timeout_seconds'] == rig.base.timeouts.steward
         assert 'resume_session_id' not in kwargs
+
+    async def test_the_shadow_steward_dispatches_codex_on_the_chatgpt_login(self, tmp_path: Path):
+        rig = _Rig(tmp_path)
+        await rig.run(rig.request())
+
+        [kwargs] = rig.agent.invocations
+        assert kwargs['codex_auth'] is CodexAuth.CHATGPT_LOGIN
+
+    async def test_a_config_without_the_eval_profile_lets_codex_use_any_credential(self, tmp_path: Path):
+        rig = _Rig(tmp_path)
+
+        invocation = steward_shadow_invocation(
+            rig.base,
+            prompt='p',
+            model='opus',
+            effort='high',
+            max_turns=10,
+            max_budget_usd=1.0,
+            worktree=rig.worktree,
+            cell_id='cell-1',
+            resume_session_id=None,
+            resume_prior_total_cost_usd=None,
+        )
+
+        assert rig.base.codex_auth is CodexAuth.ANY
+        assert invocation['codex_auth'] is CodexAuth.ANY
 
     async def test_the_shadow_config_is_keyed_by_the_cells_fixture_and_null_memory(
         self, tmp_path: Path,

@@ -34,6 +34,7 @@ import pytest_asyncio
 from _task_store_shapes import full_store
 from shared.project_layout import tasks_db
 from shared.task_statuses import TaskStatus
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.sqlite_task_backend import (
     _MACHINE_AUTHORED_METADATA_KEYS,
@@ -416,10 +417,10 @@ class TestPendingSinceThroughStatusWriters:
         assert original is not None
 
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.IN_PROGRESS, project_root=project_root
+            str(dto['id']), TaskStatus.IN_PROGRESS, project_root=project_root, actor=ActorClass.HUMAN
         )
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.PENDING, project_root=project_root
+            str(dto['id']), TaskStatus.PENDING, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert await self._anchor(backend, project_root, dto['id']) == original
 
@@ -446,10 +447,11 @@ class TestPendingSinceThroughStatusWriters:
             (blocked, TaskStatus.BLOCKED),
         ):
             await backend.set_task_status(
-                str(task['id']), away, project_root=project_root
+                str(task['id']), away, project_root=project_root, actor=ActorClass.HUMAN
             )
             await backend.set_task_status(
-                str(task['id']), TaskStatus.PENDING, project_root=project_root
+                str(task['id']), TaskStatus.PENDING, project_root=project_root,
+                actor=ActorClass.HUMAN, reopen_reason='return to pending',
             )
 
         after_cancel = await self._anchor(backend, project_root, cancelled['id'])
@@ -473,7 +475,7 @@ class TestPendingSinceThroughStatusWriters:
         original = await self._anchor(backend, project_root, dto['id'])
 
         await backend.set_task_status(
-            str(dto['id']), exit_status, project_root=project_root
+            str(dto['id']), exit_status, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert await self._anchor(backend, project_root, dto['id']) == original
 
@@ -489,11 +491,11 @@ class TestPendingSinceThroughStatusWriters:
         assert await self._anchor(backend, project_root, dto['id']) is None
 
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.IN_PROGRESS, project_root=project_root
+            str(dto['id']), TaskStatus.IN_PROGRESS, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert await self._anchor(backend, project_root, dto['id']) is None
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.PENDING, project_root=project_root
+            str(dto['id']), TaskStatus.PENDING, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert await self._anchor(backend, project_root, dto['id']) is not None
 
@@ -519,14 +521,14 @@ class TestPendingSinceThroughStatusWriters:
         await conn.commit()
 
         result = await backend.set_task_status(
-            str(dto['id']), TaskStatus.BLOCKED, project_root=project_root
+            str(dto['id']), TaskStatus.BLOCKED, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert result['tasks'][0]['newStatus'] == TaskStatus.BLOCKED
 
         # And the re-entry: still no raise, still no anchor invented from a
         # blob that cannot be merged into.
         result = await backend.set_task_status(
-            str(dto['id']), TaskStatus.PENDING, project_root=project_root
+            str(dto['id']), TaskStatus.PENDING, project_root=project_root, actor=ActorClass.HUMAN
         )
         assert result['tasks'][0]['newStatus'] == TaskStatus.PENDING
         assert await self._anchor(backend, project_root, dto['id']) is None
@@ -621,12 +623,13 @@ class TestPendingSinceThroughTheAuditWriter:
             'pending_since'
         ]
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.CANCELLED, project_root=project_root
+            str(dto['id']), TaskStatus.CANCELLED, project_root=project_root, actor=ActorClass.HUMAN
         )
 
         await backend.set_status_and_stamp_audit(
             str(dto['id']), TaskStatus.PENDING, project_root,
-            audit_fields=dict(self._AUDIT),
+            audit_fields=dict(self._AUDIT), actor=ActorClass.HUMAN,
+            reopen_reason='un-cancel',
         )
 
         merged = await self._metadata(backend, project_root, dto['id'])
@@ -645,12 +648,12 @@ class TestPendingSinceThroughTheAuditWriter:
             'pending_since'
         ]
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.BLOCKED, project_root=project_root
+            str(dto['id']), TaskStatus.BLOCKED, project_root=project_root, actor=ActorClass.HUMAN
         )
 
         await backend.set_status_and_stamp_audit(
             str(dto['id']), TaskStatus.PENDING, project_root,
-            audit_fields={**self._AUDIT, 'reopen_from': 'blocked'},
+            audit_fields={**self._AUDIT, 'reopen_from': 'blocked'}, actor=ActorClass.HUMAN,
         )
 
         merged = await self._metadata(backend, project_root, dto['id'])
@@ -670,7 +673,7 @@ class TestPendingSinceThroughTheAuditWriter:
 
         await backend.set_status_and_stamp_audit(
             str(dto['id']), TaskStatus.DONE, project_root,
-            audit_fields={'done_provenance': {'kind': 'merged', 'commit': 'a' * 40}},
+            audit_fields={'done_provenance': {'kind': 'merged', 'commit': 'a' * 40}}, actor=ActorClass.HUMAN,
         )
 
         merged = await self._metadata(backend, project_root, dto['id'])
@@ -836,7 +839,7 @@ class TestPendingSinceBatchIdentity:
                 await backend.get_task(veteran['id'], project_root=project_root)
             )['metadata']['pending_since']
             await backend.set_task_status(
-                str(veteran['id']), TaskStatus.BLOCKED, project_root=project_root
+                str(veteran['id']), TaskStatus.BLOCKED, project_root=project_root, actor=ActorClass.HUMAN
             )
             newcomer = await backend.add_task(
                 project_root=project_root, title='newcomer',
@@ -950,7 +953,7 @@ class TestPendingSinceIsMachineAuthored:
         )
 
         await backend.set_task_status(
-            str(dto['id']), TaskStatus.PENDING, project_root=project_root
+            str(dto['id']), TaskStatus.PENDING, project_root=project_root, actor=ActorClass.HUMAN
         )
         one = await backend.get_task(dto['id'], project_root=project_root)
         _assert_machine_clock(one['metadata']['pending_since'], one['updatedAt'])
@@ -987,7 +990,7 @@ class TestPendingSinceIsMachineAuthored:
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             result = await backend.update_task(
                 str(dto['id']), project_root=project_root,
-                metadata=json.dumps({'pending_since': _ANCIENT, 'files': ['b.py']}),
+                metadata=json.dumps({'pending_since': _ANCIENT, 'files': ['b.py']}), metadata_mode='merge',
             )
         assert result['updated'] is True, 'ignoring the forged key must not fail the call'
 
@@ -1192,7 +1195,7 @@ class TestPendingSinceIsMachineAuthored:
                 'reopen_reason': 'x',
                 'reopen_from': 'deferred',
                 'pending_since': _ANCIENT,
-            },
+            }, actor=ActorClass.HUMAN,
         )
 
         one = await backend.get_task(dto['id'], project_root=project_root)

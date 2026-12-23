@@ -10,7 +10,6 @@ resolve_issue into the harness, which acts on the record's real task (task 14098
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
@@ -21,11 +20,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from _orch_helpers import make_mock_gate
+from _reserve_wait_scene import b2_reserve_gate, forever_tasks, hold_slot, waiting_low_call
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
 from shared.task_claimant import is_stranded
+from shared.testing_reserve import PROTECTED
+from shared.usage_gate import UsageGate
 
 from orchestrator.background_service import BackgroundService, BackoffPolicy
 from orchestrator.config import OrchestratorConfig
@@ -39,26 +41,10 @@ TID = '42'
 STALL_SENTINEL = f'{PROGRESS_STALL_SENTINEL_PREFIX}{TID}'
 
 
-async def _workflow_body(gate: asyncio.Event) -> None:
-    await gate.wait()
-
-
 @pytest_asyncio.fixture
 async def live_tasks() -> AsyncIterator[Callable[[str], asyncio.Task]]:
-    """Starts named tasks that wait forever, standing in for workflow slot coroutines."""
-    started: list[asyncio.Task] = []
-
-    def start(name: str) -> asyncio.Task:
-        task = asyncio.create_task(_workflow_body(asyncio.Event()), name=name)
-        started.append(task)
-        return task
-
-    yield start
-    for task in started:
-        task.cancel()
-    for task in started:
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+    async with forever_tasks() as start:
+        yield start
 
 
 @pytest.fixture
@@ -68,11 +54,6 @@ def harness(tmp_path: Path) -> Harness:
     h._escalation_queue = EscalationQueue(tmp_path / 'esc')
     h.usage_gate = None
     return h
-
-
-def _hold_slot(h: Harness, task_id: str, task: asyncio.Task, granted_at: datetime) -> None:
-    h._slot_lease_registry()[task_id] = SlotLease(task_id, h.scheduler, asyncio.Semaphore(1), granted_at=granted_at)
-    h._workflow_slot_tasks[task_id] = task
 
 
 def _stall_in_escalated(h: Harness) -> None:
@@ -96,7 +77,7 @@ class TestHeldWorkflowSlots:
     async def test_a_leased_live_workflow_slot_is_held_from_its_grant(self, harness, live_tasks):
         t0 = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
         slot = live_tasks('slot-42')
-        _hold_slot(harness, TID, slot, t0)
+        hold_slot(harness, TID, slot, t0)
 
         assert harness._held_workflow_slots() == {TID: HeldSlot(started_at=t0, task=slot)}
 
@@ -108,7 +89,7 @@ class TestHeldWorkflowSlots:
     async def test_a_done_slot_task_is_not_held(self, harness):
         done = asyncio.create_task(asyncio.sleep(0), name='slot-51')
         await done
-        _hold_slot(harness, '51', done, datetime.now(UTC))
+        hold_slot(harness, '51', done, datetime.now(UTC))
 
         assert harness._held_workflow_slots() == {}
 
@@ -116,7 +97,7 @@ class TestHeldWorkflowSlots:
 @pytest.mark.asyncio
 class TestProgressAgePass:
     async def test_a_stalled_slot_with_a_fresh_claimant_is_filed_on_the_harness_queue(self, harness, live_tasks):
-        _hold_slot(harness, TID, live_tasks('slot-42'), datetime.now(UTC))
+        hold_slot(harness, TID, live_tasks('slot-42'), datetime.now(UTC))
         _stall_in_escalated(harness)
         clock = _an_hour_past_the_escalated_threshold(harness)
         row = {'status': 'in-progress', 'claimant_run_id': f'{RUN}/{TID}/pid=1', 'heartbeat_at': clock().isoformat()}
@@ -132,7 +113,7 @@ class TestProgressAgePass:
         assert f'{(harness.config.progress_age.escalated_threshold_secs + 3600) / 3600:.1f}h' in l1.summary
 
     async def test_the_kill_switch_is_read_when_the_pass_runs(self, harness, live_tasks):
-        _hold_slot(harness, TID, live_tasks('slot-42'), datetime.now(UTC))
+        hold_slot(harness, TID, live_tasks('slot-42'), datetime.now(UTC))
         _stall_in_escalated(harness)
         service = harness._progress_age_service(BackoffPolicy(), clock=_an_hour_past_the_escalated_threshold(harness))
 
@@ -142,7 +123,7 @@ class TestProgressAgePass:
         assert _pending_stalls(harness) == []
 
     async def test_a_paused_usage_gate_files_nothing(self, harness, live_tasks):
-        _hold_slot(harness, TID, live_tasks('slot-42'), datetime.now(UTC))
+        hold_slot(harness, TID, live_tasks('slot-42'), datetime.now(UTC))
         _stall_in_escalated(harness)
         harness.usage_gate = make_mock_gate(is_paused=True)
 
@@ -219,7 +200,7 @@ async def _call(h: Harness, name: str, **kwargs) -> dict:
 async def _file_stalls(h: Harness, live_tasks, *task_ids: str) -> list[Escalation]:
     assert h._escalation_queue is not None
     for task_id in task_ids:
-        _hold_slot(h, task_id, live_tasks(f'slot-{task_id}'), datetime.now(UTC))
+        hold_slot(h, task_id, live_tasks(f'slot-{task_id}'), datetime.now(UTC))
         _stall_task_in_escalated(h, task_id)
     await h._progress_age_service(BackoffPolicy(), clock=_an_hour_past_the_escalated_threshold(h)).pass_fn()
     return [
@@ -295,6 +276,50 @@ class TestARulingOnAStallRecord:
         status.get_status.assert_not_awaited()
         status.set_task_status.assert_not_awaited()
         status.note_workflow_cancelled.assert_not_called()
+
+
+@pytest_asyncio.fixture
+async def b2_gate(tmp_path: Path) -> AsyncIterator[UsageGate]:
+    async with b2_reserve_gate(tmp_path) as gate:
+        yield gate
+
+
+@pytest.mark.asyncio
+class TestReserveWaitIsNotAStall:
+    """A task whose agent call waits on the allowance reserve, before its release, files no stall (task 13343)."""
+
+    @staticmethod
+    def _after_the_threshold(h: Harness) -> Callable[[], datetime]:
+        later = PROTECTED + timedelta(seconds=h.config.progress_age.threshold_secs + 3600)
+        return lambda: later
+
+    async def _run_with_waiter(self, h: Harness, gate: UsageGate, live_tasks, *, project_id: str) -> None:
+        h.usage_gate = gate
+        hold_slot(h, '42', live_tasks('slot-42'), PROTECTED)
+        hold_slot(h, '43', live_tasks('slot-43'), PROTECTED)
+        async with waiting_low_call(gate, project_id=project_id, task_id='42'):
+            await h._progress_age_service(BackoffPolicy(), clock=self._after_the_threshold(h)).pass_fn()
+
+    @staticmethod
+    def _pending(h: Harness, task_id: str) -> list:
+        assert h._escalation_queue is not None
+        return h._escalation_queue.get_by_task(f'{PROGRESS_STALL_SENTINEL_PREFIX}{task_id}', status='pending')
+
+    async def test_a_task_waiting_on_the_reserve_is_not_filed(self, harness, b2_gate, live_tasks):
+        await self._run_with_waiter(
+            harness, b2_gate, live_tasks, project_id=harness.config.fused_memory.project_id,
+        )
+
+        assert self._pending(harness, '42') == []
+        assert len(self._pending(harness, '43')) == 1
+
+    async def test_a_wait_of_another_project_does_not_excuse_the_task(self, harness, b2_gate, live_tasks):
+        other = f'{harness.config.fused_memory.project_id}-other'
+
+        await self._run_with_waiter(harness, b2_gate, live_tasks, project_id=other)
+
+        assert len(self._pending(harness, '42')) == 1
+        assert len(self._pending(harness, '43')) == 1
 
 
 @pytest.mark.usefixtures('code_default_config')

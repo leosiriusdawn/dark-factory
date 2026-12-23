@@ -23,7 +23,7 @@ from enum import StrEnum
 from typing import Any
 
 from escalation.models import Escalation
-from shared.merge_evidence import Check, CheckKind
+from shared.merge_evidence import Check, CheckKind, VerdictFacts
 
 from orchestrator.dry_run_unblock import investigation_in_flight, investigation_task_name
 from orchestrator.event_store import EventStore
@@ -34,13 +34,16 @@ from orchestrator.merge_lane.disposition import (
     SkewEvidence,
     classify_merge_failure_disposition,
 )
+from orchestrator.merge_lane.known_red_arm import ArmCandidate, KnownRedHandles, arm_decision
 from orchestrator.merge_lane.main_health_probe import (
     MainHealthProbeHandles,
+    ProbeAnswer,
     classify_main_health_red,
     spawn_main_health_probe,
 )
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
 from orchestrator.merge_lane.ports import VerifyPort
+from orchestrator.merge_lane.root_control import red_test_modules
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import (
@@ -481,7 +484,8 @@ class RedVerifyContext:
     spawn a no-op and runs the main-health probe synchronously.
     *merge_base_sha* and *main_sha* are the dispatch-time base facts; both
     must be set for merge-skew attribution to run.  *origin_is_local* records
-    (but never steers by) where the verify ran (task 2565).  *own_members*
+    (but never steers by) where the verify ran (task 2565).  *on_main_probe_answer*
+    is told main's probe answer, synchronous or deferred (the merge test schedule's would-leaks).  *own_members*
     counts the requests the verified entry carries as its own; an owner of
     two or more is investigated by the culprit scan, not here, so every
     investigation of the owner goes through a method that owns that rule:
@@ -501,6 +505,12 @@ class RedVerifyContext:
     main_sha: str | None
     origin_is_local: bool
     own_members: int = 1
+    on_main_probe_answer: ProbeAnswer | None = None
+    # The known-red book's inputs (task 12435): the entry's root, the book with the lane's control
+    # spawner (only the lane's own in-flight verify passes one), and the verdict's facts.
+    root_commit: str | None = None
+    known_red: KnownRedHandles | None = None
+    facts: VerdictFacts | None = None
 
     @property
     def investigates_owner(self) -> bool:
@@ -522,12 +532,46 @@ class RedVerifyContext:
             event_store=self.event_store, verifier=self.verifier,
         )
 
+    def start_known_red_control(self, verify: VerifyResult) -> bool:
+        """Start the detached root control of this red when the arm would take it; True when one started.
+
+        Mode ``log`` records the control and nothing more (plans/rotating-merge-test-schedule-prd.md
+        §6.7): the red's outcome never depends on it, so any failure here is logged and swallowed.
+        """
+        try:
+            return self._start_known_red_control(verify)
+        except Exception:
+            logger.exception('known-red: starting the root control of %s failed; the red is unchanged', self.req.task_id)
+            return False
+
+    def _start_known_red_control(self, verify: VerifyResult) -> bool:
+        known_red = self.known_red
+        settings = self.req.config.merge_known_red
+        decision = arm_decision(ArmCandidate(
+            book_present=known_red is not None,
+            facts=self.facts,
+            red_test_modules=red_test_modules(verify.units),
+            root_commit=self.root_commit,
+            will_be_scanned=not self.investigates_owner,
+            stale_files=None,
+        ))
+        if known_red is None or self.root_commit is None:
+            return False
+        return known_red.controls.start(
+            decision, mode=settings.mode, git_ops=self.git_ops, config=self.req.config,
+            module_configs=self.req.config.module_configs_or_empty, event_store=self.event_store,
+            root_commit=self.root_commit, request_id=self.req.request_id, task_id=self.req.task_id,
+            budget_secs=settings.root_control_budget_secs,
+        )
+
     async def classify_main_health(self, verify: VerifyResult) -> MergeOutcome | None:
         """The synchronous main-health probe's outcome; None when the probe is deferred or the owner not investigated."""
         if self.main_health_probe_handles is not None or not self.investigates_owner:
             return None
         return await classify_main_health_red(
             self.git_ops, self.req, verify, self.event_store, escalation_queue=self.escalation_queue,
+            on_answer=self.on_main_probe_answer,
+            origin_is_local=self.origin_is_local,
         )
 
     def spawn_main_health_probe(self, verify: VerifyResult) -> bool:
@@ -537,7 +581,7 @@ class RedVerifyContext:
         return spawn_main_health_probe(
             self.main_health_probe_handles, self.git_ops, self.req, verify,
             escalation_queue=self.escalation_queue, event_store=self.event_store,
-            origin_is_local=self.origin_is_local,
+            origin_is_local=self.origin_is_local, on_answer=self.on_main_probe_answer,
         )
 
 
@@ -593,6 +637,9 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
             f'post-merge verify classified infra-transient '
             f'and did not clear after retry. {verify.summary}',
         )
+
+    # The known-red book's control (task 12435): detached, recorded, and never steering this outcome.
+    ctx.start_known_red_control(verify)
 
     # Main-health probe: classify whether this failure is pre-existing on bare
     # main HEAD rather than introduced by this merge.  The merge worktree is

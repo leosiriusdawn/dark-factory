@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from _escalation_rows import escalation_queue_row
+from shared.chain_telemetry import ChainBucket, ChainTelemetry
 
 from dashboard.data import burndown, census, redux_api
 from dashboard.data.datum import (
@@ -23,7 +24,9 @@ from dashboard.data.memory import (
     plan_route_datum,
     write_queue_datum,
 )
+from dashboard.data.merge_chains import Chain, ChainLink, LinkFlag, VerifyingNow, VerifyRow
 from dashboard.data.merge_queue import MergeAttempts, TrainThroughput, trailing_landing_rates
+from dashboard.data.outcome_colors import served_family
 from dashboard.data.performance import PerformanceCards, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
 from dashboard.project_labels import ProjectLabels
@@ -754,7 +757,6 @@ _MQ_MEASURED_QUEUE = {
     'in_queue': Datum(0, MQ_SERVED_AT, DatumState.FRESH, None, 30),
     'live_probe_configured': True,
     'runs_db_present': True,
-    'speculative': _mq_read({'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None}),
     'recent_total': _mq_read(0),
     'depth_timeseries': _mq_read({'labels': [], 'values': []}),
     'attempts': _mq_read(MergeAttempts()),
@@ -762,6 +764,8 @@ _MQ_MEASURED_QUEUE = {
     'landing_rate': _mq_read({
         'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0,
     }),
+    'chains': _mq_read(ChainTelemetry()),
+    'verifying_now': Datum(VerifyingNow((), ()), MQ_SERVED_AT, DatumState.FRESH, None, 30),
 }
 """The queue fields the route resolves for every project: here, a measured empty queue."""
 
@@ -1010,6 +1014,31 @@ def test_shape_merge_queue_attaches_outcome_colors():
         "outcomes['colors'] does not match assign_outcome_colors(labels)"
     )
 
+    assert outcomes.get('families') == [served_family(label) for label in _REIFY_LABELS], (
+        f"outcomes['families'] is not each label's served_family, parallel to labels: {outcomes.get('families')!r}"
+    )
+
+
+def _served_outcomes(outcomes: dict[str, int]) -> dict:
+    raw = {
+        '/home/leo/src/dark-factory': {
+            'recent': [],
+            'active': [],
+            **_MQ_MEASURED_QUEUE,
+            'attempts': _mq_read(MergeAttempts(outcomes=outcomes)),
+        },
+    }
+    body = redux_api.shape_merge_queue(raw, served_at=MQ_SERVED_AT, labels=_BASENAME_LABELS)
+    return body['MERGE_QUEUE']['dark-factory']['attempts']['value']['outcomes']
+
+
+def test_shape_merge_queue_serves_a_retired_outcome_family_for_a_non_member():
+    """A recorded code no OutcomeKind member names is served the family 'retired'."""
+    # Equal counts, so the chart's alphabetical tie-break orders the labels.
+    outcomes = _served_outcomes({'done': 1, 'superseded': 1})
+    assert outcomes['labels'] == ['done', 'superseded']
+    assert outcomes['families'] == ['terminal_success', 'retired']
+
 
 def test_shape_merge_queue_empty_outcomes_yields_empty_colors():
     """shape_merge_queue with empty outcomes attaches colors == []."""
@@ -1024,6 +1053,9 @@ def test_shape_merge_queue_empty_outcomes_yields_empty_colors():
     outcomes = body['MERGE_QUEUE']['dark-factory']['attempts']['value']['outcomes']
     assert outcomes.get('colors') == [], (
         f"Expected colors == [] for empty outcomes, got {outcomes.get('colors')!r}"
+    )
+    assert outcomes.get('families') == [], (
+        f"Expected families == [] for empty outcomes, got {outcomes.get('families')!r}"
     )
 
 
@@ -2337,7 +2369,11 @@ class TestShapeMergeQueueServedDatums:
         chart = record.outcome_chart()
         assert section['attempts']['state'] == 'fresh'
         assert section['attempts']['value'] == {
-            'outcomes': {**chart, 'colors': assign_outcome_colors(chart['labels'])},
+            'outcomes': {
+                **chart,
+                'colors': assign_outcome_colors(chart['labels']),
+                'families': [served_family(label) for label in chart['labels']],
+            },
             'latency': record.latency(),
         }
         assert not {'outcomes', 'latency'} & set(section)
@@ -2367,28 +2403,62 @@ class TestShapeMergeQueueServedDatums:
     def test_there_is_no_active_approximate_key(self):
         assert 'active_approximate' not in _shaped(active_approximate=True)
 
+    def test_there_is_no_speculative_key(self):
+        # The speculative hit rate is retired (task 10621): it measured adjacent
+        # speculation, not chains, and the Deep chains card replaces it. A raw
+        # entry still carrying one is not served.
+        retired = _mq_read({'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None})
+
+        assert 'speculative' not in _shaped()
+        assert 'speculative' not in _shaped(speculative=retired)
+
     def test_a_broken_datum_is_a_shaper_bug_not_a_degraded_payload(self):
         broken = Datum(None, MQ_SERVED_AT, DatumState.FRESH, None, 30)
 
         with pytest.raises(DatumContractError):
             _shaped(in_queue=broken)
 
-    def test_speculative_is_a_wire_datum(self):
-        speculative = Datum(
-            {'hit_count': 5, 'discard_count': 3, 'total': 8, 'hit_rate': 5 / 8},
-            MQ_SERVED_AT - timedelta(seconds=5), DatumState.FRESH, None, 30,
+    def test_chains_is_a_wire_datum_with_its_histogram_in_ascending_length(self):
+        telemetry = ChainTelemetry(
+            chain_items_histogram={1: ChainBucket(237, 304), 2: ChainBucket(30, 80), 3: ChainBucket(22, 58)},
+            deep_verifies=138,
+            deep_failures=86,
+            deep_fail_rate=86 / 138,
+            items_landed_via_chain=153,
+            items_landed_per_deep_verify=153 / 138,
+            excluded_legacy_depth=0,
         )
+        as_of = MQ_SERVED_AT - timedelta(seconds=5)
 
-        assert _shaped(speculative=speculative)['speculative'] == speculative.to_wire()
+        wire = _shaped(chains=Datum(telemetry, as_of, DatumState.FRESH, None, 30))['chains']
 
-    def test_a_fresh_speculative_past_its_bound_is_served_stale(self):
+        assert (wire['state'], wire['as_of']) == ('fresh', as_of.isoformat())
+        assert wire['value'] == {
+            'histogram': [
+                {'chain_items': 1, 'passed': 237, 'total': 304},
+                {'chain_items': 2, 'passed': 30, 'total': 80},
+                {'chain_items': 3, 'passed': 22, 'total': 58},
+            ],
+            'deep_verifies': 138,
+            'deep_failures': 86,
+            'deep_fail_rate': 86 / 138,
+            'items_landed_via_chain': 153,
+            'items_landed_per_deep_verify': 153 / 138,
+            'excluded_legacy_depth': 0,
+        }
+
+    def test_an_unknown_chains_keeps_its_reason(self):
+        unread = unknown_datum('the merge_verify and merge_finalized events could not be read from runs.db', 30)
+
+        assert _shaped(chains=unread)['chains'] == unread.to_wire()
+
+    def test_a_fresh_chains_past_its_bound_is_served_stale(self):
         as_of = MQ_SERVED_AT - timedelta(seconds=45)
-        counts = {'hit_count': 1, 'discard_count': 0, 'total': 1, 'hit_rate': 1.0}
 
-        wire = _shaped(speculative=Datum(counts, as_of, DatumState.FRESH, None, 30))['speculative']
+        wire = _shaped(chains=Datum(ChainTelemetry(), as_of, DatumState.FRESH, None, 30))['chains']
 
         assert wire['state'] == 'stale'
-        assert (wire['value'], wire['as_of']) == (counts, as_of.isoformat())
+        assert wire['as_of'] == as_of.isoformat()
         assert '30s freshness bound' in wire['reason']
 
     def test_an_unknown_recent_total_keeps_its_reason(self):
@@ -2400,8 +2470,6 @@ class TestShapeMergeQueueServedDatums:
         assert wire['state'] == 'unknown'
 
     @pytest.mark.parametrize('raw_key, wire_name, bare', [
-        ('speculative', 'speculative',
-         {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': 0.0}),
         ('recent_total', 'recent_total', 0),
         ('depth_timeseries', 'depth', {'labels': [], 'values': []}),
         ('attempts', 'attempts', MergeAttempts()),
@@ -2409,6 +2477,8 @@ class TestShapeMergeQueueServedDatums:
         ('landing_rate', 'landing_rate', {
             'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0,
         }),
+        ('chains', 'chains', ChainTelemetry()),
+        ('verifying_now', 'verifying_now', VerifyingNow((), ())),
     ])
     def test_a_bare_value_is_a_wiring_bug(self, raw_key, wire_name, bare):
         with pytest.raises(DatumContractError) as excinfo:
@@ -2417,6 +2487,53 @@ class TestShapeMergeQueueServedDatums:
         assert excinfo.value.invariant is DatumInvariant.DATUM_REQUIRED
         assert 'myproj' in str(excinfo.value)
         assert wire_name in str(excinfo.value)
+
+    def test_verifying_now_is_a_wire_datum_of_the_live_reading(self):
+        """The probe's projection crosses the wire as VerifyingNow.to_wire renders it."""
+        started = MQ_SERVED_AT - timedelta(minutes=3)
+        reading = VerifyingNow(
+            verifies=(
+                VerifyRow(
+                    task_id='14669', kind='verify', host='verify-trial',
+                    started_at=started, deadline_at=started + timedelta(hours=2),
+                    base_main_sha='3264e904528b5c728fbe8f23ddf0e5f2eaae8e66',
+                    chain=Chain('14669', None, None, (ChainLink('10621', LinkFlag.LIVE),)),
+                ),
+            ),
+            held_without_verify=(),
+        )
+        as_of = MQ_SERVED_AT - timedelta(seconds=2)
+
+        wire = _shaped(
+            verifying_now=Datum(reading, as_of, DatumState.FRESH, None, 30),
+        )['verifying_now']
+
+        assert (wire['state'], wire['as_of']) == ('fresh', as_of.isoformat())
+        assert wire['value'] == reading.to_wire()
+
+    def test_an_unknown_verifying_now_keeps_its_reason(self):
+        unread = unknown_datum(
+            'orchestrator predates task 5371: its get_merge_queue reply has no restart_drain', 30,
+        )
+
+        assert _shaped(verifying_now=unread)['verifying_now'] == unread.to_wire()
+
+
+def test_shape_merge_queue_refuses_a_project_without_a_verifying_now():
+    """A project the route never gave the live reading is a wiring bug, not an idle lane."""
+    project = {
+        'recent': [],
+        'active': [],
+        **_MQ_MEASURED_QUEUE,
+    }
+    del project['verifying_now']
+
+    with pytest.raises(DatumContractError) as excinfo:
+        redux_api.shape_merge_queue(
+            {'/home/leo/src/reify': project}, served_at=MQ_SERVED_AT, labels=_BASENAME_LABELS,
+        )
+
+    assert excinfo.value.invariant is DatumInvariant.DATUM_REQUIRED
 
 
 # ---------------------------------------------------------------------------

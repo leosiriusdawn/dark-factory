@@ -135,6 +135,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
+from orchestrator.streaks import StreakCounter
 
 logger = logging.getLogger(__name__)
 
@@ -671,24 +672,6 @@ class Observation:
     changed: bool
 
 
-#: The signature of an :meth:`RecoveryVetoStreakTracker.adopt`-ed entry.
-#: :func:`veto_signature` always emits two ``|`` separators, so no observed
-#: veto can equal it, and the first real observation restarts the streak.
-_ADOPTED_SIGNATURE = ''
-
-
-@dataclass
-class _Streak:
-    """One ``(site, task_id)``'s live veto streak."""
-
-    signature: str
-    count: int
-    #: Clock reading at the FIRST observation of this streak.  Held on the
-    #: streak (not per-observation) so the span measures the whole hold, and
-    #: dropped with it on reset.
-    started_at: float
-
-
 class RecoveryVetoStreakTracker:
     """Counts CONSECUTIVE IDENTICAL vetoes, per ``(site, task_id)``, with span.
 
@@ -718,11 +701,14 @@ class RecoveryVetoStreakTracker:
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        #: (site, task_id) -> live streak.  Entries are POPPED by :meth:`clear`
-        #: rather than zeroed, so the dict stays proportional to the tasks
-        #: CURRENTLY held (zero, on a healthy fleet) instead of growing one
-        #: entry per task ever swept over a weeks-long run.
-        self._streaks: dict[tuple[str, str], _Streak] = {}
+        #: (site, task_id) -> live streak.  The veto signature is the run's
+        #: CAUSE (a changed one ends the run), and the clock reading at the
+        #: run's FIRST observation is its stamp, so the span measures the
+        #: whole hold.  Keys are CLEARED by :meth:`clear` rather than zeroed,
+        #: so the counter stays proportional to the tasks CURRENTLY held
+        #: (zero, on a healthy fleet) instead of growing one entry per task
+        #: ever swept over a weeks-long run.
+        self._streaks: StreakCounter[tuple[str, str]] = StreakCounter()
 
     @staticmethod
     def _key(site: RecoverySite | str, task_id: str) -> tuple[str, str]:
@@ -748,17 +734,12 @@ class RecoveryVetoStreakTracker:
             observation was a transition.
         """
         key = self._key(site, task_id)
-        live = self._streaks.get(key)
-        if live is None or live.signature != signature:
-            self._streaks[key] = _Streak(
-                signature=signature, count=1, started_at=self._clock(),
-            )
-            changed = True
-            count = 1
-        else:
-            live.count += 1
-            changed = False
-            count = live.count
+        changed = self._streaks.cause(key) != signature
+        # A changed cause ends the run and drops its stamp, so a transition
+        # re-anchors the span; a quiet repeat reads no clock at all.
+        count = self._streaks.touch(key, cause=signature)
+        if changed:
+            self._streaks.stamp(key, self._clock())
         return Observation(
             site=site if isinstance(site, RecoverySite) else RecoverySite(site),
             task_id=str(task_id),
@@ -772,20 +753,17 @@ class RecoveryVetoStreakTracker:
 
         The release edge iterates :meth:`tracked`, so without a key it never
         visits the task and never stands the inherited alarm down.  The prior
-        streak's count is unknown, hence ``0``; the placeholder signature
-        equals no real one, so the first observation restarts the streak with
-        ``changed=True`` and the re-emission contract above is unchanged.  A
-        live entry is never overwritten.
+        streak's count is unknown, hence ``0``: adoption only stamps the key,
+        leaving it with no cause, so the first observation's signature differs
+        and restarts the streak with ``changed=True`` and the re-emission
+        contract above is unchanged.  A live entry is never overwritten: the
+        stamp is idempotent and touches no count.
         """
-        self._streaks.setdefault(
-            self._key(site, task_id),
-            _Streak(signature=_ADOPTED_SIGNATURE, count=0, started_at=self._clock()),
-        )
+        self._streaks.stamp(self._key(site, task_id), self._clock())
 
     def streak(self, site: RecoverySite | str, task_id: str) -> int:
         """Return the current streak for ``(site, task_id)`` — ``0`` if unheld."""
-        live = self._streaks.get(self._key(site, task_id))
-        return live.count if live is not None else 0
+        return self._streaks.value(self._key(site, task_id))
 
     def span(self, site: RecoverySite | str, task_id: str) -> float:
         """Return seconds elapsed since this streak began — ``0.0`` if unheld.
@@ -795,19 +773,19 @@ class RecoveryVetoStreakTracker:
         that accrued in seconds is a per-tick site observing the same hold
         rapidly, not a task stuck for a shift.  Never negative.
         """
-        live = self._streaks.get(self._key(site, task_id))
-        if live is None:
+        key = self._key(site, task_id)
+        if not self._streaks.holds(key):
             return 0.0
-        return max(0.0, self._clock() - live.started_at)
+        return max(0.0, self._streaks.age(key, self._clock()))
 
     def clear(self, site: RecoverySite | str, task_id: str) -> int:
-        """POP ``(site, task_id)``'s streak; return the count it dropped.
+        """Drop ``(site, task_id)``'s streak; return the count it dropped.
 
         Called on the transition where a task STOPS being vetoed.  The return
         value is what the resolve half reports as the streak that ended, and
-        the pop is the footprint contract: the reconcile sweep visits every
+        dropping the key is the footprint contract: the reconcile sweep visits every
         in-progress and blocked task, so a tracker that zeroed instead of
-        popping would grow one entry per task ever swept.
+        dropping would grow one entry per task ever swept.
 
         The contract binds only as far as its CALLERS reach, so every emitting
         site owns a release edge and they are listed here rather than left to
@@ -829,16 +807,19 @@ class RecoveryVetoStreakTracker:
         until the process restarts, because neither site sweeps a candidate set
         that would ever mention it again.
         """
-        dropped = self._streaks.pop(self._key(site, task_id), None)
-        return dropped.count if dropped is not None else 0
+        key = self._key(site, task_id)
+        dropped = self._streaks.value(key)
+        self._streaks.clear(key)
+        return dropped
 
     def tracked(self) -> Iterable[tuple[str, str]]:
         """Return the ``(site, task_id)`` keys currently holding a streak.
 
         Introspection hook: exists so tests (and any future operator dump) can
-        assert the pop-on-reset footprint contract directly.
+        assert the clear-on-reset footprint contract directly.  Keys come in
+        the order each first gained state, as the release edges iterate them.
         """
-        return tuple(self._streaks)
+        return self._streaks.tracked_in_order()
 
 
 def should_emit_event(observation: Observation, *, threshold: int) -> bool:
@@ -1199,9 +1180,10 @@ def resolve_recovery_veto_streak_escalation(
     3. then L2 WRAPPERS, under ANY task id, judged by MEMBERSHIP alone; the
        full rule is ``sentinel_alarm_wrappers.py``'s module docstring.
 
-    Own alarms go first so they keep this detector's ``resolved_by`` rather
-    than ``l2-cascade:<id>``, and so "none still pending" already holds for
-    this task's members when a wrapper is judged.
+    Own alarms go first so this detector closes them directly (no
+    ``cascade_parent_id``) rather than the wrapper's cascade, and so "none
+    still pending" already holds for this task's members when a wrapper is
+    judged.
 
     Returns ``True`` when at least one record was resolved.
     """

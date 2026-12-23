@@ -22,7 +22,7 @@ import pytest
 from _fm_helpers import FakeMemoryLookup, build_journal_with_closed_run
 from mcp.server.fastmcp.exceptions import ToolError
 
-from fused_memory.models.reconciliation import StageReport
+from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.server.recon_report import (
     ReconReportState,
     create_recon_report_server,
@@ -103,7 +103,7 @@ class TestStateRepairMemoryCitation:
             assert run is not None
             # Still a parsed StageReport, not a raw dict: the repair rewrites
             # the blob through the journal's own model round-trip.
-            report = run.stage_reports['memory_consolidator']
+            report = run.stage_reports[StageId.memory_consolidator]
             assert isinstance(report, StageReport)
             finding = report.items_flagged[0]
             # repaired_by comes from the caller's own live run — no new
@@ -259,7 +259,7 @@ class TestStateRepairMemoryCitation:
             # And the other project's audit record is byte-for-byte untouched.
             run = await journal.get_run(TARGET_RUN)
             assert run is not None
-            report = run.stage_reports['memory_consolidator']
+            report = run.stage_reports[StageId.memory_consolidator]
             assert isinstance(report, StageReport)
             finding = report.items_flagged[0]
             assert finding['cited_memories'] == [
@@ -342,7 +342,7 @@ class TestStateForwardsTheDefectClass:
             assert outcome['reason'] == 'wrong_memory'
             run = await journal.get_run(TARGET_RUN)
             assert run is not None
-            report = run.stage_reports['memory_consolidator']
+            report = run.stage_reports[StageId.memory_consolidator]
             assert isinstance(report, StageReport)
             record = report.items_flagged[0]['citation_repairs'][0]
             # The caller's own run still supplies the attribution, unchanged.

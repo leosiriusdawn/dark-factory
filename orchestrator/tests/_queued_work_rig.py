@@ -24,13 +24,13 @@ from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import make_task
 from _scheduler_owner import Schedulers
 from escalation.queue import EscalationQueue
+from shared.scheduler_overrides import OverrideStore
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lock_table import Edge, EdgeKind
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 FIXED_DT = datetime(2026, 12, 4, 0, 0, 0, tzinfo=UTC)

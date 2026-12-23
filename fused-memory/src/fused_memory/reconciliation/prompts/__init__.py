@@ -464,10 +464,7 @@ value.\
 # rather than pasted: only Stage 2 holds the FIX D escalate_blocker path.
 #
 # The companion mechanisms are DISALLOW_ESCALATION_READS in cli_stage_runner.py,
-# which denies the escalation READ tools in every stage, and
-# DISALLOW_ESCALATION_RUNTIME_READS, which denies every stage the orchestrator
-# runtime snapshot the harness-less recon server can only answer as "online,
-# nothing running" (task 6553); the write-side counterpart
+# which denies the escalation READ tools in every stage; the write-side counterpart
 # DISALLOW_ESCALATION_WRITES denies the filing tools to Stage 1 and Stage 3 (the
 # stages handed the no-action clause below). This paragraph is not
 # decorative: `--disallowed-tools` OMITS a denied tool from the agent's listing
@@ -481,18 +478,15 @@ value.\
 # f-string, so its own text needs no {{/}} escaping.
 ESCALATION_BOUNDARY_NOTE = """\
 ## Escalation Store Boundary
-Your `mcp__escalation__*` connection serves the RECONCILIATION escalation store \
-only — never a project's escalation queue. A question of the form "was an \
+Any `mcp__escalation__*` connection you have serves the RECONCILIATION \
+escalation store only — never a project's escalation queue. A question of the form "was an \
 escalation ever filed for task X?" CANNOT be answered from this stage: the \
 escalation READ tools are not available to you here, and any empty or missing \
 escalation result you encounter is NOT evidence that no escalation exists. It \
 means only that you are looking in the wrong store. Never report, infer, or \
 flag "no escalation was filed for task X" on the strength of this connection; \
 if a finding depends on that question, record what you actually observed and \
-hand the question on rather than asserting an absence. The orchestrator's live \
-task-runtime snapshot (`get_task_runtime_state`) is withheld from this stage too: \
-no orchestrator is attached to this connection, so that snapshot could only ever \
-claim "online, nothing running", whatever is actually in flight. A task's current \
+hand the question on rather than asserting an absence. A task's current \
 status comes from the task record (`mcp__fused-memory__get_task`), a read you do hold.\
 """
 
@@ -505,8 +499,8 @@ _ESCALATION_BOUNDARY_SANCTIONED_WRITE = (
 )
 
 _ESCALATION_BOUNDARY_NO_ACTION = (
-    'No escalation action is sanctioned in this stage: do not file escalations '
-    'here. Record what you actually observed through the recon_report channel '
+    'This stage has no `mcp__escalation__*` connection, and no escalation action '
+    'is sanctioned in it: do not file escalations here. Record what you actually observed through the recon_report channel '
     '(`mcp__recon-report__add_finding`) and let the reconciliation harness route '
     'it from there.'
 )
@@ -713,7 +707,8 @@ def render_escalation_boundary_note(*, can_escalate: bool) -> str:
     its flag-relay driver in stages/task_knowledge_sync.py, inside
     ``class TaskKnowledgeSync``, not ``class IntegrityCheck``. Stage 1 and
     Stage 3 have no FIX D path and no other sanctioned escalation write, so
-    they get the no-action variant.
+    they get the no-action variant; they are also not connected to the
+    escalation server at all (stages/base.py::BaseStage.CONNECTS_ESCALATION_SERVER).
 
     The mechanism agrees (task 3250): ``escalate_blocker`` is denied to Stage 1
     and Stage 3 by ``cli_stage_runner.py::DISALLOW_ESCALATION_WRITES`` and is

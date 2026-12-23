@@ -82,6 +82,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -111,6 +112,7 @@ def pytest_configure(config):
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)
@@ -937,7 +939,7 @@ def fake_claude_cli(tmp_path, monkeypatch):
     fake needs nothing else on PATH to start. Starts with the default plan;
     call ``.plan(...)`` to script it.
     """
-    from shared.cli_invoke import resolve_claude_binary
+    from shared.claude_argv import resolve_claude_binary
 
     bin_dir = tmp_path / 'fake-claude-bin'
     bin_dir.mkdir()

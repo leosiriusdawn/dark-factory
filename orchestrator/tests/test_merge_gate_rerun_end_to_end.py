@@ -145,6 +145,9 @@ def _failing_result(*, node_id: str = PROBE_NODE_ID, kind: str = 'FAILED') -> Ve
         category='test_failure',
         cause_hint=f'{kind} {node_id}',
         failing_leg_categories=['test_failure'],
+        # Stamped with this machine, as LocalRunner.run_merge_verify stamps a real
+        # merge-gate red: the gate re-runs only on the red's own host (task 10240).
+        ran_on_host=verify_module.this_verify_host(),
     )
 
 
@@ -423,6 +426,135 @@ def test_a_suppressed_reds_failure_text_reaches_its_deflake_task(tmp_path):
     assert f'>       {failing_source}' in detect_output, detect_output
     assert failing_source in block['description'], block['description']
     assert failing_source in evidence['report'], evidence['report']
+
+
+
+#: Task 10240: one test marked security_invariant and one not, both PASSING alone,
+#: in a tree whose config registers the marker.
+SECURITY_PROBE_REL = 'pkg/tests/test_security_probe.py'
+SECURITY_MARKED_NODE_ID = f'{SECURITY_PROBE_REL}::test_guarded'
+SECURITY_UNMARKED_NODE_ID = f'{SECURITY_PROBE_REL}::test_plain'
+_SECURITY_PROBE = """\
+import pytest
+
+
+@pytest.mark.security_invariant
+def test_guarded():
+    assert True
+
+
+def test_plain():
+    assert True
+"""
+
+
+def _make_security_worktree(tmp_path: Path) -> Path:
+    worktree = tmp_path / 'worktree'
+    (worktree / SECURITY_PROBE_REL).parent.mkdir(parents=True)
+    (worktree / SECURITY_PROBE_REL).write_text(_SECURITY_PROBE, encoding='utf-8')
+    (worktree / 'pyproject.toml').write_text(
+        '[tool.pytest.ini_options]\n'
+        'markers = ["security_invariant: guards a security invariant"]\n',
+        encoding='utf-8',
+    )
+    return worktree
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_a_security_invariant_red_that_passes_alone_is_never_suppressed(tmp_path):
+    """Real pytest collects the marker: exit 0 for the marked id is a refusal."""
+    worktree = _make_security_worktree(tmp_path)
+    failing = _failing_result(node_id=SECURITY_MARKED_NODE_ID)
+
+    suppression = asyncio.run(confirm_isolated_rerun_verdict(
+        worktree, _make_config(worktree), [_module_config()], failing,
+        call_site='merge_gate', role='merge',
+    ))
+    rendered = f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
+    assert suppression.verdict is FlakeVerdict.unconfirmable, rendered
+    assert suppression.unconfirmable_reason == 'security_invariant', rendered
+
+    applied = asyncio.run(verify_module.apply_merge_flake_suppression(
+        failing, worktree=worktree, config=_make_config(worktree),
+        module_configs=[_module_config()],
+    ))
+    assert applied.passed is False, applied
+    assert applied.category != 'merge_flake_suppressed', applied
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_an_unmarked_red_beside_it_is_still_suppressed_and_records_both_hosts(tmp_path):
+    """Exit 5 for the unmarked id (nothing selected) still suppresses, and the
+    recorded ledger row names the same host for the red and its re-run."""
+    worktree = _make_security_worktree(tmp_path)
+
+    suppressed = asyncio.run(verify_module.apply_merge_flake_suppression(
+        _failing_result(node_id=SECURITY_UNMARKED_NODE_ID),
+        worktree=worktree, config=_make_config(worktree), module_configs=[_module_config()],
+    ))
+    wired = result_from_json(result_to_json(suppressed))
+    suppression = wired.flake_suppression
+    assert suppression is not None
+    assert suppression.verdict == FlakeVerdict.passes_in_isolation, (
+        f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
+    )
+    assert wired.passed is True
+
+    project_root = tmp_path / 'dispatcher'
+    project_root.mkdir()
+    asyncio.run(flake_recorder.record_merge_flake_suppression(
+        wired, project_root=project_root, project_id='dark_factory',
+        merge_sha='b' * 40, task_id='10240',
+    ))
+    (row,) = [
+        r for r in read_occurrences(ledger_db_path(project_root))
+        if r.call_site == 'merge_gate'
+    ]
+    assert row.test_id == SECURITY_UNMARKED_NODE_ID
+    assert (row.failing_host, row.rerun_host) == (verify_module.this_verify_host(), verify_module.this_verify_host())
+
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_a_collection_that_refuses_the_id_reads_unknown_not_none(tmp_path):
+    """Real pytest exits 4 for an id naming no test in a tree that registers the
+    marker. That is no answer about the marker, so the gate fails closed: UNKNOWN,
+    never NONE, which would let a security_invariant red be suppressed."""
+    worktree = _make_security_worktree(tmp_path)
+    with _seen_commands() as seen:
+        answer = asyncio.run(verify_module.marker_selects_any(
+            worktree, _make_config(worktree), _module_config(),
+            [f'{SECURITY_PROBE_REL}::test_does_not_exist'], marker='security_invariant',
+        ))
+
+    assert answer is verify_module.MarkerSelection.UNKNOWN, seen
+    assert len(seen) == 1 and '--collect-only' in seen[0], seen
+
+
+@pytest.mark.parametrize('test_command', ['make test', 'timeout 600 pytest', 'python -m pytest'])
+@pytest.mark.parametrize('registers', [True, False], ids=['registered', 'no-pytest-config'])
+def test_an_unformable_probe_reads_unknown_whatever_the_registration(
+    tmp_path, test_command: str, registers: bool,
+):
+    """A module command the scoper cannot structure forms no probe, and the
+    registration gate cannot rule on it either, so the answer is UNKNOWN with no
+    subprocess, even in a tree whose pytest config never registered the marker:
+    the residual ``verify.marker_selects_any``'s docstring names."""
+    worktree = _make_security_worktree(tmp_path)
+    if not registers:
+        (worktree / 'pyproject.toml').unlink()
+    module = replace(_module_config(), test_command=test_command)
+    with _seen_commands() as seen:
+        answer = asyncio.run(verify_module.marker_selects_any(
+            worktree, _make_config(worktree), module,
+            [SECURITY_MARKED_NODE_ID], marker='security_invariant',
+        ))
+
+    assert answer is verify_module.MarkerSelection.UNKNOWN
+    assert seen == []
 
 
 ROOT_PROBE_REL = 'tests/test_root_probe.py'

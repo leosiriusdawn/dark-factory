@@ -13,7 +13,7 @@ changed the key, so the cut is by the value actually in force at each merge
 verify's timestamp, not by calendar date. An orchestrator restart re-reads the
 same file, so the file value stays authoritative across restarts.
 
-Stdlib plus shared's stdlib-only layout leaf. Read-only against runs.db (opened with ``mode=ro``). Writes a
+Stdlib plus shared. Read-only against runs.db (read through shared.runs_read). Writes a
 markdown report under plans/ (``--no-report`` to skip) and prints a summary
 table plus a trailing single-line JSON verdict.
 
@@ -26,15 +26,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import statistics
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 import _checkout as _checkout
 from shared.project_layout import default_project_root, runs_db
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow, events_of_types
+from shared.runs_read.query import Absent, Read, read_runs_db
 
 KEY = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
 DEFAULT_SINCE = '2026-09-08T10:18:00+00:00'   # the reload that pinned 16 (commit 35b8916784)
@@ -47,22 +50,22 @@ def parse_ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace('Z', '+00:00'))
 
 
-def load_arms(cur: sqlite3.Cursor, since: datetime) -> list[tuple[datetime, str]]:
-    """[(ts, value)] boundaries from config_reload events that changed the key."""
+def load_arms(reloads: Sequence[EventRow]) -> list[tuple[datetime, str]]:
+    """[(ts, value)] boundaries from the time-ordered config_reload *reloads* that changed the key."""
     arms: list[tuple[datetime, str]] = []
-    for ts, data in cur.execute(
-        "select timestamp, data from events where event_type='config_reload' and timestamp >= ? order by timestamp",
-        (since.isoformat(),),
-    ):
-        try:
-            entry = (json.loads(data).get('applied') or {}).get('verify_env')
-        except (TypeError, ValueError):
-            continue
+    for row in reloads:
+        applied = row.data.get('applied')
+        entry = applied.get('verify_env') if isinstance(applied, dict) else None
         if not isinstance(entry, dict):
             continue
         new = entry.get('new') or {}
-        arms.append((parse_ts(ts), str(new.get(KEY, 'unset'))))
+        arms.append((row.timestamp, str(new.get(KEY, 'unset'))))
     return arms
+
+
+def _by_time(rows: Sequence[EventRow], event_type: EventType) -> list[EventRow]:
+    """The *event_type* rows of the id-ordered *rows*, stably sorted by timestamp (ties keep id order)."""
+    return sorted((row for row in rows if row.event_type is event_type), key=lambda row: row.timestamp)
 
 
 def arm_at(arms: list[tuple[datetime, str]], ts: datetime) -> str:
@@ -104,21 +107,22 @@ def main() -> int:
     db = args.db if args.db is not None else default_db()
     report_dir = Path(args.report_dir) if args.report_dir is not None else default_report_dir()
     since = parse_ts(args.since)
-    con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
-    cur = con.cursor()
-    arms = load_arms(cur, since)
+    result = read_runs_db(db, events_of_types([EventType.config_reload, EventType.merge_verify], since=since))
+    if not isinstance(result, Read):
+        reason = 'no such file' if isinstance(result, Absent) else result.reason
+        print(f'{db}: {reason}', file=sys.stderr)
+        return 1
+    arms = load_arms(_by_time(result.value, EventType.config_reload))
 
     rows = []
-    for ts, data in cur.execute(
-        "select timestamp, data from events where event_type='merge_verify' and timestamp >= ? order by timestamp",
-        (since.isoformat(),),
-    ):
-        d = json.loads(data)
+    for row in _by_time(result.value, EventType.merge_verify):
+        d = row.data
         if d.get('runner') not in (None, 'local'):
             continue
-        t = parse_ts(ts)
+        t = row.timestamp
+        ms = d.get('duration_ms')
         rows.append({
-            'ts': t, 'arm': arm_at(arms, t), 'secs': (d.get('duration_ms') or 0) / 1000.0,
+            'ts': t, 'arm': arm_at(arms, t), 'secs': (ms if isinstance(ms, int | float) else 0) / 1000.0,
             'passed': bool(d.get('passed')), 'speculative': bool(d.get('speculative')),
             'attempt': d.get('attempt'), 'chain_items': d.get('chain_items'),
         })

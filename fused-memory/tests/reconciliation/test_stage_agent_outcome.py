@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import ReconciliationConfig

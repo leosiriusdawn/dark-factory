@@ -236,6 +236,8 @@ Byte-identical before and after every task:
     is green, ahead of code requests dispatched before it; those meet the
     re-verify gate (task 6661). Code requests still advance main in dispatch
     order.
+    - 2026-12-21 (task 14035): only an idle-lane docs request lands that way;
+      while the pipeline is busy it rides and lands in dispatch order.
   - 2026-12-10 (task 9935; `plans/priority-at-later-gates-prd.md` O1): the
     invariant now reads "`main` advances in the order verifies were
     dispatched". Arrival order is not preserved: under

@@ -2,75 +2,30 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
+import dataclasses
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from _dashboard_helpers import (
-    cold_session_responses,
-    mcp_init_response,
-    mcp_notify_response,
-    mcp_tool_response,
-)
+from _boundary_payloads import MERGE_QUEUE_CHAIN_REPLY
+from _dashboard_helpers import PerPortMcpHandler, escalation_urls
 from shared.testing_virtual_clock import virtual_clock_test
 
 pytestmark = pytest.mark.medium
 
 
-class _PerPortHandler:
-    """Mock httpx handler that dispatches per-port behaviour.
-
-    ``responses`` maps port → halt-status dict to return on tools/call.
-    ``fail_ports`` raise httpx.ConnectError.
-    ``slow_ports`` sleep before responding (to drive the timeout path).
-    ``raise_ports`` maps port → an arbitrary exception INSTANCE to raise.
-    """
-
-    def __init__(
-        self,
-        responses: dict[int, dict] | None = None,
-        *,
-        fail_ports: set[int] | None = None,
-        slow_ports: dict[int, float] | None = None,
-        raise_ports: dict[int, BaseException] | None = None,
-    ):
-        self.responses = responses or {}
-        self.fail_ports = fail_ports or set()
-        self.slow_ports = slow_ports or {}
-        self.raise_ports = raise_ports or {}
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        port = request.url.port
-        assert port is not None
-        if port in self.raise_ports:
-            raise self.raise_ports[port]
-        if port in self.fail_ports:
-            raise httpx.ConnectError('refused')
-        if port in self.slow_ports:
-            await asyncio.sleep(self.slow_ports[port])
-        body = json.loads(request.content)
-        method = body.get('method', '')
-        request_id = body.get('id', 1)
-        if method == 'initialize':
-            return mcp_init_response(request_id)
-        if method.startswith('notifications/'):
-            return mcp_notify_response()
-        # tools/call
-        inner = self.responses.get(port, {'wired': False, 'halted': False})
-        return mcp_tool_response(inner, request_id)
-
-
 @pytest.fixture(autouse=True)
 def _clean_sessions():
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     reset_sessions()
     yield
     reset_sessions()
 
 
-def _urls(*ports: int) -> dict[str, str]:
-    return {f'proj{p}': f'http://127.0.0.1:{p}/mcp' for p in ports}
+def _handler(replies: dict[int, object] | None = None, **knobs) -> PerPortMcpHandler:
+    return PerPortMcpHandler(
+        replies=replies, default_reply={'wired': False, 'halted': False}, **knobs,
+    )
 
 
 class TestGetMergeHaltStatus:
@@ -83,13 +38,13 @@ class TestGetMergeHaltStatus:
 
     async def test_all_succeed_returns_per_project_status(self):
         from dashboard.data.merge_halt import get_merge_halt_status
-        handler = _PerPortHandler({
+        handler = _handler({
             8100: {'wired': True, 'halted': False, 'owner_esc_id': None},
             8105: {'wired': True, 'halted': True, 'owner_esc_id': 'esc-7'},
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await get_merge_halt_status(client, _urls(8100, 8105))
+            result = await get_merge_halt_status(client, escalation_urls(8100, 8105))
         assert set(result) == {'proj8100', 'proj8105'}
         assert result['proj8100']['halted'] is False
         assert result['proj8100']['wired'] is True
@@ -106,7 +61,7 @@ class TestGetMergeHaltStatus:
             'holder': 'restart sweep pid 7',
             'since_ts': 1.5,
         }
-        handler = _PerPortHandler({
+        handler = _handler({
             8100: {
                 'wired': True, 'halted': True, 'lane_halted': False,
                 'owner_esc_id': None, 'admission_halt': admission,
@@ -115,26 +70,27 @@ class TestGetMergeHaltStatus:
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await get_merge_halt_status(client, _urls(8100, 8105))
+            result = await get_merge_halt_status(client, escalation_urls(8100, 8105))
         assert result['proj8100']['halted'] is True
         assert result['proj8100']['admission_halt'] == admission
         assert result['proj8105']['admission_halt'] is None
 
     async def test_connect_error_yields_offline_entry(self):
         from dashboard.data.merge_halt import get_merge_halt_status
-        handler = _PerPortHandler(
+        handler = _handler(
             {8100: {'wired': True, 'halted': False}},
             fail_ports={8102},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await get_merge_halt_status(client, _urls(8100, 8102))
+            result = await get_merge_halt_status(client, escalation_urls(8100, 8102))
         assert result['proj8100']['wired'] is True
         assert result['proj8100']['offline'] is False
         assert result['proj8102']['offline'] is True
         assert result['proj8102']['wired'] is False
         assert result['proj8102']['halted'] is False
-        assert 'error' in result['proj8102']
+        assert 'ConnectError' in result['proj8102']['error']
+        assert result['proj8102']['failure'] == 'unreachable'
 
     @virtual_clock_test
     async def test_timeout_yields_offline_entry(self):
@@ -146,29 +102,30 @@ class TestGetMergeHaltStatus:
         """
         from dashboard.data.merge_halt import get_merge_halt_status
 
-        handler = _PerPortHandler(
+        handler = _handler(
             {8100: {'wired': True, 'halted': False}},
             slow_ports={8105: 0.5},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_merge_halt_status(
-                client, _urls(8100, 8105), per_call_timeout=0.05,
+                client, escalation_urls(8100, 8105), per_call_timeout=0.05,
             )
 
         assert result['proj8100']['offline'] is False
         assert result['proj8105']['offline'] is True
         assert 'error' in result['proj8105']
+        assert result['proj8105']['failure'] == 'deadline'
 
     async def test_all_known_projects_present_on_mixed_failures(self):
         from dashboard.data.merge_halt import get_merge_halt_status
-        handler = _PerPortHandler(
+        handler = _handler(
             {8100: {'wired': True, 'halted': False}},
             fail_ports={8102, 8105},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await get_merge_halt_status(client, _urls(8100, 8102, 8105))
+            result = await get_merge_halt_status(client, escalation_urls(8100, 8102, 8105))
         # All projects must appear regardless of per-call failure.
         assert set(result) == {'proj8100', 'proj8102', 'proj8105'}
 
@@ -180,25 +137,24 @@ def _server_error() -> httpx.HTTPStatusError:
 
 
 class TestProbeFailuresAreContained:
-    """No probe failure may escape _probe_one.
+    """No probe failure may escape get_merge_halt_status.
 
-    ``get_merge_halt_status`` gathers its probes with
-    ``return_exceptions=False``, and the ``/merge-queue`` handler in
-    ``dashboard/src/dashboard/api/merge_queue.py`` gathers
-    ``get_merge_halt_status`` the same way, so any exception escaping
-    ``_probe_one`` 500s ``/merge-queue`` instead of marking one project
-    offline.
+    The ``/merge-queue`` handler in ``dashboard/src/dashboard/api/merge_queue.py``
+    gathers ``get_merge_halt_status`` bare, so any exception escaping it 500s
+    ``/merge-queue`` instead of marking one project offline.
     """
 
     @pytest.mark.parametrize(
-        'exc',
+        ('exc', 'failure'),
         [
-            httpx.ConnectError('refused'),
-            httpx.ReadTimeout('no bytes'),
-            _server_error(),
-            TimeoutError('whole-operation deadline'),
-            ValueError('soft failure'),
-            OSError('network is unreachable'),
+            (httpx.ConnectError('refused'), 'unreachable'),
+            (httpx.ReadTimeout('no bytes'), 'deadline'),
+            (_server_error(), 'unreachable'),
+            (TimeoutError('whole-operation deadline'), 'deadline'),
+            (ValueError('soft failure'), 'bad_reply'),
+            (OSError('network is unreachable'), 'unreachable'),
+            (httpx.ReadError('connection reset by peer'), 'unreachable'),
+            (RuntimeError('session state went sideways'), 'unreachable'),
         ],
         ids=[
             'connect_error',
@@ -207,58 +163,108 @@ class TestProbeFailuresAreContained:
             'builtin_timeout',
             'value_error',
             'os_error',
+            'read_error',
+            'runtime_error',
         ],
     )
-    async def test_failure_marks_only_that_project_offline(self, exc):
+    async def test_failure_marks_only_that_project_offline(self, exc, failure):
         """Listed explicitly, not derived from the site's catch tuple, so this
         pins the behaviour independently of how that tuple is spelled."""
         from dashboard.data.merge_halt import get_merge_halt_status
-        handler = _PerPortHandler(
+        handler = _handler(
             {8100: {'wired': True, 'halted': False}},
             raise_ports={8108: exc},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await get_merge_halt_status(client, _urls(8100, 8108))
+            result = await get_merge_halt_status(client, escalation_urls(8100, 8108))
 
         assert result['proj8100']['offline'] is False
         assert result['proj8108']['offline'] is True
         assert result['proj8108']['wired'] is False
         assert result['proj8108']['halted'] is False
         assert 'error' in result['proj8108']
+        assert result['proj8108']['failure'] == failure
+
+    async def test_a_list_reply_marks_only_that_project_offline(self):
+        from dashboard.data.merge_halt import get_merge_halt_status
+        handler = _handler({8100: {'wired': True, 'halted': False}, 8108: []})
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await get_merge_halt_status(client, escalation_urls(8100, 8108))
+
+        assert result['proj8100']['offline'] is False
+        assert result['proj8108'] == {
+            'wired': False, 'halted': False, 'offline': True,
+            'failure': 'bad_reply', 'error': result['proj8108']['error'],
+        }
+        assert 'list' in result['proj8108']['error']
 
 
-class TestProbeOneTimeoutBudget:
-    """The probe's budget must reach client.post, not just the wait_for.
+class TestProjectHaltStatus:
+    def test_a_dict_reply_projects_the_five_fields(self):
+        from dashboard.data.merge_halt import project_halt_status
+        admission = {'reason': 'drain', 'holder': 'sweep', 'since_ts': 1.0}
+        assert project_halt_status({
+            'wired': True, 'halted': True, 'owner_esc_id': 'esc-7',
+            'admission_halt': admission, 'lane_halted': False,
+        }) == {
+            'wired': True, 'halted': True, 'owner_esc_id': 'esc-7',
+            'admission_halt': admission, 'offline': False,
+        }
 
-    ``asyncio.wait_for`` bounds the operation as a whole, but the individual
-    posts underneath it were still issued with httpx's 10s default — which
-    also governs **pool acquisition**. Under a 2.0s probe budget that meant a
-    poll cycle could block on a connection slot for five times its own
-    deadline before wait_for finally cancelled it. This asserts the contract
-    only: budget in, same budget on every post. Nothing about sockets or
-    pool slots.
+    def test_an_absent_wired_reads_true(self):
+        from dashboard.data.merge_halt import project_halt_status
+        assert project_halt_status({})['wired'] is True
 
-    AsyncMock rather than MockTransport deliberately: MockTransport never
-    surfaces the ``timeout`` kwarg to its handler, so it cannot witness this.
-    """
+    @pytest.mark.parametrize(('reply', 'type_name'), [([], 'list'), (None, 'NoneType')])
+    def test_a_non_dict_reply_is_refused_naming_its_type(self, reply, type_name):
+        from dashboard.data.merge_halt import project_halt_status
+        with pytest.raises(ValueError, match=type_name):
+            project_halt_status(reply)
 
-    async def test_budget_reaches_every_post(self):
-        from unittest.mock import AsyncMock
 
-        from dashboard.data.merge_halt import _probe_one
+_HEALTHY_PORT, _RESET_PORT, _LIST_PORT = 8631, 8632, 8633
 
-        url = 'http://127.0.0.1:8100'
-        mock_client = AsyncMock()
-        mock_client.post.side_effect = cold_session_responses(
-            {'wired': True, 'halted': False}, url,
-        )
 
-        result = await _probe_one(mock_client, url, 5.0)
+def test_one_bad_orchestrator_cannot_500_the_merge_queue_route(client, tmp_path, monkeypatch):
+    """Boundary rows 2-3: a reset label and a list-replying label each degrade alone."""
+    roots = [(tmp_path / name).resolve() for name in ('alpha', 'beta', 'gamma')]
+    for root in roots:
+        root.mkdir()
+    config = dataclasses.replace(
+        client.app.state.config, project_root=roots[0], known_project_roots=roots[1:],
+    )
+    healthy, reset, listed = (config.project_labels.of(root) for root in roots)
+    client.app.state.config = dataclasses.replace(config, escalation_urls={
+        healthy: f'http://127.0.0.1:{_HEALTHY_PORT}/mcp',
+        reset: f'http://127.0.0.1:{_RESET_PORT}/mcp',
+        listed: f'http://127.0.0.1:{_LIST_PORT}/mcp',
+    })
+    handler = PerPortMcpHandler(
+        tool_replies={
+            (_HEALTHY_PORT, 'get_merge_halt_status'): {'wired': True, 'halted': False},
+            (_HEALTHY_PORT, 'get_merge_queue'): MERGE_QUEUE_CHAIN_REPLY,
+        },
+        replies={_LIST_PORT: []},
+        raise_ports={_RESET_PORT: httpx.ReadError('connection reset by peer')},
+    )
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(client.app.state, 'http_client', mock_client)
+    try:
+        with patch('dashboard.api.merge_queue.lookup_tasks', new=AsyncMock(return_value={})):
+            resp = client.get('/api/v2/dashboard/merge-queue')
+    finally:
+        client.portal.call(mock_client.aclose)
 
-        assert result['offline'] is False, f'probe should have succeeded: {result}'
-        timeouts = [c.kwargs['timeout'] for c in mock_client.post.call_args_list]
-        assert timeouts == [5.0, 5.0, 5.0], (
-            f'the probe budget must reach every post, not httpx\'s 10s '
-            f'default, got {timeouts}'
-        )
+    assert resp.status_code == 200, resp.text
+    queues = resp.json()['MERGE_QUEUE']
+    assert queues[reset]['halt']['offline'] is True
+    assert queues[reset]['halt']['failure'] == 'unreachable'
+    assert 'ReadError' in queues[reset]['halt']['error']
+    assert queues[listed]['halt']['offline'] is True
+    assert queues[listed]['halt']['failure'] == 'bad_reply'
+    for label in (reset, listed):
+        assert queues[label]['verifying_now']['state'] == 'unknown'
+    assert queues[healthy]['halt']['offline'] is False
+    assert queues[healthy]['verifying_now']['state'] == 'fresh'

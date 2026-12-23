@@ -43,7 +43,7 @@
 // breaks the line into separate subpaths, so nothing is ever drawn across a
 // slot that holds no measurement. The behavioural suite is
 // dashboard/tests/js/spark_path.test.mjs; charts.jsx's delegation to this
-// module is pinned by dashboard/tests/test_charts_null_samples.py.
+// module is pinned by dashboard/tests/js/render_burndown_charts.test.mjs.
 //
 // ── SCOPE: ALSO THE PADDED CHART PRIMITIVES (task 3489) ────────────────────
 //

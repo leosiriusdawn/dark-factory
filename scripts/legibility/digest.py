@@ -28,15 +28,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# Self-bootstrap for standalone `python scripts/legibility/digest.py` runs —
-# must run BEFORE the `legibility.*` import below, since a direct script
-# invocation puts only scripts/legibility/ (not scripts/) on sys.path.
-# Skipped under pytest/normal package import: __name__ is 'legibility.digest'.
-# Verbatim the sampling.py:43-48 / census.py / nightly.py guard.
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from legibility.detectors import (  # noqa: E402  # debt: task 6760
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from legibility.detectors import (
     CarrierKind,
     ErrorHit,
     RecordHits,
@@ -50,10 +44,10 @@ from legibility.detectors import (  # noqa: E402  # debt: task 6760
 from legibility.inventory import (
     UNREADABLE_FILE_ERRORS,
     as_unreadable_file_error,
-    encode_cwd,
     first_transcript_identity,
     transcript_encoded_dir,
 )
+from shared.session.records import encode_cwd
 
 logger = logging.getLogger('legibility.digest')
 
@@ -749,7 +743,7 @@ def _derive_date(records: list[dict[str, Any]]) -> str:
 def _derive_encoded_dir(records: list[dict[str, Any]], cwd: str, path: Any) -> str:
     """Prefer the encoded dir the real transcript file is filed under
     (ground truth, :func:`inventory.transcript_encoded_dir`); fall back to
-    ``inventory.encode_cwd`` of the derived *cwd* when no *path* is given or
+    ``shared.session.records.encode_cwd`` of the derived *cwd* when no *path* is given or
     that dir name is empty, or to 'unknown' when *cwd* itself could not be
     derived."""
     if path is not None:

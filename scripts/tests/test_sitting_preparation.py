@@ -180,7 +180,7 @@ class TestJsonPayload:
         mod.TaskStatusIs('4811', ('done',)), mod.EscalationClosed('esc-1-1'), mod.Manual('Leo says so'),
     ])
     def test_every_release_predicate_round_trips(self, release):
-        prep = _prep(standing=mod.Standing('pin', 'esc-3105-5', release, 'veto-pin-do-not-close:3105'))
+        prep = _prep(standing=mod.Standing('pin', 'esc-3105-5', release, "pin_declared_by=['esc-3105-3']"))
 
         assert mod.from_json_payload(mod.to_json_payload(prep)) == prep
 

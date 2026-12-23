@@ -21,7 +21,9 @@ unattended apply also leaves every heal only a ``--dry-run`` sweep staged (see
 :attr:`ActionRow.dry_run_only`); an approved one takes them. Each heal re-reads its
 record live, and is skipped when the record no longer shows what it was
 planned against; otherwise it sends exactly one write, then re-reads the
-record to verify it. An unattended run makes at most ``max_actions_per_run``
+record to verify it. That read settles every write, so a write whose reply did
+not say it landed (a client timeout) is applied, and undoable, when the record
+shows the planned after-image, and failed otherwise. An unattended run makes at most ``max_actions_per_run``
 write attempts and escalates a backlog beyond its multiple; an operator who
 approves the exact pending plan by sha lifts both. Any run stops, and
 escalates, after ``write_failure_streak`` consecutive failed heals. An apply
@@ -51,7 +53,7 @@ import json
 import logging
 import shlex
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -909,10 +911,13 @@ async def run_adjudicator_plan(
     presence_projects: Sequence[str] = (),
     max_adjudications: int | None = None,
     dry_run: bool = False,
+    revisit: Mapping[str, Collection[str]] = MappingProxyType({}),
 ) -> RunReport:
     """A non-writing run of *source* planning heals from the link adjudicator's verdicts.
 
-    Only the links whose child *created_in* admits are read, when it is given.
+    Only the links whose child *created_in* admits are read, when it is given,
+    plus the children *revisit* names per project, which are read whatever
+    *created_in* admits (see :func:`read_links`).
     A parent is looked for in *presence_projects* as well as *projects*.
     The adjudicator is asked only about the links the verdict rows decide and
     that this adjudicator (model and prompt version) has not judged at their
@@ -936,6 +941,7 @@ async def run_adjudicator_plan(
     """
     reads = await read_links(
         store, census, projects, created_in, presence_projects=presence_projects,
+        revisit=revisit,
     )
     adjudicated = await _adjudicate(
         _candidates(reads), ledger, adjudicate, max_asked=max_adjudications,
@@ -1054,28 +1060,38 @@ async def _write_and_verify(
     reason: str,
     before: WriteRecords,
 ) -> _Outcome:
-    """Send *change* as one write, then confirm the record shows *after*.
+    """Send *change* as one write, then settle it by whether the record shows *after*.
 
-    The outcome's records are *before* plus the child the verification read.
+    The verification read is made whatever the reply said, because a reply can be
+    lost after the write landed (a client timeout under load, task 9602). A write
+    the record shows is applied; when its reply did not say it landed, its detail
+    keeps that reply as ``reply_lost``. Any other write failed, with the reply's
+    ``write`` failure when it did not land (plus the failed read as
+    ``verify_read`` when the record could not be read either). A write the server
+    lands only after the verification read is ledgered failed: the read cannot see
+    it. The outcome's records are *before* plus the child the verification read.
     """
     reply = await store.write(
         project_id, child_id, change,
         agent_id=link_heal_agent_id(run_id), causation_id=run_id, reason=reason,
     )
-    if not reply.landed:
-        detail = {'failure': 'write', 'error_type': reply.error_type, 'error': reply.error}
-        return _Outcome(ActionState.FAILED, detail, wrote=True, records=before)
+    write_failure = None if reply.landed else {
+        'failure': 'write', 'error_type': reply.error_type, 'error': reply.error,
+    }
     try:
         mismatch, verified = await _verify(store, project_id, child_id, after)
     except StoreReadFailed as failure:
-        return _Outcome(
-            ActionState.FAILED, _read_failure('verify', failure), wrote=True, records=before,
-        )
+        read_failure = _read_failure('verify', failure)
+        detail = read_failure if write_failure is None else {
+            **write_failure, 'verify_read': read_failure,
+        }
+        return _Outcome(ActionState.FAILED, detail, wrote=True, records=before)
     records = replace(before, after_child=verified)
-    if mismatch is not None:
-        detail = {'failure': 'verify', 'field': mismatch.value}
-        return _Outcome(ActionState.FAILED, detail, wrote=True, records=records)
-    return _Outcome(ActionState.APPLIED, wrote=True, records=records)
+    if mismatch is None:
+        lost = None if write_failure is None else {'reply_lost': write_failure}
+        return _Outcome(ActionState.APPLIED, lost, wrote=True, records=records)
+    detail = write_failure or {'failure': 'verify', 'field': mismatch.value}
+    return _Outcome(ActionState.FAILED, detail, wrote=True, records=records)
 
 
 async def _heal_one(heal: PlannedAction, *, store: LinkHealStore, run_id: str) -> _Outcome:

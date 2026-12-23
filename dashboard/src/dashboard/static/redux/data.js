@@ -71,11 +71,10 @@ function decodedBy(decode, spec = PLAIN) {
 // Endpoint → {DF_DATA key: spec} map, parameterised on the active window chip.
 // Only the four windowed endpoints append ?window=; the rest stay static.
 //
-// THE KEY NAMES ARE QUOTED, and must stay quoted. Four Python structural tests
-// — test_tab_curator.py, test_tab_escalations.py,
-// test_tab_escalation_analytics.py and test_tab_memory_evals.py — assert their
-// endpoint is registered here by searching this shipped source for `'KEY'` or
-// `"KEY"`. Unquoting them is silent: the registry still works and those four
+// THE KEY NAMES ARE QUOTED, and must stay quoted. Two Python structural tests
+// — test_tab_curator.py and test_tab_memory_evals.py — assert their endpoint
+// is registered here by searching this shipped source for `'KEY'` or
+// `"KEY"`. Unquoting them is silent: the registry still works and those two
 // tests fail with "add it as the mapped key", naming a key that is in fact
 // already present.
 function endpointsFor(win) {
@@ -316,10 +315,13 @@ window.DF_DATA = {
   //   landing_rate: Datum ({labels, values, trailing_minutes, window_mean_per_day}),
   //   attempts: Datum ({outcomes, latency: {p50, p95, p99,
   //   mean_ms, with_duration, without_duration}}), recent, recent_total: Datum,
-  //   speculative: Datum, active, in_queue: Datum, live_probe_configured,
+  //   active, in_queue: Datum, live_probe_configured,
   //   runs_db_present, active_spark, halt, train_events:
   //   [{event_type, task_id, run_id, timestamp, data: {train_id,
-  //   member_task_ids, ...event-specific keys}}], train_throughput: Datum}};
+  //   member_task_ids, ...event-specific keys}}], train_throughput: Datum,
+  //   chains: Datum ({histogram: [{chain_items, passed, total}], deep_verifies,
+  //   deep_failures, deep_fail_rate, items_landed_via_chain,
+  //   items_landed_per_deep_verify, excluded_legacy_depth})}};
   //   every recent and active row's title is a Datum. The payload's top-level
   //   served_at is the receipt merge_queue.js stamps those Datums with.
   MERGE_QUEUE: {},

@@ -25,6 +25,7 @@ load_dotenv()
 from functools import partial  # noqa: E402
 
 from shared.cost_store import CostStore  # noqa: E402  # debt: task 10130
+from shared.mcp_envelope import error_envelope  # noqa: E402  # debt: task 10130
 from shared.systemd_listeners import take_systemd_listeners  # noqa: E402
 from shared.usage_gate import UsageGate  # noqa: E402  # debt: task 10130
 
@@ -85,6 +86,7 @@ from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 1
     recover_mem0_intents_at_startup,
     start_followup_repromote_sweep,
     start_loop_lag_monitor,
+    start_manifest_resync_sweep,
     start_mem0_retry_loop,
     start_remint_sweep,
     thread_monitor_loop,
@@ -623,7 +625,7 @@ async def run_server():
     taskmaster = None
     task_interceptor = None
     if config.taskmaster:
-        taskmaster = await _build_task_backend(config.taskmaster, config.task_metadata)
+        taskmaster = await _build_task_backend(config)
         try:
             # start() opens SQLite connections lazily on first project access;
             # returns once the backend is usable.
@@ -1203,6 +1205,10 @@ async def run_server():
         start_followup_repromote_sweep(config, task_interceptor, _known_projects_map.values())
         if taskmaster is not None else None
     )
+    manifest_resync_task: asyncio.Task[None] | None = (
+        start_manifest_resync_sweep(config, task_interceptor, _known_projects_map.values())
+        if taskmaster is not None else None
+    )
 
     # Run transport
     transport = config.server.transport
@@ -1365,6 +1371,10 @@ async def run_server():
             followup_repromote_task.cancel()
             with contextlib.suppress(BaseException):
                 await followup_repromote_task
+        if manifest_resync_task is not None:
+            manifest_resync_task.cancel()
+            with contextlib.suppress(BaseException):
+                await manifest_resync_task
         loop_lag_task.cancel()
         with contextlib.suppress(BaseException):
             await loop_lag_task
@@ -1384,17 +1394,21 @@ async def run_server():
         )
 
 
-async def _build_task_backend(taskmaster_config, task_metadata_config):
+async def _build_task_backend(config: FusedMemoryConfig) -> SqliteTaskBackend:
     """Construct the configured task backend.
 
     The backend is :class:`SqliteTaskBackend` — the legacy Taskmaster MCP
     proxy and the dual-compare wrapper were retired after the SQLite
-    cutover (commit ``a3e966861c``). ``task_metadata_config.enforce`` is
-    RED-TIER / restart-only (task 2162, W3-β) — it is read once here at
-    backend construction time, not re-read on config hot-reload.
+    cutover (commit ``a3e966861c``). Both flags it takes are RED-TIER /
+    restart-only, read once here at construction and never re-read on config
+    hot-reload: ``task_metadata.enforce`` (task 2162, W3-β) and
+    ``task_status`` (task 9248), which governs the backend's status-transition
+    verdict, the one place that verdict is enforced.
     """
     return SqliteTaskBackend(
-        taskmaster_config, task_metadata_enforce=task_metadata_config.enforce,
+        config.taskmaster,
+        task_metadata_enforce=config.task_metadata.enforce,
+        task_status=config.task_status,
     )
 
 
@@ -1714,7 +1728,7 @@ def _install_safe_tool_wrapper(mcp: Any) -> None:
                 'Tool handler escaped exception (defence-in-depth wrapper caught it)',
                 extra={'tool_name': name, 'exc_class': type(exc).__name__},
             )
-            return {'error': str(exc), 'error_type': type(exc).__name__}
+            return error_envelope(exc)
 
     tool_manager.call_tool = _safe_call_tool
     tool_manager._fused_memory_safe_wrapped = True

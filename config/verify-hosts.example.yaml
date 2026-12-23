@@ -40,6 +40,10 @@ hosts:
         task_slots: 2
         # Optional: free space the disk check requires, in GiB.
         disk_footprint_gib: 40
+        # Optional: the floor each verify needs at run time, in GiB (0 = off). Below it
+        # the host refuses verifies and is benched as 'disk'; disk_footprint_gib above
+        # is the provision-time check instead.
+        # min_free_disk_gib: 10
         # Rendered verbatim to config_path on the host.
         host_config:
           # Also where the dispatcher re-roots env-probe argv for this host.

@@ -55,11 +55,9 @@ import httpx
 import sweep_toolcall_markup as markup_sweep
 from _task_db_scan import UNREADABLE_STORE_ERRORS, decode_metadata, tasks_db_path
 from fused_memory.models.scope import Scope, build_known_projects_map, resolve_project_id_for_root
-from migrate_metadata_modules_to_files import (
-    DEFAULT_SERVER,
-    FusedMemoryClient,
-    write_failure_reason,
-)
+from migrate_metadata_modules_to_files import DEFAULT_SERVER
+from shared.mcp_envelope import write_failure_reason
+from shared.mcp_session import McpCallError, McpToolCaller, McpToolSession
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 from shared.tasks_db_readonly import connect_ro
 from shared.uuid_prefix import PrefixToken, find_prefix_tokens, substitute_all
@@ -269,11 +267,7 @@ class StoreUnavailable(Exception):
 _STORE_OUTAGES = (ResolverUnavailable, StoreUnavailable)
 
 
-class TaskClient(Protocol):
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> object: ...
-
-
-TaskClientOpener = Callable[[str | None], contextlib.AbstractAsyncContextManager[TaskClient]]
+TaskClientOpener = Callable[[str | None], contextlib.AbstractAsyncContextManager[McpToolCaller]]
 
 
 class TaskClientSlot:
@@ -292,9 +286,9 @@ class TaskClientSlot:
         self._opener = opener
         self._server_url = server_url
         self._stack = stack
-        self._client: TaskClient | None = None
+        self._client: McpToolCaller | None = None
 
-    async def client(self) -> TaskClient:
+    async def client(self) -> McpToolCaller:
         if self._client is None:
             self._client = await self._stack.enter_async_context(self._opener(self._server_url))
         return self._client
@@ -636,9 +630,10 @@ _TASK_SELECT = f"SELECT tag, id, {', '.join(TASK_FIELDS)} FROM tasks"
 TASKS_STORE = 'tasks.db'
 #: The server answered, and its answer was not an acceptance.
 REASON_WRITE_REJECTED = 'write-rejected'
-#: A task write that never got a readable answer: transport, HTTP status, a
-#: JSON-RPC error, or a body that is not JSON.
-_TASK_CALL_FAILURES = (httpx.HTTPError, OSError, RuntimeError, ValueError)
+#: A task write that never got a readable answer: McpToolSession raises
+#: McpCallError for a transport failure, an HTTP status, a body that is not
+#: JSON, a JSON-RPC error, result.isError, or a result that is not a reply.
+_TASK_CALL_FAILURES = (McpCallError,)
 
 
 class WriteRejectedError(RuntimeError):
@@ -652,12 +647,8 @@ def assert_write_accepted(reply: object) -> None:
         raise WriteRejectedError(reason)
 
 
-class SweepFusedMemoryClient(FusedMemoryClient):
-    _client_name = 'sweep-uuid-prefixes'
-
-
-def open_live_task_client(server_url: str | None) -> SweepFusedMemoryClient:
-    return SweepFusedMemoryClient(server_url or DEFAULT_SERVER)
+def open_live_task_client(server_url: str | None) -> McpToolSession:
+    return McpToolSession(server_url or DEFAULT_SERVER, client_name='sweep-uuid-prefixes')
 
 
 class TaskSource(NamedTuple):

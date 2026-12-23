@@ -34,7 +34,8 @@ Covers:
               stamped with its dispatching incarnation's identity.
   task 4732   ``TestEveryHarnessEscalationStatesItsLevel``, an ast tripwire
               requiring ``level=`` on every ``Escalation(...)`` in
-              ``harness.py``, ``l0_promotion.py`` and ``born_at_l2.py``, and
+              ``harness.py`` and ``born_at_l2.py`` (``l0_promotion.py`` files
+              through ``escalation.filing`` since task 9808), and
               ``TestReconcileFailureReachesL1ThroughTheReaper``,
               the orphan reaper folding the reconcile-failure L0s into one L1.
 """
@@ -57,17 +58,13 @@ from shared.task_claimant import compose_claimant_run_id
 
 import orchestrator.born_at_l2 as born_at_l2_module
 import orchestrator.harness as harness_module
-import orchestrator.l0_promotion as l0_promotion_module
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.scheduler import SetTaskStatusRejected
 
 _HARNESS_SRC_PATH = Path(harness_module.__file__)
-# Task 7385 moved the orphan reaper's L1 construction into
-# orchestrator/l0_promotion.py::promote_l0_to_l1, and task 8826 moved
-# harness.py's four born-at-L2 constructions into born_at_l2.py's single one,
-# so the tripwires scan those modules too.
-_L0_PROMOTION_SRC_PATH = Path(l0_promotion_module.__file__)
+# Task 8826 moved harness.py's four born-at-L2 constructions into
+# born_at_l2.py's single one, so the tripwires scan that module too.
 _BORN_AT_L2_SRC_PATH = Path(born_at_l2_module.__file__)
 
 
@@ -307,8 +304,12 @@ class TestEveryHarnessEscalationStatesItsLevel:
         # Task 7385 moved the orphan reaper's construction into
         # orchestrator/l0_promotion.py::promote_l0_to_l1, and task 8826 moved
         # the four born-at-L2 copies to born_at_l2.py, so harness.py's floor
-        # dropped 26 -> 21 and both of those modules are scanned too.
-        floors = {_HARNESS_SRC_PATH: 21, _L0_PROMOTION_SRC_PATH: 1, _BORN_AT_L2_SRC_PATH: 1}
+        # dropped 26 -> 21 and born_at_l2.py is scanned too.  Task 9808 moved
+        # l0_promotion.py behind escalation.filing: it constructs no
+        # Escalation, and the filing door stamps its level (FilingPolicy.none's
+        # level=1, or 2 under the door's born-at-L2 rule), so it is no longer
+        # scanned.
+        floors = {_HARNESS_SRC_PATH: 21, _BORN_AT_L2_SRC_PATH: 1}
         for path, floor in floors.items():
             calls = _filing_call_sites(path, frozenset({'Escalation'}))
             assert len(calls) >= floor, (

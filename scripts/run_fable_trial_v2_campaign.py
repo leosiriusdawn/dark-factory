@@ -71,23 +71,10 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-# --- self-locating import bootstrap -----------------------------------------
-# scripts/ is not on sys.path when run standalone; add the sibling package srcs
-# (idempotent — a no-op under pytest, where conftest already inserted them).
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-for _rel in ('orchestrator/src', 'shared/src', 'escalation/src'):
-    _p = str(_REPO_ROOT / _rel)
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-# scripts/ itself: implicit on sys.path[0] when run standalone (Python adds the
-# main script's own dir), and explicit via scripts/tests/conftest.py under
-# pytest — but not guaranteed when this module is imported as a library from
-# elsewhere, so make it explicit here too (idempotent).
-_p = str(_REPO_ROOT / 'scripts')
-if _p not in sys.path:
-    sys.path.insert(0, _p)
+import _checkout as _checkout
+from _eval_results_io import load_results_from_dir
 
-from _eval_results_io import load_results_from_dir  # noqa: E402
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # β1's (task 3631) v2 hard-fixture pool. Absent until β1 lands — which is why
 # :func:`resolve_fixture_paths` fails LOUDLY rather than falling back.

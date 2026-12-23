@@ -22,7 +22,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.intake import (
-    emit_merge_coalesced,
+    emit_merge_deduplicated,
     normalize_lane,
     notify_merge_finalized,
 )
@@ -58,7 +58,8 @@ from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
-_COALESCE_LIVE_ORIGINAL_SENTINEL_PREFIX = '__merge_coalesce_live_original__'
+# The value predates task 9152's rename and stays: open L1s dedupe on the stored sentinel.
+_DEDUPE_LIVE_ORIGINAL_SENTINEL_PREFIX = '__merge_coalesce_live_original__'
 
 MergeArrivalQueue = asyncio.Queue[MergeRequest | None] | asyncio.Queue[MergeRequest]
 """The queue the lane drains arrivals from, which ``stop()``'s ``None`` sentinel also wakes.
@@ -99,7 +100,7 @@ class IntakeLifecycle:
     pipeline shape, or None when nothing is live under that id."""
 
 
-def _alarm_coalesce_live_original(
+def _alarm_dedupe_live_original(
     escalation_queue: Any,
     request: MergeRequest,
     current_state: ItemLifecycleState,
@@ -131,7 +132,7 @@ def _alarm_coalesce_live_original(
     if escalation_queue is None:
         return
 
-    sentinel = f'{_COALESCE_LIVE_ORIGINAL_SENTINEL_PREFIX}{request.request_id}'
+    sentinel = f'{_DEDUPE_LIVE_ORIGINAL_SENTINEL_PREFIX}{request.request_id}'
     if escalation_queue.has_open_l1(sentinel):
         return
 
@@ -151,7 +152,7 @@ def _alarm_coalesce_live_original(
         'identity), not a distinct journal-recovery twin. That means a requeue '
         'site put this request back on _queue WITHOUT returning the registry to '
         'QUEUED, so MergeIntake.buffer_owned_request classified a genuinely '
-        'live request as a duplicate and coalesced it away.\n'
+        'live request as a duplicate and deduplicated it away.\n'
         '\n'
         'The request was NOT buffered and its Future was deliberately left '
         'PENDING — resolving it would hand the real waiter a fabricated '
@@ -450,6 +451,20 @@ class MergeIntake:
             None,
         )
 
+    def halted_lane_waiter(self, task_id: str) -> MergeRequest | None:
+        """The undecided request of *task_id* waiting in a halted lane's buffer, or None.
+
+        :func:`answers_to` matches, so a coalesced train member matches by its
+        own task id.  A request already picked (merging or verifying) is not in
+        a buffer, so it never counts: its wait ends on its own (task 12013).
+        """
+        return next(
+            (req for lane in self._lanes if self._halt.is_lane_halted(lane)
+             for req in self._lane_buffers[lane]
+             if not req.result.done() and answers_to(req, None, task_id)),
+            None,
+        )
+
     def queued_arrivals(self) -> list[MergeRequest]:
         """Requests still on the external queue, not yet drained into a lane buffer.
 
@@ -533,7 +548,7 @@ class MergeIntake:
             precondition), which is exactly why registration is skipped here.
           * anything else (already advanced past QUEUED) — a duplicate/
             re-entrant *item* for a request_id already deep in the pipeline.
-            Coalesced via :meth:`_coalesce_reentrant_drain` and dropped
+            Deduplicated via :meth:`_dedupe_reentrant_drain` and dropped
             BEFORE the transition, the lane-buffer append, and the journal
             re-admit below — never re-``register()``-ed, never buffered,
             never re-admitted here.
@@ -548,7 +563,7 @@ class MergeIntake:
         rid = item.request_id
         current = self._lifecycle.current(rid)
         if current is not None and current != ItemLifecycleState.QUEUED:
-            self._coalesce_reentrant_drain(item, current)
+            self._dedupe_reentrant_drain(item, current)
             return
         if current is None:
             self._lifecycle.register(item, ItemLifecycleState.QUEUED)
@@ -567,10 +582,10 @@ class MergeIntake:
         if self._merge_store is not None:
             self._merge_store.admit(item)
 
-    def _coalesce_reentrant_drain(
+    def _dedupe_reentrant_drain(
         self, item: MergeRequest, current_state: ItemLifecycleState,
     ) -> None:
-        """Coalesce a duplicate/re-entrant drain of *item* onto a request_id
+        """Dedupe a duplicate/re-entrant drain of *item* onto a request_id
         already live in the registry at *current_state* (task 2852 /
         SHARPER RCA option B — mr-8cafbaf0, original incident mr-c69ca480).
 
@@ -603,7 +618,7 @@ class MergeIntake:
 
         **The LIVE ORIGINAL** (the same ``result`` future the live registry
         object carries). Logged at ERROR and ESCALATED via
-        :func:`_alarm_coalesce_live_original`, and its Future is deliberately
+        :func:`_alarm_dedupe_live_original`, and its Future is deliberately
         left PENDING. Here the resolution is load-bearing and WRONG in both
         directions: it lies to a REAL waiter (an ``already_merged`` that
         escalation's server maps to ``'done'``), and it silences the only
@@ -615,17 +630,17 @@ class MergeIntake:
         operation: every requeue site pairs ``on_requeued`` with
         ``_note_requeue``, so it fires only if a requeue site regresses.
 
-        In BOTH cases a ``merge_coalesced`` observability event is emitted via
-        the shared :func:`emit_merge_coalesced` helper (None-safe when no
+        In BOTH cases a ``merge_deduplicated`` observability event is emitted via
+        the shared :func:`emit_merge_deduplicated` helper (None-safe when no
         event store is wired) — observability must not depend on which branch
         was taken. The ``source`` DISCRIMINATES them, because the two
         conditions are not the same event: ``'duplicate_submission'`` for a
         twin, which carries the established meaning at every other emission
         site (attached to an in-flight merge, will receive that merge's
         outcome), versus ``'live_original_redrain'`` for the live original,
-        where nothing is coalesced at all — the request is dropped, its
+        where nothing is deduplicated at all — the request is dropped, its
         future stays PENDING and no outcome will ever arrive. Consumers
-        aggregating coalesces must exclude the latter rather than count a
+        aggregating dedupes must exclude the latter rather than count a
         wedge as a benign attach.
         """
         # task 3082: is the arriving item the LIVE ORIGINAL, or a genuine twin?
@@ -647,7 +662,7 @@ class MergeIntake:
                 'is a requeue-wiring bug, not a benign duplicate twin. Escalated.',
                 item.request_id, item.branch.bare_id, current_state,
             )
-            _alarm_coalesce_live_original(
+            _alarm_dedupe_live_original(
                 self._escalation_queue, item, current_state,
                 event_store=self._event_store,
             )
@@ -655,7 +670,7 @@ class MergeIntake:
             logger.warning(
                 'merge_queue: _buffer_owned_request: dropping duplicate/re-entrant '
                 'merge submission for request_id=%s branch=%s; registry already at '
-                '%s. Coalescing as a benign no-op — NOT buffering a divergent '
+                '%s. Deduplicating as a benign no-op — NOT buffering a divergent '
                 'twin, NOT escalated.',
                 item.request_id, item.branch.bare_id, current_state,
             )
@@ -664,16 +679,16 @@ class MergeIntake:
                     MergeOutcome(
                         status='already_merged',
                         reason=(
-                            'duplicate/re-entrant merge submission coalesced onto '
+                            'duplicate/re-entrant merge submission deduplicated onto '
                             'in-flight/landed request'
                         ),
                     ),
                 )
         # Emitted UNCONDITIONALLY in both branches: observability must not depend
         # on which one was taken — but with a DISCRIMINATING source, since only
-        # the twin was actually coalesced onto a merge that will deliver it an
+        # the twin was actually deduplicated onto a merge that will deliver it an
         # outcome (see the docstring).
-        emit_merge_coalesced(
+        emit_merge_deduplicated(
             self._event_store, item,
             source='live_original_redrain' if _is_live_original else 'duplicate_submission',
             eta=None,

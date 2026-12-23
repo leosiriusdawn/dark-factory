@@ -23,11 +23,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import _init_harness_state_for_test
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.cost_store import CostStore
 from shared.project_layout import orchestrator_data_dir
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import _WATCHER_MAX_CAP_RETRIES, Harness
@@ -51,7 +54,7 @@ def _rotation_harness(tmp_path: Path, gate: MagicMock) -> Harness:
 
 
 def _capped(session_id: str) -> AgentResult:
-    return AgentResult(success=False, output='usage limit', cost_usd=0.5, session_id=session_id)
+    return AgentResult(success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.5, session_id=session_id)
 
 
 class TestWatcherRotationCapPolicy:
@@ -59,7 +62,7 @@ class TestWatcherRotationCapPolicy:
     async def test_capped_rotation_retries_fresh_not_resumed(self, tmp_path: Path) -> None:
         gate = make_gate_mock(
             account_count=2,
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         h = _rotation_harness(tmp_path, gate)
         digest = AgentResult(
@@ -83,7 +86,7 @@ class TestWatcherRotationCapPolicy:
     async def test_cap_retry_loop_is_bounded(self, tmp_path: Path) -> None:
         gate = make_gate_mock(
             account_count=2,
-            detect_cap_hit=MagicMock(return_value=True),
+            verdicts=[AccountVerdict.CAPPED] * _WATCHER_MAX_CAP_RETRIES,
         )
         h = _rotation_harness(tmp_path, gate)
 
@@ -109,7 +112,8 @@ async def _watcher_spend(
 ) -> float:
     """Run one rotation against a real runs.db and return the watcher total
     ``CostStore.cost_totals_in_window`` reports, the figure
-    ``Harness._enforce_cost_ceilings`` compares with the watcher ceiling."""
+    ``Harness._trailing_24h_watcher_spend`` returns and
+    ``Harness._hold_rotations_for_cost_ceiling`` compares with the watcher ceiling."""
     h = _rotation_harness(tmp_path, gate)
     store = CostStore(tmp_path / 'runs.db')
     await store.open()
@@ -136,7 +140,7 @@ class TestWatcherRotationCostCapture:
     ) -> None:
         gate = make_gate_mock(
             account_count=2,
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         digest = AgentResult(
             success=True, output='digest', cost_usd=0.5, turns=3, duration_ms=9000,
@@ -150,7 +154,7 @@ class TestWatcherRotationCostCapture:
     async def test_cap_storm_that_raises_counts_every_attempt(self, tmp_path: Path) -> None:
         gate = make_gate_mock(
             account_count=2,
-            detect_cap_hit=MagicMock(return_value=True),
+            verdicts=[AccountVerdict.CAPPED] * _WATCHER_MAX_CAP_RETRIES,
         )
         storm = [_capped(f'sess-{i}') for i in range(100)]
 
@@ -170,7 +174,7 @@ class TestWatcherRotationTranscriptScope:
         self, tmp_path: Path,
     ) -> None:
         gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(return_value=False),
+            account_count=2, verdicts=[AccountVerdict.SERVED],
         )
         h = _rotation_harness(tmp_path, gate)
         digest = AgentResult(success=True, output='digest', cost_usd=0.5)
@@ -191,7 +195,7 @@ class TestWatcherRotationTranscriptScope:
     async def test_fresh_retry_gets_a_new_session_id(self, tmp_path: Path) -> None:
         gate = make_gate_mock(
             account_count=2,
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         h = _rotation_harness(tmp_path, gate)
         digest = AgentResult(success=True, output='digest', cost_usd=0.5)
@@ -211,7 +215,7 @@ class TestWatcherRotationTranscriptScope:
     async def test_each_row_records_its_own_attempts_session(self, tmp_path: Path) -> None:
         gate = make_gate_mock(
             account_count=2,
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         h = _rotation_harness(tmp_path, gate)
         save_invocation = AsyncMock()

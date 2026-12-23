@@ -987,6 +987,38 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         assert assignment is not None and assignment.task_id == 'M'
         self._assert_n_bumped_only_if_contended(rig, refused_by)
 
+    @pytest.mark.defect('review:9939:b644cbd35628')
+    @pytest.mark.parametrize('winner', [False, True], ids=['no-winner', 'lower-ranked-winner'])
+    @pytest.mark.parametrize('pin', ['own', 'inherited'])
+    @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
+    async def test_a_pinned_tier_top_its_plan_refuses_is_never_skipped_by_a_later_phase(
+        self, schedulers: Schedulers, tmp_path, monkeypatch, refused_by, pin, winner,
+    ):
+        """N, the pinned-tier score-top, is refused in the pin phase; the scored phase that ends the tick must not skip it for a plan refusal.
+
+        A lock-refused N passed over still accrues its skip: a pin changes
+        nobody's fairness (plans/priority-at-later-gates-prd.md D6, task 9939).
+        """
+        tasks = [pending('N', 'f.py', priority='high')]
+        if pin == 'own':
+            rig = self._rig(schedulers, tmp_path, monkeypatch, pinned=('N',))
+        else:
+            rig = self._rig(schedulers, tmp_path, monkeypatch, pinned=('B',))
+            dependent = pending('B', 'b.py', priority='high')
+            dependent['dependencies'] = ['N']
+            tasks.append(dependent)
+        if winner:
+            tasks.append(pending('M', 'm.py', priority='low'))
+        offer(rig.scheduler, self._holder_refusing_n(rig, refused_by), *tasks)
+
+        assignment = await rig.scheduler.acquire_next()
+
+        if winner:
+            assert assignment is not None and assignment.task_id == 'M'
+        else:
+            assert assignment is None
+        self._assert_n_bumped_only_if_contended(rig, refused_by)
+
     async def test_a_pin_refused_by_its_plan_neither_reserves_nor_reports_blocked(self, schedulers: Schedulers, tmp_path, monkeypatch):
         rig = self._rig(schedulers, tmp_path, monkeypatch, pinned=('P',))
         rig.sealed('S', 'f.py')

@@ -10,8 +10,9 @@ is, and each one is an ``open`` + ``read`` + ``json.loads``.  Called inline from
 a coroutine it wedges the event loop for the whole walk, which is the defect
 task 5550 exists to remove: the reconciliation harness and the ``/alive`` route
 the orchestrator watchdog probes share one loop, so a long scan here reads to
-the watchdog as a dead process.  ``ReconciliationHarness._run_remediation_pass``
-is its one coroutine caller, and takes that hop.
+the watchdog as a dead process.
+``ReconciliationHarness._escalate_persistent_findings``, a remediation pass's
+tail, is its one coroutine caller, and takes that hop.
 
 (2) THIS MODULE LIVES UNDER ``fused-memory/src/`` DELIBERATELY, not in the
 ``escalation`` package beside ``scan.py::iter_all_escalation_paths`` where it would

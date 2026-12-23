@@ -570,6 +570,15 @@ class WarmLanePool:
         """
         return dict(self._assignments)
 
+    def lane_states(self) -> dict[Path, LaneState]:
+        """Return a copy of every member lane's state, in pool order.
+
+        Members are the configured slots plus admitted over-cap lanes.  Like
+        :meth:`assignments_snapshot`, the copy has no ``await`` point, so no
+        lock is needed on the single event loop.
+        """
+        return dict(self._lanes)
+
     def census(
         self,
         is_dispatched: Callable[[str], bool] | None,

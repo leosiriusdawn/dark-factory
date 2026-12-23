@@ -24,9 +24,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _cancel_immune import ignore_cancels_until
 from _orch_helpers import wait_responsive
+from _reserve_wait_scene import b2_reserve_gate, forever_tasks, hold_slot, waiting_low_call
 from _workflow_helpers import _build_harness
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
+from shared.testing_reserve import PROTECTED
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.attempt_register import AttemptOrigin
@@ -45,6 +47,7 @@ from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow_eviction import (
     EvictionCause,
     EvictionRefusal,
+    EvictionResult,
     EvictionStage,
     EvictionTarget,
 )
@@ -578,3 +581,36 @@ async def test_an_operator_target_outside_the_eviction_targets_is_refused(rig: _
         assert rig.harness.is_workflow_active(TID)
     finally:
         await rig.retire()
+
+
+class TestReserveWaitIsNotEvicted:
+    """A task waiting on the allowance reserve keeps its slot until the release (task 13343)."""
+
+    @staticmethod
+    def _evicted(task_id: str, *, target: EvictionTarget, **_kwargs: Any) -> EvictionResult:
+        return EvictionResult(
+            task_id=task_id, evicted=True, target=target, cause=EvictionCause.IDLE,
+            cleared_by=EvictionStage.SOFT, modules=(), refusal=None, observed_status='in-progress', stuck=(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_only_the_task_not_waiting_on_the_reserve_is_evicted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+        harness.event_store = EventStore(tmp_path / 'runs.db', run_id='run-13343')
+        harness._escalation_queue = EscalationQueue(tmp_path / 'esc')
+        evict = AsyncMock(side_effect=self._evicted)
+        monkeypatch.setattr(harness, 'evict_workflow', evict)
+        config = harness.config
+        later = PROTECTED + timedelta(
+            seconds=config.progress_age.threshold_secs + config.idle_workflow_reaper.evict_grace_secs + 3600,
+        )
+        async with b2_reserve_gate(tmp_path) as gate, forever_tasks() as live_tasks:
+            harness.usage_gate = gate
+            hold_slot(harness, '42', live_tasks('slot-42'), PROTECTED)
+            hold_slot(harness, '43', live_tasks('slot-43'), PROTECTED)
+            async with waiting_low_call(gate, project_id=config.fused_memory.project_id, task_id='42'):
+                await harness._idle_workflow_reaper_service(BackoffPolicy(), clock=lambda: later).pass_fn()
+
+        assert [c.args[0] for c in evict.await_args_list] == ['43']

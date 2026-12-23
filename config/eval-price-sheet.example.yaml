@@ -43,6 +43,19 @@ chatgpt_login:
   period: month
   weekly_capacity_list_usd: null
 
+# OPTIONAL. The Antigravity plan the agy arm (gemini-4-neon-high-antigravity)
+# runs on; a sheet without this section still loads, and its Antigravity cells
+# are unpriced on the plan basis. The rate is the weekly price over the measured
+# weekly capacity in list dollars. Measure the capacity as the summed imputed
+# list dollars of Antigravity cells over the drop they caused in the
+# gemini-weekly bucket's remaining_fraction (`agy usage --output-format json`),
+# per plans/antigravity-harness-probe-2026-12.md. While capacity is null the
+# plan is unpriced on the plan basis.
+antigravity_plan:
+  price_usd: 10
+  period: month
+  weekly_capacity_list_usd: null
+
 verify_usd_per_hour: 1.0        # what one hour of merge verify costs
 escalation_charge_usd: 10       # charge per implementer-caused level-2 escalation
 

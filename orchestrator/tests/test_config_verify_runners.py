@@ -173,6 +173,18 @@ class TestProjectCheckoutPath:
         assert repr(bad) in message
 
 
+class TestMinFreeDiskGib:
+    def test_an_unset_floor_is_zero(self):
+        assert _runner('box').min_free_disk_gib == 0
+
+    def test_a_negative_floor_is_refused(self):
+        with pytest.raises(ValidationError, match='min_free_disk_gib'):
+            VerifyRunnerConfig(
+                name='box-d', ssh_host='s', git_remote='r', df_checkout_path='/df',
+                min_free_disk_gib=-1,
+            )
+
+
 @pytest.fixture(autouse=True)
 def _project_root_named_after_the_roster_project(tmp_path: Path, monkeypatch) -> None:
     project_root = tmp_path / PROJECT
@@ -266,6 +278,16 @@ class TestRosterFileIsRead:
         (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
 
         assert runner.watchdog_heartbeat_timeout_secs == 600.0
+
+    def test_a_roster_projects_disk_floor_reaches_its_runner(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        _write_roster(tmp_path, monkeypatch, _roster_with_one_host(
+            'box-d', project_keys={'min_free_disk_gib': 66},
+        ))
+
+        (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
+
+        assert runner.min_free_disk_gib == 66
 
     def test_a_roster_projects_host_project_root_is_its_runners_checkout(self, tmp_path, monkeypatch):
         monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')

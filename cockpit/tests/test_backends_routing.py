@@ -79,7 +79,7 @@ class TestIsRoutedKind:
 
     def test_the_routed_kinds_are_exactly_the_registry_display_kinds(self):
         """A kind on only one side, a DisplayKind with no backend or a backend no record can name, fails here."""
-        from orchestrator.session_records import DisplayKind
+        from shared.session.records import DisplayKind
 
         from cockpit.backends import ROUTED_KINDS
 

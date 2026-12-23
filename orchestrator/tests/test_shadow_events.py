@@ -32,6 +32,8 @@ _SKIP_REASON_VALUES = {
     'unknown_candidate',
     # The task record lacks metadata.branch_base_sha; PRD §Premise: skip, never guess HEAD.
     'no_base_sha',
+    # A configured candidate whose EvalConfig.role the shape does not admit (task 14534).
+    'role_not_admitted',
 }
 
 

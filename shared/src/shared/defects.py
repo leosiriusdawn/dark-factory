@@ -39,7 +39,6 @@ from pydantic import (
 
 from shared.finding_key import KEY_PATTERN
 from shared.governed_exceptions import Debt, MalformedDisposition, owner_from_record, owner_record
-from shared.task_metadata import register_metadata_submodel
 
 __all__ = [
     'Closure',
@@ -1433,12 +1432,7 @@ def require_unique_refs(records: Iterable[DefectDeclaration | Retirement]) -> No
         raise DuplicateDefectRef(repeated)
 
 
-# --- Metadata registration ---------------------------------------------------
+# --- Metadata keys -----------------------------------------------------------
 
 DEFECTS_METADATA_KEY = 'defects'
 DEFECT_TEST_RETIREMENTS_METADATA_KEY = 'defect_test_retirements'
-
-# An import side effect of THIS module, never of shared.task_metadata; why is
-# shared/src/shared/deploy_state.py::DeployState's module docstring.
-register_metadata_submodel(DEFECTS_METADATA_KEY, DefectDeclaration, cardinality='list')
-register_metadata_submodel(DEFECT_TEST_RETIREMENTS_METADATA_KEY, Retirement, cardinality='list')

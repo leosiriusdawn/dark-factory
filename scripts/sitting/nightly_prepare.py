@@ -81,31 +81,27 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-# Bind scripts/, shared/ and orchestrator/ to THIS checkout, never an editable install's (tasks 2881/2882).
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-for _path in (_REPO_ROOT / 'orchestrator' / 'src', _REPO_ROOT / 'shared' / 'src', _REPO_ROOT / 'scripts'):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-from legibility import account_pool  # noqa: E402
-from orchestrator.agents.sandbox_dispatch import (  # noqa: E402  # debt: task 6760
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from legibility import account_pool
+from orchestrator.agents.sandbox_dispatch import (
     Backend,
     SandboxUnavailable,
     resolve_backend_or_refuse,
     set_backend,
     wrap_command,
 )
-from shared.account_reserve import WorkClass, WorkKind  # noqa: E402  # debt: task 6760
-from shared.cli_invoke import (  # noqa: E402  # debt: task 6760
-    AgentResult,
-    AllAccountsCappedException,
-    claude_binary_spec,
-    invoke_with_cap_retry,
-)
-from shared.config_dir import TaskConfigDir  # noqa: E402  # debt: task 6760
-from shared.git_read_rules import git_read_rules  # noqa: E402  # debt: task 6760
-from shared.usage_gate import PoolFrozen, UsageGate  # noqa: E402  # debt: task 6760
-from sitting import inventory, preparation  # noqa: E402  # debt: task 6760
+from shared.account_reserve import WorkClass, WorkKind
+from shared.account_state import PoolFrozen
+from shared.claude_argv import claude_binary_spec
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.config_dir import TaskConfigDir
+from shared.git_read_rules import git_read_rules
+from shared.usage_gate import UsageGate
+from sitting import inventory, preparation
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 EXIT_OK, EXIT_FAILED, EXIT_CONFIG = 0, 1, 2
 

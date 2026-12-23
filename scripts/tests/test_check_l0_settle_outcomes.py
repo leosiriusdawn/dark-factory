@@ -13,9 +13,9 @@ from typing import Any
 
 import check_l0_settle_outcomes as settle
 import pytest
-from escalation.archive import ARCHIVE_SUBDIR, DATE_FORMAT, archive_dir_for_date
 from escalation.models import RESOLUTION_CLASSES, Escalation
 from escalation.queue import EscalationQueue
+from shared.escalation_layout import archive_dir_for_date
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
@@ -705,9 +705,7 @@ def test_root_copy_wins_over_an_archived_copy(tmp_path: Path, capsys: pytest.Cap
     assert payload['pending_over_h'] == 1
 
 
-def test_mirrored_archive_layout_equals_the_escalation_producer() -> None:
-    assert settle.ARCHIVE_SUBDIR == ARCHIVE_SUBDIR
-    assert settle.ARCHIVE_DAY_FORMAT == DATE_FORMAT
+def test_stale_strand_class_is_a_known_resolution_class() -> None:
     assert settle.STALE_STRAND_CLASS in RESOLUTION_CLASSES
 
 

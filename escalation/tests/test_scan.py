@@ -50,8 +50,13 @@ def _scan_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
 class TestScanModuleIsALeaf:
     """No reader of record files has to load the queue to enumerate or read them."""
 
-    def test_importing_scan_pulls_in_only_archive_and_models(self):
-        """Fresh-interpreter probe: the sys.modules delta is scan, archive and models.
+    def test_importing_scan_pulls_in_only_models(self):
+        """Fresh-interpreter probe: the sys.modules delta is scan and models.
+
+        models brings the category vocabulary, escalation.categories, which
+        imports nothing from the package (task 9687).  The archive layout comes
+        from ``shared.escalation_layout``, so archive is not loaded (task 9177):
+        archive.py imports the queue, and a reader of record files must not.
 
         Leaf-ness is a runtime property, so it is probed at runtime: a source
         scan is defeated by relative imports and ``importlib.import_module``,
@@ -78,10 +83,11 @@ class TestScanModuleIsALeaf:
             f'stdout: {proc.stdout}\nstderr: {proc.stderr}'
         )
         delta = json.loads(proc.stdout)
-        expected = ['escalation.archive', 'escalation.models', 'escalation.scan']
+        expected = ['escalation.categories', 'escalation.models', 'escalation.scan']
         assert delta == expected, (
             'escalation.scan must import nothing from the escalation package but '
-            'escalation.archive and escalation.models — never queue — so a reader '
+            'escalation.models (with its leaf vocabulary escalation.categories) — '
+            'never archive, never queue — so a reader '
             f'of record files does not load the queue. Delta differs: {delta}'
         )
 
