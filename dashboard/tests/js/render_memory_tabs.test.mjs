@@ -34,6 +34,7 @@ import {
   spansDescribedBy,
   sparkLine,
   statTile,
+  storedValue,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -41,7 +42,9 @@ import {
   memoryEvalCard,
   memoryEvalEscalation,
   memoryEvalIssue,
+  memoryEvalLimits,
   memoryEvalMetric,
+  memoryEvalUnmatched,
   memoryEvalVerdict,
   memoryEvalsPayload,
   memoryOps,
@@ -227,20 +230,26 @@ const TRIPWIRE = 'topic-canonical-present';
 
 // The section mounted over `payload`, with every onNavigate call recorded.
 // `options` pass through to openWindow (a beforeScripts hook); `props`, when
-// given, replace the recording onNavigate. `handle` is the mount's, for a
-// rerender; `harness` mounts more beside it in the same window.
-function mountMemoryEvals(t, payload, { options, props } = {}) {
+// given, replace the recording onNavigate; `beforeMount(window)` runs after
+// the seed, before the mount (to fill storage). `handle` and `props` are the
+// mount's, for a rerender as a poll would make it; `harness` mounts more
+// beside it in the same window.
+function mountMemoryEvals(t, payload, { options, props, beforeMount = () => {} } = {}) {
   const harness = openWindow(t, options);
   const { window } = harness;
+  seedMemoryEvals(window, payload);
+  beforeMount(window);
+  const navigations = [];
+  const mounted = props ?? { onNavigate: (...args) => navigations.push(args) };
+  const handle = harness.mount(window.DF_MEMORY_EVALS.MemoryEvalsSection, mounted);
+  return { window, container: handle.container, navigations, harness, handle, props: mounted };
+}
+
+function seedMemoryEvals(window, payload) {
   seedDashboardData(window, {
     MEMORY_EVALS: payload,
     __receipt: receiptsFor(window.DF_DATA_LOADER, ['MEMORY_EVALS']),
   });
-  const navigations = [];
-  const handle = harness.mount(window.DF_MEMORY_EVALS.MemoryEvalsSection, props ?? {
-    onNavigate: (...args) => navigations.push(args),
-  });
-  return { window, container: handle.container, navigations, harness, handle };
 }
 
 const STORM_NOTE = 'link suppressed — storm aggregate';
@@ -731,4 +740,308 @@ test("a stray trend.labels does not title the chart: the card's run_stamps do", 
 
   assert.equal(chart.title, `${THREE_RUN_STAMPS[0]} → ${THREE_RUN_STAMPS[2]}`);
   assert.ok(!chart.title.includes(labels[0]), chart.title);
+});
+
+// ── Badges, escalation links and limits provenance ───────────────────────
+
+// Every (verdict, parity) pair here sits on metrics whose numbers contradict
+// any value-against-limit rule: the alarms judge values well inside generous
+// limits, the others values far beyond strict ones over too few samples. Only a
+// badge drawn from verdict and parity alone matches.
+test('a verdict badge is verdictBadge of its verdict and parity alone, whatever the metric values say', t => {
+  const generous = memoryEvalLimits({ alpha: 0.5, min_samples: 1 });
+  const strict = memoryEvalLimits({ alpha: 1e-9, min_samples: 1000 });
+  const quiet = { value: 0.99, current_value: 0.99, n: 30, denominator: 30, limit_ref: 'alpha=0.5' };
+  const loud = { value: 0.01, current_value: 0.01, n: 3, denominator: 3, limit_ref: 'alpha=1e-09' };
+  const verdict = (id, v, parity, extra = {}) => memoryEvalMetric({
+    metric_id: id, ...extra, verdicts: [memoryEvalVerdict({ verdict: v, parity, verdict_detail: `${v} judged by the evaluator` })],
+  });
+  const alarms = [
+    verdict('alarm-unlinked', 'alarm', 'alarmed_unlinked', quiet),
+    verdict('alarm-storm', 'alarm', 'storm_collapsed', quiet),
+    verdict('alarm-unreadable', 'something-new', 'unknown_verdict', quiet),
+  ];
+  const calm = [
+    verdict('calm-clear', 'no_alarm', 'clear', loud),
+    verdict('calm-insufficient', 'insufficient_data', 'insufficient_data', { ...loud, n: 5000, denominator: 5000 }),
+    verdict('calm-grandfathered', 'grandfathered', 'grandfathered', loud),
+    verdict('calm-unjudged', null, 'unjudged', loud),
+  ];
+  const evals = [
+    { ...memoryEvalCard('e-generous', alarms), limits: generous },
+    { ...memoryEvalCard('e-strict', calm), limits: strict },
+  ];
+  const { window, container } = mountMemoryEvals(t, memoryEvalsPayload({ evals }));
+  const { verdictBadge } = window.DF_MEMORY_EVALS_FMT;
+
+  for (const { metric, tr, verdicts } of metricRowElements(container, [...alarms, ...calm])) {
+    const [entry] = verdicts;
+    const badge = verdictBadge({ verdict: entry.verdict, parity: entry.parity });
+    assert.equal(
+      spansDescribedBy(tr, { ...badge, title: entry.verdict_detail }).length, 1,
+      `${metric.metric_id} does not render "${badge.label}" as ${badge.cls}`,
+    );
+  }
+});
+
+test('an escalation link is a button naming the id, the summary and level · severity, and never an href', t => {
+  const escalation = memoryEvalEscalation('esc-linked', {
+    summary: 'canonical-in-top-5 regressed', level: 2, severity: 'urgent', url: 'http://escalations.invalid/esc-linked',
+  });
+  const metrics = [memoryEvalMetric({
+    verdicts: [memoryEvalVerdict({ verdict: 'alarm', parity: 'alarmed_open', escalation, fingerprint: escalation.dedupe_fingerprint })],
+  })];
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)] }));
+
+  const [link] = escalationLinks(container);
+  assert.equal(link.tagName, 'BUTTON');
+  assert.deepEqual([...link.children].map(part => part.textContent), [
+    escalation.id, escalation.summary, `L${escalation.level} · ${escalation.severity}`,
+  ]);
+  assert.equal(container.querySelectorAll('a').length, 0, 'the section rendered an anchor');
+  assert.equal(container.querySelectorAll('[href]').length, 0, "the section rendered the projection's stray url");
+});
+
+test('a structured fingerprint renders whole', t => {
+  const fingerprint = 'eval:e1|metric:canonical-in-top-5|item:-';
+  const metrics = [memoryEvalMetric({ verdicts: [memoryEvalVerdict({ verdict: 'no_alarm', parity: 'clear', fingerprint })] })];
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)] }));
+
+  const lines = [...container.querySelectorAll('div')].map(div => div.textContent).filter(text => text.startsWith('fp '));
+  assert.deepEqual(lines, [`fp ${fingerprint}`]);
+});
+
+const STORM_BANNER = 'memory-eval-storm-banner';
+
+function stormBlock(escalation) {
+  return {
+    triggered: true, alarm_count: 4, aggregate_fingerprint: 'eval:*|storm:20260705T031500Z', escalation,
+  };
+}
+
+test('the storm banner reads the top-level storm_escape, even over a root with no eval directories', t => {
+  const storm = stormBlock(memoryEvalEscalation('esc-storm'));
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [], storm_escape: storm }));
+
+  const banner = oneByTestId(container, STORM_BANNER);
+  assert.ok(banner.textContent.includes(`${storm.alarm_count} alarms`), banner.textContent);
+  assert.ok(banner.textContent.includes(`fp ${storm.aggregate_fingerprint}`), banner.textContent);
+});
+
+test("no banner renders from a card's storm_escape when the top-level block is null", t => {
+  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, [memoryEvalMetric()])] });
+  payload.evals[0] = { ...payload.evals[0], storm_escape: stormBlock(memoryEvalEscalation('esc-storm')) };
+  const { container } = mountMemoryEvals(t, payload);
+
+  assert.equal(byTestId(container, STORM_BANNER).length, 0);
+});
+
+test('a storm whose aggregate no open escalation carries renders a banner with no link', t => {
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [], storm_escape: stormBlock(null) }));
+  assert.equal(escalationLinks(oneByTestId(container, STORM_BANNER)).length, 0);
+});
+
+const UNMATCHED_REASONS = ['no_matching_verdict', 'storm_suppressed', 'no_fingerprint'];
+
+// The one panel that is not an eval card.
+function unmatchedPanels(container) {
+  return [...container.querySelectorAll('.panel')].filter(panel => !panel.querySelector('table'));
+}
+
+test('each unmatched escalation renders its link and its reason in unmatchedReasonText words, under a count', t => {
+  const rows = UNMATCHED_REASONS.map(reason => memoryEvalUnmatched(`esc-${reason}`, reason));
+  const { window, container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [], unmatched_escalations: rows }));
+  const { unmatchedReasonText } = window.DF_MEMORY_EVALS_FMT;
+
+  const [panel] = unmatchedPanels(container);
+  assert.equal(unmatchedPanels(container).length, 1);
+  assert.equal(metaOf(panel).textContent, String(rows.length));
+  const lines = [...panel.querySelector('.panel-body').children];
+  assert.equal(lines.length, rows.length);
+  rows.forEach((row, i) => {
+    const links = escalationLinks(lines[i]);
+    assert.equal(links.length, 1);
+    assert.equal(links[0].children[0].textContent, row.id);
+    assert.ok(lines[i].textContent.endsWith(`${row.reason} — ${unmatchedReasonText(row.reason)}`), lines[i].textContent);
+  });
+});
+
+test('no unmatched escalations render no unmatched panel', t => {
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [] }));
+  assert.equal(unmatchedPanels(container).length, 0);
+});
+
+// A payload with one link at each site: a metric verdict, the storm banner and
+// an unmatched row.
+function everyLinkSite(escalationQueue) {
+  const metricEscalation = memoryEvalEscalation('esc-metric');
+  const metrics = [memoryEvalMetric({
+    verdicts: [memoryEvalVerdict({
+      verdict: 'alarm', parity: 'alarmed_open', escalation: metricEscalation, fingerprint: metricEscalation.dedupe_fingerprint,
+    })],
+  })];
+  return memoryEvalsPayload({
+    evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)],
+    storm_escape: stormBlock(memoryEvalEscalation('esc-storm')),
+    unmatched_escalations: [memoryEvalUnmatched('esc-unmatched', 'no_matching_verdict')],
+    escalation_queue: escalationQueue,
+  });
+}
+
+// The link sites in the order a test clicks them: metric row, banner, unmatched.
+function linksBySite(container) {
+  return [
+    ...escalationLinks(container.querySelector('tbody')),
+    ...escalationLinks(oneByTestId(container, STORM_BANNER)),
+    ...escalationLinks(unmatchedPanels(container)[0]),
+  ];
+}
+
+test("every escalation link opens through one callback bound to the payload's queue", t => {
+  const queue = 'reconciliation';
+  const { window, container, navigations } = mountMemoryEvals(t, everyLinkSite(queue));
+
+  const links = linksBySite(container);
+  assert.equal(links.length, 3);
+  for (const link of links) click(window, link);
+
+  assert.deepEqual(
+    navigations.map(([view, target]) => [view, { ...target }]),
+    ['esc-metric', 'esc-storm', 'esc-unmatched'].map(id => ['esc', { queue, id }]),
+  );
+});
+
+for (const { arm, queue, props } of [
+  { arm: 'no escalation queue', queue: null, props: undefined },
+  { arm: 'no onNavigate', queue: 'reconciliation', props: {} },
+]) {
+  test(`with ${arm}, every escalation link is disabled, says navigation is unavailable, and navigates nowhere`, t => {
+    const { window, container, navigations } = mountMemoryEvals(t, everyLinkSite(queue), { props });
+
+    const links = linksBySite(container);
+    assert.equal(links.length, 3);
+    for (const link of links) {
+      assert.ok(link.disabled, `${link.textContent} is enabled`);
+      assert.ok(link.title.startsWith('navigation unavailable'), link.title);
+      click(window, link);
+    }
+    assert.deepEqual(navigations, []);
+  });
+}
+
+const PROVENANCE_KEY_PREFIX = 'df.memevals.prov';
+const provenanceKey = evalId => `${PROVENANCE_KEY_PREFIX}.${evalId}`;
+
+// The card panel's limits provenance disclosure, or null.
+function provenanceOf(panel) {
+  return panel.querySelector('details');
+}
+
+// The provenance grid as [name, value] pairs, in rendered order.
+function provenanceRows(details) {
+  const cells = [...details.lastElementChild.children].map(cell => cell.textContent);
+  return cells.flatMap((cell, i) => (i % 2 === 0 ? [[cell, cells[i + 1]]] : []));
+}
+
+const FIVE_BASELINE_STAMPS = [
+  '20260629T031500Z', '20260630T031500Z', '20260701T031500Z', '20260702T031500Z', '20260703T031500Z',
+];
+
+test('a card with limits renders them in a collapsed disclosure, each served value as String(value)', t => {
+  const limits = memoryEvalLimits({ baseline_run_stamps: FIVE_BASELINE_STAMPS });
+  const ev = { ...memoryEvalCard(MEMORY_EVAL_ID, [memoryEvalMetric()]), limits };
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [ev] }));
+
+  const details = provenanceOf(cardPanels(container)[0]);
+  assert.ok(details, 'a card with limits renders no provenance disclosure');
+  assert.equal(details.hasAttribute('open'), false, 'the disclosure must start collapsed on an empty store');
+  const names = Object.keys(limits).filter(key => key !== 'stale_for_latest_run');
+  const rows = provenanceRows(details);
+  assert.deepEqual(rows.map(([name]) => name), names);
+  for (const [name, value] of rows) {
+    if (name !== 'baseline_run_stamps') assert.equal(value, String(limits[name]), name);
+  }
+  const stamps = Object.fromEntries(rows).baseline_run_stamps;
+  for (const stamp of FIVE_BASELINE_STAMPS.slice(0, 3)) assert.ok(stamps.includes(stamp), stamps);
+  for (const stamp of FIVE_BASELINE_STAMPS.slice(3)) assert.ok(!stamps.includes(stamp), stamps);
+  assert.ok(stamps.endsWith(`… (${FIVE_BASELINE_STAMPS.length} total)`), stamps);
+});
+
+test('provenance stamped at an earlier run carries a warning naming both runs; current provenance none', t => {
+  const stale = {
+    ...memoryEvalCard('e-stale', [memoryEvalMetric()]),
+    limits: memoryEvalLimits({ run_stamp: MEMORY_EVAL_RUN_STAMPS[0], stale_for_latest_run: true }),
+  };
+  const current = { ...memoryEvalCard('e-current', [memoryEvalMetric()]), limits: memoryEvalLimits() };
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [stale, current] }));
+
+  const [staleWarnings, currentWarnings] = cardPanels(container).map(panel => [...provenanceOf(panel).querySelectorAll('.badge.warn')]);
+  assert.equal(staleWarnings.length, 1);
+  assert.ok(staleWarnings[0].textContent.includes(stale.limits.run_stamp), staleWarnings[0].textContent);
+  assert.ok(staleWarnings[0].textContent.includes(stale.latest_run_stamp), staleWarnings[0].textContent);
+  assert.equal(currentWarnings.length, 0);
+});
+
+test('a card with no limits explains their absence and renders no disclosure', t => {
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, [memoryEvalMetric()])] }));
+
+  const [panel] = cardPanels(container);
+  assert.equal(provenanceOf(panel), null);
+  const last = panel.querySelector('.panel-body').lastElementChild;
+  assert.notEqual(last.tagName, 'TABLE', 'nothing follows the table where the limits would be');
+  assert.ok(last.textContent.trim().length > 0, 'the no-limits explanation is blank');
+});
+
+function setOpen(window, details, open) {
+  window.React.act(() => {
+    details.open = open;
+    details.dispatchEvent(new window.Event('toggle'));
+  });
+}
+
+function twoCardsWithLimits() {
+  return memoryEvalsPayload({
+    evals: ['e-a', 'e-b'].map(id => ({ ...memoryEvalCard(id, [memoryEvalMetric()]), limits: memoryEvalLimits() })),
+  });
+}
+
+test("each card's provenance open state is its own, read from storage once at mount", t => {
+  const [keyA, keyB] = ['e-a', 'e-b'].map(provenanceKey);
+  const { window, container, handle, props } = mountMemoryEvals(t, twoCardsWithLimits(), {
+    beforeMount: win => win.localStorage.setItem(keyA, JSON.stringify(true)),
+  });
+  const disclosures = () => cardPanels(container).map(provenanceOf);
+
+  assert.deepEqual(disclosures().map(details => details.open), [true, false]);
+
+  setOpen(window, disclosures()[1], true);
+  assert.equal(storedValue(window, keyB), true, "B's open state must be stored as the JSON boolean true");
+  assert.equal(storedValue(window, keyA), true, "opening B rewrote A's key");
+
+  window.localStorage.setItem(keyB, JSON.stringify(false));
+  handle.rerender(props);
+  assert.equal(disclosures()[1].open, true, "a rerender re-read B's stored state and closed it under the operator");
+});
+
+test("a legacy '1' under a card's key mounts its provenance open", t => {
+  const { container } = mountMemoryEvals(t, twoCardsWithLimits(), {
+    beforeMount: win => win.localStorage.setItem(provenanceKey('e-a'), '1'),
+  });
+  assert.deepEqual(cardPanels(container).map(panel => provenanceOf(panel).open), [true, false]);
+});
+
+test('a card whose limits disappear on a rerender renders the no-limits explanation without a hook-order fault', t => {
+  const payload = memoryEvalsPayload({
+    evals: [{ ...memoryEvalCard(MEMORY_EVAL_ID, [memoryEvalMetric()]), limits: memoryEvalLimits() }],
+  });
+  const { window, container, harness, handle, props } = mountMemoryEvals(t, payload);
+  assert.ok(provenanceOf(cardPanels(container)[0]), 'precondition: the card first renders its limits');
+
+  seedMemoryEvals(window, { ...payload, evals: [{ ...payload.evals[0], limits: null }] });
+  handle.rerender(props);
+
+  const [panel] = cardPanels(container);
+  assert.equal(provenanceOf(panel), null);
+  assert.ok(panel.querySelector('.panel-body').lastElementChild.textContent.trim().length > 0);
+  assert.deepEqual(harness.consoleErrors, [], 'the rerender reported to console.error');
 });
