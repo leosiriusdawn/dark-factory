@@ -669,6 +669,8 @@ class _PostMergeVerify:
             verify = await cross_check_remote_green(
                 verify, self._cross_check(spec, task_files, remote),
             )
+        if self.cover is not None:
+            verify = dataclasses.replace(verify, known_red_cover=self._wire_cover)
         if self.schedule is not None:
             verify = dataclasses.replace(verify, schedule_dispatch=self.schedule)
             await record_verdict_outcome(

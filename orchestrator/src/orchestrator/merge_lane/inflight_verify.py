@@ -40,6 +40,8 @@ from orchestrator.merge_lane.dispatch_ports import (
 )
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.known_red import MainRedRelease
+from orchestrator.merge_lane.known_red_pass import KnownRedVerdict
+from orchestrator.merge_lane.known_red_pass import verdict_of as known_red_verdict_of
 from orchestrator.merge_lane.liveness import (
     VerifyProgressWatch,
     _acquire_warm_verify_worktree,
@@ -485,6 +487,11 @@ class InflightVerifyRun:
         """The schedule's plan of the delivered verdict, for the landing to record as one move."""
         delivered = self._verdicts.delivered
         return None if delivered is None else delivered[1].schedule_dispatch
+
+    def _known_red_verdict(self) -> KnownRedVerdict | None:
+        """The delivered verdict's known-red facts on the commit this run verified, for its landing (task 12439)."""
+        delivered = self._verdicts.delivered
+        return None if delivered is None else known_red_verdict_of(delivered[1], self._merge_commit)
 
     def _capture_result(self, result: VerifyResult, *, warm: bool) -> None:
         """Keep the verify's final whole-tree result; on the warm path it is also the shadow baseline."""
@@ -1059,7 +1066,7 @@ class InflightVerifyRun:
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._item.merge_wt, spec_warm=False,
                 tip_vouch=vouch.verdict, typecheck_coverage=vouch.coverage,
-                schedule_dispatch=self._schedule_dispatch(),
+                schedule_dispatch=self._schedule_dispatch(), known_red=self._known_red_verdict(),
             )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
@@ -1093,6 +1100,7 @@ class InflightVerifyRun:
                 outcome=None, merge_wt=self._merge_wt,
                 warm_results=self._warm_shadow_results(), spec_warm=self._spec_warm,
                 typecheck_coverage=vouch.coverage, schedule_dispatch=self._schedule_dispatch(),
+                known_red=self._known_red_verdict(),
             )
         if out.verify_skipped:
             logger.info(f'Task {task_id}: verify skipped: low disk (merge={merge})')

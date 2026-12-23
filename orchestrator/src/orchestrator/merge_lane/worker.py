@@ -184,6 +184,7 @@ from orchestrator.merge_lane.known_red_arm import (
 from orchestrator.merge_lane.known_red_arm import (
     known_red_status as known_red_block,
 )
+from orchestrator.merge_lane.known_red_pass import clear_at_landing, cover_holds
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
@@ -6169,6 +6170,17 @@ class SpeculativeMergeWorker:
                 return
             entry.lease = None
         entry.status = status
+
+    async def _requeue_voided_known_red_pass(self, entry: InflightEntry, vr: InflightVerifyResult) -> None:
+        """Give back the worktree of a pass whose known-red cover cleared before its advance,
+        and requeue its request unblamed: no outcome, no status write (K6, task 12439)."""
+        logger.info(
+            'Task %s: a known-red check this pass passed over has cleared; requeuing it unblamed',
+            entry.item.request.task_id,
+        )
+        handed_wt, handed_warm = self._handed_back_worktree(entry, vr)
+        await self._release_or_cleanup(handed_wt, spec_warm=handed_warm)
+        self._requeue_built_item(entry.item)
 
     async def _requeue_from_verify(
         self, item: RealMergeItem, entry_slot: InflightEntrySlot | None,
@@ -15546,6 +15558,14 @@ class SpeculativeMergeWorker:
                     self._note_requeue(req.request_id, live_obj=req)
                 return False
 
+            # K6 (task 12439): a pass over a known red lands only while the book still holds
+            # its cover; once an entry cleared it is requeued unblamed, still VERIFYING.
+            if vr is not None and vr.outcome is None and not cover_holds(self._known_red, vr.known_red):
+                await self._requeue_voided_known_red_pass(entry, vr)
+                _cancel_release = True
+                _n_failed_val = True
+                return False
+
             # MQ-reliability lambda (task 2173): the verify await has returned, so
             # the item is now genuinely finalizing — fire the VERIFYING -> FINALIZING
             # hop here (deferred from the _finalizing_head assignment above so a
@@ -15939,6 +15959,7 @@ class SpeculativeMergeWorker:
                     chain_vouch=chain_links_vouch(vr, entry.vouch),
                     typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
                     schedule_dispatch=vr.schedule_dispatch if vr is not None else None,
+                    known_red=vr.known_red if vr is not None else None,
                 )
                 self._note_rebased_head_cleared(entry, candidate)
                 # ── Step 5: CAS advance_main ──────────────────────────────
@@ -16178,6 +16199,10 @@ class SpeculativeMergeWorker:
                 members=1 + links_landed, task_id=req.task_id,
             ),
             event_store=self._event_store, escalation_queue=self._escalation_queue, now=datetime.now(UTC),
+        )
+        await clear_at_landing(
+            self._known_red, candidate.known_red, repo=req.config.project_root, moved_sha=last_landed,
+            walk_completed=entry.chain is None or links_landed == len(entry.chain.links),
         )
 
     async def _land_rebased_or_park_gate(

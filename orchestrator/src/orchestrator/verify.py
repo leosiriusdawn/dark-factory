@@ -122,7 +122,7 @@ from orchestrator.isolated_rerun_reach import (
     isolation_scope,
     require_pytest_rerun_call_sites,
 )
-from orchestrator.known_red_wire import CoveredCheck, covered_from_wire
+from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -6120,6 +6120,9 @@ class VerifyResult:
     # Task 12439: the known-red checks this verdict passed over (known_red_wire.py, PRD §6.7), on the wire;
     # () when it subtracted nothing. Set only by verify_known_red.py::subtract_known_red.
     over_known_red: tuple[CoveredCheck, ...] = ()
+    # Task 12439: the dispatcher's known-red cover for this verify, carried to its landing the way
+    # schedule_dispatch rides; None outside merge_known_red.mode on.
+    known_red_cover: WireCover | None = remote_gate.off_wire_field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(

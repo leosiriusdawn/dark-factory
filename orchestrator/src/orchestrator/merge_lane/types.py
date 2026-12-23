@@ -61,6 +61,7 @@ from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.merge_lane.known_red_pass import KnownRedVerdict
     from orchestrator.merge_lane.lane_assignment import LaneAssignment
     from orchestrator.merge_test_schedule.record import ScheduledDispatch
     from orchestrator.verify_runner import HostLease
@@ -2147,6 +2148,8 @@ class LandingCandidate:
     ``schedule_dispatch`` is the rotating merge test schedule's plan of the
     verdict this landing rests on, which records the landing as one move of
     main (task 12427); ``None`` in mode off and when no verdict carried one.
+    ``known_red`` is the verdict's known-red facts, which the landing clears the
+    book by (task 12439); ``None`` outside merge_known_red.mode on.
     """
 
     item: RealMergeItem
@@ -2160,6 +2163,7 @@ class LandingCandidate:
     chain_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
     schedule_dispatch: ScheduledDispatch | None = None
+    known_red: KnownRedVerdict | None = None
 
     def __post_init__(self) -> None:
         if self.item.base_sha != self.cursor.expected_main:
@@ -2945,6 +2949,9 @@ class InflightVerifyResult:
     schedule_dispatch: the rotating merge test schedule's plan of the delivered
                   verdict, which its landing records as one move (task 12427);
                   ``None`` in mode off or when no verdict was delivered.
+    known_red   : a passed verdict's known-red facts (merge_lane/known_red_pass.py::KnownRedVerdict),
+                  re-read before its advance and cleared by at its landing (task 12439);
+                  ``None`` outside merge_known_red.mode on.
     """
 
     outcome: MergeOutcome | None
@@ -2958,6 +2965,7 @@ class InflightVerifyResult:
     tip_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
     schedule_dispatch: ScheduledDispatch | None = None
+    known_red: KnownRedVerdict | None = None
 
     def __post_init__(self) -> None:
         """Enforce status is restricted to the 4 verify-result sentinels (task

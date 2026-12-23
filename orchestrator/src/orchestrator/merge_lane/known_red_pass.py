@@ -1,18 +1,27 @@
-"""A verify's pass over a known red: the cover a dispatch may subtract, as the book holds it and as a runner sees it.
+"""A verify's pass over a known red: the cover a dispatch may subtract, and what its landing does with the book.
 
 Contract: plans/rotating-merge-test-schedule-prd.md §6.7 and §6.13 (K2). One cover is taken per
 post-merge verify call and handed alike to the local runner, the remote spec and the cross-check
-trust anchor, so no two of them judge a known red differently.
+trust anchor, so no two of them judge a known red differently. A pass over a known red re-reads its
+cover before its advance (K6), and a landing clears the entries its verdict reported passing (K7).
 """
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Collection
+from dataclasses import dataclass
+from pathlib import Path
 
-from orchestrator.known_red_wire import WireCover
+from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.merge_known_red_config import KnownRedMode
 from orchestrator.merge_lane.known_red import Cover
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.root_control import FileCheck
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_known_red import reported_modules
+
+logger = logging.getLogger(__name__)
 
 
 async def dispatch_cover(
@@ -46,3 +55,101 @@ def unowned_ids(handles: KnownRedHandles | None, ids: frozenset[str]) -> frozens
         return ids
     owned = {form for entry in handles.book.open() for form in _id_forms(entry.check)}
     return ids - owned
+
+
+@dataclass(frozen=True)
+class KnownRedVerdict:
+    """What a passed verify says about the known-red book, kept for its landing (PRD §6.7, K6 and K7).
+
+    *cover* is the cover its dispatch handed the runner. *reported_modules* are the modules whose
+    test leg ran and wrote a report, *excluded* the files the schedule left out, and *failing* the
+    ``(module, test_id)`` of every id still failing plus every check subtracted, so that a check the
+    verify passed over never clears.
+    """
+
+    cover: Cover
+    tested_commit: str
+    reported_modules: frozenset[str]
+    excluded: frozenset[str]
+    failing: frozenset[tuple[str | None, str]]
+    subtracted: frozenset[CoveredCheck]
+
+
+def _module_key(prefix: str | None) -> str | None:
+    return (prefix or '').strip('/') or None
+
+
+def verdict_of(result: VerifyResult, tested_commit: str) -> KnownRedVerdict | None:
+    """*result*'s known-red verdict on *tested_commit*; None when its dispatch carried no cover (mode not on)."""
+    wired = result.known_red_cover
+    if wired is None:
+        return None
+    selection = None if result.schedule_dispatch is None else result.schedule_dispatch.selection
+    remaining = {
+        (_module_key(prefix), test_id)
+        for prefix, ids in (result.failing_test_ids_by_module or {}).items() for test_id in ids
+    }
+    subtracted = frozenset(result.over_known_red)
+    return KnownRedVerdict(
+        cover=Cover(root_sha=wired.root_sha, checks=tuple(FileCheck.of_covered(check) for check in wired.checks)),
+        tested_commit=tested_commit,
+        reported_modules=reported_modules(result),
+        excluded=frozenset() if selection is None else selection.excluded,
+        failing=frozenset(remaining | {(_module_key(check.module), check.test_id) for check in subtracted}),
+        subtracted=subtracted,
+    )
+
+
+def cover_holds(handles: KnownRedHandles | None, verdict: KnownRedVerdict | None) -> bool:
+    """K6: whether a pass may still land on its cover; True when it passed over nothing."""
+    if handles is None or verdict is None or not verdict.subtracted:
+        return True
+    return handles.book.still_covers(verdict.cover)
+
+
+async def _present_files(repo: Path, sha: str, files: Collection[str]) -> frozenset[str]:
+    """Which of *files* are in *sha*'s tree: one ``git ls-tree``, off the loop thread."""
+    proc = await asyncio.create_subprocess_exec(
+        'git', 'ls-tree', '-r', '--name-only', sha, '--', *sorted(files), cwd=str(repo),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f'git ls-tree {sha} failed (rc={proc.returncode}): {err.decode().strip()}')
+    return frozenset(out.decode().splitlines())
+
+
+async def clear_at_landing(
+    handles: KnownRedHandles | None,
+    verdict: KnownRedVerdict | None,
+    *,
+    repo: Path,
+    moved_sha: str,
+    walk_completed: bool,
+) -> None:
+    """K7: clear the open entries *verdict* reports passing, once its own tested commit is main.
+
+    Nothing clears unless the walk completed and *moved_sha* is the commit the verdict tested. A
+    reported file gone from *moved_sha*'s tree clears as ABSENT_AT_LANDING. Never raises.
+    """
+    if handles is None or verdict is None or not walk_completed or moved_sha != verdict.tested_commit:
+        return
+    try:
+        book = handles.book
+        open_entries = book.open()
+        reported = frozenset(
+            entry.check.file for entry in open_entries
+            if _module_key(entry.check.module) in verdict.reported_modules and entry.check.file not in verdict.excluded
+        )
+        if not reported:
+            return
+        still_failing = frozenset(
+            entry.check for entry in open_entries
+            if (_module_key(entry.check.module), entry.check.test_id) in verdict.failing
+        )
+        absent = reported - await _present_files(repo, moved_sha, reported)
+        await book.note_moved(moved_sha, reported_files=reported, still_failing=still_failing, absent_files=absent)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning('known-red: clearing at the landing of %s failed; the book is unchanged', moved_sha, exc_info=True)

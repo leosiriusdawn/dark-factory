@@ -676,13 +676,19 @@ class KnownRedBook:
         return tuple(cleared)
 
     async def note_moved(
-        self, moved_sha: str, *, reported_files: Collection[str], still_failing: Collection[FileCheck],
+        self,
+        moved_sha: str,
+        *,
+        reported_files: Collection[str],
+        still_failing: Collection[FileCheck],
+        absent_files: Collection[str] = (),
     ) -> tuple[KnownRed, ...]:
         """Clear by evidence of a move of main (K7); the entries cleared.
 
         *reported_files* are the files the move's verify did not exclude and whose module
         test leg wrote a report; *still_failing* are the checks among its failing ids. An
-        entry that does not collect clears at any move reporting its file.
+        entry that does not collect clears at any move reporting its file. An entry of one
+        of *absent_files*, gone from *moved_sha*'s tree, clears as ABSENT_AT_LANDING.
         """
         async with self._lock:
             targets = [
@@ -690,9 +696,12 @@ class KnownRedBook:
                 if row.entry.check.file in reported_files
                 and (not row.entry.collects or row.entry.check not in still_failing)
             ]
-            return await self._clear_rows(
-                targets, reason=ClearReason.PASSED_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
-            )
+            cleared: list[KnownRed] = []
+            for reason, absent in ((ClearReason.ABSENT_AT_LANDING, True), (ClearReason.PASSED_AT_LANDING, False)):
+                rows = [row for row in targets if (row.entry.check.file in absent_files) is absent]
+                if rows:
+                    cleared.extend(await self._clear_rows(rows, reason=reason, by=LANE, note=None, moved_sha=moved_sha))
+            return tuple(cleared)
 
     async def clear(self, check: FileCheck, *, reason: ClearReason, by: str, note: str | None = None) -> None:
         """Clear *check*'s open entry; an operator clear needs a reason text."""
