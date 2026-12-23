@@ -8,28 +8,40 @@ own inputs type.
 from __future__ import annotations
 
 import dataclasses
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from fused_memory.config.schema import ReconciliationConfig
-from fused_memory.models.reconciliation import StageId, Watermark
+from fused_memory.models.reconciliation import AssembledPayload, StageId, StageReport, Watermark
 from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.run_context import (
     EscalationEndpoint,
     PayloadResult,
     PipelineInputs,
     ReconReportEndpoint,
+    RunContext,
     Stage1Inputs,
     Stage2Inputs,
     Stage3Inputs,
     StageCollaborators,
     require_stage_inputs,
 )
+from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from reconciliation.stage_builders import build_stage, mock_stage_deps, run_stage
+from fused_memory.reconciliation.task_filter import FilteredTaskTree, filter_task_tree
+from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import (
+    assemble,
+    build_stage,
+    mock_stage_deps,
+    run_context,
+    run_stage,
+)
 
 # --- the γ2 values -----------------------------------------------------------
 
@@ -293,3 +305,170 @@ async def test_start_report_is_called_on_the_collaborators_recon_report_state(tm
     assert state.started == [
         {'run_id': 'r-state', 'stage': StageId.integrity_check.value, 'project_id': 'test_project'},
     ]
+
+
+# --- a stage is constructed with its per-run inputs --------------------------
+
+FENCE = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
+
+
+def _tree(task_id: int, title: str) -> FilteredTaskTree:
+    return filter_task_tree({'tasks': [{'id': task_id, 'title': title, 'status': 'pending'}]})
+
+
+class _Stub(_QuietAssembly, BaseStage):
+    pass
+
+
+def _inputs_cases() -> list:
+    tree = _tree(1, 'one')
+    return [
+        pytest.param(MemoryConsolidator, {}, {'episode_limit': 5, 'filtered_task_tree': tree},
+                     Stage1Inputs(episode_limit=5, filtered_task_tree=tree), id='stage1'),
+        pytest.param(MemoryConsolidator, {}, {}, Stage1Inputs(), id='stage1-none'),
+        pytest.param(TaskKnowledgeSync, {}, {'remediation_mode': True},
+                     Stage2Inputs(remediation_mode=True), id='stage2'),
+        pytest.param(IntegrityCheck, {}, {'filtered_task_tree': tree},
+                     Stage3Inputs(filtered_task_tree=tree), id='stage3'),
+        pytest.param(_Stub, {'stage_id': StageId.integrity_check}, {}, Stage3Inputs(), id='stub-as-stage3'),
+    ]
+
+
+@pytest.mark.parametrize(('stage_cls', 'identity', 'keywords', 'expected'), _inputs_cases())
+def test_build_stage_hands_each_stage_its_own_inputs_type(stage_cls, identity, keywords, expected):
+    stage = build_stage(stage_cls, mock_stage_deps(), **identity, **keywords)
+
+    assert stage.inputs == expected
+
+
+def test_an_input_the_stage_does_not_take_names_the_stage_and_the_accepted_inputs():
+    with pytest.raises(TypeError) as excinfo:
+        build_stage(TaskKnowledgeSync, mock_stage_deps(), episode_limit=5)
+
+    message = str(excinfo.value)
+    assert 'TaskKnowledgeSync' in message
+    assert "'episode_limit'" in message
+    for name in ('filtered_task_tree', 'filtered_task_tree_fetched_at', 'remediation_mode'):
+        assert name in message
+
+
+def test_the_cycle_fence_is_not_a_stage_input():
+    with pytest.raises(TypeError, match='cycle_fence_time'):
+        build_stage(MemoryConsolidator, mock_stage_deps(), cycle_fence_time=FENCE)
+
+
+def test_a_stage_refuses_another_stages_inputs():
+    with pytest.raises(TypeError) as excinfo:
+        build_stage(MemoryConsolidator, mock_stage_deps(), inputs=Stage2Inputs())
+
+    _assert_names(str(excinfo.value), StageId.memory_consolidator, Stage1Inputs, Stage2Inputs)
+
+
+def test_a_stages_inputs_cannot_be_replaced():
+    stage = build_stage(MemoryConsolidator, mock_stage_deps(), episode_limit=5)
+
+    with pytest.raises(AttributeError):
+        stage.inputs = Stage1Inputs()
+    assert stage.inputs == Stage1Inputs(episode_limit=5)
+
+
+def test_a_stages_inputs_fields_cannot_be_set():
+    stage = build_stage(MemoryConsolidator, mock_stage_deps(), episode_limit=5)
+
+    for field in dataclasses.fields(stage.inputs):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(stage.inputs, field.name, None)
+
+
+def _fenced(stage) -> RunContext:
+    return dataclasses.replace(run_context(stage), cycle_fence=FENCE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'keywords',
+    [{}, {'assembled_payload': AssembledPayload(events=[], context_items={})}],
+    ids=['time-windowed', 'assembled'],
+)
+async def test_stage1_renders_the_cycle_fence_of_its_run_context(keywords):
+    stage = make_consolidator(**keywords)
+
+    text = await assemble(stage, [], Watermark(project_id='test_project'), [], run=_fenced(stage))
+
+    assert f'This cycle started at {FENCE.isoformat()}.' in text
+
+
+@pytest.mark.asyncio
+async def test_stage1_built_with_remediation_findings_assembles_the_findings_only_payload():
+    stage = make_consolidator(remediation_findings=[{'description': 'fix the dangling edge'}])
+
+    text = await assemble(stage, [], Watermark(project_id='test_project'), [])
+
+    assert text.startswith('## Remediation Run — Stage 1')
+    assert 'fix the dangling edge' in text
+    assert stage.inputs.remediation_findings == ({'description': 'fix the dangling edge'},)
+
+
+@pytest.mark.asyncio
+async def test_stage1_built_without_limits_names_stage1_inputs():
+    stage = make_consolidator(episode_limit=None, memory_limit=None)
+
+    with pytest.raises(ValueError, match='Stage1Inputs'):
+        await assemble(stage, [], Watermark(project_id='test_project'), [])
+
+
+def _stage2_deps() -> dict:
+    deps = mock_stage_deps()
+    memory = deps['memory_service']
+    memory.get_episodes.return_value = []
+    memory.mem0.get_all.return_value = {'results': []}
+    memory.get_status.return_value = {}
+    memory.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
+    deps['taskmaster'].get_tasks.return_value = {'tasks': []}
+    return deps
+
+
+@pytest.mark.asyncio
+async def test_stage2_built_in_remediation_mode_leaves_out_the_proactive_sections():
+    stage = build_stage(TaskKnowledgeSync, _stage2_deps(), remediation_mode=True)
+
+    text = await assemble(stage, [], Watermark(project_id='test_project'), [])
+
+    assert stage.inputs.remediation_mode is True
+    assert '### Proactive Task Sample' not in text
+
+
+def test_stage3_spot_check_reads_the_tree_of_its_inputs():
+    tree = FilteredTaskTree(active_tasks=[
+        {'id': '1654', 'title': 'impl(step-1)', 'status': 'in-progress'},
+        {'id': '1655', 'title': 'test(step-2) write failing test', 'status': 'pending'},
+    ])
+    stage = build_stage(IntegrityCheck, mock_stage_deps(), filtered_task_tree=tree)
+    now = datetime.now(UTC)
+    report = StageReport(stage=StageId.integrity_check, started_at=now, completed_at=now, items_flagged=[], stats={})
+
+    stage.record_task_dump_spot_check(report)
+
+    assert stage.inputs.filtered_task_tree is tree
+    assert report.stats['task_dump_spot_check']['contaminated'] is True
+
+
+@pytest.mark.asyncio
+async def test_one_stage_instance_per_run_renders_only_its_own_inputs():
+    """Boundary row 9 of the S12 PRD: two runs' stages share no inputs."""
+    first_tree, second_tree = _tree(101, 'first run task'), _tree(202, 'second run task')
+    first = make_consolidator(filtered_task_tree=first_tree)
+    second = make_consolidator(filtered_task_tree=second_tree)
+    first_inputs, second_inputs = first.inputs, second.inputs
+
+    first_text = await assemble(first, [], Watermark(project_id='test_project'), [], run=run_context(first, run_id='r-1'))
+    second_text = await assemble(second, [], Watermark(project_id='test_project'), [], run=run_context(second, run_id='r-2'))
+
+    assert 'first run task' in first_text and 'second run task' not in first_text
+    assert 'second run task' in second_text and 'first run task' not in second_text
+    assert first.inputs is first_inputs and first_inputs == Stage1Inputs(
+        episode_limit=5, memory_limit=10, filtered_task_tree=first_tree,
+    )
+    assert second.inputs is second_inputs and second_inputs == Stage1Inputs(
+        episode_limit=5, memory_limit=10, filtered_task_tree=second_tree,
+    )

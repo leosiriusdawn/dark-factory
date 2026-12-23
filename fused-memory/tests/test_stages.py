@@ -39,7 +39,6 @@ from reconciliation.stage_builders import (
     build_stage,
     finish_stage,
     run_stage,
-    set_stage_inputs,
 )
 from reconciliation.stage_builders import mock_stage_deps as _mock_stage_deps
 from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
@@ -1603,8 +1602,8 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
             },
         }
 
-    def _stage(self, mock_deps, tmp_path):
-        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
+    def _stage(self, mock_deps, tmp_path, **inputs):
+        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)), **inputs)
 
     @pytest.mark.asyncio
     async def test_gate_audit_enumerates_gate_task_evicted_from_proactive_sample(
@@ -1639,8 +1638,7 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
 
     @pytest.mark.asyncio
     async def test_gate_audit_section_absent_in_remediation_mode(self, mock_deps, tmp_path):
-        stage = self._stage(mock_deps, tmp_path)
-        set_stage_inputs(stage, remediation_mode=True)
+        stage = self._stage(mock_deps, tmp_path, remediation_mode=True)
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': [self._gate()]}
 
         payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
@@ -1649,8 +1647,7 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
 
     @pytest.mark.asyncio
     async def test_gate_audit_reads_harness_injected_tree(self, mock_deps, tmp_path):
-        stage = self._stage(mock_deps, tmp_path)
-        set_stage_inputs(stage, filtered_task_tree=filter_task_tree({'tasks': [self._gate()]}))
+        stage = self._stage(mock_deps, tmp_path, filtered_task_tree=filter_task_tree({'tasks': [self._gate()]}))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
@@ -3579,21 +3576,20 @@ class TestTierConfig:
             memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
         )
-        assert stage.episode_limit is None
-        assert stage.memory_limit is None
+        assert stage.inputs.episode_limit is None
+        assert stage.inputs.memory_limit is None
 
-    def test_limits_are_writable(self):
+    def test_limits_are_construction_inputs(self):
         config = ReconciliationConfig()
         stage = build_stage(
             MemoryConsolidator,
             memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
+            episode_limit=125,
+            memory_limit=250,
         )
-        assert stage.episode_limit is None
-        assert stage.memory_limit is None
-        set_stage_inputs(stage, episode_limit=125, memory_limit=250)
-        assert stage.episode_limit == 125
-        assert stage.memory_limit == 250
+        assert stage.inputs.episode_limit == 125
+        assert stage.inputs.memory_limit == 250
 
     @pytest.mark.asyncio
     async def test_assemble_payload_raises_without_limits(self):
@@ -3729,16 +3725,16 @@ class TestStagePayloadProjectIdGuideline:
             'IntegrityCheck': IntegrityCheck,
         }
         project_root = '/home/leo/src/test_proj' if extra_setup == 'taskmaster' else '/tmp/test'
+        limits = {'episode_limit': 125, 'memory_limit': 250} if extra_setup == 'limits' else {}
         stage = build_stage(
             cls_map[stage_class],
             mock_deps_for_stage,
             stage_id=stage_id,
             scope=_scope(project_id, project_root),
+            **limits,
         )
 
-        if extra_setup == 'limits':
-            set_stage_inputs(stage, episode_limit=125, memory_limit=250)
-        elif extra_setup == 'taskmaster':
+        if extra_setup == 'taskmaster':
             mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         payload = await assemble(stage, [], Watermark(project_id=project_id), [])
@@ -13643,8 +13639,8 @@ class TestStage2HintAttentionDetection:
 
     _READ_INSTANT_MISSING_EVENT = 'reconciliation.task_tree_read_instant_missing'
 
-    def _stage(self, mock_deps) -> TaskKnowledgeSync:
-        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
+    def _stage(self, mock_deps, **inputs) -> TaskKnowledgeSync:
+        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'), **inputs)
 
     def _read_instant_missing_warnings(self, caplog) -> list[logging.LogRecord]:
         return [
@@ -13656,9 +13652,8 @@ class TestStage2HintAttentionDetection:
     @pytest.mark.asyncio
     async def test_live_claimed_task_left_out_of_hint_section_only(self, mock_deps, watermark):
         fetched_at = datetime.now(UTC)
-        stage = self._stage(mock_deps)
-        set_stage_inputs(
-            stage,
+        stage = self._stage(
+            mock_deps,
             filtered_task_tree=self._make_tree([
                 self._make_claimed_task_no_hints(70, 'pending', heartbeat_at=fetched_at - timedelta(minutes=1)),
                 self._make_task_no_hints(71, 'pending'),
@@ -13679,9 +13674,8 @@ class TestStage2HintAttentionDetection:
     async def test_section_omitted_when_every_candidate_is_live_claimed(self, mock_deps, watermark):
         fetched_at = datetime.now(UTC)
         fresh = fetched_at - timedelta(minutes=1)
-        stage = self._stage(mock_deps)
-        set_stage_inputs(
-            stage,
+        stage = self._stage(
+            mock_deps,
             filtered_task_tree=self._make_tree([
                 self._make_claimed_task_no_hints(70, 'pending', heartbeat_at=fresh),
                 self._make_claimed_task_no_hints(71, 'in-progress', heartbeat_at=fresh),
@@ -13698,9 +13692,8 @@ class TestStage2HintAttentionDetection:
         self, mock_deps, watermark
     ):
         read_at = datetime(2026, 1, 1, tzinfo=UTC)
-        stage = self._stage(mock_deps)
-        set_stage_inputs(
-            stage,
+        stage = self._stage(
+            mock_deps,
             filtered_task_tree=self._make_tree([
                 self._make_claimed_task_no_hints(73, 'pending', heartbeat_at=read_at - timedelta(minutes=1)),
                 self._make_task_no_hints(74, 'pending'),
@@ -13723,9 +13716,8 @@ class TestStage2HintAttentionDetection:
     async def test_injected_tree_without_usable_read_instant_warns_and_ages_at_wall_clock(
         self, mock_deps, watermark, caplog, read_instant, reason
     ):
-        stage = self._stage(mock_deps)
-        set_stage_inputs(
-            stage,
+        stage = self._stage(
+            mock_deps,
             filtered_task_tree=self._make_tree([
                 self._make_claimed_task_no_hints(
                     75, 'pending', heartbeat_at=datetime.now(UTC) - timedelta(minutes=1)
@@ -14446,7 +14438,7 @@ class TestAssemblePayloadRequiredSections:
         assembled_by = datetime.now(UTC)
 
         assert self.EXPECTED_SECTIONS in payload
-        assert stage.filtered_task_tree is None
+        assert stage.inputs.filtered_task_tree is None
         tree, tree_read_at = received['alpha']
         assert received['beta'][0] is tree and received['beta'][1] == tree_read_at, (
             'Every Stage-2 registry renderer must receive the SAME resolved '
@@ -15695,7 +15687,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-        assert stage.remediation_mode is False
+        assert stage.inputs.remediation_mode is False
 
         await finish_stage(stage, full_report, run_id=run_id)
 
@@ -18325,13 +18317,18 @@ class TestMemoryConsolidatorSuppressionStreak:
             await self._suppressing_cycle(stage, 'r-rem-1')
             await self._suppressing_cycle(stage, 'r-rem-2')
 
-            set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
+            remediation = build_stage(
+                MemoryConsolidator,
+                scope=stage.scope,
+                collaborators=stage.collaborators,
+                remediation_findings=[{'description': 'fix me'}],
+            )
             with patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.'
                 'update_suppression_streaks',
                 new=updater,
             ):
-                report = await self._suppressing_cycle(stage, 'r-rem-3')
+                report = await self._suppressing_cycle(remediation, 'r-rem-3')
             assert await self._stored_streak(ledger) == 2
         finally:
             await ledger.close()
@@ -18554,9 +18551,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         stage1_flag_suppression for task 3105 was widened (run f16954ae
         2026-08-26, run 720ebf37 2026-09-11) were both remediation runs.
         """
-        stage = self._make_stage(mock_deps)
+        stage = self._make_stage(mock_deps, remediation_findings=[{'description': 'fix me'}])
         self._corroborating_memory(stage)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         specimen = self._stranded_flag(flag_type='stranded_merge_phase_liveness')
         base_report = self._make_base_report([specimen])
@@ -18596,10 +18592,9 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     @pytest.mark.asyncio
     async def test_stats_are_present_and_zero_on_a_quiet_remediation_pass(self, mock_deps):
         """(c) Same promise on the path that returns before the filter chain."""
-        stage = self._make_stage(mock_deps)
+        stage = self._make_stage(mock_deps, remediation_findings=[{'description': 'fix me'}])
         stage.memory.get_memories_by_metadata = AsyncMock(return_value=[])
         stage.memory.get_entity = AsyncMock(return_value={'nodes': [], 'edges': []})
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         base_report = self._make_base_report([{'task_id': '9', 'flag_type': 'task_absent'}])
 
@@ -18689,8 +18684,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     @pytest.mark.asyncio
     async def test_guard_failure_on_a_remediation_pass_is_also_swallowed(self, mock_deps):
         """(e) Both paths call the guard, so both must survive its failure."""
-        stage = self._make_stage(mock_deps)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
+        stage = self._make_stage(mock_deps, remediation_findings=[{'description': 'fix me'}])
         specimen = self._stranded_flag()
         base_report = self._make_base_report([specimen])
 
@@ -18753,9 +18747,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     async def test_storm_escalation_filed_on_a_remediation_pass(self, mock_deps, tmp_path):
         """The guard runs on remediation passes, so its storm escape must too."""
         queue = self._queue(tmp_path)
-        stage = self._make_stage(mock_deps, escalation_queue=queue)
+        stage = self._make_stage(mock_deps, escalation_queue=queue, remediation_findings=[{'description': 'fix me'}])
         self._corroborating_memory(stage)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         n = PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE + 1
         storm_flags = [self._stranded_flag(flag_type=f'task_stranded_v{i}') for i in range(n)]
@@ -18775,9 +18768,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     async def test_unresolved_disclosure_filed_on_a_remediation_pass(self, mock_deps, tmp_path):
         """Persistent blindness is reported on a remediation pass, from the stage's journal."""
         queue = self._queue(tmp_path)
-        stage = self._make_stage(mock_deps, escalation_queue=queue)
+        stage = self._make_stage(mock_deps, escalation_queue=queue, remediation_findings=[{'description': 'fix me'}])
         self._degraded_memory(stage)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
         stage.journal.get_recent_runs = AsyncMock(
             return_value=unresolved_passes(
                 '3105', project_id='p', count=UNRESOLVED_CORROBORATION_STREAK_THRESHOLD - 1,
@@ -18825,8 +18817,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     async def test_guard_failure_on_a_remediation_pass_files_nothing(self, mock_deps, tmp_path):
         """No result, no disclosure: the escape is gated on the guard having answered."""
         queue = self._queue(tmp_path)
-        stage = self._make_stage(mock_deps, escalation_queue=queue)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
+        stage = self._make_stage(mock_deps, escalation_queue=queue, remediation_findings=[{'description': 'fix me'}])
         base_report = self._make_base_report([self._stranded_flag()])
 
         with (
