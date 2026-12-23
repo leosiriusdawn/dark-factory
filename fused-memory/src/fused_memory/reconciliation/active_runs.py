@@ -9,7 +9,8 @@ wraps its stage-execution block in::
             active.stage(stage.stage_id.value)
             ...
 
-so a full cycle in flight is a structured entry, and — because the entry is
+(a remediation pass opens no entry of its own: it ``lend``s its parent's) so
+a full cycle in flight is a structured entry, and — because the entry is
 cleared in the context manager's ``finally`` — it is cleared on EVERY exit
 path: a normal return, an ``Exception``, or the ``asyncio.CancelledError``
 that a timeout/shutdown raises mid-stage (survey E1). That last case is why
@@ -62,6 +63,37 @@ class _RunHandle:
     def stage(self, name: str | None) -> None:
         """Set the current stage name for this run's entry."""
         self._registry.enter_stage(self._run_id, name, stage_run_id=self._run_id)
+
+    def hand_back(self) -> None:
+        """A no-op: a tracked run owns its entry, which ``track``'s exit clears."""
+
+
+class _LoanHandle:
+    """Handle returned by ``ActiveRunRegistry.lend``: the borrower reports its
+    stages on the owner's entry, then hands the entry back to the owner."""
+
+    def __init__(self, registry: ActiveRunRegistry, owner_run_id: str, borrower_run_id: str) -> None:
+        self._registry = registry
+        self._owner_run_id = owner_run_id
+        self._borrower_run_id = borrower_run_id
+        self._last_stage: str | None = None
+        self._entered = False
+
+    def stage(self, name: str | None) -> None:
+        """Move the owner's entry to stage *name*, executed by the borrower."""
+        self._last_stage = name
+        self._entered = True
+        self._registry.enter_stage(
+            self._owner_run_id, name, stage_run_id=self._borrower_run_id,
+        )
+
+    def hand_back(self) -> None:
+        """Point the owner's entry back at the owner, keeping the last stage
+        entered; a no-op when the borrower entered none."""
+        if self._entered:
+            self._registry.enter_stage(
+                self._owner_run_id, self._last_stage, stage_run_id=self._owner_run_id,
+            )
 
 
 class ActiveRunRegistry:
@@ -116,6 +148,12 @@ class ActiveRunRegistry:
         self._runs[run_id] = replace(
             entry, stage=stage, stage_run_id=stage_run_id, progressed_at=self._clock(),
         )
+
+    def lend(self, owner_run_id: str, *, borrower_run_id: str) -> _LoanHandle:
+        """A handle through which run *borrower_run_id* reports its stages on
+        *owner_run_id*'s entry. Lending against an untracked owner records
+        nothing, as ``enter_stage`` does."""
+        return _LoanHandle(self, owner_run_id, borrower_run_id)
 
     def snapshot(self) -> list[dict]:
         """Return the in-flight runs as independent, JSON-serializable dicts
