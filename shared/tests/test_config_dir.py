@@ -569,13 +569,17 @@ class TestSweepStalePidDirsReclaim:
 
 
 class TestSweepStalePidDirsOnce:
-    """The one-shot wrapper's contract, pinned against a recording stub.
+    """The one-shot wrapper's contract, pinned against real dead-PID dirs under tmp_path.
 
-    Never the real filesystem: this whole module is offline by construction, and
-    the wrapper's job is bookkeeping — WHICH prefixes have been swept in this
+    The wrapper's job is bookkeeping — WHICH prefixes have been swept in this
     process, in what order relative to the call, and what happens when the sweep
-    raises. The sweep itself is covered by the classes above.
+    raises. Each case plants aged dead-PID dirs and observes reclamation; an
+    unforeseen failure is injected through the sweep's public ``reclaim`` hook,
+    so it travels through the real sweep. The sweep itself is covered above.
     """
+
+    A = CONFIG_DIR_PREFIX + 'once-a-'
+    B = CONFIG_DIR_PREFIX + 'once-b-'
 
     @pytest.fixture(autouse=True)
     def _fresh_process(self):
@@ -588,186 +592,196 @@ class TestSweepStalePidDirsOnce:
         The one place the UNSCOPED form is right: this class tests the
         bookkeeping itself, over throwaway prefixes it invents, so clearing all
         of them is the point. Every other reset site in the suite scopes itself
-        to the prefix its module owns — clearing a production prefix a module
-        does not own drops the mark that keeps a LATER module's first
-        ``UsageGate`` off the real /tmp.
+        to the prefix its module owns.
         """
         reset_sweep_once_state()
         yield
         reset_sweep_once_state()
 
+    @pytest.fixture
+    def root(self, tmp_path) -> Path:
+        root = tmp_path / 'scratch'
+        root.mkdir()
+        return root
+
     @staticmethod
-    def _recorder(result: int = 0):
-        calls: list[tuple[str, dict]] = []
+    def ghost(base: Path, prefix: str, tag: str = 'ghost') -> Path:
+        return plant(base, f'{prefix}{tag}-{find_dead_pid()}')
 
-        def _sweep(prefix: str, **kwargs) -> int:
-            calls.append((prefix, kwargs))
-            return result
+    @staticmethod
+    def _exploding(exc: BaseException):
+        calls: list[Path] = []
 
-        return _sweep, calls
+        def reclaim(path: Path) -> None:
+            calls.append(path)
+            raise exc
 
-    def test_the_first_call_sweeps_and_returns_the_count(self):
-        sweep, calls = self._recorder(result=3)
+        return reclaim, calls
 
-        assert sweep_stale_pid_dirs_once('a-', sweep=sweep) == 3
-        assert calls == [('a-', {})]
+    def test_the_first_call_sweeps_and_returns_the_count(self, root):
+        ghosts = [self.ghost(root, self.A, f'g{i}') for i in range(3)]
 
-    def test_later_calls_for_the_same_prefix_do_nothing(self):
-        sweep, calls = self._recorder(result=3)
+        assert sweep_stale_pid_dirs_once(self.A, base_dir=root) == 3
+        assert not any(g.exists() for g in ghosts)
 
-        sweep_stale_pid_dirs_once('a-', sweep=sweep)
-        assert sweep_stale_pid_dirs_once('a-', sweep=sweep) == 0
-        assert sweep_stale_pid_dirs_once('a-', sweep=sweep) == 0
-        assert calls == [('a-', {})], (
+    def test_later_calls_for_the_same_prefix_do_nothing(self, root):
+        sweep_stale_pid_dirs_once(self.A, base_dir=root)
+        late = self.ghost(root, self.A)
+
+        assert sweep_stale_pid_dirs_once(self.A, base_dir=root) == 0
+        assert sweep_stale_pid_dirs_once(self.A, base_dir=root) == 0
+        assert late.exists(), (
             'the sweep reclaims OTHER processes\' dead-PID leftovers, so re-running '
             'it re-scans a potentially 40 MB /tmp inode for no benefit'
         )
 
-    def test_the_one_shot_is_per_prefix_not_global(self):
+    def test_the_one_shot_is_per_prefix_not_global(self, root):
         """The correctness reason this cannot be a single boolean.
 
-        The two production callers sweep DIFFERENT prefixes
-        (``usage-gate-probe-`` and ``startup-probe-``). Under one global flag,
-        whichever module initialised first would mark the process as swept and
-        suppress the other's sweep entirely — silently converting the probe's
-        SIGKILL-recovery half into a no-op inside any process that also builds a
-        UsageGate (the orchestrator, and orchestrator/evals/runner.py, which
-        constructs gates repeatedly).
+        The production callers sweep DIFFERENT prefixes (``usage-gate-probe-``,
+        ``startup-probe-``, ...). Under one global flag, whichever module
+        initialised first would mark the process as swept and suppress the
+        others' sweeps entirely — silently converting their SIGKILL-recovery half
+        into a no-op inside any process that also builds a UsageGate.
         """
-        sweep, calls = self._recorder()
+        a_ghost = self.ghost(root, self.A)
+        b_ghost = self.ghost(root, self.B)
 
-        sweep_stale_pid_dirs_once('a-', sweep=sweep)
-        sweep_stale_pid_dirs_once('b-', sweep=sweep)
+        assert sweep_stale_pid_dirs_once(self.A, base_dir=root) == 1
+        assert b_ghost.exists()
+        assert sweep_stale_pid_dirs_once(self.B, base_dir=root) == 1
+        assert not a_ghost.exists()
+        assert not b_ghost.exists()
 
-        assert [prefix for prefix, _ in calls] == ['a-', 'b-']
+    def test_the_mark_is_set_before_the_call_so_a_raising_sweep_cannot_rerun(self, root):
+        self.ghost(root, self.A)
+        reclaim, calls = self._exploding(RuntimeError('unforeseen'))
 
-    def test_the_mark_is_set_before_the_call_so_a_raising_sweep_cannot_rerun(self):
-        calls: list[str] = []
+        sweep_stale_pid_dirs_once(self.A, base_dir=root, reclaim=reclaim)
+        sweep_stale_pid_dirs_once(self.A, base_dir=root, reclaim=reclaim)
 
-        def _exploding(prefix: str, **kwargs) -> int:
-            calls.append(prefix)
-            raise OSError('boom')
-
-        sweep_stale_pid_dirs_once('a-', sweep=_exploding)
-        sweep_stale_pid_dirs_once('a-', sweep=_exploding)
-
-        assert calls == ['a-'], (
+        assert len(calls) == 1, (
             'the mark must be set BEFORE the call, or a sweep that raises every '
             'time re-runs on every subsequent construction'
         )
 
-    @pytest.mark.parametrize(
-        'exc',
-        # sweep_stale_pid_dirs already contains OSError internally, so the
-        # realistic escapee is the UNFORESEEN one — a future bug, a pathological
-        # tree, a mocked side effect in a sibling suite. Both are covered because
-        # the callers' own suites distinguish them.
-        [OSError('boom'), RuntimeError('unforeseen')],
-        ids=['oserror', 'unforeseen'],
-    )
-    def test_never_raises_for_any_exception_class(self, exc):
-        def _exploding(prefix: str, **kwargs) -> int:
-            raise exc
+    def test_never_raises_for_an_unforeseen_exception(self, root):
+        self.ghost(root, self.A)
+        boom = RuntimeError('unforeseen')
+        reclaim, _ = self._exploding(boom)
+        seen: list[BaseException] = []
 
-        assert sweep_stale_pid_dirs_once('a-', sweep=_exploding) == 0, (
+        assert sweep_stale_pid_dirs_once(
+            self.A, base_dir=root, reclaim=reclaim, on_failure=seen.append,
+        ) == 0, (
             'tmp hygiene must never be able to fail orchestrator startup or a '
             'real-money probe capture'
         )
+        assert seen == [boom], (
+            'the exception instance itself, not a pre-formatted message: one '
+            'caller interpolates {exc!r} and another needs a live exc_info'
+        )
 
-    def test_on_reclaimed_fires_only_when_the_count_is_non_zero(self):
-        """The silent-on-zero rule both call sites share.
+    def test_an_oserror_is_contained_by_the_sweep_itself(self, root, caplog):
+        ghost = self.ghost(root, self.A)
+        reclaim, _ = self._exploding(OSError('boom'))
+        seen: list[BaseException] = []
+
+        with caplog.at_level(logging.WARNING, logger='shared.config_dir'):
+            assert sweep_stale_pid_dirs_once(
+                self.A, base_dir=root, reclaim=reclaim, on_failure=seen.append,
+            ) == 0
+        assert seen == []
+        assert ghost.exists()
+
+    def test_on_reclaimed_fires_only_when_the_count_is_non_zero(self, root):
+        """The silent-on-zero rule every call site shares.
 
         Quiet in the steady state, loud when there is something to say — so an
         operator can see the /tmp population draining rather than rebuilding.
         """
         seen: list[int] = []
-        sweep, _ = self._recorder(result=0)
-        sweep_stale_pid_dirs_once('a-', sweep=sweep, on_reclaimed=seen.append)
+        sweep_stale_pid_dirs_once(self.A, base_dir=root, on_reclaimed=seen.append)
         assert seen == []
 
-        sweep, _ = self._recorder(result=2)
-        sweep_stale_pid_dirs_once('b-', sweep=sweep, on_reclaimed=seen.append)
+        self.ghost(root, self.B, 'g1')
+        self.ghost(root, self.B, 'g2')
+        sweep_stale_pid_dirs_once(self.B, base_dir=root, on_reclaimed=seen.append)
         assert seen == [2]
 
-    def test_on_reclaimed_does_not_fire_on_the_failure_path(self):
-        def _exploding(prefix: str, **kwargs) -> int:
-            raise OSError('boom')
-
+    def test_on_reclaimed_does_not_fire_on_the_failure_path(self, root):
+        self.ghost(root, self.A)
+        reclaim, _ = self._exploding(RuntimeError('unforeseen'))
         seen: list[int] = []
-        sweep_stale_pid_dirs_once('a-', sweep=_exploding, on_reclaimed=seen.append)
+
+        sweep_stale_pid_dirs_once(self.A, base_dir=root, reclaim=reclaim, on_reclaimed=seen.append)
+
         assert seen == []
 
-    def test_on_failure_fires_once_with_the_exception_instance(self):
-        boom = RuntimeError('unforeseen')
-
-        def _exploding(prefix: str, **kwargs) -> int:
-            raise boom
-
+    def test_on_failure_does_not_fire_on_the_success_path(self, root):
+        self.ghost(root, self.A)
         seen: list[BaseException] = []
-        sweep_stale_pid_dirs_once('a-', sweep=_exploding, on_failure=seen.append)
-        assert seen == [boom], (
-            'the exception instance itself, not a pre-formatted message: one '
-            'caller interpolates {exc!r} and the other needs a live exc_info'
-        )
 
-    def test_on_failure_does_not_fire_on_the_success_path(self):
-        seen: list[BaseException] = []
-        sweep, _ = self._recorder(result=1)
-        sweep_stale_pid_dirs_once('a-', sweep=sweep, on_failure=seen.append)
+        sweep_stale_pid_dirs_once(self.A, base_dir=root, on_failure=seen.append)
+
         assert seen == []
 
-    def test_both_callbacks_are_optional(self):
-        # Omitting them must work silently on BOTH paths, so a third caller that
-        # does not care about reporting is not forced to pass no-ops.
-        sweep, _ = self._recorder(result=4)
-        assert sweep_stale_pid_dirs_once('a-', sweep=sweep) == 4
+    def test_both_callbacks_are_optional(self, root):
+        # Omitting them must work silently on BOTH paths, so a caller that does
+        # not care about reporting is not forced to pass no-ops.
+        self.ghost(root, self.A)
+        assert sweep_stale_pid_dirs_once(self.A, base_dir=root) == 1
 
-        def _exploding(prefix: str, **kwargs) -> int:
-            raise OSError('boom')
+        self.ghost(root, self.B)
+        reclaim, _ = self._exploding(RuntimeError('unforeseen'))
+        assert sweep_stale_pid_dirs_once(self.B, base_dir=root, reclaim=reclaim) == 0
 
-        assert sweep_stale_pid_dirs_once('b-', sweep=_exploding) == 0
+    def test_only_base_dir_is_swept(self, tmp_path, monkeypatch):
+        default = tmp_path / 'default'
+        default.mkdir()
+        monkeypatch.setattr(tempfile, 'tempdir', str(default))
+        elsewhere = tmp_path / 'x'
+        elsewhere.mkdir()
+        survivor = self.ghost(default_scratch_root(), self.A)
 
-    def test_sweep_kwargs_are_forwarded_verbatim(self, tmp_path):
-        """Needed by the probe suite's autouse confinement wrapper.
+        sweep_stale_pid_dirs_once(self.A, base_dir=elsewhere)
 
-        ``test_startup_completion_probe.py::_confine_stale_dir_sweep`` patches the
-        probe's module-level sweep with a wrapper that accepts ``**kwargs`` and
-        injects ``base_dir``; a helper that swallowed extra kwargs would break it.
-        """
-        sweep, calls = self._recorder()
+        assert survivor.exists()
 
-        sweep_stale_pid_dirs_once(
-            'a-', sweep=sweep, base_dir=tmp_path, min_age_secs=1.0
-        )
-
-        assert calls == [('a-', {'base_dir': tmp_path, 'min_age_secs': 1.0})]
-
-    def test_reset_clears_every_prefix(self):
-        sweep, calls = self._recorder()
-        sweep_stale_pid_dirs_once('a-', sweep=sweep)
-        sweep_stale_pid_dirs_once('b-', sweep=sweep)
+    def test_reset_clears_every_prefix(self, root):
+        sweep_stale_pid_dirs_once(self.A, base_dir=root)
+        sweep_stale_pid_dirs_once(self.B, base_dir=root)
 
         reset_sweep_once_state()
+        a_ghost = self.ghost(root, self.A)
+        b_ghost = self.ghost(root, self.B)
 
-        sweep_stale_pid_dirs_once('a-', sweep=sweep)
-        sweep_stale_pid_dirs_once('b-', sweep=sweep)
-        assert [prefix for prefix, _ in calls] == ['a-', 'b-', 'a-', 'b-']
+        sweep_stale_pid_dirs_once(self.A, base_dir=root)
+        sweep_stale_pid_dirs_once(self.B, base_dir=root)
+        assert not a_ghost.exists()
+        assert not b_ghost.exists()
 
-    def test_reset_of_one_prefix_leaves_the_others_marked(self):
-        sweep, calls = self._recorder()
-        sweep_stale_pid_dirs_once('a-', sweep=sweep)
-        sweep_stale_pid_dirs_once('b-', sweep=sweep)
+    def test_reset_of_one_prefix_leaves_the_others_marked(self, root):
+        sweep_stale_pid_dirs_once(self.A, base_dir=root)
+        sweep_stale_pid_dirs_once(self.B, base_dir=root)
 
-        reset_sweep_once_state('a-')
+        reset_sweep_once_state(self.A)
+        a_ghost = self.ghost(root, self.A)
+        b_ghost = self.ghost(root, self.B)
 
-        sweep_stale_pid_dirs_once('a-', sweep=sweep)
-        sweep_stale_pid_dirs_once('b-', sweep=sweep)
-        assert [prefix for prefix, _ in calls] == ['a-', 'b-', 'a-']
+        sweep_stale_pid_dirs_once(self.A, base_dir=root)
+        sweep_stale_pid_dirs_once(self.B, base_dir=root)
+        assert not a_ghost.exists()
+        assert b_ghost.exists()
 
-    def test_reset_of_an_unswept_prefix_is_a_no_op(self):
+    def test_reset_of_an_unswept_prefix_is_a_no_op(self, root):
         # discard, not remove: a test hook that raised on an unswept prefix would
         # make every fixture using it order-dependent.
         reset_sweep_once_state('never-swept-')
+        ghost = self.ghost(root, self.A)
+
+        assert sweep_stale_pid_dirs_once(self.A, base_dir=root) == 1
+        assert not ghost.exists()
 
 
 # ---------------------------------------------------------------------------
