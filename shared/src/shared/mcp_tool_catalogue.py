@@ -163,10 +163,10 @@ OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
         'get_task_facts', 'remove_dependency', 'remove_task',
     )),
     **_reasons(_ESC, _UNCALLED, (
-        'amend_escalation', 'claim_policy_class', 'get_merge_halt_status',
-        'get_task_runtime_state', 'resolve_escalation_shas',
+        'amend_escalation', 'get_merge_halt_status', 'get_task_runtime_state',
+        'resolve_escalation_shas',
     )),
-    **_reasons(_ESC, _EXECUTOR_ONLY, ('release_policy_class',)),
+    **_reasons(_ESC, _EXECUTOR_ONLY, ('claim_policy_class', 'release_policy_class')),
 })
 
 
