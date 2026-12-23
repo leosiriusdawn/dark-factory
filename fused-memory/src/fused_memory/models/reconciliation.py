@@ -180,11 +180,18 @@ class RunStatus(StrEnum):
     circuit_breaker = 'circuit_breaker'
 
 
+RUN_ERROR_KEY: Final = '_error'
+"""The ``runs.stage_reports`` key ``ReconciliationRun.error`` is stored under,
+flat beside the reports stored under their StageId values."""
+
+_RESERVED_STORED_KEYS: Final = frozenset({RUN_ERROR_KEY, *(stage.value for stage in StageId)})
+
+
 class RunError(BaseModel):
     """Why a reconciliation run ended without completing: the record the arm
     that ended it wrote. ``fused_memory/recon_state/journal.py::_row_to_run``
-    decodes it from, and the journal encodes it back to, the stored ``_error``
-    entry."""
+    decodes it from, and the journal encodes it back to, the stored
+    :data:`RUN_ERROR_KEY` entry."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -239,8 +246,10 @@ class ReconciliationRun(BaseModel):
     stage_reports: dict[StageId, StageReport] = Field(default_factory=dict)
     error: RunError | None = None
     legacy_meta: Mapping[str, object] = Field(default_factory=dict)
-    """Every stored stage-reports key that is neither a StageId nor ``_error``,
-    verbatim (``_resume`` and the like); the journal writes them back unchanged."""
+    """Every stored stage-reports key that is neither a StageId value nor
+    :data:`RUN_ERROR_KEY`, verbatim (``_resume`` and the like); the journal
+    writes them back unchanged. :meth:`check_legacy_meta_keys` holds it to
+    those keys."""
     status: RunStatus = RunStatus.running
     triggered_by: str | None = None  # parent run_id for remediation runs
     instance_id: str | None = None  # EventBuffer.instance_id of the harness that started the run
@@ -255,6 +264,26 @@ class ReconciliationRun(BaseModel):
     @classmethod
     def normalize_project_id(cls, v):
         return _normalize_project_id(v)
+
+    def check_legacy_meta_keys(self) -> None:
+        """Raise ``ValueError`` for a ``legacy_meta`` key that is a StageId value
+        or :data:`RUN_ERROR_KEY`, naming the run and every such key.
+
+        The journal stores ``legacy_meta`` flat beside the stage reports and the
+        error, so such a key would overwrite one of them and leave a row its
+        decoder refuses. Runs at construction; the journal's encoder calls it
+        again before each write, since a field assignment is not validated."""
+        reserved = sorted(key for key in self.legacy_meta if key in _RESERVED_STORED_KEYS)
+        if reserved:
+            raise ValueError(
+                f'run {self.id}: legacy_meta keys {reserved} are reserved for the '
+                f'stage reports and the run error'
+            )
+
+    @model_validator(mode='after')
+    def _legacy_meta_keys_are_unreserved(self) -> Self:
+        self.check_legacy_meta_keys()
+        return self
 
 
 class MemoryHints(BaseModel):

@@ -28,6 +28,7 @@ from shared.phantom_verdict import UNPARSEABLE_VERDICT_CODE, is_phantom_verdict_
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.models.reconciliation import (
+    RUN_ERROR_KEY,
     JudgeInvocation,
     JudgeVerdict,
     ReconciliationRun,
@@ -1275,11 +1276,10 @@ def _fmt_dt(val: datetime | None) -> str | None:
     return val.isoformat()
 
 
-# The stored key of ``ReconciliationRun.error`` in the ``runs.stage_reports``
-# column, and the RunError fields written flat inside it beside its sqlite and
-# diagnostic keys.
-_ERROR_KEY = '_error'
-_RUN_ERROR_CORE_KEYS = ('error_type', 'error_message', 'failed_stage', 'traceback', 'deferred')
+# The RunError fields whose keys are written flat into the stored record, and
+# the two maps whose own keys are written flat beside them.
+_RUN_ERROR_MAP_FIELDS = ('sqlite', 'diagnostics')
+_RUN_ERROR_CORE_KEYS = frozenset(RunError.model_fields) - frozenset(_RUN_ERROR_MAP_FIELDS)
 _STAGE_IDS_BY_VALUE = {stage.value: stage for stage in StageId}
 
 
@@ -1288,9 +1288,11 @@ def _serialize_stage_reports(run: ReconciliationRun) -> str:
     of :func:`_row_to_run`'s decode.
 
     Each stage report is stored under its StageId value, ``run.error`` (when
-    set) flat under ``_error`` (:func:`_encode_run_error`), and every
+    set) flat under ``RUN_ERROR_KEY`` (:func:`_encode_run_error`), and every
     ``run.legacy_meta`` key verbatim. That is key-for-key the shape SQL readers
-    of the raw column (``get_run_stage_execution``, the dashboard) read.
+    of the raw column (``get_run_stage_execution``, the dashboard) read. A
+    ``legacy_meta`` key either would overwrite raises ``ValueError``
+    (``ReconciliationRun.check_legacy_meta_keys``) before anything is written.
 
     Shared by ``update_run_stage_reports``,
     ``compare_and_set_run_stage_reports`` and ``complete_run_if_status`` so the
@@ -1303,28 +1305,25 @@ def _serialize_stage_reports(run: ReconciliationRun) -> str:
     the next reader's token matches it by construction. Divergent writers would
     cost readability, not correctness.
     """
+    run.check_legacy_meta_keys()
     serialized: dict[str, Any] = {
         str(stage): report.model_dump(mode='json')
         for stage, report in run.stage_reports.items()
     }
     if run.error is not None:
-        serialized[_ERROR_KEY] = _encode_run_error(run.error)
+        serialized[RUN_ERROR_KEY] = _encode_run_error(run.error)
     serialized.update(run.legacy_meta)
     return json.dumps(serialized)
 
 
 def _encode_run_error(error: RunError) -> dict[str, Any]:
-    """*error* as its flat stored record: the core keys, ``traceback`` only when
-    non-empty, ``deferred`` only when True, then the sqlite and diagnostic keys."""
-    record: dict[str, Any] = {
-        'error_type': error.error_type,
-        'error_message': error.error_message,
-        'failed_stage': None if error.failed_stage is None else error.failed_stage.value,
-    }
-    if error.traceback:
-        record['traceback'] = error.traceback
-    if error.deferred:
-        record['deferred'] = True
+    """*error* as its flat stored record: every core field, except ``traceback``
+    when empty and ``deferred`` when False, then the sqlite and diagnostic keys."""
+    record = error.model_dump(mode='json', exclude=set(_RUN_ERROR_MAP_FIELDS))
+    if not error.traceback:
+        del record['traceback']
+    if not error.deferred:
+        del record['deferred']
     record.update(error.sqlite)
     record.update(error.diagnostics)
     return record
@@ -1337,7 +1336,7 @@ def _decode_run_error(run_id: str, record: object) -> RunError:
     naming *run_id*."""
     if not isinstance(record, dict):
         raise ValueError(
-            f'run {run_id}: stored {_ERROR_KEY} is a {type(record).__name__}, not a record'
+            f'run {run_id}: stored {RUN_ERROR_KEY} is a {type(record).__name__}, not a record'
         )
     fields = {key: record[key] for key in _RUN_ERROR_CORE_KEYS if key in record}
     sqlite = {key: record[key] for key in SQLITE_CLASSIFICATION_KEYS if key in record}
@@ -1349,7 +1348,7 @@ def _decode_run_error(run_id: str, record: object) -> RunError:
         return RunError.model_validate({**fields, 'sqlite': sqlite, 'diagnostics': diagnostics})
     except ValidationError as exc:
         raise ValueError(
-            f'run {run_id}: stored {_ERROR_KEY} does not validate as a RunError: {exc}'
+            f'run {run_id}: stored {RUN_ERROR_KEY} does not validate as a RunError: {exc}'
         ) from exc
 
 
@@ -1442,7 +1441,7 @@ def _row_to_run(row: aiosqlite.Row) -> ReconciliationRun:
 
     It is the only decoder of the stored ``stage_reports`` column, legacy rows
     included: StageId keys become StageReports (:func:`_decode_stage_report`),
-    ``_error`` becomes ``run.error`` (:func:`_decode_run_error`), and every other
+    ``RUN_ERROR_KEY`` becomes ``run.error`` (:func:`_decode_run_error`), and every other
     key (``_resume`` and the like) lands in ``run.legacy_meta`` verbatim, for
     :func:`_serialize_stage_reports` to write back unchanged. A malformed stored
     entry raises ``ValueError`` naming the run.
@@ -1459,7 +1458,7 @@ def _row_to_run(row: aiosqlite.Row) -> ReconciliationRun:
     error: RunError | None = None
     legacy_meta: dict[str, object] = {}
     for key, value in stored.items():
-        if key == _ERROR_KEY:
+        if key == RUN_ERROR_KEY:
             error = _decode_run_error(run_id, value)
         elif key in _STAGE_IDS_BY_VALUE:
             stage = _STAGE_IDS_BY_VALUE[key]

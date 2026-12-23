@@ -3,6 +3,7 @@ and the journal as the only decoder of a legacy stored row."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from datetime import UTC, datetime
@@ -93,8 +94,11 @@ class TestRunErrorFromException:
         assert err.deferred is True
 
     def test_a_sqlite3_error_is_classified(self):
-        with pytest.raises(sqlite3.OperationalError) as excinfo:
-            sqlite3.connect(':memory:').execute('SELECT * FROM missing_table')
+        with (
+            contextlib.closing(sqlite3.connect(':memory:')) as conn,
+            pytest.raises(sqlite3.OperationalError) as excinfo,
+        ):
+            conn.execute('SELECT * FROM missing_table')
         err = RunError.from_exception(excinfo.value, failed_stage=StageId.integrity_check)
 
         assert isinstance(err.sqlite['sqlite_errorname'], str)
@@ -132,6 +136,18 @@ class TestReconciliationRunShape:
                     '_error': {'error_type': 'RuntimeError', 'error_message': 'x'},
                 },
             })
+
+    def test_a_legacy_meta_key_reserved_by_the_stored_shape_is_rejected(self):
+        with pytest.raises(ValidationError) as raised:
+            ReconciliationRun(
+                id='run-1', project_id='proj', run_type=RunType.full,
+                trigger_reason='test', started_at=STARTED,
+                legacy_meta={'_error': {'x': 1}, 'memory_consolidator': 5, '_resume': {}},
+            )
+
+        message = str(raised.value)
+        assert 'run-1' in message
+        assert "['_error', 'memory_consolidator']" in message
 
     def test_defaults_carry_no_error_and_no_legacy_meta(self):
         run = ReconciliationRun(
@@ -345,6 +361,21 @@ class TestJournalEncode:
             assert blob['_resume'] == LEGACY_RESUME
             assert blob['memory_consolidator'] == report.model_dump(mode='json')
             assert set(blob) == {'_error', '_resume', 'memory_consolidator'}
+        finally:
+            await journal.close()
+
+    @pytest.mark.asyncio
+    async def test_an_assigned_reserved_legacy_meta_key_is_refused_before_writing(self, tmp_path):
+        journal = await _journal(tmp_path)
+        try:
+            await _seed_run(journal, _legacy_blob())
+            run = await _get(journal)
+            run.legacy_meta = {**run.legacy_meta, 'integrity_check': 5}
+
+            with pytest.raises(ValueError, match=r"\['integrity_check'\]"):
+                await journal.update_run_stage_reports(run)
+
+            assert await _raw_blob(journal) == _legacy_blob()
         finally:
             await journal.close()
 
