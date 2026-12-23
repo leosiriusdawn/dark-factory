@@ -144,7 +144,6 @@ _FACTORY_SERVICES = frozenset(
         _WATCHDOG,
         'reify-warm-lane-gc.service',
         'reify-jobserver.service',
-        'pytest-jobserver.service',
         'cliproxyapi.service',
         'dark-factory-load-sampler.service',
         'app-quality\\x2dsnapshot.slice',
