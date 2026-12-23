@@ -1167,6 +1167,14 @@ are asked the same question, so a family's bias toward its own kind shows as a g
       sandbox, so the arm is not measured with that handicap.
     The route is proved. `architect-codex-gpt6.3-astra` stays registered and enabled in no
     project: enabling it is Leo's separate decision.
+
+    **Amended 2026-12-23 (task 15129): the nested-sandbox handicap is removed.** Under an OS
+    sandbox a read-only codex child now runs codex's bypass in a cell with no tree grant, so
+    the cell's landlock enforces read-only and the model has a working shell
+    (`plans/os-sandbox-codex-home-writer-audit.md` §Read-only roles in a cell). The operator's
+    `~/.codex/rules` still reach the cell: allow rules are moot under the bypass, and forbid or
+    prompt rules remain a residual beside the `config.toml` one above. The live re-measure is
+    operator gate 15150. No config changes.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**

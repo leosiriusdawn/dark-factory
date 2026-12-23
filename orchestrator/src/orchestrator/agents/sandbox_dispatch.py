@@ -172,33 +172,42 @@ def wrap_command(
     writable_extras: list[str] | None = None,
     *,
     canon_root: str = '',
+    backend: ResolvedBackend | None = None,
 ) -> list[str]:
     """Wrap ``inner_cmd`` with the preferred sandbox backend.
 
     Fail-open: when the preference is ``none`` or resolves to no available
     backend, logs and returns ``inner_cmd`` unchanged.
+    A caller that already resolved the backend passes it as *backend*, so its
+    own decision and the wrap read the same value (no second resolution).
     A set *canon_root* binds *cwd* there ahead of the landlock helper, so a
     sandboxed session sees the lane at CANON (PRD C8 decision 7); a bwrap
     failure is then a failed launch. The bwrap backend gets no bind: its own
     read-only root would cover the submount, so it logs and wraps as before.
     """
-    preferred = _checked_preferred()
-    if preferred == 'none':
-        logger.info('sandbox backend=none — running unsandboxed')
-        return inner_cmd
-    resolved = resolve_available_backend(preferred)
-    if resolved == 'none':
-        logger.warning('sandbox backend=%s resolved to none — running unsandboxed', preferred)
+    if backend is None:
+        preferred = _checked_preferred()
+        if preferred == 'none':
+            logger.info('sandbox backend=none — running unsandboxed')
+            return inner_cmd
+        backend = resolve_available_backend(preferred)
+        if backend == 'none':
+            logger.warning('sandbox backend=%s resolved to none — running unsandboxed', preferred)
+            return inner_cmd
+    elif backend == 'none':
+        preferred = _checked_preferred()
+        log = logger.info if preferred == 'none' else logger.warning
+        log('sandbox backend=%s resolved by the caller to none — running unsandboxed', preferred)
         return inner_cmd
     wrapped = build_wrapped_command(
-        resolved, inner_cmd, cwd, writable_modules, writable_extras=writable_extras or (),
+        backend, inner_cmd, cwd, writable_modules, writable_extras=writable_extras or (),
     )
     if not canon_root:
         return wrapped
-    if resolved != 'landlock':
+    if backend != 'landlock':
         logger.warning(
             'sandbox backend=%s gets no bind of the lane at build_canon.root=%s; only landlock does',
-            resolved, canon_root,
+            backend, canon_root,
         )
         return wrapped
     return [*session_bind_prefix(canon_root, cwd), *wrapped]
