@@ -136,6 +136,11 @@ async def _opens(data_dir: Path) -> bool:
     return True
 
 
+@pytest.mark.parametrize('reason', list(UnavailableReason))
+def test_only_busy_and_timeout_are_transient(reason: UnavailableReason):
+    assert reason.transient is (reason in {UnavailableReason.BUSY, UnavailableReason.TIMEOUT})
+
+
 class TestOpeningAndAvailability:
     @pytest.mark.asyncio
     async def test_a_fresh_open_creates_an_owner_only_file(self, store: TriageStore, tmp_path: Path):

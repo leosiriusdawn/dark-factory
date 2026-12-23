@@ -20,8 +20,10 @@ wrote nothing, and 3 when a store could not be read:
   ``triage_audit.renderer_version`` and records the verdicts, records a
   release's first sighting, raises one alert per
   incident of each alert-class finding and attempts delivery once. A control
-  store it cannot read holds the outbox itself, so that loss is filed directly
-  (``server/triage_alerts.py::emit_triage_control_store_escalation``). It never
+  store it cannot read holds the outbox itself, so that loss is filed directly,
+  with the store's reason
+  (``server/triage_alerts.py::emit_triage_control_store_escalation``), and a
+  watch that reads that store again resolves the record. It never
   transitions an epoch or touches an override.
 
 No note text is printed. Operations: ``OPERATIONS.md`` §"Write-triage rollout
@@ -46,7 +48,7 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -73,6 +75,7 @@ from fused_memory.maintenance.triage_rollout_status import (
     RendererVerdict,
     RolloutStatus,
     Severity,
+    StoreFault,
     WatchFinding,
     audit_due,
     read_status,
@@ -88,6 +91,7 @@ from fused_memory.server.triage_alerts import (
     escalation_emitter,
     fault_alert_key,
     incident_standing,
+    resolve_triage_control_store_escalation,
     stop_alert_key,
     watch_alert_key,
     watch_alert_prefix,
@@ -116,7 +120,11 @@ from fused_memory.services.triage_evidence import (
     TransitionCause,
     TransitionRefusal,
 )
-from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable
+from fused_memory.services.triage_store import (
+    TriageStore,
+    TriageStoreUnavailable,
+    UnavailableReason,
+)
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -153,17 +161,19 @@ class _ConfigView:
 
 @dataclass(frozen=True)
 class CommandDeps:
-    """What a command reads and writes; see :func:`open_deps`. A store in *unopened* answers unavailable."""
+    """What a command reads and writes; see :func:`open_deps`. A store in *unopened* answers unavailable, for its reason."""
 
     config: FusedMemoryConfig
     data_dir: Path
     store: TriageStore
     control: TriageControlStore
     audit_ledger: AuditLedger | None
-    unopened: tuple[str, ...]
+    unopened: Mapping[str, StoreFault]
     emit: Emit
     #: Files the loss of the control store, off the outbox that store holds; the escalation id or None.
-    emit_control_store_lost: Callable[[], str | None]
+    emit_control_store_lost: Callable[[UnavailableReason], str | None]
+    #: Resolves that filing once the control store answers again; the resolved escalation ids.
+    resolve_control_store_lost: Callable[[], list[str]]
     clock: Callable[[], datetime]
 
     async def status(self, now: datetime) -> RolloutStatus:
@@ -171,8 +181,10 @@ class CommandDeps:
             self.store, self.control, self.audit_ledger, self.config.triage_rollout,
             self.config.triage_audit, now,
         )
-        missing = tuple(name for name in self.unopened if name not in status.unavailable)
-        return dataclasses.replace(status, unavailable=(*status.unavailable, *missing)) if missing else status
+        if not self.unopened:
+            return status
+        # A store that never opened makes every read raise CLOSED; the open's own reason is the real cause.
+        return dataclasses.replace(status, unavailable={**status.unavailable, **self.unopened})
 
 
 def _now() -> datetime:
@@ -188,7 +200,7 @@ async def open_deps(
 ) -> AsyncIterator[CommandDeps]:
     """Load the config and open the evidence store, the control store and the audit ledger.
 
-    A store that will not open stays closed and is named in ``unopened``, so
+    A store that will not open stays closed and is named in ``unopened`` with its reason, so
     ``status`` and ``watch`` still report it and ``stop`` still latches what it can.
     """
     config = load_config(config_path)
@@ -199,23 +211,26 @@ async def open_deps(
         op_deadline_s=rollout.store_deadline_seconds,
     )
     control = TriageControlStore.in_data_dir(data_dir, op_deadline_s=rollout.store_deadline_seconds)
-    unopened: list[str] = []
+    unopened: dict[str, StoreFault] = {}
     ledger: AuditLedger | None = None
     try:
         for name, opened in ((STORE_EVIDENCE, store), (STORE_CONTROL, control)):
             try:
                 await opened.open()
-            except (TriageStoreUnavailable, TriageControlUnavailable):
-                unopened.append(name)
+            except (TriageStoreUnavailable, TriageControlUnavailable) as exc:
+                unopened[name] = exc.reason
         try:
             ledger = await asyncio.to_thread(AuditLedger, ledger_path(data_dir), config=config.triage_audit)
-        except AuditLedgerUnavailable:
-            unopened.append(STORE_AUDIT)
+        except AuditLedgerUnavailable as exc:
+            unopened[STORE_AUDIT] = exc.reason
         yield CommandDeps(
             config=config, data_dir=data_dir, store=store, control=control, audit_ledger=ledger,
-            unopened=tuple(unopened), emit=emit or escalation_emitter(rollout.operator_project_root),
+            unopened=unopened, emit=emit or escalation_emitter(rollout.operator_project_root),
             emit_control_store_lost=functools.partial(
                 emit_triage_control_store_escalation, rollout.operator_project_root, data_dir=data_dir,
+            ),
+            resolve_control_store_lost=functools.partial(
+                resolve_triage_control_store_escalation, rollout.operator_project_root,
             ),
             clock=clock,
         )
@@ -425,17 +440,28 @@ async def _note_release(deps: CommandDeps, now: datetime) -> None:
         await deps.control.note_release(release, at=now)
 
 
-async def _escalate_control_store_lost(deps: CommandDeps) -> str | None:
+async def _escalate_control_store_lost(deps: CommandDeps, reason: UnavailableReason) -> str | None:
     """File the control store's loss directly: the outbox that would carry its alert is in that store.
 
     Its fixed anchor folds every later watch over the same damage into the open
     record, as a failed controller open does.
     """
     try:
-        return await asyncio.wait_for(asyncio.to_thread(deps.emit_control_store_lost), FILING_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(
+            asyncio.to_thread(deps.emit_control_store_lost, reason), FILING_TIMEOUT_SECONDS,
+        )
     except Exception as exc:  # the next watch files again
         print(f'triage_rollout: control store escalation not filed ({type(exc).__name__})', file=sys.stderr)
         return None
+
+
+async def _resolve_control_store_lost(deps: CommandDeps) -> list[str]:
+    """Resolve the control store's open loss record: this watch read that store."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(deps.resolve_control_store_lost), FILING_TIMEOUT_SECONDS)
+    except Exception as exc:  # the next watch resolves it
+        print(f'triage_rollout: control store escalation not resolved ({type(exc).__name__})', file=sys.stderr)
+        return []
 
 
 async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -462,7 +488,15 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
         return incident_standing(alert, stop=stop_flag, watch_prefixes=prefixes)
 
     delivery = await deliver_due_alerts(deps.control, deps.emit, now, deps.config.triage_rollout, standing=standing)
-    lost = await _escalate_control_store_lost(deps) if STORE_CONTROL in reading.unavailable else None
+    control_reason = reading.unavailable.get(STORE_CONTROL)
+    lost: str | None = None
+    settled: list[str] = []
+    if control_reason is None:
+        settled = await _resolve_control_store_lost(deps)
+    elif isinstance(control_reason, UnavailableReason):
+        lost = await _escalate_control_store_lost(deps, control_reason)
+    else:
+        raise TypeError(f'the control store answered a reason that is not an UnavailableReason: {control_reason!r}')
     epoch = reading.epoch
     return (EXIT_UNREADABLE if reading.unavailable else EXIT_OK), {
         'status_version': STATUS_VERSION,
@@ -474,7 +508,11 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
         'audit_deadline_seconds': reading.audit_deadline_seconds,
         'required_renderer_version': required,
         'unavailable': list(reading.unavailable),
-        'alerts': {'enqueued': raised.enqueued, 'resolved': raised.resolved, 'control_store_escalation': lost},
+        'unavailable_reasons': reading.unavailable_reasons(),
+        'alerts': {
+            'enqueued': raised.enqueued, 'resolved': raised.resolved,
+            'control_store_escalation': lost, 'control_store_escalations_resolved': settled,
+        },
         'delivery': dataclasses.asdict(delivery),
     }
 

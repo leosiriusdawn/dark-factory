@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Sequence
+import sqlite3
+from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -98,11 +99,17 @@ class WorkerRig:
 
 @contextlib.asynccontextmanager
 async def worker_rig(
-    tmp_path: Path, *, limits: TriageLimits | None = None, settle_grace: timedelta = SETTLE_GRACE,
+    tmp_path: Path,
+    *,
+    limits: TriageLimits | None = None,
+    settle_grace: timedelta = SETTLE_GRACE,
+    busy_timeout_ms: int | None = None,
 ) -> AsyncIterator[WorkerRig]:
     """A :class:`WorkerRig` under *tmp_path*, closed (observer, journal, store) on exit."""
     clock = SettableClock(datetime.now(UTC))
     store_kwargs: dict[str, Any] = {} if limits is None else {'limits': limits}
+    if busy_timeout_ms is not None:
+        store_kwargs['busy_timeout_ms'] = busy_timeout_ms
     store, epoch = await shadow_store(tmp_path / 'triage', **store_kwargs)
     journal = await open_journal(tmp_path / 'journal')
     reader = ParentReader()
@@ -117,6 +124,22 @@ async def worker_rig(
         await observer.aclose()
         await journal.close()
         await store.close()
+
+
+@contextlib.contextmanager
+def held_write_lock(db_path: Path) -> Iterator[None]:
+    """Hold *db_path*'s sqlite write lock on a raw second connection for the block: its stores answer BUSY.
+
+    The file must already exist: a raw connect would otherwise create it with
+    the umask's mode rather than 0600.
+    """
+    assert db_path.is_file()
+    with contextlib.closing(sqlite3.connect(db_path, timeout=0, isolation_level=None)) as holder:
+        holder.execute('BEGIN IMMEDIATE')
+        try:
+            yield
+        finally:
+            holder.execute('ROLLBACK')
 
 
 class HangingTransport:

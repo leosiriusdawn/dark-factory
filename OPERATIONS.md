@@ -10918,7 +10918,7 @@ epoch: recovery is always `rearm` to a fresh epoch, after fixing the cause.
 
 | Fault | Raised when | Before rearming |
 |---|---|---|
-| `store_lost` | the evidence store stopped answering | check the file, its permissions and the disk |
+| `store_lost` | the evidence store stopped answering: at once when it is closed, unreadable, refused or of a foreign schema; after `failure_latch` (5) consecutive ticks when it was only busy or slow | check the file, its permissions and the disk |
 | `auth_lost` | the candidate route's key was refused | restore the judge route's credentials |
 | `probe_failures` | `failure_latch` (5) consecutive failed probes or candidate failures | check the candidate route |
 | `saturation` | the pending queue stayed full for `saturation_latch_seconds` (300) | find what is starving the worker |
@@ -10954,9 +10954,17 @@ lives in that store. `watch` then files one level-1 escalation directly,
 under the fixed `write-triage-rollout-control-store-unavailable` anchor
 (`server/triage_alerts.py::emit_triage_control_store_escalation`), and
 prints its id as `alerts.control_store_escalation`. Every later watch over
-the same damage folds into that one open record. No override is authorized
-meanwhile (`store_unavailable`), so writes keep baseline. Recover as for a
-controller that fails to open, above.
+the same damage folds into that one open record; a watch that finds another
+reason resolves that record as superseded and files the current one, and a
+watch that reads the store again resolves it, printing the ids as
+`alerts.control_store_escalations_resolved`. No override is authorized
+meanwhile (`store_unavailable`), so writes keep baseline. The record carries
+`reason=`, and `status` and `watch` print each unreadable store's reason
+under `unavailable_reasons`. For `busy` or `timeout`, re-run `watch`; if it
+persists, find what holds the store's write lock or slows its disk, and never
+move the store aside: it holds the stop flag, the sticky faults and each
+epoch's freeze. For any other reason, recover as for a controller that fails
+to open, above.
 
 An undelivered alert is retried from 60 s, doubling, capped at
 `alert_retry_max_seconds` (3600). `undelivered_alerts` on status counts what

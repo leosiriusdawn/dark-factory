@@ -22,7 +22,11 @@ no store may be readable then, so it files directly, under one fixed anchor
 (:data:`STARTUP_FAULT_ANCHOR`) that every restart over the same damage folds
 into. :func:`emit_triage_control_store_escalation` is ``watch``'s answer to a
 control store it cannot read: the outbox lives in that store, so it files
-directly too, under :data:`CONTROL_STORE_ANCHOR`. Operations: ``OPERATIONS.md`` §"Write-triage rollout controller (PRD
+directly too, under :data:`CONTROL_STORE_ANCHOR`. That record names the store's
+reason and advises by it, so a record whose reason no longer holds is resolved
+as superseded before the current one is filed, and
+:func:`resolve_triage_control_store_escalation` closes it once a watch reads the
+store again. Operations: ``OPERATIONS.md`` §"Write-triage rollout controller (PRD
 write-triage-shadow η)".
 """
 
@@ -41,14 +45,18 @@ from typing import Any, Final
 
 from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_audit_ledger import AUDIT_LEDGER_FILENAME
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.middleware._folded_escalation import (
+    file_folded_escalation,
+    pending_folded_escalations,
+    resolve_folded_escalations,
+)
 from fused_memory.services.triage_control_store import (
     CONTROL_FILENAME,
     TriageControlStore,
     TriageControlUnavailable,
 )
 from fused_memory.services.triage_controls import AlertKind, AlertRecord, ControlFault, StopFlag
-from fused_memory.services.triage_store import STORE_FILENAME
+from fused_memory.services.triage_store import STORE_FILENAME, UnavailableReason
 
 logger = logging.getLogger(__name__)
 
@@ -259,38 +267,79 @@ def emit_triage_startup_fault_escalation(
     )
 
 
-def emit_triage_control_store_escalation(project_root: str | Path | None, *, data_dir: Path | str) -> str | None:
+def _control_store_recovery(reason: UnavailableReason) -> tuple[list[str], str]:
+    """The recovery lines and the one-line suggested action for a control store that answered *reason*."""
+    if reason.transient:
+        return [
+            '  re-run triage_rollout.py watch: a busy or slow store usually answers on the next pass',
+            '  if it persists across watches, find what holds the store\'s write lock or slows its disk',
+            '  do NOT move the store aside: it holds the stop flag, the sticky faults and each epoch\'s freeze',
+        ], 're-run triage_rollout.py watch; if it persists, find what holds the lock; never move the store aside'
+    return [
+        '  triage_rollout.py status  (names the store that cannot be read)',
+        '  repair or move that store aside, then restart the server',
+    ], 'run triage_rollout.py status; repair or move aside the store it names, then restart'
+
+
+def emit_triage_control_store_escalation(
+    project_root: str | Path | None, reason: UnavailableReason, *, data_dir: Path | str,
+) -> str | None:
     """File (or fold into the open) escalation for a control store ``watch`` cannot read; its id, or None. Never raises.
 
     The alert outbox lives in that store, so this alert cannot be queued there.
     Override authority is refused while the store cannot answer, so every write
     keeps its baseline decision; the escalation is what makes the loss seen.
-    The detail is text-free: the data dir and the store's filename.
+    The detail is text-free: the data dir, the store's filename and the reason
+    value. A transient *reason* is advised a retry, never moving the store aside.
+    An open record whose detail differs (another reason, another data dir) would
+    keep advising for a condition that no longer holds, so it is resolved as
+    superseded and the current one is filed in its place; an identical one is
+    folded into.
     """
+    recovery, suggested_action = _control_store_recovery(reason)
     detail = '\n'.join([
         f'store={CONTROL_FILENAME}',
+        f'reason={reason.value}',
         f'data_dir={data_dir}',
         '',
         'triage_rollout.py watch could not read the rollout control store, which holds the stop flag, the '
         'sticky faults, the beats, the alert outbox and each epoch\'s freeze. No override is authorized '
         'while it cannot answer, so writes keep baseline. Recovery, on the fused-memory host:',
-        '  triage_rollout.py status  (names the store that cannot be read)',
-        '  repair or move that store aside, then restart the server',
+        *recovery,
         f'Runbook: {_RUNBOOK}.',
     ])
+    root = None if project_root is None else str(project_root)
+    pending = pending_folded_escalations(
+        root, anchor_task_id=CONTROL_STORE_ANCHOR, agent_role=AGENT_ROLE, logger=logger, log_label='triage_alerts',
+    )
+    if any(record.detail != detail for record in pending):
+        resolve_folded_escalations(
+            root, anchor_task_id=CONTROL_STORE_ANCHOR, agent_role=AGENT_ROLE,
+            resolution=f'superseded: the control store now answers reason={reason.value}',
+            logger=logger, log_label='triage_alerts',
+        )
     return file_folded_escalation(
-        None if project_root is None else str(project_root),
+        root,
         anchor_task_id=CONTROL_STORE_ANCHOR,
         agent_role=AGENT_ROLE,
         category=CATEGORY,
         severity='blocking',
-        summary=f'write-triage rollout control store unreadable ({CONTROL_FILENAME})',
+        summary=f'write-triage rollout control store unreadable ({CONTROL_FILENAME}: {reason.value})',
         detail=detail,
-        suggested_action='run triage_rollout.py status; repair or move aside the store it names, then restart',
+        suggested_action=suggested_action,
         logger=logger,
         log_label='triage_alerts',
         context='rollout control store unavailable',
         level=1,
+    )
+
+
+def resolve_triage_control_store_escalation(project_root: str | Path | None) -> list[str]:
+    """Resolve the open control-store record once ``watch`` reads that store again; the resolved ids. Never raises."""
+    return resolve_folded_escalations(
+        None if project_root is None else str(project_root),
+        anchor_task_id=CONTROL_STORE_ANCHOR, agent_role=AGENT_ROLE,
+        resolution='the control store answers again', logger=logger, log_label='triage_alerts',
     )
 
 

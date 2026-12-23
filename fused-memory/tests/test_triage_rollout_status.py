@@ -21,6 +21,8 @@ from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_audit_ledger import AuditLedger, RunOutcome, ledger_path
 from fused_memory.maintenance.triage_rollout_status import (
     STATUS_VERSION,
+    STORE_CONTROL,
+    STORE_EVIDENCE,
     UNVERSIONED_WITNESSES,
     RendererVerdict,
     Severity,
@@ -43,7 +45,7 @@ from fused_memory.services.triage_evidence import (
     TransitionRequest,
     TriageLimits,
 )
-from fused_memory.services.triage_store import TriageStore
+from fused_memory.services.triage_store import TriageStore, UnavailableReason
 
 T0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 RELEASE = 'write-triage-v1'
@@ -341,8 +343,22 @@ class TestUnavailability:
         await rig.arm()
         await rig.store.close()
 
-        findings = watch_findings(await rig.status(T0))
+        status = await rig.status(T0)
+        findings = watch_findings(status)
 
         assert (WatchFinding.STORE_UNAVAILABLE, Severity.ALERT, 'write_triage') in {
             (f.finding, f.severity, f.subject) for f in findings
         }
+        assert status.unavailable == {STORE_EVIDENCE: UnavailableReason.CLOSED}
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_control_store_records_its_reason(self, rig: Rig):
+        await rig.arm()
+        await rig.control.close()
+
+        status = await rig.status(T0)
+
+        assert status.unavailable[STORE_CONTROL] is UnavailableReason.CLOSED
+        record = status.as_record()
+        assert record['unavailable'] == [STORE_CONTROL]
+        assert record['unavailable_reasons'] == {STORE_CONTROL: 'closed'}
