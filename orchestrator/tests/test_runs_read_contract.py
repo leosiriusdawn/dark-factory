@@ -40,10 +40,12 @@ from shared.run_events import EventType
 from shared.runs_read.events import (
     EventRow,
     MalformedEventRow,
+    NewestEvents,
     events_of_any_type,
     events_of_types,
     first_event_at,
     latest_event_per_task,
+    newest_events_per_type,
     tasks_with_event,
 )
 from shared.runs_read.fixture import write_runs_db_fixture
@@ -68,9 +70,11 @@ from shared.runs_read.markers import (
 )
 from shared.runs_read.merge_lane import (
     MergeAttemptRow,
+    MergeVerifyActivity,
     TrainThroughputCounts,
     chain_telemetry_in_window,
     merge_attempts_in_window,
+    merge_verify_activity_in_window,
     train_lifecycle_events,
     train_throughput_counts,
 )
@@ -118,6 +122,19 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
     ensure_schema,
     record_flake_occurrence,
+)
+from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite, VoidPoint
+from orchestrator.merge_lane.verify_cancellation import (
+    VerifyCancel,
+    VerifyCancelCause,
+    VerifyDurationWindow,
+    merge_verify_cancelled_data,
+)
+from orchestrator.merge_verify_facts import (
+    BaseRelation,
+    ChainMembers,
+    MergeVerifyDispatchFacts,
+    RunnerReason,
 )
 from orchestrator.pause_policy import PauseClass
 from orchestrator.run_reports import TaskReport
@@ -181,6 +198,12 @@ def _check_every_event(rows: list[EventRow]) -> None:
     assert emitted == list(reversed(_EMITTED))
 
 
+def _check_newest_events_per_type(newest: NewestEvents) -> None:
+    assert [r.event_type for r in newest.rows] == list(_EMITTED)
+    assert all(r.task_id == _TASK for r in newest.rows)
+    assert dict(newest.totals) == {EventType.task_started: 1, EventType.task_completed: 1}
+
+
 def _check_latest_event_per_task(latest: Mapping[str, datetime]) -> None:
     assert list(latest) == [_TASK]
     assert latest[_TASK].tzinfo is not None
@@ -214,6 +237,22 @@ def _check_train_throughput_counts(counts: TrainThroughputCounts) -> None:
 def _check_chain_telemetry(telemetry: ChainTelemetry) -> None:
     assert telemetry.deep_verifies == 1
     assert telemetry.items_landed_via_chain == 1
+
+
+def _check_merge_verify_activity(activity: MergeVerifyActivity) -> None:
+    (verify,) = activity.verifies
+    assert (verify.task_id, verify.runner, verify.passed, verify.duration_ms) == (
+        _TASK, "verify-c", True, 1234,
+    )
+    assert (verify.runner_reason, verify.base_relation) == ("prefer_remote_free", "main")
+    assert verify.chain_task_ids == (_TASK, _TRAIN_MEMBER)
+    assert verify.chain_items == 2 and verify.deep
+    assert verify.timestamp.tzinfo is not None
+    (cancel,) = activity.cancels
+    assert (cancel.cause, cancel.elapsed_ms, cancel.host) == ("cascade", 1500, "verify-c")
+    (void,) = activity.voids
+    assert (void.item_commit, void.killer_site) == (_DONE_SHA, "head_failed")
+    assert (activity.verify_total, activity.cancel_total, activity.void_total) == (1, 1, 1)
 
 
 def _check_task_results(rows: list[TaskResultRow]) -> None:
@@ -373,6 +412,12 @@ _ROWS: dict[str, _Row[Any]] = {
         build=lambda: events_of_any_type(newest_first=True),
         check_real=_check_every_event,
     ),
+    "shared.runs_read.events.newest_events_per_type": _Row(
+        build=lambda: newest_events_per_type(
+            [EventType.task_started, EventType.task_completed], per_type=1, since=_LONG_AGO,
+        ),
+        check_real=_check_newest_events_per_type,
+    ),
     "shared.runs_read.events.latest_event_per_task": _Row(
         build=lambda: latest_event_per_task(
             EventType.task_completed, since=_LONG_AGO, outcome="done",
@@ -401,6 +446,10 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.merge_lane.chain_telemetry_in_window": _Row(
         build=lambda: chain_telemetry_in_window(since=_LONG_AGO),
         check_real=_check_chain_telemetry,
+    ),
+    "shared.runs_read.merge_lane.merge_verify_activity_in_window": _Row(
+        build=lambda: merge_verify_activity_in_window(since=_LONG_AGO, per_type=5),
+        check_real=_check_merge_verify_activity,
     ),
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
@@ -565,7 +614,30 @@ def _write_through_the_real_producers(db: Path) -> Path:
         data={"reason": "red after merge", "category": "post_merge_verify"},
     ) is not None
     assert events.emit(
-        EventType.merge_verify, task_id=_TASK, data={"passed": True, "chain_items": 2},
+        EventType.merge_verify, task_id=_TASK,
+        data={
+            "runner": "verify-c", "passed": True, "duration_ms": 1234, "chain_items": 2,
+            **MergeVerifyDispatchFacts(
+                runner_reason=RunnerReason.PREFER_REMOTE_FREE,
+                base_relation=BaseRelation.MAIN,
+                members=ChainMembers(request_ids=("r1", "r2"), task_ids=(_TASK, _TRAIN_MEMBER)),
+            ).event_fields(),
+        },
+    ) is not None
+    assert events.emit(
+        EventType.merge_verify_cancelled, task_id=_TASK,
+        data=merge_verify_cancelled_data(
+            VerifyCancel(VerifyCancelCause.CASCADE, started_at=0.0, host="verify-c", batch_size=2),
+            now=1.5, window=VerifyDurationWindow(maxlen=4),
+        ),
+    ) is not None
+    assert events.emit(
+        EventType.verdict_voided, task_id=_TASK,
+        data={
+            "dead_link": _TRAIN_SHA, "reason": "chain_dead", "point": VoidPoint.DISPATCH.value,
+            "item_commit": _DONE_SHA,
+            "killer": DeadBaseKiller(DeadBaseSite.HEAD_FAILED, _TASK).to_wire(),
+        },
     ) is not None
     assert events.emit(
         EventType.review_completed, task_id=_TASK,

@@ -43,9 +43,11 @@ from shared.run_events import EventType
 from shared.runs_read.events import EventRow
 from shared.runs_read.merge_lane import (
     MergeAttemptRow,
+    MergeVerifyActivity,
     TrainThroughputCounts,
     chain_telemetry_in_window,
     merge_attempts_in_window,
+    merge_verify_activity_in_window,
     train_lifecycle_events,
     train_throughput_counts,
 )
@@ -109,6 +111,15 @@ number, held once.
 
 TRAIN_EVENTS_CAP = 50
 """How many of a window's train lifecycle events the Train events table shows."""
+
+RECENT_VERIFY_ROWS_CAP = 20
+"""How many rows of EACH verify-activity type the Recent verifies list shows.
+
+Per type: merge verifies, cancelled verifies and voided verdicts each get
+this many. What bounds it is the ``/merge-queue?window=all`` payload budget
+(dashboard/src/dashboard/payload_budgets.json), which every listed row counts
+against.
+"""
 
 
 def _no_runs_db() -> Datum[Any]:
@@ -837,6 +848,34 @@ async def chains_in_window(
 
 
 # ---------------------------------------------------------------------------
+# 6b. Recent verifies — the Recent verifies list
+# ---------------------------------------------------------------------------
+
+async def recent_verifies(
+    store: ProjectRunsDb,
+    *,
+    hours: int = 24,
+    now: datetime | None = None,
+) -> Datum[MergeVerifyActivity]:
+    """The window's newest merge verifies, cancelled verifies and voided verdicts, with totals.
+
+    ONE bounded statement,
+    shared/src/shared/runs_read/merge_lane.py::merge_verify_activity_in_window:
+    at most :data:`RECENT_VERIFY_ROWS_CAP` rows of each type, newest first,
+    and each type's exact window total, on one snapshot. FRESH at *now*;
+    unknown with no runs.db or an unreadable store.
+    """
+    effective_now = resolve_now(now)
+    return await _read_leg(
+        store,
+        merge_verify_activity_in_window(
+            since=effective_now - timedelta(hours=hours), per_type=RECENT_VERIFY_ROWS_CAP,
+        ),
+        'merge verifies', effective_now,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 7. Per-project helpers
 # ---------------------------------------------------------------------------
 
@@ -930,6 +969,7 @@ def _unread_project(unread: Datum[Any], *, runs_db_present: bool) -> dict:
         'train_throughput': unread,
         'landing_rate': unread,
         'chains': unread,
+        'verifies': unread,
         'runs_db_present': runs_db_present,
     }
 
@@ -955,7 +995,7 @@ async def build_per_project_merge_queue(
     are projections of ONE :func:`merge_attempt_window` read per project.
 
     ``depth_timeseries``, ``attempts``, ``recent_total``, ``train_throughput``,
-    ``landing_rate`` and ``chains`` are Datums: a ``db=None`` project, an
+    ``landing_rate``, ``chains`` and ``verifies`` are Datums: a ``db=None`` project, an
     unreadable store, a leg that raises (a malformed row among them, named in
     the reason), or a project whose whole build fails serves them UNKNOWN
     with a reason rather than zeros that read as measured. A raising
@@ -973,14 +1013,15 @@ async def build_per_project_merge_queue(
             for a ``db=None`` project; a label it omits is never assumed absent.
 
     Returns:
-        Dict ``{pid: {depth_timeseries, attempts, recent, recent_total, train_events, train_throughput, landing_rate, chains, runs_db_present}}``,
+        Dict ``{pid: {depth_timeseries, attempts, recent, recent_total, train_events, train_throughput, landing_rate, chains, verifies, runs_db_present}}``,
         where ``depth_timeseries`` is a ``Datum[ChartData]``, ``attempts`` a
         ``Datum[MergeAttempts]``
         (the shaper projects its outcome chart and latency), ``recent_total``
         a ``Datum[int]``,
         ``train_throughput`` a ``Datum[TrainThroughput]``, ``landing_rate``
-        a ``Datum[LandingRateSeries]`` and ``chains`` a
-        ``Datum[ChainTelemetry]``. ``runs_db_present``
+        a ``Datum[LandingRateSeries]``, ``chains`` a
+        ``Datum[ChainTelemetry]`` and ``verifies`` a
+        ``Datum[MergeVerifyActivity]`` (see :func:`recent_verifies`). ``runs_db_present``
         is False only for a project with no runs.db file, which keeps that
         project out of the client's runs.db totals.
     """
@@ -998,6 +1039,7 @@ async def build_per_project_merge_queue(
                     recent_train_events(project, hours=hours, now=now),
                     train_throughput_stats(project, hours=hours, now=now),
                     chains_in_window(project, hours=hours, now=now),
+                    recent_verifies(project, hours=hours, now=now),
                     return_exceptions=True,
                 ),
                 landing_rate(None if db is None else project.path, hours=hours, now=now),
@@ -1005,7 +1047,7 @@ async def build_per_project_merge_queue(
             )
             if isinstance(connection_legs, BaseException):
                 raise connection_legs
-            window_r, train_r, throughput_r, chains_r = connection_legs
+            window_r, train_r, throughput_r, chains_r, verifies_r = connection_legs
             window = _leg_or_unread(
                 window_r, _unread_leg(pid, 'merge attempts'), f'{pid}/merge_attempts',
             )
@@ -1029,6 +1071,9 @@ async def build_per_project_merge_queue(
             )
             rate = _leg_or_unread(rate_r, _unread_leg(pid, 'landing rate'), f'{pid}/landing_rate')
             chains = _leg_or_unread(chains_r, _unread_leg(pid, 'deep-chain telemetry'), f'{pid}/chains')
+            verifies = _leg_or_unread(
+                verifies_r, _unread_leg(pid, 'merge verifies'), f'{pid}/verifies',
+            )
             return pid, {
                 'depth_timeseries': depth,
                 'attempts': attempts,
@@ -1038,6 +1083,7 @@ async def build_per_project_merge_queue(
                 'train_throughput': train_throughput,
                 'landing_rate': rate,
                 'chains': chains,
+                'verifies': verifies,
                 'runs_db_present': True,
             }
         except Exception as exc:

@@ -41,6 +41,7 @@ from dashboard.data.escalation_corpus import EscalationView
 from dashboard.data.label_spans import label_spans
 from dashboard.data.memory import GRAPHITI_NODES, MEM0_MEMORIES, StoreCount
 from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
+from dashboard.data.merge_verifies import verifies_wire
 from dashboard.data.outcome_colors import assign_outcome_colors, served_family
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
@@ -658,16 +659,18 @@ def shape_merge_queue(
     ``train_throughput``, ``landing_rate`` (landings per day, its value
     shaped by :func:`_shape_landing_rate`), ``chains`` (the window's deep
     merge-ahead chains, its value shaped by :func:`_shape_chains`),
+    ``verifies`` (the Recent verifies list, its value projected by
+    ``dashboard/src/dashboard/data/merge_verifies.py::verifies_wire``),
     ``verifying_now`` (the live probe's "Verifying now" reading,
     ``dashboard/src/dashboard/data/merge_chains.py::project_verifying_now``,
     rendered by its own ``to_wire``). ``depth``,
     ``attempts``, ``in_queue``, ``recent_total``,
-    ``train_throughput``, ``landing_rate``, ``chains``, ``verifying_now``,
+    ``train_throughput``, ``landing_rate``, ``chains``, ``verifies``, ``verifying_now``,
     ``live_probe_configured`` and ``runs_db_present`` are required: the route
     resolves them for every project.
 
     ``depth``, ``attempts``, ``in_queue``, ``recent_total``,
-    ``train_throughput``, ``landing_rate``, ``chains``, ``verifying_now`` and every
+    ``train_throughput``, ``landing_rate``, ``chains``, ``verifies``, ``verifying_now`` and every
     ``recent``/``active`` row's ``title`` are Datums the route resolved, each aged to *served_at*, validated against it
     and rendered to the wire. A field that is not a Datum, or a Datum that
     breaks its contract there, is a wiring or shaper bug, and the
@@ -720,6 +723,7 @@ def shape_merge_queue(
                 data.get('landing_rate'), f'{label}.landing_rate', project=_shape_landing_rate,
             ),
             'chains': _served(data.get('chains'), f'{label}.chains', project=_shape_chains),
+            'verifies': _served(data.get('verifies'), f'{label}.verifies', project=verifies_wire),
             'verifying_now': _served(data.get('verifying_now'), f'{label}.verifying_now'),
             # ι=1894: live retries-per-landing + drift-at-detection metrics
             'metrics': dict(data.get('live_metrics') or {}),

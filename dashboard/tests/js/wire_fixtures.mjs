@@ -323,7 +323,7 @@ export const OUTCOME_FAMILY_DEFAULT = 'terminal_success';
 export function mergeQueueBlock({
   bucketMinutes = null, buckets = 3, trailingMinutes = 1440, rates = null, meanPerDay = 1, outcomes = {},
   outcomeFamilies = {}, unread = false, noRunsDb = false, active = [], recent = [], metrics = {}, chains = null,
-  verifyingNow = undefined, trainEvents = [],
+  verifyingNow = undefined, trainEvents = [], verifies = null,
 } = {}) {
   const labels = sampleLabels(buckets, bucketMinutes ?? 60);
   const rateLabels = rates ? sampleLabels(rates.length, bucketMinutes ?? 60) : labels;
@@ -364,8 +364,57 @@ export function mergeQueueBlock({
     train_events: trainEvents,
     train_throughput: wireDatum({}),
     chains: unread ? unreadWireDatum(unreadReason) : wireDatum(chains ?? noDeepChains()),
+    verifies: unread ? unreadWireDatum(unreadReason) : wireDatum(verifies ?? recentVerifiesValue()),
     metrics,
     ...(verifyingNow === undefined ? {} : { verifying_now: verifyingNow }),
+  };
+}
+
+// ── verifies: the Recent verifies list ──
+// Each builder emits exactly the keys
+// dashboard/src/dashboard/data/merge_verifies.py::verifies_wire emits.
+
+// One served merge_verify row; `members_reading` a merge_verifies.py::MembersReading value.
+export function mergeVerifyRow({
+  taskId = '1', timestamp = WIRE_AS_OF, runner = 'verify-a', passed = true, durationMs = 600000,
+  runnerReason = 'prefer_remote_free', baseRelation = 'main', chainItems = 1, deep = false,
+  members = ['1'], membersReading = 'recorded', chainId = null,
+} = {}) {
+  return {
+    task_id: taskId, timestamp, runner, passed, duration_ms: durationMs,
+    runner_reason: runnerReason, base_relation: baseRelation, chain_items: chainItems, deep,
+    members, members_reading: membersReading, chain_id: chainId,
+  };
+}
+
+// One served merge_verify_cancelled row.
+export function verifyCancelRow({
+  taskId = '1', timestamp = WIRE_AS_OF, cause = 'cascade', elapsedMs = 120000, fraction = 0.2,
+  host = 'verify-a',
+} = {}) {
+  return { task_id: taskId, timestamp, cause, elapsed_ms: elapsedMs, fraction, host };
+}
+
+// One served verdict_voided row.
+export function verdictVoidRow({
+  taskId = '1', timestamp = WIRE_AS_OF, itemCommit = 'c'.repeat(40), killerSite = 'head_failed',
+  verifyElapsedMs = null, chainId = null,
+} = {}) {
+  return {
+    task_id: taskId, timestamp, item_commit: itemCommit, killer_site: killerSite,
+    verify_elapsed_ms: verifyElapsedMs, chain_id: chainId,
+  };
+}
+
+// The served verifies value; each total defaults to its row count.
+export function recentVerifiesValue({
+  rows = [], total = rows.length, cancelled = [], cancelledTotal = cancelled.length,
+  voided = [], voidedTotal = voided.length,
+} = {}) {
+  return {
+    rows, total,
+    cancelled: { rows: cancelled, total: cancelledTotal },
+    voided: { rows: voided, total: voidedTotal },
   };
 }
 

@@ -432,6 +432,7 @@ def _read_model_constructors() -> frozenset[str]:
 
 _MERGE_LANE_QUALITY_READS = frozenset({
     'train_lifecycle_events', 'train_throughput_counts', 'chain_telemetry_in_window',
+    'merge_verify_activity_in_window',
 })
 """The shared/src/shared/runs_read/merge_lane.py constructors that read train_merged,
 merge_verify or merge_finalized. Its other constructors read only merge_attempt, which is
@@ -603,6 +604,12 @@ _QUALITY_GRANTS: tuple[AccessGrant, ...] = (
     ),
     AccessGrant('data/merge_queue.py', 'chains_in_window',
                 frozenset({'chain_telemetry_in_window'}), _MERGE_QUEUE_CHAINS),
+    AccessGrant(
+        'data/merge_queue.py', 'recent_verifies', frozenset({'merge_verify_activity_in_window'}),
+        "the Merge tab's Recent verifies list shows the window's newest merge verifies, "
+        'cancelled verifies and voided verdicts with their totals: merge-lane activity, a '
+        'merge-queue fact and not a per-landing quality fact (task 8547)',
+    ),
 )
 
 

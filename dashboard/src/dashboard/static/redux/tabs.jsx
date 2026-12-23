@@ -14,6 +14,9 @@ const { MemoryEvalsSection } = window.DF_MEMORY_EVALS;
 // Unguarded, as DF_MEMORY_EVALS is: index.html loads merge_chains.jsx BEFORE
 // this file (pinned by test_index_html.py::_MODULE_EDGES).
 const { VerifyingNowPanel } = window.DF_MERGE_CHAINS;
+// Unguarded likewise: index.html loads merge_verifies.jsx BEFORE this file (pinned
+// by test_index_html.py::_MODULE_EDGES); jsx_render_merge.test.mjs's assertRefusesToLoad checks the read stays unguarded.
+const { RecentVerifiesPanel } = window.DF_MERGE_VERIFIES;
 // Guarded, unlike the DF_* destructures above: those globals gate real
 // rendering, but orchEmptyLabel only supplies one cosmetic empty-state label.
 // A 404'd / mis-ordered orch_filter.js must not throw here and blank every tab
@@ -43,7 +46,7 @@ const {
   projectLandingRate, landingRateCaption, landingRateReading,
   projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
   singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
-  projectVerifyingNow, inFlightText, durationText,
+  projectVerifyingNow, inFlightText, durationText, projectVerifies,
 } = window.DF_MERGE_QUEUE;
 const { writeQueue, queueHint, graphitiNodes, mem0Memories, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
@@ -1041,6 +1044,8 @@ function MergeTab({ projectFilter }) {
                     </table>
                   </div>
                 </div>
+
+                <RecentVerifiesPanel verifies={projectVerifies(DF, pid)} echo={windowEcho(DF.__receipt, EP.mergeQueue)} />
 
                 {(d.train_events || []).length > 0 && (
                   <div className="col-span-12 panel">
