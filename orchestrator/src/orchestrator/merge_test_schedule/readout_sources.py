@@ -24,7 +24,19 @@ from shared.run_events import EventType
 from orchestrator.config import LOCAL_VERIFY_HOST_NAME
 from orchestrator.merge_test_schedule.model import ModelFit, require_aware
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable
-from orchestrator.merge_test_schedule.state import ScheduleStore, read_model_fits, schedule_db_path
+from orchestrator.merge_test_schedule.state import (
+    LeakRow,
+    MainMove,
+    ModeState,
+    ScheduleStore,
+    WouldLeakRow,
+    read_leaks,
+    read_mode_state,
+    read_model_fits,
+    read_newest_moves,
+    read_would_leaks,
+    schedule_db_path,
+)
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 
 
@@ -229,6 +241,40 @@ def schedule_blocks(rows: Sequence[EventRow]) -> tuple[ScheduleBlock, ...]:
     )
 
 
+@dataclass(frozen=True)
+class Landing:
+    """A landed request: its first merge_finalized row with state 'done' (the evidence file's M3 rule)."""
+
+    request_id: str
+    landed_at: datetime
+
+
+def landings(rows: Sequence[EventRow]) -> tuple[Landing, ...]:
+    """The distinct landed request ids of the merge_finalized *rows*, oldest landing first."""
+    first: dict[str, Landing] = {}
+    for row in rows:
+        request_id = row.data.get('request_id')
+        if row.data.get('state') != 'done' or not isinstance(request_id, str):
+            continue
+        if request_id not in first or row.timestamp < first[request_id].landed_at:
+            first[request_id] = Landing(request_id, row.timestamp)
+    return tuple(sorted(first.values(), key=lambda landing: (landing.landed_at, landing.request_id)))
+
+
+#: The most main_move rows one readout reads; a window holding more is a read error, never a shorter window.
+MOVE_CAP = 20_000
+
+
+def _window_moves(moves: Sequence[MainMove], window: ReadWindow, cap: int) -> tuple[MainMove, ...]:
+    """The window's moves oldest first, from *moves* newest first; refuses a capped read that ends inside it."""
+    if len(moves) >= cap and moves[-1].moved_at >= window.start:
+        raise ReadoutReadError(
+            f'main_move: the newest {cap} moves reach back only to {moves[-1].moved_at.isoformat()}, '
+            f'inside the window {window.text()}',
+        )
+    return tuple(move for move in reversed(moves) if window.holds(move.moved_at))
+
+
 def _checked(result: Any, what: str) -> Any:
     if isinstance(result, ScheduleUnavailable):
         raise ReadoutReadError(f'{what}: {result.reason.value}: {result.detail}')
@@ -243,11 +289,20 @@ class MarkEvidence:
     schedule: MergeTestScheduleConfig
     blocks: tuple[ScheduleBlock, ...]
     fits: Mapping[int, ModelFit]
+    landings: tuple[Landing, ...]
+    #: The would-leaks observed in the window, in write order.
+    would_leaks: tuple[WouldLeakRow, ...]
+    #: Would-leaks with no observed time (written before the column existed), which no window can place.
+    untimed_would_leaks: int
+    #: The window's main_move rows, oldest first.
+    moves: tuple[MainMove, ...]
 
 
 @dataclass(frozen=True)
 class ReadoutEvidence:
     marks: MarkEvidence
+    leaks: tuple[LeakRow, ...]
+    mode_state: ModeState
 
 
 async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
@@ -255,7 +310,21 @@ async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, win
     blocks = schedule_blocks(read_events(project_root, EventType.merge_verify, window))
     fit_ids = {block.fit_id for block in blocks if block.fit_id is not None}
     fits = _checked(await read_model_fits(store, fit_ids), 'model fits')
-    return MarkEvidence(window=window, schedule=schedule, blocks=blocks, fits=fits)
+    try:
+        rows = await read_would_leaks(store)
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        raise ReadoutReadError(f'{store.path}: would_leak: {exc!r}') from exc
+    moves = _checked(await read_newest_moves(store, MOVE_CAP), 'main moves')
+    return MarkEvidence(
+        window=window,
+        schedule=schedule,
+        blocks=blocks,
+        fits=fits,
+        landings=landings(read_events(project_root, EventType.merge_finalized, window)),
+        would_leaks=tuple(row for row in rows if row.observed_at is not None and window.holds(row.observed_at)),
+        untimed_would_leaks=sum(1 for row in rows if row.observed_at is None),
+        moves=_window_moves(moves, window, MOVE_CAP),
+    )
 
 
 def read_mark_evidence(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
@@ -265,7 +334,12 @@ def read_mark_evidence(project_root: Path, schedule: MergeTestScheduleConfig, wi
 
 async def _read_readout(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> ReadoutEvidence:
     marks = await _read_marks(project_root, schedule, window)
-    return ReadoutEvidence(marks=marks)
+    store = ScheduleStore(schedule_db_path(project_root))
+    return ReadoutEvidence(
+        marks=marks,
+        leaks=_checked(await read_leaks(store), 'leaks'),
+        mode_state=_checked(await read_mode_state(store), 'mode state'),
+    )
 
 
 def read_readout_evidence(

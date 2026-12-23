@@ -6,12 +6,16 @@ is judged from the value of the function that prints its section, so a mark and 
 """
 from __future__ import annotations
 
+import posixpath
+import statistics
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from orchestrator.merge_test_schedule.model import ModelFit
+from orchestrator.merge_test_schedule.model import Mode, ModelFit
+from orchestrator.merge_test_schedule.plan import is_bound_due, uncovered_moves
 from orchestrator.merge_test_schedule.readout_sources import (
     MarkEvidence,
     ReadoutEvidence,
@@ -21,6 +25,7 @@ from orchestrator.merge_test_schedule.readout_sources import (
     read_mark_evidence,
     read_readout_evidence,
 )
+from orchestrator.merge_test_schedule.state import LeakRow, MainMove, WouldLeakRow
 
 __all__ = [
     'PASS_MARKS',
@@ -60,6 +65,10 @@ class PassMarks:
 
 
 PASS_MARKS = PassMarks()
+
+
+#: What a measure prints when nothing it reads has been written; the script prints it for a section too.
+NO_PRODUCER = 'no producer has written here'
 
 
 def _share(part: float, whole: float) -> float | None:
@@ -249,12 +258,327 @@ def remote_digests(evidence: MarkEvidence) -> Section:
     return Section('remote_digests', title, rule, lines, value)
 
 
+def _log_planned(evidence: MarkEvidence) -> tuple[ScheduleBlock, ...]:
+    """The window's planned log-mode dispatches, oldest first: the dispatches record-only measures."""
+    return tuple(
+        sorted((block for block in _planned(evidence) if block.mode == Mode.LOG.value), key=lambda b: b.timestamp)
+    )
+
+
+@dataclass(frozen=True)
+class Catches:
+    """The window's would-leaks counted as catches: the rows with joined_to null (PRD §6.5)."""
+
+    rows: tuple[WouldLeakRow, ...]
+    joined: int
+    untimed: int
+
+    @property
+    def settled(self) -> tuple[WouldLeakRow, ...]:
+        return tuple(row for row in self.rows if row.settled)
+
+
+def catches(evidence: MarkEvidence) -> Catches:
+    """The one count of catches that section 2, section 4, the stop measure and mark 1 all read."""
+    return Catches(
+        rows=tuple(row for row in evidence.would_leaks if row.joined_to is None),
+        joined=sum(1 for row in evidence.would_leaks if row.joined_to is not None),
+        untimed=evidence.untimed_would_leaks,
+    )
+
+
+@dataclass(frozen=True)
+class Delay:
+    """How long a would-leak's file would have stayed out: None until the dispatch that runs it has come."""
+
+    verifies: int | None
+    hours: float | None
+    #: The dispatches after the red so far, which a delay not yet reached is at least.
+    verifies_so_far: int
+
+
+def _bound_moment(row: WouldLeakRow, moves: Sequence[MainMove], bound: int) -> datetime | None:
+    """When the moves since the red first make the file bound due, counting its uncovered moves from zero."""
+    assert row.observed_at is not None
+    keys: list[str | None] = []
+    for move in moves:
+        if move.moved_at <= row.observed_at:
+            continue
+        keys.append(move.run_key)
+        if is_bound_due(uncovered_moves(0, keys, 0, 0), bound):
+            return move.moved_at
+    return None
+
+
+def delay(row: WouldLeakRow, log_planned: Sequence[ScheduleBlock], moves: Sequence[MainMove], bound: int) -> Delay:
+    """The delay of *row*: up to the earlier of its rotation turn and the dispatch after the move that made it
+    bound due. Counting the bound from zero at the red makes the second an upper bound."""
+    assert row.observed_at is not None
+    after = [block for block in log_planned if block.timestamp > row.observed_at and block.run_key != row.run_key]
+    heat = row.heat_from_cursor
+    turn = next(
+        (n for n, block in enumerate(after) if heat is not None and block.cursor is not None and block.cursor >= heat),
+        None,
+    )
+    moment = _bound_moment(row, moves, bound)
+    due = None if moment is None else next((n for n, block in enumerate(after) if block.timestamp > moment), None)
+    ends = [n for n in (turn, due) if n is not None]
+    if not ends:
+        return Delay(verifies=None, hours=None, verifies_so_far=len(after))
+    end = min(ends)
+    hours = (after[end].timestamp - row.observed_at).total_seconds() / 3600
+    return Delay(verifies=end + 1, hours=hours, verifies_so_far=len(after))
+
+
+def _per_100(count: int, landings: int) -> float | None:
+    return None if landings == 0 else 100 * count / landings
+
+
+def would_leaks(evidence: MarkEvidence, marks: PassMarks = PASS_MARKS) -> Section:
+    """Section 2: would-leaks counted as catches per 100 landings, by directory, with their delays."""
+    window = evidence.window.text()
+    rule = (
+        f'would-leak rows observed in {window}, counted as catches when joined_to is null (a joined row is the '
+        'same red again); landings L are the distinct request ids of merge_finalized rows with state done; '
+        'the mark is judged on all catches, settled or not'
+    )
+    title = '2. Would-leaks per 100 landings'
+    log_planned = _log_planned(evidence)
+    if not log_planned:
+        return Section('would_leaks', title, rule, None, None)
+    counted = catches(evidence)
+    settled = counted.settled
+    landed = len(evidence.landings)
+    per_100 = _per_100(len(counted.rows), landed)
+    directories: dict[str, dict[str, int]] = {}
+    for row in counted.rows:
+        entry = directories.setdefault(posixpath.dirname(row.file), {'all': 0, 'settled': 0})
+        entry['all'] += 1
+        entry['settled'] += int(row.settled)
+    bound = evidence.schedule.bound_main_moves
+    delays = [(row, delay(row, log_planned, evidence.moves, bound)) for row in counted.rows]
+    reached = [entry.verifies for _row, entry in delays if entry.verifies is not None]
+    met = per_100 is not None and per_100 <= marks.would_leaks_per_100_landings
+    mark_text = f'at most {marks.would_leaks_per_100_landings:g} per 100 landings'
+    value = {
+        'landings': landed,
+        'catches': len(counted.rows),
+        'catches_settled': len(settled),
+        'joined': counted.joined,
+        'untimed': counted.untimed,
+        'per_100_landings': per_100,
+        'settled_per_100_landings': _per_100(len(settled), landed),
+        'by_directory': dict(sorted(directories.items())),
+        'delays': [
+            {'run_key': row.run_key, 'file': row.file, 'verifies': entry.verifies, 'hours': entry.hours}
+            for row, entry in delays
+        ],
+        'delay_median_verifies': statistics.median(reached) if reached else None,
+        'delay_max_verifies': max(reached) if reached else None,
+        'pass_mark': mark_text,
+        'met': met,
+    }
+    lines = [
+        f'landings L: {landed}',
+        f'catches: {len(counted.rows)} all, {len(settled)} settled; joined to an earlier red, not counted: '
+        f'{counted.joined}; with no observed time, not placed: {counted.untimed}',
+        f'per 100 landings: {_fmt(per_100)} all, {_fmt(value["settled_per_100_landings"])} settled',
+        *(f'  {directory}: {entry["all"]} all, {entry["settled"]} settled' for directory, entry in value['by_directory'].items()),
+        'delay: verifies and hours from the red to its rotation turn or to the dispatch after the move that made '
+        'it bound due, whichever is earlier; the bound is counted from zero at the red, an upper bound',
+        *(
+            f'  {row.run_key} {row.file}: '
+            + ('not reached' if entry.verifies is None else f'{entry.verifies} verifies, {entry.hours:.2f} hours')
+            for row, entry in delays
+        ),
+        f'delay median {value["delay_median_verifies"]}, max {value["delay_max_verifies"]} verifies',
+        f'pass mark: {mark_text}: {_met(met)}',
+    ]
+    return Section('would_leaks', title, rule, tuple(lines), value)
+
+
+def _move_times(moves: Sequence[MainMove]) -> dict[int, datetime]:
+    return {move.seq: move.moved_at for move in moves}
+
+
+def _schedule_leaks(leaks: Sequence[LeakRow]) -> tuple[LeakRow, ...]:
+    return tuple(leak for leak in leaks if leak.leak_class == 'SCHEDULE')
+
+
+def schedule_leaks(evidence: ReadoutEvidence) -> Section:
+    """Section 2b: phase C's SCHEDULE leaks per 100 landings, placed in the window by their move."""
+    marks = evidence.marks
+    window = marks.window.text()
+    rule = (
+        f'leak rows of class SCHEDULE whose move (move_seq) is a main_move in {window}, per 100 landings; '
+        'a leak whose move is not in the window is counted apart'
+    )
+    title = '2b. SCHEDULE leaks per 100 landings'
+    if not evidence.leaks:
+        return Section('schedule_leaks', title, rule, None, None)
+    times = _move_times(marks.moves)
+    leaks = _schedule_leaks(evidence.leaks)
+    placed = [leak for leak in leaks if leak.move_seq in times]
+    landed = len(marks.landings)
+    value = {
+        'landings': landed,
+        'leaks': len(placed),
+        'per_100_landings': _per_100(len(placed), landed),
+        'not_in_window': len(leaks) - len(placed),
+    }
+    lines = (
+        f'SCHEDULE leaks: {len(placed)} over {landed} landings, {_fmt(value["per_100_landings"])} per 100',
+        f'SCHEDULE leaks whose move is not in the window: {value["not_in_window"]}',
+    )
+    return Section('schedule_leaks', title, rule, lines, value)
+
+
+def helper_and_root_leaks(evidence: MarkEvidence) -> Section:
+    """Section 3: catches on trees that changed a helper (by module) or a root input."""
+    window = evidence.window.text()
+    rule = (
+        f'catches observed in {window} (section 2), each joined by run_key to its dispatch\'s block; '
+        'a catch whose block is not among the window\'s rows is counted apart'
+    )
+    title = '3. Would-leaks on trees that changed a helper or a root input'
+    if not _log_planned(evidence):
+        return Section('helper_root_leaks', title, rule, None, None)
+    blocks = {block.run_key: block for block in dispatches(evidence.blocks)}
+    counted = catches(evidence).rows
+    helper: Counter[str] = Counter()
+    root = 0
+    missing = 0
+    for row in counted:
+        block = blocks.get(row.run_key)
+        if block is None:
+            missing += 1
+            continue
+        helper.update(block.helper_changed)
+        root += int(block.root_input_changed)
+    value = {
+        'catches': len(counted), 'helper_changed': dict(sorted(helper.items())), 'root_input_changed': root,
+        'block_missing': missing,
+    }
+    lines = (
+        f'catches: {len(counted)}; on a tree that changed a root input: {root}; block not found: {missing}',
+        *(f'  helper changed in {module}: {count}' for module, count in value['helper_changed'].items()),
+    )
+    return Section('helper_root_leaks', title, rule, lines, value)
+
+
+def net_value(evidence: MarkEvidence) -> Section:
+    """Section 4: test-seconds saved less the configured price of each catch."""
+    window = evidence.window.text()
+    config = evidence.schedule
+    f_price, g_price = config.leak_price_full_runs, config.delay_price_full_runs_per_request
+    formula = 'sum over dispatches of (U - run seconds) - sum over catches of (F*U + g*U*d(d-1)/2)'
+    rule = (
+        f'planned log dispatches in {window} with a stored fit, and the catches of section 2; {formula}, '
+        f'F={f_price:g} and g={g_price:g} from the config, U the catch\'s dispatch fit\'s full run, d its delay '
+        'in verifies'
+    )
+    title = '4. Net value at the configured prices'
+    log_planned = _log_planned(evidence)
+    if not log_planned:
+        return Section('net_value', title, rule, None, None)
+    shares, _missing = dispatch_shares(log_planned, evidence.fits)
+    saved = sum(share.full_run_seconds - share.run_seconds for share in shares)
+    blocks = {block.run_key: block for block in dispatches(evidence.blocks)}
+    cost = 0.0
+    apart = 0
+    lower = 0
+    for row in catches(evidence).rows:
+        block = blocks.get(row.run_key)
+        fit = None if block is None or block.fit_id is None else evidence.fits.get(block.fit_id)
+        if fit is None:
+            apart += 1
+            continue
+        entry = delay(row, log_planned, evidence.moves, config.bound_main_moves)
+        d = entry.verifies
+        if d is None:
+            lower += 1
+            d = entry.verifies_so_far
+        u = fit.full_run_seconds
+        cost += f_price * u + g_price * u * d * (d - 1) / 2
+    net = saved - cost
+    mean_u = sum(share.full_run_seconds for share in shares) / len(shares) if shares else None
+    value = {
+        'saved_seconds': saved,
+        'cost_seconds': cost,
+        'net_seconds': net,
+        'net_full_runs': None if mean_u is None else net / mean_u,
+        'leak_price_full_runs': f_price,
+        'delay_price_full_runs_per_request': g_price,
+        'priced_apart': apart,
+        'priced_at_a_lower_bound': lower,
+    }
+    lines = (
+        f'net value = {formula}',
+        f'  = {saved:.1f} - {cost:.1f} = {net:.1f} test-seconds, '
+        + ('n/a full runs' if mean_u is None else f'{net / mean_u:.3f} full runs at the mean U {mean_u:.1f}'),
+        f'catches whose dispatch or fit is not found, left out of the cost: {apart}',
+        f'catches not yet reached, priced at their delay so far (a lower bound): {lower}',
+    )
+    return Section('net_value', title, rule, lines, value)
+
+
+def stop_rule(evidence: ReadoutEvidence) -> Section:
+    """The stop rule (§6.9): its trip state, and both measures over the trailing window of landings."""
+    marks = evidence.marks
+    n = marks.schedule.stop.window_landings
+    rule = (
+        f'mode_state as stored; the trailing window is the newest {n} landings in {marks.window.text()}; '
+        'settled catches (section 2) and SCHEDULE leaks (section 2b) observed since the oldest of them'
+    )
+    title = 'Stop rule'
+    state = evidence.mode_state
+    trailing = marks.landings[-n:]
+    since = trailing[0].landed_at if trailing else None
+    settled = None if since is None else sum(
+        1 for row in catches(marks).settled if row.observed_at is not None and row.observed_at >= since
+    )
+    times = _move_times(marks.moves)
+    leaks = None if not evidence.leaks or since is None else sum(
+        1 for leak in _schedule_leaks(evidence.leaks) if leak.move_seq in times and times[leak.move_seq] >= since
+    )
+    value = {
+        'tripped': state.tripped,
+        'tripped_at': None if state.tripped_at is None else state.tripped_at.isoformat(),
+        'trip_reason': state.trip_reason,
+        'rearmed_at': None if state.rearmed_at is None else state.rearmed_at.isoformat(),
+        'window_landings': n,
+        'trailing_landings': len(trailing),
+        'trailing_since': None if since is None else since.isoformat(),
+        'settled_catches': settled,
+        'schedule_leaks': leaks,
+    }
+    if state.tripped_at is None:
+        trip = 'not tripped'
+    else:
+        trip = f'tripped at {value["tripped_at"]}: {state.trip_reason}'
+        if state.rearmed_at is not None:
+            trip += f'; re-armed at {value["rearmed_at"]}'
+    lines = (
+        trip,
+        f'trailing window: {len(trailing)} of {n} landings'
+        + ('' if since is None else f', since {value["trailing_since"]}'),
+        f'settled catches there: {"no landings in the window" if settled is None else settled}',
+        f'SCHEDULE leaks there: {NO_PRODUCER if leaks is None else leaks}',
+    )
+    return Section('stop_rule', title, rule, lines, value)
+
+
 def readout_sections(evidence: ReadoutEvidence) -> tuple[Section, ...]:
     """Every section, in the readout's order."""
     marks = evidence.marks
     return (
         share_of_test_seconds(marks),
+        would_leaks(marks),
+        schedule_leaks(evidence),
+        helper_and_root_leaks(marks),
+        net_value(marks),
         price_of_the_bound(marks),
         unavailable_plans(marks),
         remote_digests(marks),
+        stop_rule(evidence),
     )
