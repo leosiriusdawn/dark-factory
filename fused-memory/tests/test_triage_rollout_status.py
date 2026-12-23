@@ -21,10 +21,13 @@ from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_audit_ledger import AuditLedger, RunOutcome, ledger_path
 from fused_memory.maintenance.triage_rollout_status import (
     STATUS_VERSION,
+    UNVERSIONED_WITNESSES,
+    RendererVerdict,
     Severity,
     WatchFinding,
     audit_due,
     read_status,
+    renderer_verdict_of,
     watch_findings,
 )
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
@@ -301,6 +304,35 @@ class TestStopsFaultsAndRenderers:
         later = T0 + timedelta(seconds=CONFIG.renderer_witness_expiry_seconds + 1)
         await rig.control.beat(Pulse.WORKER, at=later, detail={'ticks': 3})
         assert WatchFinding.RENDERER_BLOCKED in _findings(await rig.status(later))
+
+
+class TestRendererVerdictOf:
+    """The one fused-memory home of the version judgement: the watchdog reports raw witnesses, never verdicts."""
+
+    @pytest.mark.parametrize(('witness', 'required', 'verdict'), [
+        (1, 1, RendererVerdict.CURRENT),
+        (2, 1, RendererVerdict.CURRENT),
+        (2, 2, RendererVerdict.CURRENT),
+        (0, 1, RendererVerdict.OUTDATED),
+        (1, 2, RendererVerdict.OUTDATED),
+    ])
+    def test_a_version_at_or_above_the_required_one_is_current_and_below_it_outdated(self, witness, required, verdict):
+        assert renderer_verdict_of(witness, required) is verdict
+
+    @pytest.mark.parametrize('witness', [RendererVerdict.ABSENT, RendererVerdict.UNREFRESHED, RendererVerdict.MALFORMED])
+    @pytest.mark.parametrize('required', [1, 2, 99])
+    def test_an_unversioned_witness_passes_through_at_any_required_version(self, witness, required):
+        assert renderer_verdict_of(witness, required) is witness
+
+    def test_the_unversioned_witnesses_are_absent_unrefreshed_and_malformed(self):
+        assert frozenset({
+            RendererVerdict.ABSENT, RendererVerdict.UNREFRESHED, RendererVerdict.MALFORMED,
+        }) == UNVERSIONED_WITNESSES
+
+    @pytest.mark.parametrize('judged', [RendererVerdict.CURRENT, RendererVerdict.OUTDATED])
+    def test_a_judged_verdict_is_not_a_witness(self, judged):
+        with pytest.raises(ValueError):
+            renderer_verdict_of(judged, 1)
 
 
 class TestUnavailability:

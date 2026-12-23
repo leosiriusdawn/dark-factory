@@ -21,9 +21,13 @@ import types
 
 import _triage_watchdog as triage
 import pytest
-from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
+from fused_memory.maintenance.triage_rollout_status import (
+    UNVERSIONED_WITNESSES,
+    renderer_verdict_of,
+)
 from fused_memory.maintenance.triage_rollout_status import RendererVerdict as StatusRendererVerdict
+from orchestrator.agents.related_notes import RELATED_NOTES_KEY
 from orchestrator.fleet_heartbeat import RendererWitnessVerdict
 from orchestrator.fleet_heartbeat import renderer_verdict as producer_verdict
 
@@ -191,26 +195,37 @@ PAYLOADS = {
 }
 
 
+def _as_watch_parses_it(witness: int | triage.UnversionedWitness) -> int | StatusRendererVerdict:
+    """*witness* as it crosses the argv boundary into ``watch``: a version, or an unversioned witness by value."""
+    return witness if isinstance(witness, int) else StatusRendererVerdict(witness.value)
+
+
+@pytest.mark.parametrize("required_version", [1, 2])
 @pytest.mark.parametrize("name", sorted(PAYLOADS))
-def test_the_stdlib_mirror_agrees_with_the_producers_rule(name):
-    kwargs = {"renderer": "related_notes", "required_version": 1, "refreshed_after": AFTER}
+def test_the_watchdogs_witness_judged_by_fused_memory_is_the_producers_verdict(name, required_version):
+    """The watchdog's witness rule composed with fused-memory's judgement is the producer's rule, at any version."""
+    witness = triage.renderer_witness(PAYLOADS[name], renderer="related_notes", refreshed_after=AFTER)
 
-    mirrored = triage.renderer_verdict(PAYLOADS[name], **kwargs)
-    produced = producer_verdict(PAYLOADS[name], **kwargs)
+    judged = renderer_verdict_of(_as_watch_parses_it(witness), required_version)
+    produced = producer_verdict(
+        PAYLOADS[name], renderer="related_notes", required_version=required_version, refreshed_after=AFTER,
+    )
 
-    assert mirrored.value == produced.value
-
-
-def test_the_three_verdict_vocabularies_are_one():
-    """The producer's enum, this mirror's and the one ``watch`` parses at its boundary name the same verdicts."""
-    mirror = {verdict.value for verdict in triage.RendererVerdict}
-    assert mirror == {verdict.value for verdict in RendererWitnessVerdict}
-    assert mirror == {verdict.value for verdict in StatusRendererVerdict}
+    assert judged.value == produced.value
 
 
-def test_the_required_renderer_is_the_audits_deployed_version():
-    assert triage.RELATED_NOTES_RENDERER == "related_notes"
-    assert TriageAuditConfig().renderer_version == triage.REQUIRED_RENDERER_VERSION
+def test_the_verdict_vocabularies_are_one():
+    """The watchdog's unversioned outcomes are fused-memory's, and fused-memory's verdicts are the producer's."""
+    assert {witness.value for witness in triage.UnversionedWitness} == {
+        verdict.value for verdict in UNVERSIONED_WITNESSES
+    }
+    assert {verdict.value for verdict in StatusRendererVerdict} == {
+        verdict.value for verdict in RendererWitnessVerdict
+    }
+
+
+def test_the_witnessed_renderer_is_the_related_notes_renderer():
+    assert triage.RELATED_NOTES_RENDERER == RELATED_NOTES_KEY
 
 
 def test_each_fleet_heartbeat_becomes_one_renderer_argument(monkeypatch, tmp_path, _isolated):
@@ -230,7 +245,7 @@ def test_each_fleet_heartbeat_becomes_one_renderer_argument(monkeypatch, tmp_pat
     assert argv[:2] == [str(repo / triage.TRIAGE_LAUNCHER_RELPATH), "watch"]
     pairs = [argv[index + 1] for index, part in enumerate(argv) if part == "--renderer"]
     assert sorted(pairs) == [
-        "orchestrator-a.service=current",
+        "orchestrator-a.service=1",
         "orchestrator-b.service=absent",
         "orchestrator-c.service=malformed",
         "orchestrator-d.service=unrefreshed",
@@ -539,14 +554,14 @@ def test_audit_execs_the_audit_run(tmp_path):
 
 
 def test_watch_execs_the_rollout_watch_with_its_arguments(tmp_path):
-    result, call = _launch(tmp_path, "watch", "--renderer", "orchestrator-a.service=current", CONFIG_PATH="/etc/fm.yaml")
+    result, call = _launch(tmp_path, "watch", "--renderer", "orchestrator-a.service=1", CONFIG_PATH="/etc/fm.yaml")
 
     assert result.returncode == 0, result.stderr
     fm = tmp_path / "checkout" / "fused-memory"
     assert call == {
         "argv": [
             "run", "--no-sync", "--project", str(fm), "python", str(fm / "scripts" / "triage_rollout.py"),
-            "watch", "--renderer", "orchestrator-a.service=current",
+            "watch", "--renderer", "orchestrator-a.service=1",
         ],
         "config_path": "/etc/fm.yaml",
     }

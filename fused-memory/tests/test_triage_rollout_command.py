@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -74,13 +74,16 @@ class Workspace:
         self.now = T0
         self.write_config()
 
-    def write_config(self, **triage_rollout: Any) -> None:
-        self.config_path.write_text(yaml.safe_dump({
+    def write_config(self, triage_audit: Mapping[str, Any] | None = None, **triage_rollout: Any) -> None:
+        written: dict[str, Any] = {
             'reconciliation': {'data_dir': str(self.data_dir)},
             'write_triage': {'enabled': True},
             'link_heal': {'projects': [PROJECT]},
             'triage_rollout': {'operator_project_root': str(self.root), **triage_rollout},
-        }))
+        }
+        if triage_audit is not None:
+            written['triage_audit'] = dict(triage_audit)
+        self.config_path.write_text(yaml.safe_dump(written))
 
     def main(self, *args: str, capsys) -> tuple[int, Any]:
         factory = partial(cli.open_deps, clock=lambda: self.now)
@@ -413,7 +416,7 @@ class TestWatch:
         ws.write_config(release_id=RELEASE)
 
         code, record = ws.main(
-            'watch', '--renderer', 'orchestrator@a.service=current', '--renderer', 'reify=outdated', capsys=capsys,
+            'watch', '--renderer', 'orchestrator@a.service=1', '--renderer', 'reify=absent', capsys=capsys,
         )
 
         assert code == EXIT_OK, record
@@ -427,15 +430,27 @@ class TestWatch:
 
         beat, first_seen = ws.read(after)
         assert beat is not None and beat.at == T0
-        assert dict(beat.detail['units']) == {'orchestrator@a.service': 'current', 'reify': 'outdated'}
+        assert dict(beat.detail['units']) == {'orchestrator@a.service': 'current', 'reify': 'absent'}
         assert first_seen == T0
 
         ws.now = T0 + timedelta(hours=1)
         ws.main('watch', capsys=capsys)
         assert ws.read(after)[1] == T0, 'the first sighting never slides'
 
-    @pytest.mark.parametrize('renderer', ['reify=bogus', 'reify', '=current'])
-    def test_an_unparseable_renderer_verdict_is_refused_at_the_boundary(self, ws, capsys, renderer):
+    def test_the_verdict_is_judged_against_the_configured_renderer_version(self, ws, capsys):
+        ws.write_config(triage_audit={'renderer_version': 2})
+
+        code, record = ws.main('watch', '--renderer', 'a=1', '--renderer', 'b=2', capsys=capsys)
+
+        assert code == EXIT_OK, record
+        assert record['required_renderer_version'] == 2
+        beat = ws.read(lambda _store, control: control.beats())[Pulse.RENDERERS]
+        assert dict(beat.detail['units']) == {'a': 'outdated', 'b': 'current'}
+
+    @pytest.mark.parametrize('renderer', [
+        'reify=bogus', 'reify', '=current', 'reify=current', 'reify=outdated', 'reify=-1', 'reify=1.5',
+    ])
+    def test_an_unparseable_or_judged_renderer_witness_is_refused_at_the_boundary(self, ws, capsys, renderer):
         with pytest.raises(SystemExit) as exited:
             ws.main('watch', '--renderer', renderer, capsys=capsys)
 
@@ -466,7 +481,7 @@ class TestWatch:
         state = ws.arm(to=Phase.CANARY)
         ws.now = T0 + timedelta(hours=2)
 
-        code, record = ws.main('watch', '--renderer', 'reify=outdated', capsys=capsys)
+        code, record = ws.main('watch', '--renderer', 'reify=0', capsys=capsys)
 
         assert code == EXIT_OK, record
         assert 'worker_stale' in _findings(record)
