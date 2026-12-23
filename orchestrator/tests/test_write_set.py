@@ -29,7 +29,14 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from _codex_login_fixture import (
+    write_api_key_login,
+    write_chatgpt_login,
+    write_codex_home,
+    write_symlinked_chatgpt_login,
+)
 from _write_set_helpers import make_write_set
+from shared.backends import Backend
 from shared.project_layout import (
     agent_transcripts_dir,
     escalation_queue_dir,
@@ -846,3 +853,262 @@ class TestDocsMainGrant:
         self._ws(worktree, tmp_home, _DOCS_ONLY)
         assert not (docs_root / 'docs' / 'prds' / 'new.md').exists()
         assert not (tmp_home / '.cache' / 'uv').exists()
+
+
+# ---------------------------------------------------------------------------
+# task 7003: the codex home rows, derived only for Backend.CODEX
+# (plans/os-sandbox-codex-home-writer-audit.md)
+# ---------------------------------------------------------------------------
+
+
+_AUDIT_DOC = 'plans/os-sandbox-codex-home-writer-audit.md'
+
+
+@pytest.fixture
+def codex_layout(tmp_home: Path) -> Path:
+    """A codex home in the symlinked ChatGPT layout, with an installation_id."""
+    root = tmp_home / '.codex'
+    return write_codex_home(root)
+
+
+def _codex_ws(worktree: Path, home: Path) -> WriteSet:
+    return compute_write_set(worktree, task_id='2904', home=home, backend=Backend.CODEX)
+
+
+def _tree(root: Path) -> set[Path]:
+    return set(root.rglob('*'))
+
+
+class TestCodexHomeGrants:
+    def test_the_default_backend_derives_no_codex_rows(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        assert compute_write_set(worktree, task_id='2904', home=tmp_home).codex_home is None
+
+    @pytest.mark.parametrize('backend', [b for b in Backend if b is not Backend.CODEX])
+    def test_a_non_codex_backend_derives_no_codex_rows(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path, backend: Backend,
+    ):
+        default = compute_write_set(worktree, task_id='2904', home=tmp_home)
+
+        ws = compute_write_set(worktree, task_id='2904', home=tmp_home, backend=backend)
+
+        assert ws.codex_home is None
+        assert ws.writable_paths() == default.writable_paths()
+        assert ws.digest() == default.digest()
+
+    def test_the_codex_backend_derives_each_row_under_the_codex_home(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        grants = _codex_ws(worktree, tmp_home).codex_home
+
+        root = (tmp_home / '.codex').resolve()
+        assert grants is not None
+        assert grants.root == root
+        assert grants.sessions == root / 'sessions'
+        assert grants.tmp == root / 'tmp'
+        assert grants.thread_writer_locks == root / 'thread-writer-locks'
+        assert grants.shell_snapshots == root / 'shell_snapshots'
+        assert grants.installation_id == root / 'installation_id'
+        assert grants.auth is not None
+        assert grants.auth.credential_dir == root / 'auth'
+        assert grants.auth.lock == root / 'auth.lock'
+
+    def test_the_codex_rows_follow_the_markup_journal_and_precede_tmp(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        ws = _codex_ws(worktree, tmp_home)
+        grants = ws.codex_home
+        assert grants is not None and grants.auth is not None
+
+        paths = ws.writable_paths()
+
+        start = paths.index(ws.markup_guard_journal) + 1
+        assert paths[start:start + 8] == [
+            grants.sessions,
+            grants.tmp,
+            grants.thread_writer_locks,
+            grants.shell_snapshots,
+            grants.installation_id,
+            grants.auth.credential_dir,
+            grants.auth.lock,
+            ws.tmp,
+        ]
+
+    def test_no_grant_covers_the_codex_home_root_or_any_unlisted_path_under_it(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        root = (tmp_home / '.codex').resolve()
+
+        under_root = [p for p in _codex_ws(worktree, tmp_home).writable_paths() if p.is_relative_to(root)]
+
+        assert root not in under_root
+        assert sorted(under_root) == sorted(root / name for name in (
+            'sessions', 'tmp', 'thread-writer-locks', 'shell_snapshots', 'installation_id',
+            'auth', 'auth.lock',
+        ))
+
+    def test_no_auth_json_derives_no_auth_rows(self, worktree: Path, tmp_home: Path):
+        root = tmp_home / '.codex'
+        root.mkdir()
+
+        ws = _codex_ws(worktree, tmp_home)
+
+        assert ws.codex_home is not None
+        assert ws.codex_home.auth is None
+        paths = ws.writable_paths()
+        assert root.resolve() / 'auth.lock' not in paths
+        assert root.resolve() / 'auth' not in paths
+
+    def test_a_regular_file_chatgpt_login_refuses_the_dispatch(
+        self, worktree: Path, tmp_home: Path,
+    ):
+        auth_json = write_chatgpt_login(tmp_home / '.codex')
+
+        with pytest.raises(ValueError) as refused:
+            _codex_ws(worktree, tmp_home)
+
+        assert str(auth_json.resolve()) in str(refused.value)
+        assert _AUDIT_DOC in str(refused.value)
+
+    def test_a_regular_file_api_key_login_derives_no_auth_rows(
+        self, worktree: Path, tmp_home: Path,
+    ):
+        write_api_key_login(tmp_home / '.codex', 'sk-fake')
+
+        grants = _codex_ws(worktree, tmp_home).codex_home
+
+        assert grants is not None
+        assert grants.auth is None
+
+    def test_a_chatgpt_login_linked_to_a_file_in_the_codex_home_root_refuses(
+        self, worktree: Path, tmp_home: Path,
+    ):
+        root = tmp_home / '.codex'
+        real = write_chatgpt_login(root / 'staging').rename(root / 'real.json')
+        (root / 'auth.json').symlink_to(real)
+
+        with pytest.raises(ValueError, match='os-sandbox-codex-home-writer-audit'):
+            _codex_ws(worktree, tmp_home)
+
+    @pytest.mark.parametrize('subdir', ['skills', 'rules', 'plugins/x', 'auth/nested'])
+    def test_a_chatgpt_login_linked_into_any_subdir_but_auth_refuses(
+        self, worktree: Path, tmp_home: Path, subdir: str,
+    ):
+        root = tmp_home / '.codex'
+        real = write_chatgpt_login(root / subdir)
+        (root / 'auth.json').symlink_to(real)
+
+        with pytest.raises(ValueError, match='os-sandbox-codex-home-writer-audit'):
+            _codex_ws(worktree, tmp_home)
+
+    def test_a_chatgpt_login_linked_outside_the_codex_home_refuses(
+        self, worktree: Path, tmp_home: Path,
+    ):
+        root = tmp_home / '.codex'
+        root.mkdir()
+        elsewhere = write_chatgpt_login(tmp_home / 'elsewhere')
+        (root / 'auth.json').symlink_to(elsewhere)
+
+        with pytest.raises(ValueError, match='os-sandbox-codex-home-writer-audit'):
+            _codex_ws(worktree, tmp_home)
+
+    def test_an_uninjected_home_roots_the_codex_rows_at_codex_home(
+        self, worktree: Path, tmp_path: Path, monkeypatch,
+    ):
+        configured = tmp_path / 'configured-codex'
+        write_symlinked_chatgpt_login(configured)
+        monkeypatch.setenv('CODEX_HOME', str(configured))
+
+        grants = compute_write_set(worktree, task_id='2904', backend=Backend.CODEX).codex_home
+
+        assert grants is not None
+        assert grants.root == configured.resolve()
+
+    def test_the_codex_derivation_creates_nothing(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        before = _tree(tmp_home)
+
+        _codex_ws(worktree, tmp_home)
+
+        assert _tree(tmp_home) == before
+
+    def test_a_row_outside_the_codex_home_cannot_be_constructed(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        grants = _codex_ws(worktree, tmp_home).codex_home
+        assert grants is not None
+        outside = tmp_home / 'outside'
+
+        with pytest.raises(ValueError) as refused:
+            dataclasses.replace(grants, sessions=outside)
+
+        assert str(outside) in str(refused.value)
+        assert str(grants.root) in str(refused.value)
+
+
+class TestEnsureCodexHome:
+    """ensure_sandbox_dirs pre-creates the codex rows outside the sandbox, fail-loud."""
+
+    def test_creates_the_codex_dir_rows_and_an_empty_auth_lock(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        ws = _codex_ws(worktree, tmp_home)
+
+        assert ensure_sandbox_dirs(ws) == []
+
+        for name in ('sessions', 'tmp', 'thread-writer-locks', 'shell_snapshots'):
+            assert (codex_layout / name).is_dir()
+        assert (codex_layout / 'auth.lock').read_bytes() == b''
+
+    def test_is_idempotent(self, worktree: Path, tmp_home: Path, codex_layout: Path):
+        ws = _codex_ws(worktree, tmp_home)
+        ensure_sandbox_dirs(ws)
+
+        assert ensure_sandbox_dirs(ws) == []
+
+    def test_keeps_an_existing_auth_lock(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        (codex_layout / 'auth.lock').write_text('held\n')
+
+        ensure_sandbox_dirs(_codex_ws(worktree, tmp_home))
+
+        assert (codex_layout / 'auth.lock').read_text() == 'held\n'
+
+    def test_never_creates_installation_id(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        (codex_layout / 'installation_id').unlink()
+
+        ensure_sandbox_dirs(_codex_ws(worktree, tmp_home))
+
+        assert not (codex_layout / 'installation_id').exists()
+
+    def test_no_auth_json_creates_no_auth_lock(self, worktree: Path, tmp_home: Path):
+        root = tmp_home / '.codex'
+        root.mkdir()
+
+        ensure_sandbox_dirs(_codex_ws(worktree, tmp_home))
+
+        assert not (root / 'auth.lock').exists()
+        assert (root / 'thread-writer-locks').is_dir()
+
+    def test_a_codex_row_that_cannot_be_created_raises(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        (codex_layout / 'sessions').write_text('i am a regular file, not a directory\n')
+        ws = _codex_ws(worktree, tmp_home)
+
+        with pytest.raises(OSError):
+            ensure_sandbox_dirs(ws)
+
+    def test_a_claude_shaped_write_set_touches_no_codex_path(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        before = _tree(codex_layout)
+
+        assert ensure_sandbox_dirs(compute_write_set(worktree, task_id='2904', home=tmp_home)) == []
+
+        assert _tree(codex_layout) == before
