@@ -86,6 +86,12 @@ async def test_the_known_red_block_is_the_worker_books_and_empty_and_off(harness
     known_red = harness.get_merge_halt_status()['known_red']
 
     assert (known_red['mode'], known_red['ok'], known_red['storm'], known_red['entries']) == ('off', True, False, [])
+    # The cap is MAX_RUNNING_CONTROLS, pinned in test_known_red_arm.py: this file imports no merge_lane module.
+    controls = known_red['controls']
+    assert (sorted(controls), controls['running'], controls['skipped_at_cap']) == (
+        ['cap', 'running', 'skipped_at_cap'], 0, 0,
+    )
+    assert controls['cap'] > 0
     assert harness._merge_worker is not None
     assert harness._merge_worker.snapshot()['known_red'] == known_red
 
