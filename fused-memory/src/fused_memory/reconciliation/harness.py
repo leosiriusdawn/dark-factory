@@ -282,13 +282,14 @@ _DEAD_OWNER_STORM_FINDING: dict[str, Any] = {
 }
 
 # Task 1512: minimum number of completed runs that must contain a finding
-# before it is escalated from _run_remediation_pass.  Below this count the
+# before a remediation pass escalates it
+# (ReconciliationHarness._escalate_persistent_findings).  Below this count the
 # finding is suppressed (emitting a structured log instead) on the grounds
 # that remediation is likely to fix it on the next attempt.
 #
 # Counting note: each reconciliation cycle produces TWO completed runs — the
-# parent full run (persisted at run_full_cycle ~line 1065) and the remediation
-# run (persisted at _run_remediation_pass ~line 1405).  Both are counted by
+# parent full run and its remediation run, both driven and persisted by
+# ReconciliationHarness.drive.  Both are counted by
 # _finding_persistence_count because both are 'completed' journal rows.  A
 # threshold of 4 therefore fires after 2 complete reconciliation cycles that
 # both flagged the same finding — short enough that a genuinely broken finding
@@ -305,9 +306,9 @@ _INTEGRITY_FINDING_RECURRENCE_THRESHOLD = 4
 # completed runs that re-flag a finding.
 #
 # The count the gate reads must include the remediation run's OWN re-flag.
-# _run_remediation_pass calls journal.complete_run(run_id, 'completed') and
-# journal.update_run_stage_reports(run) BEFORE reaching the persistence
-# gate, and the findings still actionable at that gate are by construction the
+# drive calls journal.complete_run(run_id, 'completed') and
+# journal.update_run_stage_reports(run) BEFORE its remediation tail reaches
+# the persistence gate, and the findings still actionable at that gate are by construction the
 # ones in that same run's integrity_check.items_flagged.  So the cycle that
 # finally remediates after D consecutive deferrals reads
 #
@@ -552,7 +553,7 @@ def _finding_is_live_actionable(finding: dict) -> bool:
     upstream projection two modules away.
 
     Applied at the actionable/non-actionable partition in
-    ``_maybe_remediate`` and ``_run_remediation_pass``, so the complement
+    ``_findings_to_remediate`` and ``_escalate_persistent_findings``, so the complement
     feeds the existing ``_log_non_actionable_finding`` branch unchanged.
     Deliberately UPSTREAM of ``_maybe_remediate``'s task-4781 three-way
     split: a superseded finding is neither a phantom-cited drop nor a
@@ -1377,8 +1378,8 @@ class ReconciliationHarness:
     ) -> None:
         """Apply tier limits and mode-specific attributes to MemoryConsolidator.
 
-        Shared between run_full_cycle and _run_remediation_pass to prevent
-        attribute-configuration divergence.
+        Called by drive for every run kind, so the kinds cannot diverge in
+        attribute configuration.
 
         Note: filtered_task_tree and filtered_task_tree_fetched_at here apply
         only to Stage 1 (MemoryConsolidator). Stage 2 (TaskKnowledgeSync)
@@ -1424,9 +1425,9 @@ class ReconciliationHarness:
     ) -> None:
         """Apply Stage-2 attributes to TaskKnowledgeSync.
 
-        Mirrors _configure_consolidator for Stage 1 — both full-cycle and
-        remediation paths use this helper to keep attribute wiring symmetric
-        and discoverable. Stage 2's attributes (filtered_task_tree,
+        Mirrors _configure_consolidator for Stage 1 — drive uses this helper
+        for every run kind to keep attribute wiring symmetric and
+        discoverable. Stage 2's attributes (filtered_task_tree,
         filtered_task_tree_fetched_at, remediation_mode) are set here; Stage 1's,
         including its own tree and read instant, by _configure_consolidator.
         """
@@ -2886,7 +2887,7 @@ class ReconciliationHarness:
             return None
 
         # *task_id* is an OPTIONAL pre-resolved target.  The production call
-        # site in `_run_remediation_pass` already has to resolve it — it gates
+        # site in `_escalate_persistent_findings` already has to resolve it — it gates
         # the routed target on the live-workflow check before calling — so it
         # passes the value through rather than paying for a second, silently
         # divergable resolution here.  Resolving on None keeps the filer
@@ -3478,8 +3479,8 @@ class ReconciliationHarness:
     async def _spawn_judge(self, run_id: str, project_id: str) -> bool:
         """Durably mark a judge review pending, then fire a tracked judge task; whether one started.
 
-        The single seam for both fresh cycle-end launches (run_full_cycle,
-        _run_remediation_pass) and startup recovery (task 2708). Awaiting the
+        The single seam for both a fresh launch at the end of any run
+        :meth:`drive` completes and startup recovery (task 2708). Awaiting the
         judge_pending marker BEFORE creating the task means a process killed the
         instant after cycle completion still has a recoverable marker; the
         marker is cleared atomically inside ``add_verdict``. The task is tracked
@@ -3638,8 +3639,8 @@ class ReconciliationHarness:
         accepted trade-off, since the expensive, interruption-sensitive work a
         cycle-aware restart must protect is the stage pipeline, not the judge.
         The inline remediation pass runs inside the same ``track(...)`` block, so
-        it reuses the parent cycle's entry rather than opening its own, and
-        advances that entry's stage through ``enter_stage``.
+        it lends the parent cycle's entry (``ActiveRunRegistry.lend``) rather
+        than opening its own, and hands it back before its config-dir GC.
         """
         return self._active_runs.snapshot()
 
@@ -4033,8 +4034,8 @@ class ReconciliationHarness:
         # loop that follows is minutes of LLM work and the claimant heartbeat
         # TTL is only 10 minutes (task 2964). Threaded to Stage 2's
         # hint-attention selector (task 5093), to both stages' Live-Workflow
-        # Signals sections (task 6027), and through _maybe_remediate ->
-        # _run_remediation_pass to the live-workflow gate, so each ages a task's
+        # Signals sections (task 6027), and through _maybe_remediate to the
+        # remediation pass's live-workflow gate, so each ages a task's
         # heartbeat against the actual read, not a fresh clock taken well after it.
         tree = TreeSnapshot(tree=filtered_task_tree, read_at=datetime.now(UTC))
 
@@ -4582,14 +4583,13 @@ class ReconciliationHarness:
     ) -> None:
         """Fire both cycle-summary backstop arms for *run_id*, Stage 1 first.
 
-        Single-sourced call pair for the FOUR sites that need it — each of the
-        two S1→S2→S3 drivers (:meth:`drive` and
-        :meth:`_run_remediation_pass`) calls it twice:
+        Single-sourced call pair for the two sites in :meth:`drive`, the one
+        S1→S2→S3 driver, that need it:
 
         - as task 4186's **pre-Stage-3 flush**, at the top of the Stage-3
           iteration, so a current-cycle in-stage write failure is re-attempted
           BEFORE Stage 3's ledger-primary presence check can read the row as
-          genuinely absent (the full why lives at those call sites);
+          genuinely absent (the full why lives at that call site);
         - from its ``finally``, as the **terminal backstop** for the paths the
           flush cannot reach and as the last chance after a flush attempt that
           did not CONFIRM.
@@ -4605,9 +4605,8 @@ class ReconciliationHarness:
         *anchor* and *current_stage_name* are read only by Stage 1's arm 1:
         *current_stage_name* by its gate, *anchor* as the cycle-anchor
         timestamp its degraded synthesis stamps when Stage 1's real
-        ``started_at`` is unrecoverable — ``cycle_start_time`` on a full
-        cycle, ``run.started_at`` on a remediation pass (that driver has no
-        separate local).
+        ``started_at`` is unrecoverable — drive's ``cycle_start_time``, the
+        stage loop's start, for every run kind.
 
         Never raises: both callees swallow ``BaseException`` themselves and
         shield their own writes, which is what makes it safe to await unshielded
@@ -4622,8 +4621,7 @@ class ReconciliationHarness:
         self, run: ReconciliationRun,
     ) -> None:
         """Persist *run*'s stage_reports under ``asyncio.shield``, then GC its
-        per-run CLI config dir: the shared ``finally`` tail of
-        :meth:`drive` and :meth:`_run_remediation_pass`, called after
+        per-run CLI config dir: the ``finally`` tail of :meth:`drive`, called after
         :meth:`_flush_cycle_summaries` so the persisted copy carries its markers.
 
         The GC runs on its own thread through ``run_to_completion_in_thread``,
@@ -4659,9 +4657,8 @@ class ReconciliationHarness:
     ) -> None:
         """Done-callback for the ``update_run_stage_reports`` write once
         ``asyncio.shield`` has detached it into its own Task, attached by
-        :meth:`_persist_stage_reports_then_gc_config_dir` — the shared
-        ``finally`` tail of both :meth:`drive` and
-        :meth:`_run_remediation_pass` (task 4431). Once detached, a second
+        :meth:`_persist_stage_reports_then_gc_config_dir` — the ``finally``
+        tail of :meth:`drive` (task 4431). Once detached, a second
         cancellation leaves nothing else awaiting that Task again.
         ``asyncio.shield`` itself retrieves the inner Task's exception once
         it is done (to suppress the generic "exception was never
@@ -4691,10 +4688,9 @@ class ReconciliationHarness:
         """Guarantee a Stage 1 ``cycle_summary`` ledger row exists for *run_id*.
 
         Structural backstop with two independent arms, both firing through
-        :meth:`_flush_cycle_summaries` — which the harness's two S1→S2→S3
-        drivers (:meth:`drive` and :meth:`_run_remediation_pass`)
-        call from their ``finally`` blocks, so this runs on every exit path of
-        either, and again as task 4186's pre-Stage-3 flush:
+        :meth:`_flush_cycle_summaries` — which :meth:`drive`, the harness's
+        one S1→S2→S3 driver, calls from its ``finally``, so this runs on every
+        exit path of every run kind, and again as task 4186's pre-Stage-3 flush:
 
         - **Arm 1** (task 2440) — Stage 1's own turn raised before ``run()``
           could return a report at all (its in-stage write,
@@ -4705,17 +4701,15 @@ class ReconciliationHarness:
           recorded (the happy path and a Stage-2/3 failure both no-op — see
           task 2440's plan for the proof that this gate is exactly
           equivalent to "Stage 1 raised before its own write"; task 2626
-          generalized the same gate to the remediation driver, which has its
-          own run/run_id/current_stage_name locals).
+          generalized the same gate to remediation passes).
 
           The synthesized report is honestly degraded, not fabricated:
           ``llm_calls``/``tokens_used`` are 0 and ``started_at`` is the
           whole-cycle anchor rather than Stage 1's real start — both are
           unrecoverable once ``run()`` raised without returning a report —
           so the implied duration is an upper bound, not a measurement. The
-          anchor is ``cycle_start_time`` for a full cycle and the
-          remediation run's own ``started_at`` for a remediation pass (it
-          has no separate cycle_start_time local). The
+          anchor is drive's ``cycle_start_time``, the stage loop's start, for
+          every run kind. The
           ``stage1_cycle_summary_degraded_backstop`` stat self-identifies
           the row as harness-synthesized.
 
@@ -4851,8 +4845,8 @@ class ReconciliationHarness:
         when Stage 2 completed but its own in-stage write failed (task 3732).
 
         Stage-2 counterpart of :meth:`_ensure_stage1_cycle_summary`, fired
-        from the same :meth:`_flush_cycle_summaries` call pair (both S1→S2→S3
-        drivers' ``finally`` blocks, plus task 4186's pre-Stage-3 flush), and
+        from the same :meth:`_flush_cycle_summaries` call pair (drive's
+        ``finally``, plus task 4186's pre-Stage-3 flush), and
         deliberately NARROWER than the Stage 1 method: it has no analogue of
         Stage 1's arm 1 (synthesize a row when the stage produced no report
         at all). Fabricating a summary for a cycle whose Stage 2 never ran is
@@ -4860,7 +4854,7 @@ class ReconciliationHarness:
         ``StageReport`` being PRESENT under the ``task_knowledge_sync`` key of
         ``run.stage_reports``.
 
-        That presence gate is exact rather than heuristic: both drivers assign
+        That presence gate is exact rather than heuristic: drive assigns
         ``run.stage_reports[key] = report`` strictly AFTER ``stage.run()``
         RETURNS its ``StageReport``, and
         :meth:`~fused_memory.reconciliation.stages.base.BaseStage.run`
@@ -4910,11 +4904,11 @@ class ReconciliationHarness:
         — keeping the recovered row's ``payload['remediation']`` identical to
         what the in-stage write would have stamped, which
         ``get_cycle_summary_presence`` reads to disambiguate expected-missing
-        rows. ``_run_remediation_pass``'s scope-freshness short-circuit
-        returns from inside its ``try:`` block, so its ``finally`` — and
-        therefore this method — does run on that never-ran-any-stage path,
-        but the presence gate keeps this method inert there, since a
-        short-circuited pass records no ``task_knowledge_sync`` key.
+        rows. A remediation pass's all-fresh completion returns before the
+        stage loop starts, so drive's ``finally`` skips the flush on that
+        never-ran-any-stage path; were it reached, the presence gate would
+        keep this method inert, since such a pass records no
+        ``task_knowledge_sync`` key.
 
         Must never raise: awaited unshielded in the ``finally``, immediately
         before ``update_run_stage_reports``, and AFTER
@@ -5108,8 +5102,9 @@ class ReconciliationHarness:
         known" — is achieved by *not* filing.  This helper keeps the finding observable
         in the recon log/journal without touching the queue.
 
-        Called from both _maybe_remediate (parent pass) and _run_remediation_pass (after
-        the second-pass actionable partition) so both sites stay in sync as fields evolve.
+        Called from both _findings_to_remediate (parent pass) and
+        _escalate_persistent_findings (after the second-pass actionable partition) so
+        both sites stay in sync as fields evolve.
 
         Task 4653: both partitions now route two different kinds of finding here —
         one that was never actionable, and one a later finding of the same run
@@ -5143,7 +5138,7 @@ class ReconciliationHarness:
 
         pending_fps: pre-fetched set of dedupe_fingerprints for
         _RECON_INTEGRITY_ISSUE_CATEGORY pending escalations.  When supplied (built once
-        by _maybe_remediate), the check is an O(1) set membership test — no
+        by _findings_to_remediate), the check is an O(1) set membership test — no
         extra disk scan.  Pass None to fall back to a full get_pending() scan
         per-finding (direct / unit-test use).
 
@@ -5195,7 +5190,7 @@ class ReconciliationHarness:
 
         resolved_fps: pre-fetched frozenset of dedupe_fingerprints for resolved/dismissed
         escalations within the recurrence window (filtered to recon categories by the
-        caller).  When supplied (built once by _run_remediation_pass), the check is an
+        caller).  When supplied (built once by _escalate_persistent_findings), the check is an
         O(1) set membership test — no archive scan.  Pass None to fall back to the full
         archive scan (direct / unit-test use).
 
@@ -5236,7 +5231,7 @@ class ReconciliationHarness:
         """``(in_backlog, buffer_size)`` from ONE buffer read.
 
         Task 3049: the pair is returned together so a caller that both gates on
-        the answer and reports the depth (``_maybe_remediate``'s deferral log)
+        the answer and reports the depth (``_findings_to_remediate``'s deferral log)
         uses the SAME number for both.  Two separate reads could straddle an
         arrival or a drain and log a depth at or below the threshold next to a
         'deferred because backlogged' message.
@@ -5266,11 +5261,12 @@ class ReconciliationHarness:
     ) -> None:
         """Extract Stage 3 findings from the parent run and trigger remediation if needed.
 
-        Task 3049 lever 1 — this runs as an INLINE TAIL of every completed
-        run_full_cycle, so in backlog mode every BacklogIterator chunk drags its
+        Task 3049 lever 1 — this runs as the post-completion tail of every
+        full or backlog-chunk run :meth:`drive` completes (the ``remediate``
+        tail of their policy rows), so in backlog mode every BacklogIterator chunk drags its
         own zero-event remediation pass along behind it (measured at ~44% of
-        backlog-mode drain wall-clock on reify, 2026-07-25).  The gate just
-        before the _run_remediation_pass dispatch below defers that tail while
+        backlog-mode drain wall-clock on reify, 2026-07-25).  The backlog gate
+        in _findings_to_remediate defers that tail while
         the project is still in backlog mode, bounded by
         config.max_backlog_remediation_deferrals.  See the comment at the gate
         for why deferring is lossless and self-terminating.
@@ -5342,7 +5338,7 @@ class ReconciliationHarness:
         # (e.g. Stage 3 filed add_finding but never followed up with a
         # cite_* call).  This is the last line of defense before findings
         # become a production remediation batch: _run_remediation_pass is
-        # reached only through this method, so this guard fully closes
+        # reached only through _maybe_remediate, so this guard fully closes
         # the leak.  Fail-open: _finding_has_reference only drops a
         # finding when _derive_affected_ids is clearly empty; anything
         # ambiguous (legacy affected_ids or any typed citation) passes.
@@ -5543,8 +5539,8 @@ class ReconciliationHarness:
         # filters' logging/escalation side effects still happen every cycle.
         #
         # WHY THIS IS LOSSLESS: the parent run's Stage-3 findings were
-        # already persisted by update_run_stage_reports (in run_full_cycle,
-        # BEFORE this method is called) and are forward-fed into the next
+        # already persisted by update_run_stage_reports (in drive's
+        # post-completion tail, BEFORE _maybe_remediate is called) and are forward-fed into the next
         # cycle's S1/S2 by _get_prior_s3_findings.  Deferring therefore
         # delays remediation; it never drops a finding.
         #
@@ -5673,13 +5669,11 @@ class ReconciliationHarness:
         # that remediation cannot fix it on its own.  Below the threshold we
         # suppress the escalation and emit a structured log so the finding
         # stays observable without polluting the queue.
-        # The except handlers further below (CancelledError, AllAccountsCappedException and
-        # bare Exception) are untouched — they fire on stage *exceptions*, not
-        # on Stage-3 findings, and are the genuine "needs human" signals.
+        # A stage *exception* never reaches this tail: drive's except ladder
+        # ends the run and files it, the genuine "needs human" signal.
         #
-        # task 1512 review_feedback (design_inconsistency):
         # Partition remaining findings by actionability — identical to
-        # _maybe_remediate's partition at lines 1260-1261.  Non-actionable
+        # _findings_to_remediate's partition (task 1512).  Non-actionable
         # findings are logged exactly as in the parent pass and must NEVER reach
         # the persistence-gated escalation branch regardless of recurrence count.
         s3_report = run.stage_reports.get(StageId.integrity_check)
@@ -5690,17 +5684,17 @@ class ReconciliationHarness:
                 f for f in all_remaining if not _finding_is_live_actionable(f)
             ]
             # Non-actionable findings are logged but never escalated — same
-            # contract as the parent pass in _maybe_remediate.
+            # contract as the parent pass in _findings_to_remediate.
             for finding in non_actionable_remaining:
                 self._log_non_actionable_finding(project_id, run_id, finding)
 
             # Task 1669: pre-build the in-window resolved fingerprints set ONCE
             # (single archive scan per remediation pass) so the per-finding
             # _escalate call is an O(1) membership test rather than an O(archive)
-            # full scan.  Mirrors the pending_fps pattern in _maybe_remediate.
+            # full scan.  Mirrors the pending_fps pattern in _findings_to_remediate.
             # Fail-open: on any scan error, leave resolved_fps empty (no
             # suppressions) and proceed with full escalation — same philosophy
-            # as the pending_fps build in _maybe_remediate.
+            # as the pending_fps build in _findings_to_remediate.
             #
             # Task 5550: the walk is unbounded, so it runs in a worker thread;
             # to_thread can itself raise, hence the try/except.
@@ -5773,8 +5767,8 @@ class ReconciliationHarness:
                 verdict = corroboration_verdict(
                     _task, tid,
                     status=_status,
-                    # The snapshot's own clock, NOT now() — see the
-                    # _tasks_snapshot_at comment above: the heartbeat
+                    # The snapshot's own clock, NOT now() — see this
+                    # method's docstring: the heartbeat
                     # being aged came from that same read, and the
                     # 10-minute TTL is comparable to a remediation pass.
                     now=_tasks_snapshot_at,
@@ -6138,7 +6132,7 @@ class BacklogIterator:
 
         Task 3049: the threshold has exactly ONE definition — the pure
         module-level :func:`is_backlog_size`, which the harness's
-        ``_backlog_state`` (and through it ``_maybe_remediate``'s deferral
+        ``_backlog_state`` (and through it ``_findings_to_remediate``'s deferral
         gate) and ``_select_tier`` call too.  Evaluated here against THIS
         iterator's own injected ``config`` and ``buffer`` rather than reaching
         through to the harness's, so a caller that constructs an iterator with
