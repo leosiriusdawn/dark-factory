@@ -343,6 +343,13 @@ class TestRecordDispositionInput:
     def test_an_illegal_action_has_none(self, tmp_path) -> None:
         assert _resolve_input(tmp_path, action='bogus').record_disposition is None
 
+    @pytest.mark.parametrize(('action', 'archives'), [
+        ('resume', True), ('restart', True), ('abandon', True), ('close_only', True),
+        ('park', False), ('bogus', False),
+    ])
+    def test_archives_is_the_rows_answer(self, tmp_path, action: str, archives: bool) -> None:
+        assert _resolve_input(tmp_path, action=action).archives is archives
+
 
 class TestActionPreconditions:
     def test_parking_an_info_record_is_refused(self, tmp_path) -> None:
@@ -376,6 +383,20 @@ class TestActionPreconditions:
 
     def test_every_precondition_has_a_check(self) -> None:
         assert set(PRECONDITION_CHECKS) == set(ActionPrecondition)
+
+    def test_a_check_answers_its_finding_and_the_gate_names_itself(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        ctx = _resolve_input(tmp_path, action='park', rec=info)
+        unmet = PRECONDITION_CHECKS[ActionPrecondition.NOT_INFO_SEVERITY](ctx)
+        assert unmet is not None
+        assert not isinstance(unmet, Refusal)
+        assert unmet.code == 'park_on_info'
+        assert {'gate', 'precondition', 'action'}.isdisjoint(unmet.facts)
+        refusal = _refused_by(action_preconditions, ctx)
+        assert refusal.response() == {
+            **unmet.facts, 'precondition': 'not_info_severity', 'action': 'park',
+            'code': 'park_on_info', 'gate': 'action_preconditions',
+        }
 
 
 class TestDuplicateOfSurvivor:

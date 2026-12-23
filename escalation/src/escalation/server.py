@@ -2933,7 +2933,7 @@ def create_server(
             case RecordDisposition.ARCHIVE_RESOLVED | RecordDisposition.ARCHIVE_DISMISSED:
                 return _archive_issue(
                     ctx, effect, escalation_id,
-                    dismiss=effect.record_disposition is RecordDisposition.ARCHIVE_DISMISSED,
+                    dismiss=effect.record_disposition.dismisses,
                     resolved_by=resolved_by, resolution_turns=resolution_turns,
                     granted_files=granted_files, escalate_model=escalate_model, recut=recut,
                 )

@@ -129,6 +129,12 @@ class ResolveGateInput:
         """Where the row leaves the record; None for an action Table B has no row for."""
         return None if self.effect is None else self.effect.record_disposition
 
+    @property
+    def archives(self) -> bool:
+        """Whether the row archives the record; False for an action Table B has no row for."""
+        return self.record_disposition is not None and self.record_disposition.archives
+
+
 def _effective_levels(identity: str | None, levels: frozenset[int] | None) -> frozenset[int] | None:
     """The levels a connection may change; None for unrestricted (decision D7).
 
@@ -198,8 +204,26 @@ def sentinel_subject(ctx: ResolveGateInput) -> Refusal | None:
     return None if refusal is None else Refusal.from_response('sentinel_subject', refusal)
 
 
-def _not_info_severity(ctx: ResolveGateInput) -> Refusal | None:
-    """Refuse the action on a record that never pins its task.
+@dataclass(frozen=True)
+class UnmetPrecondition:
+    """What a precondition check found: the wire *code* and its facts.
+
+    ``action_preconditions`` turns it into its own Refusal, adding the precondition and
+    the action, so a check never names the gate that asks it.
+    """
+
+    code: str
+    facts: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'facts', MappingProxyType(dict(self.facts)))
+
+
+PreconditionCheck = Callable[[ResolveGateInput], UnmetPrecondition | None]
+
+
+def _not_info_severity(ctx: ResolveGateInput) -> UnmetPrecondition | None:
+    """Find the action on a record that never pins its task.
 
     Whether it pins is the pin chain's answer (``pins.py::classify_pins``), whose
     non-pinning class is the info record (link 1). A row that keeps the record open to
@@ -210,7 +234,7 @@ def _not_info_severity(ctx: ResolveGateInput) -> Refusal | None:
     rec = ctx.rec
     if not classify_pins(rec.task_id, [rec], live_claimant=False).non_pinning:
         return None
-    return Refusal(gate='action_preconditions', code='park_on_info', facts={
+    return UnmetPrecondition(code='park_on_info', facts={
         'error': (
             f'refusing to {ctx.action} info-severity escalation {rec.id} (task '
             f'{rec.task_id}): an info record never pins its task (pins.py '
@@ -222,15 +246,13 @@ def _not_info_severity(ctx: ResolveGateInput) -> Refusal | None:
             f'{defer_hint(rec.task_id, rec.id)} -- see {DEFER_HINT_DOC}. Otherwise leave '
             f"{rec.id} pending, or close it with action='close_only'."
         ),
-        'precondition': str(ActionPrecondition.NOT_INFO_SEVERITY),
-        'action': ctx.action,
         'escalation_id': rec.id,
         'task_id': rec.task_id,
     })
 
 
 # The check behind each ActionPrecondition a Table B row may declare; a test pins totality.
-PRECONDITION_CHECKS: Mapping[ActionPrecondition, Gate[ResolveGateInput]] = MappingProxyType({
+PRECONDITION_CHECKS: Mapping[ActionPrecondition, PreconditionCheck] = MappingProxyType({
     ActionPrecondition.NOT_INFO_SEVERITY: _not_info_severity,
 })
 
@@ -247,8 +269,10 @@ def action_preconditions(ctx: ResolveGateInput) -> Refusal | None:
     for precondition in ActionPrecondition:
         if precondition not in ctx.effect.preconditions:
             continue
-        if (refusal := PRECONDITION_CHECKS[precondition](ctx)) is not None:
-            return refusal
+        if (unmet := PRECONDITION_CHECKS[precondition](ctx)) is not None:
+            return Refusal(gate='action_preconditions', code=unmet.code, facts={
+                **unmet.facts, 'precondition': str(precondition), 'action': ctx.action,
+            })
     return None
 
 
@@ -263,7 +287,7 @@ def duplicate_of_survivor(ctx: ResolveGateInput) -> Refusal | None:
         return None
     rec = ctx.rec
     disposition = ctx.effect.record_disposition
-    dismisses = disposition is RecordDisposition.ARCHIVE_DISMISSED
+    dismisses = disposition.dismisses
     if (conflict := duplicate_of_conflict(rec.id, ctx.duplicate_of, dismiss=dismisses)) is not None:
         error = conflict if dismisses else f'{conflict}; action {ctx.action!r} is {disposition}'
     elif ctx.survivor is None:
@@ -283,7 +307,7 @@ def duplicate_of_survivor(ctx: ResolveGateInput) -> Refusal | None:
 
 def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse archiving a pending candidate whose pin is declared and not acknowledged (task 4377)."""
-    if ctx.record_disposition is None or not ctx.record_disposition.archives:
+    if not ctx.archives:
         return None
     blocked = blocking_pin_declarations(ctx.candidates, acknowledged=ctx.acknowledged_pins)
     if not blocked:
@@ -303,7 +327,7 @@ def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
 
 def automated_seat_close(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse an automated seat archiving a record only a human may close (``policy_gate.py::AUTOMATED_SEAT_CLOSE_POLICIES``)."""
-    if ctx.record_disposition is None or not ctx.record_disposition.archives:
+    if not ctx.archives:
         return None
     refusal = automated_seat_close_refusal(ctx.identity, ctx.candidates)
     return None if refusal is None else Refusal.from_response('automated_seat_close', refusal)
