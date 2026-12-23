@@ -31,6 +31,8 @@ class Pulse(StrEnum):
     WORKER = 'worker'
     PRODUCER = 'producer'
     RENDERERS = 'renderers'
+    #: The latest rollout evaluation: its outcome, what it applied, any hold and the timeouts counted.
+    EVALUATION = 'evaluation'
 
 
 class ControlFault(StrEnum):

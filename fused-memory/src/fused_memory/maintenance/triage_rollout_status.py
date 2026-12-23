@@ -334,15 +334,24 @@ def _liveness(status: RolloutStatus) -> list[Finding]:
     return []
 
 
-def _renderers(status: RolloutStatus) -> list[Finding]:
-    beat = status.beats.get(Pulse.RENDERERS)
+def blocked_renderers(beat: Beat | None, *, now: datetime, expiry_seconds: float) -> tuple[str | None, ...]:
+    """The renderer witnesses that block promotion: each unit not CURRENT, or ``(None,)`` when the
+    RENDERERS beat is absent, names no unit or is older than *expiry_seconds*.
+
+    The one rule: status shows each as RENDERER_BLOCKED, and the evaluation
+    (``server/triage_evaluation.py``) holds a PROMOTE while any stands.
+    """
     units = {} if beat is None else beat.detail.get(RENDERER_UNITS) or {}
-    if beat is None or not units or not status.beat_fresh(Pulse.RENDERERS):
-        return [Finding(WatchFinding.RENDERER_BLOCKED)]
-    return [
-        Finding(WatchFinding.RENDERER_BLOCKED, unit)
-        for unit, verdict in sorted(units.items()) if verdict != RENDERER_CURRENT
-    ]
+    if beat is None or not units or now - beat.at > timedelta(seconds=expiry_seconds):
+        return (None,)
+    return tuple(unit for unit, verdict in sorted(units.items()) if verdict != RENDERER_CURRENT)
+
+
+def _renderers(status: RolloutStatus) -> list[Finding]:
+    blocked = blocked_renderers(
+        status.beats.get(Pulse.RENDERERS), now=status.now, expiry_seconds=status.config.heartbeat_expiry_seconds,
+    )
+    return [Finding(WatchFinding.RENDERER_BLOCKED, unit) for unit in blocked]
 
 
 def _commissioning(status: RolloutStatus) -> list[Finding]:
