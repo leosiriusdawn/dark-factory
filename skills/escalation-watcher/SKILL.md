@@ -243,7 +243,7 @@ stop (attended, or AFK since `<time>`); the pending L2 count; the session's sitt
 **Sections**, in this order. The shape follows the hand-carried 2026-09-22 handover
 (`plans/l2-watcher-handover-2026-09-22.md`); that file is untracked, so the shape is complete here.
 
-1. **Pins: never close.** Declared pins and veto-pin companions, each with what it protects.
+1. **Pins: never close.** Declared pins and declared DO-NOT-CLOSE companions, each with what it protects.
 2. **Under a Leo HOLD**, each with the HOLD's date and what would release it.
 3. **In flight.** Spawned `/unblock` and `/spawn` sessions by slug, terminals Leo has open on an
    item, background sub-agents still running at stop, and merge requests in flight.
@@ -1876,8 +1876,10 @@ terminated without closing the record, closing it is **mechanical, not a new dec
 yourself and report afterwards. This is safe only because the checklist below demands positive
 documentary evidence of a *specific human ruling*, which a pin by construction never has: the
 report-only default exists because a pin and an answered question are indistinguishable FROM THE
-MEMBER CHAIN ALONE, and nothing here takes the member chain as its authority. esc-3105-3 /
-esc-3105-5 fails at item 5 and keeps working exactly as it does today.
+MEMBER CHAIN ALONE, and nothing here takes the member chain as its authority. A record shaped
+like esc-3105-3 fails at item 5 only through `pins_recovery` or a declared DO-NOT-CLOSE
+companion (a `pin_declared_by` on another pending record of its task). One that carries neither
+is held open by items 1 and 2 alone, which a pin by construction never passes.
 
 **All six gates must hold. Any miss ⇒ report-only, unchanged.**
 
