@@ -108,6 +108,6 @@ class TestCandidateDefects:
 
     def test_a_rewritten_task_carries_no_declarations(self) -> None:
         rewritten = RewrittenTask(
-            title='t', description='d', details='', files_to_modify=['a.py'], priority='low',
+            title='t', description='d', details='', files=['a.py'], priority='low',
         )
         assert CandidateTask.from_rewritten_task(rewritten).defects == ()

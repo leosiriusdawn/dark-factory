@@ -131,7 +131,7 @@ async def test_combine_refuses_a_leaked_rewrite_and_reports_it_as_a_markup_leak(
         target_fingerprint='Live task',
         rewritten_task=RewrittenTask(
             title='Live task', description=REWRITE_DESCRIPTION, details='merged',
-            files_to_modify=[], priority='medium',
+            files=[], priority='medium',
         ),
         justification='duplicate of the live task',
     )

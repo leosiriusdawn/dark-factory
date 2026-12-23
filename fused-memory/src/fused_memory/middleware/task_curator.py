@@ -505,11 +505,11 @@ _CURATOR_HEURISTICS = """\
 
 1. Coherence. The rewritten task can be described in one sentence without the word \
    "and also". If you need "plus unrelated X", it's not one task.
-2. Narrow lock. The union of files_to_modify must stay within the same 1–2 \
+2. Narrow lock. The union of files must stay within the same 1–2 \
    module-lock keys the target already touches. If combining adds a new module \
    to the lock set, refuse and "create" instead.
 3. Planning budget. The rewritten task can be planned by one architect in one \
-   session: ≤ 15 files_to_modify, ≤ 5 distinct concerns at bullet level, combined \
+   session: ≤ 15 files, ≤ 5 distinct concerns at bullet level, combined \
    details under ~8000 chars. Each follow-up item a task carries (its \
    followup_items count, or its listed items) is one concern toward that ≤ 5.
 4. No critical-path drag. If the target is high-priority and on a milestone critical \
@@ -538,7 +538,7 @@ When you combine, the rewritten task must be a single coherent rewrite:
 - PRESERVE every concrete code reference from both tasks VERBATIM: file paths, \
   line numbers, test names, function/class/symbol names. Do not paraphrase specifics \
   away — the implementer needs them.
-- Union files_to_modify (verbatim, deduplicated).
+- Union files (verbatim, deduplicated).
 - Carry the higher priority of the two.
 
 If you cannot produce a coherent rewrite that satisfies the hard constraints above, \
@@ -757,8 +757,8 @@ def _render_candidate_section(
         lines.append(f'  description: {clip_for_prompt(candidate.description, desc_cap)}')
     if candidate.details:
         lines.append(f'  details: {clip_for_prompt(candidate.details, details_cap)}')
-    if candidate.files_to_modify:
-        lines.append('  files_to_modify: ' + ', '.join(candidate.files_to_modify))
+    if candidate.files:
+        lines.append('  files: ' + ', '.join(candidate.files))
     lines.append(f'  declared_scope: {render_declared_scope(candidate.declared_scope)}')
     lines.append(f'  followup_items: {len(candidate.items)}')
     if candidate.defects:
@@ -1074,7 +1074,7 @@ class TaskCurator:
 
     @staticmethod
     def _normalize_key(candidate: CandidateTask) -> str | None:
-        """Stable 16-char hash over normalised (title, files_to_modify).
+        """Stable 16-char hash over normalised (title, files).
 
         Case + whitespace insensitive on the title, file-order insensitive.
         Designed to catch "two reviewers raced with the same suggestion"
@@ -1086,7 +1086,7 @@ class TaskCurator:
         than keeping its own hash. Returns ``None`` for a candidate whose title
         normalises to empty (see that function's docstring).
         """
-        return compute_candidate_key(candidate.title, candidate.files_to_modify)
+        return compute_candidate_key(candidate.title, candidate.files)
 
     def _evict_stale_recent_creates(self, project_id: str, now: float) -> None:
         bucket = self._recent_creates.get(project_id)
@@ -2006,7 +2006,7 @@ class TaskCurator:
             collection = await self._ensure_collection(project_id)
             embedder = await self._get_embedder()
             text = embedding_text(
-                candidate.title, candidate.description, candidate.files_to_modify,
+                candidate.title, candidate.description, candidate.files,
                 subject=task_id,
             )
             embedding = await embedder.create(text)
@@ -2014,7 +2014,7 @@ class TaskCurator:
                 project_id, task_id,
                 title=candidate.title,
                 description=candidate.description,
-                files=candidate.files_to_modify,
+                files=candidate.files,
                 priority=candidate.priority,
                 vector=embedding,
             )
@@ -2152,7 +2152,7 @@ class TaskCurator:
             score_threshold: Drop hits below this cosine score server-side.
 
         Returns:
-            List of dicts ``{task_id, title, description, files_to_modify,
+            List of dicts ``{task_id, title, description, files,
             priority, updated_at, score}``. ``[]`` means the corpus was
             searched with no hit, or its collection does not exist (nothing
             was ever filed).
@@ -2601,7 +2601,7 @@ class TaskCurator:
 
         # Stream 3: module-lock pool
         candidate_modules = set(
-            files_to_modules(candidate.files_to_modify, depth=lock_depth),
+            files_to_modules(candidate.files, depth=lock_depth),
         )
         if not candidate_modules and anchor_entry is not None:
             candidate_modules = set(anchor_entry.module_keys)
@@ -2751,7 +2751,7 @@ class TaskCurator:
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
         text = embedding_text(
-            candidate.title, candidate.description, candidate.files_to_modify,
+            candidate.title, candidate.description, candidate.files,
             subject=_cut_subject(candidate),
         )
         embedding = await embedder.create(text)
@@ -2972,7 +2972,7 @@ class TaskCurator:
             title=str(payload.get('title', '')),
             description=str(payload.get('description', '')),
             details='',
-            files_to_modify=list(payload.get(CURATOR_FILES_FIELD, []) or []),
+            files=list(payload.get(CURATOR_FILES_FIELD, []) or []),
             module_keys=files_to_modules(
                 payload.get(CURATOR_FILES_FIELD, []) or [], depth=lock_depth,
             ),
@@ -3634,7 +3634,7 @@ def _to_pool_entry(
         title=str(task.get('title', '')),
         description=str(task.get('description', '') or ''),
         details=str(task.get('details', '') or ''),
-        files_to_modify=files,
+        files=files,
         module_keys=files_to_modules(files, depth=lock_depth),
         status=status,
         priority=str(task.get('priority', DEFAULT_TIER)),
@@ -3860,7 +3860,7 @@ def _parse_decision_dict(
                 title=str(rt.get('title', '')),
                 description=str(rt.get('description', '')),
                 details=str(rt.get('details', '')),
-                files_to_modify=[str(f) for f in (rt.get(CURATOR_FILES_FIELD) or [])],
+                files=[str(f) for f in (rt.get(CURATOR_FILES_FIELD) or [])],
                 priority=str(rt.get('priority', DEFAULT_TIER)),
             )
         except Exception as exc:

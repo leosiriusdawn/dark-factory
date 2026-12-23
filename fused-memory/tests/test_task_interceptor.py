@@ -709,7 +709,7 @@ async def test_curator_combine_updates_target_and_returns_id(
         title='Harden parser',
         description='Combined parser hardening',
         details='Fix line 42; add test for empty input at tests/test_parser.py:88',
-        files_to_modify=['src/parser.py', 'tests/test_parser.py'],
+        files=['src/parser.py', 'tests/test_parser.py'],
         priority='high',
     )
     decision = CuratorDecision(
@@ -784,7 +784,7 @@ async def test_curator_combine_failure_falls_through_to_create(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -856,7 +856,7 @@ async def test_curator_combine_fingerprint_match_proceeds(
         title='Unified parser work',
         description='Combined',
         details='Do the thing at src/parser.py:42',
-        files_to_modify=['src/parser.py'],
+        files=['src/parser.py'],
         priority='high',
     )
     decision = CuratorDecision(
@@ -895,7 +895,7 @@ async def test_curator_combine_fingerprint_mismatch_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -927,7 +927,7 @@ async def test_curator_combine_missing_fingerprint_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -969,7 +969,7 @@ async def test_curator_combine_target_done_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1013,7 +1013,7 @@ async def test_curator_combine_target_cancelled_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1065,7 +1065,7 @@ async def test_curator_combine_target_in_progress_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1111,7 +1111,7 @@ async def test_curator_combine_target_blocked_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1167,7 +1167,7 @@ async def test_curator_combine_execution_matches_shared_predicate(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1218,7 +1218,7 @@ async def test_curator_combine_not_pending_wins_over_claimed(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1263,7 +1263,7 @@ async def test_curator_combine_target_pending_unclaimed_proceeds(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1308,7 +1308,7 @@ async def test_curator_combine_claimed_pending_target_aborts(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1351,7 +1351,7 @@ async def test_curator_combine_blank_claimant_is_unclaimed(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1392,7 +1392,7 @@ async def test_curator_combine_absent_claimant_key_proceeds(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1434,7 +1434,7 @@ async def test_curator_combine_refusal_records_not_pending_reason(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1479,7 +1479,7 @@ async def test_curator_combine_refusal_records_claimed_reason(
         title='x',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1510,7 +1510,7 @@ def _combine_into_target_50() -> CuratorDecision:
             title='Unified parser work',
             description='Combined',
             details='d',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         ),
         justification='same concern',
@@ -1672,7 +1672,7 @@ async def test_curator_combine_success_record_carries_no_refused_reason(
         title='Unified parser work',
         description='Combined',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='high',
     )
     decision = CuratorDecision(
@@ -1710,7 +1710,7 @@ async def test_curator_combine_fingerprint_normalization(
         title='Harden parser',
         description='',
         details='d',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     decision = CuratorDecision(
@@ -1792,7 +1792,7 @@ def _combine_decision(justification: str, *, fingerprint: str = 'Test Task') -> 
             title='Test Task',
             description='Combined',
             details='d',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         ),
         justification=justification,
@@ -2341,7 +2341,7 @@ async def test_pre_llm_exact_match_via_note_created(curator_enabled_config, task
 
     candidate = CandidateTask(
         title='Add Type::Error arm',
-        files_to_modify=['crates/reify-compiler/src/parser.rs'],
+        files=['crates/reify-compiler/src/parser.rs'],
     )
     curator.note_created('proj', candidate, '1922')
 
@@ -2437,7 +2437,7 @@ async def test_update_task_reembed_preserves_metadata_files(
     curator_mock.reembed_task.assert_called_once()
     task_id, candidate, _project_id = curator_mock.reembed_task.call_args.args
     assert task_id == '7'
-    assert candidate.files_to_modify == ['src/parser.py', 'tests/test_parser.py']
+    assert candidate.files == ['src/parser.py', 'tests/test_parser.py']
     assert candidate.title == 'Updated title'
     assert candidate.description == 'desc'
     assert candidate.priority == 'high'
@@ -9608,7 +9608,7 @@ class TestExtractMetaFiles:
             candidate = TaskInterceptor._build_candidate({'title': 'Foo', 'metadata': 'not json'})
 
         assert candidate is not None
-        assert candidate.files_to_modify == []
+        assert candidate.files == []
         census = [r.getMessage() for r in caplog.records if 'task_metadata.schema_warning' in r.getMessage()]
         assert len(census) == 1, census
 
@@ -9805,7 +9805,7 @@ class TestPathGuardOrSkip:
             title='Generic refactor',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         )
         build_calls: list = []
@@ -9855,7 +9855,7 @@ class TestPathGuardOrSkip:
             title='Sentinel',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         )
         build_calls: list = []
@@ -10087,11 +10087,11 @@ class TestPathGuardCheckProseOnly:
 
     Concrete metadata.files entries are the FILES-certain check's job
     (_files_scope_check / check_files_for_scope) — the prose helper must
-    never re-scan files_to_modify, or a file would be double-classified by
+    never re-scan candidate.files, or a file would be double-classified by
     both the exact lookup and the regex-over-prose heuristic.
     """
 
-    def test_files_to_modify_not_scanned_by_prose_check(self, interceptor, tmp_path):
+    def test_files_not_scanned_by_prose_check(self, interceptor, tmp_path):
         from fused_memory.middleware.curator_types import CandidateTask
         from fused_memory.middleware.project_prefix_registry import (
             ProjectPrefixRegistry,
@@ -10110,7 +10110,7 @@ class TestPathGuardCheckProseOnly:
             title='Generic refactor',
             description='',
             details='',
-            files_to_modify=['fused-memory/src/x.py'],
+            files=['fused-memory/src/x.py'],
             priority='medium',
         )
         verdict = interceptor._path_guard_check(candidate, {}, 'reify')
@@ -10138,7 +10138,7 @@ class TestPathGuardCheckProseOnly:
             title='Edit fused-memory/src/x.py',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             priority='medium',
         )
         verdict = interceptor._path_guard_check(candidate, {}, 'reify')
@@ -11902,7 +11902,7 @@ class _FakeCorpusCurator:
                         'task_id': task_id,
                         'title': candidate.title,
                         'description': candidate.description,
-                        'files_to_modify': candidate.files_to_modify,
+                        'files': candidate.files,
                         'priority': candidate.priority,
                         'updated_at': None,
                         'score': 1.0,
@@ -14241,7 +14241,7 @@ async def test_batch_combine_pointing_at_refused_candidate_degrades_to_create_an
             target_fingerprint='Convert FIX C relay-flag deletion',
             rewritten_task=RewrittenTask(
                 title='Unified', description='both', details='every detail',
-                files_to_modify=[], priority='medium',
+                files=[], priority='medium',
             ),
             justification='fold into batch 0',
         ),
@@ -15342,7 +15342,7 @@ class _ScoredCorpusCurator(_FakeCorpusCurator):
                 'task_id': task_id,
                 'title': candidate.title,
                 'description': candidate.description,
-                'files_to_modify': candidate.files_to_modify,
+                'files': candidate.files,
                 'priority': candidate.priority,
                 'updated_at': None,
                 'score': self._scores[task_id],

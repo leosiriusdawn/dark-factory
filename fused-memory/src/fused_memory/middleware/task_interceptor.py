@@ -3350,7 +3350,7 @@ class TaskInterceptor:
             title=title,
             description=str(kwargs.get('description') or ''),
             details=str(kwargs.get('details') or ''),
-            files_to_modify=files,
+            files=files,
             priority=str(kwargs.get('priority') or 'medium'),
             spawned_from=spawned_from_of(meta),
             spawn_context=str(meta.get('spawn_context') or 'manual'),
@@ -3387,7 +3387,7 @@ class TaskInterceptor:
         if registry is None:
             return PathGuardVerdict(outcome='ok', project_id=project_id)
         files = (
-            candidate.files_to_modify if candidate is not None
+            candidate.files if candidate is not None
             else self._extract_meta_files(kwargs)
         )
         return check_files_for_scope(files, project_id, registry)
@@ -3420,7 +3420,7 @@ class TaskInterceptor:
         if registry is None:
             return None
         files = (
-            candidate.files_to_modify if candidate is not None
+            candidate.files if candidate is not None
             else self._extract_meta_files(kwargs)
         )
         return all_files_foreign_owner(files, project_id, registry)
@@ -4432,17 +4432,17 @@ class TaskInterceptor:
         # The curator already produced the coherent rewrite — push it to the
         # backend as structured fields. No prompt, no LLM rewrite at the
         # write boundary; sqlite writes the columns directly. The
-        # files_to_modify list is encoded into details (no dedicated
+        # rewrite's files list is encoded into details (no dedicated
         # column; readers parse it back from the FILES_TO_MODIFY marker —
         # kept for compatibility with existing parsers).
-        files_block = '\n'.join(f'  - {f}' for f in rt.files_to_modify)
+        files_block = '\n'.join(f'  - {f}' for f in rt.files)
         details_with_files = f'FILES_TO_MODIFY:\n{files_block}\n\nDETAILS:\n{rt.details}'
         combine_keys: dict[str, Any] = {
             'curator_action': 'combine',
             'curator_justification': decision.justification[:500],
             'combined_at': datetime.now(UTC).isoformat(),
             DECLARED_SCOPE_METADATA_KEY: derive_declared_scope(
-                rt.files_to_modify, rt.description, rt.details, basis='combine',
+                rt.files, rt.description, rt.details, basis='combine',
             ).model_dump(),
         }
         if items_after:
@@ -5848,7 +5848,7 @@ class TaskInterceptor:
                 task_id=task_id,
                 title=candidate.title,
                 description=candidate.description,
-                files_to_modify=candidate.files_to_modify,
+                files=candidate.files,
                 read_statuses=lambda ids: tm.get_statuses(project_root, ids=ids),
                 threshold=curator_cfg.zot_duplicate_score_threshold,
                 limit=curator_cfg.zot_duplicate_search_limit,
@@ -8023,7 +8023,7 @@ def _combine_fold(
     try:
         items_before = _stored_items(target_title, target_meta)
         extra = task_items(
-            title=candidate.title, files=candidate.files_to_modify, metadata=candidate_meta,
+            title=candidate.title, files=candidate.files, metadata=candidate_meta,
         )
         items_after = merge_items(items_before, extra)
     except FollowupBundleInvalid as exc:

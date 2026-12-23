@@ -54,14 +54,14 @@ def _candidate(
     title: str = '',
     description: str = '',
     details: str = '',
-    files_to_modify: list[str] | None = None,
+    files: list[str] | None = None,
 ) -> CandidateTask:
     """Build a real CandidateTask with only the fields the guard reads."""
     return CandidateTask(
         title=title,
         description=description,
         details=details,
-        files_to_modify=files_to_modify or [],
+        files=files or [],
         priority='medium',
     )
 
@@ -603,11 +603,11 @@ class TestCheckCandidateForScope:
         assert set(v.matched_paths) == {'fused-memory/', 'crates/'}
         assert v.suggested_project is None  # ambiguous
 
-    def test_files_to_modify_scanned(self, tmp_path):
+    def test_files_scanned(self, tmp_path):
         registry = _two_project_registry(tmp_path)
         c = _candidate(
             title='generic title',
-            files_to_modify=['fused-memory/src/x.py'],
+            files=['fused-memory/src/x.py'],
         )
         v = check_candidate_for_scope(c, 'reify', registry)
         assert v.outcome == 'rejection'

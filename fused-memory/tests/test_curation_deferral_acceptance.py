@@ -270,7 +270,7 @@ async def _let_tiny_backoff_pass() -> None:
 
 _REWRITE = RewrittenTask(
     title='Existing task, widened', description='both asks', details='merged',
-    files_to_modify=['a.py'], priority='high',
+    files=['a.py'], priority='high',
 )
 
 

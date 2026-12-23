@@ -193,7 +193,7 @@ async def _row_outcome(store: TicketStore, ticket_id: str) -> dict:
 
 _REWRITE = RewrittenTask(
     title='Existing task, widened', description='both asks', details='merged',
-    files_to_modify=['a.py'], priority='high',
+    files=['a.py'], priority='high',
 )
 
 _CALLER_METADATA = {'source': 'parking-test', 'spawn_context': 'manual'}
