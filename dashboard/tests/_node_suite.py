@@ -7,6 +7,7 @@ test_node_suite.py::test_off_heap_growth_passes_the_heap_cap_and_stops_at_the_da
 from __future__ import annotations
 
 import os
+import resource
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -52,6 +53,20 @@ class NodeTestRun:
         return f'node --test {header}\n--- stdout ---\n{self.stdout}\n--- stderr ---\n{self.stderr}'
 
 
+def _data_limit_kib(bounds: NodeBounds) -> int:
+    """The requested data limit, clamped to an inherited finite hard limit so a tighter environment keeps its own.
+
+    dash's ``ulimit -d`` sets the soft and hard limits together, and an
+    unprivileged shell cannot raise the hard one: asking for more than it fails
+    the prefix and node never starts.
+    """
+    requested_kib = bounds.data_limit_mib * 1024
+    hard = resource.getrlimit(resource.RLIMIT_DATA)[1]
+    if hard == resource.RLIM_INFINITY:
+        return requested_kib
+    return min(requested_kib, hard // 1024)
+
+
 def _argv(node: str, files: Sequence[str | Path], bounds: NodeBounds) -> list[str]:
     """``node --test`` behind a ``/bin/sh`` prefix that sets RLIMIT_DATA (dash's ``ulimit -d`` takes KiB).
 
@@ -59,7 +74,7 @@ def _argv(node: str, files: Sequence[str | Path], bounds: NodeBounds) -> list[st
     threaded parent (shared/src/shared/testing_sqlite_spill.py::_WRITE_LIMIT_PREFIX).
     """
     return [
-        '/bin/sh', '-c', f'ulimit -d {bounds.data_limit_mib * 1024} && exec "$@"', 'sh',
+        '/bin/sh', '-c', f'ulimit -d {_data_limit_kib(bounds)} && exec "$@"', 'sh',
         node, '--test', '--test-reporter=tap', f'--test-timeout={int(bounds.file_timeout_s * 1000)}',
         *map(str, files),
     ]
@@ -70,6 +85,15 @@ def _env(env: Mapping[str, str] | None, bounds: NodeBounds) -> dict[str, str]:
     merged = {**os.environ, **(env or {})}
     merged['NODE_OPTIONS'] = f"{merged.get('NODE_OPTIONS', '')} --max-old-space-size={bounds.heap_mib}".strip()
     return merged
+
+
+def _text(captured: str | bytes | None) -> str:
+    """A pipe's partial capture off ``TimeoutExpired``, which carries bytes even in text mode."""
+    if captured is None:
+        return ''
+    if isinstance(captured, bytes):
+        return captured.decode(errors='replace')
+    return captured
 
 
 def run_node_tests(
@@ -86,7 +110,7 @@ def run_node_tests(
     as pytest-timeout's), its whole process group is SIGKILLed on the way out,
     per-file children included, through a leader pidfd held from spawn.
     """
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         _argv(node, files, bounds),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -94,14 +118,16 @@ def run_node_tests(
         cwd=cwd,
         env=_env(env, bounds),
         start_new_session=True,
-    )
-    with open_leader_pidfd(proc) as leader_pidfd:
+    ) as proc, open_leader_pidfd(proc) as leader_pidfd:
         try:
             stdout, stderr = proc.communicate(timeout=bounds.deadline_s)
             timed_out = False
         except subprocess.TimeoutExpired:
             sigkill_process_group(proc, proc.pid, leader_pidfd=leader_pidfd)
-            stdout, stderr = proc.communicate(timeout=_DRAIN_S)
+            try:
+                stdout, stderr = proc.communicate(timeout=_DRAIN_S)
+            except subprocess.TimeoutExpired as undrained:
+                stdout, stderr = _text(undrained.stdout), _text(undrained.stderr)
             timed_out = True
         finally:
             sigkill_process_group(proc, proc.pid, leader_pidfd=leader_pidfd)

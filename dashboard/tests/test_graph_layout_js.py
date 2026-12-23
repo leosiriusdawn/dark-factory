@@ -56,7 +56,7 @@ def _suite_files() -> list[str]:
     ]
 
 
-@pytest.mark.timeout(PYTEST_TIMEOUT_S)
+@pytest.mark.timeout(PYTEST_TIMEOUT_S, func_only=True)
 def test_graph_layout_js_suite_passes() -> None:
     """Run `node --test` over dashboard/tests/js/ and assert a clean exit.
 

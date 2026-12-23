@@ -99,7 +99,7 @@ def served_bodies(substrates: Path) -> dict[str, Any]:
 
 
 @pytest.mark.large
-@pytest.mark.timeout(PYTEST_TIMEOUT_S)
+@pytest.mark.timeout(PYTEST_TIMEOUT_S, func_only=True)
 def test_the_boundary_suite_covers_every_sketch_row(served_bodies, tmp_path):
     for scenario, body in served_bodies.items():
         (tmp_path / f'{scenario}.json').write_text(json.dumps(body))
