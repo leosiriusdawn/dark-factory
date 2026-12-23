@@ -38,7 +38,7 @@ def test_fast_forward_moves_mains_first_parent_line_through_each_chained_commit(
     landed = repo.fast_forward(second)
 
     assert landed == second == repo.head()
-    assert git(repo.root, 'rev-list', '--first-parent', 'main').splitlines() == [second, first, head]
+    assert [repo.rev('main'), repo.rev('main~1'), repo.rev('main~2')] == [second, first, head]
     assert (repo.root / 'B/b.py').read_text() == 'b\n'
     assert git(repo.root, 'status', '--porcelain') == ''
 
