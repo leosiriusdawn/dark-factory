@@ -90,10 +90,11 @@ function sampleLabels(count, stepMinutes = 60) {
 //   - the `latest` and `forecast` Datums;
 //   - the parity verdict's fields. Only the aggregate block names the
 //     breaching `projects`; leave them out for a per-project block.
-export function burndownBlock(vocab, sampleCount, { alarm, cap, peak, breachCount, projects }) {
+// `series(memberIndex, sampleIndex)` gives each column's values (default: the constant memberIndex + 1).
+export function burndownBlock(vocab, sampleCount, { alarm, cap, peak, breachCount, projects }, { series = memberIndex => memberIndex + 1 } = {}) {
   const labels = sampleLabels(sampleCount);
   const columns = Object.fromEntries(
-    Object.values(vocab.SERIES_KEYS).map((key, i) => [key, labels.map(() => i + 1)]),
+    Object.values(vocab.SERIES_KEYS).map((key, i) => [key, labels.map((_, j) => series(i, j))]),
   );
   const counts = Object.fromEntries(Object.entries(columns).map(([key, values]) => [key, values.at(-1)]));
   return {
@@ -115,12 +116,14 @@ export function burndownBlock(vocab, sampleCount, { alarm, cap, peak, breachCoun
 // `sampleCount` labels are the union's newest ones: one span over its tail.
 // `held` is the follow-up held count, served only as latest.value.counts.held
 // (null: no holder minted); the aggregate block carries none.
-export function burndownProjectBlock(vocab, sampleCount, unionSampleCount, verdict, { held = null } = {}) {
-  const { labels, latest, ...block } = burndownBlock(vocab, sampleCount, verdict);
+// `series` passes through to burndownBlock; `completedPerDay` ({labels, values}) is served as completed_per_day only when given.
+export function burndownProjectBlock(vocab, sampleCount, unionSampleCount, verdict, { held = null, series, completedPerDay } = {}) {
+  const { labels, latest, ...block } = burndownBlock(vocab, sampleCount, verdict, series === undefined ? {} : { series });
   return {
     ...block,
     latest: { ...latest, value: { ...latest.value, counts: { ...latest.value.counts, held } } },
     label_spans: [[unionSampleCount - labels.length, unionSampleCount]],
+    ...(completedPerDay === undefined ? {} : { completed_per_day: completedPerDay }),
   };
 }
 
