@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -24,6 +25,8 @@ from _triage_writer_fixtures import (
     PROJECT,
     CheckTransport,
     content_in_arm,
+    hang_forever,
+    live_request,
     writer_rig,
 )
 
@@ -35,6 +38,7 @@ from fused_memory.services.write_journal import Mem0IntentStatus
 
 pytestmark = pytest.mark.medium
 
+_OVERRUN_DEFECT = 'review:14602:0f6e8a7e666e'
 _ALL_CHECKS = {Check.SHARED_CLAIM, Check.INDEPENDENT_SUMMARIES, Check.PROTECT_READER}
 
 
@@ -213,6 +217,48 @@ class TestTheBaselineIsKept:
             assert ack.get('canonical_id') == PARENT_ID, ack
             assert _kept(rig, LiveKeep.LATE) == 1
             assert not await rig.controller.control.faults(rig.epoch.epoch_id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect(_OVERRUN_DEFECT)
+    async def test_a_decision_that_turns_late_inside_confirm_is_never_promoted(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            async def slow_confirm() -> None:
+                rig.clock.advance(15.05)  # past the deadline, inside the cancellation allowance
+
+            rig.authority.on_confirm = slow_confirm
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert _kept(rig, LiveKeep.LATE) == 1
+            assert _kept(rig, LiveKeep.NOT_CONFIRMED) == 0
+            assert rig.writer.status().applied == 0
+            [intent] = await rig.intents(await _last_op(rig))
+            assert intent.parent_id == PARENT_ID
+            assert not await rig.controller.control.faults(rig.epoch.epoch_id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect(_OVERRUN_DEFECT)
+    async def test_a_confirm_cut_off_at_the_deadline_is_late(self, tmp_path, mock_config, build_memory_service):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            op = str(uuid.uuid4())
+            override = await rig.writer.propose(live_request(op))
+            assert override is not None
+            rig.authority.on_confirm = hang_forever
+
+            async def write_at_the_deadline(**arguments):
+                rig.clock.now = override.deadline
+                return await rig.standalone_write(op)(**arguments)
+
+            assert await rig.writer.finalize_triage(override, write_at_the_deadline) is None
+
+            status = rig.writer.status()
+            assert status.kept.get(LiveKeep.LATE) == 1
+            assert LiveKeep.NOT_CONFIRMED not in status.kept
+            assert dict(status.refusals) == {}
+            assert await rig.intents(op) == ()
+            assert rig.mem0.written() == {}
 
     @pytest.mark.asyncio
     async def test_an_intent_the_journal_cannot_commit_reverts_to_the_amendment(

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import math
 import types
@@ -31,6 +32,7 @@ from _triage_observer_fixtures import (
     T_LOW,
     SettableClock,
     ShadowMem0,
+    attach_decision,
     candidate_reply,
     open_journal,
     sequential_id,
@@ -45,10 +47,15 @@ from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
 from fused_memory.server.related_notes import RelatedNotes
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check
-from fused_memory.server.triage_controller import TriageController, mem0_parent_reader
+from fused_memory.server.triage_controller import (
+    OverrideGrant,
+    OverrideRefusal,
+    TriageController,
+    mem0_parent_reader,
+)
 from fused_memory.server.triage_evaluation import arm_of
 from fused_memory.server.triage_freeze import current_freeze
-from fused_memory.server.triage_writer import TriageWriter, mem0_duplicate_probe
+from fused_memory.server.triage_writer import LiveRequest, TriageWriter, mem0_duplicate_probe
 from fused_memory.server.write_triage_judge import CANDIDATE_ID_KEY, VERDICT_KEY
 from fused_memory.services.triage_control_store import TriageControlStore
 from fused_memory.services.triage_controls import StopFlag, StopReason
@@ -129,6 +136,36 @@ class CheckTransport:
         if isinstance(body, BaseException):
             raise body
         return candidate_reply(body)
+
+
+@dataclass
+class HookedAuthority:
+    """The controller as the writer's ``OverrideAuthority``, with ``on_authorize`` / ``on_confirm`` run before each delegates.
+
+    A test moves the writer's clock, or hangs, inside η's calls through them.
+    """
+
+    controller: TriageController
+    on_authorize: Hook | None = None
+    on_confirm: Hook | None = None
+
+    async def authorize_override(self, project_id: str, write_key: str) -> OverrideGrant | OverrideRefusal:
+        if self.on_authorize is not None:
+            await self.on_authorize()
+        return await self.controller.authorize_override(project_id, write_key)
+
+    async def confirm(self, grant: OverrideGrant) -> OverrideGrant | OverrideRefusal:
+        if self.on_confirm is not None:
+            await self.on_confirm()
+        return await self.controller.confirm(grant)
+
+    async def report_overrun(self, grant: OverrideGrant) -> None:
+        await self.controller.report_overrun(grant)
+
+
+async def hang_forever() -> None:
+    """A hook that never returns: only a cancel ends it."""
+    await asyncio.Event().wait()
 
 
 class HookedMem0(ShadowMem0):
@@ -224,6 +261,7 @@ class WriterRig:
     service: Any
     journal: WriteJournal
     controller: TriageController
+    authority: HookedAuthority
     writer: TriageWriter
     transport: CheckTransport
     clock: SteppedClock
@@ -262,6 +300,22 @@ class WriterRig:
 
     async def intents(self, write_op_id: str) -> tuple[Any, ...]:
         return (await self.journal.mem0_receipt(write_op_id)).intents
+
+    def standalone_write(self, write_op_id: str, content: str = CHILD_TEXT) -> Callable[..., Awaitable[Any]]:
+        """The standalone write ``finalize_triage`` performs, as the handler binds it."""
+        return functools.partial(
+            self.service.add_memory, content=content, category='procedural_knowledge', project_id=PROJECT,
+            agent_id=AGENT, metadata=None, write_op_id=write_op_id,
+        )
+
+
+def live_request(write_op_id: str, content: str = CHILD_TEXT) -> LiveRequest:
+    """A fresh, bound, judged amendment of the parent, as the handler hands it to ``propose``."""
+    return LiveRequest(
+        project_id=PROJECT, write_key=f'wk-{write_op_id}', write_op_id=write_op_id, category='procedural_knowledge',
+        content=content, decision=attach_decision(PARENT_ID), caller_controls=frozenset(), dual_write=False,
+        previews_readable=True,
+    )
 
 
 async def _arm(tmp_path: Path, config: Any, service: Any, phase: Phase) -> EpochState:
@@ -323,8 +377,9 @@ async def writer_rig(
     assert controller is not None
     try:
         await controller.run_tick()
+        authority = HookedAuthority(controller)
         writer = TriageWriter(
-            controller, model_call=transport, parent_reader=mem0_parent_reader(service),
+            authority, model_call=transport, parent_reader=mem0_parent_reader(service),
             duplicate_probe=mem0_duplicate_probe(service), clock=clock,
         )
         server = create_mcp_server(
@@ -336,7 +391,8 @@ async def writer_rig(
         )
         with patch('openai.AsyncOpenAI', return_value=amends_client()):
             yield WriterRig(
-                tmp_path, config, mem0, service, journal, controller, writer, transport, clock, epoch, server,
+                tmp_path, config, mem0, service, journal, controller, authority, writer, transport, clock, epoch,
+                server,
             )
     finally:
         await controller.aclose()
