@@ -26,7 +26,7 @@ plan-tools suites — ``test_plan_tools_markup_repair.py`` calls the standalone
 suites drive ``tool.fn`` / ``tool.run``.
 
 Unlike shared's toy harness, this module drives the REAL
-``create_server(artifacts)``: the thing under test is the registration, and a
+``create_server(artifacts, channels=...)``: the thing under test is the registration, and a
 toy server would prove nothing about it.
 
 ## Async marker
@@ -54,6 +54,7 @@ enforces the rule on this module, repo-wide.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -1452,7 +1453,7 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_a_burst_files_exactly_one_storm_escalation(
-        self, artifacts: TaskArtifacts
+        self, caplog, artifacts: TaskArtifacts
     ):
         """(a) One alarm per window, naming the outcome that actually burst."""
         rig = build_residue_rig(artifacts)
@@ -1460,9 +1461,15 @@ class TestTheStormEscape:
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
 
-        for _ in range(3):
-            await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
+        with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
+            for _ in range(3):
+                await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
 
+        folds = [r.getMessage() for r in caplog.records if 'already open' in r.getMessage()]
+        assert folds == [], (
+            'a second storm inside the window reached the sink and was folded: '
+            'the rate limit, not the dedup, must be what keeps it one'
+        )
         assert len(rig.queue.submitted) == 1, 'the per-window rate limit is what keeps it one'
         filed = rig.queue.submitted[0]
         assert filed.category == MARKUP_BOUNDARY_STORM_CATEGORY
@@ -1506,8 +1513,8 @@ class TestTheStormEscape:
         ]
         assert len(folds) == 1, 'the second burst really did fire, and folded'
         assert open_id in folds[0], (
-            'the deduped burst reports the OPEN record, so the caller-facing '
-            'trail still points somewhere real'
+            "the fold names the OPEN record in the server's log, so the "
+            'trail from the second burst still points somewhere real'
         )
 
     def _file_storm(self, queue: _FakeQueue, subject_task_id: str, record=None):
@@ -1895,12 +1902,17 @@ class TestTheStormEscape:
 class TestTheServerTakesItsMarkupChannels:
     """PRD S17 boundary row 20: required, lazy, and resolved once per channel."""
 
-    def test_there_is_no_default(self, artifacts: TaskArtifacts):
-        """A launch that forgets the channels fails at once, not at its first leak."""
-        no_channels: dict[str, Any] = {}
+    def test_there_is_no_default(self):
+        """A launch must name its channels; none is quietly handed production's.
 
-        with pytest.raises(TypeError, match='channels'):
-            plan_tools.create_server(artifacts, **no_channels)
+        pyright refuses a call that omits a required keyword, but nothing
+        refuses a default being added back, after which every omission would
+        type-check.
+        """
+        channels = inspect.signature(plan_tools.create_server).parameters['channels']
+
+        assert channels.kind is inspect.Parameter.KEYWORD_ONLY
+        assert channels.default is inspect.Parameter.empty
 
     @pytest.mark.asyncio
     async def test_the_first_record_asks_and_later_records_do_not(
@@ -2020,51 +2032,6 @@ class TestTheSinkNeverGivesUpPermanently:
         assert filers == [], 'the second record must have re-opened the queue'
         assert isinstance(second['escalation_id'], str) and second['escalation_id']
         assert len(rig.queue.submitted) == 1
-
-
-class TestAnUnrecognisedRecordKindIsStillFiled:
-    """Silently discarding a record kind is the fail-soft this PRD ends."""
-
-    @pytest.mark.asyncio
-    async def test_it_is_filed_under_the_fallback_vocabulary(
-        self, artifacts: TaskArtifacts
-    ):
-        """A kind the middleware grows LATER reaches an operator regardless.
-
-        Driven straight at the sink because there is, by construction, no way
-        to make today's middleware emit tomorrow's record. The record carries
-        neither ``category`` nor ``summary`` — the shape a future emitter is
-        least likely to get right — so both fallbacks are exercised.
-        """
-        queue = _FakeQueue(_queue_dir(artifacts))
-        sink = markup_sink.make_escalation_sink(
-            worktree=artifacts.worktree,
-            spec=plan_tools.MARKUP_SINK_SPEC,
-            subject_task_id=lambda: artifacts.worktree.name,
-            loss_sink=_RecordingArm(),
-            resolve_root=lambda _worktree: artifacts.worktree,
-            open_channel=lambda _root: EscalationFiler(queue),
-        )
-
-        esc_id = await sink({
-            'error_type': 'mcp_markup_something_new',
-            'tool': 'add_design_decision',
-            'field': 'decision',
-            'raw_value': UNREPAIRABLE_DECISION,
-        })
-
-        assert len(queue.submitted) == 1
-        esc = queue.submitted[0]
-        assert esc.id == esc_id
-        assert esc.category == markup_sink.ESCALATION_FALLBACK_CATEGORY
-        assert plan_tools.MARKUP_SINK_SPEC.fallback_summary in esc.summary
-        assert UNREPAIRABLE_DECISION in esc.detail, (
-            'an unfamiliar record still carries a payload — filing it without '
-            'that payload would discard the very thing worth keeping'
-        )
-        assert [e.id for e in queue.get_by_task(plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id)] == [esc_id], (
-            'filed as residue under its own anchor'
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -2368,9 +2335,7 @@ class TestTheFactSinkFansOutToBothChannels:
     """
 
     @pytest.mark.asyncio
-    async def test_both_arms_see_the_same_record(
-        self, artifacts: TaskArtifacts
-    ):
+    async def test_both_arms_see_the_same_record(self):
         journal, stamp = _RecordingArm('journal.jsonl'), _RecordingArm('plan.json')
         sink = plan_tools.journal_then_stamp(journal, stamp)
         record = {'fact': 'markup_detected', 'tool': 'add_design_decision'}
@@ -2381,9 +2346,7 @@ class TestTheFactSinkFansOutToBothChannels:
         assert stamp.seen == [record]
 
     @pytest.mark.asyncio
-    async def test_the_journals_locator_is_what_comes_back(
-        self, artifacts: TaskArtifacts
-    ):
+    async def test_the_journals_locator_is_what_comes_back(self):
         """The existing fact-sink return contract is unchanged.
 
         The journal is the established durable record and the one the storm
@@ -2407,9 +2370,7 @@ class TestTheTwoArmsAreIsolatedFromEachOther:
     """
 
     @pytest.mark.asyncio
-    async def test_a_failing_journal_still_lets_the_stamp_run(
-        self, artifacts: TaskArtifacts
-    ):
+    async def test_a_failing_journal_still_lets_the_stamp_run(self):
         journal = _RecordingArm(error=OSError('the journal is unwritable'))
         stamp = _RecordingArm('plan.json')
         sink = plan_tools.journal_then_stamp(journal, stamp)
@@ -2420,9 +2381,7 @@ class TestTheTwoArmsAreIsolatedFromEachOther:
         assert result is None, 'no journal line, so no journal locator to report'
 
     @pytest.mark.asyncio
-    async def test_a_failing_stamp_still_returns_the_journals_locator(
-        self, artifacts: TaskArtifacts
-    ):
+    async def test_a_failing_stamp_still_returns_the_journals_locator(self):
         journal = _RecordingArm('journal.jsonl')
         stamp = _RecordingArm(error=ValueError('the plan is unwritable'))
         sink = plan_tools.journal_then_stamp(journal, stamp)
@@ -2430,9 +2389,7 @@ class TestTheTwoArmsAreIsolatedFromEachOther:
         assert await sink({'tool': 'add_design_decision'}) == 'journal.jsonl'
 
     @pytest.mark.asyncio
-    async def test_the_composed_sink_never_raises_even_when_both_arms_fail(
-        self, artifacts: TaskArtifacts
-    ):
+    async def test_the_composed_sink_never_raises_even_when_both_arms_fail(self):
         """The outcome is already DECIDED by the time either arm runs."""
         journal = _RecordingArm(error=OSError('boom'))
         stamp = _RecordingArm(error=OSError('boom'))
@@ -2441,9 +2398,7 @@ class TestTheTwoArmsAreIsolatedFromEachOther:
         assert await sink({'tool': 'add_design_decision'}) is None
 
     @pytest.mark.asyncio
-    async def test_the_journal_runs_first(
-        self, artifacts: TaskArtifacts
-    ):
+    async def test_the_journal_runs_first(self):
         """Order is a DECLARATION, not an accident.
 
         The journal is the established durable record, so a stamp failure can

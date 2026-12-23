@@ -26,6 +26,7 @@ TWO CONSTRAINTS THIS FILE ENCODES, both measured:
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from datetime import datetime
@@ -1493,12 +1494,17 @@ class TestCreateServerTakesTheMarkupChannels:
         (line,) = journal_lines(main_checkout)
         assert line['outcome'] == 'unrepairable'
 
-    def test_there_is_no_default(self, artifacts: TaskArtifacts):
-        """A launch that forgets the channels fails at once, not at its first leak."""
-        no_channels: dict[str, Any] = {}
+    def test_there_is_no_default(self):
+        """A launch must name its channels; none is quietly handed production's.
 
-        with pytest.raises(TypeError, match='channels'):
-            create_server(artifacts, REVIEWER_ROLE, **no_channels)
+        pyright refuses a call that omits a required keyword, but nothing
+        refuses a default being added back, after which every omission would
+        type-check.
+        """
+        channels = inspect.signature(create_server).parameters['channels']
+
+        assert channels.kind is inspect.Parameter.KEYWORD_ONLY
+        assert channels.default is inspect.Parameter.empty
 
     @pytest.mark.asyncio
     async def test_the_resolver_is_asked_lazily_with_the_servers_worktree(
@@ -1544,7 +1550,7 @@ class TestCreateServerTakesTheMarkupChannels:
         assert line['outcome'] == 'repaired'
 
     @pytest.mark.asyncio
-    async def test_the_default_resolver_files_into_the_main_checkout(
+    async def test_the_production_channels_file_into_the_main_checkout(
         self, tmp_path: Path
     ):
         """With the production channels, a lane's journal line reaches its MAIN
