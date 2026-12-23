@@ -18,6 +18,7 @@ from shared.phantom_verdict import (
     is_phantom_verdict_row,
 )
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import (
@@ -3790,7 +3791,7 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
         judge = Judge(config=config, journal=mock_journal, usage_gate=gate)
@@ -3816,10 +3817,12 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
 
         judge = self._judge(mock_journal, 'proj-cap-resume')
 
-        # First attempt: capped (429) but carrying a session id, so the loop takes
-        # the RESUME branch rather than restarting fresh.
+        # First attempt: capped (429 with the CLI's cap banner, which a claude
+        # 429 needs to classify as a cap) but carrying a session id, so the
+        # loop takes the RESUME branch rather than restarting fresh.
         capped = AgentResult(
             success=False, output='', cost_usd=0.0,
+            stderr="You've hit your usage limit. Your plan resets in 3 hours.",
             api_error_status=429, session_id='jsess-cap',
         )
         # The resumed attempt succeeds with a real payload — and, exactly as on

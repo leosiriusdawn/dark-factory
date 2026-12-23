@@ -11,8 +11,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiosqlite
 import pytest
 from _fm_helpers import pydantic_spec
+from shared.account_state import AccountPhase
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.cost_store import CostStore
+from shared.testing import drive_to
 from shared.testing_reserve import RESERVE_ACCOUNT, fake_tokens, write_reserve_accounts_file
 from shared.usage_gate import UsageGate
 
@@ -456,12 +458,7 @@ class TestCuratorRunId:
             store, gate = await _setup_curator_usage_gate(_enabled_cap_config(tmp_path))
         assert store is not None and gate is not None
         try:
-            lease = await gate.before_invoke()
-            assert lease is not None
-            assert gate.detect_cap_hit(
-                '', "You've hit your usage limit. Your plan resets in 3 hours.",
-                oauth_token=lease.token,
-            )
+            drive_to(gate, 'acct-a', AccountPhase.CAPPED)
             run_ids = await _landed_account_event_run_ids(tmp_path / 'curator_events.db')
         finally:
             await gate.shutdown()
