@@ -45,7 +45,7 @@ _KNOWN_STAGE_AGENT_IDS: frozenset[str] = frozenset(recon_stage_agent_id(sid) for
 
 
 def _apply_observed(
-    report: StageReport | dict,
+    report: StageReport,
     observed: dict[str, int],
 ) -> None:
     """Override a stage's write counters with journal-observed values.
@@ -58,13 +58,7 @@ def _apply_observed(
     is then (re)written from ``observed``, 0-default, regardless of whether
     the stage originally reported it.
     """
-    if isinstance(report, StageReport):
-        stats = report.stats if isinstance(report.stats, dict) else {}
-    else:
-        stats = report.get('stats')
-        if not isinstance(stats, dict):
-            stats = {}
-            report['stats'] = stats
+    stats = report.stats if isinstance(report.stats, dict) else {}
 
     reported_snapshot: dict[str, Any] = {}
     for key in _LLM_REPORTED_COUNTER_KEYS:
@@ -80,9 +74,9 @@ def _apply_observed(
 
 async def verify_and_rewrite_stats(
     run_id: str,
-    stage_reports: dict[str, StageReport | dict],
+    stage_reports: dict[StageId, StageReport],
     write_journal: CausationOpsSource | None,
-) -> dict[str, dict[str, int]]:
+) -> dict[StageId, dict[str, int]]:
     """Cross-check self-reported stats against the write journal.
 
     Fetches all ops tagged ``causation_id=run_id`` once, groups the
@@ -94,9 +88,7 @@ async def verify_and_rewrite_stats(
 
     Returns the per-stage observed-counts dict for logging/introspection. If
     the write_journal is unavailable, returns an empty dict and leaves
-    stage_reports untouched. Keys in ``stage_reports`` that aren't valid
-    ``StageId`` values (e.g. the harness's ``'_error'`` entry) are skipped so
-    error entries aren't polluted with spurious zero counters.
+    stage_reports untouched.
 
     Write ops whose ``agent_id`` parses as a recon stage
     (``AgentIdentity.is_recon_stage``) but is outside
@@ -121,13 +113,9 @@ async def verify_and_rewrite_stats(
         if isinstance(agent_id, str):
             ops_by_agent.setdefault(agent_id, []).append(op)
 
-    observed_by_stage: dict[str, dict[str, int]] = {}
+    observed_by_stage: dict[StageId, dict[str, int]] = {}
 
     for stage_id, report in stage_reports.items():
-        try:
-            StageId(stage_id)
-        except ValueError:
-            continue
         stage_agent_id = recon_stage_agent_id(stage_id)
         observed = derive_stage_stats(ops_by_agent.get(stage_agent_id, []), stage_agent_id)
         _apply_observed(report, observed)
