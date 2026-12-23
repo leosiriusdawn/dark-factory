@@ -27,6 +27,7 @@ from _merge_lane_fakes import (
     fails,
     hangs_until,
     lane_scene_config,
+    lane_scene_pins,
     passes,
     raises,
     real_paced_verify_clock,
@@ -34,7 +35,8 @@ from _merge_lane_fakes import (
 from _orch_helpers import wait_responsive
 from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.config import GitConfig
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_test_schedule.model import Mode
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
@@ -889,3 +891,39 @@ class TestLaneSceneConfigHoldsTheScheduleOff:
         )
 
         assert config.merge_test_schedule.mode is Mode.LOG
+
+
+class TestLaneScenePins:
+    """``lane_scene_pins`` is the one home of the knobs a lane scene holds at their code defaults.
+
+    Each test points ``ORCH_CONFIG_PATH`` at a yaml that switches every pinned
+    knob on, the way the operational ``dark-factory-orchestrator.yaml`` does,
+    so the contract holds whatever that file says.
+    """
+
+    @staticmethod
+    def _switched_on_project_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        project_yaml = tmp_path / 'project.yaml'
+        project_yaml.write_text('merge_evidence:\n  scan: auto\nmerge_test_schedule:\n  mode: log\n')
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(project_yaml))
+
+    def test_a_config_built_with_the_pins_holds_each_knob_at_its_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        self._switched_on_project_yaml(tmp_path, monkeypatch)
+
+        config = OrchestratorConfig(project_root=tmp_path, **lane_scene_pins())
+
+        assert (config.merge_evidence, config.merge_test_schedule) == (
+            MergeEvidenceConfig(), MergeTestScheduleConfig(),
+        )
+
+    def test_lane_scene_config_holds_every_pin(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        self._switched_on_project_yaml(tmp_path, monkeypatch)
+        pins = lane_scene_pins()
+
+        config = lane_scene_config(tmp_path, GitConfig())
+
+        assert {name: getattr(config, name) for name in pins} == pins

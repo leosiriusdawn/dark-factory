@@ -215,20 +215,32 @@ def lane_timing(**overrides: float) -> LaneTimingBudgets:
     return dataclasses.replace(package_default_lane_timing(), **overrides)
 
 
+def lane_scene_pins() -> dict[str, Any]:
+    """The ``OrchestratorConfig`` fields every lane scene holds at their code defaults.
+
+    The suite reads the operational ``dark-factory-orchestrator.yaml``, which
+    switches these knobs on: culprit scans (``merge_evidence``) and the
+    rotating merge test schedule in mode log (``merge_test_schedule``). A
+    scene that builds ``OrchestratorConfig`` itself splats these in, so the
+    next knob that yaml switches on gets its pin here, once. Each call returns
+    fresh config objects.
+    """
+    return {
+        'merge_evidence': MergeEvidenceConfig(),
+        'merge_test_schedule': MergeTestScheduleConfig(),
+    }
+
+
 def lane_scene_config(
     project_root: Path, git: GitConfig, **overrides: Any,
 ) -> OrchestratorConfig:
     """The ``OrchestratorConfig`` for a merge-lane test scene.
 
     The main-health probe is off (``escalate_preexisting_main_break=False``);
-    ``main_health_probe_spawned`` says why. Culprit scans are off
-    (``merge_evidence`` at its defaults) unless *overrides* name
-    ``merge_evidence``: the suite reads the operational
-    ``dark-factory-orchestrator.yaml``, which scans. The rotating merge test
-    schedule is off (``merge_test_schedule`` at its defaults) unless
-    *overrides* name ``merge_test_schedule``: that yaml runs it in mode log.
-    *overrides* are any further ``OrchestratorConfig`` fields the scene needs.
-    A scene that exercises the probe builds ``OrchestratorConfig`` itself with
+    ``main_health_probe_spawned`` says why. Every ``lane_scene_pins`` knob is at
+    its code default unless *overrides* name it. *overrides* are any further
+    ``OrchestratorConfig`` fields the scene needs. A scene that exercises the
+    probe builds ``OrchestratorConfig`` itself with
     ``escalate_preexisting_main_break`` named, and
     ``test_lane_scene_config_guard.py`` holds every worker-constructing module
     to that.
@@ -236,11 +248,7 @@ def lane_scene_config(
     return OrchestratorConfig(
         project_root=project_root, git=git,
         escalate_preexisting_main_break=False,
-        **{
-            'merge_evidence': MergeEvidenceConfig(),
-            'merge_test_schedule': MergeTestScheduleConfig(),
-            **overrides,
-        },
+        **{**lane_scene_pins(), **overrides},
     )
 
 
