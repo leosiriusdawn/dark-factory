@@ -129,6 +129,11 @@ class TestAnUnevidencedVerdictIsNoVerdict:
         assert miss is not None and 'pkg' in miss and 'executed' in miss
 
     async def test_a_red_of_another_plan(self, docs_wire: NarrowGateWire) -> None:
-        red = dataclasses.replace(evidenced_verdict(docs_wire, passed=False), plan=None, narrow_gate=None)
+        # The red keeps the narrow resolution it was sent, so only plan identity can refuse it.
+        plan = docs_wire.plan.to_dict()
+        extra = {**plan, 'runs': [*plan['runs'], plan['runs'][-1]]}
+        red = dataclasses.replace(evidenced_verdict(docs_wire, passed=False), plan=extra)
+        assert red.narrow_gate is docs_wire.resolution
 
-        assert remote_verdict_miss(docs_wire, red) is not None
+        miss = remote_verdict_miss(docs_wire, red)
+        assert miss is not None and 'plan' in miss
