@@ -107,17 +107,18 @@ async def _counts(svc: MemoryService) -> dict:
     return (await svc.durable_queue.get_stats())['counts']
 
 
-async def _settled_counts(
-    svc: MemoryService, clock: FakeClock, settled: Callable[[dict], bool], *, message: str,
+async def _counts_when(
+    svc: MemoryService, clock: FakeClock, holds: Callable[[dict], bool], *, message: str,
 ) -> dict:
-    """Wait until the queue counts are *settled*, failing at once if a write dead-letters.
+    """The first queue counts that *holds* is true of, failing at once if a write dead-letters.
 
+    A liveness barrier, not a settle one: it never waits for the counts to stop changing.
     On the frozen queue clock only a park holds still, so a retried row is given the time it waits for.
     """
     async def _poll() -> dict | None:
         counts = await _counts(svc)
         assert not counts.get(WriteQueueStatus.DEAD), f'{message}: a write dead-lettered; counts={counts}'
-        if settled(counts):
+        if holds(counts):
             return counts
         if counts.get(WriteQueueStatus.RETRY):
             clock.advance(svc.config.queue.retry_max_delay_seconds)
@@ -126,8 +127,13 @@ async def _settled_counts(
     return await poll_until(_poll, timeout=None, message=message)
 
 
-def _both_parked(counts: dict) -> bool:
-    return counts.get(WriteQueueStatus.PARKED, 0) >= 2
+def _parked_at_least(n: int) -> Callable[[dict], bool]:
+    return lambda counts: counts.get(WriteQueueStatus.PARKED, 0) >= n
+
+
+async def _parked_counts(svc: MemoryService, *, at_least: int = 1) -> dict | None:
+    counts = await _counts(svc)
+    return counts if _parked_at_least(at_least)(counts) else None
 
 
 def _drained(counts: dict) -> bool:
@@ -136,6 +142,29 @@ def _drained(counts: dict) -> bool:
 
 async def _add_episode(svc: MemoryService, content: str):
     return await svc.add_episode(content=content, project_id='main')
+
+
+async def _outage_then_restore(
+    svc: MemoryService, clock: FakeClock, *, outage: AsyncMock, restored: AsyncMock,
+) -> None:
+    """Two writes park behind the *outage* graphiti, then land on the *restored* one and resolve the page.
+
+    The frozen queue clock holds the parked rows still until this moves it to their re-probe horizon.
+    """
+    injected_backends(svc).graphiti.add_episode = outage
+    await _add_episode(svc, 'first')
+    await _add_episode(svc, 'second')
+    await _counts_when(svc, clock, _parked_at_least(2), message='nothing parked')
+
+    injected_backends(svc).graphiti.add_episode = restored
+    clock.advance(svc.config.queue.retry_max_delay_seconds)
+
+    await _counts_when(svc, clock, _drained, message='the parked writes never drained')
+    root = _primary_root(svc)
+    await poll_until(
+        lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
+        timeout=None, message='the billing page was not resolved',
+    )
 
 
 def _add_episode_double(first: BaseException, then: BaseException | None) -> AsyncMock:
@@ -173,7 +202,7 @@ class TestExhaustedCreditsOnTheDurablePath:
         counts = await poll_until(
             lambda: _parked_counts(svc), timeout=20.0, message='nothing parked',
         )
-        assert counts.get('dead', 0) == 0
+        assert counts.get(WriteQueueStatus.DEAD, 0) == 0
         assert _records(root, _DEAD_LETTER) == []
         assert _records(tmp_path, _DEAD_LETTER) == []
 
@@ -188,26 +217,14 @@ class TestExhaustedCreditsOnTheDurablePath:
     async def test_restored_credits_drain_the_parked_writes_and_resolve_the_page(
         self, mock_config, build_memory_service, tmp_path,
     ):
-        """The frozen queue clock holds the parked rows still until the test moves it to their re-probe horizon."""
         clock = FakeClock(_QUEUE_CLOCK_START)
         async with _running_service(
             mock_config, build_memory_service, tmp_path, queue_clock=clock,
         ) as svc:
-            injected_backends(svc).graphiti.add_episode = AsyncMock(
-                side_effect=wrap_like_graphiti(make_insufficient_quota_error()),
-            )
-            await _add_episode(svc, 'first')
-            await _add_episode(svc, 'second')
-            await _settled_counts(svc, clock, _both_parked, message='nothing parked')
-
-            injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
-            clock.advance(svc.config.queue.retry_max_delay_seconds)
-
-            await _settled_counts(svc, clock, _drained, message='the parked writes never drained')
-            root = _primary_root(svc)
-            await poll_until(
-                lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
-                timeout=None, message='the billing page was not resolved',
+            await _outage_then_restore(
+                svc, clock,
+                outage=AsyncMock(side_effect=wrap_like_graphiti(make_insufficient_quota_error())),
+                restored=AsyncMock(return_value=None),
             )
 
     @pytest.mark.asyncio
@@ -217,28 +234,22 @@ class TestExhaustedCreditsOnTheDurablePath:
         """The scripted 429s get the transient attempt budget, so a load overrun cannot be what dead-letters them."""
         mock_config.queue.max_attempts = mock_config.queue.transient_max_attempts
         clock = FakeClock(_QUEUE_CLOCK_START)
+        outage = _add_episode_double(
+            first=wrap_like_graphiti(make_transient_rate_limit_error()),
+            then=wrap_like_graphiti(make_insufficient_quota_error()),
+        )
         async with _running_service(
             mock_config, build_memory_service, tmp_path, queue_clock=clock,
         ) as svc:
-            injected_backends(svc).graphiti.add_episode = _add_episode_double(
-                first=wrap_like_graphiti(make_transient_rate_limit_error()),
-                then=wrap_like_graphiti(make_insufficient_quota_error()),
+            await _outage_then_restore(
+                svc, clock, outage=outage,
+                restored=_add_episode_double(
+                    first=wrap_like_graphiti(make_transient_rate_limit_error()), then=None,
+                ),
             )
-            await _add_episode(svc, 'first')
-            await _add_episode(svc, 'second')
-            await _settled_counts(svc, clock, _both_parked, message='nothing parked')
-
-            injected_backends(svc).graphiti.add_episode = _add_episode_double(
-                first=wrap_like_graphiti(make_transient_rate_limit_error()), then=None,
-            )
-            clock.advance(svc.config.queue.retry_max_delay_seconds)
-
-            await _settled_counts(svc, clock, _drained, message='the parked writes never drained')
-            root = _primary_root(svc)
-            await poll_until(
-                lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
-                timeout=None, message='the billing page was not resolved',
-            )
+        assert outage.await_count >= 3, (
+            f'the outage saw {outage.await_count} attempts for two writes, so neither was retried'
+        )
 
     @pytest.mark.asyncio
     async def test_a_transient_429_still_dead_letters_without_a_billing_page(
@@ -253,7 +264,7 @@ class TestExhaustedCreditsOnTheDurablePath:
 
         async def _dead():
             counts = await _counts(svc)
-            return counts if counts.get('dead', 0) >= 1 else None
+            return counts if counts.get(WriteQueueStatus.DEAD, 0) >= 1 else None
 
         await poll_until(_dead, timeout=20.0, message='the item never dead-lettered')
         await poll_until(
@@ -392,8 +403,3 @@ class TestReadingPagesWhileAResolveArchivesThem:
         assert [r.id for r in _records(tmp_path, _BILLING)] in ([], [page_id])
         assert archived.exists() and not doomed.exists(), 'the read never raced an archive move'
         assert [r.id for r in _records(tmp_path, _BILLING)] == [page_id]
-
-
-async def _parked_counts(svc: MemoryService, *, at_least: int = 1) -> dict | None:
-    counts = await _counts(svc)
-    return counts if counts.get('parked', 0) >= at_least else None
